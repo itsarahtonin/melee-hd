@@ -51,6 +51,7 @@
 //! starts with are kept exactly.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -89,6 +90,24 @@ pub enum NKitError {
         "the restored disc's CRC32 is {found:08X}, not the {recorded:08X} NKit recorded for it"
     )]
     Mismatch { found: u32, recorded: u32 },
+    #[error("it was cancelled")]
+    Cancelled,
+}
+
+/// What a restore ([`restore`]) is doing: writing the restored disc as an RVZ, then reading the
+/// RVZ back whole to check it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Writing,
+    Checking,
+}
+
+/// How far a restore has come: its stage, and the bytes of it done so far and of all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub stage: Stage,
+    pub done: u64,
+    pub of: u64,
 }
 
 /// An NKit image's header: what it says of the retail disc.
@@ -614,29 +633,66 @@ fn check(found: u32, recorded: u32) -> Result<(), NKitError> {
 const RVZ_LEVEL: i8 = 5;
 
 /// Restores the NKit image at `nkit` to an RVZ at `out`, checked ([`Restored::write_rvz`]);
-/// nothing is written beside `nkit`. `progress` hears the bytes converted so far and of all.
-pub fn restore(nkit: &Path, out: &Path, progress: impl FnMut(u64, u64)) -> Result<(), NKitError> {
+/// nothing is written beside `nkit`. `progress` hears each [`Step`] and stops the restore
+/// ([`NKitError::Cancelled`], nothing left at `out`) when it breaks.
+pub fn restore(
+    nkit: &Path,
+    out: &Path,
+    progress: impl FnMut(Step) -> ControlFlow<()>,
+) -> Result<(), NKitError> {
     Restored::open(nkit)?.write_rvz(out, progress)
 }
 
 /// Checks the disc image at `path` against the CRC32 `recorded`, read whole through nod.
 pub fn verify_file(path: &Path, recorded: u32) -> Result<(), NKitError> {
+    verify_file_with(path, recorded, |_| ControlFlow::Continue(()))
+}
+
+/// [`verify_file`], `progress` hearing the bytes read so far and of all before each read and
+/// after the last, and stopping the check ([`NKitError::Cancelled`]) when it breaks.
+fn verify_file_with(
+    path: &Path,
+    recorded: u32,
+    mut progress: impl FnMut(Step) -> ControlFlow<()>,
+) -> Result<(), NKitError> {
     let mut disc = DiscReader::new(path, &DiscOptions::default())?;
     let size = disc.disc_size();
-    let crc = crc32_of(size, |buf, at| {
+    let mut crc = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at = 0;
+    loop {
+        let step = Step {
+            stage: Stage::Checking,
+            done: at,
+            of: size,
+        };
+        if progress(step).is_break() {
+            return Err(NKitError::Cancelled);
+        }
+        if at >= size {
+            break;
+        }
+        let n = ((size - at) as usize).min(buf.len());
         disc.seek(SeekFrom::Start(at))?;
-        disc.read_exact(buf)
-    })?;
-    check(crc, recorded)
+        disc.read_exact(&mut buf[..n])?;
+        crc.update(&buf[..n]);
+        at += n as u64;
+    }
+    check(crc.finalize(), recorded)
 }
 
 impl Restored {
     /// Writes the restored disc as an RVZ at `out`, checked: the RVZ as written, read back whole,
     /// against the CRC32 NKit recorded, which checks the restoring and the writing at once.
     /// Written to `out` with `.part` added and renamed to `out` once checked, so `out` is only
-    /// ever a checked disc; on a failure the part is deleted. `progress` hears the bytes converted
-    /// so far and of all.
-    pub fn write_rvz(self, out: &Path, progress: impl FnMut(u64, u64)) -> Result<(), NKitError> {
+    /// ever a checked disc; on a failure, or when `progress` breaks (cancelled), the part is
+    /// deleted. `progress` hears each [`Step`]: the bytes converted so far and of all, then those
+    /// read back.
+    pub fn write_rvz(
+        self,
+        out: &Path,
+        progress: impl FnMut(Step) -> ControlFlow<()>,
+    ) -> Result<(), NKitError> {
         self.write_rvz_then(out, progress, |_| {})
     }
 
@@ -644,7 +700,7 @@ impl Restored {
     fn write_rvz_then(
         self,
         out: &Path,
-        mut progress: impl FnMut(u64, u64),
+        mut progress: impl FnMut(Step) -> ControlFlow<()>,
         between: impl FnOnce(&Path),
     ) -> Result<(), NKitError> {
         let recorded = self.header().crc32;
@@ -662,17 +718,39 @@ impl Restored {
         let result = (|| {
             let mut file = std::fs::File::create(&part)?;
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let mut cancelled = false;
+            let of = writer.progress_bound();
+            let started = progress(Step {
+                stage: Stage::Writing,
+                done: 0,
+                of,
+            });
+            if started.is_break() {
+                return Err(NKitError::Cancelled);
+            }
             let done = writer.process(
-                |data, at, of| {
+                |data, done, of| {
                     file.write_all(&data)?;
-                    progress(at, of);
+                    let step = Step {
+                        stage: Stage::Writing,
+                        done,
+                        of,
+                    };
+                    if progress(step).is_break() {
+                        cancelled = true;
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                    }
                     Ok(())
                 },
                 &ProcessOptions {
                     processor_threads: threads.div_ceil(2),
                     ..Default::default()
                 },
-            )?;
+            );
+            let done = match done {
+                Err(_) if cancelled => return Err(NKitError::Cancelled),
+                d => d?,
+            };
             if !done.header.is_empty() {
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(&done.header)?;
@@ -680,7 +758,7 @@ impl Restored {
             file.sync_all()?;
             drop(file);
             between(&part);
-            verify_file(&part, recorded)?;
+            verify_file_with(&part, recorded, &mut progress)?;
             std::fs::rename(&part, out)?;
             Ok(())
         })();
@@ -945,7 +1023,7 @@ mod tests {
         let out = dir.join("disc.rvz");
         restored(nkit.clone())
             .unwrap()
-            .write_rvz(&out, |_, _| {})
+            .write_rvz(&out, |_| ControlFlow::Continue(()))
             .unwrap();
         let mut got = Vec::new();
         DiscReader::new(&out, &DiscOptions::default())
@@ -955,7 +1033,7 @@ mod tests {
         std::fs::remove_file(&out).unwrap();
         let tampered = restored(nkit).unwrap().write_rvz_then(
             &out,
-            |_, _| {},
+            |_| ControlFlow::Continue(()),
             |part| {
                 let mut b = std::fs::read(part).unwrap();
                 let at = b.len() - 0x10;
@@ -968,6 +1046,73 @@ mod tests {
         assert!(got == retail, "the RVZ isn't the disc");
         assert!(tampered.is_err());
         assert!(left.is_empty(), "left behind: {left:?}");
+    }
+
+    /// A restore tells how far it has come: writing, then checking, each counting up to its
+    /// whole, the last step the check's end.
+    #[test]
+    fn a_restore_tells_its_steps() {
+        let (_, nkit) = pair();
+        let dir = std::env::temp_dir().join(format!("melee-data-steps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("disc.rvz");
+        let mut steps = Vec::new();
+        let result = restored(nkit).unwrap().write_rvz(&out, |s| {
+            steps.push(s);
+            ControlFlow::Continue(())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+        let writing = steps
+            .iter()
+            .take_while(|s| s.stage == Stage::Writing)
+            .count();
+        assert!(writing >= 2, "{steps:?}");
+        assert!(steps[writing..].iter().all(|s| s.stage == Stage::Checking));
+        for w in steps.windows(2).filter(|w| w[0].stage == w[1].stage) {
+            assert!(w[0].done <= w[1].done && w[0].of == w[1].of, "{steps:?}");
+        }
+        let (first, last) = (steps[0], *steps.last().unwrap());
+        assert_eq!((first.stage, first.done), (Stage::Writing, 0));
+        assert_eq!(steps[writing - 1].done, steps[writing - 1].of, "{steps:?}");
+        assert_eq!((last.stage, last.done), (Stage::Checking, last.of));
+        assert_eq!(last.of, 0x20000);
+    }
+
+    /// A restore cancelled while it writes or while it checks stops with
+    /// [`NKitError::Cancelled`], and leaves neither the RVZ nor its part.
+    #[test]
+    fn a_cancelled_restore_leaves_nothing() {
+        let (_, nkit) = pair();
+        for stage in [Stage::Writing, Stage::Checking] {
+            for after in [0, 1] {
+                let dir = std::env::temp_dir().join(format!(
+                    "melee-data-cancel-{}-{stage:?}-{after}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                let out = dir.join("disc.rvz");
+                let mut seen = 0;
+                let result = restored(nkit.clone()).unwrap().write_rvz(&out, |s| {
+                    if s.stage != stage {
+                        return ControlFlow::Continue(());
+                    }
+                    seen += 1;
+                    if seen > after {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+                let _ = std::fs::remove_dir_all(&dir);
+                assert!(
+                    matches!(result, Err(NKitError::Cancelled)),
+                    "{stage:?} {after}: {result:?}"
+                );
+                assert!(left.is_empty(), "{stage:?} {after}: left behind: {left:?}");
+            }
+        }
     }
 
     #[test]

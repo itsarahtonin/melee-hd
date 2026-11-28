@@ -230,14 +230,21 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new() -> Gpu {
+        let step = Instant::now();
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        crate::progress::took("the GPU: its backends started", step);
+        let step = Instant::now();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))
         .expect("a GPU adapter");
-        Gpu::with_adapter(instance, adapter)
+        crate::progress::took("the GPU: its adapter chosen", step);
+        let step = Instant::now();
+        let gpu = Gpu::with_adapter(instance, adapter);
+        crate::progress::took("the GPU: its device made", step);
+        gpu
     }
 
     /// The player's GPU on `adapter`, which `instance` gave.
@@ -564,16 +571,31 @@ fn window_icon() -> winit::window::Icon {
     winit::window::Icon::from_rgba(RGBA.to_vec(), 64, 64).expect("the window icon")
 }
 
+/// The window's attributes: its title, icon and first size, borderless fullscreen on its monitor
+/// when `fullscreen`.
+pub fn window_attributes(fullscreen: bool) -> winit::window::WindowAttributes {
+    let (w, h) = *SIZE.lock().unwrap();
+    Window::default_attributes()
+        .with_title(crate::channel::title())
+        .with_window_icon(Some(window_icon()))
+        .with_inner_size(winit::dpi::PhysicalSize::new(w, h))
+        .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)))
+}
+
 impl Shown {
     /// The window, borderless fullscreen on its monitor when `fullscreen`.
     pub fn new(gpu: &Gpu, event_loop: &ActiveEventLoop, fullscreen: bool) -> Shown {
-        let (w, h) = *SIZE.lock().unwrap();
-        let attrs = Window::default_attributes()
-            .with_title(crate::channel::title())
-            .with_window_icon(Some(window_icon()))
-            .with_inner_size(winit::dpi::PhysicalSize::new(w, h))
-            .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
-        let window = Arc::new(event_loop.create_window(attrs).expect("a window"));
+        let window = Arc::new(
+            event_loop
+                .create_window(window_attributes(fullscreen))
+                .expect("a window"),
+        );
+        Shown::with_window(gpu, window, fullscreen)
+    }
+
+    /// The window `window` (opened before the GPU was up, [`crate::early`]), drawn on `gpu`
+    /// from now; `fullscreen` as it was opened.
+    pub fn with_window(gpu: &Gpu, window: Arc<Window>, fullscreen: bool) -> Shown {
         let surface = gpu
             .instance
             .create_surface(window.clone())
