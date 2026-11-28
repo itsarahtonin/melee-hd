@@ -1,9 +1,9 @@
 #!/bin/bash
 # Makes the shipped pipeline list, data/pipelines (docs/fast-renderer.md, F5's fifth round): the
 # uber and specialized pipelines the fast renderer asks for over a corpus, as the player's own
-# saved lists keep them: the benchmark matches (data/bench), the console from power-on under both
-# rulesets (idle, then each SESSION.inputs given), then each REPLAY.slp given, each played
-# headless (--bench) at internal 1x. The lists hold pipeline keys only: what each pipeline is
+# saved lists keep them, in that order: the console from power-on under both rulesets (idle, then
+# each SESSION.inputs given), the benchmark matches (data/bench), then each REPLAY.slp given,
+# each played headless (--bench) at internal 1x. The lists hold pipeline keys only: what each pipeline is
 # made for (blending, writes, depth, culling) and its TEV configuration's register bits, nothing
 # of the game's. Make it again when the player's `the_shipped_list_is_one_this_build_reads` test
 # says the list is another build's.
@@ -40,12 +40,15 @@ run() { # CACHE NAME ARGS...
     echo "$name: exit $rc; $(grep -h '^specialized shaders' "$cache.log" | cut -c1-80)"
 }
 
-for f in "$root"/data/bench/*.slp; do
-    run "$work/cache" "$(basename "$f" .slp)" --bench "$ticks" --replay "$f"
-done
-for ruleset in vanilla slippi; do
+# The console from power-on first, idle under both rulesets (the default, Slippi's, first),
+# then the menu sessions: the list is made in the order it's listed, so a player's first run
+# makes the boot's, the title's and the menus' pipelines during the boot (docs/player.md, "Waits
+# at startup"); then the matches'.
+for ruleset in slippi vanilla; do
     run "$work/cache" "power-on, $ruleset" --bench "${POWER_ON_TICKS:-3600}" --power-on \
         --ruleset "$ruleset" --saves "$work/saves"
+done
+for ruleset in slippi vanilla; do
     for f in "$@"; do
         case $f in
         *.inputs)
@@ -54,6 +57,9 @@ for ruleset in vanilla slippi; do
             ;;
         esac
     done
+done
+for f in "$root"/data/bench/*.slp; do
+    run "$work/cache" "$(basename "$f" .slp)" --bench "$ticks" --replay "$f"
 done
 
 # The replays, JOBS at once, each player's list starting from the one so far.
