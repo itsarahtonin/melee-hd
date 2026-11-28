@@ -927,6 +927,13 @@ fn ready(commands: &[Command], tev: &mut tev::Specializer) {
 /// which mustn't be dropped last by a thread the process's exit races (see `tev::Workers`).
 struct Making<T>(Option<std::thread::JoinHandle<T>>);
 
+impl<T> Making<T> {
+    /// Whether nothing is being made: none asked for, or its thread done.
+    fn done(&self) -> bool {
+        (self.0.as_ref()).is_none_or(std::thread::JoinHandle::is_finished)
+    }
+}
+
 impl<T> Drop for Making<T> {
     fn drop(&mut self) {
         if let Some(h) = self.0.take() {
@@ -3290,6 +3297,13 @@ impl Renderer {
                 made
             })
             .ok();
+    }
+
+    /// Whether what [`Renderer::make_ahead`] makes is made (or wasn't asked for): the player holds
+    /// a console's first frame until it is, its meter showing, rather than freeze at the first
+    /// mesh (on the worker's driver, cold, the transforms took 7 s, past the boot's 5 to 7).
+    pub fn made_ahead(&self) -> bool {
+        self.making.done() && self.making_xfb.done()
     }
 
     /// Takes `from`'s transforms' and copy to the XFB's pipelines (a renderer on this device),

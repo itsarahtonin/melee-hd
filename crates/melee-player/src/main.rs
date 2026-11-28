@@ -3501,11 +3501,15 @@ impl ApplicationHandler for App {
         if self.quit {
             return;
         }
-        // The power-on's console, once its boot ran.
-        if self
-            .booting
-            .as_ref()
-            .is_some_and(std::thread::JoinHandle::is_finished)
+        // The power-on's console, once its boot ran and its renderer's own pipelines are made
+        // (on a cold first run they can take longer than the boot: the meter shows meanwhile,
+        // where the first frames froze; [`melee_gpu::Renderer::made_ahead`]).
+        let made = (self.next_renderer.as_ref()).is_none_or(|(r, _)| r.made_ahead());
+        if made
+            && self
+                .booting
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
         {
             let r = (self.booting.take().expect("the power-on").join())
                 .unwrap_or_else(|p| Err((format!("Melee stopped: {}", panic_text(&p)), None)));

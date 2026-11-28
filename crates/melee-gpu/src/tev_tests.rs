@@ -620,6 +620,16 @@ fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
     r.make_ahead();
     assert!(r.making.0.is_some(), "the transforms not made ahead");
     assert!(r.tev.lists_held(), "the lists not held for the transforms");
+    // Made, not taken yet: the player then takes up a console's first frame.
+    let start = std::time::Instant::now();
+    while !r.made_ahead() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "what was made ahead never said so"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(r.making.0.is_some() && r.making_xfb.0.is_some());
     assert!(
         r.making_xfb.0.is_some(),
         "the copy to the XFB's pipelines not made ahead"
