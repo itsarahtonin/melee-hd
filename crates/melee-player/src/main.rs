@@ -4705,13 +4705,10 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         let r = pipelines::bare(&app.gpu, app.scale, app.msaa, app.aspect);
         let other = app.gpu.renderer(1, app.msaa, app.aspect);
         let how = (app.one_thread, app.fast);
-        let ahead = ahead::start(
-            r,
-            other,
-            &app.args,
-            how,
-            (ahead::ticks(), ahead::LOOKAHEAD, true),
-        );
+        // A match's first frames (a replay's, or a match's from the command line), never a
+        // console's: a second power-on would record a session of its own.
+        let n = if session.is_match() { ahead::ticks() } else { 0 };
+        let ahead = ahead::start(r, other, &app.args, how, (n, ahead::LOOKAHEAD, true));
         app.first = Some(First { ahead, session });
     }
     let r = event_loop.run_app(&mut app);

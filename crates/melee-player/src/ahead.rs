@@ -196,7 +196,8 @@ impl Drawer {
         mut renderer: melee_gpu::Renderer,
         (one_thread, fast): (bool, bool),
     ) -> Result<Drawer, String> {
-        let session = crate::Session::open(args)?;
+        // A match's own session: never a power-on, which would record a session of its own.
+        let session = crate::Session::start(args)?;
         if fast {
             renderer.share_transforms(own);
         }
