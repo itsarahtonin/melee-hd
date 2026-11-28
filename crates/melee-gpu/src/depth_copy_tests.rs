@@ -19,12 +19,7 @@ impl Memory for NoMemory {
 }
 
 fn renderer(scale: u32, width: u32, samples: u32) -> Option<Renderer> {
-    let adapter = crate::testing::adapter()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: wgpu::Features::DUAL_SOURCE_BLENDING,
-        ..Default::default()
-    }))
-    .ok()?;
+    let (device, queue) = crate::testing::device(crate::testing::FeatureSet::Plain)?;
     Some(Renderer::with_device_efb(
         device, queue, scale, width, samples,
     ))

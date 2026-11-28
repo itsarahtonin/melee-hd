@@ -1,19 +1,22 @@
 //! Every test in the workspace that draws gets its GPU from `melee_gpu::testing`, which skips on
 //! a software adapter (WARP, which CI's Windows runners fall back to, draws gx.wgsl wrong, hangs
-//! and crashes; the module has the details). This finds test code that asks wgpu for an
-//! adapter, or makes a renderer or the player's GPU, any other way.
+//! and crashes) and makes each device once for the whole process (a device made per test hung
+//! the tests on NVIDIA's Windows driver; the module has the details). This finds test code that
+//! asks wgpu for an adapter or a device, or makes a renderer or the player's GPU, any other way.
 
 use std::path::{Path, PathBuf};
 
 /// Ways to a GPU device other than `melee_gpu::testing`.
-const WAYS: [&str; 6] = [
+const WAYS: [&str; 8] = [
     "request_adapter(",
     "enumerate_adapters(",
+    "request_device(",
     "initialize_adapter_from_env",
     "Renderer::new(",
     "Renderer::with_adapter(",
     // The player's `present::Gpu`.
     "Gpu::new()",
+    "Gpu::with_adapter(",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -83,8 +86,8 @@ fn gpu_tests_get_their_gpu_from_the_testing_module() {
     }
     assert!(
         found.is_empty(),
-        "test code that gets a GPU without melee_gpu::testing (adapter() or renderer()), so it \
-         would run on a software adapter:\n{}",
+        "test code that gets a GPU without melee_gpu::testing (adapter(), device() or \
+         renderer()), so it would run on a software adapter, or make a device per test:\n{}",
         found.join("\n")
     );
 }
