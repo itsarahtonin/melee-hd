@@ -22,7 +22,7 @@ melee-render = { path = "../melee-render" }
 melee-save = { path = "../melee-save" }
 melee-slippi = { path = "../melee-slippi" }
 melee-sim.workspace = true
-melee-gpu = { path = "../melee-gpu" }
+melee-gpu = { path = "../melee-gpu", features = ["presets"] }
 melee-gx = { path = "../melee-gx" }
 pollster = "1"
 wgpu = "30"

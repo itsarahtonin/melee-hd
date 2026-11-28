@@ -5,6 +5,7 @@
 //! melee-hd [--p1 fox] [--p2 marth] [--stage fd] [--stocks 4] [--minutes 8] [--disc ISO]
 //!          [--replay FILE.slp] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread]
 //!          [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH]
+//!          [--screen-filter none|crt|PRESET.slangp]
 //!          [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--ticks N]
 //! melee-hd --bench TICKS [--size WxH] [--resize-at TICK:WxH] [...]
 //!                                               plays headless, timing each frame
@@ -333,7 +334,7 @@ fn usage() -> String {
          stages: {}\n\
          latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--added-delay FRAMES] [--audio-exclusive] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS]\n\
          frames: [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]\n\
-         filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)]\n\
+         filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)] [--screen-filter none|crt|PRESET.slangp]\n\
          debug: [--flicker-scan] captures a presented frame that drops out for one frame\n\
          perf: [--perf-report FILE] [--refresh HZ] [--seed N]\n\
          replays: [--no-record] [--replays DIR] [--compress-replays] each match under the Slippi ruleset is saved to DIR, else to replays in the settings folder, as .slp or compressed as .slpz; Vanilla saves none; --replay plays a .slp or a .slpz\n\
@@ -531,6 +532,17 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
                     _ => return Err("--supersampling off|2|4".into()),
                 };
                 a.given.supersampling = true;
+            }
+            "--screen-filter" => {
+                a.filters.screen = match value()?.as_str() {
+                    "none" => melee_gpu::post::Screen::None,
+                    "crt" => melee_gpu::post::Screen::Crt,
+                    v if v.to_ascii_lowercase().ends_with(".slangp") => {
+                        melee_gpu::post::Screen::Preset(std::path::PathBuf::from(v))
+                    }
+                    _ => return Err("--screen-filter none|crt|PRESET.slangp".into()),
+                };
+                a.given.screen_filter = true;
             }
             "--sharpening" => {
                 a.filters.sharpening = match value()?.as_str() {
@@ -3010,6 +3022,20 @@ impl App {
                     f.panel.settings.keep();
                 }
             }
+            Action::ChoosePresetFolder => {
+                if let Some(f) = &mut self.front
+                    && let Some(dir) = dialogs::preset_folder(&f.panel.settings.preset_folder)
+                {
+                    let s = &mut f.panel.settings;
+                    let dir = dir.display().to_string();
+                    if dir != s.preset_folder {
+                        s.preset_folder = dir;
+                        s.preset.clear();
+                    }
+                    f.panel.look_at_presets();
+                    f.panel.settings.keep();
+                }
+            }
         }
         if let Some(s) = &self.shown {
             s.window.request_redraw();
@@ -4297,6 +4323,25 @@ fn settings_of(args: &Args) -> front::Settings {
         s.sharpening = args.filters.sharpening.is_some();
         s.sharpness = args.filters.sharpening.unwrap_or(s.sharpness);
     }
+    if g.screen_filter {
+        (s.screen_filter, s.preset_folder, s.preset) = match &args.filters.screen {
+            melee_gpu::post::Screen::None => {
+                (front::ScreenFilter::None, String::new(), String::new())
+            }
+            melee_gpu::post::Screen::Crt => {
+                (front::ScreenFilter::Crt, String::new(), String::new())
+            }
+            melee_gpu::post::Screen::Preset(path) => (
+                front::ScreenFilter::Preset,
+                // A bare name is the current folder's.
+                path.parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map_or_else(|| ".".to_owned(), |d| d.display().to_string()),
+                path.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            ),
+        };
+    }
     if g.renderer {
         s.fast_renderer = args.fast;
     }
@@ -4433,7 +4478,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     });
     present::set_present(args.present);
     present::set_scanned(args.flicker_scan);
-    present::set_filters(args.anisotropy, args.filters);
+    present::set_filters(args.anisotropy, args.filters.clone());
     if let Some(ticks) = args.bench {
         return bench(&args, ticks);
     }
