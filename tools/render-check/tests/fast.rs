@@ -141,9 +141,11 @@ macro_rules! identical {
             )*
         }
 
-        /// The exact renderer on GL (`--test-backend gl`, the player's fallback) against the
-        /// exact renderer on the default backend (Vulkan, DX12 or Metal): each frame within
-        /// the tolerance (docs/player.md, "The GL fallback").
+        /// The exact renderer on GL (`--test-backend gl`, the player's fallback, which draws
+        /// with it) against the exact renderer on the default backend (Vulkan, DX12 or Metal):
+        /// each frame within the fast renderer's tolerance (docs/player.md, "The GL fallback").
+        /// The fast renderer on GL (`--renderer fast --test-backend gl`) is out of it on
+        /// Fountain of Dreams, so the player doesn't draw GL with it.
         mod on_gl {
             use super::*;
 
@@ -155,23 +157,6 @@ macro_rules! identical {
                         &$game,
                         &[$($frame),*],
                         &["--renderer", "exact", "--test-backend", "gl"],
-                    );
-                }
-            )*
-        }
-
-        /// The fast renderer on GL against the exact renderer on the default backend.
-        mod the_fast_renderer_on_gl {
-            use super::*;
-
-            $(
-                #[test]
-                #[ignore = "needs the disc, ssbm-rs's local data, the Slippi replays and a GL driver"]
-                fn $name() {
-                    within_with(
-                        &$game,
-                        &[$($frame),*],
-                        &["--renderer", "fast", "--test-backend", "gl"],
                     );
                 }
             )*

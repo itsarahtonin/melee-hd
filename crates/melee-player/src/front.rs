@@ -47,6 +47,10 @@ pub const ANISOTROPY_HELP: &str = "Sharper textures on surfaces seen at an angle
 pub const SUPERSAMPLING_HELP: &str =
     "Draws at a higher resolution and scales down: smoother edges, at a large cost.";
 pub const SHARPENING_HELP: &str = "Restores detail softened by antialiasing or scaling.";
+/// The renderer's line when the player draws with OpenGL, which draws with the exact one
+/// (`main.rs`' `gpu_for`).
+pub const RENDERER_OPENGL_HELP: &str =
+    "Exact with OpenGL, where the fast renderer draws some surfaces wrong.";
 /// Antialiasing's line when the player draws with OpenGL, which draws one sample a pixel
 /// (`melee_gpu::Renderer::with_device_efb`).
 pub const MSAA_OPENGL_HELP: &str =
@@ -1281,16 +1285,28 @@ impl Panel {
                 help(ui, SHARPENING_HELP);
                 ui.label("Renderer");
                 let fast = &mut s.fast_renderer;
-                egui::ComboBox::from_id_salt("renderer")
-                    .selected_text(renderer_name(*fast))
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for f in [true, false] {
-                            ui.selectable_value(fast, f, renderer_name(f));
-                        }
-                    });
+                let shown = *fast && !opengl;
+                ui.add_enabled_ui(!opengl, |ui| {
+                    egui::ComboBox::from_id_salt("renderer")
+                        .selected_text(renderer_name(shown))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for f in [true, false] {
+                                ui.selectable_value(fast, f, renderer_name(f));
+                            }
+                        });
+                });
                 ui.end_row();
-                help(ui, if s.fast_renderer { RENDERER_FAST_HELP } else { RENDERER_EXACT_HELP });
+                help(
+                    ui,
+                    if opengl {
+                        RENDERER_OPENGL_HELP
+                    } else if s.fast_renderer {
+                        RENDERER_FAST_HELP
+                    } else {
+                        RENDERER_EXACT_HELP
+                    },
+                );
                 ui.label("Aspect ratio");
                 let aspect = &mut s.aspect;
                 egui::ComboBox::from_id_salt("aspect")
