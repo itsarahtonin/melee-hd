@@ -32,12 +32,7 @@ impl Rng {
 }
 
 pub(crate) fn renderer() -> Option<Renderer> {
-    let adapter = crate::testing::adapter()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: wgpu::Features::DUAL_SOURCE_BLENDING,
-        ..Default::default()
-    }))
-    .ok()?;
+    let (device, queue) = crate::testing::device(crate::testing::FeatureSet::Plain)?;
     Some(Renderer::with_device(device, queue))
 }
 
@@ -54,7 +49,7 @@ const SIZES: [(u32, u32); 8] = [
 ];
 
 /// Random textures, the larger with mip levels.
-fn textures(r: &mut Renderer, rng: &mut Rng) -> ([u32; 8], [u32; 8]) {
+pub(crate) fn textures(r: &mut Renderer, rng: &mut Rng) -> ([u32; 8], [u32; 8]) {
     let mut ids = [0; 8];
     let mut levels = [1; 8];
     for (map, &(w, h)) in SIZES.iter().enumerate() {
@@ -214,7 +209,7 @@ pub(crate) fn read_depth(r: &Renderer) -> Vec<u8> {
 
 /// Draws the quad with the state in `mode` (uber or specialized) on a cleared EFB, and reads
 /// back its color and depth.
-fn draw(
+pub(crate) fn draw(
     r: &mut Renderer,
     s: &State,
     vs: &[GpuVertex],

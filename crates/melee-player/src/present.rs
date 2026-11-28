@@ -4,8 +4,8 @@
 //! deep, presenting each frame as soon as it's drawn, in the mode [`Present`] picks: mailbox
 //! by default, where the display has it, else FIFO.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use melee_render::frame::GAME_ASPECT;
@@ -19,6 +19,11 @@ static PRESENT: Mutex<Present> = Mutex::new(Present::Mailbox);
 static ASPECT: Mutex<f32> = Mutex::new(GAME_ASPECT);
 /// Windows let the flicker scan copy their images (`--flicker-scan`).
 static SCANNED: AtomicBool = AtomicBool::new(false);
+/// The present's filters, Supersampling and Sharpening (off: the plain blit).
+static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Filters::OFF);
+/// Texture filtering's samples, which every renderer made here takes as it draws.
+static ANISOTROPY: LazyLock<Arc<AtomicU32>> =
+    LazyLock::new(|| Arc::new(AtomicU32::new(melee_gpu::Anisotropy::OFF.samples())));
 
 /// The largest EFB side the renderer makes (wgpu's default limit on a texture's side).
 const MAX_EFB_SIDE: u32 = 8192;
@@ -179,6 +184,19 @@ pub fn set_aspect(aspect: f32) {
     *ASPECT.lock().unwrap() = aspect;
 }
 
+/// Texture filtering for every renderer from their next draw, and the present's filters from
+/// the next frame. Supersampling's factor multiplies the internal scale ([`supersampling`]).
+pub fn set_filters(anisotropy: melee_gpu::Anisotropy, filters: melee_gpu::post::Filters) {
+    ANISOTROPY.store(anisotropy.samples(), Ordering::Relaxed);
+    *FILTERS.lock().unwrap() = filters;
+}
+
+/// Supersampling's factor per side (1 when off): the EFB is drawn this many times the internal
+/// scale (at most the largest scale), and filtered down at the present.
+pub fn supersampling() -> u32 {
+    FILTERS.lock().unwrap().supersampling.max(1)
+}
+
 /// Windows from now on let the flicker scan copy what they present ([`crate::flicker`]).
 pub fn set_scanned(on: bool) {
     SCANNED.store(on, Ordering::Relaxed);
@@ -222,25 +240,56 @@ impl Gpu {
         Gpu::with_adapter(instance, adapter)
     }
 
-    /// The player's GPU on `adapter`, which `instance` gave (tests take theirs from
-    /// `melee_gpu::testing`).
+    /// The player's GPU on `adapter`, which `instance` gave.
     pub fn with_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Gpu {
         let timing = std::env::var("MELEE_GPU_TIMING").map_or(true, |v| v != "0" && v != "off");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("melee-hd"),
+            required_features: Gpu::features(&adapter, timing),
+            ..Default::default()
+        }))
+        .expect("a GPU device");
+        Gpu::with_device(instance, adapter, device, queue)
+    }
+
+    /// The features the player asks `adapter` for: dual-source blending, and the driver's
+    /// pipeline cache, early depth testing and (with `timing`) timestamps where it has them.
+    /// `melee_gpu::testing::FeatureSet::Player` is these with `timing`.
+    pub fn features(adapter: &wgpu::Adapter, timing: bool) -> wgpu::Features {
         let timestamps = if timing {
             wgpu::Features::TIMESTAMP_QUERY
         } else {
             wgpu::Features::empty()
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("melee-hd"),
-            required_features: wgpu::Features::DUAL_SOURCE_BLENDING
-                | (adapter.features()
-                    & (wgpu::Features::PIPELINE_CACHE
-                        | wgpu::Features::SHADER_EARLY_DEPTH_TEST
-                        | timestamps)),
-            ..Default::default()
-        }))
-        .expect("a GPU device");
+        wgpu::Features::DUAL_SOURCE_BLENDING
+            | (adapter.features()
+                & (wgpu::Features::PIPELINE_CACHE
+                    | wgpu::Features::SHADER_EARLY_DEPTH_TEST
+                    | timestamps))
+    }
+
+    /// The player's GPU for tests, on `melee_gpu::testing`'s device with the player's features
+    /// (its GPU timing on), or `None` (skip).
+    #[cfg(test)]
+    pub fn for_tests() -> Option<Gpu> {
+        let (instance, adapter) = melee_gpu::testing::instance_and_adapter()?;
+        let (device, queue) = melee_gpu::testing::device(melee_gpu::testing::FeatureSet::Player)?;
+        assert_eq!(
+            device.features(),
+            Gpu::features(&adapter, true),
+            "melee_gpu::testing::FeatureSet::Player isn't the player's features"
+        );
+        Some(Gpu::with_device(instance, adapter, device, queue))
+    }
+
+    /// The player's GPU on `device`, made on `adapter` with [`Gpu::features`] (tests take
+    /// theirs from [`Gpu::for_tests`]).
+    pub fn with_device(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Gpu {
         let timer = melee_gpu::GpuTimer::new(&device, &queue);
         let gpu = describe(&adapter);
         device.set_device_lost_callback(move |reason, message| {
@@ -271,6 +320,7 @@ impl Gpu {
         r.xfb_readback = false;
         r.set_timer(self.timer.clone());
         r.share_specialized(Some(self.specialized.clone()));
+        r.share_anisotropy(ANISOTROPY.clone());
         r
     }
 
@@ -319,6 +369,9 @@ pub struct Blit {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    format: wgpu::TextureFormat,
+    /// The present's filters' passes, made the first time one is on ([`set_filters`]).
+    post: Mutex<Option<melee_gpu::post::Post>>,
 }
 
 impl Blit {
@@ -388,11 +441,14 @@ impl Blit {
             pipeline,
             layout,
             sampler,
+            format,
+            post: Mutex::new(None),
         }
     }
 
     /// Draws `frame` into `view` (`w` by `h`), letterboxed to the aspect ratio shown; with no
-    /// frame, only the black around it.
+    /// frame, only the black around it. With Supersampling or Sharpening on, through their
+    /// passes ([`melee_gpu::post`]); else the plain blit.
     pub fn draw(
         &self,
         gpu: &Gpu,
@@ -402,6 +458,26 @@ impl Blit {
         h: u32,
     ) {
         let device = &gpu.device;
+        let filters = *FILTERS.lock().unwrap();
+        if let Some(frame) = frame
+            && !filters.is_off()
+        {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut post = self.post.lock().unwrap();
+            let post = post.get_or_insert_with(|| melee_gpu::post::Post::new(device, self.format));
+            post.encode(
+                device,
+                &gpu.queue,
+                &mut encoder,
+                frame,
+                view,
+                picture(w, h),
+                filters,
+                gpu.timer.as_ref(),
+            );
+            gpu.queue.submit([encoder.finish()]);
+            return;
+        }
         let group = frame.map(|frame| {
             let fview = frame.create_view(&Default::default());
             device.create_bind_group(&wgpu::BindGroupDescriptor {
