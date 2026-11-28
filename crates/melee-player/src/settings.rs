@@ -12,6 +12,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::channel::Channel;
+use crate::restore::Pending;
 use melee_data::disc::{Disc, DiscError, GAME_ID, REVISION};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
@@ -82,7 +83,22 @@ pub fn why(e: &DiscError) -> String {
             _ => format!("it isn't Super Smash Bros. Melee (its game ID is {game_id})."),
         },
         DiscError::Nod(_) => format!("it isn't a disc image melee-hd can read ({e})."),
+        DiscError::NKit => "it's an NKit image, which melee-hd plays once it's restored to a disc \
+                            image: choose it with Change disc\u{2026} to restore it."
+            .to_owned(),
         e => format!("{e}."),
+    }
+}
+
+/// Whether melee-hd can play the disc image at `path` (`file` its name): [`Disc::open`]'s check,
+/// and for an NKit image of Melee its restored disc, with the restore to run first when it hasn't
+/// been, asked first ([`crate::restore`]). Why not, in words for whoever picked it; none when the
+/// player said no to restoring it.
+pub fn playable(path: &Path, file: &str) -> Result<Option<Pending>, Option<String>> {
+    match Disc::open(path) {
+        Ok(_) => Ok(None),
+        Err(DiscError::NKit) => crate::restore::prepare(path, file),
+        Err(e) => Err(Some(why(&e))),
     }
 }
 
@@ -136,18 +152,20 @@ fn welcome(note: &str) -> Welcome {
 }
 
 /// The disc to play when neither `--disc` nor `SSBM_DISC` names one: the one remembered, or
-/// one asked for and then remembered. None when asked and quit instead.
-pub fn disc() -> Option<String> {
+/// one asked for and then remembered, with the restore to run first for an NKit image the
+/// player said yes to restoring ([`playable`]). None when asked and quit instead.
+pub fn disc() -> Option<(String, Option<Pending>)> {
     let saved = read(DISC)
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty());
     let mut note = String::new();
     if let Some(p) = &saved {
-        match Disc::open(p) {
-            Ok(_) => return Some(p.to_string_lossy().into_owned()),
-            Err(e) => {
+        match playable(p, &file_name(p)) {
+            Ok(restore) => return Some((p.to_string_lossy().into_owned(), restore)),
+            Err(None) => {}
+            Err(Some(reason)) => {
                 let reason = if p.exists() {
-                    why(&e)
+                    reason
                 } else {
                     "the file isn't there anymore.".to_owned()
                 };
@@ -183,16 +201,17 @@ pub fn disc() -> Option<String> {
             }
             continue;
         };
-        match Disc::open(&path) {
-            Ok(_) => {
+        match playable(&path, &file_name(&path)) {
+            Ok(restore) => {
                 write(DISC, &path.to_string_lossy());
-                return Some(path.to_string_lossy().into_owned());
+                return Some((path.to_string_lossy().into_owned(), restore));
             }
-            Err(e) => {
+            Err(None) => note.clear(),
+            Err(Some(reason)) => {
                 note = format!(
                     "melee-hd can't play {}:\n{}\n\n",
                     file_name(&path),
-                    capitalized(&why(&e))
+                    capitalized(&reason)
                 )
             }
         }

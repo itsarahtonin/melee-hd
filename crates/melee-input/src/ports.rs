@@ -12,7 +12,7 @@
 //! don't take the adapter's ports from it.
 
 use crate::bindings::Bindings;
-use crate::boxes::BoxKeys;
+use crate::boxes::{BoxKeys, BoxOptions};
 
 /// A controller, as the player knows it from one session to the next.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -106,10 +106,17 @@ impl DeviceId {
         }
     }
 
-    /// Whether the player can set "No deadzone, exact" for it: a gamepad (a box always reads
-    /// so, the adapter's controllers and the keyboard have nothing to set).
+    /// Whether the player can set "No deadzone, exact" for it: a gamepad (a box read as a box
+    /// always reads so, the adapter's controllers and the keyboard have nothing to set). A box
+    /// with its box reading off can too ([`Config::can_be_exact`]).
     pub fn can_be_exact(&self) -> bool {
         matches!(self, DeviceId::Gamepad { .. })
+    }
+
+    /// Whether it's a box melee-hd recognizes, which the player can have read as an ordinary
+    /// gamepad instead ([`Config::set_box_reading`]).
+    pub fn is_box(&self) -> bool {
+        matches!(self, DeviceId::Box { .. })
     }
 
     /// Whether the player can give it a box layout: the keyboard.
@@ -147,6 +154,10 @@ pub struct Config {
     pub exact: Vec<DeviceId>,
     /// The devices (the keyboard) played through a box layout, with its keys.
     pub box_layouts: Vec<(DeviceId, BoxKeys)>,
+    /// The box layouts' Melee options that differ from HayBox's defaults.
+    pub box_options: Vec<(DeviceId, BoxOptions)>,
+    /// The recognized boxes the player has read as ordinary gamepads (box reading off).
+    pub not_boxes: Vec<DeviceId>,
 }
 
 /// A device as the Controllers tab shows it.
@@ -170,13 +181,23 @@ impl Config {
         self.bindings
             .iter()
             .find(|b| b.0 == *d)
-            .map_or_else(|| d.default_bindings(), |b| b.1.clone())
+            .map_or_else(|| self.default_bindings(d), |b| b.1.clone())
+    }
+
+    /// `d`'s bindings when the player set none: its kind's, a gamepad's for a box with its box
+    /// reading off.
+    pub fn default_bindings(&self, d: &DeviceId) -> Bindings {
+        if d.is_box() && !self.reads_box(d) {
+            Bindings::gamepad()
+        } else {
+            d.default_bindings()
+        }
     }
 
     /// Sets `d`'s bindings, kept only where they differ from its default.
     pub fn set_bindings(&mut self, d: &DeviceId, b: Bindings) {
         self.bindings.retain(|x| x.0 != *d);
-        if b != d.default_bindings() {
+        if b != self.default_bindings(d) {
             self.bindings.push((d.clone(), b));
         }
     }
@@ -186,11 +207,54 @@ impl Config {
         self.exact.contains(d)
     }
 
+    /// Whether the player can set "No deadzone, exact" for `d`: a gamepad, or a box read as
+    /// one.
+    pub fn can_be_exact(&self, d: &DeviceId) -> bool {
+        d.can_be_exact() || (d.is_box() && !self.reads_box(d))
+    }
+
     /// Sets "No deadzone, exact" for `d`, if it can take it.
     pub fn set_exact(&mut self, d: &DeviceId, on: bool) {
         self.exact.retain(|x| x != d);
-        if on && d.can_be_exact() {
+        if on && self.can_be_exact(d) {
             self.exact.push(d.clone());
+        }
+    }
+
+    /// Whether `d` is a recognized box read as one (its report decoded exactly), not turned off.
+    pub fn reads_box(&self, d: &DeviceId) -> bool {
+        d.is_box() && !self.not_boxes.contains(d)
+    }
+
+    /// Turns box `d`'s box reading on or off. Off, it reads as an ordinary gamepad through a
+    /// gamepad's bindings. Either way its bindings go back to the new reading's default and
+    /// "No deadzone, exact" off: the two readings' inputs aren't each other's, so bindings set
+    /// for one would read nothing on the other.
+    pub fn set_box_reading(&mut self, d: &DeviceId, on: bool) {
+        if !d.is_box() || on == self.reads_box(d) {
+            return;
+        }
+        self.not_boxes.retain(|x| x != d);
+        if !on {
+            self.not_boxes.push(d.clone());
+        }
+        self.bindings.retain(|x| x.0 != *d);
+        self.exact.retain(|x| x != d);
+    }
+
+    /// The Melee options of `d`'s box layout: the player's, else HayBox's defaults.
+    pub fn box_options(&self, d: &DeviceId) -> BoxOptions {
+        (self.box_options.iter())
+            .find(|o| o.0 == *d)
+            .map_or_else(BoxOptions::default, |o| o.1)
+    }
+
+    /// Sets the Melee options of `d`'s box layout, kept only where they differ from HayBox's
+    /// defaults.
+    pub fn set_box_options(&mut self, d: &DeviceId, o: BoxOptions) {
+        self.box_options.retain(|x| x.0 != *d);
+        if o != BoxOptions::default() && d.can_have_box_layout() {
+            self.box_options.push((d.clone(), o));
         }
     }
 
@@ -200,12 +264,15 @@ impl Config {
     }
 
     /// Plays `d` through the box layout `keys`, or through its bindings with none.
+    /// No layout drops its Melee options with its keys.
     pub fn set_box_layout(&mut self, d: &DeviceId, keys: Option<BoxKeys>) {
         self.box_layouts.retain(|b| b.0 != *d);
         if let Some(k) = keys
             && d.can_have_box_layout()
         {
             self.box_layouts.push((d.clone(), k));
+        } else {
+            self.box_options.retain(|o| o.0 != *d);
         }
     }
 
@@ -234,9 +301,11 @@ impl Config {
     }
 
     /// The `settings.txt` lines: `port = DEVICE PORT NAME` for each device placed (PORT 1 to 4
-    /// or `none`), `bindings = DEVICE TARGET=SOURCE…` for each device rebound, `exact = DEVICE`
-    /// for each gamepad set to "No deadzone, exact", `box-layout = DEVICE BUTTON=SOURCE…` for a
-    /// device played through a box layout.
+    /// or `none`), `box-reading = DEVICE off` for each box read as a gamepad, `bindings =
+    /// DEVICE TARGET=SOURCE…` for each device rebound, `exact = DEVICE` for each gamepad set to
+    /// "No deadzone, exact", `box-layout = DEVICE BUTTON=SOURCE…` for a device played through a
+    /// box layout and `box-options = DEVICE OPTION=VALUE…` for its Melee options. A box's
+    /// reading comes before its bindings and "exact", which depend on it.
     pub fn save(&self) -> String {
         let mut out = String::new();
         for c in &self.ports {
@@ -244,6 +313,9 @@ impl Config {
                 .port
                 .map_or_else(|| "none".to_owned(), |p| (p + 1).to_string());
             out += &format!("port = {} {port} {}\n", c.device.key(), c.name);
+        }
+        for d in &self.not_boxes {
+            out += &format!("box-reading = {} off\n", d.key());
         }
         for (d, b) in &self.bindings {
             out += &format!("bindings = {} {}\n", d.key(), b.save());
@@ -253,6 +325,9 @@ impl Config {
         }
         for (d, k) in &self.box_layouts {
             out += &format!("box-layout = {} {}\n", d.key(), k.save());
+        }
+        for (d, o) in &self.box_options {
+            out += &format!("box-options = {} {}\n", d.key(), o.save());
         }
         out
     }
@@ -283,7 +358,7 @@ impl Config {
             "bindings" => {
                 let (d, rest) = value.split_once(' ').unwrap_or((value, ""));
                 if let Some(d) = DeviceId::parse(d)
-                    && let Some(b) = d.default_bindings().restore(rest)
+                    && let Some(b) = self.default_bindings(&d).restore(rest)
                 {
                     self.set_bindings(&d, b);
                 }
@@ -301,6 +376,28 @@ impl Config {
                     && let Some(k) = BoxKeys::restore(rest)
                 {
                     self.set_box_layout(&d, Some(k));
+                }
+                true
+            }
+            "box-reading" => {
+                if let Some((d, on)) = value.split_once(' ')
+                    && let Some(d) = DeviceId::parse(d)
+                    && d.is_box()
+                {
+                    // As read, without `set_box_reading`'s reset: the bindings follow.
+                    self.not_boxes.retain(|x| *x != d);
+                    if on.trim() == "off" {
+                        self.not_boxes.push(d);
+                    }
+                }
+                true
+            }
+            "box-options" => {
+                let (d, rest) = value.split_once(' ').unwrap_or((value, ""));
+                if let Some(d) = DeviceId::parse(d)
+                    && let Some(o) = BoxOptions::restore(rest)
+                {
+                    self.set_box_options(&d, o);
                 }
                 true
             }
@@ -665,5 +762,100 @@ mod tests {
             assert_eq!(DeviceId::parse(bad), None, "{bad}");
         }
         assert!(!back.restore_line("volume", "50"));
+    }
+
+    /// A box's box reading switched off and the keyboard's box layout options: kept in the
+    /// settings and read back, the bindings and "exact" following the reading.
+    #[test]
+    fn box_reading_and_options_round_trip() {
+        use crate::boxes::BoxOptions;
+        use melee_phob::haybox::SocdType;
+        let pico = DeviceId::Box {
+            vendor: 0x2e8a,
+            product: 0x000a,
+            nth: 0,
+        };
+        let xinput = DeviceId::Box {
+            vendor: 0x0738,
+            product: 0x4726,
+            nth: 1,
+        };
+        let mut c = Config::default();
+        assert!(c.reads_box(&pico) && !c.reads_box(&DeviceId::Keyboard));
+        // Read as a box: a GameCube controller's bindings, no "exact".
+        let mut gc = Bindings::gamecube();
+        gc.set(crate::Target::A, Some(crate::Source::Gc(crate::Target::B)));
+        c.set_bindings(&pico, gc.clone());
+        c.set_exact(&pico, true);
+        assert!(c.exact.is_empty());
+        // Off: a gamepad's bindings, the GameCube ones dropped, "exact" allowed.
+        c.set_box_reading(&pico, false);
+        assert!(!c.reads_box(&pico) && c.bindings.is_empty());
+        assert_eq!(c.bindings(&pico), Bindings::gamepad());
+        c.set_bindings(&pico, Bindings::gamepad());
+        assert!(c.bindings.is_empty(), "a gamepad's default isn't kept");
+        let mut gp = Bindings::gamepad();
+        gp.set(
+            crate::Target::Z,
+            Some(crate::Source::Button(gilrs::Button::LeftTrigger)),
+        );
+        c.set_bindings(&pico, gp.clone());
+        c.set_exact(&pico, true);
+        assert!(c.is_exact(&pico));
+        // Turning it off again changes nothing.
+        c.set_box_reading(&pico, false);
+        assert_eq!(c.bindings(&pico), gp);
+        // Only a box takes the switch.
+        c.set_box_reading(&DeviceId::Keyboard, false);
+        c.set_box_reading(&DeviceId::Adapter(0), false);
+        assert_eq!(c.not_boxes, std::slice::from_ref(&pico));
+        // A second box off, then on again: back to a box's reading.
+        c.set_box_reading(&xinput, false);
+        c.set_exact(&xinput, true);
+        c.set_box_reading(&xinput, true);
+        assert!(c.reads_box(&xinput) && !c.is_exact(&xinput));
+        assert_eq!(c.bindings(&xinput), Bindings::gamecube());
+        // The keyboard's box layout options, kept only where they differ from HayBox's.
+        let k = DeviceId::Keyboard;
+        c.set_box_layout(&k, Some(crate::boxes::BoxKeys::default()));
+        c.set_box_options(&k, BoxOptions::default());
+        assert!(c.box_options.is_empty());
+        let mut o = BoxOptions::default();
+        o.melee.crouch_walk_os = true;
+        o.melee.disable_ledgedash_socd_override = true;
+        o.melee.custom_airdodge = Some((48, 36));
+        o.socd = SocdType::SecondInputPriority;
+        c.set_box_options(&k, o);
+        c.set_box_options(&pico, o);
+        assert_eq!(c.box_options, [(k.clone(), o)]);
+        assert_eq!(c.box_options(&k), o);
+        assert_eq!(c.box_options(&pico), BoxOptions::default());
+        let text = c.save();
+        assert!(
+            text.find("box-reading").unwrap() < text.find("bindings").unwrap(),
+            "{text}"
+        );
+        let mut back = Config::default();
+        for line in text.lines() {
+            let (key, v) = line.split_once(" = ").unwrap();
+            assert!(back.restore_line(key, v), "{line}");
+        }
+        assert_eq!(back, c);
+        assert!(!back.reads_box(&pico) && back.is_exact(&pico));
+        assert_eq!(back.bindings(&pico), gp);
+        // No layout: its options go with its keys.
+        back.set_box_layout(&k, None);
+        assert!(back.box_options.is_empty());
+        // Lines that can't be read are passed over.
+        let mut bad = Config::default();
+        for v in [
+            "keyboard off",
+            "box:2e8a:000a:0",
+            "gamepad:00000000000000000000000000000000:0 off",
+        ] {
+            assert!(bad.restore_line("box-reading", v));
+        }
+        assert!(bad.restore_line("box-options", "keyboard socd=sideways"));
+        assert_eq!(bad, Config::default());
     }
 }

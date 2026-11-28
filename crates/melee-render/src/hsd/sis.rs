@@ -77,6 +77,14 @@ impl Ctx<'_> {
             GX_TEVPREV,
         );
         let z = d.z;
+        // No screen shake: the players' names where the still camera would have placed them
+        // (`crate::cosmetic::name_shifts`).
+        let shifts = self
+            .hsd
+            .tags_camera
+            .then(|| crate::cosmetic::name_shifts(game, self.data, &self.hsd.pass_cameras))
+            .filter(|s| s.iter().any(Option::is_some));
+        let gx = &mut *self.gx;
         if let Some(([l, t, r, b], c)) = d.background {
             gx.set_tev_alpha_in(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_A0);
             gx.set_tev_color(GX_TEVREG0, color(c));
@@ -110,7 +118,14 @@ impl Ctx<'_> {
             gx.init_tex_obj(&mut tex, image, 32, 32, GX_TF_I4, GX_CLAMP, GX_CLAMP, 0);
             gx.load_tex_obj(&tex, GX_TEXMAP0);
             gx.set_tev_color(GX_TEVREG0, color(g.color));
-            let [l, t, r, b] = g.rect;
+            let [l, t, r, b] = match &shifts {
+                Some(s) => {
+                    let [dx, dy] = crate::cosmetic::name_shift(s, g.rect);
+                    let [l, t, r, b] = g.rect;
+                    [l + dx, t + dy, r + dx, b + dy]
+                }
+                None => g.rect,
+            };
             let [ul, ut, ur, ub] = g.uv;
             gx.begin(GX_QUADS, GX_VTXFMT0, 4);
             for (x, y, s, tt) in [

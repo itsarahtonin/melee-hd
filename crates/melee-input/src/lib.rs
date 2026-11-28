@@ -22,7 +22,9 @@
 //! controllers ([`boxes`]) did so: a box recognized by its USB ids is a [`DeviceId::Box`],
 //! read without gilrs's filters and decoded to its GameCube report, which a GameCube
 //! controller's bindings read; a gamepad can be set to "No deadzone, exact"; and the keyboard
-//! can play through a box layout (HayBox's Melee mode) in place of its bindings.
+//! can play through a box layout (HayBox's Melee mode, with its Melee options) in place of its
+//! bindings. A recognized box can have its box reading turned off, to read as an ordinary
+//! gamepad through a gamepad's bindings ([`Config::set_box_reading`]).
 
 pub mod adapter;
 pub mod bindings;
@@ -103,6 +105,29 @@ struct Pad {
     id: gilrs::GamepadId,
     device: DeviceId,
     model: Option<&'static boxes::Model>,
+    /// Its name in the Controllers tab read as a gamepad (gilrs's), and as the box it is.
+    names: (String, Option<String>),
+}
+
+/// How a connected gamepad is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    /// As the box it is: its report decoded exactly, through a GameCube controller's bindings.
+    Box(boxes::Report),
+    /// Through a gamepad's bindings, gilrs's filters skipped if it's set to "No deadzone,
+    /// exact".
+    Pad { exact: bool },
+}
+
+/// How gamepad `device`, the box `model` if melee-hd recognizes one, is read under `config`: a
+/// recognized box as itself unless the player turned its box reading off.
+fn how(config: &Config, device: &DeviceId, model: Option<&boxes::Model>) -> How {
+    match model {
+        Some(m) if config.reads_box(device) => How::Box(m.report),
+        _ => How::Pad {
+            exact: config.is_exact(device),
+        },
+    }
 }
 
 /// Every controller the player reads, each playing its port ([`ports`]).
@@ -172,9 +197,11 @@ impl Inputs {
 
     /// The player's ports and bindings, from the next read.
     pub fn set_config(&mut self, config: Config) {
-        // A box layout changed starts its Melee mode afresh.
-        self.box_modes
-            .retain(|m| config.box_layout(&m.0) == self.config.box_layout(&m.0));
+        // A box layout or its options changed starts its Melee mode afresh.
+        self.box_modes.retain(|m| {
+            config.box_layout(&m.0) == self.config.box_layout(&m.0)
+                && config.box_options(&m.0) == self.config.box_options(&m.0)
+        });
         self.config = config;
     }
 
@@ -228,12 +255,15 @@ impl Inputs {
         newest
     }
 
-    /// Whether gilrs's gamepad `id` reads exact: a box, or set to "No deadzone, exact".
+    /// Whether gilrs's gamepad `id` reads exact: a box read as one, or set to "No deadzone,
+    /// exact".
     fn exact(&self, id: gilrs::GamepadId) -> bool {
-        self.pads
-            .iter()
-            .find(|p| p.id == id)
-            .is_some_and(|p| p.model.is_some() || self.config.is_exact(&p.device))
+        self.pads.iter().find(|p| p.id == id).is_some_and(|p| {
+            match how(&self.config, &p.device, p.model) {
+                How::Box(_) => true,
+                How::Pad { exact } => exact,
+            }
+        })
     }
 
     /// Takes in the gamepads connected now: a new one gets its identity (a box by its USB ids,
@@ -266,16 +296,16 @@ impl Inputs {
                 let nth = (0..)
                     .find(|&n| !self.pads.iter().any(|p| p.device == device(n)))
                     .unwrap_or(0);
-                let base = model.map_or_else(|| gp.name().to_owned(), |m| m.name.to_owned());
-                let name = match nth {
-                    0 => base,
+                let name = |base: &str| match nth {
+                    0 => base.to_owned(),
                     n => format!("{base} ({})", n + 1),
                 };
-                remember(&mut self.names, &device(nth), &name);
+                let names = (name(gp.name()), model.map(|m| name(m.name)));
                 self.pads.push(Pad {
                     id,
                     device: device(nth),
                     model,
+                    names,
                 });
             }
         }
@@ -297,7 +327,15 @@ impl Inputs {
                 present.push(d);
             }
         }
-        present.extend(self.pads.iter().map(|p| p.device.clone()));
+        for p in &self.pads {
+            // Named as the box it is while it's read as one.
+            let name = match (&p.names, self.config.reads_box(&p.device)) {
+                ((_, Some(b)), true) => b,
+                ((g, _), _) => g,
+            };
+            remember(&mut self.names, &p.device, name);
+            present.push(p.device.clone());
+        }
         remember(&mut self.names, &DeviceId::Keyboard, ports::KEYBOARD);
         present.push(DeviceId::Keyboard);
         present
@@ -312,11 +350,13 @@ impl Inputs {
             || self.started.elapsed() >= ports::SETTLE
     }
 
-    /// `d`'s bindings: the player's, else its kind's default.
+    /// `d`'s bindings: the player's, else its kind's default (a gamepad's for a box with its
+    /// box reading off, as `Config::default_bindings`).
     fn bindings(&self, d: &DeviceId) -> &Bindings {
         match self.config.bindings.iter().find(|b| b.0 == *d) {
             Some(b) => &b.1,
             None => match d {
+                DeviceId::Box { .. } if !self.config.reads_box(d) => &self.defaults[1],
                 DeviceId::Adapter(_) | DeviceId::Box { .. } => &self.defaults[0],
                 DeviceId::Gamepad { .. } => &self.defaults[1],
                 DeviceId::Keyboard => &self.defaults[2],
@@ -324,12 +364,21 @@ impl Inputs {
         }
     }
 
-    /// The GameCube report box `d` sends now, as a `PADStatus` ([`boxes`]).
+    /// The connected gamepad (or box) `d` and how it's read now.
+    fn pad(&self, d: &DeviceId) -> Option<(&Pad, How)> {
+        let pad = self.pads.iter().find(|p| p.device == *d)?;
+        Some((pad, how(&self.config, d, pad.model)))
+    }
+
+    /// The GameCube report box `d` sends now, as a `PADStatus` ([`boxes`]), while it's read as
+    /// a box.
     fn box_report(&self, d: &DeviceId) -> Option<PadStatus> {
         let g = self.gilrs.as_ref()?;
-        let pad = self.pads.iter().find(|p| p.device == *d)?;
+        let (pad, How::Box(report)) = self.pad(d)? else {
+            return None;
+        };
         let gp = g.gamepad(pad.id);
-        Some(match pad.model?.report {
+        Some(match report {
             boxes::Report::HayBoxDInput => {
                 boxes::hid(boxes::PLATFORM, boxes::gilrs_values(&gp)).haybox_status()
             }
@@ -350,10 +399,12 @@ impl Inputs {
         };
         match d {
             DeviceId::Adapter(n) => Some(report(gc[*n as usize]?)),
-            DeviceId::Box { .. } => Some(report(self.box_report(d)?)),
-            DeviceId::Gamepad { .. } => {
+            DeviceId::Box { .. } | DeviceId::Gamepad { .. } => {
                 let g = self.gilrs.as_ref()?;
-                let pad = self.pads.iter().find(|p| p.device == *d)?;
+                let (pad, how) = self.pad(d)?;
+                let How::Pad { exact } = how else {
+                    return Some(report(self.box_report(d)?));
+                };
                 let taps: Vec<_> = (self.taps.iter())
                     .filter(|t| t.0 == pad.id)
                     .map(|t| t.1)
@@ -361,7 +412,7 @@ impl Inputs {
                 Some(b.pad(&bindings::GamepadReader {
                     state: &g.gamepad(pad.id),
                     taps: &taps,
-                    exact: self.config.is_exact(d),
+                    exact,
                 }))
             }
             DeviceId::Keyboard => match self.config.box_layout(d) {
@@ -370,7 +421,8 @@ impl Inputs {
                     let mode = match self.box_modes.iter().position(|m| m.0 == *d) {
                         Some(i) => &mut self.box_modes[i].1,
                         None => {
-                            self.box_modes.push((d.clone(), Default::default()));
+                            let mode = self.config.box_options(d).mode();
+                            self.box_modes.push((d.clone(), mode));
                             &mut self.box_modes.last_mut().expect("just pushed").1
                         }
                     };
@@ -495,20 +547,17 @@ impl Inputs {
                     gc_held(p, &mut out);
                 }
             }
-            DeviceId::Box { .. } => {
+            DeviceId::Box { .. } | DeviceId::Gamepad { .. } => {
                 self.pump();
-                if let Some(p) = self.box_report(device) {
-                    gc_held(p, &mut out);
-                }
-            }
-            DeviceId::Gamepad { .. } => {
-                self.pump();
-                let (Some(g), Some(pad)) = (
-                    self.gilrs.as_ref(),
-                    self.pads.iter().find(|p| p.device == *device),
-                ) else {
+                let (Some(g), Some((pad, how))) = (self.gilrs.as_ref(), self.pad(device)) else {
                     return out;
                 };
+                if let How::Box(_) = how {
+                    if let Some(p) = self.box_report(device) {
+                        gc_held(p, &mut out);
+                    }
+                    return out;
+                }
                 let gp = g.gamepad(pad.id);
                 for b in bindings::BUTTONS {
                     if gp.is_pressed(b) || self.taps.contains(&(pad.id, b)) {
@@ -852,6 +901,130 @@ mod tests {
         inputs.key("ArrowLeft", true);
         let p = inputs.read()[0];
         assert_eq!((p.stick_x, p.stick_y), (-127, 0));
+    }
+
+    /// The box layout's Melee options reach the keyboard's reads: the crouch-walk option
+    /// select's down-forward, the ledgedash override off, a custom air dodge, the SOCD
+    /// resolution; and changed options start the Melee mode afresh.
+    #[test]
+    fn inputs_read_the_box_layouts_options() {
+        use melee_phob::haybox::SocdType;
+        let mut inputs = keyboard_only();
+        let mut config = Config::default();
+        config.set_box_layout(&DeviceId::Keyboard, Some(boxes::BoxKeys::default()));
+        inputs.set_config(config.clone());
+        // F (right) and D (down): 7000 7000 by default.
+        inputs.key("KeyF", true);
+        inputs.key("KeyD", true);
+        let p = inputs.read()[0];
+        assert_eq!((p.stick_x, p.stick_y), (56, -56));
+        let mut o = boxes::BoxOptions::default();
+        o.melee.crouch_walk_os = true;
+        config.set_box_options(&DeviceId::Keyboard, o);
+        inputs.set_config(config.clone());
+        let p = inputs.read()[0];
+        assert_eq!((p.stick_x, p.stick_y), (56, -55), "7000 6875");
+        // V (Mod X) and A (L): the air dodge, B0XX's 6375 3750, then the custom one.
+        inputs.key("KeyV", true);
+        inputs.key("KeyA", true);
+        let p = inputs.read()[0];
+        assert_eq!((p.stick_x, p.stick_y), (51, -30));
+        o.melee.custom_airdodge = Some((60, 20));
+        config.set_box_options(&DeviceId::Keyboard, o);
+        inputs.set_config(config.clone());
+        let p = inputs.read()[0];
+        assert_eq!((p.stick_x, p.stick_y), (60, -20));
+        for k in ["KeyF", "KeyD", "KeyV", "KeyA"] {
+            inputs.key(k, false);
+        }
+        inputs.read();
+        // S (left), then F (right) with V (Mod X): the override gives 1.0; off, Mod X's 53.
+        let ledgedash = |inputs: &mut Inputs| {
+            inputs.key("KeyV", true);
+            inputs.key("KeyS", true);
+            inputs.read();
+            inputs.key("KeyF", true);
+            let x = inputs.read()[0].stick_x;
+            for k in ["KeyV", "KeyS", "KeyF"] {
+                inputs.key(k, false);
+            }
+            inputs.read();
+            x
+        };
+        assert_eq!(ledgedash(&mut inputs), 80);
+        o.melee.disable_ledgedash_socd_override = true;
+        config.set_box_options(&DeviceId::Keyboard, o);
+        inputs.set_config(config.clone());
+        assert_eq!(ledgedash(&mut inputs), 53);
+        // Neutral: left and right give neither.
+        o.socd = SocdType::Neutral;
+        config.set_box_options(&DeviceId::Keyboard, o);
+        inputs.set_config(config.clone());
+        assert_eq!(ledgedash(&mut inputs), 0);
+        // The mode's SOCD memory starts afresh with changed options: right held over left
+        // reads as right (second input priority), the same options again keep the memory.
+        o.socd = SocdType::SecondInputPriorityNoReactivation;
+        config.set_box_options(&DeviceId::Keyboard, o);
+        inputs.set_config(config.clone());
+        inputs.key("KeyS", true);
+        inputs.read();
+        inputs.key("KeyF", true);
+        assert_eq!(inputs.read()[0].stick_x, 80);
+        inputs.key("KeyF", false);
+        assert_eq!(inputs.read()[0].stick_x, 0, "no reactivation");
+        inputs.set_config(config.clone());
+        assert_eq!(
+            inputs.read()[0].stick_x,
+            0,
+            "the same options keep the memory"
+        );
+        o.melee.crouch_walk_os = false;
+        config.set_box_options(&DeviceId::Keyboard, o);
+        inputs.set_config(config);
+        assert_eq!(
+            inputs.read()[0].stick_x,
+            -80,
+            "changed options start afresh"
+        );
+    }
+
+    /// A recognized box is read as one until its box reading is turned off: then as a gamepad,
+    /// through a gamepad's bindings, with gilrs's filters unless it's set to "No deadzone,
+    /// exact"; any other gamepad is never read as a box.
+    #[test]
+    fn the_box_reading_switch_decides_how_a_box_reads() {
+        let model = boxes::model(0x0738, 0x4726).unwrap();
+        let d = DeviceId::Box {
+            vendor: 0x0738,
+            product: 0x4726,
+            nth: 0,
+        };
+        let pad = DeviceId::Gamepad {
+            uuid: [7; 16],
+            nth: 0,
+        };
+        let mut config = Config::default();
+        assert_eq!(
+            how(&config, &d, Some(model)),
+            How::Box(boxes::Report::HayBoxXInput)
+        );
+        assert_eq!(how(&config, &pad, None), How::Pad { exact: false });
+        config.set_box_reading(&d, false);
+        assert_eq!(how(&config, &d, Some(model)), How::Pad { exact: false });
+        config.set_exact(&d, true);
+        assert_eq!(how(&config, &d, Some(model)), How::Pad { exact: true });
+        config.set_box_reading(&d, true);
+        assert_eq!(
+            how(&config, &d, Some(model)),
+            How::Box(boxes::Report::HayBoxXInput)
+        );
+        // The bindings it reads through, by `Inputs::bindings`.
+        let mut inputs = keyboard_only();
+        assert_eq!(*inputs.bindings(&d), Bindings::gamecube());
+        config.set_box_reading(&d, false);
+        inputs.set_config(config.clone());
+        assert_eq!(*inputs.bindings(&d), Bindings::gamepad());
+        assert_eq!(config.bindings(&d), Bindings::gamepad());
     }
 
     /// Rumble follows the port: a controller in the adapter's second port playing port 4

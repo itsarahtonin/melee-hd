@@ -422,11 +422,10 @@ fn seeks_reach_the_straight_runs_state_and_mix() {
 fn frames_after_a_seek_are_the_straight_runs() {
     crate::on_game_stack(|| {
         let Some(disc) = disc() else { return };
-        let Some((instance, adapter)) = melee_gpu::testing::instance_and_adapter() else {
+        let Some(gpu) = crate::present::Gpu::for_tests() else {
             eprintln!("skipped: no hardware GPU");
             return;
         };
-        let gpu = crate::present::Gpu::with_adapter(instance, adapter);
         let full = std::env::var_os("SEEK_TEST_FULL").is_some();
         let within = if full { u64::MAX } else { FRAME_TICKS };
         for path in &replays() {
