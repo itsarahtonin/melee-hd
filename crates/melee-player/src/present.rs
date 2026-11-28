@@ -4,8 +4,8 @@
 //! deep, presenting each frame as soon as it's drawn, in the mode [`Present`] picks: mailbox
 //! by default, where the display has it, else FIFO.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use melee_render::frame::GAME_ASPECT;
@@ -19,6 +19,11 @@ static PRESENT: Mutex<Present> = Mutex::new(Present::Mailbox);
 static ASPECT: Mutex<f32> = Mutex::new(GAME_ASPECT);
 /// Windows let the flicker scan copy their images (`--flicker-scan`).
 static SCANNED: AtomicBool = AtomicBool::new(false);
+/// The present's filters, Supersampling and Sharpening (off: the plain blit).
+static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Filters::OFF);
+/// Texture filtering's samples, which every renderer made here takes as it draws.
+static ANISOTROPY: LazyLock<Arc<AtomicU32>> =
+    LazyLock::new(|| Arc::new(AtomicU32::new(melee_gpu::Anisotropy::OFF.samples())));
 
 /// The largest EFB side the renderer makes (wgpu's default limit on a texture's side).
 const MAX_EFB_SIDE: u32 = 8192;
@@ -179,6 +184,19 @@ pub fn set_aspect(aspect: f32) {
     *ASPECT.lock().unwrap() = aspect;
 }
 
+/// Texture filtering for every renderer from their next draw, and the present's filters from
+/// the next frame. Supersampling's factor multiplies the internal scale ([`supersampling`]).
+pub fn set_filters(anisotropy: melee_gpu::Anisotropy, filters: melee_gpu::post::Filters) {
+    ANISOTROPY.store(anisotropy.samples(), Ordering::Relaxed);
+    *FILTERS.lock().unwrap() = filters;
+}
+
+/// Supersampling's factor per side (1 when off): the EFB is drawn this many times the internal
+/// scale (at most the largest scale), and filtered down at the present.
+pub fn supersampling() -> u32 {
+    FILTERS.lock().unwrap().supersampling.max(1)
+}
+
 /// Windows from now on let the flicker scan copy what they present ([`crate::flicker`]).
 pub fn set_scanned(on: bool) {
     SCANNED.store(on, Ordering::Relaxed);
@@ -302,6 +320,7 @@ impl Gpu {
         r.xfb_readback = false;
         r.set_timer(self.timer.clone());
         r.share_specialized(Some(self.specialized.clone()));
+        r.share_anisotropy(ANISOTROPY.clone());
         r
     }
 
@@ -350,6 +369,9 @@ pub struct Blit {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    format: wgpu::TextureFormat,
+    /// The present's filters' passes, made the first time one is on ([`set_filters`]).
+    post: Mutex<Option<melee_gpu::post::Post>>,
 }
 
 impl Blit {
@@ -419,11 +441,14 @@ impl Blit {
             pipeline,
             layout,
             sampler,
+            format,
+            post: Mutex::new(None),
         }
     }
 
     /// Draws `frame` into `view` (`w` by `h`), letterboxed to the aspect ratio shown; with no
-    /// frame, only the black around it.
+    /// frame, only the black around it. With Supersampling or Sharpening on, through their
+    /// passes ([`melee_gpu::post`]); else the plain blit.
     pub fn draw(
         &self,
         gpu: &Gpu,
@@ -433,6 +458,26 @@ impl Blit {
         h: u32,
     ) {
         let device = &gpu.device;
+        let filters = *FILTERS.lock().unwrap();
+        if let Some(frame) = frame
+            && !filters.is_off()
+        {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut post = self.post.lock().unwrap();
+            let post = post.get_or_insert_with(|| melee_gpu::post::Post::new(device, self.format));
+            post.encode(
+                device,
+                &gpu.queue,
+                &mut encoder,
+                frame,
+                view,
+                picture(w, h),
+                filters,
+                gpu.timer.as_ref(),
+            );
+            gpu.queue.submit([encoder.finish()]);
+            return;
+        }
         let group = frame.map(|frame| {
             let fview = frame.create_view(&Default::default());
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -503,6 +548,14 @@ pub struct Shown {
     modes: Vec<wgpu::PresentMode>,
     /// The flicker scan can copy its images (else it draws the frame again).
     copyable: bool,
+    /// When presented frames reached the screen, where the system says
+    /// ([`crate::feedback`]), the presents numbered from 1, the frames shown that a present
+    /// polled before the caller asked, and the refresh period when the display is known to be
+    /// fixed.
+    feedback: crate::feedback::Feedback,
+    presents: u64,
+    displayed: Vec<crate::feedback::Displayed>,
+    fixed_period: Option<Duration>,
 }
 
 /// The window's icon (icon/window.rgba, 64 by 64 RGBA pixels, which icon/make.py draws).
@@ -560,6 +613,7 @@ impl Shown {
             config.height,
             describe(&gpu.adapter)
         );
+        let feedback = crate::feedback::Feedback::new(&gpu.adapter, &surface, &window);
         Shown {
             window,
             surface,
@@ -568,7 +622,43 @@ impl Shown {
             fullscreen,
             modes: caps.present_modes,
             copyable,
+            feedback,
+            presents: 0,
+            displayed: Vec::new(),
+            fixed_period: None,
         }
+    }
+
+    /// The window's presentation feedback.
+    pub fn feedback(&self) -> &crate::feedback::Feedback {
+        &self.feedback
+    }
+
+    /// The display's refresh period while it's known to be fixed, else None: a frame's time can
+    /// then be worked back from a later refresh's.
+    pub fn set_fixed_period(&mut self, period: Option<Duration>) {
+        self.fixed_period = period;
+    }
+
+    /// The presents that reached the screen since the last call, with when.
+    pub fn displayed(&mut self) -> Vec<crate::feedback::Displayed> {
+        self.poll_displayed();
+        std::mem::take(&mut self.displayed)
+    }
+
+    fn poll_displayed(&mut self) {
+        let got = self.feedback.poll(&self.surface, self.fixed_period);
+        self.displayed.extend(got);
+    }
+
+    /// Presents `out`, telling the feedback: the present's number.
+    fn queue_present(&mut self, gpu: &Gpu, out: wgpu::SurfaceTexture) -> u64 {
+        self.presents += 1;
+        self.feedback.presenting(self.presents);
+        self.window.pre_present_notify();
+        gpu.queue.present(out);
+        self.feedback.presented(&self.surface, self.presents);
+        self.presents
     }
 
     /// Presents as `present` asks from the next frame on.
@@ -623,8 +713,7 @@ impl Shown {
         };
         let view = out.texture.create_view(&Default::default());
         draw(&view, self.config.width, self.config.height);
-        self.window.pre_present_notify();
-        gpu.queue.present(out);
+        self.queue_present(gpu, out);
     }
 
     /// The swap chain's present mode.
@@ -642,6 +731,8 @@ impl Shown {
         over: impl FnOnce(&wgpu::TextureView, u32, u32),
     ) -> Option<Presented> {
         let texture = frame.texture.as_ref()?;
+        // The statistics name only the latest frame shown: read them each frame.
+        self.poll_displayed();
         let asked = Instant::now();
         let out = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
@@ -668,24 +759,26 @@ impl Shown {
         gpu.end_frame();
         // Done when the GPU has finished everything the frame submitted.
         let submission = gpu.queue.submit(std::iter::empty());
-        self.window.pre_present_notify();
-        gpu.queue.present(out);
+        let number = self.queue_present(gpu, out);
         Some(Presented {
             acquire,
             acquired,
             presented: Instant::now(),
             submission,
+            number,
         })
     }
 }
 
 /// A frame shown: how long the swap chain's next image took to come, when it came, when the
-/// present call returned, and the submission the GPU finishes the frame with.
+/// present call returned, the submission the GPU finishes the frame with, and the window's
+/// number for the present, which the feedback names it by ([`Shown::displayed`]).
 pub struct Presented {
     pub acquire: Duration,
     pub acquired: Instant,
     pub presented: Instant,
     pub submission: wgpu::SubmissionIndex,
+    pub number: u64,
 }
 
 /// When the GPU finishes frames: a thread waits for each frame's last submission and notes the
