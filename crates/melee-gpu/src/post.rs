@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 
-use crate::gpu_time::{self, GpuTimer, Stage};
+use crate::gpu_time::{self, GpuTimer, PassTime, Stage};
 use crate::preset::{self, Preset};
 
 /// The screen filter, the present's last pass.
@@ -281,7 +281,7 @@ impl Post {
 
     /// Encodes `frame` drawn into `view` (`w` by `h`, cleared to black around it) at `rect`
     /// (left, top, width and height) through `filters`, each pass timed as the present's (a
-    /// preset's own passes untimed).
+    /// preset's passes as one, with its copy into place).
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -336,7 +336,14 @@ impl Post {
             (&self.down, frame_group)
         };
         let time = pass_time();
-        pass_into(encoder, view, Some(rect), pipeline, &source, &time);
+        pass_into(
+            encoder,
+            view,
+            Some(rect),
+            pipeline,
+            &source,
+            gpu_time::writes(&time),
+        );
     }
 
     /// The screen filter's passes: whether they drew (not while a preset loads, or after one
@@ -394,20 +401,32 @@ impl Post {
             let (w, h) = (vw.round().max(1.0) as u32, vh.round().max(1.0) as u32);
             let out = mid_texture(&mut self.screen_mids[2], device, (w, h));
             let out_view = out.create_view(&Default::default());
+            // The preset's passes are timed with the copy into place as one: the time starts
+            // in a pass that clears its picture (which its last pass clears again).
+            let time = pass_time();
+            clear_pass(
+                encoder,
+                &out_view,
+                time.as_ref().map(PassTime::begin_writes),
+            );
             if !self
                 .preset
                 .draw(encoder, &source, &out_view, MID_FORMAT, w, h)
             {
+                clear_pass(encoder, &out_view, time.as_ref().map(PassTime::end_writes));
                 return false;
             }
             self.set_params(queue, 2, [1.0; 2], [x, y], [w as f32, h as f32], 0.0);
             let group = self.bind_group(device, &out, &self.params[2]);
             let rect = [x, y, w as f32, h as f32];
-            pass_into(encoder, view, Some(rect), &self.copy, &group, &pass_time());
+            let end = time.as_ref().map(PassTime::end_writes);
+            pass_into(encoder, view, Some(rect), &self.copy, &group, end);
         } else {
             self.set_params(queue, 2, [1.0; 2], [x, y], [vw, vh], 0.0);
             let group = self.bind_group(device, &source, &self.params[2]);
-            pass_into(encoder, view, Some(rect), &self.crt, &group, &pass_time());
+            let time = pass_time();
+            let writes = gpu_time::writes(&time);
+            pass_into(encoder, view, Some(rect), &self.crt, &group, writes);
         }
         true
     }
@@ -507,7 +526,14 @@ fn pass(
     time: &Option<gpu_time::PassTime>,
 ) {
     let view = target.create_view(&Default::default());
-    pass_into(encoder, &view, rect, pipeline, group, time);
+    pass_into(
+        encoder,
+        &view,
+        rect,
+        pipeline,
+        group,
+        gpu_time::writes(time),
+    );
 }
 
 /// A pass drawing `pipeline` into `view` at `rect` (all of it with none), cleared to black
@@ -518,7 +544,7 @@ fn pass_into(
     rect: Option<[f32; 4]>,
     pipeline: &wgpu::RenderPipeline,
     group: &wgpu::BindGroup,
-    time: &Option<gpu_time::PassTime>,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(if rect.is_some() {
@@ -535,7 +561,7 @@ fn pass_into(
                 store: wgpu::StoreOp::Store,
             },
         })],
-        timestamp_writes: gpu_time::writes(time),
+        timestamp_writes,
         ..Default::default()
     });
     if let Some([x, y, w, h]) = rect {
@@ -544,6 +570,28 @@ fn pass_into(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
     pass.draw(0..3, 0..1);
+}
+
+/// A pass that only clears `view` to black, writing `timestamp_writes`.
+fn clear_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+) {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("preset"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        timestamp_writes,
+        ..Default::default()
+    });
 }
 
 /// An RGBA8 texture's pixels, read back.
