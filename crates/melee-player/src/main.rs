@@ -67,6 +67,9 @@
 // No console window for the release build on Windows (`console` attaches to a terminal's).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ahead;
+#[cfg(test)]
+mod ahead_tests;
 mod bench_frames;
 mod capture;
 mod channel;
@@ -1491,6 +1494,13 @@ enum Restored {
 /// What the meter says while Melee powers on, when that's slow.
 const STARTING: &str = "Starting Melee\u{2026}";
 
+/// A replay's or a command-line match's session, held while its renderer waits for the saved
+/// lists and its first frames are drawn ahead ([`ahead`]), the window showing the meter.
+struct First {
+    ahead: ahead::Ahead,
+    session: Session,
+}
+
 struct App {
     /// The console (or a command line's match) playing; none while it powers on.
     session: Option<Session>,
@@ -1504,6 +1514,12 @@ struct App {
     /// The renderer for the console that power-on makes, made as it starts so its pipelines are
     /// made during the boot rather than at the first frames, with its scale, samples and aspect.
     next_renderer: Option<(melee_gpu::Renderer, (u32, u32, present::Aspect))>,
+    /// A command line's match waiting for its first frames' pipelines ([`First`]).
+    first: Option<First>,
+    /// A replay drawn ahead while it plays, for its pipelines ([`ahead`]).
+    ahead: Option<ahead::Ahead>,
+    /// The meter's egui in the window where there's no settings panel (a command line's match).
+    meter: Option<ui::Window>,
     /// An NKit image restoring, nothing else starting meanwhile.
     restoring: Option<Restoring>,
     /// When a wait's meter was last drawn.
@@ -3177,6 +3193,9 @@ impl App {
         if let Some(r) = &self.restoring {
             return r.wait.view(now);
         }
+        if let Some(f) = &self.first {
+            return f.ahead.view(now);
+        }
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
         (self.booting.is_some() && !paneled && progress::shown(self.boot_started, now)).then(|| {
             progress::View {
@@ -3290,6 +3309,8 @@ impl ApplicationHandler for App {
             };
             if let Some(f) = &mut self.front {
                 f.window = Some(ui::Window::new(&self.gpu, &shown));
+            } else if self.first.is_some() {
+                self.meter = Some(ui::Window::new(&self.gpu, &shown));
             }
             progress::mark("the window shown");
             self.shown = Some(shown);
@@ -3370,6 +3391,9 @@ impl ApplicationHandler for App {
         {
             w.event(shown, &event);
         }
+        if let (Some(w), Some(shown)) = (&mut self.meter, &self.shown) {
+            w.event(shown, &event);
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.quit = true;
@@ -3390,6 +3414,10 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested if paneled => self.redraw_panel(event_loop),
             WindowEvent::RedrawRequested if self.session.is_none() => {
                 let wait = self.meter(Instant::now());
+                if let (Some(w), Some(shown)) = (&mut self.meter, &mut self.shown) {
+                    w.set_wait(wait.clone());
+                    w.black(&self.gpu, shown);
+                }
                 if let (
                     Some(Front {
                         window: Some(w), ..
@@ -3502,6 +3530,23 @@ impl ApplicationHandler for App {
                 }
             }
         }
+        // A command line's match, once its first frames' wait is done.
+        let ready = self
+            .shown
+            .as_ref()
+            .and(self.first.as_ref())
+            .and_then(|f| f.ahead.take());
+        if let Some(renderer) = ready {
+            let First { ahead, session } = self.first.take().expect("the first frames' wait");
+            self.ahead = Some(ahead);
+            self.renderer = Some(gpu_for(renderer, self.one_thread, self.fast));
+            self.session = Some(session);
+            self.meter = None;
+            // What the controllers did meanwhile doesn't reach the game.
+            self.inputs.read();
+            self.start_clock();
+            self.start_pacing(self.args.high_refresh);
+        }
         if self.restoring.as_ref().is_some_and(|r| r.wait.done()) {
             let r = self.restoring.take().expect("the restore");
             let done = r.wait.join();
@@ -3574,9 +3619,9 @@ impl ApplicationHandler for App {
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + progress::FRAME));
             return;
         }
-        if self.booting.is_some() {
-            // The window stays black while the console powers on, with a meter when that's
-            // slow.
+        if self.booting.is_some() || self.first.is_some() {
+            // The window stays black while the console powers on, or a command line's match
+            // waits for its first frames, with a meter when that's slow.
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(10),
             ));
@@ -4544,6 +4589,9 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         booting: None,
         boot_started: Instant::now(),
         next_renderer: None,
+        first: None,
+        ahead: None,
+        meter: None,
         restoring: None,
         meter_drawn: Instant::now(),
         replay: None,
@@ -4650,22 +4698,28 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     // The pipelines the last runs needed, made before the first tick. A replay or a match from
     // the command line has no menus to make the saved specialized pipelines during, so it waits
     // for them before its first frame, a few seconds at most (a cold driver cache can take a
-    // minute); the rest are made while the match draws with the uber shader.
-    if app.session.is_some() {
-        let mut r = pipelines::renderer(&app.gpu, app.scale, app.msaa, app.aspect);
-        let start = Instant::now();
-        let (made, of) = r.finish_specialized_within(pipelines::SAVED_LIST_WAIT);
-        if of > 0 {
-            eprintln!(
-                "specialized pipelines: {made} of {of} made in {:.0} ms before the first frame",
-                start.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        app.renderer = Some(gpu_for(r, app.one_thread, app.fast));
+    // minute), and with none saved draws its first frames ahead for theirs ([`ahead`]); the
+    // rest are made while the match draws. The window shows the meter meanwhile, the match held
+    // until the wait is done ([`App::first`]).
+    if let Some(session) = app.session.take() {
+        let r = pipelines::bare(&app.gpu, app.scale, app.msaa, app.aspect);
+        let other = app.gpu.renderer(1, app.msaa, app.aspect);
+        let how = (app.one_thread, app.fast);
+        let ahead = ahead::start(
+            r,
+            other,
+            &app.args,
+            how,
+            (ahead::ticks(), ahead::LOOKAHEAD, true),
+        );
+        app.first = Some(First { ahead, session });
     }
     let r = event_loop.run_app(&mut app);
-    // A restore still running stops, its part deleted.
+    // A restore still running stops, its part deleted; so does drawing a match's first frames
+    // ahead.
     app.restoring = None;
+    app.first = None;
+    app.ahead = None;
     // `exiting` ended the presentation feedback while winit's display connection lived; if the
     // loop returned without calling it, the connection is gone now and dropping the feedback's
     // objects would touch freed memory, so it's leaked instead (the process is ending).

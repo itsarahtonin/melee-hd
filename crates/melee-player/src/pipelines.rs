@@ -112,11 +112,30 @@ const SHIPPED_SPECIALIZED: &[u8] =
 /// A renderer at `scale`, `samples` samples a pixel and an EFB as wide as `aspect` shows it,
 /// with the cached pipelines made.
 pub fn renderer(gpu: &Gpu, scale: u32, samples: u32, aspect: Aspect) -> melee_gpu::Renderer {
+    let mut r = bare(gpu, scale, samples, aspect);
+    warm(&mut r);
+    r
+}
+
+/// [`renderer`] with the driver's pipeline cache, its transforms being made, and no list asked
+/// for yet ([`warm`]): a replay's, whose first frames are drawn ahead first ([`crate::ahead`]).
+pub fn bare(gpu: &Gpu, scale: u32, samples: u32, aspect: Aspect) -> melee_gpu::Renderer {
     let mut r = gpu.renderer(scale, samples, aspect);
     let driver = driver_path().and_then(|p| std::fs::read(p).ok());
     r.use_pipeline_cache(driver.as_deref());
     // The fast renderer's transforms, made beside the lists from here.
     r.make_ahead();
+    r
+}
+
+/// Whether there's a saved list of specialized pipelines: not on a first run.
+pub fn saved() -> bool {
+    !specialized_keys().is_empty()
+}
+
+/// Asks `r` for the saved lists' pipelines, then the shipped list's, made on its threads from
+/// now.
+pub fn warm(r: &mut melee_gpu::Renderer) {
     let keys: Vec<[u32; 8]> = keys_path()
         .and_then(|p| std::fs::read(p).ok())
         .map(|b| pipeline_list(&b))
@@ -148,7 +167,6 @@ pub fn renderer(gpu: &Gpu, scale: u32, samples: u32, aspect: Aspect) -> melee_gp
             start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    r
 }
 
 /// The saved list `on_disk` with `ours` added: each entry once, those on disk first in their
@@ -238,6 +256,77 @@ mod tests {
         assert!(keys.iter().all(melee_gpu::Renderer::reads_pipeline_key));
         let bytes = SHIPPED_SPECIALIZED.len() + SHIPPED_PIPELINES.len();
         assert!(bytes < 2 << 20, "{bytes} bytes");
+    }
+
+    /// The shipped list starts with what a player's first run draws first: the specialized and
+    /// uber pipelines Melee asks for from power-on through its title and attract mode under both
+    /// rulesets, idle, are the list's first entries, so the boot makes them before its first
+    /// frame (docs/player.md, "Waits at startup"). Before, the first four were its 433rd to 436th
+    /// and the first frames waited 2.1 s for them. Skips without the disc or a hardware GPU.
+    #[test]
+    fn the_shipped_list_starts_with_a_first_run_s_pipelines() {
+        crate::on_game_stack(|| {
+            let Ok(disc) = std::env::var("SSBM_DISC") else {
+                melee_local_data::skip!("skipped: no disc");
+                return;
+            };
+            let Some(gpu) = crate::present::Gpu::for_tests() else {
+                eprintln!("skipped: no hardware GPU");
+                return;
+            };
+            if !(gpu.device.features()).contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST) {
+                // The list holds early z's pipelines (Vulkan's); elsewhere draws ask for others.
+                eprintln!("skipped: draws here don't test depth early");
+                return;
+            }
+            let shipped = specialized_list(SHIPPED_SPECIALIZED);
+            let shipped_uber = pipeline_list(SHIPPED_PIPELINES);
+            let rest = [melee_sim::input::pad::PadStatus::default(); 4];
+            let (mut asked, mut asked_uber) = (Vec::new(), Vec::new());
+            for ruleset in [
+                melee_sim::game::state::Ruleset::Slippi,
+                melee_sim::game::state::Ruleset::Vanilla,
+            ] {
+                let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
+                args.disc = disc.clone();
+                args.mute = true;
+                args.bench = Some(0);
+                args.ruleset = ruleset;
+                let mut s = crate::Session::power_on(&args, None, None, None).expect("power-on");
+                // A renderer with no list: it asks for each pipeline as its draws first need it.
+                let r = gpu.renderer(1, 1, crate::present::Aspect::GAME);
+                let mut r = crate::gpu_for(r, false, true);
+                let mut frames = melee_render::frame::Frames::new();
+                frames.space.load_dol(&s.dol);
+                for _ in 0..1800 {
+                    let f = s.tick(rest);
+                    if !f.draws.is_empty() {
+                        r.draw(&mut frames, s.game(), s.data(), &f.draws, None);
+                    }
+                    s.recycle(f);
+                }
+                let r = r.into_renderer();
+                asked.extend(r.specialized_keys());
+                asked_uber.extend(r.pipeline_keys());
+            }
+            let at = |e: &Vec<u32>| shipped.iter().position(|s| s == e);
+            let places: Vec<Option<usize>> = asked.iter().map(at).collect();
+            assert!(asked.len() >= 10, "{} asked for", asked.len());
+            // Each ruleset's first boot asks for a few more than these, which are listed later.
+            let head = asked.len() + 8;
+            assert!(
+                places.iter().all(|p| p.is_some_and(|p| p < head)),
+                "the first run's pipelines aren't the shipped list's first {head}: at {places:?}"
+            );
+            let uber: Vec<Option<usize>> = (asked_uber.iter())
+                .map(|k| shipped_uber.iter().position(|s| s == k))
+                .collect();
+            assert!(
+                uber.iter()
+                    .all(|p| p.is_some_and(|p| p < asked_uber.len() + 2)),
+                "the first run's uber pipelines aren't the shipped list's first: at {uber:?}"
+            );
+        });
     }
 
     /// A list from another build (its mark not this build's) is left out whole; a list cut
