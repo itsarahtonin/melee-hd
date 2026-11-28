@@ -27,6 +27,9 @@
 //! read the front pair, and the tick's landing swaps them ([`Paced::landed`]). A copy is the
 //! state cloned, so a frame drawn from it is the frame drawn from the real state command for
 //! command (`paced_tests`), and the real state, its ticks, inputs and hashes are untouched.
+//! Under the fixed timer the ticks stay on the frames' thread (a frame due while one runs waits
+//! for it either way), and the frames draw the real state: no copy is made until a tick runs
+//! beside them again ([`Paced::make_current`]).
 
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -88,29 +91,38 @@ pub struct Back {
     pub predictor: Predictor<Run>,
     copy: Option<Shown>,
     toward: Capture,
+    /// Whether the last fill made the copy.
+    copied: bool,
     /// The thread the copy is made on beside the prediction, made at the first.
     copier: Option<rayon::ThreadPool>,
 }
 
 impl Back {
-    /// After a tick, on the thread it ran on: copies what it left (`real`) and with `step` (the
-    /// next tick predicted on the predictor's copy) predicts the next tick, here, while the copy
-    /// is made on a thread of its own beside it. The prediction runs on the tick's thread, right
-    /// after the real tick and before the next, so the simulation's per-thread memos the one
-    /// fills the other finds, as when both ran on the game thread. Both only read `real`. The
-    /// prediction made, if one was.
-    pub fn fill<F>(&mut self, real: &Run, step: Option<F>) -> Option<Result<Cost, String>>
+    /// After a tick, on the thread it ran on: with `copy`, copies what it left (`real`); with
+    /// `step` (the next tick predicted on the predictor's copy) predicts the next tick, here,
+    /// the copy made on a thread of its own beside it. The prediction runs on the tick's
+    /// thread, right after the real tick and before the next, so the simulation's per-thread
+    /// memos the one fills the other finds, as when both ran on the game thread. Both only read
+    /// `real`. The prediction made, if one was.
+    pub fn fill<F>(
+        &mut self,
+        real: &Run,
+        step: Option<F>,
+        copy: bool,
+    ) -> Option<Result<Cost, String>>
     where
         F: FnOnce(&mut Run) -> Frame,
     {
         let Back {
             predictor,
-            copy,
+            copy: to,
             toward,
+            copied,
             copier,
         } = self;
-        match step {
-            Some(step) => {
+        *copied = copy;
+        match (step, copy) {
+            (Some(step), true) => {
                 let pool = copier.get_or_insert_with(|| {
                     rayon::ThreadPoolBuilder::new()
                         .num_threads(1)
@@ -122,14 +134,17 @@ impl Back {
                 });
                 let mut made = None;
                 pool.in_place_scope(|s| {
-                    s.spawn(|_| Shown::copy(copy, real.game(), real.data()));
+                    s.spawn(|_| Shown::copy(to, real.game(), real.data()));
                     made = Some(predictor.predict_to(toward, real, step));
                 });
                 made
             }
-            None => {
+            (Some(step), false) => Some(predictor.predict_to(toward, real, step)),
+            (None, copy) => {
                 toward.clear();
-                Shown::copy(copy, real.game(), real.data());
+                if copy {
+                    Shown::copy(to, real.game(), real.data());
+                }
                 None
             }
         }
@@ -147,8 +162,11 @@ impl Back {
 pub struct Paced {
     /// The latest tick's frame and when the tick was due.
     latest: Option<(Frame, Instant)>,
-    /// The state the frames draw: a copy of what the latest tick left.
+    /// The state the frames draw while the next tick runs beside them: a copy of what the latest
+    /// tick left, when `current`. A tick that ran on the frames' thread makes none: the frames
+    /// draw the real state until the next tick runs beside them ([`Paced::make_current`]).
     shown: Option<Shown>,
+    current: bool,
     /// With Interpolate: the transforms of the tick that drew before the latest that did (A)
     /// and of that latest (B), kept for the next tick that draws.
     before: Capture,
@@ -171,29 +189,39 @@ impl Paced {
         self.back.predictor.clear();
     }
 
-    /// Takes in a tick's frame, due at `due`, with what the tick's work filled in the back
-    /// ([`Back::fill`]): its copy becomes the state the frames draw and its prediction the one
-    /// they blend toward. Returns the frame it replaced, to recycle.
-    pub fn landed(&mut self, mode: Mode, f: Frame, due: Instant) -> Option<Frame> {
-        std::mem::swap(&mut self.shown, &mut self.back.copy);
+    /// Takes in a tick's frame, due at `due`, as `game` was left by it, with what the tick's
+    /// work filled in the back ([`Back::fill`]): its copy, if it made one, becomes the state the
+    /// frames draw, and its prediction the one they blend toward. Returns the frame it replaced,
+    /// to recycle.
+    pub fn landed(&mut self, mode: Mode, game: &Game, f: Frame, due: Instant) -> Option<Frame> {
+        self.current = std::mem::take(&mut self.back.copied);
+        if self.current {
+            std::mem::swap(&mut self.shown, &mut self.back.copy);
+        }
         std::mem::swap(&mut self.toward, &mut self.back.toward);
-        if mode == Mode::Interpolate
-            && !f.draws.is_empty()
-            && let Some(s) = &self.shown
-        {
+        if mode == Mode::Interpolate && !f.draws.is_empty() {
             // B is this tick; A, the last that drew, whose transforms were kept then.
             std::mem::swap(&mut self.before, &mut self.after);
-            self.after.fill(s.game(), &f.draws);
+            self.after.fill(game, &f.draws);
         }
         self.latest.replace((f, due)).map(|(old, _)| old)
     }
 
-    /// A tick that ran on this thread, as `real` was left by it: [`Back::fill`] without a
-    /// prediction, then [`Paced::landed`].
+    /// Makes the copy the frames draw current, from `real` as the latest tick left it, if the
+    /// latest tick made none: before the next tick runs beside the frames.
+    pub fn make_current(&mut self, real: &Run) {
+        if !self.current {
+            Shown::copy(&mut self.shown, real.game(), real.data());
+            self.current = true;
+        }
+    }
+
+    /// A tick that ran on this thread, as `real` was left by it: [`Back::fill`] with the copy and
+    /// without a prediction, then [`Paced::landed`].
     #[cfg(test)]
     pub fn ran(&mut self, mode: Mode, real: &Run, f: Frame, due: Instant) -> Option<Frame> {
-        self.back.fill(real, None::<fn(&mut Run) -> Frame>);
-        self.landed(mode, f, due)
+        self.back.fill(real, None::<fn(&mut Run) -> Frame>, true);
+        self.landed(mode, real.game(), f, due)
     }
 
     /// The next tick loads (a long tick, [`crate::jit::Hold`]): Interpolate's frames don't blend
@@ -219,12 +247,18 @@ impl Paced {
         self.latest.as_ref().map(|(_, due)| *due)
     }
 
+    /// The copy of what the latest tick left, when it's current; none: the frames draw the real
+    /// state.
+    pub fn shown(&self) -> Option<&Shown> {
+        self.shown.as_ref().filter(|_| self.current)
+    }
+
     /// What a frame `t` of the way from the tick before (Interpolate) or to the next tick
-    /// (Extrapolate) draws: the latest tick's draws on the copy of what it left, and the blend;
-    /// none, holding the image shown, when the latest tick drew nothing.
-    pub fn frame(&self, mode: Mode, t: f32) -> Option<(&Shown, &[Draw], Blend<'_>)> {
+    /// (Extrapolate) draws: the latest tick's draws and the blend, on the copy when it's current
+    /// ([`Paced::shown`]), else on the real state; none, holding the image shown, when the latest
+    /// tick drew nothing.
+    pub fn draws(&self, mode: Mode, t: f32) -> Option<(&[Draw], Blend<'_>)> {
         let (f, _) = self.latest.as_ref()?;
-        let shown = self.shown.as_ref()?;
         if f.draws.is_empty() {
             return None;
         }
@@ -238,7 +272,14 @@ impl Paced {
                 t,
             },
         };
-        Some((shown, &f.draws, blend))
+        Some((&f.draws, blend))
+    }
+
+    /// [`Paced::draws`] with the copy, which the tests' ticks always make.
+    #[cfg(test)]
+    pub fn frame(&self, mode: Mode, t: f32) -> Option<(&Shown, &[Draw], Blend<'_>)> {
+        let (draws, blend) = self.draws(mode, t)?;
+        Some((self.shown().expect("a current copy"), draws, blend))
     }
 }
 

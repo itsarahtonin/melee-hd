@@ -84,7 +84,8 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
             let ((f, made), drawn) = ticker.beside(
                 || {
                     let f = session.tick(none);
-                    let made = crate::fill_back(&mut back, &session, Mode::Extrapolate, &f, none);
+                    let made =
+                        crate::fill_back(&mut back, &session, Mode::Extrapolate, &f, none, true);
                     (f, made)
                 },
                 |done| {
@@ -106,7 +107,7 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
             let draws = f.draws.clone();
             let old = [
                 interpolate.ran(Mode::Interpolate, &session.run, f.clone(), due),
-                extrapolate.landed(Mode::Extrapolate, f, due),
+                extrapolate.landed(Mode::Extrapolate, session.game(), f, due),
             ];
             for f in old.into_iter().flatten() {
                 session.recycle(f);

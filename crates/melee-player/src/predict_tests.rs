@@ -87,7 +87,7 @@ fn compare(
                 let got = predicting.tick(p);
                 let made = (player && !predicting.ended).then(|| {
                     let held = held_of(&predicting, p);
-                    crate::fill_back(&mut back, &predicting, Mode::Extrapolate, &got, held)
+                    crate::fill_back(&mut back, &predicting, Mode::Extrapolate, &got, held, true)
                 });
                 (got, made.flatten())
             },
@@ -141,7 +141,8 @@ fn compare(
         let ended = predicting.ended;
         straight.recycle(want);
         if player && !ended {
-            if let Some(old) = paced.landed(Mode::Extrapolate, got, std::time::Instant::now()) {
+            let at = std::time::Instant::now();
+            if let Some(old) = paced.landed(Mode::Extrapolate, predicting.game(), got, at) {
                 predicting.recycle(old);
             }
         } else {

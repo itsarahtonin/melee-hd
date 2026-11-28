@@ -1717,19 +1717,20 @@ struct Ran {
     done: Instant,
 }
 
-/// After a paced tick, on the thread it ran on: the copy of what it left for the frames and, with
-/// Extrapolate after a tick that drew, the next tick predicted with `next` beside the copy
-/// ([`paced::Back::fill`]).
+/// After a paced tick, on the thread it ran on: with `copy` (a tick beside the frames), the copy
+/// of what it left for the frames and, with Extrapolate after a tick that drew, the next tick
+/// predicted with `next` beside the copy ([`paced::Back::fill`]).
 fn fill_back(
     back: &mut paced::Back,
     s: &Session,
     mode: pacing::Mode,
     f: &melee_sim::game::vs_match::Frame,
     next: paced::Pads,
+    copy: bool,
 ) -> Option<Result<Cost, String>> {
     let step =
         (mode == pacing::Mode::Extrapolate && !f.draws.is_empty()).then(|| s.predicted_step(next));
-    back.fill(&s.run, step)
+    back.fill(&s.run, step, copy)
 }
 
 /// A renderer drawing the frames as the console does (640 by 480, unwidened), never shown.
@@ -1877,11 +1878,11 @@ impl App {
         let f = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.tick(pads)))
             .map_err(|p| (panic_text(&p), report::take_last()));
         let simulated = start.elapsed();
-        // Paced frames draw a copy of what a tick left, wherever it ran.
+        // Paced frames draw the session itself until a tick runs beside them: no copy.
         let made = match &f {
             Ok(f) if self.mode.paced() => {
                 let next = self.delay.next().unwrap_or(pads);
-                fill_back(&mut self.paced.back, session, self.mode, f, next)
+                fill_back(&mut self.paced.back, session, self.mode, f, next, false)
             }
             _ => None,
         };
@@ -1909,6 +1910,9 @@ impl App {
         let held = self.hold.take();
         self.show_held(held);
         let mut session = self.session.take().expect("a match");
+        // The frames meanwhile draw a copy of what the latest tick left: made now if that tick
+        // ran on this thread.
+        self.paced.make_current(&session.run);
         let mut inputs = self.inputs.lend();
         let added = self.delay.frames();
         let mut delay = std::mem::replace(&mut self.delay, melee_input::Delay::new(added));
@@ -1933,7 +1937,7 @@ impl App {
                 let made = match &f {
                     Ok(f) => {
                         let next = delay.next().unwrap_or(pads);
-                        fill_back(&mut back, &session, mode, f, next)
+                        fill_back(&mut back, &session, mode, f, next, true)
                     }
                     Err(_) => None,
                 };
@@ -2092,7 +2096,10 @@ impl App {
             // its thread (the controllers the next tick will see if they're known, an added delay
             // having read them, else these held), become what the frames draw.
             self.scene_rest = SceneRest::of(session);
-            if let Some(old) = self.paced.landed(self.mode, f, plan.due + later) {
+            if let Some(old) = self
+                .paced
+                .landed(self.mode, session.game(), f, plan.due + later)
+            {
                 session.recycle(old);
             }
             if forget {
@@ -2383,9 +2390,20 @@ impl App {
         let drawn = if self.hold.holds(now) {
             None
         } else {
-            paced.frame(self.mode, t).map(|(shown, draws, blend)| {
-                self.draw_frame_of(&rest.with(shown), draws, now, Some(blend))
-            })
+            paced
+                .draws(self.mode, t)
+                .and_then(|(draws, blend)| match paced.shown() {
+                    Some(shown) => {
+                        Some(self.draw_frame_of(&rest.with(shown), draws, now, Some(blend)))
+                    }
+                    // No tick beside the frames: the session as the latest tick left it.
+                    None => {
+                        let s = self.session.take()?;
+                        let drawn = self.draw_frame_of(&Scene::of(&s), draws, now, Some(blend));
+                        self.session = Some(s);
+                        Some(drawn)
+                    }
+                })
         };
         self.paced = paced;
         self.scene_rest = rest;
@@ -4186,7 +4204,7 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
                             let a = Instant::now();
                             let nf = session.tick(next_pads);
                             let b = Instant::now();
-                            back.fill(&session.run, None::<fn(&mut power::Run) -> _>);
+                            back.fill(&session.run, None::<fn(&mut power::Run) -> _>, true);
                             (nf, session.ended, b - a, b.elapsed())
                         },
                         |done| {
