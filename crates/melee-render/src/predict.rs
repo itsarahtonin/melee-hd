@@ -17,10 +17,12 @@
 //! audio. The archives the copy shares are loaded data a tick only reads.
 //!
 //! **On a thread of its own.** Only the frames after the real tick's first need the prediction:
-//! that first frame, at t = 0, is the tick's own and blends toward nothing. So the player and
-//! the bench make it with [`Predictor::predict_beside`], on a thread kept for it, while the
-//! calling thread draws that first frame from the real state; both only read the real state,
-//! and the copy and the capture are the prediction's alone until it's done. The thread lives
+//! that first frame, at t = 0, is the tick's own and blends toward nothing. So the paced bench
+//! makes it with [`Predictor::predict_beside`], on a thread kept for it, while the calling thread
+//! draws that first frame from the real state; both only read the real state, and the copy and
+//! the capture are the prediction's alone until it's done. (The player's window draws no frame
+//! at t = 0: it predicts on the tick's own thread right after the tick, beside the frames
+//! before, [`Predictor::predict_to`].) The thread lives
 //! as long as the predictor, so the simulation's memos (`melee_sim::memo`, kept per thread)
 //! stay warm from tick to tick, and runs on the game's stack ([`STACK`]). The floating point
 //! mode is the thread's too: the caller's `step` sets it, as on any thread a tick runs on.
@@ -122,6 +124,18 @@ impl<S: Ahead> Predictor<S> {
         step: impl FnOnce(&mut S) -> Frame,
     ) -> Result<Cost, String> {
         predict_into(&mut self.copy, &mut self.capture, real, step)
+    }
+
+    /// [`Predictor::predict`] with the predicted tick's display pass kept in `to` rather than the
+    /// predictor's own capture: the player's frames blend toward the last prediction, kept
+    /// elsewhere, while the next is made on the tick's thread.
+    pub fn predict_to(
+        &mut self,
+        to: &mut Capture,
+        real: &S,
+        step: impl FnOnce(&mut S) -> Frame,
+    ) -> Result<Cost, String> {
+        predict_into(&mut self.copy, to, real, step)
     }
 
     /// [`Predictor::predict`] on the prediction's own thread while `here` runs on this one;
