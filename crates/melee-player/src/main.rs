@@ -303,6 +303,8 @@ struct Args {
     saves: Option<String>,
     /// Scripted controllers by tick (`--holds`), for play-testing without anyone at them.
     holds: Option<holds::Holds>,
+    /// `--viewer-script`: the replay viewer's controls by the seconds from the replay's start.
+    viewer_script: Vec<(Duration, viewer::Control)>,
     /// Imports this save or card image into the saves folder and quits (`--import-save`).
     import_save: Option<String>,
     /// Exports the saves folder's save as a `.gci`, or its card as a raw image (`.raw`,
@@ -328,7 +330,7 @@ fn usage() -> String {
          frames: [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]\n\
          debug: [--flicker-scan] captures a presented frame that drops out for one frame\n\
          perf: [--perf-report FILE] [--refresh HZ] [--seed N]\n\
-         replays: [--no-record] [--replays DIR] [--compress-replays] each match under the Slippi ruleset is saved to DIR, else to replays in the settings folder, as .slp or compressed as .slpz; Vanilla saves none; --replay plays a .slp or a .slpz\n\
+         replays: [--no-record] [--replays DIR] [--compress-replays] each match under the Slippi ruleset is saved to DIR, else to replays in the settings folder, as .slp or compressed as .slpz; Vanilla saves none; --replay plays a .slp or a .slpz; [--viewer-script SCRIPT] the replay viewer's controls by the seconds from its start, for testing, as 2:pause,3:step,4:seek=900,6:fast,8:rewind,9:rewind-end\n\
          special melee: [--special MODE] plays by a mode's rules: {}\n\
          developers: [--unfinished-stages] plays a stage or character not offered yet, which can stop mid-match; [--debug-level off|debug-rom|develop] the developer setting's debug level from power-on\n\
          console: [--power-on] boots Melee from power-on into its menus; [--ruleset vanilla|slippi] the ruleset it runs (Slippi's: no memory card, no debug level); [--inputs FILE.inputs] plays a recorded session from power-on (with --bench, headless); [--record-session FILE] [--no-session-record] [--saves DIR] [--holds SCRIPT] (scripted controllers by tick, MONKEY_HOLD's form) [--card-after FILE] (the card as the session leaves it)\n\
@@ -407,6 +409,7 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         debug_level: 0,
         saves: None,
         holds: None,
+        viewer_script: Vec::new(),
         import_save: None,
         export_save: None,
         unlock_all: false,
@@ -603,6 +606,7 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
             }
             "--saves" => a.saves = Some(value()?),
             "--holds" => a.holds = Some(holds::Holds::parse(&value()?)?),
+            "--viewer-script" => a.viewer_script = viewer::parse_script(&value()?)?,
             "--import-save" => {
                 a.import_save = Some(value()?);
                 chosen = true;
@@ -1535,6 +1539,9 @@ struct App {
     viewer_pads: viewer::Pads,
     pads_read: Option<Instant>,
     bar_painter: Option<ui::Painter>,
+    /// `--viewer-script`'s controls still to come, and when the replay started.
+    script: VecDeque<(Duration, viewer::Control)>,
+    script_from: Option<Instant>,
     /// The frames drawn now aren't shown: a seek's warm-up, or under the panel.
     unshown: bool,
 }
@@ -2645,6 +2652,7 @@ impl App {
         let pads = self.inputs.read();
         self.viewer = self.session.as_ref().and_then(|s| self.viewer_of(s));
         self.viewer_pads.reset(&pads);
+        self.start_script();
         self.ticks = 0;
         self.stats = Stats::default();
         self.start_clock();
@@ -3134,6 +3142,14 @@ impl App {
         self.open_panel();
     }
 
+    /// `--viewer-script`'s controls from now, for a replay with the viewer.
+    fn start_script(&mut self) {
+        if self.viewer.is_some() {
+            self.script = self.args.viewer_script.iter().copied().collect();
+            self.script_from = Some(Instant::now());
+        }
+    }
+
     /// Lets the replay viewer go, saying what its keyframes came to.
     fn drop_viewer(&mut self) {
         if let Some(v) = self.viewer.take() {
@@ -3314,7 +3330,8 @@ impl App {
         };
         let now = v.seek.map_or(self.ticks, |s| s.at);
         v.begin_seek(s, now, target);
-        self.ticks = now;
+        // The ticks the session has run: a keyframe's, when one was restored.
+        self.ticks = v.seek.map_or(now, |s| s.at);
         self.viewer_hold();
     }
 
@@ -3347,6 +3364,13 @@ impl App {
             return None;
         }
         let now = Instant::now();
+        while let (Some(&(at, c)), Some(from)) = (self.script.front(), self.script_from)
+            && now >= from + at
+        {
+            self.script.pop_front();
+            eprintln!("replay viewer: {c:?} (--viewer-script)");
+            self.viewer_control(c);
+        }
         if !paneled && self.pads_read.is_none_or(|t| now >= t + pad_nav::POLL) {
             self.pads_read = Some(now);
             let pads = self.inputs.read();
@@ -3423,6 +3447,13 @@ impl App {
                     }
                 }
                 viewer::Step::Done(f) | viewer::Step::Ended(f) => {
+                    if let Some(v) = &self.viewer {
+                        eprintln!(
+                            "replay viewer: at {} after a seek of {:.0} ms",
+                            viewer::time_text(&v.position(self.ticks)),
+                            seek.started.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
                     if !f.draws.is_empty() {
                         self.draw_frame(&f.draws, Instant::now(), None);
                     }
@@ -3710,6 +3741,8 @@ impl ApplicationHandler for App {
             event_loop.set_control_flow(flow);
             return;
         }
+        // A controller's Start may have opened the panel.
+        let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
         let fast = self
             .viewer
             .as_ref()
@@ -4681,11 +4714,14 @@ fn run(args: Args) -> ExitCode {
         viewer_pads: viewer::Pads::default(),
         pads_read: None,
         bar_painter: None,
+        script: VecDeque::new(),
+        script_from: None,
         unshown: false,
         args,
     };
     // A replay from the command line has the viewer's controls.
     app.viewer = app.session.as_ref().and_then(|s| app.viewer_of(s));
+    app.start_script();
     // The player's ports and bindings (the Controllers tab's).
     if let Some(f) = &app.front {
         app.inputs.set_config(f.panel.settings.controllers.clone());

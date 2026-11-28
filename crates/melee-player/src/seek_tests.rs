@@ -210,6 +210,23 @@ fn moves(end: u64, within: u64, seed: u64) -> Vec<Move> {
     m
 }
 
+/// A replay's seed for its random moves: its file's name's, so it's the same whichever replays
+/// run (`SEEK_TEST_SEED` gives another).
+fn seed(path: &str) -> u64 {
+    if let Some(n) = std::env::var("SEEK_TEST_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
+    let mut h = StateHasher::new();
+    h.bytes(name.as_bytes());
+    h.finish()
+}
+
 /// What the viewing run found.
 #[derive(Debug, Default)]
 struct Viewed {
@@ -217,6 +234,8 @@ struct Viewed {
     ticks_compared: u64,
     frames_compared: u64,
     rewound: u64,
+    /// The seeks' frames drawn and not shown (the warm-up's, and the screen copies').
+    unshown: u64,
     /// The seeks that ran a keyframe's stretch at most (from a keyframe or from where the
     /// replay was): how many, their time and the slowest.
     near: u32,
@@ -288,6 +307,7 @@ fn view(
     };
     play(&mut s, &mut v, &mut tick, 700, &mut pair, &mut found);
     for &m in moves {
+        eprintln!("{path}: at tick {tick}, {m:?}");
         let target = match m {
             Move::Seek(t) => t,
             Move::Rewind(n) => {
@@ -319,6 +339,7 @@ fn view(
             match v.seek_step(&mut s) {
                 Step::Quiet => {}
                 Step::Warm(f) => {
+                    found.unshown += 1;
                     if let Some(p) = &mut pair {
                         p.draw(&s, &f.draws);
                     }
@@ -359,7 +380,7 @@ fn view(
 fn seeks_reach_the_straight_runs_state_and_mix() {
     crate::on_game_stack(|| {
         let Some(disc) = disc() else { return };
-        for (n, path) in replays().iter().enumerate() {
+        for path in &replays() {
             let want = straight(&disc, path, u64::MAX, None);
             let probe = start(&disc, path);
             let end = Viewer::new(&probe).expect("a viewer").end();
@@ -368,7 +389,7 @@ fn seeks_reach_the_straight_runs_state_and_mix() {
                 want.states.len() as u64 > end,
                 "{path}: ended before its last frame"
             );
-            let moves = moves(end, u64::MAX, 0x9E37_79B9_7F4A_7C15 ^ n as u64);
+            let moves = moves(end, u64::MAX, 0x9E37_79B9_7F4A_7C15 ^ seed(path));
             let (found, v) = view(&disc, path, &want, &moves, None);
             let bytes = v.keyframes.bytes(crate::viewer::STATE_BYTES);
             eprintln!(
@@ -399,7 +420,7 @@ fn frames_after_a_seek_are_the_straight_runs() {
         let gpu = crate::present::Gpu::with_adapter(instance, adapter);
         let full = std::env::var_os("SEEK_TEST_FULL").is_some();
         let within = if full { u64::MAX } else { FRAME_TICKS };
-        for (n, path) in replays().iter().enumerate() {
+        for path in &replays() {
             let dol = start(&disc, path).dol.clone();
             let mut p = Pair::new(&gpu, &dol);
             let want = straight(&disc, path, within, Some(&mut p));
@@ -409,7 +430,7 @@ fn frames_after_a_seek_are_the_straight_runs() {
             let moves = moves(
                 end,
                 want.states.len() as u64 - AFTER,
-                0x5851_F42D ^ n as u64,
+                0x5851_F42D ^ seed(path),
             );
             let mut p = Pair::new(&gpu, &dol);
             let (found, _) = view(&disc, path, &want, &moves, Some(&mut p));

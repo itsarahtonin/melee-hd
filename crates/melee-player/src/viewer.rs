@@ -12,10 +12,12 @@
 //! full pass, their frames drawn by the frame builder and renderer the player has and not shown,
 //! the last of them shown. The mixer mixes every tick a seek runs, so the mix after a seek is
 //! the straight run's from its first sample; what plays fades in ([`crate::sound::FADE`]). The
-//! frame builder and renderer carry from frame to frame only what a frame shows of the frames
-//! before it (Pokémon Stadium's screen shows the last frame's picture, which shows the one
-//! before), so drawing the warm-up's frames is all they need: a fresh pair differs in a frame
-//! for at most 8 frames, a pair that drew other ticks likewise.
+//! frame builder and renderer carry from frame to frame only what the stage copied from the
+//! frames before: Pokémon Stadium's big screen shows textures copied from the frame, each until
+//! its next copy, and the feed's frame shows the copy before. Elsewhere a fresh pair draws the
+//! straight run's frame at once; there a seek runs every tick's full pass and draws each tick
+//! that copies ([`copies_frames`]), and drawing the last [`WARM_FRAMES`] (a fresh pair's frames
+//! there differ for up to 8) leaves the screens holding the straight run's pictures.
 //!
 //! **Rewinding** steps back a tick at a time at the speed's pace: within a keyframe's stretch, a
 //! state every [`REWIND_EVERY`] ticks is kept once ([`Rewind`]), each step restores the nearest
@@ -36,6 +38,7 @@
 use std::time::{Duration, Instant};
 
 use melee_sim::game::vs_match::Frame;
+use melee_sim::hsd::display::Draw;
 use melee_sim::input::pad::{
     BUTTON_A, BUTTON_DOWN, BUTTON_LEFT, BUTTON_RIGHT, BUTTON_START, BUTTON_UP, PadStatus,
     TRIGGER_L, TRIGGER_R,
@@ -244,6 +247,8 @@ pub struct Seek {
     pub target: u64,
     pub at: u64,
     warm: u64,
+    /// When it started, for the log.
+    pub started: Instant,
 }
 
 /// What a seek's tick did.
@@ -417,6 +422,7 @@ impl Viewer {
             target,
             at,
             warm: target.saturating_sub(WARM_FRAMES - 1).max(at + 1),
+            started: Instant::now(),
         });
     }
 
@@ -426,8 +432,11 @@ impl Viewer {
         let Some(mut seek) = self.seek.take() else {
             panic!("no seek under way");
         };
-        let quiet = seek.at + 1 < seek.warm;
-        s.game_mut().objs.display.state_only = quiet;
+        let warm = seek.at + 1 >= seek.warm;
+        // Where the stage copies frames into its textures, every tick builds its draws, and one
+        // that copies is drawn ([`copies_frames`]).
+        let copies = copies_frames(s.game());
+        s.game_mut().objs.display.state_only = !warm && !copies;
         let none = [PadStatus::default(); 4];
         let f = s.tick(none);
         s.game_mut().objs.display.state_only = false;
@@ -436,7 +445,8 @@ impl Viewer {
         if s.ended {
             return Step::Ended(f);
         }
-        if quiet {
+        let copied = || f.draws.iter().any(|d| matches!(d, Draw::ScreenCopy { .. }));
+        if !warm && !(copies && copied()) {
             s.recycle(f);
             self.seek = Some(seek);
             return Step::Quiet;
@@ -532,6 +542,15 @@ impl Position {
     }
 }
 
+/// Whether the stage copies frames into textures it shows later: Pokémon Stadium's big screen
+/// (`game::gr::pokemon_stadium`'s three screens, each copied when it's asked to be and shown
+/// until the next copy, a zoomed view perhaps for seconds). A copy is drawn from the frame, which
+/// shows the copy before it on the big screen, so a seek draws every tick that copies, not only
+/// the last few: the screens then hold what they held in the straight run.
+pub fn copies_frames(game: &melee_sim::game::state::Game) -> bool {
+    (0..3).any(|i| game.gr.stadium_screen(i).is_some())
+}
+
 /// Restores the session's match from a state kept earlier: it plays on from there as it did.
 fn restore(s: &mut Session, from: &Run) {
     use melee_render::predict::Ahead;
@@ -580,6 +599,39 @@ pub fn is_key(name: &str) -> bool {
         name,
         "Comma" | "Space" | "Period" | "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown"
     )
+}
+
+/// `--viewer-script`'s controls (for testing the player's viewer without keys): `SECONDS:CONTROL`
+/// pairs separated by commas, the seconds from the replay's start, each control one of `pause`,
+/// `play`, `step`, `back`, `rewind` and `rewind-end` (held and let go), `seek+N` and `seek-N`
+/// (ticks), `seek=N` (to a tick), `half`, `normal`, `double` and `fast`.
+pub fn parse_script(script: &str) -> Result<Vec<(Duration, Control)>, String> {
+    let mut out = Vec::new();
+    for item in script.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let bad = || format!("--viewer-script: {item:?} isn't SECONDS:CONTROL");
+        let (at, what) = item.split_once(':').ok_or_else(bad)?;
+        let at: f64 = at.parse().map_err(|_| bad())?;
+        let ticks = |n: &str| n.parse::<u64>().map_err(|_| bad());
+        let c = match what {
+            "pause" => Control::Pause,
+            "play" => Control::Play,
+            "step" => Control::Step,
+            "back" => Control::Back,
+            "rewind" => Control::Rewind(true),
+            "rewind-end" => Control::Rewind(false),
+            "half" => Control::Speed(Speed::Half),
+            "normal" => Control::Speed(Speed::Normal),
+            "double" => Control::Speed(Speed::Double),
+            "fast" => Control::Speed(Speed::Fast),
+            w if w.starts_with("seek+") => Control::SeekBy(ticks(&w[5..])? as i64),
+            w if w.starts_with("seek-") => Control::SeekBy(-(ticks(&w[5..])? as i64)),
+            w if w.starts_with("seek=") => Control::SeekTo(ticks(&w[5..])?),
+            _ => return Err(bad()),
+        };
+        out.push((Duration::from_secs_f64(at.max(0.0)), c));
+    }
+    out.sort_by_key(|(at, _)| *at);
+    Ok(out)
 }
 
 /// A held button repeats after this, then every [`PAD_REPEAT`].
@@ -791,6 +843,30 @@ mod tests {
         }
         .at_tick(301);
         assert_eq!(at.frame, 177);
+    }
+
+    #[test]
+    fn the_script_reads_its_controls_in_time_order() {
+        let s =
+            parse_script("2:seek=900, 1.5:pause,3:seek-300,4:seek+60,5:fast,6:rewind,7:rewind-end")
+                .unwrap();
+        let at = |secs: f64| Duration::from_secs_f64(secs);
+        assert_eq!(
+            s,
+            vec![
+                (at(1.5), Control::Pause),
+                (at(2.0), Control::SeekTo(900)),
+                (at(3.0), Control::SeekBy(-300)),
+                (at(4.0), Control::SeekBy(60)),
+                (at(5.0), Control::Speed(Speed::Fast)),
+                (at(6.0), Control::Rewind(true)),
+                (at(7.0), Control::Rewind(false)),
+            ]
+        );
+        assert!(parse_script("1:jump").is_err());
+        assert!(parse_script("x:pause").is_err());
+        assert!(parse_script("1:seek=x").is_err());
+        assert_eq!(parse_script("").unwrap(), vec![]);
     }
 
     #[test]
