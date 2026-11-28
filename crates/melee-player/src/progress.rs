@@ -311,10 +311,11 @@ mod tests {
         let ended = Arc::new(AtomicBool::new(false));
         let e = ended.clone();
         let w = Wait::start("Restoring", true, move |p| {
-            while !p.cancelled() {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !p.cancelled() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            e.store(true, Relaxed);
+            e.store(p.cancelled(), Relaxed);
         });
         drop(w);
         assert!(ended.load(Relaxed));
@@ -384,8 +385,13 @@ mod tests {
         let mut found = None;
         ctx.viewport(|v| {
             for w in v.this_pass.widgets.layers().flat_map(|(_, w)| w) {
-                if w.sense.senses_click() && w.rect.width() >= 100.0 && w.rect.height() >= 20.0 {
-                    found = Some(w.rect);
+                // The button, not the backdrop that covers the screen.
+                let r = w.rect;
+                if w.sense.senses_click()
+                    && (100.0..200.0).contains(&r.width())
+                    && r.height() >= 20.0
+                {
+                    found = Some(r);
                 }
             }
         });
