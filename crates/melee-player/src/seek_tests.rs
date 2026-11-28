@@ -203,6 +203,15 @@ fn moves(end: u64, within: u64, seed: u64) -> Vec<Move> {
     m.push(Move::Seek(random()));
     m.push(Move::Rewind(12));
     m.push(Move::Seek(random()));
+    // Back 35 ticks from where a seek played on: on Pokémon Stadium, a seek back at 1,183 to 1,148
+    // once found the big screen going back, at 1,159, to a screen last copied before the
+    // seek's last 10 ticks.
+    for t in [1143, 1400, 1650] {
+        if t + 5 + AFTER <= top {
+            m.push(Move::Seek(t));
+            m.push(Move::Seek(t + 5));
+        }
+    }
     if end <= within {
         m.push(Move::Seek(end.saturating_sub(10)));
         m.push(Move::Seek(end));

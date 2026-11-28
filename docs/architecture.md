@@ -83,4 +83,6 @@ The game's save lives outside the simulation in `melee-save`, which reads memory
 
 melee-hd stays rollback-ready all the same, because a base can't be made so from outside: a snapshot is a `clone`, a restore and the ticks replayed after it reproduce the straight run bit for bit and allocate nothing, inputs come from outside the simulation, and state only the display pass sets is recomputed when ticks are replayed ([the engine notes](engine.md)). A sync test checks this every tick ([the oracle](oracle.md#sync-test), `melee-oracle sync-test`): it restores the state from up to 8 ticks before, replays the ticks since and fails on any difference from the straight run, every field of the state compared bit for bit.
 
+The replay viewer's pause, seek and rewind (milestone 7's task 15) are melee-hd's own, on the same snapshots: keyframes of a replay's match and its mixer, restored and played on ([the player](player.md#replay-viewer-controls)).
+
 The follow-on's netplay is planned as rollback over these snapshots behind two traits, a `Matchmaker` (own server, direct IP, LAN, and Slippi's if the Slippi team agrees) and a wire protocol, with the Slippi ruleset as the online default. Neither repository connects to Slippi's matchmaking servers until the Slippi team is asked.
