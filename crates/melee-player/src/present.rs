@@ -195,6 +195,20 @@ pub fn describe(adapter: &wgpu::Adapter) -> String {
     format!("{}, {:?}", info.name, info.backend)
 }
 
+/// The log's line when the player draws with OpenGL, which it does only where nothing else
+/// draws, or when `WGPU_BACKEND` asks for it.
+fn opengl_line(chosen: melee_gpu::needs::Chosen, backend: wgpu::Backend) -> Option<&'static str> {
+    match (chosen, backend) {
+        (melee_gpu::needs::Chosen::Fallback, _) => {
+            Some("drawing with OpenGL: neither Vulkan nor DirectX 12 is available")
+        }
+        (melee_gpu::needs::Chosen::FromEnv, wgpu::Backend::Gl) => {
+            Some("drawing with OpenGL: WGPU_BACKEND asks for it")
+        }
+        _ => None,
+    }
+}
+
 /// The GPU: the renderer and the window share its device.
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -211,14 +225,20 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    /// The GPU for drawing offscreen.
     pub fn new() -> Gpu {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .expect("a GPU adapter");
+        Gpu::for_display(None)
+    }
+
+    /// The GPU for drawing into windows on `display`, the event loop's connection to the window
+    /// system: GL's instance needs it to make a window's surface on Linux (EGL on Wayland or X11).
+    /// The adapter is [`melee_gpu::needs::choose`]'s: Vulkan's, DX12's or Metal's, else GL's.
+    pub fn for_display(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> Gpu {
+        let (instance, adapter, chosen) = melee_gpu::needs::choose(display)
+            .unwrap_or_else(|e| panic!("no GPU to draw with: {e}"));
+        if let Some(line) = opengl_line(chosen, adapter.get_info().backend) {
+            eprintln!("{line}");
+        }
         Gpu::with_adapter(instance, adapter)
     }
 
@@ -231,16 +251,14 @@ impl Gpu {
         } else {
             wgpu::Features::empty()
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("melee-hd"),
-            required_features: wgpu::Features::DUAL_SOURCE_BLENDING
-                | (adapter.features()
-                    & (wgpu::Features::PIPELINE_CACHE
-                        | wgpu::Features::SHADER_EARLY_DEPTH_TEST
-                        | timestamps)),
-            ..Default::default()
-        }))
-        .expect("a GPU device");
+        let desc = melee_gpu::needs::descriptor(
+            &adapter,
+            "melee-hd",
+            wgpu::Features::PIPELINE_CACHE | timestamps,
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", melee_gpu::needs::describe(&adapter)));
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&desc)).expect("a GPU device");
         let timer = melee_gpu::GpuTimer::new(&device, &queue);
         let gpu = describe(&adapter);
         device.set_device_lost_callback(move |reason, message| {
@@ -720,14 +738,31 @@ impl GpuDone {
         let (send, frames) = mpsc::channel::<(u64, wgpu::SubmissionIndex)>();
         let (tell, done) = mpsc::channel();
         let device = device.clone();
+        // On GL a wait holds the context's lock, which the drawing thread may wait on for only
+        // a second (`melee_gpu::needs::serial`): it asks without waiting, often, instead.
+        let serial = melee_gpu::needs::serial(&device);
         let thread = std::thread::Builder::new()
             .name("gpu-done".into())
             .spawn(move || {
                 for (id, index) in frames {
-                    let waited = device.poll(wgpu::PollType::Wait {
-                        submission_index: Some(index),
-                        timeout: Some(Duration::from_secs(1)),
-                    });
+                    let waited = if serial {
+                        let start = Instant::now();
+                        loop {
+                            let r = device.poll(wgpu::PollType::Wait {
+                                submission_index: Some(index.clone()),
+                                timeout: Some(Duration::ZERO),
+                            });
+                            if r.is_ok() || start.elapsed() > Duration::from_secs(1) {
+                                break r;
+                            }
+                            std::thread::sleep(Duration::from_micros(250));
+                        }
+                    } else {
+                        device.poll(wgpu::PollType::Wait {
+                            submission_index: Some(index),
+                            timeout: Some(Duration::from_secs(1)),
+                        })
+                    };
                     if waited.is_ok() && tell.send((id, Instant::now())).is_err() {
                         break;
                     }
@@ -871,5 +906,22 @@ mod tests {
         assert_eq!(Aspect::wide(16.0 / 9.0).efb_width(1), 854);
         assert_eq!(Aspect::wide(21.0 / 9.0).max_scale(), 7);
         assert_eq!(Aspect::GAME.max_scale(), 8);
+    }
+
+    #[test]
+    fn the_log_says_when_the_player_draws_with_opengl() {
+        use melee_gpu::needs::Chosen;
+        use wgpu::Backend;
+        assert_eq!(
+            opengl_line(Chosen::Fallback, Backend::Gl),
+            Some("drawing with OpenGL: neither Vulkan nor DirectX 12 is available")
+        );
+        assert_eq!(
+            opengl_line(Chosen::FromEnv, Backend::Gl),
+            Some("drawing with OpenGL: WGPU_BACKEND asks for it")
+        );
+        assert_eq!(opengl_line(Chosen::FromEnv, Backend::Vulkan), None);
+        assert_eq!(opengl_line(Chosen::Primary, Backend::Vulkan), None);
+        assert_eq!(opengl_line(Chosen::Primary, Backend::Dx12), None);
     }
 }

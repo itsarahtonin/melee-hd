@@ -170,8 +170,13 @@ pub(crate) fn quad(rng: &mut Rng) -> [GpuVertex; 6] {
     [a, b, c, a, c, d]
 }
 
-/// The EFB's depth as stored, read back.
+/// The EFB's depth as stored, read back; nothing on GL, which can't copy a depth texture to a
+/// buffer (wgpu's `DEPTH_TEXTURE_AND_BUFFER_COPIES`: the renderers never do, the tests alone read
+/// depth that way).
 pub(crate) fn read_depth(r: &Renderer) -> Vec<u8> {
+    if crate::needs::serial(&r.device) {
+        return Vec::new();
+    }
     let (width, height) = (EFB_WIDTH, EFB_HEIGHT);
     let row = width * 4;
     let buffer = r.device.create_buffer(&wgpu::BufferDescriptor {
@@ -502,6 +507,69 @@ fn a_draw_whose_uber_pipeline_isnt_made_draws_with_its_specialized_one_made_on_t
     r.finish_specialized();
     assert!(r.tev.uber(key).is_some() && r.tev.uber(clear_key).is_some());
     assert_eq!(r.tev.stats.uber_waited, 0);
+}
+
+/// `Serial`, GL's mode (`needs::serial`): nothing is made on a thread or ahead of the draws. A
+/// list's uber pipelines aren't made, a draw makes its specialized pipeline where it's drawn and
+/// not its uber one, and the frame is the uber shader's.
+#[test]
+fn serially_a_draw_makes_its_own_specialized_pipeline_and_no_uber_one() {
+    let Some(mut r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    let mut uber = Renderer::with_device(r.device.clone(), r.queue().clone());
+    let seed = 0x3C6E_F372_FE94_F82B;
+    let (ids, levels) = textures(&mut r, &mut Rng(seed));
+    let (uber_ids, _) = textures(&mut uber, &mut Rng(seed));
+    r.tev.mode = TevMode::Serial;
+    let mut rng = Rng(seed ^ 1);
+    let s = state(&mut rng);
+    let vs = quad(&mut rng);
+    let listed = PipelineKey {
+        early_z: false,
+        ..Renderer::pipeline_key(&state(&mut rng))
+    };
+    r.warm(&[listed.pack()]);
+    let other = state(&mut rng);
+    let mut entry = Renderer::pipeline_key(&other).pack().to_vec();
+    entry.extend_from_slice(&tev::Uid::of(&other.bp, MODE_DRAW).0);
+    r.warm_specialized(std::slice::from_ref(&entry));
+    r.warm_shipped(&[entry]);
+    assert_eq!(
+        (r.tev.stats.made, r.tev.stats.uber_made),
+        (0, 0),
+        "a list's pipelines made ahead"
+    );
+    let drawn = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Serial);
+    let key = PipelineKey {
+        blend: None,
+        const_alpha: false,
+        write_color: true,
+        write_alpha: true,
+        depth_compare: Some(7),
+        depth_write: true,
+        early_z: false,
+        vertices: Default::default(),
+    };
+    assert!(r.tev.uber(key).is_none(), "the uber pipeline was made");
+    assert!(!r.tev.threads_started(), "a shader thread was started");
+    let st = r.tev.stats;
+    assert_eq!(
+        (st.made, st.uber_made, st.specialized_calls, st.uber_calls),
+        (1, 0, 1, 0),
+        "drawn with its specialized pipeline, made at the draw"
+    );
+    let expected = draw(
+        &mut uber,
+        &s,
+        &vs,
+        uber_ids,
+        levels,
+        MODE_DRAW,
+        TevMode::Off,
+    );
+    assert!(drawn == expected, "the frame isn't the uber shader's");
 }
 
 /// Warming a list's uber pipelines doesn't make them before the first frame: they're made on

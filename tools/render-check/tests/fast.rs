@@ -141,6 +141,42 @@ macro_rules! identical {
             )*
         }
 
+        /// The exact renderer on GL (`--test-backend gl`, the player's fallback) against the
+        /// exact renderer on the default backend (Vulkan, DX12 or Metal): each frame within
+        /// the tolerance (docs/player.md, "The GL fallback").
+        mod on_gl {
+            use super::*;
+
+            $(
+                #[test]
+                #[ignore = "needs the disc, ssbm-rs's local data, the Slippi replays and a GL driver"]
+                fn $name() {
+                    within_with(
+                        &$game,
+                        &[$($frame),*],
+                        &["--renderer", "exact", "--test-backend", "gl"],
+                    );
+                }
+            )*
+        }
+
+        /// The fast renderer on GL against the exact renderer on the default backend.
+        mod the_fast_renderer_on_gl {
+            use super::*;
+
+            $(
+                #[test]
+                #[ignore = "needs the disc, ssbm-rs's local data, the Slippi replays and a GL driver"]
+                fn $name() {
+                    within_with(
+                        &$game,
+                        &[$($frame),*],
+                        &["--renderer", "fast", "--test-backend", "gl"],
+                    );
+                }
+            )*
+        }
+
         /// The fast renderer on its threads (`--threaded`), as the player draws: each frame's
         /// stream run on a thread of its own as it's built, and the flushes encoded and
         /// submitted on another (its geometry is the CPU's transforms of the meshes, its image

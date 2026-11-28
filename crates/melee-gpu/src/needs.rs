@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What the renderers need of a GPU, the adapter they take and the device they ask for on it.
+//!
+//! The adapter is Vulkan's, DX12's or Metal's (wgpu's primary backends) when one meets the needs,
+//! else wgpu's GL backend's (WGL on Windows, EGL elsewhere): [`choose`]. `WGPU_BACKEND` names the
+//! backends to take instead (`WGPU_BACKEND=gl` forces GL). Both renderers run on GL as they are,
+//! from desktop GL 4.3 on ([`gl_context`]), drawing on one thread ([`serial`]); docs/player.md's
+//! "The GL fallback" has the survey.
+//!
+//! The device asks for wgpu's default limits, each lowered to the adapter's own where it has less
+//! (a GL driver reports what GL has, and some of that is below wgpu's defaults though more than
+//! the renderers use), and refuses an adapter below [`used_limits`], what the renderers use.
+
+/// The features both renderers need: GX's blending reads the TEV's alpha as a second source.
+pub const REQUIRED: wgpu::Features = wgpu::Features::DUAL_SOURCE_BLENDING;
+
+/// The features taken where the adapter has them: the depth test before the fragment shader where
+/// the shader promises a depth no nearer (melee-gpu's `early_z`).
+pub const OPTIONAL: wgpu::Features = wgpu::Features::SHADER_EARLY_DEPTH_TEST;
+
+/// The limits the renderers use: wgpu's downlevel defaults (what every backend wgpu runs on has),
+/// raised where they use more.
+pub fn used_limits() -> wgpu::Limits {
+    wgpu::Limits {
+        // The EFB at the player's largest scales (8x is 5120 by 4224 at 4:3, wider for wider
+        // aspect ratios).
+        max_texture_dimension_2d: 8192,
+        // The fast renderer's transforms on the GPU (xform.wgsl) bind eight storage buffers.
+        max_storage_buffers_per_shader_stage: 8,
+        ..wgpu::Limits::downlevel_defaults()
+    }
+}
+
+/// The limits asked of `adapter`: wgpu's defaults, each lowered to the adapter's own where it
+/// has less. An adapter below [`used_limits`] in any of them can't run the renderers: the error
+/// names each such limit, what's used and what it has.
+pub fn limits(adapter: &wgpu::Adapter) -> Result<wgpu::Limits, String> {
+    limits_of(&adapter.limits())
+}
+
+fn limits_of(has: &wgpu::Limits) -> Result<wgpu::Limits, String> {
+    let asked = wgpu::Limits::default().or_worse_values_from(has);
+    let mut short = Vec::new();
+    used_limits().check_limits_with_fail_fn(&asked, false, |name, used, has| {
+        short.push(format!("{name} {has} (used: {used})"));
+    });
+    if short.is_empty() {
+        Ok(asked)
+    } else {
+        Err(format!("too low: {}", short.join(", ")))
+    }
+}
+
+/// The device both renderers ask `adapter` for: [`REQUIRED`]'s features, [`OPTIONAL`]'s and
+/// `optional`'s where the adapter has them, and [`limits`]; or why the adapter can't run them.
+pub fn descriptor(
+    adapter: &wgpu::Adapter,
+    label: &'static str,
+    optional: wgpu::Features,
+) -> Result<wgpu::DeviceDescriptor<'static>, String> {
+    let missing = REQUIRED - adapter.features();
+    if !missing.is_empty() {
+        return Err(format!("missing {missing:?}"));
+    }
+    let info = adapter.get_info();
+    if info.backend == wgpu::Backend::Gl {
+        gl_context(&info.driver_info)?;
+    }
+    Ok(wgpu::DeviceDescriptor {
+        label: Some(label),
+        required_features: REQUIRED | (adapter.features() & (OPTIONAL | optional)),
+        required_limits: limits(adapter)?,
+        ..Default::default()
+    })
+}
+
+/// Whether everything on `device` must happen on the thread that draws: on GL. wgpu's GL backend
+/// has one context, behind a lock that every call takes and that a thread waits on for at most a
+/// second on WGL (6 on EGL) before wgpu panics, and a pipeline's compile holds it throughout
+/// (the uber shader's took NVIDIA's Windows driver over a second, its first frame's on
+/// llvmpipe more than six). So on GL the renderers make each pipeline where a draw needs it
+/// (`TevMode::Serial`), nothing ahead on threads of their own, and the player draws on one
+/// thread.
+pub fn serial(device: &wgpu::Device) -> bool {
+    device.adapter_info().backend == wgpu::Backend::Gl
+}
+
+/// Whether a GL context whose `GL_VERSION` is `version` (wgpu's adapter's `driver_info`) can run
+/// the renderers: desktop GL 4.3 or later. wgpu writes the shaders as GLSL of the context's own
+/// version (naga's GLSL backend), and the renderers' need GLSL 4.30: the exact renderer's vertex
+/// shader reads its vertices from a storage buffer and the fast renderer's transforms are a
+/// compute shader, both core from 4.30 (naga writes no extension for either below it), and
+/// gx.wgsl interpolates its colors without perspective (`noperspective`), which no GLSL ES has.
+/// The driver's extensions don't help: wgpu reports storage buffers and compute shaders from
+/// them, but naga's shaders don't ask for them, and the driver refuses them. NVIDIA's EGL gives
+/// the 3.3 context wgpu asks for (its `GL_VERSION` "3.3.0 NVIDIA 580.178.04" on the worker),
+/// Mesa's and WGL's their highest.
+fn gl_context(version: &str) -> Result<(), String> {
+    let v = version.trim();
+    if v.starts_with("OpenGL ES") {
+        return Err(format!(
+            "OpenGL ES ({v}): the shaders need desktop OpenGL 4.3"
+        ));
+    }
+    let mut parts = v
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    if (major, minor) >= (4, 3) {
+        Ok(())
+    } else {
+        Err(format!(
+            "OpenGL {major}.{minor} ({v}): the shaders need OpenGL 4.3 (storage buffers and compute shaders)"
+        ))
+    }
+}
+
+/// Why the adapter [`choose`] took is the one it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Chosen {
+    /// The primary backends' (Vulkan, DX12, Metal).
+    Primary,
+    /// GL's, since no primary backend gave an adapter that meets the needs.
+    Fallback,
+    /// The backends `WGPU_BACKEND` names.
+    FromEnv,
+}
+
+/// The adapter both renderers take, its instance, and why it's that one: the high-performance
+/// adapter that meets the needs among Vulkan's, DX12's and Metal's, else among GL's, a GPU before
+/// a software rasterizer ([`pick`]), or among `WGPU_BACKEND`'s backends when it's set. `display`
+/// is the window system's connection, which GL's instance needs to make a window's surface on
+/// EGL (Wayland and X11); a GL instance made without one draws offscreen only.
+pub fn choose(
+    display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+) -> Result<(wgpu::Instance, wgpu::Adapter, Chosen), String> {
+    let base = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    if wgpu::Backends::from_env().is_some() {
+        let desc = match display {
+            Some(d) => base.with_display_handle(d),
+            None => base,
+        };
+        let instance = wgpu::Instance::new(desc);
+        let adapter = suitable(&instance)?;
+        return Ok((instance, adapter, Chosen::FromEnv));
+    }
+    let primary = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let first = suitable(&primary);
+    // A GPU there is taken without asking GL (its instance costs a context).
+    if let Ok(a) = &first
+        && a.get_info().device_type != wgpu::DeviceType::Cpu
+    {
+        return Ok((primary, first.expect("an adapter"), Chosen::Primary));
+    }
+    let desc = wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    };
+    let desc = match display {
+        Some(d) => desc.with_display_handle(d),
+        None => desc,
+    };
+    let gl = wgpu::Instance::new(desc);
+    let second = suitable(&gl);
+    let kind = |r: &Result<wgpu::Adapter, String>| r.as_ref().ok().map(|a| a.get_info().device_type);
+    match (pick(kind(&first), kind(&second)), first, second) {
+        (Some(Chosen::Primary), Ok(a), _) => Ok((primary, a, Chosen::Primary)),
+        (Some(Chosen::Fallback), _, Ok(a)) => Ok((gl, a, Chosen::Fallback)),
+        (_, Err(p), Err(g)) => Err(format!("{p}; on OpenGL: {g}")),
+        _ => unreachable!("pick takes an adapter there is"),
+    }
+}
+
+/// Which adapter to take of the primary backends' and GL's (each `None` where there's none that
+/// meets the needs): a GPU before a software rasterizer (llvmpipe and lavapipe, WARP), then the
+/// primary backends before GL. llvmpipe draws visibly unlike a GPU (docs/player.md, "The GL
+/// fallback"), so a machine with a GPU on GL alone takes it before lavapipe's Vulkan.
+fn pick(primary: Option<wgpu::DeviceType>, gl: Option<wgpu::DeviceType>) -> Option<Chosen> {
+    let gpu = |t: Option<wgpu::DeviceType>| t.is_some_and(|t| t != wgpu::DeviceType::Cpu);
+    if gpu(primary) {
+        Some(Chosen::Primary)
+    } else if gpu(gl) {
+        Some(Chosen::Fallback)
+    } else if primary.is_some() {
+        Some(Chosen::Primary)
+    } else if gl.is_some() {
+        Some(Chosen::Fallback)
+    } else {
+        None
+    }
+}
+
+/// The high-performance adapter `instance` gives, if it meets the needs.
+fn suitable(instance: &wgpu::Instance) -> Result<wgpu::Adapter, String> {
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no GPU adapter ({e})"))?;
+    descriptor(&adapter, "check", wgpu::Features::empty())
+        .map_err(|e| format!("{} can't draw melee-hd's frames: {e}", describe(&adapter)))?;
+    Ok(adapter)
+}
+
+/// The adapter's name, backend and driver, for messages.
+pub fn describe(adapter: &wgpu::Adapter) -> String {
+    let info = adapter.get_info();
+    format!(
+        "{} ({:?}, {} {})",
+        info.name, info.backend, info.driver, info.driver_info
+    )
+}
+
+/// What the renderers need from `adapter` and whether it has each, a line each: the survey
+/// (`melee-render-check gpu`).
+pub fn report(adapter: &wgpu::Adapter) -> String {
+    use std::fmt::Write;
+    let info = adapter.get_info();
+    let mut out = String::new();
+    let _ = writeln!(out, "adapter: {}", describe(adapter));
+    let _ = writeln!(out, "  type: {:?}", info.device_type);
+    let features = adapter.features();
+    let wanted = [
+        (
+            "DUAL_SOURCE_BLENDING",
+            wgpu::Features::DUAL_SOURCE_BLENDING,
+            "needed",
+        ),
+        (
+            "SHADER_EARLY_DEPTH_TEST",
+            wgpu::Features::SHADER_EARLY_DEPTH_TEST,
+            "optional",
+        ),
+        (
+            "TIMESTAMP_QUERY",
+            wgpu::Features::TIMESTAMP_QUERY,
+            "optional (GPU timing)",
+        ),
+        (
+            "PIPELINE_CACHE",
+            wgpu::Features::PIPELINE_CACHE,
+            "optional (the player)",
+        ),
+    ];
+    for (name, f, why) in wanted {
+        let has = if features.contains(f) { "yes" } else { "NO" };
+        let _ = writeln!(out, "  feature {name} ({why}): {has}");
+    }
+    let down = adapter.get_downlevel_capabilities();
+    let _ = writeln!(
+        out,
+        "  downlevel: compliant {}, {:?}",
+        down.is_webgpu_compliant(),
+        down.flags
+    );
+    let flags = [
+        ("VERTEX_STORAGE", wgpu::DownlevelFlags::VERTEX_STORAGE),
+        ("FRAGMENT_STORAGE", wgpu::DownlevelFlags::FRAGMENT_STORAGE),
+        ("COMPUTE_SHADERS", wgpu::DownlevelFlags::COMPUTE_SHADERS),
+        (
+            "MULTISAMPLED_SHADING",
+            wgpu::DownlevelFlags::MULTISAMPLED_SHADING,
+        ),
+        ("INDEPENDENT_BLEND", wgpu::DownlevelFlags::INDEPENDENT_BLEND),
+        (
+            "FULL_DRAW_INDEX_UINT32",
+            wgpu::DownlevelFlags::FULL_DRAW_INDEX_UINT32,
+        ),
+    ];
+    for (name, f) in flags {
+        let has = if down.flags.contains(f) { "yes" } else { "NO" };
+        let _ = writeln!(out, "  downlevel {name}: {has}");
+    }
+    let has = adapter.limits();
+    let mut below = Vec::new();
+    wgpu::Limits::default().check_limits_with_fail_fn(&has, false, |name, default, has| {
+        below.push(format!("{name} {has} (default {default})"));
+    });
+    let _ = writeln!(
+        out,
+        "  limits below wgpu's defaults: {}",
+        if below.is_empty() {
+            "none".to_owned()
+        } else {
+            below.join(", ")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  limits the renderers use: {}",
+        match limits_of(&has) {
+            Ok(_) => "all within the adapter's".to_owned(),
+            Err(e) => e,
+        }
+    );
+    use wgpu::TextureFormat as F;
+    for format in [
+        F::Rgba8Unorm,
+        F::Rgba8UnormSrgb,
+        F::Bgra8Unorm,
+        F::Rgba8Uint,
+        F::Rg8Uint,
+        F::R32Float,
+        F::Depth32Float,
+    ] {
+        let f = adapter.get_texture_format_features(format);
+        let _ = writeln!(
+            out,
+            "  format {format:?}: {:?}, {:?}",
+            f.allowed_usages, f.flags
+        );
+    }
+    let _ = write!(
+        out,
+        "  device: {}",
+        match descriptor(adapter, "check", wgpu::Features::empty()) {
+            Ok(_) => "meets the needs".to_owned(),
+            Err(e) => format!("CAN'T DRAW: {e}"),
+        }
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_limits_asked_are_the_defaults_where_the_adapter_has_them() {
+        let roomy = wgpu::Limits {
+            max_texture_dimension_2d: 32768,
+            max_storage_buffers_per_shader_stage: 64,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(limits_of(&roomy), Ok(wgpu::Limits::default()));
+    }
+
+    #[test]
+    fn a_limit_below_the_defaults_but_above_whats_used_is_asked_at_the_adapters() {
+        let gl = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 8,
+            max_inter_stage_shader_variables: 15,
+            max_compute_workgroup_storage_size: 16384,
+            max_color_attachments: 4,
+            ..wgpu::Limits::default()
+        };
+        let asked = limits_of(&gl).unwrap();
+        assert_eq!(asked.max_inter_stage_shader_variables, 15);
+        assert_eq!(asked.max_color_attachments, 4);
+        assert_eq!(asked.max_texture_dimension_2d, 8192);
+    }
+
+    #[test]
+    fn a_gpu_comes_before_a_software_rasterizer_and_the_primary_backends_before_gl() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
+        assert_eq!(pick(Some(DiscreteGpu), Some(Other)), Some(Chosen::Primary));
+        assert_eq!(pick(Some(IntegratedGpu), None), Some(Chosen::Primary));
+        // lavapipe's Vulkan beside a GPU's GL (NVIDIA's and Mesa's report `Other`).
+        assert_eq!(pick(Some(Cpu), Some(Other)), Some(Chosen::Fallback));
+        assert_eq!(pick(None, Some(Other)), Some(Chosen::Fallback));
+        // Software alone: lavapipe or WARP before llvmpipe.
+        assert_eq!(pick(Some(Cpu), Some(Cpu)), Some(Chosen::Primary));
+        assert_eq!(pick(None, Some(Cpu)), Some(Chosen::Fallback));
+        assert_eq!(pick(None, None), None);
+    }
+
+    #[test]
+    fn gl_contexts_from_4_3_on_run_the_renderers() {
+        // WGL on this PC (2026-11-28), Mesa's llvmpipe and NVIDIA's EGL on the worker.
+        assert_eq!(gl_context(" 4.6.0 NVIDIA 621.24"), Ok(()));
+        assert_eq!(
+            gl_context("4.5 (Core Profile) Mesa 26.0.8-1ubuntu0.3"),
+            Ok(())
+        );
+        assert_eq!(gl_context("4.3.0 Build 31.0.101.2135"), Ok(()));
+        assert!(
+            gl_context(" 3.3.0 NVIDIA 580.178.04")
+                .unwrap_err()
+                .starts_with("OpenGL 3.3 ")
+        );
+        assert!(gl_context("4.2.0 - Build 10.18.10.5161").is_err());
+        assert!(
+            gl_context("OpenGL ES 3.2 NVIDIA 580.178.04")
+                .unwrap_err()
+                .starts_with("OpenGL ES")
+        );
+        assert!(gl_context("").is_err());
+    }
+
+    #[test]
+    fn a_limit_below_whats_used_is_refused_by_name() {
+        let small = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 4,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(
+            limits_of(&small),
+            Err("too low: max_storage_buffers_per_shader_stage 4 (used: 8)".to_owned())
+        );
+    }
+}

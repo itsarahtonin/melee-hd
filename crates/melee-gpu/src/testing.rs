@@ -13,8 +13,9 @@
 
 use crate::Renderer;
 
-/// The adapter the player and [`Renderer::new`] pick (the high-performance one), or `None`,
-/// noted on stderr, when there is none or it is a software adapter: the test skips.
+/// The adapter the player and [`Renderer::new`] pick ([`crate::needs::choose`]: the
+/// high-performance one, GL's where Vulkan, DX12 and Metal give none, or `WGPU_BACKEND`'s), or
+/// `None`, noted on stderr, when there is none or it is a software adapter: the test skips.
 pub fn adapter() -> Option<wgpu::Adapter> {
     instance_and_adapter().map(|(_, adapter)| adapter)
 }
@@ -22,15 +23,10 @@ pub fn adapter() -> Option<wgpu::Adapter> {
 /// [`adapter`] with the instance it came from, for a test that keeps both (the player's
 /// `present::Gpu`), or `None` (skip).
 pub fn instance_and_adapter() -> Option<(wgpu::Instance, wgpu::Adapter)> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    })) {
-        Ok(a) => a,
+    let (instance, adapter) = match crate::needs::choose(None) {
+        Ok((instance, adapter, _)) => (instance, adapter),
         Err(e) => {
-            eprintln!("skipped: no GPU adapter ({e})");
+            eprintln!("skipped: {e}");
             return None;
         }
     };

@@ -3405,6 +3405,9 @@ fn save_menus(handoff: handoff::Handoff<Option<Gpu>>) {
 }
 
 fn gpu_for(renderer: melee_gpu::Renderer, one_thread: bool, fast: bool) -> Gpu {
+    // On GL the renderer's thread and this one would wait on the context's one lock, which
+    // wgpu gives up on after a second (`melee_gpu::needs::serial`): one thread draws.
+    let one_thread = one_thread || melee_gpu::needs::serial(renderer.device());
     if fast {
         Gpu::fast(renderer, !one_thread)
     } else if one_thread {
@@ -4174,7 +4177,7 @@ fn run(args: Args) -> ExitCode {
         winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut b, true);
         b.build().expect("an event loop")
     };
-    let gpu = present::Gpu::new();
+    let gpu = present::Gpu::for_display(Some(Box::new(event_loop.owned_display_handle())));
     let scan = args.flicker_scan.then(|| flicker::Scan::new(&gpu));
     let mut frames = Frames::new();
     if let Some(s) = &session {

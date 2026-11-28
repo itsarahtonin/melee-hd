@@ -29,6 +29,7 @@ mod material_tests;
 pub mod mesh;
 #[cfg(test)]
 mod mesh_tests;
+pub mod needs;
 #[cfg(test)]
 mod scaled_copy_tests;
 mod submit;
@@ -1012,29 +1013,17 @@ fn blend_factor(factor: u32, is_src: bool) -> wgpu::BlendFactor {
 impl Renderer {
     /// A renderer on a headless device.
     pub fn new() -> Result<Self, String> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let (_, adapter, _) = needs::choose(None)?;
         if std::env::var_os("GX_ADAPTER").is_some() {
-            let info = adapter.get_info();
-            eprintln!("GPU: {} ({:?}, {})", info.name, info.backend, info.driver);
+            eprintln!("GPU: {}", needs::describe(&adapter));
         }
         Self::with_adapter(&adapter)
     }
 
     pub fn with_adapter(adapter: &wgpu::Adapter) -> Result<Self, String> {
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("melee-gpu"),
-            required_features: wgpu::Features::DUAL_SOURCE_BLENDING
-                | (adapter.features() & wgpu::Features::SHADER_EARLY_DEPTH_TEST),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU device: {e}"))?;
+        let desc = needs::descriptor(adapter, "melee-gpu", wgpu::Features::empty())?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc))
+            .map_err(|e| format!("no GPU device: {e}"))?;
         Ok(Self::with_device(device, queue))
     }
 
@@ -1169,7 +1158,7 @@ impl Renderer {
         });
         let copier = copy::Copier::new(&device, &targets.efb_view);
         let tev = tev::Specializer::new(
-            tev::TevMode::from_env(),
+            tev::TevMode::for_device(&device),
             tev::Maker {
                 device: device.clone(),
                 layout,
@@ -3169,7 +3158,9 @@ impl Renderer {
     /// renderer, after its pipeline cache (a renderer that stays the exact one keeps them unused,
     /// two buffers of 1 MB); `Gpu::fast` calls it too.
     pub fn make_ahead(&mut self) {
-        if self.gpu_meshes.is_some() || self.making.0.is_some() {
+        // On GL a thread compiling holds the context's lock that the drawing thread waits on
+        // (`needs::serial`): the first frame makes them.
+        if self.gpu_meshes.is_some() || self.making.0.is_some() || needs::serial(&self.device) {
             return;
         }
         let (device, checks, cache) = (self.device.clone(), self.checks, self.cache.clone());

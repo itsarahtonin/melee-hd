@@ -232,20 +232,40 @@ impl Uid {
 /// How draws get their specialized shaders (`MELEE_TEV`): never (`0`), made on threads of
 /// their own while the uber shader draws (the default), or made as a draw first needs them,
 /// waiting (`sync`), so every draw has its own: for checking them against the uber shader.
+/// On GL, `Serial` (`serial`): as `Sync`, but the uber shader's pipelines only for a draw that
+/// needs one, and none made for the saved lists ahead of the draws (see [`TevMode::for_device`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TevMode {
     Off,
     Async,
     Sync,
+    Serial,
 }
 
 impl TevMode {
     pub fn from_env() -> TevMode {
+        Self::env().unwrap_or(TevMode::Async)
+    }
+
+    fn env() -> Option<TevMode> {
         match std::env::var("MELEE_TEV").as_deref() {
-            Ok("0" | "off") => TevMode::Off,
-            Ok("sync") => TevMode::Sync,
-            _ => TevMode::Async,
+            Ok("0" | "off") => Some(TevMode::Off),
+            Ok("sync") => Some(TevMode::Sync),
+            Ok("serial") => Some(TevMode::Serial),
+            Ok("async") => Some(TevMode::Async),
+            _ => None,
         }
+    }
+
+    /// The mode for a renderer on `device`: `MELEE_TEV`'s, else `Serial` on GL
+    /// ([`crate::needs::serial`]: no pipeline made on a thread beside the one drawing), else
+    /// `Async`.
+    pub fn for_device(device: &wgpu::Device) -> TevMode {
+        Self::env().unwrap_or(if crate::needs::serial(device) {
+            TevMode::Serial
+        } else {
+            TevMode::Async
+        })
     }
 }
 
@@ -731,6 +751,11 @@ impl Specializer {
             return UBER;
         }
         let id = self.intern(uid);
+        // On GL a list's pipelines would hold the context's one lock for minutes before the
+        // first draw: a draw makes its own.
+        if self.mode == TevMode::Serial && ask != Ask::Draw {
+            return id;
+        }
         if self.pipelines.contains_key(&(key, id)) {
             if ask != Ask::Shipped && !self.unlisted.is_empty() && self.unlisted.remove(&(key, id))
             {
@@ -754,7 +779,7 @@ impl Specializer {
         }
         self.pipelines.insert((key, id), None);
         let job = Job { key, id, uid };
-        if self.mode == TevMode::Sync {
+        if matches!(self.mode, TevMode::Sync | TevMode::Serial) {
             let made = make(&self.maker, &self.modules, &job);
             self.note(made);
             return id;
@@ -821,6 +846,12 @@ impl Specializer {
             },
         );
         self.uber_pending += 1;
+        // Serial: left for a draw that needs it (`ready` makes it then); every other draw has
+        // its specialized pipeline, which takes the driver milliseconds where this takes
+        // seconds.
+        if self.mode == TevMode::Serial {
+            return;
+        }
         if self.mode != TevMode::Async {
             self.uber_now(key);
             return;
@@ -958,6 +989,12 @@ impl Specializer {
         }
         self.stats.waited += start.elapsed();
         crate::made::add_n(crate::made::What::OnTheSpot, n as u64, start);
+    }
+
+    /// Whether the shader threads were started (tests).
+    #[cfg(test)]
+    pub(crate) fn threads_started(&self) -> bool {
+        self.workers.is_some()
     }
 
     /// How many uber pipelines the threads are making (tests).
