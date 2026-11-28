@@ -607,8 +607,9 @@ fn a_list_s_entries_are_taken_where_this_build_reads_them() {
 
 /// A match's renderer makes what its first frame would otherwise make: the transforms'
 /// pipelines on a thread of their own from when the renderer is made
-/// (`Renderer::make_ahead`), taken at the first mesh drawn, and the copy to the XFB's with the
-/// textures prepared before the match.
+/// (`Renderer::make_ahead`), taken at the first mesh drawn, and the copy to the XFB's on a
+/// thread of their own from then too (a console's first copy took them 3.6 s to make on the
+/// worker, cold), taken with the textures prepared before the match.
 #[test]
 fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
     let Some(mut r) = renderer() else {
@@ -617,6 +618,10 @@ fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
     };
     r.make_ahead();
     assert!(r.making.0.is_some(), "the transforms not made ahead");
+    assert!(
+        r.making_xfb.0.is_some(),
+        "the copy to the XFB's pipelines not made ahead"
+    );
     r.gpu_meshes();
     assert!(r.making.0.is_none() && r.gpu_meshes.is_some());
     r.xfb_on_gpu = true;
@@ -626,6 +631,7 @@ fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
         r.gpu_xfb.is_some(),
         "the copy to the XFB's pipelines not made before the match"
     );
+    assert!(r.making_xfb.0.is_none(), "those made ahead not taken");
 }
 
 /// A replay's wait before its first frame waits for the player's own specialized pipelines, not
@@ -760,8 +766,8 @@ fn a_renderer_drawing_ahead_makes_no_uber_pipeline() {
     r.tev.pause(false);
 }
 
-/// A renderer drawing ahead takes the transforms' pipelines of the renderer it draws for, rather
-/// than make them again (2.9 s with this PC's driver cache cold).
+/// A renderer drawing ahead takes the transforms' and the copy to the XFB's pipelines of the
+/// renderer it draws for, rather than make them again (2.9 s with this PC's driver cache cold).
 #[test]
 fn a_renderer_drawing_ahead_takes_the_other_s_transforms() {
     let Some(mut a) = renderer() else {
@@ -777,6 +783,11 @@ fn a_renderer_drawing_ahead_takes_the_other_s_transforms() {
         b.gpu_meshes.as_ref().unwrap(),
     );
     assert!(ma.same_pipelines(mb), "made again");
+    let (xa, xb) = (a.gpu_xfb.as_ref().unwrap(), b.gpu_xfb.as_ref().unwrap());
+    assert!(
+        xa.pipelines.same(&xb.pipelines),
+        "the XFB copy's made again"
+    );
 }
 
 /// The uber pipelines take no more than a third of the shader threads at once, so a flush's

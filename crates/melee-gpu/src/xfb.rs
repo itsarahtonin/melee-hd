@@ -199,12 +199,69 @@ impl DecodeParams {
     }
 }
 
-/// Copies to the XFB on the GPU (xfb.wgsl), leaving the frame in a texture, as `copy` makes it.
-pub(crate) struct GpuXfb {
+/// The copy to the XFB's pipelines and their layouts: made ahead of the first copy
+/// ([`crate::Renderer::make_ahead`]), as with nothing cached the worker's driver took 3.6 s.
+#[derive(Clone)]
+pub(crate) struct Pipelines {
     encode: wgpu::RenderPipeline,
     decode: wgpu::RenderPipeline,
     decode_layout: wgpu::BindGroupLayout,
     encode_layout: wgpu::BindGroupLayout,
+}
+
+impl Pipelines {
+    /// Made through the driver's pipeline `cache`, where there is one.
+    pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Pipelines {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("xfb"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("xfb.wgsl").into()),
+        });
+        let encode_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("xfb encode"),
+            entries: &[
+                texture_entry(wgpu::TextureSampleType::Float { filterable: false }),
+                uniform_entry(1),
+            ],
+        });
+        let decode_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("xfb decode"),
+            entries: &[
+                texture_entry(wgpu::TextureSampleType::Uint),
+                uniform_entry(1),
+                storage_entry(2),
+                storage_entry(3),
+            ],
+        });
+        Pipelines {
+            encode: pipeline(
+                device,
+                &module,
+                &encode_layout,
+                ("encode", wgpu::TextureFormat::Rg8Uint),
+                cache,
+            ),
+            decode: pipeline(
+                device,
+                &module,
+                &decode_layout,
+                ("decode", wgpu::TextureFormat::Rgba8Unorm),
+                cache,
+            ),
+            decode_layout,
+            encode_layout,
+        }
+    }
+
+    /// Whether `other` is these (tests).
+    #[cfg(test)]
+    pub(crate) fn same(&self, other: &Pipelines) -> bool {
+        self.encode == other.encode && self.decode == other.decode
+    }
+}
+
+/// Copies to the XFB on the GPU (xfb.wgsl), leaving the frame in a texture, as `copy` makes it.
+pub(crate) struct GpuXfb {
+    pub(crate) pipelines: Pipelines,
     encode_params: wgpu::Buffer,
     decode_params: wgpu::Buffer,
     encode_group: wgpu::BindGroup,
@@ -290,8 +347,8 @@ fn pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
     layout: &wgpu::BindGroupLayout,
-    entry: &str,
-    format: wgpu::TextureFormat,
+    (entry, format): (&str, wgpu::TextureFormat),
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("xfb"),
@@ -321,7 +378,7 @@ fn pipeline(
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }
 
@@ -330,27 +387,8 @@ impl GpuXfb {
         device: &wgpu::Device,
         queue: &crate::submit::Ordered,
         efb: &wgpu::TextureView,
+        pipelines: Pipelines,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("xfb"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("xfb.wgsl").into()),
-        });
-        let encode_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("xfb encode"),
-            entries: &[
-                texture_entry(wgpu::TextureSampleType::Float { filterable: false }),
-                uniform_entry(1),
-            ],
-        });
-        let decode_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("xfb decode"),
-            entries: &[
-                texture_entry(wgpu::TextureSampleType::Uint),
-                uniform_entry(1),
-                storage_entry(2),
-                storage_entry(3),
-            ],
-        });
         let g_yu: Vec<f32> = (0..256 * 256)
             .map(|i| 1.164 * ((i >> 8) - 16) as f32 - 0.392 * ((i & 255) - 128) as f32)
             .collect();
@@ -371,24 +409,9 @@ impl GpuXfb {
         };
         let encode_params = buffer(std::mem::size_of::<EncodeParams>());
         let decode_params = buffer(std::mem::size_of::<DecodeParams>());
-        let encode_group = encode_group(device, &encode_layout, efb, &encode_params);
+        let encode_group = encode_group(device, &pipelines.encode_layout, efb, &encode_params);
         Self {
-            encode: pipeline(
-                device,
-                &module,
-                &encode_layout,
-                "encode",
-                wgpu::TextureFormat::Rg8Uint,
-            ),
-            decode: pipeline(
-                device,
-                &module,
-                &decode_layout,
-                "decode",
-                wgpu::TextureFormat::Rgba8Unorm,
-            ),
-            decode_layout,
-            encode_layout,
+            pipelines,
             encode_params,
             decode_params,
             encode_group,
@@ -402,7 +425,12 @@ impl GpuXfb {
 
     /// Copies from `efb` from now on (the EFB made again at another size).
     pub fn set_efb(&mut self, device: &wgpu::Device, efb: &wgpu::TextureView) {
-        self.encode_group = encode_group(device, &self.encode_layout, efb, &self.encode_params);
+        self.encode_group = encode_group(
+            device,
+            &self.pipelines.encode_layout,
+            efb,
+            &self.encode_params,
+        );
     }
 
     /// Copies `rect` (left, top, right, bottom) of the EFB to the XFB as BP 0x52 value `value`
@@ -528,7 +556,7 @@ impl GpuXfb {
         let shown_view = shown.create_view(&Default::default());
         let decode_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("xfb decode"),
-            layout: &self.decode_layout,
+            layout: &self.pipelines.decode_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -550,8 +578,8 @@ impl GpuXfb {
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         for (view, pipeline, group) in [
-            (&yuyv_view, &self.encode, &self.encode_group),
-            (&shown_view, &self.decode, &decode_group),
+            (&yuyv_view, &self.pipelines.encode, &self.encode_group),
+            (&shown_view, &self.pipelines.decode, &decode_group),
         ] {
             let time = self
                 .timer
