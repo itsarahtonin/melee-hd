@@ -11,8 +11,8 @@
 //! melee-hd --settings-shot FILE.png [--size WxH] draws the settings panel to a PNG
 //! latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate]
 //!          [--added-delay FRAMES] [--audio-exclusive] [--tick-timing timer|auto|refresh|vrr]
-//!          [--jit-margin MS]
-//! frames:  [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]
+//!          [--jit-margin MS] [--probe-flash]
+//! frames: [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]
 //! debug:   [--flicker-scan]
 //! perf:    [--perf-report FILE] [--refresh HZ] [--seed N]
 //! ```
@@ -105,6 +105,7 @@ mod predict_tests;
 #[cfg(test)]
 mod prepare_tests;
 mod present;
+mod probe;
 mod quick;
 #[cfg(test)]
 mod rebind_tests;
@@ -217,6 +218,9 @@ struct Args {
     mute: bool,
     /// Starts with the latency overlay shown (F3 toggles it).
     latency_overlay: bool,
+    /// Draws the latency probe's square, white while F9 is held as the ticks read it
+    /// ([`probe`]); F9 then never reaches the game.
+    probe_flash: bool,
     /// How frames are drawn between ticks.
     high_refresh: pacing::Mode,
     /// How ticks are timed, and the just-in-time tick's margin over its costs.
@@ -326,7 +330,7 @@ fn usage() -> String {
         "usage: melee-hd [--p1 NAME] [--p2 NAME] [--p3 NAME] [--p4 NAME] [--stage NAME] [--stocks N] [--minutes N] [--disc ISO] [--replay FILE] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread] [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--bench TICKS [--resize-at TICK:WxH]] [--settings-shot FILE.png [--settings-tab settings|controllers|quick-match|recordings]]\n\
          characters: {}\n\
          stages: {}\n\
-         latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--added-delay FRAMES] [--audio-exclusive] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS]\n\
+         latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--added-delay FRAMES] [--audio-exclusive] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS] [--probe-flash] (tools/latency-probe's square, white while F9 is held)\n\
          frames: [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]\n\
          filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)]\n\
          debug: [--flicker-scan] captures a presented frame that drops out for one frame\n\
@@ -370,6 +374,7 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         audio_exclusive: false,
         mute: false,
         latency_overlay: false,
+        probe_flash: false,
         high_refresh: pacing::Mode::Off,
         tick_timing: jit::Timing::Timer,
         jit_margin: jit::DEFAULT_MARGIN,
@@ -477,6 +482,7 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
             }
             "--mute" => a.mute = true,
             "--latency-overlay" => a.latency_overlay = true,
+            "--probe-flash" => a.probe_flash = true,
             "--high-refresh" => {
                 a.high_refresh = pacing::Mode::parse(&value()?)?;
                 a.given.high_refresh = true;
@@ -1538,6 +1544,8 @@ struct App {
     /// The last second's latency, and the overlay showing it (F3), while it's on.
     live: latency::Live,
     overlay: Option<ui::Painter>,
+    /// `--probe-flash`'s square and the probe key's events.
+    probe: Option<probe::Flash>,
     /// F12 was pressed, or the flicker scan hit: the next frame drawn is captured into this
     /// folder ([`capture`]).
     capture_next: Option<std::path::PathBuf>,
@@ -2340,6 +2348,10 @@ impl App {
             self.note_painter = Some(p);
         }
         let (gpu, overlay, note_painter) = (&self.gpu, &mut self.overlay, &mut self.note_painter);
+        let probe = self.probe.as_mut().map(|p| {
+            p.frame(self.ticks);
+            (p, shown.format())
+        });
         let aspect = self.aspect;
         let meta = flicker::Meta {
             tick: self.ticks,
@@ -2356,6 +2368,10 @@ impl App {
                 (Some(p), None) if options => front::options_line(p, gpu, aspect, view, w, h),
                 _ => {}
             }
+            // Last, over everything.
+            if let Some((p, format)) = probe {
+                p.draw(&gpu.device, &gpu.queue, view, format, w, h);
+            }
         });
         // Kept to draw the settings panel over.
         self.last_image = Some(frame);
@@ -2365,6 +2381,9 @@ impl App {
             self.capture_next = Some(dir.join("after"));
         }
         let presented = presented?;
+        if let Some(p) = &mut self.probe {
+            p.presented(presented.presented, presented.number);
+        }
         self.host_times.frame(
             built - entered,
             presented.presented.saturating_duration_since(start),
@@ -3171,6 +3190,28 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // With `--probe-flash`, the probe's key is the flash's alone: nothing below sees it.
+        if let (
+            Some(p),
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state,
+                        ..
+                    },
+                ..
+            },
+        ) = (&mut self.probe, &event)
+            && p.takes(
+                *code,
+                *state == ElementState::Pressed,
+                self.ticks,
+                self.delay.frames(),
+            )
+        {
+            return;
+        }
         // F11 and Alt+Enter toggle fullscreen, in Melee and with the settings open alike.
         if let WindowEvent::KeyboardInput {
             event:
@@ -4310,6 +4351,7 @@ fn run(args: Args) -> ExitCode {
         delay: melee_input::Delay::new(args.added_delay),
         live: latency::Live::default(),
         overlay: None,
+        probe: args.probe_flash.then(probe::Flash::new),
         capture_next: None,
         scan,
         mode: if args.front {
@@ -4420,6 +4462,9 @@ fn run(args: Args) -> ExitCode {
         );
         log.counts = app.jit.counts;
         log.finish();
+    }
+    if let (Some(p), Some(log)) = (&app.probe, &app.args.latency_log) {
+        p.write(log);
     }
     if let Err(e) = r {
         console::fatal(&format!("the window failed: {e}"));
