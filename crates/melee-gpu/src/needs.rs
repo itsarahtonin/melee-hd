@@ -167,7 +167,8 @@ pub fn choose(
     };
     let gl = wgpu::Instance::new(desc);
     let second = suitable(&gl);
-    let kind = |r: &Result<wgpu::Adapter, String>| r.as_ref().ok().map(|a| a.get_info().device_type);
+    let kind =
+        |r: &Result<wgpu::Adapter, String>| r.as_ref().ok().map(|a| a.get_info().device_type);
     match (pick(kind(&first), kind(&second)), first, second) {
         (Some(Chosen::Primary), Ok(a), _) => Ok((primary, a, Chosen::Primary)),
         (Some(Chosen::Fallback), _, Ok(a)) => Ok((gl, a, Chosen::Fallback)),
