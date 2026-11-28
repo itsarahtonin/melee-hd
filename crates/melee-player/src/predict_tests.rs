@@ -4,8 +4,8 @@
 //! one played straight, every tick's state equal bit for bit (`StateEq`, as the sync test
 //! compares), every tick's output (sounds, rumble, draws) the same, and its sound mixed to the
 //! same samples. The predictions are made each of the ways there are: after odd ticks as the
-//! player makes them, on the prediction's own thread beside the copy of what the tick left on
-//! the tick's (`fill_back`), while a frame is drawn here from the copy of the tick before; after
+//! player makes them, on the tick's thread beside the copy of what the tick left
+//! (`fill_back`), while a frame is drawn here from the copy of the tick before; after
 //! the rest on this thread (`Session::predict`) or beside a frame built from the real state
 //! (`Session::predict_beside`, the paced bench's). Plays the Fox ditto's benchmark replay, whose
 //! predictions come out exact, and a match of the player's own with scripted controllers, whose

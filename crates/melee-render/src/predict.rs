@@ -16,16 +16,16 @@
 //! (`#[clone_from(keep)]` on `Audio::mix`), so the mixer never sees the predicted tick's
 //! audio. The archives the copy shares are loaded data a tick only reads.
 //!
-//! **On a thread of its own.** [`Predictor::predict_beside`] makes it on a thread kept for it
-//! while the calling thread does other work that only reads the real state: the paced bench
-//! draws the real tick's first frame, at t = 0 the tick's own, which blends toward nothing; the
-//! player copies what the tick left for its frames, on the tick's own thread, while the frames
-//! draw the tick before, blending toward the last prediction ([`Predictor::predict_beside_to`]
-//! keeps the new one in a capture of the caller's). The copy and the capture are the
-//! prediction's alone until it's done. The thread lives as long as the predictor, so the
-//! simulation's memos (`melee_sim::memo`, kept per thread) stay warm from tick to tick, and runs
-//! on the game's stack ([`STACK`]). The floating point mode is the thread's too: the caller's
-//! `step` sets it, as on any thread a tick runs on.
+//! **On a thread of its own.** Only the frames after the real tick's first need the prediction:
+//! that first frame, at t = 0, is the tick's own and blends toward nothing. So the paced bench
+//! makes it with [`Predictor::predict_beside`], on a thread kept for it, while the calling thread
+//! draws that first frame from the real state; both only read the real state, and the copy and
+//! the capture are the prediction's alone until it's done. (The player's window draws no frame
+//! at t = 0: it predicts on the tick's own thread right after the tick, beside the frames
+//! before, [`Predictor::predict_to`].) The thread lives
+//! as long as the predictor, so the simulation's memos (`melee_sim::memo`, kept per thread)
+//! stay warm from tick to tick, and runs on the game's stack ([`STACK`]). The floating point
+//! mode is the thread's too: the caller's `step` sets it, as on any thread a tick runs on.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
@@ -126,6 +126,18 @@ impl<S: Ahead> Predictor<S> {
         predict_into(&mut self.copy, &mut self.capture, real, step)
     }
 
+    /// [`Predictor::predict`] with the predicted tick's display pass kept in `to` rather than the
+    /// predictor's own capture: the player's frames blend toward the last prediction, kept
+    /// elsewhere, while the next is made on the tick's thread.
+    pub fn predict_to(
+        &mut self,
+        to: &mut Capture,
+        real: &S,
+        step: impl FnOnce(&mut S) -> Frame,
+    ) -> Result<Cost, String> {
+        predict_into(&mut self.copy, to, real, step)
+    }
+
     /// [`Predictor::predict`] on the prediction's own thread while `here` runs on this one;
     /// returns once both are done, with what `here` returned. `here` must not need the
     /// prediction: it's the real tick's first frame, drawn as the tick left the state. Both read
@@ -144,24 +156,25 @@ impl<S: Ahead> Predictor<S> {
             capture,
             thread,
         } = self;
-        beside(thread, copy, capture, real, step, here)
-    }
-
-    /// [`Predictor::predict_beside`] with the predicted tick's display pass kept in `to` rather
-    /// than the predictor's own capture: the player's frames blend toward the last prediction,
-    /// kept elsewhere, while the next is made beside the copy of what the tick left.
-    pub fn predict_beside_to<R>(
-        &mut self,
-        to: &mut Capture,
-        real: &S,
-        step: impl FnOnce(&mut S) -> Frame + Send,
-        here: impl FnOnce() -> R,
-    ) -> (Result<Cost, String>, R, Beside)
-    where
-        S: Send + Sync,
-    {
-        let Predictor { copy, thread, .. } = self;
-        beside(thread, copy, to, real, step, here)
+        let pool = thread.get_or_insert_with(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .stack_size(STACK)
+                .thread_name(|_| "predict".to_owned())
+                .build()
+                .expect("the prediction's thread")
+        });
+        let mut made = None;
+        let into = &mut made;
+        let mut here_done = None;
+        let r = pool.in_place_scope(|s| {
+            s.spawn(move |_| *into = Some(predict_into(copy, capture, real, step)));
+            let r = here();
+            here_done = Some(Instant::now());
+            r
+        });
+        let waited = here_done.map_or(Duration::ZERO, |t| t.elapsed());
+        (made.expect("the prediction ran"), r, Beside { waited })
     }
 
     /// Forgets the prediction and the copy, for a new match (the thread stays).
@@ -198,37 +211,6 @@ impl<S: Ahead> Predictor<S> {
     pub fn predicted(&self) -> Option<&S> {
         self.copy.as_ref()
     }
-}
-
-/// [`Predictor::predict_beside`] on the predictor's thread (made at its first prediction), copy
-/// and the capture `capture`.
-fn beside<S: Ahead + Send + Sync, R>(
-    thread: &mut Option<rayon::ThreadPool>,
-    copy: &mut Option<S>,
-    capture: &mut Capture,
-    real: &S,
-    step: impl FnOnce(&mut S) -> Frame + Send,
-    here: impl FnOnce() -> R,
-) -> (Result<Cost, String>, R, Beside) {
-    let pool = thread.get_or_insert_with(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .stack_size(STACK)
-            .thread_name(|_| "predict".to_owned())
-            .build()
-            .expect("the prediction's thread")
-    });
-    let mut made = None;
-    let into = &mut made;
-    let mut here_done = None;
-    let r = pool.in_place_scope(|s| {
-        s.spawn(move |_| *into = Some(predict_into(copy, capture, real, step)));
-        let r = here();
-        here_done = Some(Instant::now());
-        r
-    });
-    let waited = here_done.map_or(Duration::ZERO, |t| t.elapsed());
-    (made.expect("the prediction ran"), r, Beside { waited })
 }
 
 /// [`Predictor::predict`] on the predictor's copy and capture: restores the copy from `real`,

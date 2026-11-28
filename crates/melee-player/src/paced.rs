@@ -21,8 +21,8 @@
 //! The player's paced ticks run on a thread of their own ([`Ticker`]) while this thread goes on
 //! drawing the latest tick's frames, so a tick and Extrapolate's prediction of the next run
 //! beside the frames before, not in a frame's time. The frames don't read the live state, which
-//! the tick is changing: they draw a copy of what the latest tick left ([`Shown`]), made on the
-//! tick's thread right after it, beside the prediction on the prediction's own thread
+//! the tick is changing: they draw a copy of what the latest tick left ([`Shown`]), made on a
+//! thread of its own right after the tick while the tick's thread predicts the next
 //! ([`Back::fill`]). The copy and the prediction go to a back pair of buffers while the frames
 //! read the front pair, and the tick's landing swaps them ([`Paced::landed`]). A copy is the
 //! state cloned, so a frame drawn from it is the frame drawn from the real state command for
@@ -88,27 +88,44 @@ pub struct Back {
     pub predictor: Predictor<Run>,
     copy: Option<Shown>,
     toward: Capture,
+    /// The thread the copy is made on beside the prediction, made at the first.
+    copier: Option<rayon::ThreadPool>,
 }
 
 impl Back {
     /// After a tick, on the thread it ran on: copies what it left (`real`) and with `step` (the
-    /// next tick predicted on the predictor's copy) predicts the next tick on the prediction's
-    /// own thread beside the copy. Both only read `real`. The prediction made, if one was.
+    /// next tick predicted on the predictor's copy) predicts the next tick, here, while the copy
+    /// is made on a thread of its own beside it. The prediction runs on the tick's thread, right
+    /// after the real tick and before the next, so the simulation's per-thread memos the one
+    /// fills the other finds, as when both ran on the game thread. Both only read `real`. The
+    /// prediction made, if one was.
     pub fn fill<F>(&mut self, real: &Run, step: Option<F>) -> Option<Result<Cost, String>>
     where
-        F: FnOnce(&mut Run) -> Frame + Send,
+        F: FnOnce(&mut Run) -> Frame,
     {
         let Back {
             predictor,
             copy,
             toward,
+            copier,
         } = self;
         match step {
             Some(step) => {
-                let (made, (), _) = predictor.predict_beside_to(toward, real, step, || {
-                    Shown::copy(copy, real.game(), real.data());
+                let pool = copier.get_or_insert_with(|| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(1)
+                        // A game's first copy is built on the stack before it's boxed.
+                        .stack_size(16 << 20)
+                        .thread_name(|_| "copy".to_owned())
+                        .build()
+                        .expect("the copy's thread")
                 });
-                Some(made)
+                let mut made = None;
+                pool.in_place_scope(|s| {
+                    s.spawn(|_| Shown::copy(copy, real.game(), real.data()));
+                    made = Some(predictor.predict_to(toward, real, step));
+                });
+                made
             }
             None => {
                 toward.clear();
