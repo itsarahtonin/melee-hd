@@ -1830,7 +1830,7 @@ impl App {
             if self.ended() || now < plan.start {
                 return plan.start;
             }
-            let ran = if self.mode.paced() {
+            let ran = if self.ticks_beside() {
                 self.tick_beside(plan, None)
             } else {
                 self.run_tick(plan)
@@ -2348,11 +2348,21 @@ impl App {
     /// With Interpolate or Extrapolate, the next tick's plan when it starts within a frame
     /// started at `now` (the frames' recent cost on this thread), so it runs beside the frame.
     fn tick_within(&mut self, now: Instant) -> Option<jit::Plan> {
-        if !self.mode.paced() || self.session.is_none() || self.ended() || self.hold.holds(now) {
+        if self.session.is_none() || self.ended() || self.hold.holds(now) {
             return None;
         }
         let plan = self.plan_tick(now);
-        (plan.start < now + self.frame_cpu.get()).then_some(plan)
+        (self.ticks_beside() && plan.start < now + self.frame_cpu.get()).then_some(plan)
+    }
+
+    /// Whether ticks run on their own thread beside the frames ([`App::tick_beside`]): with
+    /// Interpolate or Extrapolate, unless the ticks keep the fixed timer. Its ticks start at their
+    /// due times whatever the frames do, so every frame due while one runs waits for it either
+    /// way, and a tick beside a frame runs slower for the processor they share (on the worker,
+    /// 2026-11-28, the tick 1.1 to 1.4 ms on Fountain of Dreams): the tick runs on this thread
+    /// there, before the frames that show it, as it did before.
+    fn ticks_beside(&self) -> bool {
+        self.mode.paced() && self.policy != Some(jit::Policy::Timer)
     }
 
     /// Draws the paced frame due at `now` ([`App::draw_due`]) from the copy of what the latest
