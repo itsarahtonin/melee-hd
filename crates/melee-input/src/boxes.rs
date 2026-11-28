@@ -636,5 +636,100 @@ impl BoxKeys {
     }
 }
 
+// ---- The box layout's Melee options ----
+
+/// The keyboard's box layout's settings of HayBox's Melee mode: its `MeleeOptions` (the
+/// crouch-walk option select, a custom air dodge angle, the ledgedash override turned off) and
+/// the SOCD resolution its mode configuration gives each pair of opposite directions, HayBox's
+/// defaults by default (none of the options, second input priority without reactivation).
+///
+/// They apply to the keyboard's box layout alone, where melee-hd runs the Melee mode. A box
+/// recognized over USB runs the mode in its own firmware: HayBox's DInput and XInput backends
+/// send the report `Melee20Button::UpdateOutputs` made with the options and SOCD pairs of the
+/// box's own configuration (`HAL/pico/src/comms/DInputBackend.cpp`, `XInputBackend.cpp`:
+/// `UpdateOutputs()`, then `_outputs`), so its options are set on the box (HayBox's
+/// configuration), and melee-hd reads the coordinates it sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoxOptions {
+    pub melee: haybox::MeleeOptions,
+    /// Every pair's resolution (HayBox's Melee mode gives its four pairs one type).
+    pub socd: haybox::SocdType,
+}
+
+impl Default for BoxOptions {
+    fn default() -> BoxOptions {
+        BoxOptions {
+            melee: haybox::MeleeOptions::default(),
+            socd: haybox::SocdType::SecondInputPriorityNoReactivation,
+        }
+    }
+}
+
+/// The SOCD resolutions, HayBox's Melee default first, with their names in `settings.txt`
+/// (HayBox's `SOCD_…` names).
+pub const SOCD_TYPES: [(haybox::SocdType, &str); 5] = [
+    (
+        haybox::SocdType::SecondInputPriorityNoReactivation,
+        "2ip-no-reac",
+    ),
+    (haybox::SocdType::SecondInputPriority, "2ip"),
+    (haybox::SocdType::Neutral, "neutral"),
+    (haybox::SocdType::Dir1Priority, "dir1-priority"),
+    (haybox::SocdType::Dir2Priority, "dir2-priority"),
+];
+
+/// The custom air dodge's largest value on each axis, in the report's units (80 is 1.0).
+pub const AIRDODGE_MAX: u8 = 80;
+
+impl BoxOptions {
+    /// HayBox's Melee mode with these options, its SOCD memory fresh.
+    pub fn mode(&self) -> haybox::Melee20Button {
+        haybox::Melee20Button::with_socd(self.melee, self.socd)
+    }
+
+    /// As `settings.txt` keeps it: `crouch-walk-os=on|off ledgedash-override=on|off
+    /// airdodge=X,Y|default socd=TYPE`.
+    pub fn save(&self) -> String {
+        let on = |b: bool| if b { "on" } else { "off" };
+        let airdodge = self
+            .melee
+            .custom_airdodge
+            .map_or_else(|| "default".to_owned(), |(x, y)| format!("{x},{y}"));
+        let socd = (SOCD_TYPES.iter())
+            .find(|s| s.0 == self.socd)
+            .map_or("2ip-no-reac", |s| s.1);
+        format!(
+            "crouch-walk-os={} ledgedash-override={} airdodge={airdodge} socd={socd}",
+            on(self.melee.crouch_walk_os),
+            on(!self.melee.disable_ledgedash_socd_override),
+        )
+    }
+
+    /// [`BoxOptions::save`]'s options over the defaults; none if a pair can't be read.
+    pub fn restore(text: &str) -> Option<BoxOptions> {
+        let mut o = BoxOptions::default();
+        let on = |v: &str| match v {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        };
+        for pair in text.split_whitespace() {
+            match pair.split_once('=')? {
+                ("crouch-walk-os", v) => o.melee.crouch_walk_os = on(v)?,
+                ("ledgedash-override", v) => o.melee.disable_ledgedash_socd_override = !on(v)?,
+                ("airdodge", "default") => o.melee.custom_airdodge = None,
+                ("airdodge", v) => {
+                    let (x, y) = v.split_once(',')?;
+                    let unit = |s: &str| s.parse::<u8>().ok().filter(|v| *v <= AIRDODGE_MAX);
+                    o.melee.custom_airdodge = Some((unit(x)?, unit(y)?));
+                }
+                ("socd", v) => o.socd = SOCD_TYPES.iter().find(|s| s.1 == v)?.0,
+                _ => return None,
+            }
+        }
+        Some(o)
+    }
+}
+
 #[cfg(test)]
 mod tests;

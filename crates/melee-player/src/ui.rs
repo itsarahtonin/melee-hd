@@ -537,8 +537,25 @@ mod tests {
             let mut panel = Panel::new(settings, "Melee.iso".into());
             panel.tab = tab;
             panel.phob = crate::phob_ui::PhobPanel::load(dir.join("phob"));
-            // The Controllers tab's devices: the keyboard and a controller on the adapter's
-            // first port (its PhobGCC section), as `Inputs::look` gives them.
+            // The Controllers tab's devices: the keyboard (on the box layout, with its Melee
+            // options and a custom air dodge's numbers showing), a controller on the adapter's
+            // first port (its PhobGCC section), and two boxes, one read as a box and one with
+            // its box reading off (its "No deadzone, exact" showing), as `Inputs::look` gives
+            // them.
+            let boxes = [0, 1].map(|nth| melee_input::DeviceId::Box {
+                vendor: 0x2e8a,
+                product: 0x000a,
+                nth,
+            });
+            let c = &mut panel.settings.controllers;
+            c.set_box_layout(
+                &melee_input::DeviceId::Keyboard,
+                Some(melee_input::boxes::BoxKeys::default()),
+            );
+            let mut o = melee_input::boxes::BoxOptions::default();
+            o.melee.custom_airdodge = Some((51, 30));
+            c.set_box_options(&melee_input::DeviceId::Keyboard, o);
+            c.set_box_reading(&boxes[1], false);
             panel.controllers.devices = vec![
                 melee_input::DeviceInfo {
                     id: melee_input::DeviceId::Keyboard,
@@ -551,6 +568,18 @@ mod tests {
                     name: "GameCube adapter, port 1".into(),
                     connected: true,
                     port: Some(0),
+                },
+                melee_input::DeviceInfo {
+                    id: boxes[0].clone(),
+                    name: "Box controller (HayBox DInput)".into(),
+                    connected: true,
+                    port: Some(2),
+                },
+                melee_input::DeviceInfo {
+                    id: boxes[1].clone(),
+                    name: "Pico gamepad".into(),
+                    connected: true,
+                    port: Some(3),
                 },
             ];
             let mut h = Harness {
@@ -739,6 +768,51 @@ mod tests {
             );
             eprintln!("{name}: all {} widgets reached", focusable.len());
         }
+    }
+
+    /// From a controller, A on the box's switch turns its box reading off (its "No deadzone,
+    /// exact" then shows), and the keyboard's Melee options take A and left and right.
+    #[test]
+    fn the_box_switch_and_options_work_from_a_controller() {
+        use melee_input::DeviceId;
+        let mut h = Harness::new(Tab::Controllers);
+        let first = DeviceId::Box {
+            vendor: 0x2e8a,
+            product: 0x000a,
+            nth: 0,
+        };
+        h.press(&[Nav::Down]);
+        h.down_to(accesskit::Role::CheckBox, crate::controllers::CROUCH_WALK);
+        h.press(&[Nav::Activate]);
+        let k = DeviceId::Keyboard;
+        assert!(
+            h.panel
+                .settings
+                .controllers
+                .box_options(&k)
+                .melee
+                .crouch_walk_os
+        );
+        h.press(&[Nav::Down]);
+        assert!(h.on(accesskit::Role::CheckBox, crate::controllers::LEDGEDASH));
+        h.press(&[Nav::Activate]);
+        let o = h.panel.settings.controllers.box_options(&k);
+        assert!(o.melee.disable_ledgedash_socd_override);
+        // The air dodge's x, one unit up.
+        h.down_to_role(accesskit::Role::SpinButton);
+        h.press(&[Nav::Right]);
+        let o = h.panel.settings.controllers.box_options(&k);
+        assert_eq!(o.melee.custom_airdodge, Some((52, 30)));
+        h.down_to(accesskit::Role::CheckBox, crate::controllers::BOX_READING);
+        assert!(h.panel.settings.controllers.reads_box(&first));
+        h.press(&[Nav::Activate]);
+        let c = &h.panel.settings.controllers;
+        assert!(!c.reads_box(&first));
+        h.press(&[Nav::Down]);
+        assert!(
+            h.on(accesskit::Role::CheckBox, crate::controllers::EXACT),
+            "the box read as a gamepad can read exact"
+        );
     }
 
     /// A on a drop-down opens it, a direction goes into it, A on an entry picks it, the

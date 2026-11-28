@@ -386,11 +386,13 @@ fn every_combination_matches_the_table() {
         for y in dir {
             for cx in dir {
                 for cy in dir {
-                    for bits in 0..(1u32 << 8) {
+                    for bits in 0..(1u32 << 9) {
                         let bit = |n: u32| bits >> n & 1 == 1;
                         let (mx, my, b) = (bit(0), bit(1), bit(2));
                         let shields = [(Lf4, bit(3)), (Rf5, bit(4)), (Rf7, bit(5)), (Rf8, bit(6))];
                         let crouch_walk = bit(7);
+                        // A custom air dodge off the published table, so a slip shows.
+                        let airdodge = bit(8).then_some((37u8, 41u8));
                         let mut held = Vec::new();
                         let pick = |v: Option<i32>, neg: Button, pos: Button| match v {
                             Some(-1) => Some(neg),
@@ -407,6 +409,7 @@ fn every_combination_matches_the_table() {
                         held.extend(shields.iter().filter(|s| s.1).map(|s| s.0));
                         let options = MeleeOptions {
                             crouch_walk_os: crouch_walk,
+                            custom_airdodge: airdodge,
                             ..MeleeOptions::default()
                         };
                         let o = Melee20Button::new(options).update(press(&held));
@@ -433,7 +436,10 @@ fn every_combination_matches_the_table() {
                                 };
                                 if mx {
                                     v = if shield {
-                                        u((6375, 3750))
+                                        airdodge.map_or_else(
+                                            || u((6375, 3750)),
+                                            |(x, y)| (i32::from(x), i32::from(y)),
+                                        )
                                     } else if b {
                                         u(UPB_X_B[c])
                                     } else {
@@ -492,7 +498,11 @@ fn every_combination_matches_the_table() {
                         if mx && my {
                             c_stick_want = (0, 0);
                         }
-                        assert_eq!(stick(&o), (sx * ax, sy * ay), "{held:?} cw {crouch_walk}");
+                        assert_eq!(
+                            stick(&o),
+                            (sx * ax, sy * ay),
+                            "{held:?} cw {crouch_walk} ad {airdodge:?}"
+                        );
                         assert_eq!(c_stick(&o), c_stick_want, "{held:?}");
                         let r = if bit(4) {
                             140
@@ -512,7 +522,55 @@ fn every_combination_matches_the_table() {
             }
         }
     }
-    assert_eq!(checked, 81 * 256);
+    assert_eq!(checked, 81 * 512);
+}
+
+/// The ledgedash override and its option, over every other button: with left and right both
+/// held (the second winning, by the Melee mode's SOCD), the report is the one the winning
+/// direction alone gives with the same buttons, except that with the override on and no
+/// vertical held the stick's x is a full 1.0 toward it. With the option set, it's that report
+/// exactly, whatever the modifiers say.
+#[test]
+fn the_ledgedash_override_and_its_option() {
+    // Every button but left and right: the modifiers, up or down, the shields, B, the C-buttons.
+    let others = [
+        Lt1, Lt2, Lf2, Rf4, Lf4, Rf5, Rf7, Rf8, Rf1, Rt2, Rt3, Rt4, Rt5,
+    ];
+    let mut overridden = 0;
+    for disable in [false, true] {
+        let options = MeleeOptions {
+            disable_ledgedash_socd_override: disable,
+            ..MeleeOptions::default()
+        };
+        for bits in 0..(1u32 << others.len()) {
+            let held: Vec<Button> = (others.iter().enumerate())
+                .filter(|(n, _)| bits >> n & 1 == 1)
+                .map(|(_, b)| *b)
+                .collect();
+            // Up and down both held resolve too: only one at a time here.
+            if held.contains(&Lf2) && held.contains(&Rf4) {
+                continue;
+            }
+            for (first, second, toward) in [(Lf3, Lf1, 1), (Lf1, Lf3, -1)] {
+                let with = |dirs: &[Button]| -> Vec<Button> {
+                    dirs.iter().chain(&held).copied().collect()
+                };
+                let mut m = Melee20Button::new(options);
+                m.update(press(&with(&[first])));
+                let both = m.update(press(&with(&[first, second])));
+                let alone = Melee20Button::new(options).update(press(&with(&[second])));
+                let vertical = held.contains(&Lf2) || held.contains(&Rf4);
+                let mut want = alone;
+                if !disable && !vertical {
+                    want.stick_x = at(toward, 80);
+                    overridden += 1;
+                }
+                assert_eq!(both, want, "{held:?} {second:?} second, disabled {disable}");
+            }
+        }
+    }
+    // Every combination without a vertical, both ways round, overridden.
+    assert_eq!(overridden, 2 * (1 << (others.len() - 2)));
 }
 
 /// Every one of the 2^22 ways to hold the buttons from rest gives a coordinate the published
