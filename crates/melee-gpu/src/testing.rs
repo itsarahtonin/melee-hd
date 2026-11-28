@@ -140,3 +140,39 @@ pub fn renderer() -> Option<Renderer> {
     let (device, queue) = device(FeatureSet::Renderer)?;
     Some(Renderer::with_device(device, queue))
 }
+
+/// A fragment shader body for [`write_preset`] that inverts the picture.
+pub const INVERT_PRESET: &str = "FragColor = vec4(1.0 - texture(Source, vTexCoord).rgb, 1.0);";
+/// A fragment shader body for [`write_preset`] that doesn't compile: the preset fails to load.
+pub const BROKEN_PRESET: &str = "FragColor = not_a_function(Source);";
+
+/// Writes a RetroArch preset of one pass, `dir/NAME.slangp`, whose fragment shader's `main` is
+/// `body` (with `Source` and `vTexCoord`), drawn at the output's size: the presets the
+/// Screen filter's tests load ([`INVERT_PRESET`], [`BROKEN_PRESET`]).
+pub fn write_preset(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    let shader = format!(
+        "#version 450\n\
+         layout(std140, set = 0, binding = 0) uniform UBO {{ mat4 MVP; }} global;\n\
+         #pragma stage vertex\n\
+         layout(location = 0) in vec4 Position;\n\
+         layout(location = 1) in vec2 TexCoord;\n\
+         layout(location = 0) out vec2 vTexCoord;\n\
+         void main() {{ gl_Position = global.MVP * Position; vTexCoord = TexCoord; }}\n\
+         #pragma stage fragment\n\
+         layout(location = 0) in vec2 vTexCoord;\n\
+         layout(location = 0) out vec4 FragColor;\n\
+         layout(set = 0, binding = 2) uniform sampler2D Source;\n\
+         void main() {{ {body} }}\n"
+    );
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.slang")), shader).unwrap();
+    let path = dir.join(format!("{name}.slangp"));
+    std::fs::write(
+        &path,
+        format!(
+            "shaders = 1\nshader0 = {name}.slang\nfilter_linear0 = false\nscale_type0 = viewport\n"
+        ),
+    )
+    .unwrap();
+    path
+}

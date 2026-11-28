@@ -64,6 +64,17 @@ pub fn preset_failed(why: &str) -> String {
     format!("The preset couldn't be loaded: {why}")
 }
 
+/// The notice over the picture when the preset at `path` fails ([`crate::present::PresetNotice`]):
+/// its file's name and why, on one line.
+pub fn preset_notice(path: &std::path::Path, why: &str) -> String {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("The preset {name} couldn't be loaded: {why}")
+}
+
 /// The Screen filter (task 18 of docs/milestone-7.md; none by default, design call 15): the
 /// picture as drawn, the built-in CRT filter, or a RetroArch preset (`.slangp`) from the folder
 /// the player picked, none shipped.

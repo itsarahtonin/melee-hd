@@ -244,38 +244,8 @@ fn a_preset_draws_and_one_that_fails_leaves_the_picture() {
     };
     let gpu = (&device, &queue);
     let dir = std::env::temp_dir().join(format!("melee-gpu-preset-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let shader = |body: &str| {
-        format!(
-            "#version 450\n\
-             layout(std140, set = 0, binding = 0) uniform UBO {{ mat4 MVP; }} global;\n\
-             #pragma stage vertex\n\
-             layout(location = 0) in vec4 Position;\n\
-             layout(location = 1) in vec2 TexCoord;\n\
-             layout(location = 0) out vec2 vTexCoord;\n\
-             void main() {{ gl_Position = global.MVP * Position; vTexCoord = TexCoord; }}\n\
-             #pragma stage fragment\n\
-             layout(location = 0) in vec2 vTexCoord;\n\
-             layout(location = 0) out vec4 FragColor;\n\
-             layout(set = 0, binding = 2) uniform sampler2D Source;\n\
-             void main() {{ {body} }}\n"
-        )
-    };
-    let preset = |name: &str, body: &str| {
-        std::fs::write(dir.join(format!("{name}.slang")), shader(body)).unwrap();
-        let path = dir.join(format!("{name}.slangp"));
-        std::fs::write(
-            &path,
-            format!("shaders = 1\nshader0 = {name}.slang\nfilter_linear0 = false\nscale_type0 = viewport\n"),
-        )
-        .unwrap();
-        path
-    };
-    let invert = preset(
-        "invert",
-        "FragColor = vec4(1.0 - texture(Source, vTexCoord).rgb, 1.0);",
-    );
-    let broken = preset("broken", "FragColor = not_a_function(Source);");
+    let invert = crate::testing::write_preset(&dir, "invert", crate::testing::INVERT_PRESET);
+    let broken = crate::testing::write_preset(&dir, "broken", crate::testing::BROKEN_PRESET);
     let (w, h) = (16, 8);
     let rgba: Vec<u8> = (0..w * h)
         .flat_map(|i| [(i * 2) as u8, 40, 200, 255])
