@@ -25,9 +25,10 @@ use std::time::Instant;
 use crate::Args;
 use crate::progress::{Progress, View};
 
-/// How many ticks are drawn ahead before the first frame: the match's first second. A cold
-/// first run of `fox-marth-bf` made its 62 pipelines at ticks 0 to 14.
-pub const TICKS: u32 = 60;
+/// How many ticks are drawn ahead before the first frame: the match's countdown and its GO. A
+/// cold first run of `fox-marth-bf` made 62 pipelines at ticks 0 to 14 and 49 at 64 to 83 (its
+/// GO), then a few at a time.
+pub const TICKS: u32 = 90;
 
 /// How far a replay is drawn ahead in all, the first [`TICKS`] included: its first minute.
 pub const LOOKAHEAD: u32 = 3600;

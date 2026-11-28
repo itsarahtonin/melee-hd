@@ -4707,7 +4707,11 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         let how = (app.one_thread, app.fast);
         // A match's first frames (a replay's, or a match's from the command line), never a
         // console's: a second power-on would record a session of its own.
-        let n = if session.is_match() { ahead::ticks() } else { 0 };
+        let n = if session.is_match() {
+            ahead::ticks()
+        } else {
+            0
+        };
         let ahead = ahead::start(r, other, &app.args, how, (n, ahead::LOOKAHEAD, true));
         app.first = Some(First { ahead, session });
     }
