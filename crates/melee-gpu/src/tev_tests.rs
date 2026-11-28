@@ -509,6 +509,22 @@ fn a_draw_whose_uber_pipeline_isnt_made_draws_with_its_specialized_one_made_on_t
     assert_eq!(r.tev.stats.uber_waited, 0);
 }
 
+/// A renderer on GL makes its pipelines serially, elsewhere on its threads (`MELEE_TEV` unset).
+#[test]
+fn a_renderer_on_gl_makes_its_pipelines_serially() {
+    let Some(r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    if std::env::var_os("MELEE_TEV").is_some() {
+        eprintln!("skipped: MELEE_TEV is set");
+        return;
+    }
+    let gl = r.device.adapter_info().backend == wgpu::Backend::Gl;
+    let want = if gl { TevMode::Serial } else { TevMode::Async };
+    assert_eq!(TevMode::for_device(&r.device), want);
+}
+
 /// `Serial`, GL's mode (`needs::serial`): nothing is made on a thread or ahead of the draws. A
 /// list's uber pipelines aren't made, a draw makes its specialized pipeline where it's drawn and
 /// not its uber one, and the frame is the uber shader's.
