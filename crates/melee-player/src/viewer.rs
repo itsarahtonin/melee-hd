@@ -645,8 +645,6 @@ const PAD_REPEAT: Duration = Duration::from_millis(100);
 #[derive(Default)]
 pub struct Pads {
     held: [u16; 4],
-    /// Buttons held from before, ignored until let go.
-    stale: [u16; 4],
     /// The repeating button held, and when it repeats.
     repeat: [Option<(u16, Instant)>; 4],
 }
@@ -667,7 +665,6 @@ impl Pads {
         for (i, p) in pads.iter().enumerate() {
             let b = buttons(p);
             self.held[i] = b;
-            self.stale[i] = b;
             self.repeat[i] = None;
         }
     }
@@ -677,8 +674,6 @@ impl Pads {
         let mut out = Vec::new();
         for (i, p) in pads.iter().enumerate() {
             let b = buttons(p);
-            self.stale[i] &= b;
-            let b = b & !self.stale[i];
             let pressed = b & !self.held[i];
             let released = self.held[i] & !b;
             self.held[i] = b;
