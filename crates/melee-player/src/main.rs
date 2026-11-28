@@ -3312,6 +3312,13 @@ impl ApplicationHandler for App {
         }
     }
 
+    /// The event loop is ending: the window's presentation feedback goes now, while winit's
+    /// display connection (Wayland's, which its objects live on) still does; the window and the
+    /// rest go after `run_app` returns.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        end_feedback(&mut self.shown);
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.quit {
             return;
@@ -3453,6 +3460,13 @@ fn gpu_for(renderer: melee_gpu::Renderer, one_thread: bool, fast: bool) -> Gpu {
         Gpu::new(renderer)
     } else {
         Gpu::threaded(renderer)
+    }
+}
+
+/// Ends the window's presentation feedback, if there's a window.
+fn end_feedback(shown: &mut Option<present::Shown>) {
+    if let Some(s) = shown {
+        s.end_feedback();
     }
 }
 
@@ -4353,6 +4367,12 @@ fn run(args: Args) -> ExitCode {
         app.renderer = Some(gpu_for(r, app.one_thread, app.fast));
     }
     let r = event_loop.run_app(&mut app);
+    // `exiting` ended the presentation feedback while winit's display connection lived; if the
+    // loop returned without calling it, the connection is gone now and dropping the feedback's
+    // objects would touch freed memory, so it's leaked instead (the process is ending).
+    if let Some(s) = &mut app.shown {
+        s.forget_feedback();
+    }
     app.inputs.close();
     // A power-on still running ends, its session's recordings saved as it goes.
     if let Some(h) = app.booting.take() {

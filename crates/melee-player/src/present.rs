@@ -603,6 +603,18 @@ impl Shown {
         &self.feedback
     }
 
+    /// Ends the presentation feedback while the event loop's display connection still lives
+    /// ([`crate::feedback::Feedback::end`]).
+    pub fn end_feedback(&mut self) {
+        self.feedback.end();
+    }
+
+    /// Leaks the presentation feedback, if it's still open, without touching it: for after the
+    /// event loop's display connection is gone ([`crate::feedback::Feedback::forget`]).
+    pub fn forget_feedback(&mut self) {
+        self.feedback.forget();
+    }
+
     /// The display's refresh period while it's known to be fixed, else None: a frame's time can
     /// then be worked back from a later refresh's.
     pub fn set_fixed_period(&mut self, period: Option<Duration>) {
