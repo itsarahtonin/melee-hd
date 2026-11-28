@@ -1085,11 +1085,17 @@ impl Renderer {
         Self::with_adapter(&adapter)
     }
 
+    /// The features [`Renderer::with_adapter`] asks `adapter` for: dual-source blending, and
+    /// early depth testing where the adapter has it.
+    pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
+        wgpu::Features::DUAL_SOURCE_BLENDING
+            | (adapter.features() & wgpu::Features::SHADER_EARLY_DEPTH_TEST)
+    }
+
     pub fn with_adapter(adapter: &wgpu::Adapter) -> Result<Self, String> {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("melee-gpu"),
-            required_features: wgpu::Features::DUAL_SOURCE_BLENDING
-                | (adapter.features() & wgpu::Features::SHADER_EARLY_DEPTH_TEST),
+            required_features: Self::features(adapter),
             required_limits: wgpu::Limits::default(),
             ..Default::default()
         }))

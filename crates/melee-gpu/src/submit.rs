@@ -234,12 +234,10 @@ mod tests {
     /// readback buffer).
     #[test]
     fn each_submission_reads_the_write_before_it() {
-        let Some(adapter) = crate::testing::adapter() else {
+        let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Plain)
+        else {
             return;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("a device");
         let mut ordered = Ordered::new(queue);
         ordered.start();
         const N: u64 = 200;

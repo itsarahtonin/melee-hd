@@ -19,11 +19,10 @@ fn a_prepared_match_draws_the_same_frames_and_decodes_next_to_nothing() {
             melee_local_data::skip!("skipped: no disc");
             return;
         };
-        let Some((instance, adapter)) = melee_gpu::testing::instance_and_adapter() else {
+        let Some(gpu) = crate::present::Gpu::for_tests() else {
             eprintln!("skipped: no hardware GPU");
             return;
         };
-        let gpu = crate::present::Gpu::with_adapter(instance, adapter);
         let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
         args.disc = disc;
         args.mute = true;
