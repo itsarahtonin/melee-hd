@@ -4,7 +4,7 @@
 //! pixel, and sharpening leaves flat areas alone and steepens edges, more with more strength.
 //! Skips without a GPU adapter, or on a software one.
 
-use crate::post::{Filters, Post};
+use crate::post::{Filters, Post, Screen};
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     crate::testing::device(crate::testing::FeatureSet::Plain)
@@ -49,11 +49,14 @@ fn texture(
 #[test]
 fn off_is_the_plain_blit() {
     assert!(Filters::OFF.is_off());
-    let on = |supersampling, sharpening| Filters {
+    let on = |supersampling, sharpening, screen| Filters {
         supersampling,
         sharpening,
+        screen,
     };
-    assert!(!on(2, None).is_off() && !on(1, Some(0)).is_off());
+    assert!(!on(2, None, Screen::None).is_off() && !on(1, Some(0), Screen::None).is_off());
+    assert!(!on(1, None, Screen::Crt).is_off());
+    assert!(!on(1, None, Screen::Preset("a.slangp".into())).is_off());
 }
 
 /// Frames at twice and four times the picture's size each way, filtered down to it: every pixel
@@ -93,8 +96,9 @@ fn supersampling_averages_the_texels_under_each_pixel() {
         let filters = Filters {
             supersampling: factor,
             sharpening: None,
+            screen: Screen::None,
         };
-        let out = post.image(&device, &queue, &frame, w, h, filters);
+        let out = post.image(&device, &queue, &frame, w, h, &filters);
         let worst = out
             .chunks(4)
             .map(|p| (i32::from(p[0]) - expected).abs())
@@ -119,8 +123,9 @@ fn sharpening_steepens_edges_and_leaves_flat_areas() {
         let filters = Filters {
             supersampling: 1,
             sharpening: Some(strength),
+            screen: Screen::None,
         };
-        post.image(&device, &queue, &frame, w, h, filters)
+        post.image(&device, &queue, &frame, w, h, &filters)
     };
     let flat: Vec<u8> = [100, 150, 200, 255].repeat((w * h) as usize);
     let out = sharpened(&mut post, &flat, 100);
@@ -152,4 +157,158 @@ fn sharpening_steepens_edges_and_leaves_flat_areas() {
     for out in [&none, &full] {
         assert!(at(out, 4).abs_diff(64) <= 1 && at(out, w - 4).abs_diff(192) <= 1);
     }
+}
+
+/// The screen filter only: `rgba` (`fw` by `fh`) into an image `w` by `h` through `screen`.
+fn screened(
+    post: &mut Post,
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    (fw, fh, rgba): (u32, u32, &[u8]),
+    (w, h): (u32, u32),
+    screen: Screen,
+) -> Vec<u8> {
+    let frame = texture(device, queue, fw, fh, rgba);
+    let filters = Filters {
+        screen,
+        ..Filters::OFF
+    };
+    post.image(device, queue, &frame, w, h, &filters)
+}
+
+/// The CRT filter on a flat gray picture 4 pixels a console line: the rows at the lines'
+/// middles are brighter than those between them, the same in every line but the outer two; the aperture
+/// grille's stripes give each of three columns in turn its own colour the most light; and the
+/// picture keeps its light on average (in linear light, within a tenth). At 1 pixel a line
+/// there are no lines to draw: every row is the same.
+#[test]
+fn the_crt_filter_draws_the_console_s_lines_and_a_grille() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut post = Post::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let gpu = (&device, &queue);
+    let (fw, fh) = (64, 480);
+    let gray: Vec<u8> = [128, 128, 128, 255].repeat((fw * fh) as usize);
+    let (w, h) = (48, 480 * 4);
+    let out = screened(&mut post, gpu, (fw, fh, &gray), (w, h), Screen::Crt);
+    let px = |out: &[u8], x: u32, y: u32, c: usize| out[((y * w + x) * 4) as usize + c];
+    let sum = |out: &[u8], y: u32| (0..3).map(|c| u32::from(px(out, 0, y, c))).sum::<u32>();
+    for line in [0, 100, 239, 479] {
+        let (top, middle) = (line * 4, line * 4 + 1);
+        assert!(
+            sum(&out, middle) > sum(&out, top) + 30,
+            "line {line}: {} at its middle, {} at its edge",
+            sum(&out, middle),
+            sum(&out, top)
+        );
+        // The first and last lines lack a beam beside them.
+        if (1..479).contains(&line) {
+            assert_eq!(
+                sum(&out, middle),
+                sum(&out, 4 + 1),
+                "line {line} unlike line 1"
+            );
+        }
+    }
+    for x in 0..6 {
+        let brightest = (0..3).max_by_key(|&c| px(&out, x, 1, c)).unwrap();
+        assert_eq!(brightest, (x % 3) as usize, "column {x}'s stripe");
+    }
+    let linear = |v: u8| (f64::from(v) / 255.0).powf(2.2);
+    let mean = out
+        .chunks(4)
+        .map(|p| linear(p[0]) + linear(p[1]) + linear(p[2]))
+        .sum::<f64>()
+        / (3 * w * h) as f64;
+    let want = linear(128);
+    assert!(
+        (mean / want - 1.0).abs() < 0.1,
+        "mean light {mean}, the picture's {want}"
+    );
+    let small = screened(&mut post, gpu, (fw, fh, &gray), (w, 480), Screen::Crt);
+    assert!(
+        (1..480).all(|y| sum(&small, y) == sum(&small, 0)),
+        "lines at 1 pixel a line"
+    );
+}
+
+/// A RetroArch preset of one pass that inverts the picture draws it inverted, through
+/// librashader on the device; a preset that can't be loaded (a shader that doesn't compile, a
+/// file that isn't there) says why and leaves the picture as it is without one.
+#[cfg(feature = "presets")]
+#[test]
+fn a_preset_draws_and_one_that_fails_leaves_the_picture() {
+    use crate::preset::State;
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let dir = std::env::temp_dir().join(format!("melee-gpu-preset-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shader = |body: &str| {
+        format!(
+            "#version 450\n\
+             layout(std140, set = 0, binding = 0) uniform UBO {{ mat4 MVP; }} global;\n\
+             #pragma stage vertex\n\
+             layout(location = 0) in vec4 Position;\n\
+             layout(location = 1) in vec2 TexCoord;\n\
+             layout(location = 0) out vec2 vTexCoord;\n\
+             void main() {{ gl_Position = global.MVP * Position; vTexCoord = TexCoord; }}\n\
+             #pragma stage fragment\n\
+             layout(location = 0) in vec2 vTexCoord;\n\
+             layout(location = 0) out vec4 FragColor;\n\
+             layout(set = 0, binding = 2) uniform sampler2D Source;\n\
+             void main() {{ {body} }}\n"
+        )
+    };
+    let preset = |name: &str, body: &str| {
+        std::fs::write(dir.join(format!("{name}.slang")), shader(body)).unwrap();
+        let path = dir.join(format!("{name}.slangp"));
+        std::fs::write(
+            &path,
+            format!("shaders = 1\nshader0 = {name}.slang\nfilter_linear0 = false\nscale_type0 = viewport\n"),
+        )
+        .unwrap();
+        path
+    };
+    let invert = preset(
+        "invert",
+        "FragColor = vec4(1.0 - texture(Source, vTexCoord).rgb, 1.0);",
+    );
+    let broken = preset("broken", "FragColor = not_a_function(Source);");
+    let (w, h) = (16, 8);
+    let rgba: Vec<u8> = (0..w * h)
+        .flat_map(|i| [(i * 2) as u8, 40, 200, 255])
+        .collect();
+    let mut post = Post::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let plain = screened(&mut post, gpu, (w, h, &rgba), (w, h), Screen::None);
+    assert_eq!(plain, rgba, "the picture without a filter");
+    let out = screened(
+        &mut post,
+        gpu,
+        (w, h, &rgba),
+        (w, h),
+        Screen::Preset(invert.clone()),
+    );
+    assert_eq!(post.preset_state(), State::Ready);
+    let inverted: Vec<u8> = rgba
+        .chunks(4)
+        .flat_map(|p| [255 - p[0], 255 - p[1], 255 - p[2], 255])
+        .collect();
+    assert_eq!(out, inverted, "the inverting preset's picture");
+    for bad in [broken, dir.join("missing.slangp")] {
+        let out = screened(
+            &mut post,
+            gpu,
+            (w, h, &rgba),
+            (w, h),
+            Screen::Preset(bad.clone()),
+        );
+        let State::Failed(why) = post.preset_state() else {
+            panic!("{}: {:?}", bad.display(), post.preset_state());
+        };
+        assert!(!why.is_empty());
+        assert_eq!(out, plain, "{}: the picture changed ({why})", bad.display());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

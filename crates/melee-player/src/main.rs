@@ -5,6 +5,7 @@
 //! melee-hd [--p1 fox] [--p2 marth] [--stage fd] [--stocks 4] [--minutes 8] [--disc ISO]
 //!          [--replay FILE.slp] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread]
 //!          [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH]
+//!          [--screen-filter none|crt|PRESET.slangp]
 //!          [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--ticks N]
 //! melee-hd --bench TICKS [--size WxH] [--resize-at TICK:WxH] [...]
 //!                                               plays headless, timing each frame
@@ -75,6 +76,8 @@ mod controllers;
 #[cfg(test)]
 mod cosmetic_tests;
 mod dialogs;
+#[cfg(windows)]
+mod early;
 mod feedback;
 mod flicker;
 mod front;
@@ -105,6 +108,7 @@ mod predict_tests;
 #[cfg(test)]
 mod prepare_tests;
 mod present;
+mod progress;
 mod quick;
 #[cfg(test)]
 mod rebind_tests;
@@ -257,6 +261,8 @@ struct Args {
     front: bool,
     /// Draws the settings panel to this PNG and quits, on this tab (`--settings-tab`).
     settings_shot: Option<String>,
+    /// The panel's screenshot shows an NKit image's restore this far over it (`--shot-wait`).
+    shot_wait: Option<f32>,
     settings_tab: front::Tab,
     /// Borderless fullscreen on the window's monitor.
     fullscreen: bool,
@@ -323,12 +329,12 @@ struct Args {
 fn usage() -> String {
     let names = |keys: Vec<&str>| keys.join("|");
     format!(
-        "usage: melee-hd [--p1 NAME] [--p2 NAME] [--p3 NAME] [--p4 NAME] [--stage NAME] [--stocks N] [--minutes N] [--disc ISO] [--replay FILE] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread] [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--bench TICKS [--resize-at TICK:WxH]] [--settings-shot FILE.png [--settings-tab settings|controllers|quick-match|recordings]]\n\
+        "usage: melee-hd [--p1 NAME] [--p2 NAME] [--p3 NAME] [--p4 NAME] [--stage NAME] [--stocks N] [--minutes N] [--disc ISO] [--replay FILE] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread] [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--bench TICKS [--resize-at TICK:WxH]] [--settings-shot FILE.png [--settings-tab settings|controllers|quick-match|recordings] [--shot-wait FRACTION]]\n\
          characters: {}\n\
          stages: {}\n\
          latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--added-delay FRAMES] [--audio-exclusive] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS]\n\
          frames: [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]\n\
-         filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)]\n\
+         filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)] [--screen-filter none|crt|PRESET.slangp]\n\
          debug: [--flicker-scan] captures a presented frame that drops out for one frame\n\
          perf: [--perf-report FILE] [--refresh HZ] [--seed N]\n\
          replays: [--no-record] [--replays DIR] [--compress-replays] each match under the Slippi ruleset is saved to DIR, else to replays in the settings folder, as .slp or compressed as .slpz; Vanilla saves none; --replay plays a .slp or a .slpz\n\
@@ -391,6 +397,7 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         fast: true,
         front: false,
         settings_shot: None,
+        shot_wait: None,
         settings_tab: front::Tab::Settings,
         fullscreen: false,
         disc_speed: None,
@@ -526,6 +533,17 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
                 };
                 a.given.supersampling = true;
             }
+            "--screen-filter" => {
+                a.filters.screen = match value()?.as_str() {
+                    "none" => melee_gpu::post::Screen::None,
+                    "crt" => melee_gpu::post::Screen::Crt,
+                    v if v.to_ascii_lowercase().ends_with(".slangp") => {
+                        melee_gpu::post::Screen::Preset(std::path::PathBuf::from(v))
+                    }
+                    _ => return Err("--screen-filter none|crt|PRESET.slangp".into()),
+                };
+                a.given.screen_filter = true;
+            }
             "--sharpening" => {
                 a.filters.sharpening = match value()?.as_str() {
                     "off" => None,
@@ -561,6 +579,13 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
                 a.resize_at.push((tick, size(s)?));
             }
             "--settings-shot" => a.settings_shot = Some(value()?),
+            "--shot-wait" => {
+                a.shot_wait = Some(
+                    (value()?.parse::<f32>().ok())
+                        .filter(|f| (0.0..=1.0).contains(f))
+                        .ok_or("--shot-wait FRACTION (0 to 1)")?,
+                );
+            }
             "--settings-tab" => a.settings_tab = front::Tab::parse(&value()?)?,
             "--fullscreen" => {
                 a.fullscreen = true;
@@ -698,8 +723,9 @@ fn special_refusal(mode: Special) -> Option<String> {
 /// ([`power`]), or a match (a replay's recorded inputs, or the command line's for developers).
 struct Session {
     run: power::Run,
-    /// The game's executable, whose static data the renderer reads (the default font).
-    dol: Vec<u8>,
+    /// The game's executable, whose static data the renderer reads (the default font): shared
+    /// with the paced frames, which draw beside a tick ([`SceneRest`]).
+    dol: std::sync::Arc<[u8]>,
     replay: Option<Replay>,
     ended: bool,
     sound: Option<sound::Sound>,
@@ -948,8 +974,10 @@ impl Session {
         feed: Option<melee_sim::game::inputs::Recording>,
         rec: Option<&std::path::Path>,
     ) -> Result<Session, String> {
+        let step = Instant::now();
         let disc = Disc::open(restore::playable(&args.disc))
             .map_err(|e| format!("{}: {}", args.disc, settings::why(&e)))?;
+        progress::took("power-on: the disc opened", step);
         let (setup, kept, feed) = match feed {
             Some(r) => {
                 let card = match &r.card {
@@ -1013,7 +1041,9 @@ impl Session {
             None => None,
         };
         let play = args.bench.is_none() && !args.mute;
+        let step = Instant::now();
         let (s, sound) = sound::power_on(setup, play)?;
+        progress::took("power-on: the sound started", step);
         if feed.as_ref().is_some_and(|f| f.0.is_empty()) {
             return Err("the recording has no reads".into());
         }
@@ -1039,10 +1069,16 @@ impl Session {
             hooks: hooks::Hooks::default(),
         });
         let mut s = s;
-        let dol = platform.disc.dol().map_err(|e| format!("main.dol: {e}"))?;
+        let step = Instant::now();
+        let dol = platform
+            .disc
+            .dol()
+            .map_err(|e| format!("main.dol: {e}"))?
+            .into();
         let booted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             platform.boot(&mut s);
         }));
+        progress::took("power-on: Melee booted", step);
         if let Err(p) = booted {
             return Err(format!("Melee stopped at power-on: {}", panic_text(&p)));
         }
@@ -1180,7 +1216,7 @@ impl Session {
         .map_err(|p| format!("the match couldn't start: {}", panic_text(&p)))??;
         Ok(Session {
             run: power::Run::Match(Box::new(m)),
-            dol: disc.dol().map_err(|e| format!("main.dol: {e}"))?,
+            dol: disc.dol().map_err(|e| format!("main.dol: {e}"))?.into(),
             replay,
             ended: false,
             sound,
@@ -1350,8 +1386,8 @@ struct Stats {
     frames: u64,
     work: Duration,
     worst: Duration,
-    /// Extrapolate's predictions and their time, and how many were made beside a tick's first
-    /// frame (the rest before a frame past t = 0).
+    /// Extrapolate's predictions and their time, and how many ticks ran beside a frame
+    /// ([`App::tick_beside`]).
     predictions: u64,
     predicting: Duration,
     beside: u64,
@@ -1369,16 +1405,19 @@ impl Stats {
             let s = t.as_secs_f64();
             let predicting = if self.predictions > 0 {
                 format!(
-                    ", predicting a tick {:.2} ms average ({} of {} beside a frame)",
+                    ", predicting a tick {:.2} ms average",
                     self.predicting.as_secs_f64() * 1000.0 / self.predictions as f64,
-                    self.beside,
-                    self.predictions
                 )
             } else {
                 String::new()
             };
+            let beside = if self.beside > 0 {
+                format!(", {} of {} ticks beside a frame", self.beside, self.ticks)
+            } else {
+                String::new()
+            };
             eprintln!(
-                "{:.2} ticks/s, {:.2} frames/s, tick+frame {:.2} ms average, {:.2} ms worst{predicting}",
+                "{:.2} ticks/s, {:.2} frames/s, tick+frame {:.2} ms average, {:.2} ms worst{predicting}{beside}",
                 self.ticks as f64 / s,
                 self.frames as f64 / s,
                 self.work.as_secs_f64() * 1000.0 / self.frames.max(1) as f64,
@@ -1453,12 +1492,42 @@ struct Front {
 /// A power-on's session, or why there's none: what to say, and the stop when the boot stopped.
 type Booted = Result<Session, (String, Option<report::Stop>)>;
 
+/// An NKit image restoring while the window shows how far it has come ([`restore`]): its file's
+/// name, and what follows.
+struct Restoring {
+    wait: progress::Wait<Result<(), Option<String>>>,
+    file: String,
+    then: Restored,
+}
+
+/// What follows an NKit image's restore.
+enum Restored {
+    /// Melee powers on: the image was the disc to play at launch.
+    PowerOn,
+    /// The disc changes to the image at this path, confirmed first: Change disc… chose it.
+    ChangeDisc(String),
+}
+
+/// What the meter says while Melee powers on, when that's slow.
+const STARTING: &str = "Starting Melee\u{2026}";
+
 struct App {
     /// The console (or a command line's match) playing; none while it powers on.
     session: Option<Session>,
+    /// The window opened before the GPU was up, which the player draws in once it is.
+    early_window: Option<std::sync::Arc<winit::window::Window>>,
     /// The power-on running in the background, which makes the next session (a replay's
     /// match while `replay` is set), or says why it couldn't (with the stop, when it stopped).
     booting: Option<std::thread::JoinHandle<Booted>>,
+    /// When that power-on started, for its meter.
+    boot_started: Instant,
+    /// The renderer for the console that power-on makes, made as it starts so its pipelines are
+    /// made during the boot rather than at the first frames, with its scale, samples and aspect.
+    next_renderer: Option<(melee_gpu::Renderer, (u32, u32, present::Aspect))>,
+    /// An NKit image restoring, nothing else starting meanwhile.
+    restoring: Option<Restoring>,
+    /// When a wait's meter was last drawn.
+    meter_drawn: Instant,
     /// The replay from the Recordings tab playing or loading, by its file's name.
     replay: Option<String>,
     /// Melee, set aside while that replay plays.
@@ -1477,7 +1546,8 @@ struct App {
     gpu: present::Gpu,
     renderer: Option<Gpu>,
     shown: Option<present::Shown>,
-    inputs: Inputs,
+    /// Lent to the tick's thread while a tick runs beside the frames ([`App::tick_beside`]).
+    inputs: Lent<Inputs>,
     /// The controllers' moves in the settings panel while it shows.
     pad_nav: pad_nav::PadNav,
     /// Each port's rumble motor as the match last set it (`PADControlMotor`'s commands):
@@ -1566,28 +1636,35 @@ struct App {
     /// While a live match of the Slippi ruleset runs, which draws with a frame builder and
     /// renderer of its own: the menus' ([`handoff`]).
     handoff: handoff::Handoff<Option<Gpu>>,
+    /// With Interpolate or Extrapolate: the thread the ticks run on beside the frames, made at
+    /// the first ([`App::tick_beside`]); a paced frame's time on this thread; and what the
+    /// frames read of the session besides the copy of its state, as the latest tick left it.
+    ticker: Option<paced::Ticker>,
+    frame_cpu: jit::Lead,
+    scene_rest: SceneRest,
+    /// Camera Mode's frames for the game, handed over before its next tick.
+    snap: Snap,
 }
 
-/// [`App::give_snapshot`], with the console's view in `view` and the GPU `gpu`.
+/// [`App::give_snapshot`], with the console's view in `view` and the GPU `gpu`: the snapshot's
+/// frame, when the tick's draws copied one, for the game ([`Snap::give`]).
 fn give_snapshot(
     view: &mut Option<ConsoleView>,
     gpu: &present::Gpu,
     s: &Session,
     draws: &[melee_sim::hsd::display::Draw],
-) {
+) -> Option<Vec<u8>> {
     use melee_sim::game::gm::machine::Phase;
     use melee_sim::hsd::display::Draw;
-    use melee_sim::lb::snap_write::{IMAGE_SIZE, give_frame, will_give_frames};
-    // Every snapshot's frame is this view's, the first too: no copy takes the buffer's bytes.
-    will_give_frames();
+    use melee_sim::lb::snap_write::IMAGE_SIZE;
     let camera =
         matches!(s.game().machine.phase, Phase::Scene { mode, .. } if mode == GameMode::CameraMode);
     if !camera {
         *view = None;
-        return;
+        return None;
     }
     if draws.is_empty() {
-        return;
+        return None;
     }
     let view = view.get_or_insert_with(|| {
         let mut frames = Frames::new();
@@ -1611,9 +1688,150 @@ fn give_snapshot(
         let at = space.dynamic(melee_render::mem::Dynamic::Snapshot, IMAGE_SIZE);
         let mut pixels = vec![0; IMAGE_SIZE as usize];
         space.read(s.data(), at, &mut pixels);
-        give_frame(pixels);
-        eprintln!("Camera Mode: the snapshot's frame handed to the game");
+        return Some(pixels);
     }
+    None
+}
+
+/// Camera Mode's frames for the game ([`give_snapshot`]), handed to it on the thread its next
+/// tick runs on, right before the tick: the simulation keeps what it's given per thread
+/// (`snap_write::give_frame`), and the paced ticks run on a thread of their own
+/// ([`paced::Ticker`]).
+#[derive(Default)]
+struct Snap {
+    /// The player renders every snapshot's frame (from the first tick after which it looked).
+    gives: bool,
+    /// The last tick's snapshot's frame, to hand over.
+    frame: Option<Vec<u8>>,
+}
+
+impl Snap {
+    /// Hands the game what it's owed, on the thread its next tick runs on: every snapshot's
+    /// frame is the player's, the first too (no copy takes the buffer's bytes), and the last
+    /// tick's.
+    fn give(&mut self) {
+        use melee_sim::lb::snap_write::{give_frame, will_give_frames};
+        if self.gives {
+            will_give_frames();
+        }
+        if let Some(pixels) = self.frame.take() {
+            give_frame(pixels);
+            eprintln!("Camera Mode: the snapshot's frame handed to the game");
+        }
+    }
+}
+
+/// What a frame reads besides its draws: the state a tick left and its archives (the session's,
+/// or with Interpolate and Extrapolate the copy the frames draw, [`paced::Shown`]), the
+/// executable, and what the console's platform said after the tick.
+#[derive(Clone, Copy)]
+struct Scene<'a> {
+    game: &'a melee_sim::game::state::Game,
+    data: &'a melee_data::archive::Archives,
+    dol: &'a [u8],
+    /// A console from power-on's (not a match's session), and the menus' gate it last refused.
+    console: bool,
+    refused: Option<(&'static melee_sim::game::menus_audit::Gate, Instant)>,
+}
+
+impl<'a> Scene<'a> {
+    fn of(s: &'a Session) -> Scene<'a> {
+        Scene {
+            game: s.game(),
+            data: s.data(),
+            dol: &s.dol,
+            console: s.console.is_some(),
+            refused: s.console.as_ref().and_then(|p| p.gates.refused),
+        }
+    }
+}
+
+/// [`Scene`]'s parts besides the state, as the latest tick left them, for the paced frames
+/// drawn from its copy while the session is the next tick's.
+#[derive(Clone, Default)]
+struct SceneRest {
+    dol: Option<std::sync::Arc<[u8]>>,
+    console: bool,
+    refused: Option<(&'static melee_sim::game::menus_audit::Gate, Instant)>,
+}
+
+impl SceneRest {
+    fn of(s: &Session) -> SceneRest {
+        SceneRest {
+            dol: Some(s.dol.clone()),
+            console: s.console.is_some(),
+            refused: s.console.as_ref().and_then(|p| p.gates.refused),
+        }
+    }
+
+    fn with<'a>(&'a self, shown: &'a paced::Shown) -> Scene<'a> {
+        Scene {
+            game: shown.game(),
+            data: shown.data(),
+            dol: self.dol.as_deref().unwrap_or_default(),
+            console: self.console,
+            refused: self.refused,
+        }
+    }
+}
+
+/// A value lent out for a while (the controllers, to the tick's thread while a tick runs beside
+/// the frames, [`App::tick_beside`]): it's used as the value, which must be back by then.
+struct Lent<T>(Option<T>);
+
+impl<T> Lent<T> {
+    fn new(v: T) -> Lent<T> {
+        Lent(Some(v))
+    }
+
+    fn lend(&mut self) -> T {
+        self.0.take().expect("lent out already")
+    }
+
+    fn give_back(&mut self, v: T) {
+        self.0 = Some(v);
+    }
+}
+
+impl<T> std::ops::Deref for Lent<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("lent out")
+    }
+}
+
+impl<T> std::ops::DerefMut for Lent<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("lent out")
+    }
+}
+
+/// A tick that ran ([`App::run_tick`] on this thread, [`App::tick_beside`] on the tick's own):
+/// when it started, how long it simulated, its frame or why it stopped (and the stop's place,
+/// taken on its thread), Extrapolate's prediction made after it, and when that was done.
+struct Ran {
+    start: Instant,
+    simulated: Duration,
+    f: Result<melee_sim::game::vs_match::Frame, (String, Option<report::Stop>)>,
+    made: Option<Result<Cost, String>>,
+    done: Instant,
+}
+
+/// After a paced tick, on the thread it ran on: with `copy` (a tick beside the frames), the copy
+/// of what it left for the frames and, with Extrapolate after a tick that drew, the next tick
+/// predicted with `next` beside the copy ([`paced::Back::fill`]).
+fn fill_back(
+    back: &mut paced::Back,
+    s: &Session,
+    mode: pacing::Mode,
+    f: &melee_sim::game::vs_match::Frame,
+    next: paced::Pads,
+    copy: bool,
+) -> Option<Result<Cost, String>> {
+    let step =
+        (mode == pacing::Mode::Extrapolate && !f.draws.is_empty()).then(|| s.predicted_step(next));
+    back.fill(&s.run, step, copy)
 }
 
 /// A renderer drawing the frames as the console does (640 by 480, unwidened), never shown.
@@ -1711,7 +1929,15 @@ impl App {
             let held = self.hold.end(now);
             self.show_held(held);
             let plan = self.plan_tick(now);
-            if self.ended() || now < plan.start || !self.run_tick(plan) {
+            if self.ended() || now < plan.start {
+                return plan.start;
+            }
+            let ran = if self.ticks_beside() {
+                self.tick_beside(plan, None)
+            } else {
+                self.run_tick(plan)
+            };
+            if !ran {
                 return plan.start;
             }
         }
@@ -1737,7 +1963,8 @@ impl App {
         }
     }
 
-    /// Runs a tick as planned; false when the match stopped.
+    /// Runs a tick as planned on this thread (with Off, its frame drawn and presented after
+    /// it); false when the match stopped.
     fn run_tick(&mut self, plan: jit::Plan) -> bool {
         // A frame still held (the clock put back on now since) shows before the tick moves on.
         let held = self.hold.take();
@@ -1747,11 +1974,148 @@ impl App {
         if let Some(h) = &self.args.holds {
             pads = h.at(self.ticks);
         }
+        self.snap.give();
         let session = self.session.as_mut().expect("a match");
-        let f = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.tick(pads)))
-        {
+        let f = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.tick(pads)))
+            .map_err(|p| (panic_text(&p), report::take_last()));
+        let simulated = start.elapsed();
+        // Paced frames draw the session itself until a tick runs beside them: no copy.
+        let made = match &f {
+            Ok(f) if self.mode.paced() => {
+                let next = self.delay.next().unwrap_or(pads);
+                fill_back(&mut self.paced.back, session, self.mode, f, next, false)
+            }
+            _ => None,
+        };
+        let done = Instant::now();
+        self.after_tick(
+            plan,
+            Ran {
+                start,
+                simulated,
+                f,
+                made,
+                done,
+            },
+        )
+    }
+
+    /// With Interpolate or Extrapolate, runs the tick `plan` places on the tick's own thread
+    /// ([`paced::Ticker`]) while this thread draws the latest tick's frames from the copy of
+    /// what it left: with `first`, the frame due then, which would still be drawing when the
+    /// tick starts; then any frame due before the frame the tick is meant for, which waits for
+    /// the tick (it shows it). The tick reads the controllers when it starts, as on this thread,
+    /// and after it the copy of what it left and the next tick's prediction are made beside each
+    /// other ([`fill_back`]). False when the match stopped.
+    fn tick_beside(&mut self, plan: jit::Plan, first: Option<Instant>) -> bool {
+        let held = self.hold.take();
+        self.show_held(held);
+        let mut session = self.session.take().expect("a match");
+        // The frames meanwhile draw a copy of what the latest tick left: made now if that tick
+        // ran on this thread.
+        self.paced.make_current(&session.run);
+        let mut inputs = self.inputs.lend();
+        let added = self.delay.frames();
+        let mut delay = std::mem::replace(&mut self.delay, melee_input::Delay::new(added));
+        let holds = self.args.holds.as_ref().map(|h| h.at(self.ticks));
+        let mut back = std::mem::take(&mut self.paced.back);
+        let mut snap = std::mem::take(&mut self.snap);
+        let mode = self.mode;
+        let ticker = self.ticker.take().unwrap_or_default();
+        let (ran, drawn) = ticker.beside(
+            || {
+                timing::sleep_until(plan.start);
+                let start = Instant::now();
+                let mut pads = delay.apply(inputs.read());
+                if let Some(h) = holds {
+                    pads = h;
+                }
+                snap.give();
+                let f =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.tick(pads)))
+                        .map_err(|p| (panic_text(&p), report::take_last()));
+                let simulated = start.elapsed();
+                let made = match &f {
+                    Ok(f) => {
+                        let next = delay.next().unwrap_or(pads);
+                        fill_back(&mut back, &session, mode, f, next, true)
+                    }
+                    Err(_) => None,
+                };
+                Ran {
+                    start,
+                    simulated,
+                    f,
+                    made,
+                    done: Instant::now(),
+                }
+            },
+            |done| self.frames_beside(&plan, done, first),
+        );
+        self.ticker = Some(ticker);
+        self.session = Some(session);
+        self.inputs.give_back(inputs);
+        self.delay = delay;
+        self.paced.back = back;
+        self.snap = snap;
+        self.stats.beside += u64::from(drawn > 0);
+        self.after_tick(plan, ran)
+    }
+
+    /// The latest tick's frames while the next runs on the tick's thread ([`App::tick_beside`]):
+    /// the one due at `first`, then each that comes due before the frame the tick is meant for
+    /// (`plan`'s target), until the tick is done. The frame meant for the tick, and any after
+    /// it, wait for the tick: they show it. How many were drawn.
+    fn frames_beside(
+        &mut self,
+        plan: &jit::Plan,
+        done: &paced::Done,
+        first: Option<Instant>,
+    ) -> u32 {
+        let mut drawn = 0;
+        if let Some(now) = first {
+            self.draw_now(now);
+            drawn += 1;
+        }
+        let half = self
+            .pacer
+            .as_ref()
+            .map_or(Duration::ZERO, |p| p.refresh() / 2);
+        loop {
+            if done.is_done() {
+                break;
+            }
+            let before = self
+                .frame_due(Instant::now())
+                .filter(|&d| plan.target.is_some_and(|t| d + half < t));
+            let Some(due) = before else {
+                done.wait();
+                break;
+            };
+            if done.wait_until(due) {
+                break;
+            }
+            self.draw_now(Instant::now());
+            drawn += 1;
+        }
+        drawn
+    }
+
+    /// What follows a tick that ran (`ran`), on this thread or beside the frames: the rumble,
+    /// a live match's handoff, Melee's clock, and with Off the tick's frame drawn and presented,
+    /// with Interpolate and Extrapolate the frames' new tick; false when the match stopped.
+    fn after_tick(&mut self, plan: jit::Plan, ran: Ran) -> bool {
+        let Ran {
+            start,
+            simulated,
+            f,
+            made,
+            done,
+        } = ran;
+        let session = self.session.as_mut().expect("a match");
+        let f = match f {
             Ok(f) => f,
-            Err(p) => {
+            Err((why, last)) => {
                 let what = if self.replay.is_some() {
                     "The replay"
                 } else if self.front.is_some() {
@@ -1759,16 +2123,18 @@ impl App {
                 } else {
                     "the match"
                 };
-                let why = panic_text(&p);
                 eprintln!("{what} stopped: {why}");
                 session.ended = true;
-                let at = report::take_last().and_then(|l| l.at);
+                let at = last.and_then(|l| l.at);
                 self.stopped = Some(report::Stop { why, at });
                 return false;
             }
         };
-        let simulated = start.elapsed();
         self.host_times.sim(simulated);
+        // Counted, and whether it's to be forgotten, before the handoff below forgets the
+        // predictor's copy.
+        let forget = self.predicted(made);
+        let session = self.session.as_mut().expect("a match");
         // The pad library's motor commands this tick, to the controllers.
         if f.pads.motors.iter().any(Option::is_some) {
             for (on, m) in self.motors.iter_mut().zip(f.pads.motors) {
@@ -1827,24 +2193,20 @@ impl App {
                 self.hold.tick(None, plan.due, later);
                 self.paced.loading();
             }
+            // The copy of what the tick left and the next tick's prediction, made after it on
+            // its thread (the controllers the next tick will see if they're known, an added delay
+            // having read them, else these held), become what the frames draw.
+            self.scene_rest = SceneRest::of(session);
             if let Some(old) = self
                 .paced
-                .ran(self.mode, session.game(), f, plan.due + later)
+                .landed(self.mode, session.game(), f, plan.due + later)
             {
                 session.recycle(old);
             }
-            // The next tick predicted with the controllers it will see if they're known (an
-            // added delay has read them), else these held: now, in the tick's time, unless the
-            // last tick's first frame was at t = 0, beside which it runs ([`paced`]).
-            if self.mode == pacing::Mode::Extrapolate {
-                self.paced.will_predict(self.delay.next().unwrap_or(pads));
-                if !self.paced.first_at_zero() {
-                    let mut paced = std::mem::take(&mut self.paced);
-                    self.predict(&mut paced);
-                    self.paced = paced;
-                }
+            if forget {
+                self.paced.forget();
             }
-            self.jit.tick_done(start, Instant::now(), plan.target);
+            self.jit.tick_done(start, done, plan.target);
         } else if long && !f.draws.is_empty() {
             // A long tick's frame is the scene's first after the load: it waits until the load's
             // length has passed, the frame from before the load on screen meanwhile.
@@ -2013,42 +2375,33 @@ impl App {
         });
     }
 
-    /// With Extrapolate, the latest tick's prediction, if it's still to make: after the tick, or
-    /// before a frame at t > 0 ([`paced`]).
-    fn predict(&mut self, paced: &mut paced::Paced) {
-        let session = self.session.as_ref().expect("a match");
-        let made = paced.predict(|p, next| session.predict(p, next));
-        self.predicted(paced, made);
-    }
-
-    /// With Extrapolate, after the latest tick's prediction was made (`made`, None when there
-    /// was none to make): it's counted, and said once if it stopped. After a tick without a
-    /// display pass the frames hold the image shown, and nothing is predicted. A predicted tick
-    /// that loads (a trophy's model: the copy ran long; a new scene's isn't predicted at all) is
-    /// forgotten: its frame is the one after the load, which the screen shows only once the
-    /// load's length has passed, so the frames until the real tick draw the latest as it is.
-    fn predicted(&mut self, paced: &mut paced::Paced, made: Option<Result<Cost, String>>) {
+    /// With Extrapolate, after the latest tick's prediction was made beside the copy of what it
+    /// left (`made`, None when there was none to make): it's counted, and said once if it
+    /// stopped. After a tick without a display pass the frames hold the image shown, and
+    /// nothing is predicted. Whether it's to be forgotten: a predicted tick that loads (a
+    /// trophy's model: the copy ran long; a new scene's isn't predicted at all) is, as its frame
+    /// is the one after the load, which the screen shows only once the load's length has
+    /// passed, so the frames until the real tick draw the latest as it is.
+    fn predicted(&mut self, made: Option<Result<Cost, String>>) -> bool {
         let session = self.session.as_ref().expect("a match");
         match made {
             Some(Ok(cost)) => {
                 self.stats.predictions += 1;
                 self.stats.predicting += cost.total();
-                let predicted = (paced.predictor.predicted())
+                let predicted = (self.paced.back.predictor.predicted())
                     .and_then(|c| c.game().audio.clock.as_ref().map(|c| c.now));
-                if let Some(length) = session
+                session
                     .timeline()
                     .zip(predicted)
                     .map(|(b, a)| melee_time(b, a))
-                    && jit::is_long(length, self.jit.tick())
-                {
-                    paced.predictor.forget();
-                }
+                    .is_some_and(|length| jit::is_long(length, self.jit.tick()))
             }
             Some(Err(why)) if !self.prediction_failed => {
                 eprintln!("the next tick's prediction stopped (frames draw the latest): {why}");
                 self.prediction_failed = true;
+                false
             }
-            Some(Err(_)) | None => {}
+            Some(Err(_)) | None => false,
         }
     }
 
@@ -2068,44 +2421,97 @@ impl App {
     /// it's meant for. After a tick that drew nothing its refreshes keep the image shown.
     /// Returns when the next frame is due.
     fn draw_due(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let due = self.frame_due(now)?;
+        if now < due {
+            return Some(due);
+        }
+        // The next tick would start while this frame is drawing: it runs on its own thread
+        // beside the frame rather than wait for it to end ([`App::tick_beside`]).
+        match self.tick_within(now) {
+            Some(plan) => {
+                self.tick_beside(plan, Some(now));
+            }
+            None => self.draw_now(now),
+        }
+        Some(self.pacer.as_ref()?.due())
+    }
+
+    /// When the next paced frame is due, its alignment to the refreshes brought up to date; none
+    /// without a pacer or a tick to draw.
+    fn frame_due(&mut self, now: Instant) -> Option<Instant> {
         let aligned = self
             .grid
             .filter(|_| self.policy == Some(jit::Policy::Aligned));
         let lead = self.frame_lead.get();
-        let now = Instant::now();
-        let (Some(pacer), Some(due)) = (&mut self.pacer, self.paced.due()) else {
+        let (Some(pacer), Some(_)) = (&mut self.pacer, self.paced.due()) else {
             return None;
         };
         if aligned.is_some() != pacer.target().is_some() {
             pacer.align(now, aligned, lead);
         }
-        if now < pacer.due() {
-            return Some(pacer.due());
+        Some(pacer.due())
+    }
+
+    /// With Interpolate or Extrapolate, the next tick's plan when it starts within a frame
+    /// started at `now` (the frames' recent cost on this thread), so it runs beside the frame.
+    fn tick_within(&mut self, now: Instant) -> Option<jit::Plan> {
+        if self.session.is_none() || self.ended() || self.hold.holds(now) {
+            return None;
         }
+        let plan = self.plan_tick(now);
+        (self.ticks_beside() && plan.start < now + self.frame_cpu.get()).then_some(plan)
+    }
+
+    /// Whether ticks run on their own thread beside the frames ([`App::tick_beside`]): with
+    /// Interpolate or Extrapolate, unless the ticks keep the fixed timer. Its ticks start at their
+    /// due times whatever the frames do, so every frame due while one runs waits for it either
+    /// way, and a tick beside a frame runs slower for the processor they share (on the worker,
+    /// 2026-11-28, the tick 1.1 to 1.4 ms on Fountain of Dreams): the tick runs on this thread
+    /// there, before the frames that show it, as it did before.
+    fn ticks_beside(&self) -> bool {
+        self.mode.paced() && self.policy != Some(jit::Policy::Timer)
+    }
+
+    /// Draws the paced frame due at `now` ([`App::draw_due`]) from the copy of what the latest
+    /// tick left, and aligns the next.
+    fn draw_now(&mut self, now: Instant) {
+        let aligned = self
+            .grid
+            .filter(|_| self.policy == Some(jit::Policy::Aligned));
+        let (Some(pacer), Some(due)) = (&mut self.pacer, self.paced.due()) else {
+            return;
+        };
         let target = pacer.target();
         let t = pacer.start(now, due);
-        let mut paced = std::mem::take(&mut self.paced);
+        let paced = std::mem::take(&mut self.paced);
+        let rest = std::mem::take(&mut self.scene_rest);
         // None after a tick that drew nothing, or through a scene's load: the refresh shows the
-        // image shown before. With Extrapolate, the tick's first frame drawn at t = 0 has the
-        // prediction made beside it; a frame at a later t makes it first if it's still to make.
+        // image shown before.
         let drawn = if self.hold.holds(now) {
             None
-        } else if paced.pending() && t == 0.0 {
-            self.draw_beside(&mut paced, now)
         } else {
-            if paced.pending() {
-                self.predict(&mut paced);
-            }
             paced
-                .frame(self.mode, t)
-                .map(|(draws, blend)| self.draw_frame(draws, now, Some(blend)))
+                .draws(self.mode, t)
+                .and_then(|(draws, blend)| match paced.shown() {
+                    Some(shown) => {
+                        Some(self.draw_frame_of(&rest.with(shown), draws, now, Some(blend)))
+                    }
+                    // No tick beside the frames: the session as the latest tick left it.
+                    None => {
+                        let s = self.session.take()?;
+                        let drawn = self.draw_frame_of(&Scene::of(&s), draws, now, Some(blend));
+                        self.session = Some(s);
+                        Some(drawn)
+                    }
+                })
         };
-        if drawn.is_some() {
-            paced.drew(t);
-        }
         self.paced = paced;
+        self.scene_rest = rest;
         if drawn.is_some() {
-            self.stats.frame(now.elapsed());
+            let cpu = now.elapsed();
+            self.stats.frame(cpu);
+            self.frame_cpu.add(cpu);
         }
         if let Some((mut times, shown)) = drawn.flatten() {
             if let Some(p) = &mut self.pacer {
@@ -2124,9 +2530,10 @@ impl App {
                 self.queue_row(Some(id), p);
             }
         }
-        let pacer = self.pacer.as_mut()?;
-        pacer.align(Instant::now(), aligned, self.frame_lead.get());
-        Some(pacer.due())
+        let lead = self.frame_lead.get();
+        if let Some(pacer) = &mut self.pacer {
+            pacer.align(Instant::now(), aligned, lead);
+        }
     }
 
     /// The display's refresh period and whether frames wait for a refresh, for the pacer; the
@@ -2191,29 +2598,6 @@ impl App {
         }
     }
 
-    /// With Extrapolate, the tick's first frame at t = 0 with the latest tick's prediction still
-    /// to make: the frame, the tick's own, drawn and presented as the tick left the state while
-    /// the prediction runs on its own thread beside it ([`Session::predict_beside`]). None when
-    /// there's nothing to predict.
-    fn draw_beside(
-        &mut self,
-        paced: &mut paced::Paced,
-        now: Instant,
-    ) -> Option<Option<(latency::FrameTimes, present::Presented)>> {
-        let session = self.session.take().expect("a match");
-        let Some((draws, predictor, pads)) = paced.beside() else {
-            self.session = Some(session);
-            return None;
-        };
-        let (made, drawn, _) = session.predict_beside(predictor, pads, || {
-            self.draw_frame_of(&session, draws, now, None)
-        });
-        self.session = Some(session);
-        self.stats.beside += u64::from(made.is_ok());
-        self.predicted(paced, Some(made));
-        Some(drawn)
-    }
-
     /// Draws and presents a frame, between two ticks with a blend: when its stages finished,
     /// from `start` (its tick's start, or the frame's), and how it was presented.
     fn draw_frame(
@@ -2223,16 +2607,16 @@ impl App {
         blend: Option<Blend<'_>>,
     ) -> Option<(latency::FrameTimes, present::Presented)> {
         let session = self.session.take().expect("a match");
-        let drawn = self.draw_frame_of(&session, draws, start, blend);
+        let drawn = self.draw_frame_of(&Scene::of(&session), draws, start, blend);
         self.session = Some(session);
         drawn
     }
 
-    /// [`App::draw_frame`] of `m`, the session (out of the app meanwhile, so a prediction can
-    /// read it beside the frame).
+    /// [`App::draw_frame`] of `m`: the session's state, or the paced frames' copy of it while
+    /// the session is the next tick's.
     fn draw_frame_of(
         &mut self,
-        m: &Session,
+        m: &Scene<'_>,
         draws: &[melee_sim::hsd::display::Draw],
         start: Instant,
         blend: Option<Blend<'_>>,
@@ -2266,16 +2650,16 @@ impl App {
         // A capture keeps the frame's stream whole; otherwise the fast renderer runs it as
         // it's built (`Gpu::draw`).
         let (images, fifo) = if before.is_some() {
-            let fifo = self.frames.frame_blended(m.game(), m.data(), draws, blend);
-            (gpu.run(&self.frames.space, m.data(), &fifo, None), fifo)
+            let fifo = self.frames.frame_blended(m.game, m.data, draws, blend);
+            (gpu.run(&self.frames.space, m.data, &fifo, None), fifo)
         } else {
-            let images = gpu.draw(&mut self.frames, m.game(), m.data(), draws, blend);
+            let images = gpu.draw(&mut self.frames, m.game, m.data, draws, blend);
             (images, Vec::new())
         };
         let after = before.as_ref().map(|_| capture::Regs::of(&gpu.state));
         if let Some(dir) = self.capture_next.take()
             && let (Some(before), Some(after)) = (before, after)
-            && let (Some(tex), s) = (images.last().and_then(|f| f.texture.as_ref()), m)
+            && let Some(tex) = images.last().and_then(|f| f.texture.as_ref())
         {
             let about = capture::About {
                 mode: self.mode.key(),
@@ -2298,16 +2682,7 @@ impl App {
                 hsd: format!("{:?}", self.frames.hsd.state),
             };
             match capture::save(
-                &dir,
-                &self.gpu,
-                tex,
-                s.game(),
-                s.data(),
-                &s.dol,
-                draws,
-                blend,
-                &about,
-                &live,
+                &dir, &self.gpu, tex, m.game, m.data, m.dol, draws, blend, &about, &live,
             ) {
                 Ok(()) => eprintln!("captured to {}", dir.display()),
                 Err(e) => eprintln!("the capture failed: {e}"),
@@ -2324,16 +2699,15 @@ impl App {
             )
         });
         // The menus' gate note, for three seconds after a refusal.
-        let note = (m.console.as_ref())
-            .and_then(|p| p.gates.refused)
+        let note = (m.refused)
             .filter(|(_, at)| at.elapsed() < gates::NOTE)
             .map(|(g, _)| gates::note_text(g));
         // The line under Melee's Options list: Z there opens the settings ([`hooks`]).
         let options = note.is_none()
             && self.front.is_some()
             && self.replay.is_none()
-            && m.console.is_some()
-            && hooks::place(m.game()) == hooks::Place::Options;
+            && m.console
+            && hooks::place(m.game) == hooks::Place::Options;
         if (note.is_some() || options) && self.note_painter.is_none() {
             let mut p = ui::Painter::new(&self.gpu, shown.format());
             p.clear = false;
@@ -2357,6 +2731,11 @@ impl App {
                 _ => {}
             }
         });
+        if self.last_image.is_none()
+            && !FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            progress::mark("the first frame shown");
+        }
         // Kept to draw the settings panel over.
         self.last_image = Some(frame);
         if let Some(s) = &mut self.scan
@@ -2465,7 +2844,10 @@ impl App {
     /// handed to the game. Nothing of the player's settings reaches the snapshot.
     fn give_snapshot(&mut self, draws: &[melee_sim::hsd::display::Draw]) {
         if let Some(s) = &self.session {
-            give_snapshot(&mut self.console_view, &self.gpu, s, draws);
+            self.snap.gives = true;
+            if let Some(pixels) = give_snapshot(&mut self.console_view, &self.gpu, s, draws) {
+                self.snap.frame = Some(pixels);
+            }
         }
     }
 
@@ -2588,46 +2970,23 @@ impl App {
     }
 
     /// Powers the console on in the background (its disc files read, the boot run), the
-    /// window black meanwhile, as a console's is.
+    /// window black meanwhile, as a console's is, with a meter when that's slow.
     fn power_on(&mut self) {
-        let mut args = self.args.clone();
-        if let Some(f) = &self.front {
-            let s = &f.panel.settings;
-            args.session_record = s.record_sessions;
-            args.debug_level = s.debug_level;
-            args.record = s.record;
-            args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
-            args.compress_replays = s.compress_replays;
-            args.ruleset = s.ruleset;
-        }
-        eprintln!("power on");
+        let args = power_on_args(&self.args, self.front.as_ref().map(|f| &f.panel.settings));
         // The session's recording is known once the power-on made it.
         self.session_rec = None;
-        self.booting = Some(
-            std::thread::Builder::new()
-                .stack_size(GAME_STACK)
-                .spawn(move || {
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        Session::open(&args)
-                    }));
-                    // A boot that stopped panicked on this thread; a disc that can't be read
-                    // didn't.
-                    let stop = report::take_last();
-                    match r {
-                        Ok(Ok(s)) => Ok(s),
-                        Ok(Err(e)) => Err((e, stop)),
-                        Err(p) => {
-                            let why = panic_text(&p);
-                            let at = stop.and_then(|s| s.at);
-                            Err((
-                                format!("Melee stopped: {why}"),
-                                Some(report::Stop { why, at }),
-                            ))
-                        }
-                    }
-                })
-                .expect("the power-on's thread"),
-        );
+        self.boot_started = Instant::now();
+        self.booting = Some(boot(args));
+        self.make_next_renderer();
+    }
+
+    /// The renderer for the console powering on, made now: on a first run its pipelines take
+    /// seconds to make, and the boot takes a few.
+    fn make_next_renderer(&mut self) {
+        let step = Instant::now();
+        let made = (self.scale, self.msaa, self.aspect);
+        self.next_renderer = Some((pipelines::renderer(&self.gpu, made.0, made.1, made.2), made));
+        progress::took("the renderer made", step);
     }
 
     /// Takes up the console the power-on made.
@@ -2642,11 +3001,17 @@ impl App {
         self.session = Some(session);
         let aspect = self.aspect;
         self.set_aspect(aspect);
-        self.renderer = Some(gpu_for(
-            pipelines::renderer(&self.gpu, self.scale, self.msaa, aspect),
-            self.one_thread,
-            self.fast,
-        ));
+        let wanted = (self.scale, self.msaa, aspect);
+        let renderer = match self.next_renderer.take() {
+            Some((r, made)) if made == wanted => r,
+            _ => {
+                let step = Instant::now();
+                let r = pipelines::renderer(&self.gpu, self.scale, self.msaa, aspect);
+                progress::took("the renderer made", step);
+                r
+            }
+        };
+        self.renderer = Some(gpu_for(renderer, self.one_thread, self.fast));
         // What the controllers did meanwhile doesn't reach the game.
         self.inputs.read();
         self.ticks = 0;
@@ -2853,7 +3218,12 @@ impl App {
             return;
         };
         let Some(w) = &mut f.window else { return };
-        f.panel.busy = self.booting.is_some();
+        f.panel.busy = self.booting.is_some() || self.restoring.is_some();
+        w.set_wait(
+            self.restoring
+                .as_ref()
+                .and_then(|r| r.wait.view(Instant::now())),
+        );
         f.panel.playing = self.replay.clone();
         // Melee's ruleset (set aside while a replay plays); while it powers on, the setting's.
         let melee = match &self.aside {
@@ -2877,6 +3247,11 @@ impl App {
             }
         }
         let action = w.redraw(&self.gpu, shown, &mut f.panel, self.last_image.as_ref());
+        if w.take_cancel()
+            && let Some(r) = &self.restoring
+        {
+            r.wait.cancel();
+        }
         if f.panel.settings.fullscreen != shown.fullscreen() {
             shown.set_fullscreen(f.panel.settings.fullscreen);
         }
@@ -2889,6 +3264,11 @@ impl App {
     /// (each confirmed first, each restarting Melee).
     fn act(&mut self, action: front::Action, event_loop: &ActiveEventLoop) {
         use front::Action;
+        // While an NKit image restores, the panel waits for it (its meter's Cancel stops it),
+        // and only quitting goes ahead, stopping it.
+        if self.restoring.is_some() && !matches!(action, Action::Quit) {
+            return;
+        }
         match action {
             Action::Resume => self.close_panel(),
             Action::Quit => {
@@ -2903,15 +3283,13 @@ impl App {
                     self.restart(None);
                 }
             }
-            Action::ChangeDisc => {
-                if let Some(disc) = dialogs::change_disc() {
-                    self.args.disc = disc.clone();
-                    if let Some(f) = &mut self.front {
-                        f.panel.disc = disc;
-                    }
-                    self.restart(None);
+            Action::ChangeDisc => match dialogs::change_disc() {
+                Some(dialogs::Change::To(disc)) => self.change_disc(disc),
+                Some(dialogs::Change::Restore(disc, r)) => {
+                    self.restore(r, Restored::ChangeDisc(disc));
                 }
-            }
+                None => {}
+            },
             Action::Import => {
                 if dialogs::import() {
                     self.restart(None);
@@ -2960,6 +3338,20 @@ impl App {
                     f.panel.settings.keep();
                 }
             }
+            Action::ChoosePresetFolder => {
+                if let Some(f) = &mut self.front
+                    && let Some(dir) = dialogs::preset_folder(&f.panel.settings.preset_folder)
+                {
+                    let s = &mut f.panel.settings;
+                    let dir = dir.display().to_string();
+                    if dir != s.preset_folder {
+                        s.preset_folder = dir;
+                        s.preset.clear();
+                    }
+                    f.panel.look_at_presets();
+                    f.panel.settings.keep();
+                }
+            }
         }
         if let Some(s) = &self.shown {
             s.window.request_redraw();
@@ -2995,6 +3387,7 @@ impl App {
             f.panel.halted = false;
             f.panel.message = None;
         }
+        self.boot_started = Instant::now();
         self.booting = Some(
             std::thread::Builder::new()
                 .stack_size(GAME_STACK)
@@ -3121,6 +3514,84 @@ impl App {
         self.open_panel();
     }
 
+    /// The meter over the black window at `now`: a restore's, else a slow power-on's.
+    fn meter(&self, now: Instant) -> Option<progress::View> {
+        if let Some(r) = &self.restoring {
+            return r.wait.view(now);
+        }
+        let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
+        (self.booting.is_some() && !paneled && progress::shown(self.boot_started, now)).then(|| {
+            progress::View {
+                what: STARTING.to_owned(),
+                fraction: None,
+                cancelable: false,
+            }
+        })
+    }
+
+    /// Restores the NKit image `r` on a thread of its own, the window showing how far it has
+    /// come, then does what `then` says ([`App::restored`]).
+    fn restore(&mut self, r: restore::Pending, then: Restored) {
+        let file = r.file();
+        let wait = progress::Wait::start(restore::RESTORING, true, move |p| {
+            r.run(|what, fraction| {
+                p.say(what);
+                p.set(fraction);
+                if p.cancelled() {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
+        });
+        self.restoring = Some(Restoring { wait, file, then });
+        if let Some(s) = &self.shown {
+            s.window.request_redraw();
+        }
+    }
+
+    /// An NKit image's restore is done (`done`, why not: none when cancelled): Melee powers on
+    /// with it, or the disc changes to it, confirmed first; one that didn't restore is said so.
+    fn restored(&mut self, done: Result<(), Option<String>>, file: String, then: Restored) {
+        let why = match done {
+            Ok(()) => None,
+            Err(None) => Some(restore::CANCELLED.to_owned()),
+            Err(Some(why)) => Some(format!(
+                "melee-hd can't play {file}:\n{}",
+                settings::capitalized(&why)
+            )),
+        };
+        match (then, why) {
+            (Restored::PowerOn, None) => self.power_on(),
+            // The panel says why, offering Change disc…; Restart Melee… says the image isn't
+            // restored yet.
+            (Restored::PowerOn, Some(why)) => self.halted(why, None),
+            (Restored::ChangeDisc(disc), None) => {
+                if dialogs::confirm_change(&disc) {
+                    self.change_disc(disc);
+                }
+            }
+            (Restored::ChangeDisc(_), Some(why)) => {
+                if let Some(f) = &mut self.front {
+                    f.panel.message = Some(why);
+                    f.panel.message_ok = false;
+                }
+            }
+        }
+        if let Some(s) = &self.shown {
+            s.window.request_redraw();
+        }
+    }
+
+    /// Changes the disc to the one at `disc`, kept already, and restarts Melee with it.
+    fn change_disc(&mut self, disc: String) {
+        self.args.disc = disc.clone();
+        if let Some(f) = &mut self.front {
+            f.panel.disc = disc;
+        }
+        self.restart(None);
+    }
+
     /// Powers off and on again, the panel closed (a replay playing ends, and Melee set aside
     /// with it).
     fn restart(&mut self, _said: Option<String>) {
@@ -3155,10 +3626,14 @@ impl ApplicationHandler for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.shown.is_none() {
-            let shown = present::Shown::new(&self.gpu, event_loop, self.args.fullscreen);
+            let shown = match self.early_window.take() {
+                Some(w) => present::Shown::with_window(&self.gpu, w, self.args.fullscreen),
+                None => present::Shown::new(&self.gpu, event_loop, self.args.fullscreen),
+            };
             if let Some(f) = &mut self.front {
                 f.window = Some(ui::Window::new(&self.gpu, &shown));
             }
+            progress::mark("the window shown");
             self.shown = Some(shown);
             self.start_clock();
             if self.args.latency_overlay {
@@ -3224,7 +3699,9 @@ impl ApplicationHandler for App {
         let rebinding = (self.front.as_ref())
             .is_some_and(|f| f.panel.controllers.capturing().is_some())
             && matches!(event, WindowEvent::KeyboardInput { .. });
-        if paneled
+        // The panel takes the window's events, and so does a meter over the black window (its
+        // Cancel, the window's size and scale).
+        if (paneled || self.session.is_none())
             && !rebinding
             && let (
                 Some(Front {
@@ -3254,6 +3731,7 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(m) => self.alt = m.state().alt_key(),
             WindowEvent::RedrawRequested if paneled => self.redraw_panel(event_loop),
             WindowEvent::RedrawRequested if self.session.is_none() => {
+                let wait = self.meter(Instant::now());
                 if let (
                     Some(Front {
                         window: Some(w), ..
@@ -3261,7 +3739,13 @@ impl ApplicationHandler for App {
                     Some(shown),
                 ) = (&mut self.front, &mut self.shown)
                 {
+                    w.set_wait(wait);
                     w.black(&self.gpu, shown);
+                    if w.take_cancel()
+                        && let Some(r) = &self.restoring
+                    {
+                        r.wait.cancel();
+                    }
                 }
             }
             WindowEvent::KeyboardInput {
@@ -3274,6 +3758,14 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
+                if code == KeyCode::Escape
+                    && state == ElementState::Pressed
+                    && let Some(r) = &self.restoring
+                {
+                    // Escape cancels a restore, as its meter's Cancel does.
+                    r.wait.cancel();
+                    return;
+                }
                 if code == KeyCode::Escape && state == ElementState::Pressed {
                     // Escape opens the settings panel over the console, and closes it again (a
                     // drop-down open in it closes first); without the panel, it quits.
@@ -3312,6 +3804,13 @@ impl ApplicationHandler for App {
         }
     }
 
+    /// The event loop is ending: the window's presentation feedback goes now, while winit's
+    /// display connection (Wayland's, which its objects live on) still does; the window and the
+    /// rest go after `run_app` returns.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        end_feedback(&mut self.shown);
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.quit {
             return;
@@ -3344,6 +3843,11 @@ impl ApplicationHandler for App {
                     return;
                 }
             }
+        }
+        if self.restoring.as_ref().is_some_and(|r| r.wait.done()) {
+            let r = self.restoring.take().expect("the restore");
+            let done = r.wait.join();
+            self.restored(done, r.file, r.then);
         }
         if self.panel_asked() {
             if let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) {
@@ -3399,8 +3903,22 @@ impl ApplicationHandler for App {
                 self.halted("Melee stopped.".to_owned(), stop);
             }
         }
+        // A wait's meter draws while it shows.
+        let now = Instant::now();
+        if now >= self.meter_drawn + progress::FRAME
+            && (self.restoring.is_some() || self.meter(now).is_some())
+            && let Some(s) = &self.shown
+        {
+            self.meter_drawn = now;
+            s.window.request_redraw();
+        }
+        if self.restoring.is_some() && !paneled {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + progress::FRAME));
+            return;
+        }
         if self.booting.is_some() {
-            // The window stays black while the console powers on.
+            // The window stays black while the console powers on, with a meter when that's
+            // slow.
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(10),
             ));
@@ -3436,6 +3954,58 @@ impl ApplicationHandler for App {
     }
 }
 
+/// What a power-on runs with: the command line's `args`, with the panel's `settings` (when
+/// there's a panel) for what a session records and the ruleset it runs.
+fn power_on_args(args: &Args, settings: Option<&front::Settings>) -> Args {
+    let mut args = args.clone();
+    if let Some(s) = settings {
+        args.session_record = s.record_sessions;
+        args.debug_level = s.debug_level;
+        args.record = s.record;
+        args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
+        args.compress_replays = s.compress_replays;
+        args.ruleset = s.ruleset;
+    }
+    args
+}
+
+/// Powers the console on with `args` on a thread of its own ([`App::power_on`]).
+fn boot(args: Args) -> std::thread::JoinHandle<Booted> {
+    progress::mark("power on");
+    std::thread::Builder::new()
+        .stack_size(GAME_STACK)
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Session::open(&args)));
+            // A boot that stopped panicked on this thread; a disc that can't be read didn't.
+            let stop = report::take_last();
+            match r {
+                Ok(Ok(s)) => Ok(s),
+                Ok(Err(e)) => Err((e, stop)),
+                Err(p) => {
+                    let why = panic_text(&p);
+                    let at = stop.and_then(|s| s.at);
+                    Err((
+                        format!("Melee stopped: {why}"),
+                        Some(report::Stop { why, at }),
+                    ))
+                }
+            }
+        })
+        .expect("the power-on's thread")
+}
+
+/// The GPU, started on a thread of its own as the player starts: it takes about a second, which
+/// the launch's dialogs and Melee's boot hide.
+type GpuStart = std::thread::JoinHandle<present::Gpu>;
+
+/// Starts the GPU ([`GpuStart`]).
+fn start_gpu() -> GpuStart {
+    std::thread::Builder::new()
+        .name("melee-hd gpu start".into())
+        .spawn(present::Gpu::new)
+        .expect("the GPU's start thread")
+}
+
 /// The GPU's side of the frames: the renderer on threads of its own (each frame done before
 /// it's presented), or on this one with `--one-thread`.
 /// Saves the pipelines of the menus' renderer `handoff` set aside, if a live match drew, and
@@ -3459,6 +4029,13 @@ fn gpu_for(renderer: melee_gpu::Renderer, one_thread: bool, fast: bool) -> Gpu {
         Gpu::new(renderer)
     } else {
         Gpu::threaded(renderer)
+    }
+}
+
+/// Ends the window's presentation feedback, if there's a window.
+fn end_feedback(shown: &mut Option<present::Shown>) {
+    if let Some(s) = shown {
+        s.end_feedback();
     }
 }
 
@@ -3781,19 +4358,55 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
     // and wait are the time between frames.
     let in_flight = std::env::var("MELEE_BENCH_IN_FLIGHT").is_ok_and(|v| v == "1");
     let mut flying: Option<wgpu::SubmissionIndex> = None;
-    // Extrapolate's prediction is made on a thread of its own beside the tick's first frame, as
-    // the player makes it; MELEE_BENCH_SERIAL_PREDICTION=1 makes it on this thread after the
+    // Extrapolate's prediction is made on a thread of its own beside the tick's first frame (at
+    // t = 0, the tick's own); MELEE_BENCH_SERIAL_PREDICTION=1 makes it on this thread after the
     // tick, before the first frame, as the player did before 2026-11-27 (for before and after
     // on one build).
     let serial = std::env::var("MELEE_BENCH_SERIAL_PREDICTION").is_ok_and(|v| v == "1");
+    // Each tick runs on a thread of its own beside the tick before's last frame, as the player
+    // runs it beside the frames before (2026-11-28), the frames drawing a copy of what the tick
+    // left; MELEE_BENCH_SERIAL_TICK=1 (and the serial prediction) runs it on this thread before
+    // its first frame, the frames drawing the state as it left it, as the player did before.
+    let serial_tick = serial || std::env::var("MELEE_BENCH_SERIAL_TICK").is_ok_and(|v| v == "1");
+    let ticker = (!serial_tick).then(paced::Ticker::default);
+    // The copy the frames draw, and the one the next tick fills beside them.
+    let mut shown: Option<paced::Shown> = None;
+    let mut back = paced::Back::default();
+    // The next tick, run beside the last frame: its frame, whether it ended the session, its
+    // time and the copy's, and how long this thread waited for it after the frame.
+    let mut next: Option<(
+        melee_sim::game::vs_match::Frame,
+        bool,
+        Duration,
+        Duration,
+        Duration,
+    )> = None;
     // How long each tick's second frame waited for the prediction beside the first.
     let mut waits: Vec<Duration> = Vec::with_capacity(ticks as usize);
+    // How long each tick's first frame waited for the tick beside the frame before.
+    let mut tick_waits: Vec<Duration> = Vec::with_capacity(ticks as usize);
+    let (mut beside_sim, mut copying) = (Duration::ZERO, Duration::ZERO);
+    let pads_of = |tick: u32| args.holds.as_ref().map_or(rest, |h| h.at(u64::from(tick)));
     for tick in 0..ticks {
-        let t0 = Instant::now();
-        let pads = args.holds.as_ref().map_or(rest, |h| h.at(u64::from(tick)));
-        let f = session.tick(pads);
+        let pads = pads_of(tick);
+        // The tick: run beside the frame before, or here now.
+        let (f, ended, here, beside, waited) = match next.take() {
+            Some((f, ended, sim_t, copy_t, waited)) => {
+                beside_sim += sim_t;
+                copying += copy_t;
+                tick_waits.push(waited);
+                (f, ended, Duration::ZERO, (sim_t, copy_t), waited)
+            }
+            None => {
+                let t0 = Instant::now();
+                let f = session.tick(pads);
+                let t = t0.elapsed();
+                let none = (Duration::ZERO, Duration::ZERO);
+                (f, session.ended, t, none, Duration::ZERO)
+            }
+        };
         let t1 = Instant::now();
-        sim += t1 - t0;
+        sim += here + beside.0;
         if session.in_live_match() != handoff.live() {
             let shape = handoff::Shape {
                 scale,
@@ -3819,12 +4432,16 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
             prepare_match(&mut renderer, &frames, &session);
         }
         if !f.draws.is_empty() {
+            if !serial_tick && beside.0.is_zero() {
+                // A tick run here: the frames' copy of what it left, made here too.
+                paced::Shown::copy(&mut shown, session.game(), session.data());
+            }
             if extrapolate {
                 if serial {
                     match session.predict(&mut predictor, pads) {
                         Ok(cost) => {
                             costs.push(cost);
-                            ticked.push(t1 - t0 + cost.total());
+                            ticked.push(here + cost.total());
                         }
                         Err(why) => eprintln!("the prediction stopped: {why}"),
                     }
@@ -3834,20 +4451,24 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
                 }
             } else {
                 std::mem::swap(&mut before, &mut after);
-                after.fill(session.game(), &f.draws);
+                match (&shown, serial_tick) {
+                    (Some(s), false) => after.fill(s.game(), &f.draws),
+                    _ => after.fill(session.game(), &f.draws),
+                }
             }
             let t2 = Instant::now();
             kept += t2 - t1;
             rendered += 1;
-            let tick_parts = (t1 - t0, t2 - t1);
+            let tick_parts = (here, t2 - t1);
             // The wait after the tick's first frame for the prediction beside it, before the
             // next frame can start.
             let mut ahead = Duration::ZERO;
             for k in 0..per_tick {
                 let t = k as f32 / per_tick as f32;
                 let made = melee_gpu::made::Made::now();
-                let mut draw = |blend: Option<Blend<'_>>| {
-                    let (game, data) = (session.game(), session.data());
+                let mut draw = |game: &melee_sim::game::state::Game,
+                                data: &melee_data::archive::Archives,
+                                blend: Option<Blend<'_>>| {
                     let ta = Instant::now();
                     // The fast renderer builds the frame as it runs it: all of it in the run's
                     // time.
@@ -3877,38 +4498,72 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
                     }
                     (ta, tb, tc, submitted, Instant::now())
                 };
-                let (ta, tb, tc, submitted, td) = if extrapolate && !serial && k == 0 {
+                let blend = if extrapolate {
+                    predictor.blend(t)
+                } else {
+                    Blend { from: &before, t }
+                };
+                // The next tick beside the last frame, unless this tick is the last or ended.
+                let beside_next =
+                    (ticker.as_ref()).filter(|_| k + 1 == per_tick && tick + 1 < ticks && !ended);
+                let (ta, tb, tc, submitted, td) = if let Some(ticker) = beside_next {
+                    let s = shown.as_ref().expect("the frames' copy");
+                    let next_pads = pads_of(tick + 1);
+                    let ((nf, next_ended, sim_t, copy_t), (times, waited)) = ticker.beside(
+                        || {
+                            let a = Instant::now();
+                            let nf = session.tick(next_pads);
+                            let b = Instant::now();
+                            back.fill(&session.run, None::<fn(&mut power::Run) -> _>, true);
+                            (nf, session.ended, b - a, b.elapsed())
+                        },
+                        |done| {
+                            let times = draw(s.game(), s.data(), Some(blend));
+                            let w = Instant::now();
+                            done.wait();
+                            (times, w.elapsed())
+                        },
+                    );
+                    back.swap_copy(&mut shown);
+                    next = Some((nf, next_ended, sim_t, copy_t, waited));
+                    times
+                } else if extrapolate && !serial && k == 0 {
                     // At t = 0 the frame is the tick's own: the prediction runs beside it.
-                    let (made, times, beside) =
-                        session.predict_beside(&mut predictor, pads, || draw(None));
+                    let (made, times, side) = match (&shown, serial_tick) {
+                        (Some(s), false) => session.predict_beside(&mut predictor, pads, || {
+                            draw(s.game(), s.data(), None)
+                        }),
+                        _ => session.predict_beside(&mut predictor, pads, || {
+                            draw(session.game(), session.data(), None)
+                        }),
+                    };
                     match made {
                         Ok(cost) => {
                             costs.push(cost);
-                            ticked.push(t1 - t0 + cost.total());
+                            ticked.push(here + beside.0 + cost.total());
                         }
                         Err(why) => eprintln!("the prediction stopped: {why}"),
                     }
-                    ahead = beside.waited;
-                    waits.push(beside.waited);
+                    ahead = side.waited;
+                    waits.push(side.waited);
                     times
                 } else {
-                    let blend = if extrapolate {
-                        predictor.blend(t)
-                    } else {
-                        Blend { from: &before, t }
-                    };
-                    draw(Some(blend))
+                    match (&shown, serial_tick) {
+                        (Some(s), false) => draw(s.game(), s.data(), Some(blend)),
+                        _ => draw(session.game(), session.data(), Some(blend)),
+                    }
                 };
-                let before_it = if k == 1 {
-                    std::mem::take(&mut ahead)
-                } else {
-                    Duration::ZERO
+                let before_it = match k {
+                    0 => waited,
+                    1 => std::mem::take(&mut ahead),
+                    _ => Duration::ZERO,
                 };
                 parts[0] += tb - ta;
                 parts[1] += tc - tb;
                 parts[2] += td - tc;
                 drawing.push(tc - ta);
                 presented.push(before_it + (td - ta));
+                let first = k == 0;
                 rows.push(bench_frames::Row {
                     tick,
                     k,
@@ -3928,14 +4583,16 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
                     } else {
                         Duration::ZERO
                     },
-                    tick_sim: if k == 0 { tick_parts.0 } else { Duration::ZERO },
-                    tick_keep: if k == 0 { tick_parts.1 } else { Duration::ZERO },
+                    tick_sim: if first { tick_parts.0 } else { Duration::ZERO },
+                    tick_keep: if first { tick_parts.1 } else { Duration::ZERO },
+                    tick_beside: if first { beside.0 } else { Duration::ZERO },
+                    tick_copy: if first { beside.1 } else { Duration::ZERO },
                 });
                 rows.gpu(&gpu.gpu_times(), usize::from(in_flight));
             }
         }
         session.recycle(f);
-        if session.ended {
+        if ended {
             break;
         }
     }
@@ -4012,6 +4669,25 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
             );
         }
     }
+    if serial_tick {
+        println!(
+            "each tick on this thread before its first frame (MELEE_BENCH_SERIAL_{}=1)",
+            if serial { "PREDICTION" } else { "TICK" }
+        );
+    } else {
+        let n = tick_waits.len();
+        let waited = (tick_waits.iter())
+            .filter(|w| **w > Duration::from_micros(100))
+            .count();
+        println!(
+            "each tick on a thread of its own beside the tick before's last frame ({n} of {rendered}): the tick {:.3} ms, the frames' copy of what it left {:.3} ms; the next frame waited over 0.1 ms for it after {waited}; the wait p50 {:.3} ms, p99 {:.3} ms, max {:.3} ms",
+            ms(beside_sim, n),
+            ms(copying, n),
+            pct(&mut tick_waits, 0.5),
+            pct(&mut tick_waits, 0.99),
+            pct(&mut tick_waits, 1.0)
+        );
+    }
     if in_flight {
         println!(
             "each frame left in flight while the next is drawn (MELEE_BENCH_IN_FLIGHT=1): a frame's wait is for the frame before"
@@ -4067,6 +4743,25 @@ fn settings_of(args: &Args) -> front::Settings {
     if g.sharpening {
         s.sharpening = args.filters.sharpening.is_some();
         s.sharpness = args.filters.sharpening.unwrap_or(s.sharpness);
+    }
+    if g.screen_filter {
+        (s.screen_filter, s.preset_folder, s.preset) = match &args.filters.screen {
+            melee_gpu::post::Screen::None => {
+                (front::ScreenFilter::None, String::new(), String::new())
+            }
+            melee_gpu::post::Screen::Crt => {
+                (front::ScreenFilter::Crt, String::new(), String::new())
+            }
+            melee_gpu::post::Screen::Preset(path) => (
+                front::ScreenFilter::Preset,
+                // A bare name is the current folder's.
+                path.parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map_or_else(|| ".".to_owned(), |d| d.display().to_string()),
+                path.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            ),
+        };
     }
     if g.renderer {
         s.fast_renderer = args.fast;
@@ -4140,7 +4835,9 @@ fn with_settings(mut a: Args, s: &front::Settings) -> Args {
     a
 }
 
-fn run(args: Args) -> ExitCode {
+/// The player, with the NKit image the player said yes to restoring, if any ([`restore`]), which
+/// is restored in the window before Melee powers on, and the GPU if it was started already.
+fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> ExitCode {
     if let Some(path) = &args.settings_shot {
         let gpu = present::Gpu::new();
         let mut panel = front::Panel::new(settings_of(&args), args.disc.clone());
@@ -4167,7 +4864,26 @@ fn run(args: Args) -> ExitCode {
             panel.controllers.devices = inputs.look(&panel.settings.controllers);
             panel.controllers.adapter.clone_from(&inputs.adapter);
         }
-        let shot = ui::shot(&gpu, &mut panel, args.size, std::path::Path::new(path));
+        // The meter over the panel as Change disc… restores an NKit image.
+        let wait = args.shot_wait.map(|f| {
+            let what = if f < restore::WRITING_SHARE {
+                restore::RESTORING
+            } else {
+                restore::CHECKING
+            };
+            progress::View {
+                what: what.to_owned(),
+                fraction: Some(f),
+                cancelable: true,
+            }
+        });
+        let shot = ui::shot(
+            &gpu,
+            &mut panel,
+            wait,
+            args.size,
+            std::path::Path::new(path),
+        );
         drop(inputs);
         return match shot {
             Ok(()) => ExitCode::SUCCESS,
@@ -4183,7 +4899,7 @@ fn run(args: Args) -> ExitCode {
     });
     present::set_present(args.present);
     present::set_scanned(args.flicker_scan);
-    present::set_filters(args.anisotropy, args.filters);
+    present::set_filters(args.anisotropy, args.filters.clone());
     if let Some(ticks) = args.bench {
         return bench(&args, ticks);
     }
@@ -4210,18 +4926,31 @@ fn run(args: Args) -> ExitCode {
         sound::set_early(f.panel.settings.early_sfx);
         present::set_filters(f.panel.settings.anisotropy, f.panel.settings.filters());
     }
+    // Melee powers on from now, while the GPU starts and the window opens (an NKit image to
+    // restore first powers on once it's restored).
+    let early_boot = match (&front, &restore) {
+        (Some(f), None) => Some((
+            boot(power_on_args(&args, Some(&f.panel.settings))),
+            Instant::now(),
+        )),
+        _ => None,
+    };
     let session = if args.front {
         None
     } else {
         match Session::open(&args) {
-            Ok(s) => Some(s),
+            Ok(s) => {
+                progress::mark("the match loaded");
+                Some(s)
+            }
             Err(e) => {
                 console::fatal(&e);
                 return ExitCode::FAILURE;
             }
         }
     };
-    let event_loop = {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut event_loop = {
         let mut b = EventLoop::builder();
         // The player runs on a thread with a deep stack (see `main`), not the process's first.
         #[cfg(windows)]
@@ -4237,7 +4966,45 @@ fn run(args: Args) -> ExitCode {
         winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut b, true);
         b.build().expect("an event loop")
     };
-    let gpu = present::Gpu::for_display(Some(Box::new(event_loop.owned_display_handle())));
+    progress::mark("the event loop made");
+    // On Windows the window opens now, saying Melee is starting, and the player takes it over
+    // once the GPU is up; elsewhere it opens then.
+    #[cfg(windows)]
+    let (gpu, early_window) = match gpu {
+        Some(g) => {
+            let started = early::wait_for_gpu(&mut event_loop, g, args.fullscreen);
+            if started.closed {
+                // Closed before the GPU was up: the power-on ends before the player quits.
+                if let Some((b, _)) = early_boot {
+                    let _ = b.join();
+                }
+                return ExitCode::SUCCESS;
+            }
+            (started.gpu, started.window)
+        }
+        None => (present::Gpu::new(), None),
+    };
+    #[cfg(not(windows))]
+    let (gpu, early_window) = (
+        match gpu {
+            Some(g) => g.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            None => present::Gpu::new(),
+        },
+        None::<std::sync::Arc<winit::window::Window>>,
+    );
+    // GL's instance makes a window's surface on Linux and the BSDs (EGL) only on the event loop's
+    // display, which didn't exist when the GPU started: there a GL GPU is made again with it.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let gpu = if gpu.adapter.get_info().backend == wgpu::Backend::Gl {
+        drop(gpu);
+        present::Gpu::for_display(Some(Box::new(event_loop.owned_display_handle())))
+    } else {
+        gpu
+    };
+    progress::mark(&format!(
+        "the GPU ready ({})",
+        present::describe(&gpu.adapter)
+    ));
     let scan = args.flicker_scan.then(|| flicker::Scan::new(&gpu));
     let mut frames = Frames::new();
     if let Some(s) = &session {
@@ -4248,7 +5015,12 @@ fn run(args: Args) -> ExitCode {
     present::set_aspect(args.aspect.shown);
     let mut app = App {
         session,
+        early_window,
         booting: None,
+        boot_started: Instant::now(),
+        next_renderer: None,
+        restoring: None,
+        meter_drawn: Instant::now(),
         replay: None,
         aside: None,
         front,
@@ -4259,7 +5031,7 @@ fn run(args: Args) -> ExitCode {
         gpu,
         renderer: None,
         shown: None,
-        inputs: Inputs::new(args.adapter),
+        inputs: Lent::new(Inputs::new(args.adapter)),
         pad_nav: pad_nav::PadNav::default(),
         motors: [false; 4],
         jit: jit::Scheduler::new(
@@ -4318,8 +5090,16 @@ fn run(args: Args) -> ExitCode {
         specialized: None,
         console_view: None,
         handoff: handoff::Handoff::default(),
+        ticker: None,
+        frame_cpu: jit::Lead::new(
+            Duration::from_micros(500),
+            Duration::from_secs_f64(0.25 / TICK_RATE),
+        ),
+        scene_rest: SceneRest::default(),
+        snap: Snap::default(),
         args,
     };
+    progress::mark("the controllers opened");
     // The player's ports and bindings (the Controllers tab's).
     if let Some(f) = &app.front {
         app.inputs.set_config(f.panel.settings.controllers.clone());
@@ -4340,11 +5120,18 @@ fn run(args: Args) -> ExitCode {
     }
     present::set_size(app.args.size);
     if app.front.is_some() {
-        app.power_on();
+        match (restore, early_boot) {
+            (Some(r), _) => app.restore(r, Restored::PowerOn),
+            (None, Some((booting, started))) => {
+                (app.booting, app.boot_started) = (Some(booting), started);
+                app.make_next_renderer();
+            }
+            (None, None) => app.power_on(),
+        }
     }
     // The pipelines the last runs needed, made before the first tick. A replay or a match from
     // the command line has no menus to make the saved specialized pipelines during, so it waits
-    // for them before its window opens, a few seconds at most (a cold driver cache can take a
+    // for them before its first frame, a few seconds at most (a cold driver cache can take a
     // minute); the rest are made while the match draws with the uber shader.
     if app.session.is_some() {
         let mut r = pipelines::renderer(&app.gpu, app.scale, app.msaa, app.aspect);
@@ -4359,6 +5146,14 @@ fn run(args: Args) -> ExitCode {
         app.renderer = Some(gpu_for(r, app.one_thread, app.fast));
     }
     let r = event_loop.run_app(&mut app);
+    // A restore still running stops, its part deleted.
+    app.restoring = None;
+    // `exiting` ended the presentation feedback while winit's display connection lived; if the
+    // loop returned without calling it, the connection is gone now and dropping the feedback's
+    // objects would touch freed memory, so it's leaked instead (the process is ending).
+    if let Some(s) = &mut app.shown {
+        s.forget_feedback();
+    }
     app.inputs.close();
     // A power-on still running ends, its session's recordings saved as it goes.
     if let Some(h) = app.booting.take() {
@@ -4414,7 +5209,11 @@ fn run(args: Args) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Whether the run's first frame was shown ([`progress::mark`]).
+static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> ExitCode {
+    progress::launched();
     console::attach();
     // Each panic's place, kept for the bug report.
     report::install_hook();
@@ -4509,10 +5308,15 @@ fn main() -> ExitCode {
             }
         };
     }
-    // The disc picker on the main thread, where macOS wants its dialogs.
+    // The GPU starts beside the launch's dialogs and checks (a benchmark and the panel's
+    // screenshot start their own).
+    let gpu = (args.bench.is_none() && args.settings_shot.is_none()).then(start_gpu);
+    // The disc picker on the main thread, where macOS wants its dialogs. An NKit image the player
+    // said yes to restoring is restored in the window, which shows how far it has come.
+    let mut restore = None;
     if args.disc.is_empty() && args.settings_shot.is_none() {
         match settings::disc() {
-            Some(disc) => args.disc = disc,
+            Some((disc, r)) => (args.disc, restore) = (disc, r),
             None => return ExitCode::SUCCESS,
         }
     } else if args.settings_shot.is_none() {
@@ -4523,7 +5327,7 @@ fn main() -> ExitCode {
                 .file_name()
                 .map_or_else(|| args.disc.clone(), |n| n.to_string_lossy().into_owned());
             match restore::prepare(path, &file) {
-                Ok(()) => {}
+                Ok(r) => restore = r,
                 Err(None) => return ExitCode::SUCCESS,
                 Err(Some(why)) => {
                     console::fatal(&format!("melee-hd can't play {}: {why}", args.disc));
@@ -4532,15 +5336,26 @@ fn main() -> ExitCode {
             }
         }
     }
+    progress::mark("the disc chosen");
+    // A match or replay the command line asks for opens its window once it has started: its
+    // restore prints how far it has come instead.
+    if !args.front
+        && let Some(r) = restore.take()
+        && let Err(why) = r.run_printed()
+    {
+        let why = why.unwrap_or_else(|| restore::CANCELLED.to_owned());
+        console::fatal(&format!("melee-hd can't play {}: {why}", args.disc));
+        return ExitCode::FAILURE;
+    }
     // macOS runs winit's event loop on the process's first thread only, and its dialogs there.
     #[cfg(target_os = "macos")]
-    let done = run_on_first_thread(args);
+    let done = run_on_first_thread(args, restore, gpu);
     // Elsewhere the game gets its stack by running everything on a thread that is itself the
     // event loop's only user.
     #[cfg(not(target_os = "macos"))]
     let done = std::thread::Builder::new()
         .stack_size(GAME_STACK)
-        .spawn(move || run(args))
+        .spawn(move || run(args, restore, gpu))
         .expect("the player's thread")
         .join();
     done.unwrap_or_else(|p| {
@@ -4554,7 +5369,11 @@ fn main() -> ExitCode {
 /// thread: build.rs asks for [`GAME_STACK`] (`-stack_size`), and `tests/mac_stack.rs` reads it
 /// back from the executable. A panic is caught as the other systems' thread join catches it.
 #[cfg(target_os = "macos")]
-fn run_on_first_thread(args: Args) -> std::thread::Result<ExitCode> {
+fn run_on_first_thread(
+    args: Args,
+    restore: Option<restore::Pending>,
+    gpu: Option<GpuStart>,
+) -> std::thread::Result<ExitCode> {
     // SAFETY: both only read the calling thread's attributes.
     let stack = unsafe { libc::pthread_get_stacksize_np(libc::pthread_self()) };
     if stack < GAME_STACK {
@@ -4564,5 +5383,5 @@ fn run_on_first_thread(args: Args) -> std::thread::Result<ExitCode> {
             GAME_STACK >> 20
         );
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args)))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args, restore, gpu)))
 }

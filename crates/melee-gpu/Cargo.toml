@@ -16,3 +16,13 @@ bytemuck = { version = "1", features = ["derive"] }
 png = "0.18"
 rayon = "1"
 rustc-hash = "2"
+# RetroArch's shader presets (.slangp) at the present (`presets`, post.rs): librashader's wgpu
+# runtime (MPL-2.0), which compiles a preset's GLSL with glslang and SPIRV-Cross (C++, built by
+# the cc crate) and naga. Off for the tools that don't show the present.
+librashader-runtime-wgpu = { version = "0.12.1", optional = true }
+librashader-presets = { version = "0.12.1", optional = true }
+librashader-common = { version = "0.12.1", optional = true, features = ["wgpu"] }
+librashader-runtime = { version = "0.12.1", optional = true }
+
+[features]
+presets = ["dep:librashader-runtime-wgpu", "dep:librashader-presets", "dep:librashader-common", "dep:librashader-runtime"]

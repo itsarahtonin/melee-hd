@@ -29,6 +29,18 @@ pub fn recordings_folder(from: &Path) -> Option<std::path::PathBuf> {
         .pick_folder()
 }
 
+/// The Screen filter's "Choose folder…": the folder its presets are listed from, starting
+/// from `from` (or the system's own start, with none).
+pub fn preset_folder(from: &str) -> Option<std::path::PathBuf> {
+    let dialog = FileDialog::new().set_title("The folder of shader presets (.slangp)");
+    let dialog = if from.is_empty() {
+        dialog
+    } else {
+        dialog.set_directory(from)
+    };
+    dialog.pick_folder()
+}
+
 /// A file's name, for what the dialogs say.
 fn name(path: &Path) -> String {
     path.file_name().map_or_else(
@@ -138,9 +150,18 @@ pub fn unlock_all() -> bool {
     }
 }
 
-/// "Change disc…": a disc image picked, checked and confirmed, then kept as the disc to play.
-/// The new disc's path (Melee restarts with it).
-pub fn change_disc() -> Option<String> {
+/// What "Change disc…" came to.
+pub enum Change {
+    /// The disc at this path, confirmed and kept (Melee restarts with it).
+    To(String),
+    /// The NKit image at this path, to restore first ([`crate::restore::Pending::run`]), then
+    /// to confirm ([`confirm_change`]).
+    Restore(String, crate::restore::Pending),
+}
+
+/// "Change disc…": a disc image picked, checked and confirmed, then kept as the disc to play;
+/// or an NKit image to restore first.
+pub fn change_disc() -> Option<Change> {
     let path = FileDialog::new()
         .set_title("Choose your Super Smash Bros. Melee disc image (NTSC 1.02)")
         .add_filter(
@@ -150,8 +171,10 @@ pub fn change_disc() -> Option<String> {
         .add_filter("All files", &["*"])
         .pick_file()?;
     let file = name(&path);
+    let p = path.to_string_lossy().into_owned();
     match crate::settings::playable(&path, &file) {
-        Ok(()) => {}
+        Ok(None) => {}
+        Ok(Some(restore)) => return Some(Change::Restore(p, restore)),
         Err(None) => return None,
         Err(Some(reason)) => {
             crate::settings::error_box(&format!(
@@ -161,15 +184,20 @@ pub fn change_disc() -> Option<String> {
             return None;
         }
     }
+    confirm_change(&p).then_some(Change::To(p))
+}
+
+/// Confirms changing the disc to the one at `path`, and keeps it as the disc to play if so.
+pub fn confirm_change(path: &str) -> bool {
+    let file = name(Path::new(path));
     if !confirm(
         &format!(
             "Change the disc to {file}? Melee restarts from power-on. Anything the game hasn't saved is lost."
         ),
         "Change and restart",
     ) {
-        return None;
+        return false;
     }
-    let p = path.to_string_lossy().into_owned();
-    crate::settings::keep_disc(&p);
-    Some(p)
+    crate::settings::keep_disc(path);
+    true
 }

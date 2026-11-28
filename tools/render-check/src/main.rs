@@ -30,9 +30,12 @@
 //!     native frames drawn at 1x, saved as OUT_DIR/frame_N.png; with --aspect, as the player
 //!     shows them at that aspect ratio (wider than 73:60, the cameras widened); with the
 //!     cosmetic flags, with Slippi's cosmetic codes as the player's settings turn them on
-//! melee-render-check filters DISC REPLAY.slp OUT_DIR [--scale N] [--aspect W:H] FRAME...
+//! melee-render-check filters DISC REPLAY.slp OUT_DIR [--scale N] [--aspect W:H]
+//!     [--screen-height N] [--preset FILE.slangp]... FRAME...
 //!     native frames with each of the player's Texture filtering, Supersampling and
-//!     Sharpening on, beside the frame with them off: OUT_DIR/frame_N_NAME.png, for looking at
+//!     Sharpening on, beside the frame with them off, and through the Screen filter's CRT and
+//!     each preset given, drawn N pixels tall (1440 unless given):
+//!     OUT_DIR/frame_N_NAME.png, for looking at
 //! melee-render-check dashboard RESULTS_DIR OUT_DIR
 //!     a page of the results `compare` and `scaled` recorded with CHECK_RESULTS=RESULTS_DIR:
 //!     OUT_DIR/index.html, and the frames compared at full size in OUT_DIR/img/
@@ -289,8 +292,17 @@ fn run(args: &[String]) -> ExitCode {
             let dir = std::path::PathBuf::from(&args[3]);
             let mut rest = &args[4..];
             let (mut scale, mut aspect) = (1, melee_render::frame::GAME_ASPECT);
+            let (mut screen_height, mut presets) = (1440, Vec::new());
             loop {
                 match rest {
+                    [flag, n, more @ ..] if flag == "--screen-height" => {
+                        screen_height = n.parse().expect("--screen-height N");
+                        rest = more;
+                    }
+                    [flag, file, more @ ..] if flag == "--preset" => {
+                        presets.push(std::path::PathBuf::from(file));
+                        rest = more;
+                    }
                     [flag, n, more @ ..] if flag == "--scale" => {
                         scale = n.parse().expect("--scale N");
                         rest = more;
@@ -304,7 +316,11 @@ fn run(args: &[String]) -> ExitCode {
                 }
             }
             let at: Vec<u32> = rest.iter().map(|a| a.parse().expect("FRAME")).collect();
-            filters::run(&args[1], &args[2], &dir, scale, aspect, &at);
+            let screen = filters::Screen {
+                height: screen_height,
+                presets,
+            };
+            filters::run(&args[1], &args[2], &dir, scale, aspect, &screen, &at);
             ExitCode::SUCCESS
         }
         Some("dashboard") if args.len() >= 3 => {
@@ -347,7 +363,7 @@ fn run(args: &[String]) -> ExitCode {
                  align DISC REPLAY LOG FROM TO | compare DISC REPLAY LOG REF_DIR FRAME [OUT] | \
                  scaled DISC REPLAY FRAME [OUT] | reflection DISC REPLAY FRAME [W:H] | \
                  snap DISC REPLAY OUT [--aspect W:H] FRAME... | \
-                 filters DISC REPLAY OUT [--scale N] [--aspect W:H] FRAME... | \
+                 filters DISC REPLAY OUT [--scale N] [--aspect W:H] [--screen-height N] [--preset FILE]... FRAME... | \
                  notes DISC REPLAY [TO] | dashboard RESULTS OUT_DIR | gpu"
             );
             ExitCode::from(2)

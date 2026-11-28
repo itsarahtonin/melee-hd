@@ -26,8 +26,13 @@ static OPENGL: AtomicBool = AtomicBool::new(false);
 pub fn opengl() -> bool {
     OPENGL.load(Ordering::Relaxed)
 }
-/// The present's filters, Supersampling and Sharpening (off: the plain blit).
+/// The present's filters, Supersampling, Sharpening and the Screen filter (off: the plain
+/// blit).
 static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Filters::OFF);
+/// The Screen filter's preset as the window's present last found it, and the filters it was
+/// asked for in ([`preset_state`]).
+static PRESET: Mutex<Option<(melee_gpu::post::Filters, melee_gpu::preset::State)>> =
+    Mutex::new(None);
 /// Texture filtering's samples, which every renderer made here takes as it draws.
 static ANISOTROPY: LazyLock<Arc<AtomicU32>> =
     LazyLock::new(|| Arc::new(AtomicU32::new(melee_gpu::Anisotropy::OFF.samples())));
@@ -204,6 +209,16 @@ pub fn supersampling() -> u32 {
     FILTERS.lock().unwrap().supersampling.max(1)
 }
 
+/// The preset at `path` as the present last found it: loading, ready, or why it can't draw (the
+/// settings panel says so); none while the present hasn't been asked for it.
+pub fn preset_state(path: &std::path::Path) -> Option<melee_gpu::preset::State> {
+    let asked = melee_gpu::post::Screen::Preset(path.to_path_buf());
+    match &*PRESET.lock().unwrap() {
+        Some((filters, state)) if filters.screen == asked => Some(state.clone()),
+        _ => None,
+    }
+}
+
 /// Windows from now on let the flicker scan copy what they present ([`crate::flicker`]).
 pub fn set_scanned(on: bool) {
     SCANNED.store(on, Ordering::Relaxed);
@@ -259,16 +274,24 @@ impl Gpu {
     /// system: GL's instance needs it to make a window's surface on Linux (EGL on Wayland or X11).
     /// The adapter is [`melee_gpu::needs::choose`]'s: Vulkan's, DX12's or Metal's, else GL's.
     pub fn for_display(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> Gpu {
+        let step = Instant::now();
         let (instance, adapter, chosen) = melee_gpu::needs::choose(display)
             .unwrap_or_else(|e| panic!("no GPU to draw with: {e}"));
-        if let Some(line) = opengl_line(chosen, adapter.get_info().backend) {
+        crate::progress::took("the GPU: its backends started and its adapter chosen", step);
+        // Once: on Linux a GL GPU started early is made again with the window's display.
+        if let Some(line) = opengl_line(chosen, adapter.get_info().backend)
+            && !OPENGL.load(Ordering::Relaxed)
+        {
             eprintln!("{line}");
         }
         OPENGL.store(
             adapter.get_info().backend == wgpu::Backend::Gl,
             Ordering::Relaxed,
         );
-        Gpu::with_adapter(instance, adapter)
+        let step = Instant::now();
+        let gpu = Gpu::with_adapter(instance, adapter);
+        crate::progress::took("the GPU: its device made", step);
+        gpu
     }
 
     /// The player's GPU on `adapter`, which `instance` gave.
@@ -488,25 +511,27 @@ impl Blit {
         h: u32,
     ) {
         let device = &gpu.device;
-        let filters = *FILTERS.lock().unwrap();
+        let filters = FILTERS.lock().unwrap().clone();
         if let Some(frame) = frame
             && !filters.is_off()
         {
-            let mut encoder = device.create_command_encoder(&Default::default());
             let mut post = self.post.lock().unwrap();
             let post = post.get_or_insert_with(|| melee_gpu::post::Post::new(device, self.format));
-            post.encode(
+            post.draw(
                 device,
                 &gpu.queue,
-                &mut encoder,
                 frame,
                 view,
                 picture(w, h),
-                filters,
+                &filters,
                 gpu.timer.as_ref(),
             );
-            gpu.queue.submit([encoder.finish()]);
+            *PRESET.lock().unwrap() = Some((filters, post.preset_state()));
             return;
+        }
+        if let Some(post) = self.post.lock().unwrap().as_mut() {
+            // A preset no longer asked for is dropped.
+            post.forget_preset(device, &gpu.queue);
         }
         let group = frame.map(|frame| {
             let fview = frame.create_view(&Default::default());
@@ -594,16 +619,31 @@ fn window_icon() -> winit::window::Icon {
     winit::window::Icon::from_rgba(RGBA.to_vec(), 64, 64).expect("the window icon")
 }
 
+/// The window's attributes: its title, icon and first size, borderless fullscreen on its monitor
+/// when `fullscreen`.
+pub fn window_attributes(fullscreen: bool) -> winit::window::WindowAttributes {
+    let (w, h) = *SIZE.lock().unwrap();
+    Window::default_attributes()
+        .with_title(crate::channel::title())
+        .with_window_icon(Some(window_icon()))
+        .with_inner_size(winit::dpi::PhysicalSize::new(w, h))
+        .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)))
+}
+
 impl Shown {
     /// The window, borderless fullscreen on its monitor when `fullscreen`.
     pub fn new(gpu: &Gpu, event_loop: &ActiveEventLoop, fullscreen: bool) -> Shown {
-        let (w, h) = *SIZE.lock().unwrap();
-        let attrs = Window::default_attributes()
-            .with_title(crate::channel::title())
-            .with_window_icon(Some(window_icon()))
-            .with_inner_size(winit::dpi::PhysicalSize::new(w, h))
-            .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
-        let window = Arc::new(event_loop.create_window(attrs).expect("a window"));
+        let window = Arc::new(
+            event_loop
+                .create_window(window_attributes(fullscreen))
+                .expect("a window"),
+        );
+        Shown::with_window(gpu, window, fullscreen)
+    }
+
+    /// The window `window` (opened before the GPU was up, [`crate::early`]), drawn on `gpu`
+    /// from now; `fullscreen` as it was opened.
+    pub fn with_window(gpu: &Gpu, window: Arc<Window>, fullscreen: bool) -> Shown {
         let surface = gpu
             .instance
             .create_surface(window.clone())
@@ -662,6 +702,18 @@ impl Shown {
     /// The window's presentation feedback.
     pub fn feedback(&self) -> &crate::feedback::Feedback {
         &self.feedback
+    }
+
+    /// Ends the presentation feedback while the event loop's display connection still lives
+    /// ([`crate::feedback::Feedback::end`]).
+    pub fn end_feedback(&mut self) {
+        self.feedback.end();
+    }
+
+    /// Leaks the presentation feedback, if it's still open, without touching it: for after the
+    /// event loop's display connection is gone ([`crate::feedback::Feedback::forget`]).
+    pub fn forget_feedback(&mut self) {
+        self.feedback.forget();
     }
 
     /// The display's refresh period while it's known to be fixed, else None: a frame's time can
@@ -813,44 +865,45 @@ pub struct Presented {
 
 /// When the GPU finishes frames: a thread waits for each frame's last submission and notes the
 /// time, which the just-in-time tick takes as the frame being ready for its refresh. It starts
-/// waiting only after the frame is presented (wgpu's present takes a lock a wait holds).
+/// waiting only after the frame is presented (wgpu's present takes a lock a wait holds). On GL
+/// there's no thread: a thread touching the device waits on GL's one context lock, which a
+/// pipeline compiling on the drawing thread holds for seconds and wgpu gives up on after one
+/// (`melee_gpu::needs::serial`), so [`GpuDone::finished`] asks without waiting instead, each time
+/// it's called, and a frame is done when it's first found so.
 pub struct GpuDone {
     send: Option<mpsc::Sender<(u64, wgpu::SubmissionIndex)>>,
     done: mpsc::Receiver<(u64, Instant)>,
     next: u64,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// On GL: the device, and the frames watched not yet found done, oldest first.
+    asked: Option<(wgpu::Device, Mutex<Watched>)>,
 }
+
+/// Frames watched and not yet found done, by their numbers, oldest first.
+type Watched = std::collections::VecDeque<(u64, wgpu::SubmissionIndex)>;
 
 impl GpuDone {
     pub fn new(device: &wgpu::Device) -> GpuDone {
         let (send, frames) = mpsc::channel::<(u64, wgpu::SubmissionIndex)>();
         let (tell, done) = mpsc::channel();
+        if melee_gpu::needs::serial(device) {
+            return GpuDone {
+                send: None,
+                done,
+                next: 0,
+                thread: None,
+                asked: Some((device.clone(), Mutex::default())),
+            };
+        }
         let device = device.clone();
-        // On GL a wait holds the context's lock, which the drawing thread may wait on for only
-        // a second (`melee_gpu::needs::serial`): it asks without waiting, often, instead.
-        let serial = melee_gpu::needs::serial(&device);
         let thread = std::thread::Builder::new()
             .name("gpu-done".into())
             .spawn(move || {
                 for (id, index) in frames {
-                    let waited = if serial {
-                        let start = Instant::now();
-                        loop {
-                            let r = device.poll(wgpu::PollType::Wait {
-                                submission_index: Some(index.clone()),
-                                timeout: Some(Duration::ZERO),
-                            });
-                            if r.is_ok() || start.elapsed() > Duration::from_secs(1) {
-                                break r;
-                            }
-                            std::thread::sleep(Duration::from_micros(250));
-                        }
-                    } else {
-                        device.poll(wgpu::PollType::Wait {
-                            submission_index: Some(index),
-                            timeout: Some(Duration::from_secs(1)),
-                        })
-                    };
+                    let waited = device.poll(wgpu::PollType::Wait {
+                        submission_index: Some(index),
+                        timeout: Some(Duration::from_secs(1)),
+                    });
                     if waited.is_ok() && tell.send((id, Instant::now())).is_err() {
                         break;
                     }
@@ -862,6 +915,7 @@ impl GpuDone {
             done,
             next: 0,
             thread: Some(thread),
+            asked: None,
         }
     }
 
@@ -870,13 +924,34 @@ impl GpuDone {
         self.next += 1;
         if let Some(s) = &self.send {
             let _ = s.send((self.next, submission));
+        } else if let Some((_, frames)) = &self.asked {
+            frames.lock().unwrap().push_back((self.next, submission));
         }
         self.next
     }
 
     /// The frames finished since the last call, with when.
     pub fn finished(&self) -> Vec<(u64, Instant)> {
-        self.done.try_iter().collect()
+        let Some((device, frames)) = &self.asked else {
+            return self.done.try_iter().collect();
+        };
+        // The GPU finishes submissions in order: the first not done ends the search.
+        let mut frames = frames.lock().unwrap();
+        let mut done = Vec::new();
+        while let Some((id, index)) = frames.front() {
+            let finished = device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(index.clone()),
+                    timeout: Some(Duration::ZERO),
+                })
+                .is_ok();
+            if !finished {
+                break;
+            }
+            done.push((*id, Instant::now()));
+            frames.pop_front();
+        }
+        done
     }
 }
 
