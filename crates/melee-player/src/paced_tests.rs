@@ -1,25 +1,33 @@
 //! Interpolate and Extrapolate across a tick that draws nothing (Melee's render skip, about
-//! every 1001 ticks, [`crate::paced`]). Plays the Fox ditto's benchmark replay through the
-//! player's [`Paced`] and builds each frame's GX stream beside Off's: every frame the paced
-//! modes draw at their ends (Interpolate at t = 1, Extrapolate at t = 0) is Off's frame command
-//! for command; on the tick that draws nothing they draw nothing and the image shown holds, as
-//! Off presents nothing; Extrapolate's image held through it is the tick before's own; and the
-//! next tick's Interpolate blends from the last tick that drew. It also shows why holding
-//! matters: the tick before's draws on the skipped tick's state make a different stream from
-//! the image they drew. And Extrapolate as the player draws a tick's first frame, with the
-//! prediction made on its own thread beside it: that frame is Off's, and the frames after it draw
-//! as the prediction made before the frame does. Skips without `SSBM_DISC`.
+//! every 1001 ticks, [`crate::paced`]), with each tick run as the player runs it: on the tick's
+//! own thread ([`Ticker`]) beside a frame of the tick before, drawn from the copy of what that
+//! tick left, the copy of what it leaves and Extrapolate's prediction made there after it
+//! ([`crate::fill_back`]). Plays the Fox ditto's benchmark replay through the player's
+//! [`Paced`] and builds each frame's GX stream beside Off's from the real state:
+//!
+//! - every frame the paced modes draw from the copy at their ends (Interpolate at t = 1,
+//!   Extrapolate at t = 0) is Off's frame command for command;
+//! - Extrapolate's frame between ticks from the copy and the prediction made beside it is the
+//!   frame from the real state and a prediction made on this thread, and so is that frame drawn
+//!   again beside the next tick, while the tick changes the real state;
+//! - on the tick that draws nothing they draw nothing and the image shown holds, as Off presents
+//!   nothing; Extrapolate's image held through it is the tick before's own; and the next tick's
+//!   Interpolate blends from the last tick that drew.
+//!
+//! It also shows why holding matters: the tick before's draws on the skipped tick's state make a
+//! different stream from the image they drew. Skips without `SSBM_DISC`.
 
 use std::time::Instant;
 
 use melee_render::blend::{Blend, Capture};
 use melee_render::frame::Frames;
+use melee_render::predict::Predictor;
 use melee_sim::game::state::Game;
 use melee_sim::hsd::display::Draw;
 use melee_sim::input::pad::PadStatus;
 
 use crate::Session;
-use crate::paced::Paced;
+use crate::paced::{Paced, Ticker};
 use crate::pacing::Mode;
 use crate::predict_tests::{REPLAY, disc};
 
@@ -51,10 +59,16 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
         // Off's frames, and Interpolate's and Extrapolate's at their ends, each built by a frame
         // builder of its own that builds one frame for each tick that draws, as Off's does.
         let (mut off, mut at_1, mut at_0) = (fresh(&dol), fresh(&dol), fresh(&dol));
-        let mut at_side = fresh(&dol);
-        let (mut interpolate, mut extrapolate) = (Paced::default(), Paced::default());
-        // Extrapolate as the player draws a tick's first frame at t = 0: the prediction beside it.
-        let mut side = Paced::default();
+        let mut interpolate = Paced::default();
+        // Extrapolate as the player runs it: each tick beside the frames on the tick's thread.
+        let mut extrapolate = Paced::default();
+        let ticker = Ticker::default();
+        // The prediction made on this thread from the real state after each tick, as the player
+        // made it before the tick's thread.
+        let mut reference = Predictor::<crate::power::Run>::default();
+        // Extrapolate's frame halfway to the next tick, from the real state and the reference
+        // prediction, for the frame drawn from the copy beside the next tick.
+        let mut halfway: Option<Vec<u8>> = None;
         // The last tick that drew: its state and draws.
         let mut last: Option<(Game, Vec<Draw>)> = None;
         // The last tick that drew whose next tick Extrapolate couldn't predict (it drew nothing).
@@ -62,29 +76,45 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
         let mut skips = Vec::new();
         let mut after_skip = false;
         let mut tick = 0u32;
+        let mut beside = 0u32;
         while tick < SKIP + 4 {
-            let f = session.tick(none);
+            // The tick on its own thread, the frame halfway from the tick before drawn from its
+            // copy meanwhile.
+            let mut back = std::mem::take(&mut extrapolate.back);
+            let ((f, made), drawn) = ticker.beside(
+                || {
+                    let f = session.tick(none);
+                    let made = crate::fill_back(&mut back, &session, Mode::Extrapolate, &f, none);
+                    (f, made)
+                },
+                |done| {
+                    let frame = extrapolate
+                        .frame(Mode::Extrapolate, 0.5)
+                        .map(|(s, d, b)| fresh(&dol).frame_blended(s.game(), s.data(), d, Some(b)));
+                    done.wait();
+                    frame
+                },
+            );
+            extrapolate.back = back;
+            assert!(
+                drawn == halfway,
+                "tick {tick}: the frame drawn from the copy beside the tick isn't the one from the real state before it"
+            );
+            beside += u32::from(drawn.is_some());
             assert!(!f.ended, "the replay ended at tick {tick}, skips {skips:?}");
             let due = Instant::now();
             let draws = f.draws.clone();
-            let game = session.game();
             let old = [
-                interpolate.ran(Mode::Interpolate, game, f.clone(), due),
-                extrapolate.ran(Mode::Extrapolate, game, f.clone(), due),
-                side.ran(Mode::Extrapolate, game, f, due),
+                interpolate.ran(Mode::Interpolate, &session.run, f.clone(), due),
+                extrapolate.landed(Mode::Extrapolate, f, due),
             ];
             for f in old.into_iter().flatten() {
                 session.recycle(f);
             }
             let m = (session.game(), session.data());
-            extrapolate.will_predict(none);
-            let predicted = extrapolate.predict(|p, pads| session.predict(p, pads));
-            side.will_predict(none);
             if draws.is_empty() {
-                assert!(
-                    side.beside().is_none(),
-                    "tick {tick}: a prediction after no draws"
-                );
+                reference.forget();
+                halfway = None;
                 if last.is_some() {
                     skips.push(tick);
                 }
@@ -95,7 +125,7 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
                         "tick {tick} draws nothing, but a paced frame at t = {t} draws"
                     );
                 }
-                assert!(predicted.is_none(), "tick {tick}: predicted after no draws");
+                assert!(made.is_none(), "tick {tick}: predicted after no draws");
                 if let Some((game, drawn)) = &last {
                     assert_eq!(
                         unpredicted,
@@ -130,54 +160,43 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
                     after_skip = true;
                 }
             } else {
-                let own = off.frame(m.0, m.1, &draws);
-                let (d, blend) = interpolate.frame(Mode::Interpolate, 1.0).expect("a frame");
-                assert!(d == draws.as_slice(), "tick {tick}: Interpolate's draws");
-                assert!(
-                    at_1.frame_blended(m.0, m.1, d, Some(blend)) == own,
-                    "tick {tick}: Interpolate's frame at t = 1 isn't Off's"
-                );
-                let (d, blend) = extrapolate.frame(Mode::Extrapolate, 0.0).expect("a frame");
-                assert!(
-                    at_0.frame_blended(m.0, m.1, d, Some(blend)) == own,
-                    "tick {tick}: Extrapolate's frame at t = 0 isn't Off's"
-                );
-                if let Some(Err(why)) = &predicted {
+                if let Some(Err(why)) = &made {
                     panic!("tick {tick}'s prediction stopped: {why}");
                 }
-                // The player's first frame at t = 0: drawn as the tick left the state while the
-                // prediction is made beside it, which is the prediction made before the frame.
-                let (d, p, pads) = side.beside().expect("a prediction to make");
-                let (made, first, _) =
-                    session.predict_beside(p, pads, || at_side.frame(m.0, m.1, d));
+                assert!(made.is_some(), "tick {tick}: no prediction made");
+                session
+                    .predict(&mut reference, none)
+                    .unwrap_or_else(|why| panic!("tick {tick}'s reference prediction: {why}"));
+                let own = off.frame(m.0, m.1, &draws);
+                let (s, d, blend) = interpolate.frame(Mode::Interpolate, 1.0).expect("a frame");
+                assert!(d == draws.as_slice(), "tick {tick}: Interpolate's draws");
                 assert!(
-                    first == own,
-                    "tick {tick}: the frame beside the prediction isn't Off's"
+                    at_1.frame_blended(s.game(), s.data(), d, Some(blend)) == own,
+                    "tick {tick}: Interpolate's frame at t = 1 from the copy isn't Off's"
                 );
+                let (s, d, blend) = extrapolate.frame(Mode::Extrapolate, 0.0).expect("a frame");
                 assert!(
-                    made.is_ok(),
-                    "tick {tick}: the prediction beside the frame stopped"
+                    at_0.frame_blended(s.game(), s.data(), d, Some(blend)) == own,
+                    "tick {tick}: Extrapolate's frame at t = 0 from the copy isn't Off's"
                 );
+                let want = fresh(&dol).frame_blended(m.0, m.1, &draws, Some(reference.blend(0.5)));
+                let (s, d, blend) = extrapolate.frame(Mode::Extrapolate, 0.5).expect("a frame");
                 assert!(
-                    !side.pending(),
-                    "tick {tick}: the prediction is still to make"
+                    fresh(&dol).frame_blended(s.game(), s.data(), d, Some(blend)) == want,
+                    "tick {tick}: at t = 0.5 the copy and the prediction made beside it draw otherwise than the real state and one made here"
                 );
-                let (a, b) = (
-                    extrapolate.frame(Mode::Extrapolate, 0.5).expect("a frame"),
-                    side.frame(Mode::Extrapolate, 0.5).expect("a frame"),
-                );
-                assert!(
-                    fresh(&dol).frame_blended(m.0, m.1, a.0, Some(a.1))
-                        == fresh(&dol).frame_blended(m.0, m.1, b.0, Some(b.1)),
-                    "tick {tick}: at t = 0.5 the prediction made beside the first frame draws otherwise"
-                );
-                if !extrapolate.predictor.is_filled() {
+                halfway = Some(want);
+                if !extrapolate.predicted() {
                     // Nothing to blend toward: every frame until the next tick that draws is this
                     // tick's own, which is the image held through a tick that draws nothing.
                     unpredicted = Some(tick);
-                    let (d, blend) = extrapolate.frame(Mode::Extrapolate, 0.5).expect("a frame");
                     assert!(
-                        fresh(&dol).frame_blended(m.0, m.1, d, Some(blend))
+                        !reference.is_filled(),
+                        "tick {tick}: predicted here, not beside the copy"
+                    );
+                    let (s, d, blend) = extrapolate.frame(Mode::Extrapolate, 0.5).expect("a frame");
+                    assert!(
+                        fresh(&dol).frame_blended(s.game(), s.data(), d, Some(blend))
                             == fresh(&dol).frame(m.0, m.1, &draws),
                         "tick {tick}: Extrapolate's unpredicted frame isn't the tick's own"
                     );
@@ -188,10 +207,11 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
                     let mut a = Capture::default();
                     a.fill(game, drawn);
                     for t in [0.0, 0.5] {
-                        let (d, blend) = interpolate.frame(Mode::Interpolate, t).expect("a frame");
+                        let (s, d, blend) =
+                            interpolate.frame(Mode::Interpolate, t).expect("a frame");
                         let want = Blend { from: &a, t };
                         assert!(
-                            fresh(&dol).frame_blended(m.0, m.1, d, Some(blend))
+                            fresh(&dol).frame_blended(s.game(), s.data(), d, Some(blend))
                                 == fresh(&dol).frame_blended(m.0, m.1, &draws, Some(want)),
                             "tick {tick}: Interpolate at t = {t} doesn't blend from the last tick that drew"
                         );
@@ -208,5 +228,9 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
             tick += 1;
         }
         assert_eq!(skips, [SKIP], "the ticks that draw nothing");
+        assert!(
+            beside > SKIP - 10,
+            "only {beside} frames drawn beside a tick"
+        );
     });
 }

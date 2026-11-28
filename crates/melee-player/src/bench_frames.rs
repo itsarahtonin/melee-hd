@@ -18,8 +18,9 @@ pub struct Row {
     pub tick: u32,
     /// The frame's place between ticks (0 the first after the tick).
     pub k: u32,
-    /// Before the frame's drawing could start: waiting for Extrapolate's prediction, made beside
-    /// the tick's first frame, to finish (on the second frame, `k` 1).
+    /// Before the frame's drawing could start: waiting for the tick, run on its own thread
+    /// beside the tick before's last frame, to finish (on the first frame, `k` 0), or for
+    /// Extrapolate's prediction, made beside the tick's first frame (on the second, `k` 1).
     pub ahead: Duration,
     /// Building and running the frame on the CPU, until the renderer hands it over.
     pub draw: Duration,
@@ -39,6 +40,11 @@ pub struct Row {
     /// pass), and keeping its transforms or predicting the next.
     pub tick_sim: Duration,
     pub tick_keep: Duration,
+    /// On a tick's first frame: the tick on its own thread beside the frame before, and the
+    /// frames' copy of what it left made there after it (none when the tick ran on the frames'
+    /// thread, in `tick_sim`).
+    pub tick_beside: Duration,
+    pub tick_copy: Duration,
 }
 
 impl Row {
@@ -181,6 +187,8 @@ impl Frames {
                 ms(r.presented()),
                 if r.ahead.is_zero() {
                     String::new()
+                } else if r.k == 0 {
+                    format!("the tick {:.3} + ", ms(r.ahead))
                 } else {
                     format!("the prediction {:.3} + ", ms(r.ahead))
                 },
@@ -200,7 +208,7 @@ impl Frames {
     /// Every frame as a CSV row, times in microseconds.
     pub fn csv(&self) -> String {
         let mut out = String::from(
-            "tick,k,draw,submit,wait,build,stream,tick_sim,tick_keep,ahead,gpu_busy,gpu_span",
+            "tick,k,draw,submit,wait,build,stream,tick_sim,tick_keep,ahead,tick_beside,tick_copy,gpu_busy,gpu_span",
         );
         for s in Stage::ALL {
             let _ = write!(out, ",{0},{0}_passes", s.name().replace(' ', "_"));
@@ -213,7 +221,7 @@ impl Frames {
         for r in &self.rows {
             let _ = write!(
                 out,
-                "{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{}",
                 r.tick,
                 r.k,
                 us(r.draw),
@@ -223,7 +231,9 @@ impl Frames {
                 us(r.stream),
                 us(r.tick_sim),
                 us(r.tick_keep),
-                us(r.ahead)
+                us(r.ahead),
+                us(r.tick_beside),
+                us(r.tick_copy)
             );
             match &r.gpu {
                 Some(g) => {
