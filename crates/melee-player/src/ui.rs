@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crate::front::{Action, Panel};
 use crate::pad_nav::Nav;
 use crate::present::{Gpu, Shown};
+use crate::progress::View;
 
 /// How much larger than egui's own sizes the panel is drawn.
 const ZOOM: f32 = 1.5;
@@ -24,6 +25,10 @@ pub struct Painter {
     pub clear: bool,
     /// Rings the widget with the focus (the panel worked from a controller or the keys).
     pub focus_ring: bool,
+    /// A wait's meter, drawn over the panel or over black ([`crate::progress`]).
+    pub wait: Option<View>,
+    /// The meter's Cancel was pressed in the last frame.
+    pub cancel: bool,
 }
 
 /// egui's temporary data key for whether the focus is kept in view ([`keep_focus_shown`]).
@@ -67,15 +72,19 @@ fn ring(ctx: &egui::Context) {
 }
 
 /// One frame of the panel in `ctx` over `input`, over the game dimmed (or over black, `clear`),
-/// with the focus ringed and kept in view (`ring_it`): what was pressed, and what to paint.
+/// with the focus ringed and kept in view (`ring_it`), and a wait's meter over it, which keeps the
+/// panel from being used meanwhile: what was pressed, whether the meter's Cancel was, and what to
+/// paint.
 fn run_panel(
     ctx: &egui::Context,
     panel: &mut Panel,
     input: egui::RawInput,
     clear: bool,
     ring_it: bool,
-) -> (Option<Action>, egui::FullOutput) {
+    wait: Option<&View>,
+) -> (Option<Action>, bool, egui::FullOutput) {
     let mut action = None;
+    let mut cancel = false;
     ctx.data_mut(|d| d.insert_temp(follow_id(), ring_it));
     let out = ctx.run_ui(input, |ui| {
         let frame = egui::Frame::central_panel(ui.style()).fill(egui::Color32::from_black_alpha(
@@ -84,11 +93,23 @@ fn run_panel(
         egui::CentralPanel::default()
             .frame(frame)
             .show(ui, |ui| action = panel.show(ui));
+        if let Some(w) = wait {
+            cancel = crate::progress::show(ui.ctx(), w);
+        }
         if ring_it {
             ring(ui.ctx());
         }
     });
-    (action, out)
+    // Nothing under the meter is pressed while it shows.
+    (action.filter(|_| wait.is_none()), cancel, out)
+}
+
+/// One frame of a wait's meter alone in `ctx` over `input`, over black: whether its Cancel was
+/// pressed, and what to paint.
+fn run_wait(ctx: &egui::Context, input: egui::RawInput, wait: &View) -> (bool, egui::FullOutput) {
+    let mut cancel = false;
+    let out = ctx.run_ui(input, |ui| cancel = crate::progress::show(ui.ctx(), wait));
+    (cancel, out)
 }
 
 /// The focus ring's color: Melee's menus' yellow.
@@ -113,17 +134,37 @@ impl Painter {
             renderer,
             clear: true,
             focus_ring: false,
+            wait: None,
+            cancel: false,
         }
     }
 
-    /// Runs the panel over a frame's input, over the game dimmed: what was pressed, and what
-    /// to paint.
+    /// Runs the panel over a frame's input, over the game dimmed, with the wait's meter over it
+    /// ([`Painter::wait`], whose Cancel sets [`Painter::cancel`]): what was pressed, and what to
+    /// paint.
     pub fn run(
         &mut self,
         panel: &mut Panel,
         input: egui::RawInput,
     ) -> (Option<Action>, egui::FullOutput) {
-        run_panel(&self.ctx, panel, input, self.clear, self.focus_ring)
+        let wait = self.wait.as_ref();
+        let (action, cancel, out) =
+            run_panel(&self.ctx, panel, input, self.clear, self.focus_ring, wait);
+        self.cancel = cancel;
+        (action, out)
+    }
+
+    /// Runs the wait's meter alone over a frame's input ([`Painter::wait`], whose Cancel sets
+    /// [`Painter::cancel`]): what to paint.
+    pub fn run_wait(&mut self, input: egui::RawInput) -> egui::FullOutput {
+        match &self.wait {
+            Some(w) => {
+                let (cancel, out) = run_wait(&self.ctx, input, w);
+                self.cancel = cancel;
+                out
+            }
+            None => self.ctx.run_ui(input, |_| {}),
+        }
     }
 
     /// Paints a frame's shapes into `view`, `w` by `h` pixels.
@@ -360,9 +401,23 @@ impl Window {
         action
     }
 
-    /// Clears the window to black, as a console's screen is while it powers on.
+    /// A wait's meter to draw from the next frame on, over the panel or over black.
+    pub fn set_wait(&mut self, wait: Option<View>) {
+        self.painter.wait = wait;
+    }
+
+    /// Whether the meter's Cancel was pressed since the last call.
+    pub fn take_cancel(&mut self) -> bool {
+        std::mem::take(&mut self.painter.cancel)
+    }
+
+    /// Clears the window to black, as a console's screen is while it powers on, with the wait's
+    /// meter over it ([`Window::set_wait`]).
     pub fn black(&mut self, gpu: &Gpu, shown: &mut Shown) {
-        let out = self.painter.ctx.run_ui(Default::default(), |_| {});
+        let input = self.state.take_egui_input(&shown.window);
+        let mut out = self.painter.run_wait(input);
+        let platform = std::mem::take(&mut out.platform_output);
+        self.state.handle_platform_output(&shown.window, platform);
         let painter = &mut self.painter;
         painter.clear = true;
         shown.paint(gpu, |view, w, h| painter.paint(gpu, out, view, w, h));
@@ -417,7 +472,14 @@ impl Window {
 }
 
 /// Draws the panel offscreen at `size` and saves it as a PNG, without a window.
-pub fn shot(gpu: &Gpu, panel: &mut Panel, size: (u32, u32), path: &Path) -> std::io::Result<()> {
+/// With `wait`, the panel has a wait's meter over it.
+pub fn shot(
+    gpu: &Gpu,
+    panel: &mut Panel,
+    wait: Option<View>,
+    size: (u32, u32),
+    path: &Path,
+) -> std::io::Result<()> {
     let (w, h) = size;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -436,6 +498,7 @@ pub fn shot(gpu: &Gpu, panel: &mut Panel, size: (u32, u32), path: &Path) -> std:
     });
     let view = texture.create_view(&Default::default());
     let mut painter = Painter::new(gpu, format);
+    painter.wait = wait;
     // The screen in points, as egui-winit gives it in a window.
     let zoom = ZOOM;
     let input = || egui::RawInput {
@@ -451,7 +514,9 @@ pub fn shot(gpu: &Gpu, panel: &mut Panel, size: (u32, u32), path: &Path) -> std:
     for i in 0.. {
         let (_, out) = painter.run(panel, input());
         painter.paint(gpu, out, &view, w, h);
-        if i >= 1 && (!panel.recordings.reading() || Instant::now() > until) {
+        // A meter fades in over a few frames.
+        let settled = i >= if painter.wait.is_some() { 30 } else { 1 };
+        if settled && (!panel.recordings.reading() || Instant::now() > until) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -574,7 +639,7 @@ mod tests {
                 ..Default::default()
             };
             input.events.append(&mut self.keys.pending);
-            let (action, out) = run_panel(&self.ctx, &mut self.panel, input, true, true);
+            let (action, _, out) = run_panel(&self.ctx, &mut self.panel, input, true, true, None);
             self.keys.after(&self.ctx);
             if let Some(u) = out.platform_output.accesskit_update {
                 self.nodes = u.nodes.into_iter().map(|(id, n)| (id.0, n)).collect();

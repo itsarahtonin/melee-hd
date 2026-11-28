@@ -10,6 +10,7 @@
 //! `MELEE_CHECKS_REQUIRE_DATA` doesn't ask for it), and with it they need `SSBM_DISC`.
 
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -125,7 +126,7 @@ fn the_rvz_is_checked_and_plays_as_the_disc() {
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("restored.rvz");
     let start = std::time::Instant::now();
-    nkit::restore(&nkit, &out, |_, _| {}).unwrap();
+    nkit::restore(&nkit, &out, |_| ControlFlow::Continue(())).unwrap();
     eprintln!("restored in {:.1} s", start.elapsed().as_secs_f64());
     let result = std::panic::catch_unwind(|| {
         assert!(!dir.join("restored.rvz.part").exists());
@@ -290,7 +291,7 @@ fn a_modified_image_isnt_converted() {
     let out = dir.join("restored.rvz");
     let result = altered(&nkit, None, Some(at))
         .unwrap()
-        .write_rvz(&out, |_, _| {});
+        .write_rvz(&out, |_| ControlFlow::Continue(()));
     let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
