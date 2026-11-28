@@ -75,6 +75,8 @@ mod controllers;
 #[cfg(test)]
 mod cosmetic_tests;
 mod dialogs;
+#[cfg(windows)]
+mod early;
 mod feedback;
 mod flicker;
 mod front;
@@ -105,6 +107,7 @@ mod predict_tests;
 #[cfg(test)]
 mod prepare_tests;
 mod present;
+mod progress;
 mod quick;
 #[cfg(test)]
 mod rebind_tests;
@@ -257,6 +260,8 @@ struct Args {
     front: bool,
     /// Draws the settings panel to this PNG and quits, on this tab (`--settings-tab`).
     settings_shot: Option<String>,
+    /// The panel's screenshot shows an NKit image's restore this far over it (`--shot-wait`).
+    shot_wait: Option<f32>,
     settings_tab: front::Tab,
     /// Borderless fullscreen on the window's monitor.
     fullscreen: bool,
@@ -323,7 +328,7 @@ struct Args {
 fn usage() -> String {
     let names = |keys: Vec<&str>| keys.join("|");
     format!(
-        "usage: melee-hd [--p1 NAME] [--p2 NAME] [--p3 NAME] [--p4 NAME] [--stage NAME] [--stocks N] [--minutes N] [--disc ISO] [--replay FILE] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread] [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--bench TICKS [--resize-at TICK:WxH]] [--settings-shot FILE.png [--settings-tab settings|controllers|quick-match|recordings]]\n\
+        "usage: melee-hd [--p1 NAME] [--p2 NAME] [--p3 NAME] [--p4 NAME] [--stage NAME] [--stocks N] [--minutes N] [--disc ISO] [--replay FILE] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread] [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--bench TICKS [--resize-at TICK:WxH]] [--settings-shot FILE.png [--settings-tab settings|controllers|quick-match|recordings] [--shot-wait FRACTION]]\n\
          characters: {}\n\
          stages: {}\n\
          latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--added-delay FRAMES] [--audio-exclusive] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS]\n\
@@ -391,6 +396,7 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         fast: true,
         front: false,
         settings_shot: None,
+        shot_wait: None,
         settings_tab: front::Tab::Settings,
         fullscreen: false,
         disc_speed: None,
@@ -561,6 +567,13 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
                 a.resize_at.push((tick, size(s)?));
             }
             "--settings-shot" => a.settings_shot = Some(value()?),
+            "--shot-wait" => {
+                a.shot_wait = Some(
+                    (value()?.parse::<f32>().ok())
+                        .filter(|f| (0.0..=1.0).contains(f))
+                        .ok_or("--shot-wait FRACTION (0 to 1)")?,
+                );
+            }
             "--settings-tab" => a.settings_tab = front::Tab::parse(&value()?)?,
             "--fullscreen" => {
                 a.fullscreen = true;
@@ -948,8 +961,10 @@ impl Session {
         feed: Option<melee_sim::game::inputs::Recording>,
         rec: Option<&std::path::Path>,
     ) -> Result<Session, String> {
+        let step = Instant::now();
         let disc = Disc::open(restore::playable(&args.disc))
             .map_err(|e| format!("{}: {}", args.disc, settings::why(&e)))?;
+        progress::took("power-on: the disc opened", step);
         let (setup, kept, feed) = match feed {
             Some(r) => {
                 let card = match &r.card {
@@ -1013,7 +1028,9 @@ impl Session {
             None => None,
         };
         let play = args.bench.is_none() && !args.mute;
+        let step = Instant::now();
         let (s, sound) = sound::power_on(setup, play)?;
+        progress::took("power-on: the sound started", step);
         if feed.as_ref().is_some_and(|f| f.0.is_empty()) {
             return Err("the recording has no reads".into());
         }
@@ -1039,10 +1056,12 @@ impl Session {
             hooks: hooks::Hooks::default(),
         });
         let mut s = s;
+        let step = Instant::now();
         let dol = platform.disc.dol().map_err(|e| format!("main.dol: {e}"))?;
         let booted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             platform.boot(&mut s);
         }));
+        progress::took("power-on: Melee booted", step);
         if let Err(p) = booted {
             return Err(format!("Melee stopped at power-on: {}", panic_text(&p)));
         }
@@ -1453,12 +1472,42 @@ struct Front {
 /// A power-on's session, or why there's none: what to say, and the stop when the boot stopped.
 type Booted = Result<Session, (String, Option<report::Stop>)>;
 
+/// An NKit image restoring while the window shows how far it has come ([`restore`]): its file's
+/// name, and what follows.
+struct Restoring {
+    wait: progress::Wait<Result<(), Option<String>>>,
+    file: String,
+    then: Restored,
+}
+
+/// What follows an NKit image's restore.
+enum Restored {
+    /// Melee powers on: the image was the disc to play at launch.
+    PowerOn,
+    /// The disc changes to the image at this path, confirmed first: Change disc… chose it.
+    ChangeDisc(String),
+}
+
+/// What the meter says while Melee powers on, when that's slow.
+const STARTING: &str = "Starting Melee\u{2026}";
+
 struct App {
     /// The console (or a command line's match) playing; none while it powers on.
     session: Option<Session>,
+    /// The window opened before the GPU was up, which the player draws in once it is.
+    early_window: Option<std::sync::Arc<winit::window::Window>>,
     /// The power-on running in the background, which makes the next session (a replay's
     /// match while `replay` is set), or says why it couldn't (with the stop, when it stopped).
     booting: Option<std::thread::JoinHandle<Booted>>,
+    /// When that power-on started, for its meter.
+    boot_started: Instant,
+    /// The renderer for the console that power-on makes, made as it starts so its pipelines are
+    /// made during the boot rather than at the first frames, with its scale, samples and aspect.
+    next_renderer: Option<(melee_gpu::Renderer, (u32, u32, present::Aspect))>,
+    /// An NKit image restoring, nothing else starting meanwhile.
+    restoring: Option<Restoring>,
+    /// When a wait's meter was last drawn.
+    meter_drawn: Instant,
     /// The replay from the Recordings tab playing or loading, by its file's name.
     replay: Option<String>,
     /// Melee, set aside while that replay plays.
@@ -2357,6 +2406,11 @@ impl App {
                 _ => {}
             }
         });
+        if self.last_image.is_none()
+            && !FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            progress::mark("the first frame shown");
+        }
         // Kept to draw the settings panel over.
         self.last_image = Some(frame);
         if let Some(s) = &mut self.scan
@@ -2588,46 +2642,23 @@ impl App {
     }
 
     /// Powers the console on in the background (its disc files read, the boot run), the
-    /// window black meanwhile, as a console's is.
+    /// window black meanwhile, as a console's is, with a meter when that's slow.
     fn power_on(&mut self) {
-        let mut args = self.args.clone();
-        if let Some(f) = &self.front {
-            let s = &f.panel.settings;
-            args.session_record = s.record_sessions;
-            args.debug_level = s.debug_level;
-            args.record = s.record;
-            args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
-            args.compress_replays = s.compress_replays;
-            args.ruleset = s.ruleset;
-        }
-        eprintln!("power on");
+        let args = power_on_args(&self.args, self.front.as_ref().map(|f| &f.panel.settings));
         // The session's recording is known once the power-on made it.
         self.session_rec = None;
-        self.booting = Some(
-            std::thread::Builder::new()
-                .stack_size(GAME_STACK)
-                .spawn(move || {
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        Session::open(&args)
-                    }));
-                    // A boot that stopped panicked on this thread; a disc that can't be read
-                    // didn't.
-                    let stop = report::take_last();
-                    match r {
-                        Ok(Ok(s)) => Ok(s),
-                        Ok(Err(e)) => Err((e, stop)),
-                        Err(p) => {
-                            let why = panic_text(&p);
-                            let at = stop.and_then(|s| s.at);
-                            Err((
-                                format!("Melee stopped: {why}"),
-                                Some(report::Stop { why, at }),
-                            ))
-                        }
-                    }
-                })
-                .expect("the power-on's thread"),
-        );
+        self.boot_started = Instant::now();
+        self.booting = Some(boot(args));
+        self.make_next_renderer();
+    }
+
+    /// The renderer for the console powering on, made now: on a first run its pipelines take
+    /// seconds to make, and the boot takes a few.
+    fn make_next_renderer(&mut self) {
+        let step = Instant::now();
+        let made = (self.scale, self.msaa, self.aspect);
+        self.next_renderer = Some((pipelines::renderer(&self.gpu, made.0, made.1, made.2), made));
+        progress::took("the renderer made", step);
     }
 
     /// Takes up the console the power-on made.
@@ -2642,11 +2673,17 @@ impl App {
         self.session = Some(session);
         let aspect = self.aspect;
         self.set_aspect(aspect);
-        self.renderer = Some(gpu_for(
-            pipelines::renderer(&self.gpu, self.scale, self.msaa, aspect),
-            self.one_thread,
-            self.fast,
-        ));
+        let wanted = (self.scale, self.msaa, aspect);
+        let renderer = match self.next_renderer.take() {
+            Some((r, made)) if made == wanted => r,
+            _ => {
+                let step = Instant::now();
+                let r = pipelines::renderer(&self.gpu, self.scale, self.msaa, aspect);
+                progress::took("the renderer made", step);
+                r
+            }
+        };
+        self.renderer = Some(gpu_for(renderer, self.one_thread, self.fast));
         // What the controllers did meanwhile doesn't reach the game.
         self.inputs.read();
         self.ticks = 0;
@@ -2853,7 +2890,12 @@ impl App {
             return;
         };
         let Some(w) = &mut f.window else { return };
-        f.panel.busy = self.booting.is_some();
+        f.panel.busy = self.booting.is_some() || self.restoring.is_some();
+        w.set_wait(
+            self.restoring
+                .as_ref()
+                .and_then(|r| r.wait.view(Instant::now())),
+        );
         f.panel.playing = self.replay.clone();
         // Melee's ruleset (set aside while a replay plays); while it powers on, the setting's.
         let melee = match &self.aside {
@@ -2877,6 +2919,11 @@ impl App {
             }
         }
         let action = w.redraw(&self.gpu, shown, &mut f.panel, self.last_image.as_ref());
+        if w.take_cancel()
+            && let Some(r) = &self.restoring
+        {
+            r.wait.cancel();
+        }
         if f.panel.settings.fullscreen != shown.fullscreen() {
             shown.set_fullscreen(f.panel.settings.fullscreen);
         }
@@ -2889,6 +2936,11 @@ impl App {
     /// (each confirmed first, each restarting Melee).
     fn act(&mut self, action: front::Action, event_loop: &ActiveEventLoop) {
         use front::Action;
+        // While an NKit image restores, the panel waits for it (its meter's Cancel stops it),
+        // and only quitting goes ahead, stopping it.
+        if self.restoring.is_some() && !matches!(action, Action::Quit) {
+            return;
+        }
         match action {
             Action::Resume => self.close_panel(),
             Action::Quit => {
@@ -2903,15 +2955,13 @@ impl App {
                     self.restart(None);
                 }
             }
-            Action::ChangeDisc => {
-                if let Some(disc) = dialogs::change_disc() {
-                    self.args.disc = disc.clone();
-                    if let Some(f) = &mut self.front {
-                        f.panel.disc = disc;
-                    }
-                    self.restart(None);
+            Action::ChangeDisc => match dialogs::change_disc() {
+                Some(dialogs::Change::To(disc)) => self.change_disc(disc),
+                Some(dialogs::Change::Restore(disc, r)) => {
+                    self.restore(r, Restored::ChangeDisc(disc));
                 }
-            }
+                None => {}
+            },
             Action::Import => {
                 if dialogs::import() {
                     self.restart(None);
@@ -2995,6 +3045,7 @@ impl App {
             f.panel.halted = false;
             f.panel.message = None;
         }
+        self.boot_started = Instant::now();
         self.booting = Some(
             std::thread::Builder::new()
                 .stack_size(GAME_STACK)
@@ -3121,6 +3172,84 @@ impl App {
         self.open_panel();
     }
 
+    /// The meter over the black window at `now`: a restore's, else a slow power-on's.
+    fn meter(&self, now: Instant) -> Option<progress::View> {
+        if let Some(r) = &self.restoring {
+            return r.wait.view(now);
+        }
+        let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
+        (self.booting.is_some() && !paneled && progress::shown(self.boot_started, now)).then(|| {
+            progress::View {
+                what: STARTING.to_owned(),
+                fraction: None,
+                cancelable: false,
+            }
+        })
+    }
+
+    /// Restores the NKit image `r` on a thread of its own, the window showing how far it has
+    /// come, then does what `then` says ([`App::restored`]).
+    fn restore(&mut self, r: restore::Pending, then: Restored) {
+        let file = r.file();
+        let wait = progress::Wait::start(restore::RESTORING, true, move |p| {
+            r.run(|what, fraction| {
+                p.say(what);
+                p.set(fraction);
+                if p.cancelled() {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
+        });
+        self.restoring = Some(Restoring { wait, file, then });
+        if let Some(s) = &self.shown {
+            s.window.request_redraw();
+        }
+    }
+
+    /// An NKit image's restore is done (`done`, why not: none when cancelled): Melee powers on
+    /// with it, or the disc changes to it, confirmed first; one that didn't restore is said so.
+    fn restored(&mut self, done: Result<(), Option<String>>, file: String, then: Restored) {
+        let why = match done {
+            Ok(()) => None,
+            Err(None) => Some(restore::CANCELLED.to_owned()),
+            Err(Some(why)) => Some(format!(
+                "melee-hd can't play {file}:\n{}",
+                settings::capitalized(&why)
+            )),
+        };
+        match (then, why) {
+            (Restored::PowerOn, None) => self.power_on(),
+            // The panel says why, offering Change disc…; Restart Melee… says the image isn't
+            // restored yet.
+            (Restored::PowerOn, Some(why)) => self.halted(why, None),
+            (Restored::ChangeDisc(disc), None) => {
+                if dialogs::confirm_change(&disc) {
+                    self.change_disc(disc);
+                }
+            }
+            (Restored::ChangeDisc(_), Some(why)) => {
+                if let Some(f) = &mut self.front {
+                    f.panel.message = Some(why);
+                    f.panel.message_ok = false;
+                }
+            }
+        }
+        if let Some(s) = &self.shown {
+            s.window.request_redraw();
+        }
+    }
+
+    /// Changes the disc to the one at `disc`, kept already, and restarts Melee with it.
+    fn change_disc(&mut self, disc: String) {
+        self.args.disc = disc.clone();
+        if let Some(f) = &mut self.front {
+            f.panel.disc = disc;
+        }
+        self.restart(None);
+    }
+
     /// Powers off and on again, the panel closed (a replay playing ends, and Melee set aside
     /// with it).
     fn restart(&mut self, _said: Option<String>) {
@@ -3155,10 +3284,14 @@ impl ApplicationHandler for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.shown.is_none() {
-            let shown = present::Shown::new(&self.gpu, event_loop, self.args.fullscreen);
+            let shown = match self.early_window.take() {
+                Some(w) => present::Shown::with_window(&self.gpu, w, self.args.fullscreen),
+                None => present::Shown::new(&self.gpu, event_loop, self.args.fullscreen),
+            };
             if let Some(f) = &mut self.front {
                 f.window = Some(ui::Window::new(&self.gpu, &shown));
             }
+            progress::mark("the window shown");
             self.shown = Some(shown);
             self.start_clock();
             if self.args.latency_overlay {
@@ -3224,7 +3357,9 @@ impl ApplicationHandler for App {
         let rebinding = (self.front.as_ref())
             .is_some_and(|f| f.panel.controllers.capturing().is_some())
             && matches!(event, WindowEvent::KeyboardInput { .. });
-        if paneled
+        // The panel takes the window's events, and so does a meter over the black window (its
+        // Cancel, the window's size and scale).
+        if (paneled || self.session.is_none())
             && !rebinding
             && let (
                 Some(Front {
@@ -3254,6 +3389,7 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(m) => self.alt = m.state().alt_key(),
             WindowEvent::RedrawRequested if paneled => self.redraw_panel(event_loop),
             WindowEvent::RedrawRequested if self.session.is_none() => {
+                let wait = self.meter(Instant::now());
                 if let (
                     Some(Front {
                         window: Some(w), ..
@@ -3261,7 +3397,13 @@ impl ApplicationHandler for App {
                     Some(shown),
                 ) = (&mut self.front, &mut self.shown)
                 {
+                    w.set_wait(wait);
                     w.black(&self.gpu, shown);
+                    if w.take_cancel()
+                        && let Some(r) = &self.restoring
+                    {
+                        r.wait.cancel();
+                    }
                 }
             }
             WindowEvent::KeyboardInput {
@@ -3274,6 +3416,14 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
+                if code == KeyCode::Escape
+                    && state == ElementState::Pressed
+                    && let Some(r) = &self.restoring
+                {
+                    // Escape cancels a restore, as its meter's Cancel does.
+                    r.wait.cancel();
+                    return;
+                }
                 if code == KeyCode::Escape && state == ElementState::Pressed {
                     // Escape opens the settings panel over the console, and closes it again (a
                     // drop-down open in it closes first); without the panel, it quits.
@@ -3352,6 +3502,11 @@ impl ApplicationHandler for App {
                 }
             }
         }
+        if self.restoring.as_ref().is_some_and(|r| r.wait.done()) {
+            let r = self.restoring.take().expect("the restore");
+            let done = r.wait.join();
+            self.restored(done, r.file, r.then);
+        }
         if self.panel_asked() {
             if let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) {
                 p.hooks.asked = false;
@@ -3406,8 +3561,22 @@ impl ApplicationHandler for App {
                 self.halted("Melee stopped.".to_owned(), stop);
             }
         }
+        // A wait's meter draws while it shows.
+        let now = Instant::now();
+        if now >= self.meter_drawn + progress::FRAME
+            && (self.restoring.is_some() || self.meter(now).is_some())
+            && let Some(s) = &self.shown
+        {
+            self.meter_drawn = now;
+            s.window.request_redraw();
+        }
+        if self.restoring.is_some() && !paneled {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + progress::FRAME));
+            return;
+        }
         if self.booting.is_some() {
-            // The window stays black while the console powers on.
+            // The window stays black while the console powers on, with a meter when that's
+            // slow.
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(10),
             ));
@@ -3441,6 +3610,58 @@ impl ApplicationHandler for App {
         };
         event_loop.set_control_flow(flow);
     }
+}
+
+/// What a power-on runs with: the command line's `args`, with the panel's `settings` (when
+/// there's a panel) for what a session records and the ruleset it runs.
+fn power_on_args(args: &Args, settings: Option<&front::Settings>) -> Args {
+    let mut args = args.clone();
+    if let Some(s) = settings {
+        args.session_record = s.record_sessions;
+        args.debug_level = s.debug_level;
+        args.record = s.record;
+        args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
+        args.compress_replays = s.compress_replays;
+        args.ruleset = s.ruleset;
+    }
+    args
+}
+
+/// Powers the console on with `args` on a thread of its own ([`App::power_on`]).
+fn boot(args: Args) -> std::thread::JoinHandle<Booted> {
+    progress::mark("power on");
+    std::thread::Builder::new()
+        .stack_size(GAME_STACK)
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Session::open(&args)));
+            // A boot that stopped panicked on this thread; a disc that can't be read didn't.
+            let stop = report::take_last();
+            match r {
+                Ok(Ok(s)) => Ok(s),
+                Ok(Err(e)) => Err((e, stop)),
+                Err(p) => {
+                    let why = panic_text(&p);
+                    let at = stop.and_then(|s| s.at);
+                    Err((
+                        format!("Melee stopped: {why}"),
+                        Some(report::Stop { why, at }),
+                    ))
+                }
+            }
+        })
+        .expect("the power-on's thread")
+}
+
+/// The GPU, started on a thread of its own as the player starts: it takes about a second, which
+/// the launch's dialogs and Melee's boot hide.
+type GpuStart = std::thread::JoinHandle<present::Gpu>;
+
+/// Starts the GPU ([`GpuStart`]).
+fn start_gpu() -> GpuStart {
+    std::thread::Builder::new()
+        .name("melee-hd gpu start".into())
+        .spawn(present::Gpu::new)
+        .expect("the GPU's start thread")
 }
 
 /// The GPU's side of the frames: the renderer on threads of its own (each frame done before
@@ -4148,7 +4369,9 @@ fn with_settings(mut a: Args, s: &front::Settings) -> Args {
     a
 }
 
-fn run(args: Args) -> ExitCode {
+/// The player, with the NKit image the player said yes to restoring, if any ([`restore`]), which
+/// is restored in the window before Melee powers on, and the GPU if it was started already.
+fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> ExitCode {
     if let Some(path) = &args.settings_shot {
         let gpu = present::Gpu::new();
         let mut panel = front::Panel::new(settings_of(&args), args.disc.clone());
@@ -4175,7 +4398,26 @@ fn run(args: Args) -> ExitCode {
             panel.controllers.devices = inputs.look(&panel.settings.controllers);
             panel.controllers.adapter.clone_from(&inputs.adapter);
         }
-        let shot = ui::shot(&gpu, &mut panel, args.size, std::path::Path::new(path));
+        // The meter over the panel as Change disc… restores an NKit image.
+        let wait = args.shot_wait.map(|f| {
+            let what = if f < restore::WRITING_SHARE {
+                restore::RESTORING
+            } else {
+                restore::CHECKING
+            };
+            progress::View {
+                what: what.to_owned(),
+                fraction: Some(f),
+                cancelable: true,
+            }
+        });
+        let shot = ui::shot(
+            &gpu,
+            &mut panel,
+            wait,
+            args.size,
+            std::path::Path::new(path),
+        );
         drop(inputs);
         return match shot {
             Ok(()) => ExitCode::SUCCESS,
@@ -4218,18 +4460,31 @@ fn run(args: Args) -> ExitCode {
         sound::set_early(f.panel.settings.early_sfx);
         present::set_filters(f.panel.settings.anisotropy, f.panel.settings.filters());
     }
+    // Melee powers on from now, while the GPU starts and the window opens (an NKit image to
+    // restore first powers on once it's restored).
+    let early_boot = match (&front, &restore) {
+        (Some(f), None) => Some((
+            boot(power_on_args(&args, Some(&f.panel.settings))),
+            Instant::now(),
+        )),
+        _ => None,
+    };
     let session = if args.front {
         None
     } else {
         match Session::open(&args) {
-            Ok(s) => Some(s),
+            Ok(s) => {
+                progress::mark("the match loaded");
+                Some(s)
+            }
             Err(e) => {
                 console::fatal(&e);
                 return ExitCode::FAILURE;
             }
         }
     };
-    let event_loop = {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut event_loop = {
         let mut b = EventLoop::builder();
         // The player runs on a thread with a deep stack (see `main`), not the process's first.
         #[cfg(windows)]
@@ -4245,7 +4500,36 @@ fn run(args: Args) -> ExitCode {
         winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut b, true);
         b.build().expect("an event loop")
     };
-    let gpu = present::Gpu::new();
+    progress::mark("the event loop made");
+    // On Windows the window opens now, saying Melee is starting, and the player takes it over
+    // once the GPU is up; elsewhere it opens then.
+    #[cfg(windows)]
+    let (gpu, early_window) = match gpu {
+        Some(g) => {
+            let started = early::wait_for_gpu(&mut event_loop, g, args.fullscreen);
+            if started.closed {
+                // Closed before the GPU was up: the power-on ends before the player quits.
+                if let Some((b, _)) = early_boot {
+                    let _ = b.join();
+                }
+                return ExitCode::SUCCESS;
+            }
+            (started.gpu, started.window)
+        }
+        None => (present::Gpu::new(), None),
+    };
+    #[cfg(not(windows))]
+    let (gpu, early_window) = (
+        match gpu {
+            Some(g) => g.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            None => present::Gpu::new(),
+        },
+        None::<std::sync::Arc<winit::window::Window>>,
+    );
+    progress::mark(&format!(
+        "the GPU ready ({})",
+        present::describe(&gpu.adapter)
+    ));
     let scan = args.flicker_scan.then(|| flicker::Scan::new(&gpu));
     let mut frames = Frames::new();
     if let Some(s) = &session {
@@ -4256,7 +4540,12 @@ fn run(args: Args) -> ExitCode {
     present::set_aspect(args.aspect.shown);
     let mut app = App {
         session,
+        early_window,
         booting: None,
+        boot_started: Instant::now(),
+        next_renderer: None,
+        restoring: None,
+        meter_drawn: Instant::now(),
         replay: None,
         aside: None,
         front,
@@ -4328,6 +4617,7 @@ fn run(args: Args) -> ExitCode {
         handoff: handoff::Handoff::default(),
         args,
     };
+    progress::mark("the controllers opened");
     // The player's ports and bindings (the Controllers tab's).
     if let Some(f) = &app.front {
         app.inputs.set_config(f.panel.settings.controllers.clone());
@@ -4348,11 +4638,18 @@ fn run(args: Args) -> ExitCode {
     }
     present::set_size(app.args.size);
     if app.front.is_some() {
-        app.power_on();
+        match (restore, early_boot) {
+            (Some(r), _) => app.restore(r, Restored::PowerOn),
+            (None, Some((booting, started))) => {
+                (app.booting, app.boot_started) = (Some(booting), started);
+                app.make_next_renderer();
+            }
+            (None, None) => app.power_on(),
+        }
     }
     // The pipelines the last runs needed, made before the first tick. A replay or a match from
     // the command line has no menus to make the saved specialized pipelines during, so it waits
-    // for them before its window opens, a few seconds at most (a cold driver cache can take a
+    // for them before its first frame, a few seconds at most (a cold driver cache can take a
     // minute); the rest are made while the match draws with the uber shader.
     if app.session.is_some() {
         let mut r = pipelines::renderer(&app.gpu, app.scale, app.msaa, app.aspect);
@@ -4367,6 +4664,8 @@ fn run(args: Args) -> ExitCode {
         app.renderer = Some(gpu_for(r, app.one_thread, app.fast));
     }
     let r = event_loop.run_app(&mut app);
+    // A restore still running stops, its part deleted.
+    app.restoring = None;
     // `exiting` ended the presentation feedback while winit's display connection lived; if the
     // loop returned without calling it, the connection is gone now and dropping the feedback's
     // objects would touch freed memory, so it's leaked instead (the process is ending).
@@ -4428,7 +4727,11 @@ fn run(args: Args) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Whether the run's first frame was shown ([`progress::mark`]).
+static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> ExitCode {
+    progress::launched();
     console::attach();
     // Each panic's place, kept for the bug report.
     report::install_hook();
@@ -4523,10 +4826,15 @@ fn main() -> ExitCode {
             }
         };
     }
-    // The disc picker on the main thread, where macOS wants its dialogs.
+    // The GPU starts beside the launch's dialogs and checks (a benchmark and the panel's
+    // screenshot start their own).
+    let gpu = (args.bench.is_none() && args.settings_shot.is_none()).then(start_gpu);
+    // The disc picker on the main thread, where macOS wants its dialogs. An NKit image the player
+    // said yes to restoring is restored in the window, which shows how far it has come.
+    let mut restore = None;
     if args.disc.is_empty() && args.settings_shot.is_none() {
         match settings::disc() {
-            Some(disc) => args.disc = disc,
+            Some((disc, r)) => (args.disc, restore) = (disc, r),
             None => return ExitCode::SUCCESS,
         }
     } else if args.settings_shot.is_none() {
@@ -4537,7 +4845,7 @@ fn main() -> ExitCode {
                 .file_name()
                 .map_or_else(|| args.disc.clone(), |n| n.to_string_lossy().into_owned());
             match restore::prepare(path, &file) {
-                Ok(()) => {}
+                Ok(r) => restore = r,
                 Err(None) => return ExitCode::SUCCESS,
                 Err(Some(why)) => {
                     console::fatal(&format!("melee-hd can't play {}: {why}", args.disc));
@@ -4546,15 +4854,26 @@ fn main() -> ExitCode {
             }
         }
     }
+    progress::mark("the disc chosen");
+    // A match or replay the command line asks for opens its window once it has started: its
+    // restore prints how far it has come instead.
+    if !args.front
+        && let Some(r) = restore.take()
+        && let Err(why) = r.run_printed()
+    {
+        let why = why.unwrap_or_else(|| restore::CANCELLED.to_owned());
+        console::fatal(&format!("melee-hd can't play {}: {why}", args.disc));
+        return ExitCode::FAILURE;
+    }
     // macOS runs winit's event loop on the process's first thread only, and its dialogs there.
     #[cfg(target_os = "macos")]
-    let done = run_on_first_thread(args);
+    let done = run_on_first_thread(args, restore, gpu);
     // Elsewhere the game gets its stack by running everything on a thread that is itself the
     // event loop's only user.
     #[cfg(not(target_os = "macos"))]
     let done = std::thread::Builder::new()
         .stack_size(GAME_STACK)
-        .spawn(move || run(args))
+        .spawn(move || run(args, restore, gpu))
         .expect("the player's thread")
         .join();
     done.unwrap_or_else(|p| {
@@ -4568,7 +4887,11 @@ fn main() -> ExitCode {
 /// thread: build.rs asks for [`GAME_STACK`] (`-stack_size`), and `tests/mac_stack.rs` reads it
 /// back from the executable. A panic is caught as the other systems' thread join catches it.
 #[cfg(target_os = "macos")]
-fn run_on_first_thread(args: Args) -> std::thread::Result<ExitCode> {
+fn run_on_first_thread(
+    args: Args,
+    restore: Option<restore::Pending>,
+    gpu: Option<GpuStart>,
+) -> std::thread::Result<ExitCode> {
     // SAFETY: both only read the calling thread's attributes.
     let stack = unsafe { libc::pthread_get_stacksize_np(libc::pthread_self()) };
     if stack < GAME_STACK {
@@ -4578,5 +4901,5 @@ fn run_on_first_thread(args: Args) -> std::thread::Result<ExitCode> {
             GAME_STACK >> 20
         );
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args)))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args, restore, gpu)))
 }
