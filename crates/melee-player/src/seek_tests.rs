@@ -1,7 +1,7 @@
 //! The replay viewer's seeks change nothing a straight run computes ([`crate::viewer`]): for
 //! each benchmark replay, a run that seeks to random ticks (back and on, near and far, onto and
 //! just past keyframes, to the first tick and the replay's end), frame-advances and rewinds
-//! finds every tick's state after each seek equal to the straight run's bit for bit
+//! and plays on to the match's end, where the replay stays on its last frame (`Viewer::finish`), then seeks back from there, finds every tick's state after each seek equal to the straight run's bit for bit
 //! (`StateEq`'s hash, the state then compared field by field where it differs), every tick's
 //! mix the straight run's samples from the seek's first tick on, and the frames drawn after a
 //! seek (by the frame builder and renderer that drew before it, as the player's) the straight
@@ -170,6 +170,9 @@ enum Move {
     Seek(u64),
     /// Rewinding this many ticks, then letting go (a seek where it stopped).
     Rewind(u64),
+    /// Playing on to the match's end, where the replay stays on its last frame, paused
+    /// ([`Viewer::finish`], as the player does there).
+    ToEnd,
 }
 
 /// The moves for a replay `end` ticks long (the tick reading past its last frame), within
@@ -215,6 +218,9 @@ fn moves(end: u64, within: u64, seed: u64) -> Vec<Move> {
     if end <= within {
         m.push(Move::Seek(end.saturating_sub(10)));
         m.push(Move::Seek(end));
+        // From the end, back.
+        m.push(Move::ToEnd);
+        m.push(Move::Seek(end.saturating_sub(100)));
     }
     m
 }
@@ -243,6 +249,8 @@ struct Viewed {
     ticks_compared: u64,
     frames_compared: u64,
     rewound: u64,
+    /// Where the match ended, played to it.
+    ended_at: Option<u64>,
     /// The seeks' frames drawn and not shown (the warm-up's, and the screen copies').
     unshown: u64,
     /// The seeks that ran a keyframe's stretch at most (from a keyframe or from where the
@@ -319,6 +327,23 @@ fn view(
         eprintln!("{path}: at tick {tick}, {m:?}");
         let target = match m {
             Move::Seek(t) => t,
+            Move::ToEnd => {
+                play(&mut s, &mut v, &mut tick, u64::MAX, &mut pair, &mut found);
+                assert!(s.ended, "{path}: no end");
+                v.finish();
+                assert!(
+                    v.finished && v.paused && !v.plays(),
+                    "{path}: not stopped at its end"
+                );
+                let bar = v.bar_text(tick);
+                assert!(
+                    bar.status.starts_with(crate::viewer::END),
+                    "{path}: {}",
+                    bar.status
+                );
+                found.ended_at = Some(tick);
+                continue;
+            }
             Move::Rewind(n) => {
                 v.rewinding = Some(Instant::now());
                 for _ in 0..n {
@@ -378,6 +403,7 @@ fn view(
         if let Some(snd) = &mut s.sound {
             snd.quiet = false;
         }
+        assert!(!v.finished, "{path}: still at its end after a seek");
         play(&mut s, &mut v, &mut tick, AFTER, &mut pair, &mut found);
     }
     (found, v)
@@ -411,6 +437,7 @@ fn seeks_reach_the_straight_runs_state_and_mix() {
                 found.far_time.as_secs_f64() * 1000.0 / found.far_ticks.max(1) as f64
             );
             assert!(found.rewound >= 30, "{path}: rewound {}", found.rewound);
+            assert!(found.ended_at.is_some(), "{path}: never played to its end");
         }
     });
 }

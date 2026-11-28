@@ -1631,6 +1631,8 @@ struct App {
     /// `--viewer-script`'s controls still to come, and when the replay started.
     script: VecDeque<(Duration, viewer::Control)>,
     script_from: Option<Instant>,
+    /// `--viewer-script`'s `leave`: the replay is left as Esc and Back to Melee leave it.
+    leave_asked: bool,
     /// The frames drawn now aren't shown: a seek's warm-up, or under the panel.
     unshown: bool,
 }
@@ -3255,7 +3257,11 @@ impl App {
         if self.args.bench.is_some() {
             return None;
         }
-        viewer::Viewer::new(s)
+        let mut v = viewer::Viewer::new(s)?;
+        if self.front.is_some() {
+            v.leave = viewer::LEAVE_PANEL;
+        }
+        Some(v)
     }
 
     /// The replay viewer's speed (normal without one).
@@ -3356,11 +3362,13 @@ impl App {
         let at = v.seek.map_or(self.ticks, |s| s.target);
         match c {
             Control::PlayPause | Control::Pause | Control::Play => {
-                v.paused = match c {
-                    Control::Pause => true,
-                    Control::Play => false,
-                    _ => !v.paused,
-                };
+                // At the replay's end there's nothing to play: it stays paused.
+                v.paused = v.finished
+                    || match c {
+                        Control::Pause => true,
+                        Control::Play => false,
+                        _ => !v.paused,
+                    };
             }
             Control::Step => {
                 v.paused = true;
@@ -3392,6 +3400,10 @@ impl App {
             Control::Slower => v.speed = v.speed.step(-1),
             Control::Settings => {
                 self.open_panel();
+                return;
+            }
+            Control::Leave => {
+                self.leave_asked = true;
                 return;
             }
         }
@@ -3452,8 +3464,12 @@ impl App {
     /// loop does next while the replay doesn't play on the clock, none while it does (or
     /// there's no viewer).
     fn run_viewer(&mut self, paneled: bool) -> Option<ControlFlow> {
-        // A replay that ended goes as one always has.
-        if self.viewer.is_none() || self.ended() {
+        // A replay that ended goes as one always has, unless it stays on its last frame.
+        if self
+            .viewer
+            .as_ref()
+            .is_none_or(|v| self.ended() && !v.finished)
+        {
             return None;
         }
         let now = Instant::now();
@@ -3898,6 +3914,15 @@ impl ApplicationHandler for App {
         if self.quit {
             return;
         }
+        if std::mem::take(&mut self.leave_asked) {
+            if self.replay.is_some() {
+                self.end_replay(None);
+            } else if self.front.is_none() {
+                self.quit = true;
+                event_loop.exit();
+                return;
+            }
+        }
         // The power-on's console, once its boot ran.
         if self
             .booting
@@ -3994,6 +4019,25 @@ impl ApplicationHandler for App {
                 event_loop.set_control_flow(ControlFlow::Poll);
                 return;
             }
+        }
+        // A replay that reached its own end (not a stop, nor `--ticks`) stays on its last frame,
+        // paused, the viewer's controls working from there.
+        if self.session.is_some()
+            && self.ended()
+            && self.stopped.is_none()
+            && self.max_ticks.is_none_or(|n| self.ticks < n)
+            && let Some(v) = &mut self.viewer
+            && !v.finished
+        {
+            v.finish();
+            v.show_bar();
+            eprintln!("the replay ended: it stays on its last frame");
+            self.viewer_hold();
+            self.show_still_if_unchanged();
+        }
+        if self.viewer.as_ref().is_some_and(|v| v.finished) && !paneled {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + pad_nav::POLL));
+            return;
         }
         if self.session.is_some() && !paneled && self.ended() {
             if self.replay.is_some() {
@@ -5076,6 +5120,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         bar_painter: None,
         script: VecDeque::new(),
         script_from: None,
+        leave_asked: false,
         unshown: false,
         args,
     };

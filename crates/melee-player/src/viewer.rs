@@ -130,6 +130,9 @@ pub enum Control {
     Slower,
     /// The settings panel opens (a controller's Start).
     Settings,
+    /// The replay is left as Esc and Back to Melee leave it (or Esc without the panel):
+    /// `--viewer-script`'s only.
+    Leave,
 }
 
 /// A replay's state and mix at a tick, to seek from.
@@ -272,6 +275,10 @@ pub struct Viewer {
     pub rewinding: Option<Instant>,
     rewind: Option<Rewind>,
     pub seek: Option<Seek>,
+    /// The replay reached its end and stays on its last frame, paused ([`Viewer::finish`]).
+    pub finished: bool,
+    /// How the replay is left, for the bar at its end ([`LEAVE_PANEL`], [`LEAVE_QUITS`]).
+    pub leave: &'static str,
     /// The replay's first and last frames (Slippi's numbering, the first -123).
     first: i32,
     last: i32,
@@ -316,6 +323,8 @@ impl Viewer {
             offset: 1 - i64::from(first),
             frame: first - 1,
             shown_until: None,
+            finished: false,
+            leave: LEAVE_QUITS,
         })
     }
 
@@ -365,6 +374,15 @@ impl Viewer {
         )
     }
 
+    /// The replay's match ended (Sarah, 2026-11-28: "stop without exiting"): it stays on its last
+    /// frame, paused, the bar showing, so it can be rewound, sought or stepped back from there.
+    /// Nothing reaches the game; a seek back takes it on again.
+    pub fn finish(&mut self) {
+        self.finished = true;
+        self.paused = true;
+        self.rewinding = None;
+    }
+
     /// Whether the bar shows at `now`.
     pub fn bar_shows(&self, now: Instant) -> bool {
         self.paused
@@ -397,6 +415,7 @@ impl Viewer {
     pub fn begin_seek(&mut self, s: &mut Session, now: u64, target: u64) {
         let target = target.clamp(1, self.end().max(1));
         self.rewind = None;
+        self.finished = false;
         let k = self
             .keyframes
             .at_or_before(target.saturating_sub(WARM_FRAMES))
@@ -463,6 +482,7 @@ impl Viewer {
     /// the mix log off and the sound quiet; the tick's frame to show, none at the first tick.
     pub fn rewind_step(&mut self, s: &mut Session, now: u64) -> Option<Frame> {
         let target = now.checked_sub(1).filter(|&t| t >= 1)?;
+        self.finished = false;
         if let Some(snd) = &mut s.sound {
             snd.quiet = true;
         }
@@ -513,6 +533,8 @@ impl Viewer {
             )
         } else if self.rewinding.is_some() {
             "Rewinding".to_owned()
+        } else if self.finished {
+            format!("{END} {}", self.leave)
         } else if self.paused {
             "Paused".to_owned()
         } else if self.speed != Speed::Normal {
@@ -571,6 +593,12 @@ fn clock(frames: i32) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// The bar's status at the replay's end, and how it's left: from the Recordings tab, or from the
+/// command line.
+pub const END: &str = "End of the replay.";
+pub const LEAVE_PANEL: &str = "Esc, then Back to Melee, goes back to Melee.";
+pub const LEAVE_QUITS: &str = "Esc quits.";
+
 /// The keys' help line.
 pub const KEYS_HELP: &str = "Space pauses, . steps a frame, , rewinds, left and right seek five seconds, up and down change the speed";
 /// The controller's help line.
@@ -604,7 +632,8 @@ pub fn is_key(name: &str) -> bool {
 /// `--viewer-script`'s controls (for testing the player's viewer without keys): `SECONDS:CONTROL`
 /// pairs separated by commas, the seconds from the replay's start, each control one of `pause`,
 /// `play`, `step`, `back`, `rewind` and `rewind-end` (held and let go), `seek+N` and `seek-N`
-/// (ticks), `seek=N` (to a tick), `half`, `normal`, `double` and `fast`.
+/// (ticks), `seek=N` (to a tick), `half`, `normal`, `double`, `fast`, and `leave` (as Esc and
+/// Back to Melee leave it, or Esc without the panel).
 pub fn parse_script(script: &str) -> Result<Vec<(Duration, Control)>, String> {
     let mut out = Vec::new();
     for item in script.split(',').map(str::trim).filter(|i| !i.is_empty()) {
@@ -623,6 +652,7 @@ pub fn parse_script(script: &str) -> Result<Vec<(Duration, Control)>, String> {
             "normal" => Control::Speed(Speed::Normal),
             "double" => Control::Speed(Speed::Double),
             "fast" => Control::Speed(Speed::Fast),
+            "leave" => Control::Leave,
             w if w.starts_with("seek+") => Control::SeekBy(ticks(&w[5..])? as i64),
             w if w.starts_with("seek-") => Control::SeekBy(-(ticks(&w[5..])? as i64)),
             w if w.starts_with("seek=") => Control::SeekTo(ticks(&w[5..])?),
