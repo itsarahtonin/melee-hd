@@ -8,7 +8,16 @@
 //! window and the Vulkan surface share), on a queue of the player's own; winit's event loop reads
 //! the socket, and the events for this queue wait in it until [`Presentation::poll`] dispatches
 //! them.
+//!
+//! **Letting it go.** Only `wp_presentation` is destroyed, and only while winit's connection
+//! lives (the app's `exiting` ends the feedback, [`super::Feedback::end`]). The queue and the
+//! connection's handle are leaked on purpose: the registry and the last frames' feedback objects
+//! stay attached to the queue (neither has a destroy request; a feedback object goes only with
+//! its `presented` or `discarded` event), and destroying a queue with objects attached, or
+//! touching them after winit closes the display, is libwayland's use after free. A window's
+//! worth of small objects, once a run.
 
+use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
 use wayland_client::backend::{Backend, ObjectId};
@@ -28,8 +37,9 @@ use crate::jit::Grid;
 
 /// The window's surface's presentation feedback.
 pub struct Presentation {
-    conn: Connection,
-    queue: EventQueue<State>,
+    /// Never dropped (the module's "Letting it go").
+    conn: ManuallyDrop<Connection>,
+    queue: ManuallyDrop<EventQueue<State>>,
     presentation: WpPresentation,
     surface: WlSurface,
     state: State,
@@ -81,8 +91,8 @@ impl Presentation {
             .ok()?;
         let surface = WlSurface::from_id(&conn, id).ok()?;
         Some(Presentation {
-            conn,
-            queue,
+            conn: ManuallyDrop::new(conn),
+            queue: ManuallyDrop::new(queue),
             presentation,
             surface,
             state,
@@ -111,6 +121,8 @@ impl Presentation {
 }
 
 impl Drop for Presentation {
+    /// Destroys `wp_presentation` (on a live connection: the feedback ends before the event
+    /// loop); the queue and the connection's handle are left as they are.
     fn drop(&mut self) {
         self.presentation.destroy();
         let _ = self.conn.flush();

@@ -45,8 +45,16 @@ mod dxgi;
 mod wayland;
 
 /// A window's presentation feedback, from whichever source its system has.
+///
+/// **It ends before the event loop does** ([`Feedback::end`], from the app's `exiting`): the
+/// Wayland source's objects live on winit's connection, which winit closes when its event loop
+/// goes, and destroying them (or dispatching their queue) after that touches freed memory
+/// (every windowed Wayland run crashed at exit until 2026-11-29).
 pub struct Feedback {
     os: Option<Os>,
+    /// The source's name and whether it measured frames, kept for the log after it ends.
+    name: Option<&'static str>,
+    measures: bool,
 }
 
 enum Os {
@@ -78,17 +86,36 @@ impl Feedback {
         if let Some(o) = &os {
             eprintln!("presentation feedback: {}", o.name());
         }
-        Feedback { os }
+        Feedback {
+            name: os.as_ref().map(Os::name),
+            measures: os.as_ref().is_some_and(Os::measures_frames),
+            os,
+        }
     }
 
     /// The source's name, for the log: None when frames' times are estimated.
     pub fn name(&self) -> Option<&'static str> {
-        self.os.as_ref().map(Os::name)
+        self.name
     }
 
     /// Whether the source says when frames reached the screen (not only when refreshes come).
     pub fn measures_frames(&self) -> bool {
-        self.os.as_ref().is_some_and(Os::measures_frames)
+        self.measures
+    }
+
+    /// Lets the source go while the window's display connection still lives (the event loop
+    /// exiting); its name stays for the log, and nothing is measured from then on.
+    pub fn end(&mut self) {
+        self.os = None;
+    }
+
+    /// Leaks the source, if it's still open, without touching it: once the display connection
+    /// is gone, dropping it would destroy objects on freed memory, and the process is ending.
+    pub fn forget(&mut self) {
+        if let Some(os) = self.os.take() {
+            eprintln!("presentation feedback: left open at exit");
+            std::mem::forget(os);
+        }
     }
 
     /// The window's present number `n` is about to be presented.

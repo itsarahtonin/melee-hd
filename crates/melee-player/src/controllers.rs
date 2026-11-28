@@ -12,7 +12,9 @@
 //!
 //! Box controllers (task 3): a gamepad's section has "No deadzone, exact"; the keyboard's has
 //! its layout, and its bindings or the box layout's keys (`melee_input::boxes`), which Rebind…
-//! and Reset to default then work on.
+//! and Reset to default then work on. Under the box layout, its Melee options (HayBox's
+//! `MeleeOptions` and SOCD resolution, `melee_input::boxes::BoxOptions`); a recognized box's
+//! section has "Read as a box controller", which off reads it as an ordinary gamepad.
 //!
 //! The adapter's polling rate (task 21): while the adapter reports, the Devices section opens
 //! with its reports a second over the last second (`melee_input::Adapter::rate`) and, below
@@ -41,6 +43,48 @@ pub const LAYOUT: &str = "Layout";
 /// The keyboard's layout through its bindings.
 pub const STANDARD: &str = "Standard";
 pub const BOX_KEYS: &str = "Box layout keys";
+/// A recognized box's switch (on by default): off, it reads as an ordinary gamepad.
+pub const BOX_READING: &str = "Read as a box controller";
+pub const BOX_READING_LINE: &str = "On, melee-hd reads the coordinates the box sends exactly. Turn it off for a gamepad that only shares a box's USB ids: it then reads as an ordinary gamepad, through its bindings.";
+/// Under a box read as one: where its Melee options are set.
+pub const BOX_FIRMWARE: &str =
+    "This box applies its own Melee options (set in its HayBox configuration).";
+/// The keyboard's box layout's options (HayBox's Melee mode's).
+pub const MELEE_OPTIONS: &str = "Melee options";
+pub const CROUCH_WALK: &str = "Crouch-walk option select";
+pub const CROUCH_WALK_LINE: &str = "Down and a side give 0.7000, -0.6875, so you walk out of a crouch-cancel. Off, they give 0.7000, -0.7000, which jab-cancels on its own.";
+pub const LEDGEDASH: &str = "Ledgedash override";
+pub const LEDGEDASH_LINE: &str = "Left and right held together, with no up or down, give a full 1.0 sideways over the modifiers, for the ledgedash's longest jump.";
+pub const AIRDODGE: &str = "Custom air dodge angle";
+pub const AIRDODGE_LINE: &str =
+    "Mod X with a shield button and a diagonal gives this coordinate instead of 0.6375, 0.3750.";
+pub const SOCD: &str = "SOCD resolution";
+pub const SOCD_LINE: &str = "How opposite directions held together resolve. HayBox's Melee mode uses second input priority without reactivation.";
+
+/// Each SOCD resolution's name in the tab, in `boxes::SOCD_TYPES`' order.
+pub fn socd_name(s: haybox::SocdType) -> &'static str {
+    use haybox::SocdType::*;
+    match s {
+        SecondInputPriorityNoReactivation => "Second input priority, no reactivation",
+        SecondInputPriority => "Second input priority",
+        Neutral => "Neutral",
+        Dir1Priority => "Left and down win",
+        Dir2Priority => "Right and up win",
+    }
+}
+
+/// The custom air dodge's default when it's turned on: the B0XX's, 0.6375 0.3750.
+const AIRDODGE_START: (u8, u8) = (51, 30);
+
+/// A coordinate in the report's units (0.0125 each) as Melee's stick value.
+fn stick_value(units: f64) -> String {
+    format!("{:.4}", units * 0.0125)
+}
+
+/// The angle above the horizontal of a coordinate, in degrees, as "23.6°".
+pub fn angle(x: u8, y: u8) -> String {
+    format!("{:.1}\u{b0}", f64::from(y).atan2(f64::from(x)).to_degrees())
+}
 /// Under the adapter's polling rate while it's at the stock rate (below [`OVERCLOCKED`]).
 pub const STOCK_RATE: &str = "That's the adapter's stock rate (125 a second). Overclocking it lowers input latency by a few milliseconds.";
 /// The reports a second from which the adapter counts as overclocked (task 21).
@@ -313,10 +357,26 @@ impl Controllers {
                 if keys.is_some() {
                     config.set_box_layout(&d.id, Some(BoxKeys::default()));
                 } else {
-                    config.set_bindings(&d.id, d.id.default_bindings());
+                    config.set_bindings(&d.id, config.default_bindings(&d.id));
                 }
             }
         });
+        if d.id.is_box() {
+            let mut on = config.reads_box(&d.id);
+            if ui
+                .add_enabled(
+                    self.capture.is_none(),
+                    egui::Checkbox::new(&mut on, BOX_READING),
+                )
+                .on_hover_text(BOX_READING_LINE)
+                .changed()
+            {
+                config.set_box_reading(&d.id, on);
+            }
+            if on {
+                ui.weak(BOX_FIRMWARE);
+            }
+        }
         if d.id.can_have_box_layout() {
             let idle = self.capture.is_none();
             ui.horizontal(|ui| {
@@ -344,7 +404,10 @@ impl Controllers {
                 });
             });
         }
-        if d.id.can_be_exact() {
+        if keys.is_some() {
+            melee_options(ui, config, &d.id);
+        }
+        if config.can_be_exact(&d.id) {
             let mut exact = config.is_exact(&d.id);
             if ui
                 .checkbox(&mut exact, EXACT)
@@ -412,6 +475,67 @@ impl Controllers {
     }
 }
 
+/// The box layout's Melee options for device `d` (HayBox's Melee mode's): the crouch-walk option
+/// select, the ledgedash override, a custom air dodge angle and the SOCD resolution.
+fn melee_options(ui: &mut egui::Ui, config: &mut Config, d: &DeviceId) {
+    let mut o = config.box_options(d);
+    ui.label(MELEE_OPTIONS);
+    ui.indent(("melee-options", d.key()), |ui| {
+        ui.checkbox(&mut o.melee.crouch_walk_os, CROUCH_WALK)
+            .on_hover_text(CROUCH_WALK_LINE);
+        let mut ledgedash = !o.melee.disable_ledgedash_socd_override;
+        if ui
+            .checkbox(&mut ledgedash, LEDGEDASH)
+            .on_hover_text(LEDGEDASH_LINE)
+            .changed()
+        {
+            o.melee.disable_ledgedash_socd_override = !ledgedash;
+        }
+        let mut custom = o.melee.custom_airdodge.is_some();
+        if ui
+            .checkbox(&mut custom, AIRDODGE)
+            .on_hover_text(AIRDODGE_LINE)
+            .changed()
+        {
+            o.melee.custom_airdodge = custom.then_some(AIRDODGE_START);
+        }
+        if let Some((x, y)) = &mut o.melee.custom_airdodge {
+            ui.horizontal(|ui| {
+                for v in [&mut *x, &mut *y] {
+                    ui.add(
+                        egui::DragValue::new(v)
+                            .range(0..=boxes::AIRDODGE_MAX)
+                            // A unit a step, so a controller's left and right step it.
+                            .speed(1.0)
+                            .custom_formatter(|n, _| stick_value(n))
+                            .custom_parser(|s| {
+                                let v: f64 = s.trim().parse().ok()?;
+                                Some((v / 0.0125).round())
+                            }),
+                    );
+                }
+                ui.weak(angle(*x, *y));
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label(SOCD);
+            egui::ComboBox::from_id_salt(("socd", d.key()))
+                .selected_text(socd_name(o.socd))
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for (s, _) in boxes::SOCD_TYPES {
+                        ui.selectable_value(&mut o.socd, s, socd_name(s));
+                    }
+                })
+                .response
+                .on_hover_text(SOCD_LINE);
+        });
+    });
+    if o != config.box_options(d) {
+        config.set_box_options(d, o);
+    }
+}
+
 /// A section's heading, as the Settings tab's.
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(12.0);
@@ -446,6 +570,21 @@ mod tests {
             ("Adapter: 500 reports a second".to_owned(), None)
         );
         assert_eq!(rate_lines(1000.0).1, None);
+    }
+
+    /// The custom air dodge as the tab shows it: Melee's values and the angle; each SOCD
+    /// resolution named once.
+    #[test]
+    fn the_air_dodge_and_socd_as_shown() {
+        assert_eq!(stick_value(51.0), "0.6375");
+        assert_eq!(stick_value(80.0), "1.0000");
+        assert_eq!(angle(51, 30), "30.5\u{b0}");
+        assert_eq!(angle(80, 0), "0.0\u{b0}");
+        assert_eq!(angle(0, 80), "90.0\u{b0}");
+        let names: Vec<_> = boxes::SOCD_TYPES.map(|s| socd_name(s.0)).to_vec();
+        for (n, name) in names.iter().enumerate() {
+            assert!(!names[..n].contains(name), "{name}");
+        }
     }
 
     /// Rebind… takes one input after another: a new press binds the target asked for, what

@@ -468,6 +468,56 @@ fn exact_sticks() {
     }
 }
 
+/// The box layout's Melee options as text: each option and SOCD type read back, the defaults
+/// HayBox's, the air dodge kept to Melee's range, anything else refused.
+#[test]
+fn box_options_round_trip_as_text() {
+    use haybox::SocdType;
+    let d = BoxOptions::default();
+    assert_eq!(d.melee, haybox::MeleeOptions::default());
+    assert_eq!(d.socd, SocdType::SecondInputPriorityNoReactivation);
+    assert_eq!(
+        d.save(),
+        "crouch-walk-os=off ledgedash-override=on airdodge=default socd=2ip-no-reac"
+    );
+    assert_eq!(BoxOptions::restore(""), Some(d));
+    for (socd, _) in SOCD_TYPES {
+        for bits in 0..8 {
+            let mut o = BoxOptions {
+                socd,
+                ..BoxOptions::default()
+            };
+            o.melee.crouch_walk_os = bits & 1 != 0;
+            o.melee.disable_ledgedash_socd_override = bits & 2 != 0;
+            o.melee.custom_airdodge = (bits & 4 != 0).then_some((0, AIRDODGE_MAX));
+            assert_eq!(BoxOptions::restore(&o.save()), Some(o), "{}", o.save());
+        }
+    }
+    let o = BoxOptions::restore("airdodge=48,36 crouch-walk-os=on").unwrap();
+    assert_eq!(o.melee.custom_airdodge, Some((48, 36)));
+    assert!(o.melee.crouch_walk_os && !o.melee.disable_ledgedash_socd_override);
+    for bad in [
+        "airdodge=81,30",
+        "airdodge=48",
+        "airdodge=-1,3",
+        "crouch-walk-os=yes",
+        "ledgedash-override",
+        "socd=none",
+        "wavedash=on",
+    ] {
+        assert_eq!(BoxOptions::restore(bad), None, "{bad}");
+    }
+    // The mode it makes plays with them: Mod X and L down-right give the custom air dodge.
+    let o = BoxOptions::restore("airdodge=48,36").unwrap();
+    let held = haybox::Inputs::default()
+        .with(Button::Lt1, true)
+        .with(Button::Lf4, true)
+        .with(Button::Lf1, true)
+        .with(Button::Lf2, true);
+    let out = o.mode().update(held);
+    assert_eq!((out.stick_x, out.stick_y), (128 + 48, 128 - 36));
+}
+
 #[test]
 fn box_layouts_round_trip_as_text() {
     let mut k = BoxKeys::default();

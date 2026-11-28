@@ -307,6 +307,17 @@ struct Presented {
     rows: u32,
     /// The first runs of ticks the camera shook (first and last tick), for frames by eye.
     quakes: Vec<(u32, u32)>,
+    /// Frames that drew a player's tag placed through a camera that shook (the pass
+    /// before's), and the first ticks of their runs, for frames by eye.
+    tags_moved: u32,
+    tag_quakes: Vec<u32>,
+    /// Tags drawn after a pass drawn, and how far the farthest sat from where that pass's
+    /// game camera puts its point (`melee_render::cosmetic::screen`), in pixels.
+    tags_checked: u32,
+    tag_error: f32,
+    /// Of those, the tags placed through a camera that shook, checked drawn where its still
+    /// camera puts their point.
+    tags_unshaken: u32,
 }
 
 /// Three frame builders over a run's draws: as the game is, without the screen shake, and with
@@ -317,6 +328,10 @@ struct Builders {
     unshaken: melee_render::frame::Frames,
     pal: melee_render::frame::Frames,
     live: Option<bool>,
+    /// The last pass drawn (`SceneLoop::frames_drawn`) and whether its game camera shook,
+    /// and whether its frame drew a tag no screen shake moved.
+    last: Option<(u32, bool)>,
+    last_moved: bool,
 }
 
 impl Builders {
@@ -332,13 +347,18 @@ impl Builders {
             unshaken: made(true, false),
             pal: made(false, true),
             live: None,
+            last: None,
+            last_moved: false,
         }
     }
 
     /// Draws tick `tick`'s frame three ways; fails unless no screen shake changes exactly the
-    /// frames whose game camera shook and PAL stock icons exactly those that draw a stock row.
+    /// frames whose game camera shook or that draw a player's tag placed through a camera
+    /// that shook (the pass before's), and PAL stock icons exactly those that draw a stock row.
+    /// Every tag drawn must sit where the pass before's camera puts its point.
     fn draw(&mut self, s: &Session, draws: &[Draw], tick: u32, seen: &mut Presented) {
-        use melee_render::cosmetic::{Unshake, pal_stock_row};
+        use melee_render::cosmetic::{Unshake, pal_stock_row, screen, tag_fix, tag_point};
+        use melee_sim::game::state::UserData;
         let live = s.in_live_match();
         if self.live != Some(live) {
             *self = Builders::new();
@@ -369,12 +389,92 @@ impl Builders {
             }
             false
         });
+        // The players' tags drawn (a tag's marker's shapes; a hidden marker draws none).
+        let slot_of = |g: melee_sim::hsd::gobj::GObjId| match game.world.gobj(g).user_data {
+            Some(UserData::NameTagSlot(s)) => Some((g, s)),
+            _ => None,
+        };
+        let (mut tag, mut tags) = (None, Vec::new());
+        for d in draws {
+            match d {
+                Draw::Rendering(g) => tag = g.and_then(slot_of),
+                Draw::Shape { .. } => {
+                    if let Some(t) = tag.take() {
+                        tags.push(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pass = game.scene.frames_drawn;
+        let shook_before = self
+            .last
+            .is_some_and(|(p, s)| s && p.wrapping_add(1) == pass);
+        self.last = Some((pass, shook));
+        let tags_moved = shook_before && !tags.is_empty();
         assert_eq!(
             unshaken != plain,
-            shook,
-            "tick {tick}: no screen shake changed the frame ({}), the camera shook ({shook})",
+            shook || tags_moved,
+            "tick {tick}: no screen shake changed the frame ({}), the camera shook ({shook}), \
+             a tag drawn placed through a shaken camera ({tags_moved})",
             unshaken != plain
         );
+        if let Some(before) = self.unshaken.hsd.pass_cameras.before(game) {
+            for &(g, slot) in &tags {
+                let Some(melee_sim::game::state::Obj::JObj(j)) = game.world.gobj(g).obj else {
+                    continue;
+                };
+                // Where the tag is (the marker's root at the screen position's x and minus its
+                // y); one off the screen (a fighter flying into the background, star KO) only
+                // shows nothing.
+                let t = game.objs.jobjs[j].translate;
+                let (x, y) = (t.x, -t.y);
+                if !(0.0..=640.0).contains(&x) || !(0.0..=480.0).contains(&y) {
+                    continue;
+                }
+                let v = &before.view;
+                let p = tag_point(game, data, slot).expect("a tagged fighter");
+                // A fighter off the stage's plane (flying at the screen, star KO): its tag is
+                // placed from a position a tick older than where its tick started (measured
+                // over the benchmark match's star KO, ticks 9,599 to 9,648), and the shift
+                // there is of a point a few units off, at the top of the screen or past it.
+                if p.z.abs() > 1.0 {
+                    continue;
+                }
+                let at = screen(v, &v.view_mtx, p).expect("a perspective camera");
+                let e = (at[0] - x).hypot(at[1] - y);
+                assert!(
+                    e <= 0.01,
+                    "tick {tick}: slot {slot}'s tag at ({x}, {y}), its point through the pass \
+                     before's camera at {at:?}"
+                );
+                // Without the shake, it's drawn where that camera still puts the point.
+                if let Some(u) = before.unshake {
+                    let passes = &self.unshaken.hsd.pass_cameras;
+                    let fix = tag_fix(game, data, passes, g).expect("a moved tag");
+                    let drawn = fix.transform(t);
+                    let still = screen(v, &u.camera(&v.view_mtx), p).expect("perspective");
+                    let e = (still[0] - drawn.x).hypot(still[1] + drawn.y);
+                    assert!(
+                        e <= 0.01,
+                        "tick {tick}: slot {slot}'s tag drawn at ({}, {}), its point through \
+                         the pass before's still camera at {still:?}",
+                        drawn.x,
+                        -drawn.y
+                    );
+                    seen.tags_unshaken += 1;
+                }
+                seen.tags_checked += 1;
+                seen.tag_error = seen.tag_error.max(e);
+            }
+        }
+        if tags_moved {
+            if !self.last_moved && seen.tag_quakes.len() < 12 {
+                seen.tag_quakes.push(tick);
+            }
+            seen.tags_moved += 1;
+        }
+        self.last_moved = tags_moved;
         assert_eq!(
             pal != plain,
             rows,
@@ -470,6 +570,10 @@ fn presentation_toggles_change_no_gameplay() {
         }
         let seen = presented(start(), start(), u32::MAX, REPLAY);
         assert!(seen.shaking > 0, "{seen:?}: the camera never shook");
+        assert!(
+            seen.tags_moved > 0 && seen.tags_unshaken > 0,
+            "{seen:?}: no tag drawn while the camera shook"
+        );
         assert!(seen.rows > seen.frames / 2, "{seen:?}: few stock rows drew");
         let Some((disc, path)) = crate::live_tests::pause_fd() else {
             melee_local_data::skip!("the session skipped: no ruleset sessions");
