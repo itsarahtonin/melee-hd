@@ -1,29 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The present's filters, the player's Supersampling and Sharpening (both off by default: they
-//! change the picture from the console's). Supersampling draws the EFB at the internal scale
-//! times its factor (the player's choice of scale) and filters the frame down here, averaging
-//! the texels under each pixel, where the plain blit's bilinear sample would skip them.
-//! Sharpening draws the picture at the target's size first (filtered down, or scaled as the
-//! blit scales it), then sharpens it into the target, adapting to its local contrast
-//! (post.wgsl). With both off the player blits as it always did and none of this runs.
+//! The present's filters, the player's Supersampling, Sharpening and Screen filter (all off by
+//! default: they change the picture from the console's). Supersampling draws the EFB at the
+//! internal scale times its factor (the player's choice of scale) and filters the frame down
+//! here, averaging the texels under each pixel, where the plain blit's bilinear sample would
+//! skip them. Sharpening draws the picture at the target's size first (filtered down, or scaled
+//! as the blit scales it), then sharpens it into the target, adapting to its local contrast
+//! (post.wgsl). With all of them off the player blits as it always did and none of this runs.
+//!
+//! The screen filter comes last (task 18 of docs/milestone-7.md): the built-in CRT filter
+//! (`fs_crt`) or a RetroArch preset ([`crate::preset`]). With one on, the filters before it
+//! leave the picture at the internal resolution (the frame filtered down by supersampling's
+//! factor, then sharpened texel for texel), which the screen filter takes to the target: a
+//! preset sees the frame as the game draws it at the player's scale, as RetroArch's cores hand
+//! theirs over. A preset still loading, or one that failed, draws nothing: the picture is the
+//! one the other filters make without it.
+
+use std::path::PathBuf;
 
 use crate::gpu_time::{self, GpuTimer, Stage};
+use crate::preset::{self, Preset};
+
+/// The screen filter, the present's last pass.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum Screen {
+    #[default]
+    None,
+    /// The built-in CRT filter: scanlines and an aperture grille.
+    Crt,
+    /// A RetroArch preset (`.slangp`) by its path.
+    Preset(PathBuf),
+}
 
 /// The present's filters.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Filters {
     /// Supersampling's factor per side: 1 (off), 2 or 4. The EFB is drawn this many times
     /// larger by the player; here it only decides the filter down.
     pub supersampling: u32,
     /// Sharpening's strength in percent, when on.
     pub sharpening: Option<u32>,
+    pub screen: Screen,
 }
 
 impl Filters {
     pub const OFF: Filters = Filters {
         supersampling: 1,
         sharpening: None,
+        screen: Screen::None,
     };
 
     /// Supersampling's choices.
@@ -31,25 +55,70 @@ impl Filters {
 
     /// Whether the present is the plain blit.
     pub fn is_off(&self) -> bool {
-        self.supersampling <= 1 && self.sharpening.is_none()
+        self.supersampling <= 1 && self.sharpening.is_none() && self.screen == Screen::None
     }
 }
+
+/// The console's lines, which the CRT filter draws as its scanlines.
+pub const CONSOLE_LINES: f32 = 480.0;
 
 /// The intermediate picture's format, which sharpening reads.
 const MID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// The filters' pipelines for one target format, and the picture sharpening reads.
+/// The filters' pipelines for one target format, and the pictures between them.
 pub struct Post {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    params: wgpu::Buffer,
+    /// The passes' parameters: the filters without a screen filter use the first; with one,
+    /// the filter down, sharpening and the screen filter each their own, as one encoder holds
+    /// them all.
+    params: [wgpu::Buffer; 3],
+    format: wgpu::TextureFormat,
     /// Filtered down into the target, and into the intermediate picture.
     down: wgpu::RenderPipeline,
     down_mid: wgpu::RenderPipeline,
     /// Scaled as the blit scales into the intermediate picture.
     plain_mid: wgpu::RenderPipeline,
     sharpen: wgpu::RenderPipeline,
+    sharpen_mid: wgpu::RenderPipeline,
+    crt: wgpu::RenderPipeline,
+    copy: wgpu::RenderPipeline,
     mid: Option<(wgpu::Texture, u32, u32)>,
+    /// With a screen filter: the picture filtered down, sharpened, and drawn by the preset.
+    screen_mids: [Option<wgpu::Texture>; 3],
+    preset: Preset,
+}
+
+/// A texture in `slot` `w` by `h` for the passes between, made anew when its size changes.
+fn mid_texture(
+    slot: &mut Option<wgpu::Texture>,
+    device: &wgpu::Device,
+    (w, h): (u32, u32),
+) -> wgpu::Texture {
+    if let Some(t) = slot
+        && (t.width(), t.height()) == (w, h)
+    {
+        return t.clone();
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("post picture"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: MID_FORMAT,
+        // A preset copies its input for its history.
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    *slot = Some(texture.clone());
+    texture
 }
 
 impl Post {
@@ -95,12 +164,14 @@ impl Post {
                 ),
             ],
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("post"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let params = || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("post"),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post"),
             bind_group_layouts: &[Some(&layout)],
@@ -138,15 +209,79 @@ impl Post {
             down_mid: pipeline("fs_down", MID_FORMAT),
             plain_mid: pipeline("fs_plain", MID_FORMAT),
             sharpen: pipeline("fs_sharpen", format),
+            sharpen_mid: pipeline("fs_sharpen", MID_FORMAT),
+            crt: pipeline("fs_crt", format),
+            copy: pipeline("fs_copy", format),
             layout,
             sampler,
-            params,
+            params: [params(), params(), params()],
+            format,
             mid: None,
+            screen_mids: [None, None, None],
+            preset: Preset::default(),
+        }
+    }
+
+    /// The preset the filters last asked for: loading, ready, or why it can't draw.
+    pub fn preset_state(&mut self) -> preset::State {
+        self.preset.state()
+    }
+
+    /// Waits for the preset asked for to load (for frames drawn to look at, not the player's).
+    pub fn wait_for_preset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, f: &Filters) {
+        self.want(device, queue, f);
+        self.preset.wait();
+    }
+
+    /// Drops the preset, when the filters no longer pass through here.
+    pub fn forget_preset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.preset.want(None, device, queue);
+    }
+
+    fn want(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, filters: &Filters) {
+        let path = match &filters.screen {
+            Screen::Preset(path) => Some(path.as_path()),
+            _ => None,
+        };
+        self.preset.want(path, device, queue);
+    }
+
+    /// Draws `frame` into `view` at `rect` through `filters` and submits it, as
+    /// [`Post::encode`] does; a GPU error the preset causes drops the preset, which reports it
+    /// ([`Post::preset_state`]), rather than reaching the device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &wgpu::Texture,
+        view: &wgpu::TextureView,
+        rect: [f32; 4],
+        filters: &Filters,
+        timer: Option<&GpuTimer>,
+    ) {
+        let preset = matches!(filters.screen, Screen::Preset(_));
+        let scope = preset.then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.encode(
+            device,
+            queue,
+            &mut encoder,
+            frame,
+            view,
+            rect,
+            filters,
+            timer,
+        );
+        queue.submit([encoder.finish()]);
+        if let Some(e) = scope.and_then(|s| pollster::block_on(s.pop())) {
+            self.preset.failed(e.to_string());
         }
     }
 
     /// Encodes `frame` drawn into `view` (`w` by `h`, cleared to black around it) at `rect`
-    /// (left, top, width and height) through `filters`, each pass timed as the present's.
+    /// (left, top, width and height) through `filters`, each pass timed as the present's (a
+    /// preset's own passes untimed).
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -156,9 +291,15 @@ impl Post {
         frame: &wgpu::Texture,
         view: &wgpu::TextureView,
         rect: [f32; 4],
-        filters: Filters,
+        filters: &Filters,
         timer: Option<&GpuTimer>,
     ) {
+        self.want(device, queue, filters);
+        if filters.screen != Screen::None
+            && self.encode_screen(device, queue, encoder, frame, view, rect, filters, timer)
+        {
+            return;
+        }
         let [x, y, vw, vh] = rect;
         let (fw, fh) = (frame.width() as f32, frame.height() as f32);
         let mid_size = (vw.round().max(1.0) as u32, vh.round().max(1.0) as u32);
@@ -168,9 +309,9 @@ impl Post {
             [fw / vw.max(1.0), fh / vh.max(1.0)]
         };
         let sharpness = filters.sharpening.unwrap_or(0).min(100) as f32 / 100.0;
-        let params: [f32; 8] = [span[0], span[1], x, y, sharpness, 0.0, 0.0, 0.0];
-        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
-        let frame_group = self.bind_group(device, frame);
+        self.set_params(queue, 0, span, [x, y], [vw, vh], sharpness);
+        let params = self.params[0].clone();
+        let frame_group = self.bind_group(device, frame, &params);
         let pass_time = || timer.and_then(|t| t.pass(Stage::Present));
         let (pipeline, source) = if filters.sharpening.is_some() {
             if self
@@ -178,74 +319,128 @@ impl Post {
                 .as_ref()
                 .is_none_or(|(_, w, h)| (*w, *h) != mid_size)
             {
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("post picture"),
-                    size: wgpu::Extent3d {
-                        width: mid_size.0,
-                        height: mid_size.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: MID_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
+                let mut slot = None;
+                let texture = mid_texture(&mut slot, device, mid_size);
                 self.mid = Some((texture, mid_size.0, mid_size.1));
             }
             let mid = &self.mid.as_ref().expect("the picture").0;
-            let mid_view = mid.create_view(&Default::default());
             let time = pass_time();
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("post picture"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &mid_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: gpu_time::writes(&time),
-                ..Default::default()
-            });
-            pass.set_pipeline(if filters.supersampling > 1 {
+            let pipeline = if filters.supersampling > 1 {
                 &self.down_mid
             } else {
                 &self.plain_mid
-            });
-            pass.set_bind_group(0, &frame_group, &[]);
-            pass.draw(0..3, 0..1);
-            drop(pass);
-            (&self.sharpen, self.bind_group(device, mid))
+            };
+            pass(encoder, mid, None, pipeline, &frame_group, &time);
+            (&self.sharpen, self.bind_group(device, mid, &params))
         } else {
             (&self.down, frame_group)
         };
         let time = pass_time();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("present"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            timestamp_writes: gpu_time::writes(&time),
-            ..Default::default()
-        });
-        pass.set_viewport(x, y, vw, vh, 0.0, 1.0);
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &source, &[]);
-        pass.draw(0..3, 0..1);
+        pass_into(encoder, view, Some(rect), pipeline, &source, &time);
     }
 
-    fn bind_group(&self, device: &wgpu::Device, texture: &wgpu::Texture) -> wgpu::BindGroup {
+    /// The screen filter's passes: whether they drew (not while a preset loads, or after one
+    /// failed).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_screen(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Texture,
+        view: &wgpu::TextureView,
+        rect: [f32; 4],
+        filters: &Filters,
+        timer: Option<&GpuTimer>,
+    ) -> bool {
+        let preset = matches!(filters.screen, Screen::Preset(_));
+        if preset && self.preset.state() != preset::State::Ready {
+            return false;
+        }
+        let pass_time = || timer.and_then(|t| t.pass(Stage::Present));
+        let ss = filters.supersampling.max(1);
+        let size = ((frame.width() / ss).max(1), (frame.height() / ss).max(1));
+        let whole = [size.0 as f32, size.1 as f32];
+        let mut source = frame.clone();
+        if ss > 1 || (preset && !frame.usage().contains(wgpu::TextureUsages::COPY_SRC)) {
+            let span = [
+                frame.width() as f32 / whole[0],
+                frame.height() as f32 / whole[1],
+            ];
+            self.set_params(queue, 0, span, [0.0; 2], whole, 0.0);
+            let out = mid_texture(&mut self.screen_mids[0], device, size);
+            let group = self.bind_group(device, &source, &self.params[0]);
+            let pipeline = if ss > 1 {
+                &self.down_mid
+            } else {
+                &self.plain_mid
+            };
+            pass(encoder, &out, None, pipeline, &group, &pass_time());
+            source = out;
+        }
+        if let Some(strength) = filters.sharpening {
+            let sharpness = strength.min(100) as f32 / 100.0;
+            self.set_params(queue, 1, [1.0; 2], [0.0; 2], whole, sharpness);
+            let out = mid_texture(&mut self.screen_mids[1], device, size);
+            let group = self.bind_group(device, &source, &self.params[1]);
+            pass(encoder, &out, None, &self.sharpen_mid, &group, &pass_time());
+            source = out;
+        }
+        let [x, y, vw, vh] = rect;
+        if preset {
+            // Drawn at the picture's whole size into a picture of its own, then copied into
+            // place: a preset sizes its passes and its last pass's pixels by its output's size.
+            let (x, y) = (x.round(), y.round());
+            let (w, h) = (vw.round().max(1.0) as u32, vh.round().max(1.0) as u32);
+            let out = mid_texture(&mut self.screen_mids[2], device, (w, h));
+            let out_view = out.create_view(&Default::default());
+            if !self
+                .preset
+                .draw(encoder, &source, &out_view, MID_FORMAT, w, h)
+            {
+                return false;
+            }
+            self.set_params(queue, 2, [1.0; 2], [x, y], [w as f32, h as f32], 0.0);
+            let group = self.bind_group(device, &out, &self.params[2]);
+            let rect = [x, y, w as f32, h as f32];
+            pass_into(encoder, view, Some(rect), &self.copy, &group, &pass_time());
+        } else {
+            self.set_params(queue, 2, [1.0; 2], [x, y], [vw, vh], 0.0);
+            let group = self.bind_group(device, &source, &self.params[2]);
+            pass_into(encoder, view, Some(rect), &self.crt, &group, &pass_time());
+        }
+        true
+    }
+
+    /// Parameters `i` (post.wgsl's `Params`).
+    fn set_params(
+        &self,
+        queue: &wgpu::Queue,
+        i: usize,
+        span: [f32; 2],
+        origin: [f32; 2],
+        size: [f32; 2],
+        sharpness: f32,
+    ) {
+        let params: [f32; 8] = [
+            span[0],
+            span[1],
+            origin[0],
+            origin[1],
+            size[0],
+            size[1],
+            sharpness,
+            CONSOLE_LINES,
+        ];
+        queue.write_buffer(&self.params[i], 0, bytemuck::cast_slice(&params));
+    }
+
+    fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        texture: &wgpu::Texture,
+        params: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         let tview = texture.create_view(&Default::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post"),
@@ -261,14 +456,15 @@ impl Post {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.params.as_entire_binding(),
+                    resource: params.as_entire_binding(),
                 },
             ],
         })
     }
 
     /// `frame` through `filters` into a new RGBA8 image `w` by `h` (the picture filling it),
-    /// read back: for looking at a filter's frames (`melee-render-check`) and tests.
+    /// read back: for looking at a filter's frames (`melee-render-check`) and tests. A preset
+    /// is waited for.
     pub fn image(
         &mut self,
         device: &wgpu::Device,
@@ -276,8 +472,9 @@ impl Post {
         frame: &wgpu::Texture,
         w: u32,
         h: u32,
-        filters: Filters,
+        filters: &Filters,
     ) -> Vec<u8> {
+        assert_eq!(self.format, MID_FORMAT, "images are drawn as RGBA8");
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("post image"),
             size: wgpu::Extent3d {
@@ -293,21 +490,60 @@ impl Post {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
-        let mut encoder = device.create_command_encoder(&Default::default());
+        self.wait_for_preset(device, queue, filters);
         let rect = [0.0, 0.0, w as f32, h as f32];
-        self.encode(
-            device,
-            queue,
-            &mut encoder,
-            frame,
-            &view,
-            rect,
-            filters,
-            None,
-        );
-        queue.submit([encoder.finish()]);
+        self.draw(device, queue, frame, &view, rect, filters, None);
         read_rgba8(device, queue, &target)
     }
+}
+
+/// A pass drawing `pipeline` over all of `target`, cleared to black first.
+fn pass(
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    rect: Option<[f32; 4]>,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+    time: &Option<gpu_time::PassTime>,
+) {
+    let view = target.create_view(&Default::default());
+    pass_into(encoder, &view, rect, pipeline, group, time);
+}
+
+/// A pass drawing `pipeline` into `view` at `rect` (all of it with none), cleared to black
+/// first.
+fn pass_into(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    rect: Option<[f32; 4]>,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+    time: &Option<gpu_time::PassTime>,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(if rect.is_some() {
+            "present"
+        } else {
+            "post picture"
+        }),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        timestamp_writes: gpu_time::writes(time),
+        ..Default::default()
+    });
+    if let Some([x, y, w, h]) = rect {
+        pass.set_viewport(x, y, w, h, 0.0, 1.0);
+    }
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 /// An RGBA8 texture's pixels, read back.

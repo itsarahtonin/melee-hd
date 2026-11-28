@@ -19,8 +19,13 @@ static PRESENT: Mutex<Present> = Mutex::new(Present::Mailbox);
 static ASPECT: Mutex<f32> = Mutex::new(GAME_ASPECT);
 /// Windows let the flicker scan copy their images (`--flicker-scan`).
 static SCANNED: AtomicBool = AtomicBool::new(false);
-/// The present's filters, Supersampling and Sharpening (off: the plain blit).
+/// The present's filters, Supersampling, Sharpening and the Screen filter (off: the plain
+/// blit).
 static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Filters::OFF);
+/// The Screen filter's preset as the window's present last found it, and the filters it was
+/// asked for in ([`preset_state`]).
+static PRESET: Mutex<Option<(melee_gpu::post::Filters, melee_gpu::preset::State)>> =
+    Mutex::new(None);
 /// Texture filtering's samples, which every renderer made here takes as it draws.
 static ANISOTROPY: LazyLock<Arc<AtomicU32>> =
     LazyLock::new(|| Arc::new(AtomicU32::new(melee_gpu::Anisotropy::OFF.samples())));
@@ -195,6 +200,16 @@ pub fn set_filters(anisotropy: melee_gpu::Anisotropy, filters: melee_gpu::post::
 /// scale (at most the largest scale), and filtered down at the present.
 pub fn supersampling() -> u32 {
     FILTERS.lock().unwrap().supersampling.max(1)
+}
+
+/// The preset at `path` as the present last found it: loading, ready, or why it can't draw (the
+/// settings panel says so); none while the present hasn't been asked for it.
+pub fn preset_state(path: &std::path::Path) -> Option<melee_gpu::preset::State> {
+    let asked = melee_gpu::post::Screen::Preset(path.to_path_buf());
+    match &*PRESET.lock().unwrap() {
+        Some((filters, state)) if filters.screen == asked => Some(state.clone()),
+        _ => None,
+    }
 }
 
 /// Windows from now on let the flicker scan copy what they present ([`crate::flicker`]).
@@ -427,25 +442,27 @@ impl Blit {
         h: u32,
     ) {
         let device = &gpu.device;
-        let filters = *FILTERS.lock().unwrap();
+        let filters = FILTERS.lock().unwrap().clone();
         if let Some(frame) = frame
             && !filters.is_off()
         {
-            let mut encoder = device.create_command_encoder(&Default::default());
             let mut post = self.post.lock().unwrap();
             let post = post.get_or_insert_with(|| melee_gpu::post::Post::new(device, self.format));
-            post.encode(
+            post.draw(
                 device,
                 &gpu.queue,
-                &mut encoder,
                 frame,
                 view,
                 picture(w, h),
-                filters,
+                &filters,
                 gpu.timer.as_ref(),
             );
-            gpu.queue.submit([encoder.finish()]);
+            *PRESET.lock().unwrap() = Some((filters, post.preset_state()));
             return;
+        }
+        if let Some(post) = self.post.lock().unwrap().as_mut() {
+            // A preset no longer asked for is dropped.
+            post.forget_preset(device, &gpu.queue);
         }
         let group = frame.map(|frame| {
             let fview = frame.create_view(&Default::default());

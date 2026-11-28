@@ -29,6 +29,18 @@ pub fn recordings_folder(from: &Path) -> Option<std::path::PathBuf> {
         .pick_folder()
 }
 
+/// The Screen filter's "Choose folder…": the folder its presets are listed from, starting
+/// from `from` (or the system's own start, with none).
+pub fn preset_folder(from: &str) -> Option<std::path::PathBuf> {
+    let dialog = FileDialog::new().set_title("The folder of shader presets (.slangp)");
+    let dialog = if from.is_empty() {
+        dialog
+    } else {
+        dialog.set_directory(from)
+    };
+    dialog.pick_folder()
+}
+
 /// A file's name, for what the dialogs say.
 fn name(path: &Path) -> String {
     path.file_name().map_or_else(
