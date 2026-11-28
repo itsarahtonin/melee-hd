@@ -115,6 +115,8 @@ mod report;
 #[cfg(test)]
 mod roster_tests;
 mod saves;
+#[cfg(test)]
+mod seek_tests;
 mod session_rec;
 mod settings;
 mod sound;
@@ -123,6 +125,7 @@ mod state_only_tests;
 mod timing;
 mod ui;
 mod update;
+mod viewer;
 
 use std::collections::VecDeque;
 use std::process::ExitCode;
@@ -1526,6 +1529,14 @@ struct App {
     /// While a live match of the Slippi ruleset runs, which draws with a frame builder and
     /// renderer of its own: the menus' ([`handoff`]).
     handoff: handoff::Handoff<Option<Gpu>>,
+    /// The replay viewer's controls, while a replay's match plays ([`viewer`]), the controllers'
+    /// presses for them and when they were last read, and the bar's painter once it's shown.
+    viewer: Option<viewer::Viewer>,
+    viewer_pads: viewer::Pads,
+    pads_read: Option<Instant>,
+    bar_painter: Option<ui::Painter>,
+    /// The frames drawn now aren't shown: a seek's warm-up, or under the panel.
+    unshown: bool,
 }
 
 /// [`App::give_snapshot`], with the console's view in `view` and the GPU `gpu`.
@@ -1741,8 +1752,9 @@ impl App {
         let audio = session.sound.as_ref().and_then(sound::Sound::stats);
         let samples = session.sound.as_ref().map(|s| s.samples().len());
         let length = session.length;
-        let tick = engine_tick(session.game());
         self.follow_live();
+        let tick = self.tick_length();
+        let wall = length.map(|l| self.wall(l));
         // A match's own session: its first tick starts the match.
         if self.ticks == 0
             && let (Some(r), Some(s)) = (&mut self.renderer, &self.session)
@@ -1757,9 +1769,12 @@ impl App {
         // timeline, as a console plays on through the load, and by the dry spell its own
         // computing caused (a longer one is a stall's, the host late before the tick).
         let dry = audio.map_or(Duration::ZERO, |a| a.dry.min(simulated));
-        let later = length.map_or(Duration::ZERO, |l| self.jit.took(l, dry));
+        let later = wall.map_or(Duration::ZERO, |l| self.jit.took(l, dry));
         self.stats.ticks += 1;
         self.ticks += 1;
+        if let Some(v) = &mut self.viewer {
+            v.ticked(session, self.ticks);
+        }
         if self.max_ticks.is_some_and(|n| self.ticks >= n) {
             session.ended = true;
         }
@@ -1999,7 +2014,7 @@ impl App {
                     .timeline()
                     .zip(predicted)
                     .map(|(b, a)| melee_time(b, a))
-                    && jit::is_long(length, self.jit.tick())
+                    && jit::is_long(self.wall(length), self.jit.tick())
                 {
                     paced.predictor.forget();
                 }
@@ -2114,7 +2129,7 @@ impl App {
     fn start_clock(&mut self) {
         self.display_refresh();
         self.jit = jit::Scheduler::new(
-            Duration::from_secs_f64(1.0 / TICK_RATE),
+            self.tick_length(),
             self.margin,
             self.jit.due().max(Instant::now()),
         );
@@ -2307,9 +2322,28 @@ impl App {
             draws: draws.len(),
         };
         let scan = self.scan.as_mut().map(|s| (s, meta));
+        let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
+        // The replay viewer's bar, while it shows.
+        let bar = (self.viewer.as_ref())
+            .filter(|v| v.bar_shows(Instant::now()))
+            .map(|v| v.bar_text(self.ticks));
+        if bar.is_some() && self.bar_painter.is_none() {
+            let mut p = ui::Painter::new(&self.gpu, shown.format());
+            p.clear = false;
+            self.bar_painter = Some(p);
+        }
+        let bar_painter = &mut self.bar_painter;
+        if self.unshown || paneled {
+            // Kept to draw the panel over, or drawn only for what later frames show of it.
+            self.last_image = Some(frame);
+            return None;
+        }
         let presented = shown.present(gpu, &frame, scan, |view, w, h| {
             if let (Some(p), Some(text)) = (overlay, text) {
                 latency::overlay(p, gpu, &text, view, w, h);
+            }
+            if let (Some(p), Some(b)) = (bar_painter, &bar) {
+                viewer::bar(p, gpu, b, view, w, h);
             }
             match (note_painter, note) {
                 (Some(p), Some(text)) => front::note(p, gpu, &text, view, w, h),
@@ -2608,7 +2642,9 @@ impl App {
             self.fast,
         ));
         // What the controllers did meanwhile doesn't reach the game.
-        self.inputs.read();
+        let pads = self.inputs.read();
+        self.viewer = self.session.as_ref().and_then(|s| self.viewer_of(s));
+        self.viewer_pads.reset(&pads);
         self.ticks = 0;
         self.stats = Stats::default();
         self.start_clock();
@@ -2617,6 +2653,7 @@ impl App {
 
     /// Powers the console off: the session ends (its recordings saved), its renderer goes.
     fn power_off(&mut self) {
+        self.drop_viewer();
         self.paced.clear();
         self.hold = jit::Hold::default();
         self.session = None;
@@ -2658,8 +2695,13 @@ impl App {
         if let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) {
             p.hooks.after_panel(&pads, self.pad_nav.drove);
         }
+        self.viewer_pads.reset(&pads);
         self.start_clock();
-        self.start_pacing(s.high_refresh);
+        self.start_pacing(self.pacing_mode());
+        if self.viewer.as_ref().is_some_and(|v| !v.plays()) {
+            // A paused replay shows its frame again, with the bar.
+            self.show_still();
+        }
         if self.hold.holds(Instant::now()) {
             // Through a scene's load the frame held shows again, not the panel over it.
             self.show_again();
@@ -2813,6 +2855,11 @@ impl App {
         let Some(w) = &mut f.window else { return };
         f.panel.busy = self.booting.is_some();
         f.panel.playing = self.replay.clone();
+        f.panel.viewer = self.viewer.as_ref().map(|v| front::ViewerView {
+            paused: v.paused,
+            speed: v.speed,
+            position: v.position(v.seek.map_or(self.ticks, |s| s.target)),
+        });
         // Melee's ruleset (set aside while a replay plays); while it powers on, the setting's.
         let melee = match &self.aside {
             Some(a) => Some(&a.session),
@@ -2903,6 +2950,13 @@ impl App {
                 }
             }
             Action::BackToMelee => self.end_replay(None),
+            Action::Viewer(c) => {
+                self.viewer_control(c);
+                // Play goes on with the replay: the panel closes.
+                if c == viewer::Control::Play {
+                    self.close_panel();
+                }
+            }
             Action::ChooseFolder => {
                 if let Some(f) = &mut self.front
                     && let Some(dir) =
@@ -3005,6 +3059,7 @@ impl App {
 
     /// Ends the session playing (a replay's) and lets its renderer go.
     fn drop_session(&mut self) {
+        self.drop_viewer();
         self.paced.clear();
         self.pending = None;
         self.hold = jit::Hold::default();
@@ -3077,6 +3132,322 @@ impl App {
             f.panel.message_ok = false;
         }
         self.open_panel();
+    }
+
+    /// Lets the replay viewer go, saying what its keyframes came to.
+    fn drop_viewer(&mut self) {
+        if let Some(v) = self.viewer.take() {
+            eprintln!("{}", v.summary());
+        }
+    }
+
+    /// The replay viewer for `s`, when it's a replay's match (not a benchmark's).
+    fn viewer_of(&self, s: &Session) -> Option<viewer::Viewer> {
+        if self.args.bench.is_some() {
+            return None;
+        }
+        viewer::Viewer::new(s)
+    }
+
+    /// The replay viewer's speed (normal without one).
+    fn speed(&self) -> viewer::Speed {
+        self.viewer
+            .as_ref()
+            .map_or(viewer::Speed::Normal, |v| v.speed)
+    }
+
+    /// A tick's length on the player's clock: Melee's (a sped-up game's shorter), at the replay
+    /// viewer's speed.
+    fn tick_length(&self) -> Duration {
+        let tick = self.session.as_ref().map_or_else(
+            || Duration::from_secs_f64(1.0 / TICK_RATE),
+            |s| engine_tick(s.game()),
+        );
+        self.speed().tick(tick).unwrap_or(tick)
+    }
+
+    /// Melee's time `d` on the player's clock, at the replay viewer's speed.
+    fn wall(&self, d: Duration) -> Duration {
+        match self.speed() {
+            viewer::Speed::Half => d * 2,
+            viewer::Speed::Double => d / 2,
+            viewer::Speed::Normal | viewer::Speed::Fast => d,
+        }
+    }
+
+    /// How frames are drawn between ticks: as the settings say (the command line's without the
+    /// panel), and a frame a tick while a replay plays as fast as it draws.
+    fn pacing_mode(&self) -> pacing::Mode {
+        if self.speed() == viewer::Speed::Fast {
+            return pacing::Mode::Off;
+        }
+        match &self.front {
+            Some(f) => f.panel.settings.high_refresh,
+            None if self.session.is_some() => self.args.high_refresh,
+            None => self.mode,
+        }
+    }
+
+    /// The replay's frame shown again, with the viewer's bar over it, while it doesn't play.
+    fn show_still(&mut self) {
+        let (Some(shown), Some(image)) = (&mut self.shown, &self.last_image) else {
+            return;
+        };
+        let bar = (self.viewer.as_ref()).map(|v| v.bar_text(v.seek.map_or(self.ticks, |s| s.at)));
+        if bar.is_some() && self.bar_painter.is_none() {
+            let mut p = ui::Painter::new(&self.gpu, shown.format());
+            p.clear = false;
+            self.bar_painter = Some(p);
+        }
+        let (gpu, painter) = (&self.gpu, &mut self.bar_painter);
+        let _ = shown.present(gpu, image, None, |view, w, h| {
+            if let (Some(p), Some(b)) = (painter, &bar) {
+                viewer::bar(p, gpu, b, view, w, h);
+            }
+        });
+    }
+
+    /// The sound as the viewer has it: heard while it plays forward at normal speed (fading in
+    /// as it starts again), mixed quietly otherwise.
+    fn viewer_sound(&mut self) {
+        let heard = self.viewer.as_ref().is_some_and(viewer::Viewer::heard);
+        if let Some(snd) = self.session.as_mut().and_then(|s| s.sound.as_mut()) {
+            if heard && snd.quiet {
+                snd.fade_in();
+            }
+            snd.quiet = !heard;
+        }
+    }
+
+    /// The replay plays on the clock again from now (after a pause, a seek, a rewind, a change
+    /// of speed): Melee's clock started anew, the frames paced from the tick.
+    fn viewer_resume(&mut self) {
+        self.hold = jit::Hold::default();
+        self.start_clock();
+        self.start_pacing(self.pacing_mode());
+        self.viewer_sound();
+    }
+
+    /// Stops the replay on the clock: what's shown stays, the bar over it.
+    fn viewer_hold(&mut self) {
+        self.paced.clear();
+        if let Some(p) = self.pending.take() {
+            self.queue_row(None, p);
+        }
+        self.hold = jit::Hold::default();
+        self.viewer_sound();
+    }
+
+    /// Does what the viewer was asked.
+    fn viewer_control(&mut self, c: viewer::Control) {
+        use viewer::Control;
+        let Some(v) = &mut self.viewer else { return };
+        v.show_bar();
+        let was_playing = v.plays();
+        let at = v.seek.map_or(self.ticks, |s| s.target);
+        match c {
+            Control::PlayPause | Control::Pause | Control::Play => {
+                v.paused = match c {
+                    Control::Pause => true,
+                    Control::Play => false,
+                    _ => !v.paused,
+                };
+            }
+            Control::Step => {
+                v.paused = true;
+                if v.seek.is_none() && v.rewinding.is_none() {
+                    self.viewer_hold();
+                    self.step_frame();
+                }
+            }
+            Control::Back => {
+                v.paused = true;
+                self.viewer_seek(at.saturating_sub(1));
+            }
+            Control::Rewind(true) => {
+                if v.rewinding.is_none() {
+                    v.rewinding = Some(Instant::now());
+                    v.seek = None;
+                }
+            }
+            Control::Rewind(false) => {
+                if v.rewinding.take().is_some() {
+                    // Where it stopped, exact again: the seek restores the mix too.
+                    self.viewer_seek(self.ticks);
+                }
+            }
+            Control::SeekBy(d) => self.viewer_seek(at.saturating_add_signed(d)),
+            Control::SeekTo(t) => self.viewer_seek(t),
+            Control::Speed(sp) => v.speed = sp,
+            Control::Faster => v.speed = v.speed.step(1),
+            Control::Slower => v.speed = v.speed.step(-1),
+            Control::Settings => {
+                self.open_panel();
+                return;
+            }
+        }
+        let plays = self.viewer.as_ref().is_some_and(viewer::Viewer::plays);
+        match (was_playing, plays) {
+            (_, true) => self.viewer_resume(),
+            (true, false) => self.viewer_hold(),
+            (false, false) => self.viewer_sound(),
+        }
+        if !plays {
+            self.show_still_if_unchanged();
+        }
+        if let Some(s) = &self.shown {
+            s.window.request_redraw();
+        }
+    }
+
+    /// Shows the still frame with the bar, outside the panel (which draws its own).
+    fn show_still_if_unchanged(&mut self) {
+        if !self.front.as_ref().is_some_and(|f| f.panel.open) {
+            self.show_still();
+        }
+    }
+
+    /// Starts a seek to `target` ticks, run a slice at a time ([`App::run_viewer`]).
+    fn viewer_seek(&mut self, target: u64) {
+        let (Some(v), Some(s)) = (&mut self.viewer, &mut self.session) else {
+            return;
+        };
+        let now = v.seek.map_or(self.ticks, |s| s.at);
+        v.begin_seek(s, now, target);
+        self.ticks = now;
+        self.viewer_hold();
+    }
+
+    /// Frame advance: the next tick, drawn and shown.
+    fn step_frame(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        if s.ended {
+            return;
+        }
+        let f = s.tick([melee_sim::input::pad::PadStatus::default(); 4]);
+        self.ticks += 1;
+        if let (Some(v), Some(s)) = (&mut self.viewer, &self.session) {
+            v.ticked(s, self.ticks);
+        }
+        if !f.draws.is_empty() {
+            self.draw_frame(&f.draws, Instant::now(), None);
+        }
+        if let Some(s) = &mut self.session {
+            s.recycle(f);
+        }
+    }
+
+    /// The replay viewer's part of the loop, outside the panel and in it: the controllers read
+    /// (outside it), a seek's slice ([`viewer::SEEK_SLICE`]) or a rewind's step run. What the
+    /// loop does next while the replay doesn't play on the clock, none while it does (or
+    /// there's no viewer).
+    fn run_viewer(&mut self, paneled: bool) -> Option<ControlFlow> {
+        // A replay that ended goes as one always has.
+        if self.viewer.is_none() || self.ended() {
+            return None;
+        }
+        let now = Instant::now();
+        if !paneled && self.pads_read.is_none_or(|t| now >= t + pad_nav::POLL) {
+            self.pads_read = Some(now);
+            let pads = self.inputs.read();
+            for c in self.viewer_pads.read(&pads, now) {
+                self.viewer_control(c);
+                if self.front.as_ref().is_some_and(|f| f.panel.open) {
+                    return None;
+                }
+            }
+        }
+        if self.viewer.as_ref()?.seek.is_some() {
+            self.seek_slice(now + viewer::SEEK_SLICE);
+            return Some(ControlFlow::Poll);
+        }
+        if paneled {
+            return None;
+        }
+        let v = self.viewer.as_ref()?;
+        let poll = now + pad_nav::POLL;
+        if let Some(due) = v.rewinding {
+            if now < due {
+                return Some(ControlFlow::WaitUntil(due.min(poll)));
+            }
+            let (Some(v), Some(s)) = (&mut self.viewer, &mut self.session) else {
+                return None;
+            };
+            if let Some(f) = v.rewind_step(s, self.ticks) {
+                self.ticks -= 1;
+                if !f.draws.is_empty() {
+                    self.draw_frame(&f.draws, now, None);
+                }
+                if let Some(s) = &mut self.session {
+                    s.recycle(f);
+                }
+            }
+            let period = match self.speed() {
+                viewer::Speed::Fast => Duration::ZERO,
+                sp => sp
+                    .tick(Duration::from_secs_f64(1.0 / TICK_RATE))
+                    .unwrap_or_default(),
+            };
+            let next = (due + period).max(now);
+            if let Some(v) = &mut self.viewer {
+                v.rewinding = Some(next);
+            }
+            return Some(ControlFlow::WaitUntil(next.min(poll)));
+        }
+        if v.paused {
+            return Some(ControlFlow::WaitUntil(poll));
+        }
+        None
+    }
+
+    /// Runs the seek under way until it's done or `until`: the warm-up's frames drawn and not
+    /// shown, the target's shown; done, the replay plays on or stays paused.
+    fn seek_slice(&mut self, until: Instant) {
+        loop {
+            let (Some(v), Some(s)) = (&mut self.viewer, &mut self.session) else {
+                return;
+            };
+            let Some(seek) = v.seek else { return };
+            let step = v.seek_step(s);
+            self.ticks = seek.at + 1;
+            match step {
+                viewer::Step::Quiet => {}
+                viewer::Step::Warm(f) => {
+                    self.unshown = true;
+                    if !f.draws.is_empty() {
+                        self.draw_frame(&f.draws, Instant::now(), None);
+                    }
+                    self.unshown = false;
+                    if let Some(s) = &mut self.session {
+                        s.recycle(f);
+                    }
+                }
+                viewer::Step::Done(f) | viewer::Step::Ended(f) => {
+                    if !f.draws.is_empty() {
+                        self.draw_frame(&f.draws, Instant::now(), None);
+                    }
+                    if let Some(s) = &mut self.session {
+                        s.recycle(f);
+                    }
+                    let v = self.viewer.as_ref().expect("the viewer");
+                    if v.plays() {
+                        self.viewer_resume();
+                    } else {
+                        self.viewer_sound();
+                        self.show_still_if_unchanged();
+                    }
+                    if let Some(s) = &self.shown {
+                        s.window.request_redraw();
+                    }
+                    return;
+                }
+            }
+            if Instant::now() >= until {
+                // A long seek shows how far it's got.
+                self.show_still_if_unchanged();
+                return;
+            }
+        }
     }
 
     /// Powers off and on again, the panel closed (a replay playing ends, and Melee set aside
@@ -3178,6 +3549,27 @@ impl ApplicationHandler for App {
             return;
         }
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
+        // A replay's viewer keys, outside the panel (held keys repeat: a seek, a step).
+        if !paneled
+            && self.viewer.is_some()
+            && let WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state,
+                        repeat,
+                        ..
+                    },
+                ..
+            } = &event
+            && viewer::is_key(&key_name(*code))
+        {
+            let pressed = *state == ElementState::Pressed;
+            if let Some(c) = viewer::key_control(&key_name(*code), pressed, *repeat) {
+                self.viewer_control(c);
+            }
+            return;
+        }
         // While Rebind… runs, the keys are its, not the panel's (Enter doesn't press a button).
         let rebinding = (self.front.as_ref())
             .is_some_and(|f| f.panel.controllers.capturing().is_some())
@@ -3206,6 +3598,8 @@ impl ApplicationHandler for App {
                 } else if !paneled && self.hold.holds(Instant::now()) {
                     // The swap chain is new: the frame held through the load, at the new size.
                     self.show_again();
+                } else if !paneled && self.viewer.as_ref().is_some_and(|v| !v.plays()) {
+                    self.show_still();
                 }
             }
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => self.update_refresh(),
@@ -3310,7 +3704,33 @@ impl ApplicationHandler for App {
             self.open_panel();
         }
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
-        if self.session.is_some() && !paneled {
+        // A replay's viewer: its controllers read, a seek's slice or a rewind's step run; while
+        // it doesn't play on the clock, the loop waits on it.
+        if let Some(flow) = self.run_viewer(paneled) {
+            event_loop.set_control_flow(flow);
+            return;
+        }
+        let fast = self
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.speed == viewer::Speed::Fast);
+        if self.session.is_some() && !paneled && fast {
+            // As fast as it draws: a tick and its frame, then the next.
+            if !self.ended() {
+                let now = Instant::now();
+                self.run_tick(jit::Plan {
+                    start: now,
+                    due: now,
+                    target: None,
+                    render: true,
+                });
+            }
+            if !self.ended() {
+                event_loop.set_control_flow(ControlFlow::Poll);
+                return;
+            }
+        }
+        if self.session.is_some() && !paneled && !fast {
             // Ticks and frames that are due run; the event loop sleeps until shortly before the
             // next (it wakes for window events too), and a precise wait takes it the rest of the
             // way. The fixed timer only sleeps.
@@ -3337,6 +3757,8 @@ impl ApplicationHandler for App {
                 event_loop.set_control_flow(ControlFlow::Poll);
                 return;
             }
+        }
+        if self.session.is_some() && !paneled && self.ended() {
             if self.replay.is_some() {
                 // Melee comes back, the panel over it, saying why the replay stopped; the
                 // stop is kept for a bug report.
@@ -4255,8 +4677,15 @@ fn run(args: Args) -> ExitCode {
         specialized: None,
         console_view: None,
         handoff: handoff::Handoff::default(),
+        viewer: None,
+        viewer_pads: viewer::Pads::default(),
+        pads_read: None,
+        bar_painter: None,
+        unshown: false,
         args,
     };
+    // A replay from the command line has the viewer's controls.
+    app.viewer = app.session.as_ref().and_then(|s| app.viewer_of(s));
     // The player's ports and bindings (the Controllers tab's).
     if let Some(f) = &app.front {
         app.inputs.set_config(f.panel.settings.controllers.clone());

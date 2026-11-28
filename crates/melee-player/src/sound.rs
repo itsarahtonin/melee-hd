@@ -63,14 +63,36 @@ fn options() -> OutputOptions {
     OPTIONS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// How long the sound fades in after a replay viewer's seek or pause ([`Sound::fade_in`]): 20 ms
+/// of samples.
+pub const FADE: usize = 640;
+
 /// Mixes each tick's audio frames and plays them.
 pub struct Sound {
     mixer: Mixer,
     output: Option<Output>,
     samples: Vec<[i16; 2]>,
+    /// Mixing without playing: a replay viewer's seek, pause or speed other than normal
+    /// ([`crate::viewer`]). The mix goes on as ever, so it's the exact one when playing again.
+    pub quiet: bool,
+    /// Samples into the fade-in, while one runs, and the faded samples played.
+    fade: Option<usize>,
+    faded: Vec<[i16; 2]>,
 }
 
 impl Sound {
+    /// Mixing with `mixer`, played on the output device when `play`.
+    fn new(mixer: Mixer, play: bool) -> Sound {
+        Sound {
+            mixer,
+            output: output(play),
+            samples: Vec::new(),
+            quiet: false,
+            fade: None,
+            faded: Vec::new(),
+        }
+    }
+
     /// Mixes the frames the tick ran and queues them, to play whole when the tick was `long`;
     /// never waits.
     pub fn mix(&mut self, audio: &mut melee_sim::audio::Audio, data: &Archives, long: bool) {
@@ -78,11 +100,44 @@ impl Sound {
         self.mixer.set_music(music_gain());
         self.mixer.set_early(EARLY.load(Ordering::Relaxed));
         self.mixer.mix(audio, data, &mut self.samples);
+        if self.quiet {
+            return;
+        }
+        let played = match self.fade.take() {
+            Some(at) => {
+                self.faded.clear();
+                self.faded
+                    .extend((self.samples.iter().enumerate()).map(|(i, s)| faded(*s, at + i)));
+                let at = at + self.samples.len();
+                self.fade = (at < FADE).then_some(at);
+                &self.faded
+            }
+            None => &self.samples,
+        };
         match &self.output {
-            Some(out) if long => out.push_long(&self.samples),
-            Some(out) => out.push(&self.samples),
+            Some(out) if long => out.push_long(played),
+            Some(out) => out.push(played),
             None => {}
         }
+    }
+
+    /// The mixer as it stands, to go on from later ([`Sound::restore`]).
+    pub fn keep(&self) -> Mixer {
+        self.mixer.clone()
+    }
+
+    /// Goes on from `kept` ([`Sound::keep`], earlier): the mix from then is the one mixed after
+    /// it was kept. The samples played fade in ([`Sound::fade_in`]).
+    pub fn restore(&mut self, kept: &Mixer) {
+        self.mixer.restore(kept);
+        self.fade_in();
+    }
+
+    /// The samples played from the next mix fade in over [`FADE`] samples (the mix itself, and
+    /// [`Sound::samples`], untouched): the jump a seek or a pause makes in what plays isn't a
+    /// click.
+    pub fn fade_in(&mut self) {
+        self.fade = Some(0);
     }
 
     /// The samples the last tick mixed.
@@ -104,6 +159,15 @@ impl Sound {
             out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
         }
     }
+}
+
+/// Sample `s`, the `at`th of a fade-in: from silence to the mix over [`FADE`] samples.
+fn faded(s: [i16; 2], at: usize) -> [i16; 2] {
+    if at >= FADE {
+        return s;
+    }
+    let g = at as f32 / FADE as f32;
+    s.map(|v| (f32::from(v) * g) as i16)
 }
 
 /// Hands `from`'s output device to `to` (a replay played from the panel takes Melee's, and
@@ -140,12 +204,7 @@ pub fn power_on(setup: Setup, play: bool) -> Result<(Session, Option<Sound>), St
     let mut s = Session::new(setup);
     let mut mixer = Mixer::new();
     mixer.start(&mut s.game.audio, None);
-    let sound = Sound {
-        mixer,
-        output: output(play),
-        samples: Vec::new(),
-    };
-    Ok((s, Some(sound)))
+    Ok((s, Some(Sound::new(mixer, play))))
 }
 
 /// Starts the match, with its sound played on the output device when `play`.
@@ -165,12 +224,7 @@ pub fn start(
         m.game.audio.mix = None;
         return Ok((m, None));
     }
-    let sound = Sound {
-        mixer,
-        output: output(play),
-        samples: Vec::new(),
-    };
-    Ok((m, Some(sound)))
+    Ok((m, Some(Sound::new(mixer, play))))
 }
 
 #[cfg(test)]
@@ -189,5 +243,16 @@ mod tests {
         assert_eq!(music_gain(), 0.25);
         set_music(250);
         assert_eq!(music_gain(), 1.0);
+    }
+
+    /// The fade-in runs from silence to the mix over [`FADE`] samples, and leaves the rest.
+    #[test]
+    fn the_fade_in_rises_to_the_mix() {
+        let s = [1000, -1000];
+        assert_eq!(faded(s, 0), [0, 0]);
+        assert_eq!(faded(s, FADE / 2), [500, -500]);
+        assert_eq!(faded(s, FADE - 1)[0], 998);
+        assert_eq!(faded(s, FADE), s);
+        assert_eq!(faded(s, 10 * FADE), s);
     }
 }

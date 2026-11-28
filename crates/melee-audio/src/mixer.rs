@@ -3,6 +3,8 @@
 //! an ARAM image the mixer keeps from the simulation's log, and the aux effects the CPU runs
 //! on the buses the DSP hands back.
 
+use std::sync::Arc;
+
 use melee_data::archive::Archives;
 use melee_sim::audio::Audio;
 use melee_sim::audio::ax::{PB_WORDS, VOICES, sync};
@@ -15,6 +17,9 @@ use crate::fx::{BootMemory, Effect};
 pub const FRAME_SAMPLES: usize = 160;
 /// ARAM's size.
 const ARAM_SIZE: usize = 16 << 20;
+/// ARAM's pages ([`Aram`]): 64 KiB.
+const PAGE_BITS: usize = 16;
+const PAGE: usize = 1 << PAGE_BITS;
 /// A parameter block's size in memory.
 const PB_BYTES: u32 = 2 * PB_WORDS as u32;
 
@@ -99,8 +104,56 @@ impl Music {
     }
 }
 
+/// ARAM's image, in pages a mixer shares with its copies until one of them writes to a page
+/// ([`Mixer::clone`]): a replay viewer's keyframes each keep a mixer, and of its 16 MB only the
+/// pages the music streams into and the banks loaded since change between them.
+#[derive(Clone)]
+struct Aram {
+    pages: Vec<Arc<Vec<u8>>>,
+}
+
+impl Aram {
+    /// ARAM zeroed, every page the same until written.
+    fn new() -> Aram {
+        let zero = Arc::new(vec![0; PAGE]);
+        Aram {
+            pages: vec![zero; ARAM_SIZE / PAGE],
+        }
+    }
+
+    /// The byte at `addr` (wrapping at ARAM's end).
+    #[inline]
+    fn get(&self, addr: usize) -> u8 {
+        let a = addr & (ARAM_SIZE - 1);
+        self.pages[a >> PAGE_BITS][a & (PAGE - 1)]
+    }
+
+    /// The `n` bytes from `at` (within ARAM), page by page, made this image's own: `fill`
+    /// gets each piece's offset from `at` and its bytes.
+    fn write(&mut self, at: usize, n: usize, mut fill: impl FnMut(usize, &mut [u8])) {
+        let mut done = 0;
+        while done < n {
+            let a = at + done;
+            let off = a & (PAGE - 1);
+            let len = (PAGE - off).min(n - done);
+            let page = Arc::make_mut(&mut self.pages[a >> PAGE_BITS]);
+            fill(done, &mut page[off..off + len]);
+            done += len;
+        }
+    }
+
+    /// `n` bytes from `src` to `dest` (both within ARAM), as `copy_within` moves them.
+    fn copy_within(&mut self, src: usize, dest: usize, n: usize) {
+        let from: Vec<u8> = (src..src + n).map(|a| self.get(a)).collect();
+        self.write(dest, n, |i, out| {
+            out.copy_from_slice(&from[i..i + out.len()])
+        });
+    }
+}
+
 /// Main memory as the DSP sees it: the parameter blocks and the stand-in's buffers; other
 /// addresses read zero.
+#[derive(Clone)]
 struct Mem {
     pb_base: u32,
     pbs: Vec<u8>,
@@ -194,7 +247,7 @@ impl Mem {
 /// The microcode's view of memory and ARAM.
 struct Bus<'a> {
     mem: &'a mut Mem,
-    aram: &'a [u8],
+    aram: &'a Aram,
 }
 
 impl melee_ax::Bus for Bus<'_> {
@@ -207,7 +260,7 @@ impl melee_ax::Bus for Bus<'_> {
     }
 
     fn aram(&self, addr: u32) -> u8 {
-        self.aram[addr as usize & (ARAM_SIZE - 1)]
+        self.aram.get(addr as usize)
     }
 }
 
@@ -246,10 +299,13 @@ impl Stats {
     }
 }
 
-/// Mixes the simulation's audio frames into samples.
+/// Mixes the simulation's audio frames into samples. A clone is the mixer's state to go on
+/// from as it stands (a replay viewer's keyframe, [`Mixer::restore`]), its ARAM shared page by
+/// page until either writes.
+#[derive(Clone)]
 pub struct Mixer {
     ax: melee_ax::Ax,
-    aram: Vec<u8>,
+    aram: Aram,
     mem: Mem,
     /// The DSP's blocks as the last frame's mix left them.
     prev: Box<[[u16; PB_WORDS]; VOICES]>,
@@ -286,7 +342,7 @@ impl Mixer {
     pub fn new() -> Mixer {
         Mixer {
             ax: melee_ax::Ax::new(melee_ax::CRC_EARLY, Some(melee_ax::coefs::table())),
-            aram: vec![0; ARAM_SIZE],
+            aram: Aram::new(),
             mem: Mem {
                 pb_base: 0,
                 pbs: Vec::new(),
@@ -376,6 +432,32 @@ impl Mixer {
                 (callback != 0).then(|| Effect::from_memory(m, callback, m.u32(sym(ctx))));
         }
     }
+
+    /// Goes on from `kept`, a clone of this mixer made earlier (a replay's keyframe): every
+    /// sample it mixes from then is the one this mixer mixed after the clone was made, given the
+    /// same frames. Its statistics stay this mixer's, and the music's gain and the early starts
+    /// as they're set.
+    pub fn restore(&mut self, kept: &Mixer) {
+        let (stats, music, early) = (std::mem::take(&mut self.stats), self.music, self.early);
+        self.clone_from(kept);
+        (self.stats, self.music, self.early) = (stats, music, early);
+    }
+
+    /// About the bytes a clone of this mixer holds beside ARAM's pages ([`Mixer::pages`]): the
+    /// memory's stand-in, the blocks and the effects' delay lines.
+    pub fn bytes_beside_aram(&self) -> usize {
+        let effects: usize = self.effects.iter().flatten().map(Effect::bytes).sum();
+        self.mem.pbs.len() + self.mem.scratch.len() + std::mem::size_of_val(&*self.prev) + effects
+    }
+
+    /// ARAM's pages, each by where it's kept: clones share a page until one writes to it, so
+    /// the distinct ones across clones, at [`Mixer::PAGE_BYTES`] each, are their ARAM's memory.
+    pub fn pages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.aram.pages.iter().map(|p| Arc::as_ptr(p) as usize)
+    }
+
+    /// An ARAM page's size.
+    pub const PAGE_BYTES: usize = PAGE;
 
     /// The aux effects, A's and B's.
     pub fn effects(&self) -> &[Option<Effect>; 2] {
@@ -472,7 +554,7 @@ impl Mixer {
             AramSource::Aram(src) => {
                 let (src, dest) = (src as usize % ARAM_SIZE, w.dest as usize % ARAM_SIZE);
                 let n = (w.size as usize).min(ARAM_SIZE - src).min(ARAM_SIZE - dest);
-                self.aram.copy_within(src..src + n, dest);
+                self.aram.copy_within(src, dest, n);
             }
             AramSource::Zero => copy(&mut self.aram, w.dest, w.size, &[]),
             AramSource::Memory(_) => self.stats.memory_writes += 1,
@@ -748,12 +830,14 @@ fn file<'a>(audio: &Audio, data: &'a Archives, entrynum: i32) -> Option<&'a [u8]
 }
 
 /// `size` bytes of `src` (zeros past its end) into ARAM at `dest`.
-fn copy(aram: &mut [u8], dest: u32, size: u32, src: &[u8]) {
+fn copy(aram: &mut Aram, dest: u32, size: u32, src: &[u8]) {
     let dest = dest as usize % ARAM_SIZE;
     let n = (size as usize).min(ARAM_SIZE - dest);
-    let have = n.min(src.len());
-    aram[dest..dest + have].copy_from_slice(&src[..have]);
-    aram[dest + have..dest + n].fill(0);
+    aram.write(dest, n, |from, out| {
+        let have = src.len().saturating_sub(from).min(out.len());
+        out[..have].copy_from_slice(&src[from..from + have]);
+        out[have..].fill(0);
+    });
 }
 
 /// `__AXDepopFade`: the studio's volume and delta for a bus's depop sum, which it fades.
@@ -848,8 +932,10 @@ mod tests {
     fn fill(m: &mut Mixer, at: u32, nibble: u8) {
         for f in 0..0x200 {
             let a = (at + 8 * f) as usize;
-            m.aram[a] = 0x0B;
-            m.aram[a + 1..a + 8].fill(nibble << 4 | nibble);
+            m.aram.write(a, 8, |_, b| {
+                b[0] = 0x0B;
+                b[1..].fill(nibble << 4 | nibble);
+            });
         }
     }
 
@@ -1030,13 +1116,15 @@ mod tests {
         let mut x = seed.wrapping_mul(0x9E37_79B9) | 1;
         for f in 0..0x200u32 {
             let a = (at + 8 * f) as usize;
-            m.aram[a] = ((f & 1) << 4) as u8 | 0x09;
-            for b in &mut m.aram[a + 1..a + 8] {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                *b = x as u8;
-            }
+            m.aram.write(a, 8, |_, frame| {
+                frame[0] = ((f & 1) << 4) as u8 | 0x09;
+                for b in &mut frame[1..] {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    *b = x as u8;
+                }
+            });
         }
     }
 
@@ -1279,5 +1367,43 @@ mod tests {
         // An ARAM write elsewhere in the tick leaves the start early.
         let stats = play(&game(&[b(5)], 20), true, &[4, 6]).1.stats;
         assert_eq!(stats.early, 1);
+    }
+
+    /// A mixer restored from its clone goes on mixing exactly what it mixed after the clone
+    /// was made (a replay viewer's keyframe), and the two share ARAM's pages until one writes:
+    /// a write to one leaves the other's ARAM as it was.
+    #[test]
+    fn a_restored_mixer_mixes_on_as_it_did() {
+        let b = |at, n| (at, B, Cpu::On(sound(B, n, 0x1_0000)));
+        let frames = game(&[b(2, 1), b(9, 2), b(17, 3)], 30);
+        let mut m = Mixer::new();
+        for n in 0..4 {
+            fill_varied(&mut m, SOUNDS + 0x1000 * n, n + 1);
+        }
+        let mut out = Vec::new();
+        let none = &mut |_: &mut Mixer, _: &AramWrite| {};
+        m.tick(&frames[..12], &[], None, None, &mut out, none);
+        let kept = m.clone();
+        let mut after = Vec::new();
+        m.tick(&frames[12..], &[], None, None, &mut after, none);
+        // Mixed on, then restored: the same samples again.
+        let mut again = Vec::new();
+        m.restore(&kept);
+        m.tick(&frames[12..], &[], None, None, &mut again, none);
+        assert!(after == again, "the restored mixer mixed otherwise");
+        assert!(after.iter().any(|s| *s != [0, 0]), "nothing played");
+        // Restored, it shares every page.
+        assert!(m.pages().eq(kept.pages()));
+        copy(&mut m.aram, SOUNDS, 4, &[1, 2, 3, 4]);
+        assert_eq!(kept.aram.get(SOUNDS as usize + 2), {
+            let mut fresh = Mixer::new();
+            fill_varied(&mut fresh, SOUNDS, 1);
+            fresh.aram.get(SOUNDS as usize + 2)
+        });
+        assert_eq!(m.aram.get(SOUNDS as usize + 2), 3);
+        assert_eq!(
+            m.pages().zip(kept.pages()).filter(|(a, b)| a != b).count(),
+            1
+        );
     }
 }

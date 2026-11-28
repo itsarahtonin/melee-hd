@@ -7,7 +7,7 @@
 use super::ax::{Ax, Pb, VOICES};
 
 /// The frames and ARAM transfers since the presentation last emptied the log.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MixLog {
     pub frames: Vec<MixFrame>,
     /// Writes to ARAM in the order they completed, each placed before the frame it precedes.

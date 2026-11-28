@@ -743,6 +743,17 @@ pub enum Action {
     /// Picks the folder the Recordings tab lists, or goes back to the replays folder.
     ChooseFolder,
     ReplaysFolder,
+    /// The replay viewer's controls under the replay playing ([`crate::viewer`]).
+    Viewer(crate::viewer::Control),
+}
+
+/// What the Recordings tab shows of the replay viewer, while a replay plays.
+#[derive(Clone, Copy)]
+pub struct ViewerView {
+    pub paused: bool,
+    pub speed: crate::viewer::Speed,
+    /// Where the replay is (a seek's target while one runs).
+    pub position: crate::viewer::Position,
 }
 
 /// The panel's tabs.
@@ -786,6 +797,8 @@ pub struct Panel {
     pub recordings: crate::recordings::Recordings,
     /// The replay from the Recordings tab playing, by its file's name.
     pub playing: Option<String>,
+    /// The replay viewer's state, while a replay plays.
+    pub viewer: Option<ViewerView>,
     /// Melee or a replay is loading: nothing more starts meanwhile.
     pub busy: bool,
     pub settings: Settings,
@@ -827,6 +840,7 @@ impl Panel {
             quick: Default::default(),
             recordings: Default::default(),
             playing: None,
+            viewer: None,
             busy: false,
             settings,
             open: false,
@@ -923,6 +937,7 @@ impl Panel {
                             &self.settings.recordings_folder(),
                             !self.settings.recordings.is_empty(),
                             self.playing.as_deref(),
+                            self.viewer,
                             self.busy,
                         ),
                     };
