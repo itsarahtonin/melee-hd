@@ -20,6 +20,8 @@
 //! `--added-delay 2` against one without comes out two ticks, 33.4 ms, later). See
 //! docs/player.md, "Latency".
 
+// Off Windows only `analyze` runs: what a run writes goes unused.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod analysis;
 #[cfg(windows)]
 mod run;
