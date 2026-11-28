@@ -118,8 +118,14 @@ pub struct Hsd {
     /// moved it (blended, or the shake left out): the lights set up in it take the drawn one.
     pub camera_recorded: Option<Mtx34>,
     /// The matrix the drawn GObj's joints are drawn through in its world space (PAL stock
-    /// icons' row, `cosmetic::pal_stock_row`).
+    /// icons' row, `cosmetic::pal_stock_row`; a player's tag without the shake,
+    /// `cosmetic::tag_fix`).
     pub model_fix: Option<Mtx34>,
+    /// The game camera of the last display passes drawn, kept from frame to frame while no
+    /// screen shake is on: the players' tags were placed through the pass before's.
+    pub pass_cameras: crate::cosmetic::PassCameras,
+    /// The current camera is the tags' and no screen shake is on: its text is the names'.
+    pub tags_camera: bool,
     /// What a frame between two ticks keeps track of as it draws (`crate::blend`).
     pub motion: Motion,
     /// The movie frame the planes' images hold (its file and record's place), decoded once.

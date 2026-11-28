@@ -195,6 +195,7 @@ impl Frames {
         self.hsd.unshake = None;
         self.hsd.camera_recorded = None;
         self.hsd.model_fix = None;
+        self.hsd.tags_camera = false;
         let Frames {
             gx,
             hsd,
@@ -386,12 +387,17 @@ impl Ctx<'_> {
             Draw::Camera(c, view) => {
                 let mut v = self.game.objs.display.cameras[usize::from(*view)];
                 self.hsd.camera_recorded = Some(v.view_mtx);
-                // No screen shake: the game camera without the quake's displacement.
+                // No screen shake: the game camera without the quake's displacement, and
+                // kept for the next tick's tags.
                 self.hsd.unshake = if self.hsd.no_screen_shake {
-                    crate::cosmetic::Unshake::of(self.game, *c, &v.view_mtx)
+                    let u = crate::cosmetic::Unshake::of(self.game, *c, &v.view_mtx);
+                    self.hsd.pass_cameras.keep(self.game, *c, &v, u);
+                    u
                 } else {
                     None
                 };
+                self.hsd.tags_camera =
+                    self.hsd.no_screen_shake && crate::cosmetic::is_tags_camera(self.game, *c);
                 if let Some(u) = self.hsd.unshake {
                     v.view_mtx = u.camera(&v.view_mtx);
                 }
@@ -451,13 +457,19 @@ impl Ctx<'_> {
                     self.particles_rendering(g);
                 }
                 self.hsd.rendering = *g;
-                // PAL stock icons: a stock row drawn as the PAL root places it.
+                // PAL stock icons: a stock row drawn as the PAL root places it. No screen
+                // shake: a player's tag where the still camera would have placed it.
                 self.hsd.model_fix = match *g {
                     Some(g) if self.hsd.pal_stock_icons => {
                         crate::cosmetic::pal_stock_row(self.game, g)
                     }
                     _ => None,
-                };
+                }
+                .or_else(|| {
+                    let g = (*g).filter(|_| self.hsd.no_screen_shake)?;
+                    let (game, data) = (self.game, self.data);
+                    crate::cosmetic::tag_fix(game, data, &self.hsd.pass_cameras, g)
+                });
                 // The GObj's own fighter: the fighters' pool keeps a scene's fighters past its
                 // end (the next scene's setup makes the original's pool anew), whose GObjs the
                 // next scene's take again, so a search by GObj can find an earlier scene's.
