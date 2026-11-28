@@ -232,8 +232,9 @@ impl Uid {
 /// How draws get their specialized shaders (`MELEE_TEV`): never (`0`), made on threads of
 /// their own while the uber shader draws (the default), or made as a draw first needs them,
 /// waiting (`sync`), so every draw has its own: for checking them against the uber shader.
-/// On GL, `Serial` (`serial`): as `Sync`, but the uber shader's pipelines only for a draw that
-/// needs one, and none made for the saved lists ahead of the draws (see [`TevMode::for_device`]).
+/// On GL, `Serial` (`serial`): the uber shader alone, as `0`, each of its pipelines made where a
+/// draw first needs it and none for the saved lists ahead of the draws (see
+/// [`TevMode::for_device`]: on GL the specialized shaders draw wrong).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TevMode {
     Off,
@@ -257,15 +258,25 @@ impl TevMode {
         }
     }
 
-    /// The mode for a renderer on `device`: `MELEE_TEV`'s, else `Serial` on GL
-    /// ([`crate::needs::serial`]: no pipeline made on a thread beside the one drawing), else
-    /// `Async`.
+    /// The mode for a renderer on `device`: `MELEE_TEV`'s, else `Serial` on GL, else `Async`.
+    /// On GL ([`crate::needs::serial`]) no pipeline may be made on a thread beside the one
+    /// drawing, and the specialized shaders draw wrong: as naga writes them in GLSL, NVIDIA's GL
+    /// driver drew 13 of `tev_tests`' 48 random configurations otherwise than Vulkan (up to the
+    /// whole quad, by up to 255 levels; from the uber shader, which GL draws as Vulkan does
+    /// to the pixel but for three pixels one level apart). Specialized without the stages
+    /// written out, its fragment shader is too long for the driver ("too many instructions").
     pub fn for_device(device: &wgpu::Device) -> TevMode {
         Self::env().unwrap_or(if crate::needs::serial(device) {
             TevMode::Serial
         } else {
             TevMode::Async
         })
+    }
+
+    /// Whether draws get specialized shaders: all but `Off` and `Serial`, which draw with the
+    /// uber shader alone.
+    pub fn specializes(self) -> bool {
+        !matches!(self, TevMode::Off | TevMode::Serial)
     }
 }
 
@@ -747,15 +758,10 @@ impl Specializer {
     }
 
     fn ask(&mut self, key: PipelineKey, uid: Uid, ask: Ask) -> u32 {
-        if self.mode == TevMode::Off {
+        if !self.mode.specializes() {
             return UBER;
         }
         let id = self.intern(uid);
-        // On GL a list's pipelines would hold the context's one lock for minutes before the
-        // first draw: a draw makes its own.
-        if self.mode == TevMode::Serial && ask != Ask::Draw {
-            return id;
-        }
         if self.pipelines.contains_key(&(key, id)) {
             if ask != Ask::Shipped && !self.unlisted.is_empty() && self.unlisted.remove(&(key, id))
             {
@@ -779,7 +785,7 @@ impl Specializer {
         }
         self.pipelines.insert((key, id), None);
         let job = Job { key, id, uid };
-        if matches!(self.mode, TevMode::Sync | TevMode::Serial) {
+        if self.mode == TevMode::Sync {
             let made = make(&self.maker, &self.modules, &job);
             self.note(made);
             return id;
@@ -846,9 +852,9 @@ impl Specializer {
             },
         );
         self.uber_pending += 1;
-        // Serial: left for a draw that needs it (`ready` makes it then); every other draw has
-        // its specialized pipeline, which takes the driver milliseconds where this takes
-        // seconds.
+        // Serial (GL): left for the draw that needs it, which makes it where it draws
+        // (`ready`): a list's would hold GL's one context lock for minutes before the first
+        // frame, and other threads wait on it for a second at most.
         if self.mode == TevMode::Serial {
             return;
         }

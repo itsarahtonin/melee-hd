@@ -47,6 +47,10 @@ pub const ANISOTROPY_HELP: &str = "Sharper textures on surfaces seen at an angle
 pub const SUPERSAMPLING_HELP: &str =
     "Draws at a higher resolution and scales down: smoother edges, at a large cost.";
 pub const SHARPENING_HELP: &str = "Restores detail softened by antialiasing or scaling.";
+/// Antialiasing's line when the player draws with OpenGL, which draws one sample a pixel
+/// (`melee_gpu::Renderer::with_device_efb`).
+pub const MSAA_OPENGL_HELP: &str =
+    "Off with OpenGL, which can't read an antialiased picture's depth back.";
 
 /// A factor's key in the settings file: `off` for 1, else the number.
 fn factor_key(n: u32) -> String {
@@ -1230,8 +1234,15 @@ impl Panel {
                     });
                 ui.end_row();
                 ui.label("");
-                ui.checkbox(&mut s.msaa, "Antialiasing (MSAA 4x)");
+                let opengl = crate::present::opengl();
+                ui.add_enabled(
+                    !opengl,
+                    egui::Checkbox::new(&mut s.msaa, "Antialiasing (MSAA 4x)"),
+                );
                 ui.end_row();
+                if opengl {
+                    help(ui, MSAA_OPENGL_HELP);
+                }
                 ui.label("Texture filtering");
                 let a = &mut s.anisotropy;
                 egui::ComboBox::from_id_salt("texture-filtering")

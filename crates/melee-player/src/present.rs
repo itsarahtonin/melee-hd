@@ -19,6 +19,13 @@ static PRESENT: Mutex<Present> = Mutex::new(Present::Mailbox);
 static ASPECT: Mutex<f32> = Mutex::new(GAME_ASPECT);
 /// Windows let the flicker scan copy their images (`--flicker-scan`).
 static SCANNED: AtomicBool = AtomicBool::new(false);
+/// The player's GPU draws with OpenGL (the panel says what that turns off).
+static OPENGL: AtomicBool = AtomicBool::new(false);
+
+/// Whether the player's GPU draws with OpenGL.
+pub fn opengl() -> bool {
+    OPENGL.load(Ordering::Relaxed)
+}
 /// The present's filters, Supersampling and Sharpening (off: the plain blit).
 static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Filters::OFF);
 /// Texture filtering's samples, which every renderer made here takes as it draws.
@@ -257,6 +264,10 @@ impl Gpu {
         if let Some(line) = opengl_line(chosen, adapter.get_info().backend) {
             eprintln!("{line}");
         }
+        OPENGL.store(
+            adapter.get_info().backend == wgpu::Backend::Gl,
+            Ordering::Relaxed,
+        );
         Gpu::with_adapter(instance, adapter)
     }
 

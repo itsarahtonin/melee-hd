@@ -79,9 +79,9 @@ pub fn descriptor(
 /// has one context, behind a lock that every call takes and that a thread waits on for at most a
 /// second on WGL (6 on EGL) before wgpu panics, and a pipeline's compile holds it throughout
 /// (the uber shader's took NVIDIA's Windows driver over a second, its first frame's on
-/// llvmpipe more than six). So on GL the renderers make each pipeline where a draw needs it
-/// (`TevMode::Serial`), nothing ahead on threads of their own, and the player draws on one
-/// thread.
+/// llvmpipe more than six). So on GL the renderers make each pipeline where a draw needs it,
+/// with the uber shader alone (`TevMode::Serial`), nothing ahead on threads of their own, and
+/// the player draws on one thread.
 pub fn serial(device: &wgpu::Device) -> bool {
     device.adapter_info().backend == wgpu::Backend::Gl
 }

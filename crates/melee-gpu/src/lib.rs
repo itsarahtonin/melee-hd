@@ -1128,7 +1128,13 @@ impl Renderer {
     ) -> Self {
         let scale = scale.clamp(1, 8);
         let width = width.max(1);
-        let samples = if samples >= 4 { 4 } else { 1 };
+        // On GL one sample a pixel: a multisampled EFB's depth reads back as 0 there (the depth
+        // copies, `copy::DepthReader`, as NVIDIA's GL driver ran them).
+        let samples = if samples >= 4 && !needs::serial(&device) {
+            4
+        } else {
+            1
+        };
         let targets = EfbTargets::new(&device, scale, width, samples);
         // Without wgpu's guards against endless loops, which keep FXC (D3D12) from unrolling the
         // loops that write arrays by index.
@@ -2099,7 +2105,7 @@ impl Renderer {
 
     /// The draw's specialized shader (`tev::UBER` for none), asked for if it hasn't been.
     fn specialized(&mut self, state: &State, key: PipelineKey, mode: u32) -> u32 {
-        if self.tev.mode == TevMode::Off {
+        if !self.tev.mode.specializes() {
             return tev::UBER;
         }
         self.tev.request(key, tev::Uid::of(&state.bp, mode), true)
