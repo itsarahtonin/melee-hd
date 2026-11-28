@@ -2149,7 +2149,7 @@ mod tests {
     fn low_spec_help_lists_what_it_turns_off() {
         assert_eq!(
             low_spec_help(),
-            "Turns off what costs the most to draw: resolutions above the console's, antialiasing, texture filtering, supersampling, sharpening, the exact renderer and high refresh. Turning it off puts your settings back."
+            "Turns off what costs the most to draw: resolutions above the console's, antialiasing, texture filtering, supersampling, sharpening, the screen filter, the exact renderer and high refresh. Turning it off puts your settings back."
         );
     }
 
@@ -2303,6 +2303,7 @@ mod tests {
             anisotropy: true,
             supersampling: true,
             sharpening: true,
+            screen_filter: true,
             ..Given::default()
         };
         let mut s = Settings::default();
