@@ -26,6 +26,8 @@ static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Fi
 /// asked for in ([`preset_state`]).
 static PRESET: Mutex<Option<(melee_gpu::post::Filters, melee_gpu::preset::State)>> =
     Mutex::new(None);
+/// How long the notice of a preset that failed stays over the picture ([`PresetNotice`]).
+pub const NOTICE_TIME: Duration = Duration::from_secs(5);
 /// Texture filtering's samples, which every renderer made here takes as it draws.
 static ANISOTROPY: LazyLock<Arc<AtomicU32>> =
     LazyLock::new(|| Arc::new(AtomicU32::new(melee_gpu::Anisotropy::OFF.samples())));
@@ -386,6 +388,99 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// The notice over the picture when the Screen filter's preset fails, to load or drawing: a
+/// line naming it and why, for [`NOTICE_TIME`] from when the present first finds it failed
+/// (the panel and the log say so too). Each failure is told once, until the preset is dropped
+/// or loads again.
+#[derive(Default)]
+pub struct PresetNotice {
+    /// The failure last found: the preset and why.
+    seen: Option<(std::path::PathBuf, String)>,
+    /// The line shown, and since when.
+    shown: Option<(String, Instant)>,
+}
+
+impl PresetNotice {
+    /// Takes what the present found of the preset `screen` asks for at `now`: a failure not
+    /// told yet raises the notice.
+    pub fn found(
+        &mut self,
+        screen: &melee_gpu::post::Screen,
+        state: &melee_gpu::preset::State,
+        now: Instant,
+    ) {
+        match (screen, state) {
+            (melee_gpu::post::Screen::Preset(path), melee_gpu::preset::State::Failed(why)) => {
+                if self
+                    .seen
+                    .as_ref()
+                    .is_none_or(|(p, w)| p != path || w != why)
+                {
+                    self.shown = Some((crate::front::preset_notice(path, why), now));
+                    self.seen = Some((path.clone(), why.clone()));
+                }
+            }
+            _ => self.seen = None,
+        }
+    }
+
+    /// The notice's line at `now`, while it's shown.
+    pub fn line(&mut self, now: Instant) -> Option<&str> {
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= NOTICE_TIME)
+        {
+            self.shown = None;
+        }
+        self.shown.as_ref().map(|(line, _)| line.as_str())
+    }
+}
+
+/// Draws the notice's `line` over the picture in `view` (`w` by `h`), centered near its top, on
+/// one line (cut short, if it's wider than the window).
+pub fn draw_notice(
+    painter: &mut crate::ui::Painter,
+    gpu: &Gpu,
+    line: &str,
+    view: &wgpu::TextureView,
+    w: u32,
+    h: u32,
+) {
+    let zoom = painter.ctx.zoom_factor();
+    let size = egui::vec2(w as f32, h as f32) / zoom;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        ..Default::default()
+    };
+    // Laid out and painted directly rather than in an egui area, which fades in and is placed by
+    // its last frame's size: the notice is whole and in place from its first frame.
+    let out = painter.ctx.run_ui(input, |ui| {
+        let p = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("preset-notice"),
+        ));
+        let margin = egui::vec2(12.0, 8.0);
+        let mut job = egui::text::LayoutJob::single_section(
+            line.to_owned(),
+            egui::TextFormat::simple(
+                egui::TextStyle::Body.resolve(ui.style()),
+                egui::Color32::WHITE,
+            ),
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(size.x * 0.9 - 2.0 * margin.x);
+        let galley = p.layout_job(job);
+        let top = (size.y * 0.04).round();
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(((size.x - galley.size().x) / 2.0).round() - margin.x, top),
+            galley.size() + 2.0 * margin,
+        );
+        p.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(210));
+        p.galley(rect.min + margin, galley, egui::Color32::WHITE);
+    });
+    painter.paint(gpu, out, view, w, h);
+}
+
 /// The blit's pipeline and sampler for one target format.
 pub struct Blit {
     pipeline: wgpu::RenderPipeline,
@@ -394,6 +489,8 @@ pub struct Blit {
     format: wgpu::TextureFormat,
     /// The present's filters' passes, made the first time one is on ([`set_filters`]).
     post: Mutex<Option<melee_gpu::post::Post>>,
+    /// The notice of a preset that failed, which the window draws over the picture.
+    notice: Mutex<PresetNotice>,
 }
 
 impl Blit {
@@ -465,7 +562,13 @@ impl Blit {
             sampler,
             format,
             post: Mutex::new(None),
+            notice: Mutex::new(PresetNotice::default()),
         }
+    }
+
+    /// The notice of a preset that failed, at `now`, while it's shown.
+    pub fn notice(&self, now: Instant) -> Option<String> {
+        self.notice.lock().unwrap().line(now).map(str::to_owned)
     }
 
     /// Draws `frame` into `view` (`w` by `h`), letterboxed to the aspect ratio shown; with no
@@ -479,8 +582,21 @@ impl Blit {
         w: u32,
         h: u32,
     ) {
-        let device = &gpu.device;
         let filters = FILTERS.lock().unwrap().clone();
+        self.draw_filtered(gpu, frame, view, w, h, filters);
+    }
+
+    /// [`Blit::draw`] through `filters`.
+    fn draw_filtered(
+        &self,
+        gpu: &Gpu,
+        frame: Option<&wgpu::Texture>,
+        view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        filters: melee_gpu::post::Filters,
+    ) {
+        let device = &gpu.device;
         if let Some(frame) = frame
             && !filters.is_off()
         {
@@ -495,12 +611,19 @@ impl Blit {
                 &filters,
                 gpu.timer.as_ref(),
             );
-            *PRESET.lock().unwrap() = Some((filters, post.preset_state()));
+            let state = post.preset_state();
+            (self.notice.lock().unwrap()).found(&filters.screen, &state, Instant::now());
+            *PRESET.lock().unwrap() = Some((filters, state));
             return;
         }
         if let Some(post) = self.post.lock().unwrap().as_mut() {
             // A preset no longer asked for is dropped.
             post.forget_preset(device, &gpu.queue);
+            (self.notice.lock().unwrap()).found(
+                &melee_gpu::post::Screen::None,
+                &melee_gpu::preset::State::Off,
+                Instant::now(),
+            );
         }
         let group = frame.map(|frame| {
             let fview = frame.create_view(&Default::default());
@@ -567,6 +690,8 @@ pub struct Shown {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     blit: Blit,
+    /// Draws the notice of a preset that failed, while it's shown.
+    notice: Option<crate::ui::Painter>,
     fullscreen: bool,
     /// The present modes the display has.
     modes: Vec<wgpu::PresentMode>,
@@ -658,6 +783,7 @@ impl Shown {
             surface,
             config,
             blit,
+            notice: None,
             fullscreen,
             modes: caps.present_modes,
             copyable,
@@ -772,8 +898,9 @@ impl Shown {
         self.config.present_mode
     }
 
-    /// Shows a frame now, with `over` drawn over it (given the image's view, width and
-    /// height); the flicker scan, when on, scans the image before `over`.
+    /// Shows a frame now, with the notice of a preset that failed and `over` drawn over it
+    /// (`over` given the image's view, width and height); the flicker scan, when on, scans the
+    /// image before them.
     pub fn present(
         &mut self,
         gpu: &Gpu,
@@ -805,6 +932,18 @@ impl Shown {
             let blit = &self.blit;
             let fill = |ring: &wgpu::TextureView| blit.draw(gpu, shown, ring, w, h);
             scan.record(gpu, &out.texture, self.copyable, fill, [x, y, vw, vh], meta);
+        }
+        match self.blit.notice(Instant::now()) {
+            Some(line) => {
+                let format = self.config.format;
+                let painter = self.notice.get_or_insert_with(|| {
+                    let mut p = crate::ui::Painter::new(gpu, format);
+                    p.clear = false;
+                    p
+                });
+                draw_notice(painter, gpu, &line, &view, w, h);
+            }
+            None => self.notice = None,
         }
         over(&view, w, h);
         gpu.end_frame();
@@ -986,6 +1125,256 @@ mod tests {
         assert_eq!(Present::Mailbox.mode(&[Fifo, Immediate]), Fifo);
         assert_eq!(Present::Immediate.mode(&[Fifo, Mailbox]), Mailbox);
         assert_eq!(Present::Immediate.mode(&[Fifo]), Fifo);
+    }
+
+    /// A preset's failure raises the notice once, for [`NOTICE_TIME`], naming it and why on one
+    /// line; loading, ready, off or no preset raise none; the same preset failing again after
+    /// it was dropped raises it again.
+    #[test]
+    fn a_failure_raises_the_notice_once_for_a_while() {
+        use melee_gpu::post::Screen;
+        use melee_gpu::preset::State;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let a = Screen::Preset("presets/crt/a.slangp".into());
+        let b = Screen::Preset("presets/b.slangp".into());
+        let failed = State::Failed("ERROR: 0:12: 'x' :\n  no such function".to_owned());
+        let mut n = PresetNotice::default();
+        for (screen, state) in [
+            (&Screen::None, &State::Off),
+            (&Screen::Crt, &State::Off),
+            (&a, &State::Loading),
+            (&a, &State::Ready),
+        ] {
+            n.found(screen, state, t0);
+            assert_eq!(n.line(t0), None, "{screen:?} {state:?}");
+        }
+        n.found(&a, &failed, at(1));
+        let line = "The preset a.slangp couldn't be loaded: ERROR: 0:12: 'x' : no such function";
+        assert_eq!(n.line(at(1)), Some(line));
+        // Found failed again each frame: still the first notice, gone after its time.
+        n.found(&a, &failed, at(3));
+        assert_eq!(n.line(at(5)), Some(line));
+        n.found(&a, &failed, at(6));
+        assert_eq!(n.line(at(6)), None);
+        n.found(&a, &failed, at(7));
+        assert_eq!(n.line(at(7)), None);
+        // Another preset failing replaces it.
+        n.found(&b, &State::Failed("missing".to_owned()), at(8));
+        assert_eq!(
+            n.line(at(8)),
+            Some("The preset b.slangp couldn't be loaded: missing")
+        );
+        // Dropped, then asked for and failing the same way again: told again.
+        n.found(&Screen::None, &State::Off, at(20));
+        assert_eq!(n.line(at(20)), None);
+        n.found(&b, &State::Loading, at(21));
+        n.found(&b, &State::Failed("missing".to_owned()), at(22));
+        assert_eq!(
+            n.line(at(22)),
+            Some("The preset b.slangp couldn't be loaded: missing")
+        );
+    }
+
+    /// An RGBA8 frame `w` by `h` of `rgba`, as the renderer leaves them on the GPU.
+    fn frame_texture(gpu: &Gpu, w: u32, h: u32, rgba: &[u8]) -> wgpu::Texture {
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            t.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            size,
+        );
+        t
+    }
+
+    /// The present's target, `w` by `h`.
+    fn target(gpu: &Gpu, w: u32, h: u32) -> wgpu::Texture {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    /// `blit` drawing `frame` into `view` through a preset at `path`, after it has loaded or
+    /// failed: what the present found of it.
+    fn draw_preset(
+        gpu: &Gpu,
+        blit: &Blit,
+        frame: &wgpu::Texture,
+        view: &wgpu::TextureView,
+        (w, h): (u32, u32),
+        path: &std::path::Path,
+    ) -> melee_gpu::preset::State {
+        let filters = melee_gpu::post::Filters {
+            screen: melee_gpu::post::Screen::Preset(path.to_path_buf()),
+            ..melee_gpu::post::Filters::OFF
+        };
+        blit.draw_filtered(gpu, Some(frame), view, w, h, filters.clone());
+        (blit.post.lock().unwrap().as_mut())
+            .expect("the filters' passes")
+            .wait_for_preset(&gpu.device, &gpu.queue, &filters);
+        blit.draw_filtered(gpu, Some(frame), view, w, h, filters);
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        preset_state(path).expect("the present's preset")
+    }
+
+    /// The present raises the notice when the preset it draws through fails to load (task 18's
+    /// broken preset), naming it, and not for one that loads and draws.
+    #[test]
+    fn a_failing_preset_raises_the_notice_and_a_working_one_doesnt() {
+        use melee_gpu::preset::State;
+        let Some(gpu) = Gpu::for_tests() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("melee-hd-notice-{}", std::process::id()));
+        let invert =
+            melee_gpu::testing::write_preset(&dir, "invert", melee_gpu::testing::INVERT_PRESET);
+        let broken =
+            melee_gpu::testing::write_preset(&dir, "broken", melee_gpu::testing::BROKEN_PRESET);
+        let (w, h) = (64, 48);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 90, 200, 255]).collect();
+        let frame = frame_texture(&gpu, w, h, &rgba);
+        let out = target(&gpu, w, h);
+        let view = out.create_view(&Default::default());
+        let blit = Blit::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        let state = draw_preset(&gpu, &blit, &frame, &view, (w, h), &invert);
+        assert_eq!(state, State::Ready);
+        assert_eq!(blit.notice(Instant::now()), None, "a preset that works");
+        let state = draw_preset(&gpu, &blit, &frame, &view, (w, h), &broken);
+        assert!(matches!(state, State::Failed(_)), "{state:?}");
+        let line = blit.notice(Instant::now()).expect("the notice");
+        assert!(
+            line.starts_with("The preset broken.slangp couldn't be loaded: ") && line.len() > 45,
+            "{line}"
+        );
+        assert!(!line.contains('\n'), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The notice drawn as the window draws it, over the picture of a frame in a PNG
+    /// (`MELEE_HD_NOTICE_SHOT=FRAME.png,OUT.png`, a window `MELEE_HD_NOTICE_SIZE=WxH`, 1920x1080
+    /// unless given), the picture drawn through task 18's broken preset: for looking at.
+    #[test]
+    #[ignore]
+    fn notice_shot() {
+        let Some(gpu) = Gpu::for_tests() else {
+            return;
+        };
+        let shot = std::env::var("MELEE_HD_NOTICE_SHOT").expect("MELEE_HD_NOTICE_SHOT");
+        let (input, output) = shot.split_once(',').expect("FRAME.png,OUT.png");
+        let (w, h) = std::env::var("MELEE_HD_NOTICE_SIZE").map_or((1920, 1080), |s| {
+            let (w, h) = s.split_once('x').expect("WxH");
+            (w.parse().unwrap(), h.parse().unwrap())
+        });
+        let decoder =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(input).unwrap()));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let pixels = &buf[..info.buffer_size()];
+        let rgba: Vec<u8> = match info.color_type {
+            png::ColorType::Rgba => pixels.to_vec(),
+            png::ColorType::Rgb => pixels
+                .chunks(3)
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+            c => panic!("an RGB or RGBA PNG, not {c:?}"),
+        };
+        let frame = frame_texture(&gpu, info.width, info.height, &rgba);
+        let dir = std::env::temp_dir().join(format!("melee-hd-shot-{}", std::process::id()));
+        let broken =
+            melee_gpu::testing::write_preset(&dir, "broken", melee_gpu::testing::BROKEN_PRESET);
+        let out = target(&gpu, w, h);
+        let view = out.create_view(&Default::default());
+        let blit = Blit::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        draw_preset(&gpu, &blit, &frame, &view, (w, h), &broken);
+        let line = blit.notice(Instant::now()).expect("the notice");
+        let mut painter = crate::ui::Painter::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        painter.clear = false;
+        // egui sizes a new area in its first frame and draws it from the next.
+        for _ in 0..2 {
+            blit.draw_filtered(
+                &gpu,
+                Some(&frame),
+                &view,
+                w,
+                h,
+                melee_gpu::post::Filters {
+                    screen: melee_gpu::post::Screen::Preset(broken.clone()),
+                    ..melee_gpu::post::Filters::OFF
+                },
+            );
+            draw_notice(&mut painter, &gpu, &line, &view, w, h);
+        }
+        let row = (4 * w).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            out.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            out.size(),
+        );
+        gpu.queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let bytes = buffer.slice(..).get_mapped_range().unwrap();
+        let rgba: Vec<u8> = bytes
+            .chunks(row as usize)
+            .flat_map(|r| &r[..4 * w as usize])
+            .copied()
+            .collect();
+        let file = std::io::BufWriter::new(std::fs::File::create(output).unwrap());
+        let mut encoder = png::Encoder::new(file, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgba)
+            .unwrap();
+        eprintln!("{line}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
