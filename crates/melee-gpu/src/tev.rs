@@ -315,6 +315,9 @@ struct Jobs {
     /// specialized pipelines made on the spot find threads free (on the worker's NVIDIA driver
     /// an uber pipeline holds its thread 2 to 3 s with nothing cached).
     making_uber: usize,
+    /// The lists' jobs wait ([`ListsHeld`]): the renderer's own setup pipelines are being made,
+    /// which the driver makes slowly beside them.
+    held: bool,
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
@@ -326,10 +329,14 @@ impl Jobs {
             return Some(j);
         }
         if self.making_uber < uber_threads()
-            && let Some(j) = self.uber.pop_front().or_else(|| self.later.pop_front())
+            && let Some(j) = (self.uber.pop_front())
+                .or_else(|| (!self.held).then(|| self.later.pop_front()).flatten())
         {
             self.making_uber += 1;
             return Some(j);
+        }
+        if self.held {
+            return None;
         }
         self.warming.pop_front()
     }
@@ -339,6 +346,19 @@ impl Jobs {
 struct Queue {
     jobs: Mutex<Jobs>,
     cond: Condvar,
+}
+
+/// The lists' pipelines held back while it lives ([`Specializer::hold_lists`]); the draws' are
+/// made meanwhile. On the worker's NVIDIA driver, with nothing cached, the transforms' compute
+/// pipelines took 10.9 s beside the lists' (3 s alone), so a first run's first frames from
+/// power-on, past the boot's 7.4 s, waited 3 s for them.
+pub(crate) struct ListsHeld(Arc<Queue>);
+
+impl Drop for ListsHeld {
+    fn drop(&mut self) {
+        self.0.jobs.lock().unwrap().held = false;
+        self.0.cond.notify_all();
+    }
 }
 
 /// The threads that make the pipelines.
@@ -1032,6 +1052,19 @@ impl Specializer {
             .map_or(0, |w| w.queue.jobs.lock().unwrap().making_uber)
     }
 
+    /// Holds the lists' pipelines back until what it returns is dropped ([`ListsHeld`]).
+    pub(crate) fn hold_lists(&mut self) -> ListsHeld {
+        let queue = self.workers().queue.clone();
+        queue.jobs.lock().unwrap().held = true;
+        ListsHeld(queue)
+    }
+
+    /// Whether the lists' pipelines are held back (tests).
+    #[cfg(test)]
+    pub(crate) fn lists_held(&self) -> bool {
+        (self.workers.as_ref()).is_some_and(|w| w.queue.jobs.lock().unwrap().held)
+    }
+
     /// The jobs waiting: specialized pipelines, and uber ones (tests).
     #[cfg(test)]
     pub(crate) fn queued(&self) -> (usize, usize) {
@@ -1217,5 +1250,31 @@ mod tests {
         jobs.making_uber = 0;
         let left = order(&mut jobs, 3);
         assert_eq!(left, [5, 3, 4][cap.min(3)..], "the uber pipelines left");
+    }
+
+    /// While the renderer's transforms are made ([`ListsHeld`]), the lists' pipelines wait and
+    /// the draws' are made.
+    #[test]
+    fn held_lists_wait_and_the_draws_pipelines_go_on() {
+        let mut jobs = Jobs {
+            held: true,
+            ..Jobs::default()
+        };
+        jobs.warming.push_back(job(1, 1));
+        jobs.later.push_back(job(2, UBER));
+        jobs.uber.push_back(job(3, UBER));
+        jobs.needed.push_back(job(4, 4));
+        let mut taken = Vec::new();
+        while let Some(j) = jobs.next() {
+            taken.push(j.key.depth_compare.unwrap());
+            jobs.making_uber = 0;
+        }
+        assert_eq!(taken, [4, 3], "a list's taken while held");
+        jobs.held = false;
+        while let Some(j) = jobs.next() {
+            taken.push(j.key.depth_compare.unwrap());
+            jobs.making_uber = 0;
+        }
+        assert_eq!(taken, [4, 3, 2, 1]);
     }
 }

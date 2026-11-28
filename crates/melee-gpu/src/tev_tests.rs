@@ -616,14 +616,17 @@ fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
+    r.tev.mode = TevMode::Async;
     r.make_ahead();
     assert!(r.making.0.is_some(), "the transforms not made ahead");
+    assert!(r.tev.lists_held(), "the lists not held for the transforms");
     assert!(
         r.making_xfb.0.is_some(),
         "the copy to the XFB's pipelines not made ahead"
     );
     r.gpu_meshes();
     assert!(r.making.0.is_none() && r.gpu_meshes.is_some());
+    assert!(!r.tev.lists_held(), "the lists still held");
     r.xfb_on_gpu = true;
     assert!(r.gpu_xfb.is_none());
     r.prepare_textures(&[]);

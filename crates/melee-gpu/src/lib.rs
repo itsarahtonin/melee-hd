@@ -3280,9 +3280,15 @@ impl Renderer {
             return;
         }
         let (device, checks, cache) = (self.device.clone(), self.checks, self.cache.clone());
+        // The lists' pipelines wait for them: beside those, the driver took them 10.9 s.
+        let held = (self.tev.mode == TevMode::Async).then(|| self.tev.hold_lists());
         self.making.0 = std::thread::Builder::new()
             .name("transforms' pipelines".to_owned())
-            .spawn(move || gpu_mesh::GpuMeshes::new(&device, checks, cache.as_ref()))
+            .spawn(move || {
+                let made = gpu_mesh::GpuMeshes::new(&device, checks, cache.as_ref());
+                drop(held);
+                made
+            })
             .ok();
     }
 
