@@ -4,9 +4,10 @@
 //!
 //! The adapter is Vulkan's, DX12's or Metal's (wgpu's primary backends) when one meets the needs,
 //! else wgpu's GL backend's (WGL on Windows, EGL elsewhere): [`choose`]. `WGPU_BACKEND` names the
-//! backends to take instead (`WGPU_BACKEND=gl` forces GL). Both renderers run on GL as they are,
-//! from desktop GL 4.3 on ([`gl_context`]), drawing on one thread ([`serial`]); docs/player.md's
-//! "The GL fallback" has the survey.
+//! backends to take instead (`WGPU_BACKEND=gl` forces GL). GL needs desktop GL 4.3
+//! ([`gl_context`]), and there the renderers draw on one thread with the uber shader alone and one
+//! sample a pixel, and the player with the exact renderer ([`serial`]); docs/player.md's "The GL
+//! fallback" has the survey and why.
 //!
 //! The device asks for wgpu's default limits, each lowered to the adapter's own where it has less
 //! (a GL driver reports what GL has, and some of that is below wgpu's defaults though more than
