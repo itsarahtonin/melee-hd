@@ -10,12 +10,7 @@ use melee_gx::State;
 use crate::{EFB_HEIGHT, EFB_WIDTH, Renderer};
 
 fn renderer(samples: u32, rect_clears: bool) -> Option<Renderer> {
-    let adapter = crate::testing::adapter()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: wgpu::Features::DUAL_SOURCE_BLENDING,
-        ..Default::default()
-    }))
-    .ok()?;
+    let (device, queue) = crate::testing::device(crate::testing::FeatureSet::Plain)?;
     let mut r = Renderer::with_device_msaa(device, queue, 1, samples);
     r.rect_clears = rect_clears;
     Some(r)

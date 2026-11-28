@@ -7,8 +7,7 @@
 use crate::post::{Filters, Post, Screen};
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let adapter = crate::testing::adapter()?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    crate::testing::device(crate::testing::FeatureSet::Plain)
 }
 
 /// An RGBA8 texture `w` by `h` of `rgba`, as the frames the renderer leaves on the GPU are.
