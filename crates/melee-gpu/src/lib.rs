@@ -1359,16 +1359,16 @@ impl Renderer {
     }
 
     /// The pipelines made so far, by what they're made for, to make again at the next run's
-    /// start ([`Renderer::warm`]): a frame never waits for a pipeline it has needed before.
+    /// start ([`Renderer::warm`]): a frame never waits for a pipeline it has needed before. In
+    /// the order first asked for, so the next run makes first what it's likely to need first.
     pub fn pipeline_keys(&self) -> Vec<[u32; 8]> {
-        let mut keys: Vec<[u32; 8]> = self.tev.uber_keys().map(|k| k.pack()).collect();
-        keys.sort_unstable();
-        keys
+        self.tev.uber_keys().map(|k| k.pack()).collect()
     }
 
     /// Makes the pipelines `keys` name, as [`Renderer::pipeline_keys`] gave them, on the shader
-    /// threads after the specialized ones (at once with `MELEE_TEV=0` or `sync`): a draw whose
-    /// uber pipeline isn't made yet has its specialized one made on the spot instead.
+    /// threads, in their order, before the lists' specialized ones on a third of the threads (at
+    /// once with `MELEE_TEV=0` or `sync`): a draw whose uber pipeline isn't made yet has its
+    /// specialized one made on the spot instead.
     pub fn warm(&mut self, keys: &[[u32; 8]]) {
         for k in keys {
             if let Some(mut key) = PipelineKey::unpack(*k) {
@@ -1478,6 +1478,16 @@ impl Renderer {
     /// device). Set it before [`Renderer::warm_specialized`], which then takes what's there.
     pub fn share_specialized(&mut self, shared: Option<SharedSpecialized>) {
         self.tev.shared = shared;
+    }
+
+    /// Makes this renderer one that draws a scene's first frames ahead of the renderer that
+    /// will show them, for the specialized pipelines it makes, which it shares
+    /// ([`Renderer::share_specialized`]; the other takes them at its draws). It makes no uber
+    /// pipeline (seconds each with a cold driver cache, and a thread held while it's dropped):
+    /// every draw is drawn with its specialized pipeline, made on the spot. What it draws is
+    /// thrown away.
+    pub fn draw_ahead(&mut self) {
+        self.tev.ahead = true;
     }
 
     /// Filters textures seen at an angle with `a` from the next draw on.
@@ -3260,6 +3270,17 @@ impl Renderer {
             .name("transforms' pipelines".to_owned())
             .spawn(move || gpu_mesh::GpuMeshes::new(&device, checks, cache.as_ref()))
             .ok();
+    }
+
+    /// Takes `from`'s transforms' pipelines (a renderer on this device), waiting for them if
+    /// they're still being made ([`Renderer::make_ahead`]), rather than make them again: a
+    /// renderer drawing ahead ([`Renderer::draw_ahead`]) for `from`, whose own are made already
+    /// or being made, which took a cold driver 2.9 s on this PC.
+    pub fn share_transforms(&mut self, from: &mut Renderer) {
+        if self.gpu_meshes.is_none() && self.making.0.is_none() {
+            let device = self.device.clone();
+            self.gpu_meshes = Some(from.gpu_meshes().alongside(&device));
+        }
     }
 
     /// Takes the transforms made ahead, waiting for them if they're still being made.
