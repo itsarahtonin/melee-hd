@@ -8,11 +8,8 @@ melee-hd rewrites Melee in idiomatic Rust with a simulation whose gameplay, and 
 
 - Never commit disc images, extracted assets, captures, replays, or cards. Keep them under ignored `local/` or outside the checkout. The one exception is the benchmark matches' replays in `data/bench`, inputs the CPU AI played in ssbm-rs.
 - Never commit personal paths or names (home folders, OneDrive, agents' scratch folders), build output (`dist/`, `target/`) or files over 5 MiB. The [git hooks](#git-hooks) refuse them.
-- Choose a base deliberately and use a dedicated branch or worktree. Preserve work in a local commit before handing it back.
-- Local implementation authorization does not authorize pushes, PRs, publication, settings, or history rewrites. Obtain explicit scoped authorization for those actions.
-- Do not add assistant authorship or co-author trailers.
-- Use conventional type-prefixed branches and concrete commit subjects with a capitalized first word. Include a short body.
-- Match nearby conventions, keep new code comments concise, and do not hard-wrap Markdown prose.
+- Use conventional type-prefixed branches and commit subjects (`type: Capitalized concrete change` plus a brief body), with no assistant co-author trailers.
+- Match nearby code conventions and keep Markdown prose unwrapped (one source line per paragraph or bullet).
 
 ## Reference material
 
