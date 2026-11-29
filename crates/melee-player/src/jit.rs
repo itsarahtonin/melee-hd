@@ -370,12 +370,15 @@ impl Lead {
     /// Whether starting just before a refresh (input to refresh: this lead) beats starting at
     /// the due time and waiting for the next refresh (on average the median cost and half a
     /// refresh), with half a millisecond of hysteresis either way from `aligned`, the choice
-    /// now. Until the costs are measured, it's taken to.
+    /// now. What measured misses added counts on both sides: a frame started at its due time
+    /// has to be ready as early before its refresh as an aligned one (on the worker, 2026-11-28,
+    /// counting it on one side alone moved a quarter of Extrapolate's frames to the cadence).
+    /// Until the costs are measured, it's taken to.
     pub fn pays(&self, period: Duration, aligned: bool) -> bool {
         let Some(median) = self.median() else {
             return true;
         };
-        let waiting = median + period / 2;
+        let waiting = median + period / 2 + self.screen;
         let hysteresis = Duration::from_micros(500);
         if aligned {
             self.get() < waiting + hysteresis
@@ -1136,6 +1139,27 @@ mod tests {
         // 120 Hz: 10 against 10.17, within the hysteresis: it keeps the choice it has.
         assert!(l.pays(ms(1000.0 / 120.0), true));
         assert!(!l.pays(ms(1000.0 / 120.0), false));
+    }
+
+    /// What measured misses add to the lead counts against waiting for a refresh too: a frame
+    /// started at its due time needs it as much. At 60 Hz, costs of 4 to 11 ms (lead 11 + 1 ms,
+    /// against 4 ms and half a refresh, within the hysteresis) keep the choice they have with
+    /// 2 ms added as without.
+    #[test]
+    fn measured_misses_count_on_both_sides_of_aligning() {
+        let mut l = Lead::new(ms(1.0), ms(8.0));
+        for i in 0..100 {
+            l.add(ms(if i % 10 == 0 { 11.0 } else { 4.0 }));
+        }
+        let sixty = ms(1000.0 / 60.0);
+        assert!(l.pays(sixty, true) && !l.pays(sixty, false));
+        for _ in 0..4 {
+            for i in 0..WIDEN_EVERY {
+                l.shown(i < 3);
+            }
+        }
+        assert_eq!(l.screen(), ms(2.0));
+        assert!(l.pays(sixty, true) && !l.pays(sixty, false));
     }
 
     #[test]
