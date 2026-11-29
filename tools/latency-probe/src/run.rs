@@ -474,6 +474,10 @@ fn spawn_presentmon(exe: &Path, pid: u32, out: &Path) -> Result<Child, String> {
             "--stop_existing_session",
             "--session_name",
             "latency_probe",
+            // A window's copied presents wait on the compositor and overflowed the default
+            // 2,048 (PresentMon said so), losing 317 of 800 events' frames.
+            "--set_circular_buffer_size",
+            "8192",
         ])
         .stdin(Stdio::null())
         .stdout(log)
