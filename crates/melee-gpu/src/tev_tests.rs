@@ -1060,7 +1060,8 @@ fn plain_mesh_state(rng: &mut crate::mesh_tests::Rng) -> State {
 /// No frame waits for the fast renderer's transforms made ahead (`Renderer::make_ahead`; on the
 /// worker with nothing cached they took 2.4 to 8 s, and a command-line power-on's frame froze
 /// for them): until they're made, a frame's meshes are built on the CPU as the exact renderer
-/// builds them, from the draw on the game's thread and from the render thread's alike; the frame
+/// builds them, from the draw on the game's thread and from the render thread's alike (a mesh's
+/// and a list's built on a transform thread); the frame
 /// draws as the exact renderer's does, with the pipelines a frame with the transforms asks for
 /// (those the lists hold: asking for others, a cold first run made them at their draws). Here
 /// the transforms are held back up to 6 s (a stand-in). The first frame settled after they're
@@ -1110,13 +1111,22 @@ fn a_frame_never_waits_for_the_transforms() {
         let m = std::sync::Arc::new(m);
         drawn += 1;
         let t = std::time::Instant::now();
-        if i % 2 == 0 {
-            r.draw_mesh(&s, &m, &mem);
-        } else {
-            // As the render thread draws it, from the normals the draws before left.
-            let normals = r.scratch.normals;
-            m.leave_normals(&mut r.scratch.normals);
-            r.draw_gpu_mesh(&s, &m, &normals, &mem);
+        match i % 3 {
+            0 => r.draw_mesh(&s, &m, &mem),
+            1 => {
+                // As the render thread draws it, from the normals the draws before left.
+                let normals = r.scratch.normals;
+                m.leave_normals(&mut r.scratch.normals);
+                r.draw_gpu_mesh(&s, &m, &normals, &mem);
+            }
+            _ => {
+                // Built on a transform thread, as a list the renderer holds no mesh for.
+                let (mut built, mut scratch) = (crate::Built::default(), crate::Scratch::default());
+                scratch.normals = r.scratch.normals;
+                let d = crate::mesh::build(&s, &m, &mut scratch, &mut built);
+                m.leave_normals(&mut r.scratch.normals);
+                r.draw_built(&s, 0x90, &built, d.as_ref(), &mem);
+            }
         }
         took += t.elapsed();
         exact.draw_mesh(&s, &m, &mem);
