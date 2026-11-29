@@ -275,11 +275,11 @@ texts! {
 
     // Disc and Language.
     ChangeDisc = "Change disc\u{2026}";
-    /// The Language setting (task 25, proposed 2026-11-29): Automatic, the system's language
+    /// The Language setting (task 25; its help line Sarah's of 2026-11-29): Automatic, the system's language
     /// when there's a table for it (English otherwise), and each language by its own name.
     Language = "Language";
     LanguageAutomatic = "Automatic ({language})";
-    LanguageHelp = "Automatic follows the system's language. Melee's own text is the disc's, in its language.";
+    LanguageHelp = "Automatic uses your system's language. Melee's own menus stay in your disc's language.";
     /// Updates (milestone 7's task 15 and design call 11): the setting, its line, a newer
     /// release's notice and its link.
     UpdateCheck = "Check for updates";
@@ -575,6 +575,8 @@ texts! {
     /// "M:SS (frame N)": the time since the replay's first frame, and Slippi's frame number.
     ViewerTime = "{time} (frame {frame})";
     ViewerSeeking = "Seeking to {time}\u{2026}";
+    /// A seek that takes long enough for its meter, with how far it has come.
+    ViewerSeekingPercent = "Seeking to {time}\u{2026} {percent}%";
     ViewerRewinding = "Rewinding";
     ViewerPaused = "Paused";
     ViewerSpeed = "Speed: {speed}";

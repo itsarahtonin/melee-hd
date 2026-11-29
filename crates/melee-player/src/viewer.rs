@@ -3,21 +3,21 @@
 //! speed, on keys, a controller and the settings panel's Recordings tab, for a replay's match
 //! (`--replay`, or Play in the Recordings tab).
 //!
-//! **What a seek restores.** The replay's session keeps a keyframe every [`KEYFRAME_TICKS`] ticks
-//! as it plays (and as a seek runs past one): the match's state (a clone, the predictor's
-//! `restore_from`) and the mixer's (`melee_audio::Mixer`, a clone whose ARAM pages it shares). A
-//! seek restores the nearest keyframe at least [`WARM_FRAMES`] before the target (or goes on
-//! from where the session is, when that's nearer), runs the ticks up to the warm-up with the
-//! state-only display pass (`Display::state_only`), and the last [`WARM_FRAMES`] ticks with the
-//! full pass, their frames drawn by the frame builder and renderer the player has and not shown,
-//! the last of them shown. The mixer mixes every tick a seek runs, so the mix after a seek is
-//! the straight run's from its first sample; what plays fades in ([`crate::sound::FADE`]). The
-//! frame builder and renderer carry from frame to frame only what the stage copied from the
-//! frames before: Pokémon Stadium's big screen shows textures copied from the frame, each until
-//! its next copy, and the feed's frame shows the copy before. Elsewhere a fresh pair draws the
-//! straight run's frame at once; there a seek runs every tick's full pass and draws each tick
-//! that copies ([`copies_frames`]), and drawing the last [`WARM_FRAMES`] (a fresh pair's frames
-//! there differ for up to 8) leaves the screens holding the straight run's pictures.
+//! **What a seek restores.** The replay's keyframes, every [`KEYFRAME_TICKS`] ticks, are built
+//! ahead on a thread of their own as the replay opens ([`Ahead`]), and kept as it plays (and as a
+//! seek runs past one): the match's state (a clone, the predictor's `restore_from`) and the
+//! mixer's (`melee_audio::Mixer`, a clone whose ARAM pages it shares). A seek draws stretches of
+//! ticks unshown ([`Plan`]): the last [`WARM_FRAMES`] before its target, and on Pokémon Stadium
+//! those its screens' copies need ([`Screens`]). It restores the latest keyframe before its first
+//! stretch (or goes on from where the session is, when that's nearer), runs the ticks before each
+//! stretch with the state-only display pass (`Display::state_only`), from a nearer keyframe when
+//! there is one, and each stretch's with the full pass, their frames drawn by the frame builder
+//! and renderer the player has and not shown, the target's shown. The mixer mixes every tick a
+//! seek runs, so the mix after a seek is the straight run's from its first sample; what plays
+//! fades in ([`crate::sound::FADE`]). Elsewhere a fresh frame builder and renderer draw the
+//! straight run's frame at once; on Pokémon Stadium the renderer carries the stage's copies of
+//! the frame, and a seek has it forget them ([`Viewer::take_forget`]) before drawing what the
+//! straight run's screens hold.
 //!
 //! **Rewinding** steps back a tick at a time at the speed's pace: within a keyframe's stretch, a
 //! state every [`REWIND_EVERY`] ticks is kept once ([`Rewind`]), each step restores the nearest
@@ -47,10 +47,16 @@ use melee_sim::input::pad::{
 use crate::Session;
 use crate::power::Run;
 
-/// Ticks between keyframes.
-pub const KEYFRAME_TICKS: u64 = 300;
-/// The most keyframes kept: past it every other one goes and they're twice as far apart.
-pub const MAX_KEYFRAMES: usize = 96;
+mod screens;
+pub use screens::Screens;
+
+/// Ticks between keyframes: a seek runs at most this many with the state-only pass before each
+/// stretch it draws.
+pub const KEYFRAME_TICKS: u64 = 150;
+/// The most keyframes kept (about 1.9 MB each with their mixers' own ARAM pages, so about
+/// 240 MB): past it every other one goes and they're twice as far apart (a replay longer than
+/// 5:20 keeps them 300 ticks apart, one longer than 10:40 600).
+pub const MAX_KEYFRAMES: usize = 128;
 /// The ticks before a seek's target drawn without being shown ([`Viewer::begin_seek`]).
 pub const WARM_FRAMES: u64 = 10;
 /// Ticks between the states a rewind keeps ([`Rewind`]).
@@ -237,6 +243,193 @@ impl Keyframes {
     }
 }
 
+/// The interval between keyframes for a replay `end` ticks long: [`KEYFRAME_TICKS`], doubled
+/// until its keyframes from the first tick to the end are at most [`MAX_KEYFRAMES`] (the
+/// thinning rule's interval at the replay's end, so keyframes built ahead never thin).
+pub fn interval(end: u64) -> u64 {
+    let mut every = KEYFRAME_TICKS;
+    while end / every + 1 > MAX_KEYFRAMES as u64 {
+        every *= 2;
+    }
+    every
+}
+
+/// A replay's keyframes built ahead (docs/player.md, "Replay viewer controls"): a replay's
+/// inputs are all known as it opens, so a thread of its own, at the lowest priority, plays the
+/// replay's match on a copy of its own (the match, the mixer and the mix log as they were before
+/// the first tick, as a keyframe holds them) with the state-only display pass, mixing every tick
+/// quietly, and hands on a [`Keyframe`] at every interval, until the replay's end. The viewer
+/// takes them as they come ([`Viewer::take_ahead`]), so a seek starts at most a keyframe's
+/// stretch from its target once the thread has passed it. Nothing is shared but the archives
+/// (read only) and ARAM's pages (copied on write): the shown run doesn't wait for it.
+pub struct Ahead {
+    made: std::sync::mpsc::Receiver<Made>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The ticks the thread has run, and whether it's done.
+    reached: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When it started and, once done, how long it took (for the log).
+    started: Instant,
+    done: Option<Duration>,
+}
+
+impl Ahead {
+    /// Starts building keyframes every `every` ticks up to `end` from the session `s` as it
+    /// stands before its first tick. None for a session that isn't a replay's match.
+    pub fn start(s: &Session, every: u64, end: u64) -> Option<Ahead> {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let replay = s.replay.clone()?;
+        let Run::Match(_) = &s.run else { return None };
+        let mut run = s.run.clone();
+        run.game_mut().audio.mix = s.game().audio.mix.clone();
+        let mixer = s.sound.as_ref().map(crate::sound::Sound::keep);
+        let fp = s.fp;
+        let (tx, made) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let reached = std::sync::Arc::new(AtomicU64::new(0));
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let (stop2, reached2, finished2) = (stop.clone(), reached.clone(), finished.clone());
+        std::thread::Builder::new()
+            .name("replay keyframes".into())
+            .stack_size(crate::GAME_STACK)
+            .spawn(move || {
+                lowest_priority();
+                build(run, mixer, &replay, fp, every, end, &tx, &stop2, &reached2);
+                melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
+                finished2.store(true, std::sync::atomic::Ordering::Release);
+            })
+            .ok()?;
+        Some(Ahead {
+            made,
+            stop,
+            reached,
+            finished,
+            started: Instant::now(),
+            done: None,
+        })
+    }
+
+    /// The ticks the thread has run so far.
+    pub fn reached(&self) -> u64 {
+        self.reached.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the thread is done: every keyframe it makes is made (sent, if not yet taken).
+    pub fn finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for Ahead {
+    /// The thread stops at its next tick (it isn't waited for: at the lowest priority it may
+    /// not run for a while).
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What [`Ahead`]'s thread hands on.
+enum Made {
+    Keyframe(Box<Keyframe>),
+    /// On Pokémon Stadium, what the ticks from this one on did with its screens
+    /// ([`screens::tick_of`]).
+    Screens(u64, Vec<u8>),
+}
+
+/// [`Ahead`]'s thread: plays `run` with `replay`'s inputs, mixing with `mixer`, a keyframe sent
+/// every `every` ticks, until `end`, the match's end, `stop` or the viewer gone. On Pokémon
+/// Stadium each tick runs the full display pass, whose draws say what it did with the screens;
+/// elsewhere the state-only one.
+#[allow(clippy::too_many_arguments)]
+fn build(
+    mut run: Run,
+    mut mixer: Option<melee_audio::Mixer>,
+    replay: &melee_slippi::Replay,
+    fp: melee_sim::gekko_fp::FpMode,
+    every: u64,
+    end: u64,
+    tx: &std::sync::mpsc::Sender<Made>,
+    stop: &std::sync::atomic::AtomicBool,
+    reached: &std::sync::atomic::AtomicU64,
+) {
+    use std::sync::atomic::Ordering;
+    melee_sim::gekko_fp::set_fp_mode(fp);
+    let mut samples = Vec::new();
+    let mut tick = 0;
+    // Whether the stage copies frames (known after the first tick, which runs the full pass).
+    let mut stadium = false;
+    // The screens' ticks not sent yet, the last this tick's.
+    let mut batch: Vec<u8> = Vec::new();
+    while tick < end && !stop.load(Ordering::Relaxed) {
+        let Run::Match(m) = &mut run else { return };
+        m.game.objs.display.state_only = tick > 0 && !stadium;
+        let f = m.step_replay(&mut melee_slippi::Device(replay));
+        m.game.objs.display.state_only = false;
+        stadium |= copies_frames(&m.game);
+        if stadium {
+            batch.push(screens::tick_of(&m.game, &f.draws));
+        }
+        let ended = f.ended;
+        m.recycle(f);
+        if let Some(mixer) = &mut mixer {
+            crate::sound::mix_with(mixer, &mut m.game.audio, &m.data, &mut samples);
+            samples.clear();
+        }
+        tick += 1;
+        reached.store(tick, Ordering::Relaxed);
+        let keyframe = tick.is_multiple_of(every);
+        if !batch.is_empty() && (ended || keyframe || batch.len() >= 60) {
+            let from = tick + 1 - batch.len() as u64;
+            if tx
+                .send(Made::Screens(from, std::mem::take(&mut batch)))
+                .is_err()
+            {
+                return;
+            }
+        }
+        if ended {
+            return;
+        }
+        if keyframe {
+            let k = Keyframe {
+                tick,
+                run: run.clone(),
+                mixer: mixer.clone(),
+                log: run.game().audio.mix.clone(),
+            };
+            if tx.send(Made::Keyframe(Box::new(k))).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The calling thread runs at the lowest priority there is: only when nothing else wants the
+/// processor.
+fn lowest_priority() {
+    #[cfg(windows)]
+    // SAFETY: the current thread's pseudo handle, always valid.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+    }
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    // SAFETY: a plain system call; on Linux `who` 0 names the calling thread alone.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: a plain system call on the calling thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
+    }
+}
+
 /// A rewind's states: after `from` ticks and every [`REWIND_EVERY`] after, up to where the
 /// rewind started.
 struct Rewind {
@@ -244,15 +437,33 @@ struct Rewind {
     states: Vec<Run>,
 }
 
-/// A seek under way: the session is at `at` ticks, going to `target`, drawing the ticks from
-/// `warm` on.
+/// A seek under way: the session is at `at` ticks, going to `target` ([`Viewer::seek_step`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Seek {
     pub target: u64,
     pub at: u64,
-    warm: u64,
-    /// When it started, for the log.
+    /// Where it started from (a keyframe's tick, or where the replay was), for its meter.
+    pub from: u64,
+    /// When it started, for the log and the meter.
     pub started: Instant,
+}
+
+impl Seek {
+    /// How far it's got, 0 to 1.
+    pub fn done(&self) -> f32 {
+        let all = self.target.saturating_sub(self.from).max(1);
+        (self.at.saturating_sub(self.from) as f32 / all as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// What a seek draws: stretches of ticks, in order and apart, the last ending at the target;
+/// none while the ticks it needs aren't known yet (Pokémon Stadium's screens, [`Screens`]),
+/// which it runs first.
+struct Plan {
+    stretches: Option<Vec<(u64, u64)>>,
+    /// The stretches from the screens' ticks ([`Screens::plan`]): each stretch's start has the
+    /// renderer forget the copies the straight run no longer holds.
+    modeled: bool,
 }
 
 /// What a seek's tick did.
@@ -270,12 +481,27 @@ pub enum Step {
 /// The replay viewer's state beside the replay's session.
 pub struct Viewer {
     pub keyframes: Keyframes,
+    /// The keyframes built ahead ([`Viewer::build_ahead`]).
+    ahead: Option<Ahead>,
     pub paused: bool,
     pub speed: Speed,
     /// Rewinding (held), and when its next step is due.
     pub rewinding: Option<Instant>,
     rewind: Option<Rewind>,
     pub seek: Option<Seek>,
+    /// The last seek as it finished (its ticks run), once over.
+    pub sought: Option<Seek>,
+    plan: Plan,
+    /// The ticks' doings with Pokémon Stadium's screens, as known so far, and whether the
+    /// stage has them.
+    screens: Screens,
+    stadium: bool,
+    /// The screens whose copies the renderer forgets before it draws the next frame
+    /// ([`Viewer::take_forget`]), as a mask.
+    forget: u8,
+    /// A rewind ran: its frames skip the warm-up, so what the renderer holds isn't the straight
+    /// run's until a seek makes it so.
+    rewound: bool,
     /// The replay reached its end and stays on its last frame, paused ([`Viewer::finish`]).
     pub finished: bool,
     /// How the replay is left, for the bar at its end ([`LEAVE_PANEL`], [`LEAVE_QUITS`]).
@@ -310,15 +536,23 @@ impl Viewer {
         let r = s.replay.as_ref()?;
         let first = *r.frames.keys().next()?;
         let last = *r.frames.keys().next_back()?;
-        let mut keyframes = Keyframes::new(KEYFRAME_TICKS, MAX_KEYFRAMES);
-        keyframes.keep(0, s);
-        Some(Viewer {
-            keyframes,
+        let mut v = Viewer {
+            keyframes: Keyframes::new(KEYFRAME_TICKS, MAX_KEYFRAMES),
+            ahead: None,
             paused: false,
             speed: Speed::Normal,
             rewinding: None,
             rewind: None,
             seek: None,
+            sought: None,
+            plan: Plan {
+                stretches: None,
+                modeled: false,
+            },
+            screens: Screens::default(),
+            stadium: false,
+            forget: 0,
+            rewound: false,
             first,
             last,
             offset: 1 - i64::from(first),
@@ -326,7 +560,49 @@ impl Viewer {
             shown_until: None,
             finished: false,
             leave: LEAVE_QUITS,
-        })
+        };
+        // The interval the thinning would come to at the replay's end, from the start.
+        v.keyframes = Keyframes::new(interval(v.end()), MAX_KEYFRAMES);
+        v.keyframes.keep(0, s);
+        Some(v)
+    }
+
+    /// Builds the replay's keyframes ahead on a thread of its own ([`Ahead`]), from `s` as it
+    /// stands before its first tick.
+    pub fn build_ahead(&mut self, s: &Session) {
+        let every = self.keyframes.every();
+        // A keyframe past the estimated end too, should the replay read on further.
+        self.ahead = Ahead::start(s, every, self.end() + every);
+    }
+
+    /// Takes the keyframes built ahead so far.
+    pub fn take_ahead(&mut self) {
+        let Some(a) = &mut self.ahead else { return };
+        while let Ok(m) = a.made.try_recv() {
+            match m {
+                Made::Keyframe(k) => {
+                    if self.keyframes.wants(k.tick) {
+                        self.keyframes.insert(*k);
+                    }
+                }
+                Made::Screens(from, ticks) => {
+                    self.stadium = true;
+                    for (t, b) in (from..).zip(ticks) {
+                        self.screens.record(t, b);
+                    }
+                }
+            }
+        }
+        if a.done.is_none() && a.finished() {
+            a.done = Some(a.started.elapsed());
+        }
+    }
+
+    /// The keyframes built ahead, when they are: the ticks the thread has run, and whether
+    /// it's done.
+    #[cfg(test)]
+    pub fn ahead(&self) -> Option<(u64, bool)> {
+        self.ahead.as_ref().map(|a| (a.reached(), a.finished()))
     }
 
     /// Where the replay is after `tick` ticks.
@@ -346,9 +622,15 @@ impl Viewer {
         (i64::from(self.last) + 1 + self.offset).max(1) as u64
     }
 
-    /// After a tick that left the session at `tick` ticks: a keyframe kept when one is due, and
-    /// the frame it read.
-    pub fn ticked(&mut self, s: &Session, tick: u64) {
+    /// After a tick that left the session at `tick` ticks: a keyframe kept when one is due, the
+    /// frame it read, and on Pokémon Stadium what it did with the screens, from `draws`, its full
+    /// display pass's (none after the state-only pass).
+    pub fn ticked(&mut self, s: &Session, tick: u64, draws: Option<&[Draw]>) {
+        self.take_ahead();
+        self.stadium |= copies_frames(s.game());
+        if let (true, Some(d)) = (self.stadium, draws) {
+            self.screens.record(tick, screens::tick_of(s.game(), d));
+        }
         self.read_frame(s, tick);
         if self.keyframes.wants(tick) && self.rewinding.is_none() {
             self.keyframes.keep(tick, s);
@@ -367,8 +649,15 @@ impl Viewer {
     /// What the keyframes came to, for the log as the replay ends.
     pub fn summary(&self) -> String {
         let k = &self.keyframes;
+        let ahead = match &self.ahead {
+            Some(a) => match a.done {
+                Some(d) => format!(", built ahead in {:.1} s", d.as_secs_f64()),
+                None => format!(", built ahead to tick {}", a.reached()),
+            },
+            None => String::new(),
+        };
         format!(
-            "the replay viewer kept {} keyframes, every {} ticks, about {} MB",
+            "the replay viewer kept {} keyframes, every {} ticks, about {} MB{ahead}",
             k.len(),
             k.every(),
             k.bytes(STATE_BYTES) >> 20
@@ -410,28 +699,56 @@ impl Viewer {
     }
 
     /// Starts a seek of the session at `now` ticks to `target` (kept between the first tick and
-    /// the replay's end): from the latest keyframe at least [`WARM_FRAMES`] before it, restored,
-    /// or from where the session is if it's no further. The sound goes quiet while it runs.
-    /// Rewinding stops.
+    /// the replay's end), its stretches to draw planned ([`Plan`]): from the latest keyframe
+    /// before the first, restored, or from where the session is when that's no further and
+    /// nothing before it is drawn again (a seek on a few ticks draws them all). The sound goes
+    /// quiet while it runs. Rewinding stops.
     pub fn begin_seek(&mut self, s: &mut Session, now: u64, target: u64) {
         let target = target.clamp(1, self.end().max(1));
+        self.take_ahead();
         self.rewind = None;
         self.finished = false;
-        let k = self
-            .keyframes
-            .at_or_before(target.saturating_sub(WARM_FRAMES))
-            .or_else(|| self.keyframes.at_or_before(target - 1));
-        // After a rewind (its mix log off) the mixer is behind: a keyframe restores it.
-        let rewound = s.sound.is_some() && s.game().audio.mix.is_none();
-        let from_now = target > now && !rewound && k.is_none_or(|k| k.tick <= now);
+        // After a rewind (its mix log off) the mixer is behind and the frames skipped the
+        // warm-up: a keyframe restores them.
+        let rewound = std::mem::take(&mut self.rewound)
+            || (s.sound.is_some() && s.game().audio.mix.is_none());
+        let near = target > now && target - now <= WARM_FRAMES && !rewound;
+        self.plan = if near {
+            // The frames up to now are the straight run's: drawing on keeps them so.
+            Plan {
+                stretches: Some(vec![(now + 1, target)]),
+                modeled: false,
+            }
+        } else if self.stadium {
+            Plan {
+                stretches: (self.screens.known() >= target).then(|| self.screens.plan(target)),
+                modeled: true,
+            }
+        } else {
+            Plan {
+                stretches: Some(vec![(
+                    target.saturating_sub(WARM_FRAMES - 1).max(1),
+                    target,
+                )]),
+                modeled: false,
+            }
+        };
+        // The tick the seek's first drawn frame is, or (its ticks not known) the ticks known.
+        let first = match &self.plan.stretches {
+            Some(p) => p[0].0,
+            None => self.screens.known() + 1,
+        };
+        let k = self.keyframes.at_or_before(first - 1);
+        let from_now = target > now && !rewound && now < first && k.is_none_or(|k| k.tick <= now);
         let at = if from_now {
             now
         } else {
             let k = k.expect("the start's keyframe");
-            restore(s, &k.run);
-            if let (Some(snd), Some(m)) = (&mut s.sound, &k.mixer) {
-                snd.restore(m);
-                s.game_mut().audio.mix.clone_from(&k.log);
+            restore_keyframe(s, k);
+            // What the frames before the seek left of the screens goes (perhaps copies from past
+            // the target): the stretches draw what the straight run holds.
+            if self.plan.modeled {
+                self.forget = screens::ALL;
             }
             k.tick
         };
@@ -441,41 +758,113 @@ impl Viewer {
         self.seek = Some(Seek {
             target,
             at,
-            warm: target.saturating_sub(WARM_FRAMES - 1).max(at + 1),
+            from: at,
             started: Instant::now(),
         });
     }
 
-    /// Runs the seek's next tick; keyframes are kept on the way. After [`Step::Done`] or
-    /// [`Step::Ended`] the seek is over ([`Viewer::seek`] none).
+    /// The screens whose copies the renderer forgets before drawing a seek's next frame
+    /// (melee-render's `Gpu::forget_images`), taken.
+    pub fn take_forget(&mut self) -> Vec<melee_render::mem::Dynamic> {
+        let m = std::mem::take(&mut self.forget);
+        (0..3)
+            .filter(|i| m & 1 << i != 0)
+            .map(melee_render::mem::Dynamic::Screen)
+            .collect()
+    }
+
+    /// Runs the seek's next tick; keyframes are kept on the way. Before its stretch to draw, the
+    /// ticks run with the state-only pass, from the nearest keyframe before it when that's
+    /// nearer (one built ahead since the seek started, say); a stretch's ticks run the full pass,
+    /// their frames drawn unshown ([`Step::Warm`]), the target's shown. While the ticks it needs
+    /// aren't known (Pokémon Stadium's screens past those known) it runs on with the full pass,
+    /// learning them, then goes back to its first stretch. After [`Step::Done`] or [`Step::Ended`]
+    /// the seek is over ([`Viewer::seek`] none).
     pub fn seek_step(&mut self, s: &mut Session) -> Step {
         let Some(mut seek) = self.seek.take() else {
             panic!("no seek under way");
         };
-        let warm = seek.at + 1 >= seek.warm;
-        // Where the stage copies frames into its textures, every tick builds its draws, and one
-        // that copies is drawn ([`copies_frames`]).
-        let copies = copies_frames(s.game());
-        s.game_mut().objs.display.state_only = !warm && !copies;
-        let none = [PadStatus::default(); 4];
-        let f = s.tick(none);
-        s.game_mut().objs.display.state_only = false;
-        seek.at += 1;
-        self.ticked(s, seek.at);
+        if self.plan.stretches.is_none() {
+            self.take_ahead();
+            if self.screens.known() >= seek.target {
+                let p = self.screens.plan(seek.target);
+                // Back to the first stretch's keyframe, the screens as the straight run's.
+                if p[0].0 <= seek.at {
+                    let k = self
+                        .keyframes
+                        .at_or_before(p[0].0 - 1)
+                        .expect("the start's keyframe");
+                    restore_keyframe(s, k);
+                    seek.at = k.tick;
+                    self.forget = screens::ALL;
+                }
+                self.plan.stretches = Some(p);
+            }
+        }
+        let draw = match &self.plan.stretches {
+            None => {
+                // Learning the screens' ticks: the full pass, nothing drawn.
+                let f = self.seek_tick(s, &mut seek, true);
+                return self.after_quiet(s, seek, f);
+            }
+            Some(p) => {
+                let next = seek.at + 1;
+                let &(lo, _) = p
+                    .iter()
+                    .find(|&&(_, hi)| hi >= next)
+                    .expect("a stretch to the target");
+                if next < lo {
+                    // A keyframe nearer the stretch, restored.
+                    if let Some(k) = self.keyframes.at_or_before(lo - 1)
+                        && k.tick > seek.at + 1
+                    {
+                        restore_keyframe(s, k);
+                        seek.at = k.tick;
+                    }
+                }
+                let next = seek.at + 1;
+                if next == lo && self.plan.modeled {
+                    self.forget |= self.screens.dead(lo);
+                }
+                next >= lo
+            }
+        };
+        let f = self.seek_tick(s, &mut seek, draw);
         if s.ended {
+            self.sought = Some(seek);
             return Step::Ended(f);
         }
-        let copied = || f.draws.iter().any(|d| matches!(d, Draw::ScreenCopy { .. }));
-        if !warm && !(copies && copied()) {
-            s.recycle(f);
-            self.seek = Some(seek);
-            return Step::Quiet;
+        if !draw {
+            return self.after_quiet(s, seek, f);
         }
         if seek.at >= seek.target {
+            self.sought = Some(seek);
             return Step::Done(f);
         }
         self.seek = Some(seek);
         Step::Warm(f)
+    }
+
+    /// A seek's tick, with the full display pass or the state-only one.
+    fn seek_tick(&mut self, s: &mut Session, seek: &mut Seek, full: bool) -> Frame {
+        s.game_mut().objs.display.state_only = !full;
+        let none = [PadStatus::default(); 4];
+        let f = s.tick(none);
+        s.game_mut().objs.display.state_only = false;
+        seek.at += 1;
+        self.ticked(s, seek.at, full.then_some(&f.draws[..]));
+        f
+    }
+
+    /// After a seek's tick that drew nothing: on, or the match's end.
+    fn after_quiet(&mut self, s: &mut Session, seek: Seek, f: Frame) -> Step {
+        if s.ended {
+            self.sought = Some(seek);
+            return Step::Ended(f);
+        }
+        s.recycle(f);
+        self.seek = Some(seek);
+        Step::Quiet
     }
 
     /// One step back from `now` ticks while rewinding: the session at `now - 1`, run from the
@@ -484,6 +873,7 @@ impl Viewer {
     pub fn rewind_step(&mut self, s: &mut Session, now: u64) -> Option<Frame> {
         let target = now.checked_sub(1).filter(|&t| t >= 1)?;
         self.finished = false;
+        self.rewound = true;
         if let Some(snd) = &mut s.sound {
             snd.quiet = true;
         }
@@ -527,9 +917,17 @@ impl Viewer {
     /// The bar's text for the replay at `tick` ticks.
     pub fn bar_text(&self, tick: u64) -> BarText {
         let p = self.position(tick);
+        let meter = self
+            .seek
+            .filter(|s| s.started.elapsed() >= METER_AFTER)
+            .map(|s| s.done());
         let status = if let Some(s) = self.seek {
             let time = time_text(&self.position(s.target).at_tick(s.target));
-            crate::text::Text::ViewerSeeking.with(&[("time", &time)])
+            match meter {
+                Some(m) => crate::text::Text::ViewerSeekingPercent
+                    .with(&[("time", &time), ("percent", &format!("{:.0}", m * 100.0))]),
+                None => crate::text::Text::ViewerSeeking.with(&[("time", &time)]),
+            }
         } else if self.rewinding.is_some() {
             crate::text::Text::ViewerRewinding.get().to_owned()
         } else if self.finished {
@@ -545,6 +943,7 @@ impl Viewer {
             status,
             time: format!("{} / {}", time_text(&p), clock(p.last + 1 - p.first)),
             progress: tick as f32 / p.end.max(1) as f32,
+            meter,
         }
     }
 }
@@ -565,11 +964,19 @@ impl Position {
 
 /// Whether the stage copies frames into textures it shows later: Pokémon Stadium's big screen
 /// (`game::gr::pokemon_stadium`'s three screens, each copied when it's asked to be and shown
-/// until the next copy, a zoomed view perhaps for seconds). A copy is drawn from the frame, which
-/// shows the copy before it on the big screen, so a seek draws every tick that copies, not only
-/// the last few: the screens then hold what they held in the straight run.
+/// until the next copy, a frozen picture perhaps for ten seconds). A seek there draws the frames
+/// the screens' copies at its target need ([`Screens`]).
 pub fn copies_frames(game: &melee_sim::game::state::Game) -> bool {
     (0..3).any(|i| game.gr.stadium_screen(i).is_some())
+}
+
+/// Restores the session from a keyframe: its match, and its mixer and mix log when it has sound.
+fn restore_keyframe(s: &mut Session, k: &Keyframe) {
+    restore(s, &k.run);
+    if let (Some(snd), Some(m)) = (&mut s.sound, &k.mixer) {
+        snd.restore(m);
+        s.game_mut().audio.mix.clone_from(&k.log);
+    }
 }
 
 /// Restores the session's match from a state kept earlier: it plays on from there as it did.
@@ -756,7 +1163,12 @@ pub struct BarText {
     pub time: String,
     /// How far through the replay, 0 to 1.
     pub progress: f32,
+    /// How far a seek has got, 0 to 1, once it's taken [`METER_AFTER`].
+    pub meter: Option<f32>,
 }
+
+/// A seek still running after this shows a meter of how far it's got.
+pub const METER_AFTER: Duration = Duration::from_secs(1);
 
 /// The bar over a frame `w` by `h`: what plays, a line of how far, the time and the frame, and
 /// the keys' and the controller's help.
@@ -804,6 +1216,16 @@ pub fn bar(
                         let mut done = rect;
                         done.set_width(rect.width() * text.progress.clamp(0.0, 1.0));
                         p.rect_filled(done, 3.0, egui::Color32::from_rgb(90, 160, 255));
+                        if let Some(m) = text.meter {
+                            // A long seek's meter, under the line of how far through.
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(rect, 3.0, egui::Color32::from_gray(70));
+                            let mut done = rect;
+                            done.set_width(rect.width() * m.clamp(0.0, 1.0));
+                            p.rect_filled(done, 3.0, egui::Color32::from_rgb(255, 200, 80));
+                        }
                         let grey = egui::Color32::from_gray(190);
                         ui.label(
                             egui::RichText::new(crate::text::Text::ViewerKeys.get())
@@ -979,6 +1401,22 @@ mod tests {
         let mut gone = pad(BUTTON_A);
         gone[1].err = ERR_NO_CONTROLLER;
         assert_eq!(p.read(&gone, ms(1850)), vec![]);
+    }
+
+    #[test]
+    fn a_seeks_meter_counts_its_ticks_and_the_interval_its_keyframes() {
+        let seek = Seek {
+            target: 1100,
+            at: 350,
+            from: 100,
+            started: Instant::now(),
+        };
+        assert_eq!(seek.done(), 0.25);
+        assert_eq!(Seek { at: 1100, ..seek }.done(), 1.0);
+        // At most the most kept from the first tick to the end, every 150 ticks or twice that.
+        assert_eq!(interval(127 * 150), 150);
+        assert_eq!(interval(128 * 150), 300);
+        assert_eq!(interval(40_000), 600);
     }
 
     #[test]

@@ -81,7 +81,14 @@ fn the_first_frames_drawn_ahead_find_their_pipelines_made() {
         }
         let (own, plain) = (own.into_renderer(), plain.into_renderer());
         let (o, p) = (own.specialized_stats(), plain.specialized_stats());
-        assert!(p.on_the_spot > 10, "the frames needed {}", p.on_the_spot);
+        // The frames need pipelines: the plain renderer made them, some at its draws (how many
+        // there rather than on its threads depends on the machine's load).
+        assert!(
+            p.made > 10 && p.on_the_spot > 0,
+            "the frames needed {} ({} at the draws)",
+            p.made,
+            p.on_the_spot
+        );
         assert_eq!(
             o.on_the_spot, 0,
             "pipelines made at the draws after drawing ahead ({} taken)",
