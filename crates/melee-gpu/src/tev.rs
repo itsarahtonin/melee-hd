@@ -352,6 +352,10 @@ struct Jobs {
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
+    /// A stand-in for a driver that takes long: each pipeline a thread makes takes this much
+    /// longer (tests).
+    #[cfg(test)]
+    slow: Duration,
 }
 
 impl Jobs {
@@ -665,6 +669,12 @@ pub(crate) fn threads() -> usize {
     })
 }
 
+/// How long a draw waits for the specialized pipelines it needs that the threads are already
+/// making ([`Specializer::make_now`]) before it makes them itself too. A thread's pipeline can
+/// take the driver far longer than the draw's own would: on the worker one warm power-on's
+/// longest took 15 s, against 1 to 2 s for the others beside it and a few milliseconds alone.
+pub(crate) const THREAD_PATIENCE: Duration = Duration::from_millis(250);
+
 /// The most threads making uber pipelines at once: a third of them, at least one.
 fn uber_threads() -> usize {
     (threads() / 3).max(1)
@@ -718,6 +728,11 @@ impl Specializer {
                                     if !jobs.paused
                                         && let Some(j) = jobs.next()
                                     {
+                                        #[cfg(test)]
+                                        let slow = jobs.slow;
+                                        drop(jobs);
+                                        #[cfg(test)]
+                                        std::thread::sleep(slow);
                                         break j;
                                     }
                                     jobs = queue.cond.wait(jobs).unwrap();
@@ -999,7 +1014,9 @@ impl Specializer {
     /// its id) that aren't made, waiting for them: those a flush draws whose uber pipeline isn't
     /// made either. They're taken out of the queues and put first, so the threads make them
     /// beside this one, which makes any still waiting. A specialized shader takes the driver
-    /// milliseconds where the uber shader can take seconds.
+    /// milliseconds where the uber shader can take seconds. Those a thread was already making
+    /// it waits [`THREAD_PATIENCE`] for, then makes them too, never waiting on a thread's make
+    /// however long the driver takes over it.
     pub(crate) fn make_now(&mut self, wanted: &[(PipelineKey, u32)]) {
         self.collect();
         let mut want: rustc_hash::FxHashSet<(PipelineKey, u32)> = wanted
@@ -1049,6 +1066,9 @@ impl Specializer {
             drop(guard);
             q.cond.notify_all();
         }
+        // Until when the draw waits for those the threads are making (set when it first does);
+        // none once it has waited that long.
+        let mut patience: Option<Option<Instant>> = Some(None);
         loop {
             want.retain(|w| matches!(self.pipelines.get(w), Some(None)));
             if want.is_empty() {
@@ -1065,13 +1085,34 @@ impl Specializer {
             });
             let made = match job {
                 Some(j) => Some(make(&self.maker, &self.modules, &j)),
-                None => self.workers.as_ref().and_then(|w| w.made.recv().ok()),
+                None => match (&self.workers, &mut patience) {
+                    (Some(w), Some(until)) => {
+                        let until = *until.get_or_insert_with(|| Instant::now() + THREAD_PATIENCE);
+                        match w
+                            .made
+                            .recv_timeout(until.saturating_duration_since(Instant::now()))
+                        {
+                            Ok(m) => Some(m),
+                            Err(_) => {
+                                patience = None;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => None,
+                },
             };
             match made {
                 Some(m) => self.note(m),
                 None => {
-                    // No threads (none were asked for): each made here.
+                    // No threads (none were asked for), or those making the rest have taken
+                    // longer than a draw waits for them: each made here too, the first made
+                    // kept ([`Specializer::note`]).
                     for &(key, id) in &want {
+                        self.collect();
+                        if !matches!(self.pipelines.get(&(key, id)), Some(None)) {
+                            continue;
+                        }
                         let job = Job {
                             key,
                             id,
@@ -1122,6 +1163,12 @@ impl Specializer {
                 j.uber.len() + j.later.len(),
             )
         })
+    }
+
+    /// Makes each pipeline the threads make take `slow` longer (tests: a driver that takes long).
+    #[cfg(test)]
+    pub(crate) fn slow_threads(&mut self, slow: Duration) {
+        self.workers().queue.jobs.lock().unwrap().slow = slow;
     }
 
     /// Pauses or resumes the threads (tests: what a flush makes itself).

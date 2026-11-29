@@ -642,6 +642,13 @@ pub struct Renderer {
     /// anything else of it drops.
     making: Making<gpu_mesh::GpuMeshes>,
     making_xfb: Making<xfb::Pipelines>,
+    /// The frame whose draws were last settled on, and whether they're built on the CPU
+    /// ([`Renderer::cpu_frame`]).
+    transforms_frame: Option<(u64, bool)>,
+    /// A stand-in for a driver that takes long: the transforms made ahead take this much longer
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) slow_transforms: std::time::Duration,
     device: wgpu::Device,
     /// The queue, its writes to buffers and its submissions in order (on a thread of their
     /// own on the render thread: `submit`).
@@ -1323,6 +1330,9 @@ impl Renderer {
             gpu_meshes: None,
             making: Making(None),
             making_xfb: Making(None),
+            transforms_frame: None,
+            #[cfg(test)]
+            slow_transforms: std::time::Duration::ZERO,
             mesh_runs: Vec::new(),
             mesh_geometry: Vec::new(),
             checks,
@@ -3235,13 +3245,20 @@ impl Renderer {
     /// Draws a mesh (the fast renderer's display list, decoded once) with the state as it
     /// stands, as the list's draws would be drawn: its vertices transformed on the GPU
     /// ([`Renderer::gpu_transforms`]), or here as the exact renderer's are (F2).
+    /// While the transforms aren't made ([`Renderer::cpu_frame`]), as the exact renderer's.
     pub fn draw_mesh(&mut self, state: &State, mesh: &Arc<mesh::Mesh>, mem: &dyn Memory) {
-        if self.gpu_transforms {
+        if self.gpu_transforms && !self.cpu_frame() {
             let normals = self.scratch.normals;
             mesh.leave_normals(&mut self.scratch.normals);
             self.draw_gpu_mesh(state, mesh, &normals, mem);
             return;
         }
+        self.draw_mesh_built(state, mesh, mem);
+    }
+
+    /// Draws a mesh with its vertices built here, from the normals the draws before left
+    /// (`scratch`'s), as the exact renderer draws it.
+    fn draw_mesh_built(&mut self, state: &State, mesh: &Arc<mesh::Mesh>, mem: &dyn Memory) {
         let t = self.profile.is_some().then(std::time::Instant::now);
         self.draws_this_frame += 1;
         let mut built = std::mem::take(&mut self.built);
@@ -3289,9 +3306,13 @@ impl Renderer {
         let (device, checks, cache) = (self.device.clone(), self.checks, self.cache.clone());
         // The lists' pipelines wait for them: beside those, the driver took them 10.9 s.
         let held = (self.tev.mode == TevMode::Async).then(|| self.hold_lists());
+        #[cfg(test)]
+        let slow = self.slow_transforms;
         self.making.0 = std::thread::Builder::new()
             .name("transforms' pipelines".to_owned())
             .spawn(move || {
+                #[cfg(test)]
+                std::thread::sleep(slow);
                 let made = gpu_mesh::GpuMeshes::new(&device, checks, cache.as_ref());
                 drop(held);
                 made
@@ -3347,6 +3368,27 @@ impl Renderer {
         }
     }
 
+    /// Whether this frame's draws are built on the CPU, as the exact renderer builds them (F2),
+    /// rather than transformed on the GPU: the fast renderer's transforms, made ahead on a thread
+    /// ([`Renderer::make_ahead`]), weren't made when the frame's first draw came. No frame waits
+    /// for them: on the worker's driver with nothing cached they took 2.4 to 8 s past the first
+    /// frame of a power-on from the command line, which froze for them. Settled at a frame's
+    /// first draw, for all of it; the frames after take the transforms once they're made. The
+    /// frames built here are the exact renderer's, which the fast renderer's are checked against.
+    fn cpu_frame(&mut self) -> bool {
+        if let Some((frame, cpu)) = self.transforms_frame
+            && frame == self.frame
+        {
+            return cpu;
+        }
+        if self.making.done() {
+            self.take_made_ahead();
+        }
+        let cpu = self.gpu_transforms && self.gpu_meshes.is_none() && self.making.0.is_some();
+        self.transforms_frame = Some((self.frame, cpu));
+        cpu
+    }
+
     /// Takes the transforms made ahead, waiting for them if they're still being made.
     fn take_made_ahead(&mut self) {
         if let Some(h) = self.making.0.take() {
@@ -3369,6 +3411,12 @@ impl Renderer {
         normals: &vertex::NormalCache,
         mem: &dyn Memory,
     ) {
+        if self.cpu_frame() {
+            // Built here from the normals the draws before left ([`Renderer::cpu_frame`]).
+            self.scratch.normals = *normals;
+            self.draw_mesh_built(state, mesh, mem);
+            return;
+        }
         let t = self.profile.is_some().then(std::time::Instant::now);
         self.draws_this_frame += 1;
         if self.draw_limit.is_some_and(|n| self.draws_this_frame > n) {
@@ -3491,7 +3539,7 @@ impl Renderer {
         if count == 0 {
             return;
         }
-        let geometry = if self.gpu_transforms {
+        let geometry = if self.gpu_transforms && !self.cpu_frame() {
             // The fast renderer's: its indices name its vertices and are copied into the
             // flush's run with the meshes' (F3), so draws with the same state, a mesh's or
             // not, are drawn as one, the GPU culling triangles as for the meshes.
