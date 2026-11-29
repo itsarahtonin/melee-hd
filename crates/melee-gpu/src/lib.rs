@@ -36,6 +36,8 @@ pub mod post;
 #[cfg(test)]
 mod post_tests;
 pub mod preset;
+#[cfg(feature = "presets")]
+pub mod royale;
 #[cfg(test)]
 mod scaled_copy_tests;
 mod submit;

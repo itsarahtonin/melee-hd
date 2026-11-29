@@ -30,6 +30,19 @@ pub enum Screen {
     Crt,
     /// A RetroArch preset (`.slangp`) by its path.
     Preset(PathBuf),
+    /// The built-in crt-royale ([`crate::royale`]), its files unpacked into this folder.
+    Royale(PathBuf),
+}
+
+impl Screen {
+    /// The preset it draws through, if it's one.
+    pub fn preset(&self) -> Option<preset::Source> {
+        match self {
+            Screen::Preset(path) => Some(preset::Source::File(path.clone())),
+            Screen::Royale(dir) => Some(preset::Source::Royale(dir.clone())),
+            Screen::None | Screen::Crt => None,
+        }
+    }
 }
 
 /// The present's filters.
@@ -227,6 +240,11 @@ impl Post {
         self.preset.state()
     }
 
+    /// Since when the preset the filters last asked for has been loading, while it is.
+    pub fn preset_loading_since(&mut self) -> Option<std::time::Instant> {
+        self.preset.loading_since()
+    }
+
     /// Waits for the preset asked for to load (for frames drawn to look at, not the player's).
     pub fn wait_for_preset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, f: &Filters) {
         self.want(device, queue, f);
@@ -239,11 +257,8 @@ impl Post {
     }
 
     fn want(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, filters: &Filters) {
-        let path = match &filters.screen {
-            Screen::Preset(path) => Some(path.as_path()),
-            _ => None,
-        };
-        self.preset.want(path, device, queue);
+        self.preset
+            .want(filters.screen.preset().as_ref(), device, queue);
     }
 
     /// Draws `frame` into `view` at `rect` through `filters` and submits it, as
@@ -260,7 +275,7 @@ impl Post {
         filters: &Filters,
         timer: Option<&GpuTimer>,
     ) {
-        let preset = matches!(filters.screen, Screen::Preset(_));
+        let preset = matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_));
         let scope = preset.then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
         let mut encoder = device.create_command_encoder(&Default::default());
         self.encode(
@@ -360,7 +375,7 @@ impl Post {
         filters: &Filters,
         timer: Option<&GpuTimer>,
     ) -> bool {
-        let preset = matches!(filters.screen, Screen::Preset(_));
+        let preset = matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_));
         if preset && self.preset.state() != preset::State::Ready {
             return false;
         }

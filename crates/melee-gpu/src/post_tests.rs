@@ -282,3 +282,89 @@ fn a_preset_draws_and_one_that_fails_leaves_the_picture() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The built-in crt-royale unpacks into its folder, loads (saying since when while it does) and
+/// draws a 240-line picture 4 pixels a line as a CRT: not the picture as it is, its light kept
+/// within a factor of four on average, and its lines drawn (rows within a line differing).
+#[cfg(feature = "presets")]
+#[test]
+fn the_built_in_crt_royale_draws_a_crt() {
+    use crate::preset::State;
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let dir = std::env::temp_dir().join(format!("melee-gpu-royale-post-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (fw, fh) = (320, 240);
+    let rgba: Vec<u8> = (0..fw * fh)
+        .flat_map(|i| {
+            let (x, y) = (i % fw, i / fw);
+            [(x * 255 / fw) as u8, 160, (y * 255 / fh) as u8, 255]
+        })
+        .collect();
+    let (w, h) = (1280, 960);
+    let mut post = Post::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let plain = screened(&mut post, gpu, (fw, fh, &rgba), (w, h), Screen::None);
+    let filters = Filters {
+        screen: Screen::Royale(dir.clone()),
+        ..Filters::OFF
+    };
+    post.encode(
+        &device,
+        &queue,
+        &mut device.create_command_encoder(&Default::default()),
+        &texture(&device, &queue, fw, fh, &rgba),
+        &device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default()),
+        [0.0, 0.0, w as f32, h as f32],
+        &filters,
+        None,
+    );
+    if post.preset_state() == State::Loading {
+        assert!(post.preset_loading_since().is_some(), "loading, since when");
+    }
+    let out = screened(
+        &mut post,
+        gpu,
+        (fw, fh, &rgba),
+        (w, h),
+        filters.screen.clone(),
+    );
+    assert_eq!(
+        post.preset_state(),
+        State::Ready,
+        "{:?}",
+        post.preset_state()
+    );
+    assert_eq!(post.preset_loading_since(), None, "loaded");
+    assert!(crate::royale::path_in(&dir).is_file(), "unpacked");
+    assert_ne!(out, plain, "drawn as a CRT");
+    let mean = |px: &[u8]| px.iter().map(|&v| f64::from(v)).sum::<f64>() / px.len() as f64;
+    let (got, was) = (mean(&out), mean(&plain));
+    assert!(
+        got > was / 4.0 && got < was * 4.0,
+        "light {got} against {was}"
+    );
+    // A line's rows in the picture's middle: 4 of them, not all alike.
+    let row = |y: u32| mean(&out[(y * w * 4) as usize..((y + 1) * w * 4) as usize]);
+    let line: Vec<f64> = (480..484).map(row).collect();
+    let spread = line.iter().cloned().fold(f64::MIN, f64::max)
+        - line.iter().cloned().fold(f64::MAX, f64::min);
+    assert!(spread > 2.0, "the line's rows {line:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
