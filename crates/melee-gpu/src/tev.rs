@@ -317,7 +317,7 @@ struct Jobs {
     making_uber: usize,
     /// The lists' jobs wait ([`ListsHeld`]): the renderer's own setup pipelines are being made,
     /// which the driver makes slowly beside them.
-    held: bool,
+    held: usize,
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
@@ -330,12 +330,12 @@ impl Jobs {
         }
         if self.making_uber < uber_threads()
             && let Some(j) = (self.uber.pop_front())
-                .or_else(|| (!self.held).then(|| self.later.pop_front()).flatten())
+                .or_else(|| (self.held == 0).then(|| self.later.pop_front()).flatten())
         {
             self.making_uber += 1;
             return Some(j);
         }
-        if self.held {
+        if self.held > 0 {
             return None;
         }
         self.warming.pop_front()
@@ -348,15 +348,24 @@ struct Queue {
     cond: Condvar,
 }
 
-/// The lists' pipelines held back while it lives ([`Specializer::hold_lists`]); the draws' are
-/// made meanwhile. On the worker's NVIDIA driver, with nothing cached, the transforms' compute
-/// pipelines took 10.9 s beside the lists' (3 s alone), so a first run's first frames from
-/// power-on, past the boot's 7.4 s, waited 3 s for them.
-pub(crate) struct ListsHeld(Arc<Queue>);
+/// A renderer's lists' pipelines held back while it lives ([`crate::Renderer::hold_lists`]);
+/// the draws' are made meanwhile. On the worker's NVIDIA driver, with nothing cached, the
+/// transforms' compute pipelines took 10.9 s beside the lists' (3 s alone), so a first run's
+/// first frames from power-on, past the boot's 7.4 s, waited 3 s for them; and a replay drawn
+/// ahead while it plays made its pipelines no sooner than the replay got to them, beside them.
+/// Any number may be held at once: the lists go on when the last goes.
+pub struct ListsHeld(Arc<Queue>);
+
+impl ListsHeld {
+    fn new(queue: Arc<Queue>) -> ListsHeld {
+        queue.jobs.lock().unwrap().held += 1;
+        ListsHeld(queue)
+    }
+}
 
 impl Drop for ListsHeld {
     fn drop(&mut self) {
-        self.0.jobs.lock().unwrap().held = false;
+        self.0.jobs.lock().unwrap().held -= 1;
         self.0.cond.notify_all();
     }
 }
@@ -1054,15 +1063,13 @@ impl Specializer {
 
     /// Holds the lists' pipelines back until what it returns is dropped ([`ListsHeld`]).
     pub(crate) fn hold_lists(&mut self) -> ListsHeld {
-        let queue = self.workers().queue.clone();
-        queue.jobs.lock().unwrap().held = true;
-        ListsHeld(queue)
+        ListsHeld::new(self.workers().queue.clone())
     }
 
     /// Whether the lists' pipelines are held back (tests).
     #[cfg(test)]
     pub(crate) fn lists_held(&self) -> bool {
-        (self.workers.as_ref()).is_some_and(|w| w.queue.jobs.lock().unwrap().held)
+        (self.workers.as_ref()).is_some_and(|w| w.queue.jobs.lock().unwrap().held > 0)
     }
 
     /// The jobs waiting: specialized pipelines, and uber ones (tests).
@@ -1252,12 +1259,28 @@ mod tests {
         assert_eq!(left, [5, 3, 4][cap.min(3)..], "the uber pipelines left");
     }
 
+    /// Two holds at once (the transforms' and a replay drawn ahead): the lists go on when the
+    /// last goes, not the first.
+    #[test]
+    fn the_lists_go_on_when_the_last_hold_goes() {
+        let queue = Arc::new(Queue::default());
+        let (a, b) = (ListsHeld::new(queue.clone()), ListsHeld::new(queue.clone()));
+        queue.jobs.lock().unwrap().warming.push_back(job(1, 1));
+        drop(a);
+        assert!(
+            queue.jobs.lock().unwrap().next().is_none(),
+            "a list's taken"
+        );
+        drop(b);
+        assert!(queue.jobs.lock().unwrap().next().is_some());
+    }
+
     /// While the renderer's transforms are made ([`ListsHeld`]), the lists' pipelines wait and
     /// the draws' are made.
     #[test]
     fn held_lists_wait_and_the_draws_pipelines_go_on() {
         let mut jobs = Jobs {
-            held: true,
+            held: 1,
             ..Jobs::default()
         };
         jobs.warming.push_back(job(1, 1));
@@ -1270,7 +1293,7 @@ mod tests {
             jobs.making_uber = 0;
         }
         assert_eq!(taken, [4, 3], "a list's taken while held");
-        jobs.held = false;
+        jobs.held = 0;
         while let Some(j) = jobs.next() {
             taken.push(j.key.depth_compare.unwrap());
             jobs.making_uber = 0;

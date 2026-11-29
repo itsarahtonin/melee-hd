@@ -27,6 +27,9 @@ fn the_first_frames_drawn_ahead_find_their_pipelines_made() {
         args.disc = disc;
         args.mute = true;
         args.replay = Some(crate::predict_tests::REPLAY.to_owned());
+        // A command line's replay, as `--replay` runs it: not the front end's power-on.
+        args.front = false;
+        args.power_on = false;
         let ticks = 20;
         // `gpu`'s shared pipelines are its own: none another test made.
         assert!(gpu.specialized.is_empty());

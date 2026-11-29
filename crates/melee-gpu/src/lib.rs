@@ -54,7 +54,7 @@ mod written_over_tests;
 mod xfb;
 
 pub use gpu_time::GpuTimer;
-pub use tev::{SharedSpecialized, TevMode, TevStats};
+pub use tev::{ListsHeld, SharedSpecialized, TevMode, TevStats};
 pub use thread::Threaded;
 
 use std::collections::HashMap;
@@ -3289,7 +3289,7 @@ impl Renderer {
         }
         let (device, checks, cache) = (self.device.clone(), self.checks, self.cache.clone());
         // The lists' pipelines wait for them: beside those, the driver took them 10.9 s.
-        let held = (self.tev.mode == TevMode::Async).then(|| self.tev.hold_lists());
+        let held = (self.tev.mode == TevMode::Async).then(|| self.hold_lists());
         self.making.0 = std::thread::Builder::new()
             .name("transforms' pipelines".to_owned())
             .spawn(move || {
@@ -3298,6 +3298,12 @@ impl Renderer {
                 made
             })
             .ok();
+    }
+
+    /// Holds the lists' pipelines back (those [`Renderer::warm`] and the like asked for) until
+    /// what it returns is dropped; the draws' are made meanwhile ([`ListsHeld`]).
+    pub fn hold_lists(&mut self) -> ListsHeld {
+        self.tev.hold_lists()
     }
 
     /// Whether what [`Renderer::make_ahead`] makes is made (or wasn't asked for): the player holds

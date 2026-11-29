@@ -7,10 +7,18 @@
 //! second time on a thread of its own and its first ticks played headless, each frame drawn by a
 //! renderer of its own on the device ([`melee_gpu::Renderer::draw_ahead`]), which makes those
 //! pipelines and shares them with the renderer that shows the match: its draws take them
-//! (`melee_gpu`'s `Specializer::make_now`) rather than make them. A replay's goes on drawing
-//! ahead while the replay plays, for its first minute ([`LOOKAHEAD`]): the replay's inputs are
-//! known, so its later frames' pipelines are made before it gets there. The match the window
-//! plays isn't touched: the second one is thrown away, its frames too.
+//! (`melee_gpu`'s `Specializer::make_now`) rather than make them. The match the window plays
+//! isn't touched, nor the thread its ticks run on: the second match is its own, opened from the
+//! command line's arguments, and thrown away, its frames too.
+//!
+//! A replay goes on being drawn ahead while it plays, for its first minute ([`LOOKAHEAD`]): its
+//! inputs are known, so its later frames' pipelines are made before it gets there. The drawing
+//! keeps ahead of the replay's place ([`Pace`], the time since its first frame): where it has
+//! fallen within [`MIN_LEAD`] of it, it plays on without drawing until it's [`LEAD`] ahead again
+//! (a frame the replay is about to show is made at its draw anyway), and it waits rather than get
+//! more than [`MAX_LEAD`] ahead. The renderer's lists wait meanwhile ([`melee_gpu::ListsHeld`]):
+//! on the worker the drawing ahead, beside them, got to the replay's later pipelines no sooner
+//! than the replay did, which froze it 1.0 to 1.4 s.
 //!
 //! With a saved list (not a first run) the same wait gives the player's own saved specialized
 //! pipelines their few seconds instead ([`crate::pipelines::SAVED_LIST_WAIT`]), as before, and
@@ -18,9 +26,12 @@
 //! only after the first frames are drawn ahead: the shipped list's first pipelines are the
 //! boot's and the menus', not a match's, and made meanwhile they'd take the processor from the
 //! first frames'.
+//!
+//! Drawing ahead writes nothing: the second match is a match's own session ([`second_match`]
+//! refuses a console's, which would record a session, and turns off whatever records), muted.
 
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use crate::Args;
 use crate::progress::{Progress, View};
@@ -33,6 +44,12 @@ pub const TICKS: u32 = 90;
 /// How far a replay is drawn ahead in all, the first [`TICKS`] included: its first minute.
 pub const LOOKAHEAD: u32 = 3600;
 
+/// How close to the replay's place the drawing ahead may fall before it plays on without drawing
+/// (a second), how far ahead that takes it (two seconds), and the furthest ahead it goes (twenty).
+pub const MIN_LEAD: u32 = 60;
+pub const LEAD: u32 = 120;
+pub const MAX_LEAD: u32 = 1200;
+
 /// The ticks to draw ahead before the first frame: [`TICKS`], or `MELEE_AHEAD_TICKS` (0 draws
 /// none: measuring without).
 pub fn ticks() -> u32 {
@@ -42,19 +59,64 @@ pub fn ticks() -> u32 {
         .unwrap_or(TICKS)
 }
 
+/// The replay's place, as the drawing ahead keeps ahead of it: the time since its first frame, at
+/// Melee's 60 ticks a second (the window plays a replay at that pace from its first frame).
+#[derive(Default)]
+struct Pace {
+    started: OnceLock<Instant>,
+}
+
+impl Pace {
+    /// The tick the replay is at, none before its first frame.
+    fn playing(&self) -> Option<u32> {
+        let t = self.started.get()?;
+        Some((t.elapsed().as_secs_f64() * crate::TICK_RATE) as u32)
+    }
+}
+
+/// What the drawing ahead does next at `tick`, the replay at `playing` (none: not started).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Play the tick and draw its frame.
+    Draw,
+    /// Play the tick without drawing: the replay is about to get there, or is past it.
+    Catch,
+    /// Wait: far enough ahead.
+    Wait,
+}
+
+/// The drawing ahead's next step at `tick`, the replay at `playing`, `catching` up already.
+fn step_at(tick: u32, playing: Option<u32>, catching: bool) -> Step {
+    let Some(at) = playing else {
+        return Step::Draw;
+    };
+    let lead = tick.saturating_sub(at);
+    if tick < at + MIN_LEAD || (catching && lead < LEAD) {
+        Step::Catch
+    } else if lead > MAX_LEAD {
+        Step::Wait
+    } else {
+        Step::Draw
+    }
+}
+
 /// The first frames being drawn ahead, then a replay's drawing ahead while it plays. Dropped, the
 /// drawing stops and its thread is waited for.
 pub struct Ahead {
     progress: Progress,
     started: Instant,
+    pace: Arc<Pace>,
     own: mpsc::Receiver<melee_gpu::Renderer>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Ahead {
-    /// The renderer that shows the match, once the first frames are drawn ahead.
+    /// The renderer that shows the match, once the first frames are drawn ahead: the replay plays
+    /// from now, and the drawing ahead keeps ahead of it.
     pub fn take(&self) -> Option<melee_gpu::Renderer> {
-        self.own.try_recv().ok()
+        let r = self.own.try_recv().ok()?;
+        let _ = self.pace.started.set(Instant::now());
+        Some(r)
     }
 
     /// The meter at `now`, once the wait has lasted [`crate::progress::SHOW_AFTER`]: a spinner,
@@ -85,13 +147,30 @@ impl Drop for Ahead {
     }
 }
 
+/// The arguments the second match is opened with: `args`' match, muted, recording nothing, or
+/// why it isn't drawn ahead (a console from power-on or a played-back session, whose second
+/// power-on would record a session of its own in the player's folders).
+fn second_match(args: &Args) -> Result<Args, String> {
+    if args.power_on || args.inputs.is_some() || args.front {
+        return Err("a console's session isn't drawn ahead".to_owned());
+    }
+    let mut a = args.clone();
+    a.mute = true;
+    a.record_session = None;
+    a.session_record = false;
+    a.saves = None;
+    a.latency_log = None;
+    a.perf_report = None;
+    Ok(a)
+}
+
 /// On a thread of its own: with a saved list, asks `own` for its lists (`lists`: the player's;
 /// tests ask for none) and waits for the saved specialized pipelines (a few seconds at most);
 /// then, unless those were all made, draws the match `args` opens ahead for `n` ticks
 /// ([`ticks`]) with `ahead` (a renderer on the same device, sharing its specialized pipelines
-/// with `own`), and with no saved list asks `own` for its lists after. Then gives `own` back
-/// ([`Ahead::take`]), and a replay goes on being drawn ahead to [`LOOKAHEAD`] (`lookahead`
-/// ticks in all).
+/// with `own`), and with no saved list asks `own` for its lists after, held while a replay is
+/// drawn ahead. Then gives `own` back ([`Ahead::take`]), and a replay goes on being drawn ahead
+/// to `lookahead` ticks in all, kept ahead of its place.
 pub fn start(
     mut own: melee_gpu::Renderer,
     mut ahead: melee_gpu::Renderer,
@@ -99,12 +178,12 @@ pub fn start(
     (one_thread, fast): (bool, bool),
     (n, lookahead, lists): (u32, u32, bool),
 ) -> Ahead {
-    let mut args = args.clone();
-    // The second match plays no sound.
-    args.mute = true;
+    let second = second_match(args);
+    let n = if second.is_ok() { n } else { 0 };
     let lookahead = if args.replay.is_some() { lookahead } else { n };
     let progress = Progress::new(crate::STARTING);
-    let p = progress.clone();
+    let pace = Arc::new(Pace::default());
+    let (p, paced) = (progress.clone(), pace.clone());
     let (give, taken) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("melee-hd ahead".into())
@@ -131,7 +210,15 @@ pub fn start(
             }
             ahead.draw_ahead();
             let start = Instant::now();
-            let mut drawer = match Drawer::new(&args, &mut own, ahead, (one_thread, fast)) {
+            // A panic drawing ahead (the second match's) leaves the window's match to make its
+            // own pipelines: the renderer is given back whatever happens.
+            let opened = second.and_then(|a| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Drawer::new(&a, &mut own, ahead, (one_thread, fast))
+                }))
+                .unwrap_or_else(|p| Err(crate::panic_text(&p)))
+            });
+            let mut drawer = match opened {
                 Ok(d) => Some(d),
                 Err(e) => {
                     eprintln!("the first frames weren't drawn ahead: {e}");
@@ -139,18 +226,25 @@ pub fn start(
                 }
             };
             if let Some(d) = &mut drawer {
-                while d.tick < n && !p.cancelled() && d.step() {
-                    p.set(d.tick as f32 / n as f32);
-                }
+                let drew = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    while d.tick < n && !p.cancelled() && d.step(true) {
+                        p.set(d.tick as f32 / n as f32);
+                    }
+                }));
                 eprintln!(
                     "the first frames: {} ticks drawn ahead in {:.0} ms, pipelines made at ticks {}",
                     d.tick,
                     start.elapsed().as_secs_f64() * 1000.0,
                     d.made_at()
                 );
+                if drew.is_err() {
+                    drawer = None;
+                }
             }
             // The lists from now: their pipelines aren't the first frames', and made meanwhile
             // they'd have kept the processor from those (a cold first run has no saved list).
+            // They wait while a replay is drawn ahead.
+            let held = (drawer.is_some() && lookahead > n).then(|| own.hold_lists());
             if lists && !saved {
                 crate::pipelines::warm(&mut own);
             }
@@ -159,10 +253,32 @@ pub fn start(
             let Some(mut d) = drawer else { return };
             let (from, start) = (d.tick, Instant::now());
             d.at.clear();
-            while d.tick < lookahead && !p.cancelled() && d.step() {}
+            let mut caught = 0;
+            let mut catching = false;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while d.tick < lookahead && !p.cancelled() {
+                    let step = step_at(d.tick, paced.playing(), catching);
+                    catching = step == Step::Catch;
+                    let goes_on = match step {
+                        Step::Draw => d.step(true),
+                        Step::Catch => {
+                            caught += 1;
+                            d.step(false)
+                        }
+                        Step::Wait => {
+                            std::thread::sleep(Duration::from_millis(20));
+                            true
+                        }
+                    };
+                    if !goes_on {
+                        break;
+                    }
+                }
+            }));
+            drop(held);
             if d.tick > from {
                 eprintln!(
-                    "drawn ahead while the replay played: ticks {from} to {} in {:.0} ms, pipelines made at ticks {}",
+                    "drawn ahead while the replay played: ticks {from} to {} in {:.0} ms ({caught} played without drawing to keep ahead), pipelines made at ticks {}",
                     d.tick,
                     start.elapsed().as_secs_f64() * 1000.0,
                     d.made_at()
@@ -173,6 +289,7 @@ pub fn start(
     Ahead {
         progress,
         started: Instant::now(),
+        pace,
         own: taken,
         thread: Some(thread),
     }
@@ -190,7 +307,8 @@ struct Drawer {
 }
 
 impl Drawer {
-    /// The match `args` opens, drawn by `renderer` (`own`'s transforms taken, not made again).
+    /// The match `args` opens ([`second_match`]'s), drawn by `renderer` (`own`'s transforms
+    /// taken, not made again).
     fn new(
         args: &Args,
         own: &mut melee_gpu::Renderer,
@@ -215,11 +333,11 @@ impl Drawer {
         })
     }
 
-    /// Plays a tick and draws its frame; whether the match goes on.
-    fn step(&mut self) -> bool {
+    /// Plays a tick and, with `draw`, draws its frame; whether the match goes on.
+    fn step(&mut self, draw: bool) -> bool {
         let rest = [melee_sim::input::pad::PadStatus::default(); 4];
         let f = self.session.tick(rest);
-        if !f.draws.is_empty() {
+        if draw && !f.draws.is_empty() {
             let before = melee_gpu::made::Made::now();
             let (game, data) = (self.session.game(), self.session.data());
             if self.renderer.is_fast() {
@@ -247,5 +365,58 @@ impl Drawer {
             .map(|(t, n, ms)| format!("{t}: {n} in {ms:.0} ms"))
             .collect();
         at.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Drawing ahead writes nothing to the player's folders: a console's session (from power-on,
+    /// or a recorded session played back, or the front end's) isn't drawn ahead at all, since its
+    /// second power-on would record a session in the settings folder (an early version's test
+    /// did), and a match's second copy records nothing and plays no sound.
+    #[test]
+    fn drawing_ahead_records_nothing() {
+        let defaults = crate::parse_args_from(Vec::new()).expect("the defaults");
+        let mut replay = defaults.clone();
+        replay.front = false;
+        replay.power_on = false;
+        replay.replay = Some("r.slp".to_owned());
+        replay.record_session = Some("x.inputs".to_owned());
+        replay.latency_log = Some("l.csv".to_owned());
+        let a = second_match(&replay).expect("a replay's drawn ahead");
+        assert!(a.mute && !a.session_record);
+        assert!(a.record_session.is_none() && a.saves.is_none());
+        assert!(a.latency_log.is_none() && a.perf_report.is_none());
+        for (name, f) in [
+            (
+                "power-on",
+                (|a: &mut Args| a.power_on = true) as fn(&mut Args),
+            ),
+            ("inputs", |a: &mut Args| {
+                a.inputs = Some("s.inputs".to_owned())
+            }),
+            ("front", |a: &mut Args| a.front = true),
+        ] {
+            let mut a = replay.clone();
+            f(&mut a);
+            assert!(second_match(&a).is_err(), "{name} drawn ahead");
+        }
+    }
+
+    /// The drawing ahead keeps ahead of the replay: it draws before the replay starts and while
+    /// it's at least a second ahead; nearer, it plays without drawing until it's two seconds
+    /// ahead; past twenty, it waits.
+    #[test]
+    fn the_drawing_ahead_keeps_ahead_of_the_replay() {
+        assert_eq!(step_at(500, None, false), Step::Draw);
+        assert_eq!(step_at(500, Some(100), false), Step::Draw);
+        assert_eq!(step_at(150, Some(100), false), Step::Catch);
+        assert_eq!(step_at(50, Some(100), false), Step::Catch);
+        assert_eq!(step_at(100 + LEAD - 1, Some(100), true), Step::Catch);
+        assert_eq!(step_at(100 + LEAD, Some(100), true), Step::Draw);
+        assert_eq!(step_at(100 + MIN_LEAD + 1, Some(100), false), Step::Draw);
+        assert_eq!(step_at(100 + MAX_LEAD + 1, Some(100), false), Step::Wait);
     }
 }
