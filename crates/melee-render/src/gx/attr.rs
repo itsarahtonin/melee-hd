@@ -323,6 +323,7 @@ impl Gx {
         let attr = if attr == GX_VA_NBT { GX_VA_NRM } else { attr };
         let cp_attr = attr.wrapping_sub(GX_VA_POS);
         let phy_addr = base_ptr & 0x3FFF_FFFF;
+        self.arrays_of = None;
         // GX_WRITE_SOME_REG2 and 3 keep the light, matrix arrays' (12-15) base and stride.
         self.write_cp_reg((cp_attr | 0xA0) as u8, phy_addr);
         let slot = cp_attr.wrapping_sub(12) as i32;
@@ -337,7 +338,7 @@ impl Gx {
 
     #[doc(alias = "GXInvalidateVtxCache")]
     pub fn invalidate_vtx_cache(&mut self) {
-        self.write_u8(0x48);
+        self.write_single(0x48);
     }
 
     /// `GXSetTexCoordGen2`. ssbm-rs transliterates it from its machine code (for an unused

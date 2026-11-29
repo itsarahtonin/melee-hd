@@ -69,6 +69,8 @@ impl Exact {
         let mut r = Exact::f4(renderer, threaded);
         r.streamed = threaded;
         r.fast = true;
+        // Its frames built as records with `MELEE_RENDER_RECORDS=1`, as the player's are.
+        r.gpu.set_records(melee_render::gpu::records_asked());
         r
     }
 
@@ -123,7 +125,11 @@ impl Exact {
 impl FrameRenderer for Exact {
     fn name(&self) -> String {
         if self.gpu.meshes().is_some() && self.material_records && self.fast {
-            "fast (F5: the frame run as it's built)".to_owned()
+            if self.gpu.records() {
+                "fast (the frame's records run as they're built)".to_owned()
+            } else {
+                "fast (F5: the frame run as it's built)".to_owned()
+            }
         } else if self.gpu.meshes().is_some() && self.gpu_transforms && self.material_records {
             "F4 (materials as records)".to_owned()
         } else if self.gpu.meshes().is_some() && self.gpu_transforms {

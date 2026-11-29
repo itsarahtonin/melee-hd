@@ -36,6 +36,7 @@ mod vert;
 mod tests;
 
 use gekko_fp as fp;
+use melee_gx::records::{Op, Records};
 
 pub use attr::{VtxAttrFmtList, VtxDescList};
 pub use frame_buf::{
@@ -185,6 +186,16 @@ pub struct Gx {
     pub unset_reads: u32,
     /// Where copies from the EFB to textures went since the frame took them.
     pub copied_to: Vec<u32>,
+    /// With records on, the writes go here as records ([`melee_gx::records`]) rather than to
+    /// [`Gx::fifo`] as bytes: the same commands, typed (the fast renderer's,
+    /// docs/fast-renderer.md, "Records from the `Draw` list").
+    pub records: Option<Records>,
+    /// The host's name for the display list the next [`Gx::call_display_list`] calls, which
+    /// records carry with the call.
+    pub list_name: Option<melee_gx::records::Hint>,
+    /// The vertex descriptions whose arrays are those set, as the caller named them after
+    /// setting them all (`setupArrayDesc`); any other array set since clears it.
+    pub arrays_of: Option<melee_data::archive::DataRef>,
 }
 
 impl Default for Gx {
@@ -206,6 +217,17 @@ impl Gx {
             unset: Default::default(),
             unset_reads: 0,
             copied_to: Vec::new(),
+            records: None,
+            list_name: None,
+            arrays_of: None,
+        }
+    }
+
+    /// How much has been written: the bytes in [`Gx::fifo`], or with records on, the ops.
+    pub fn written(&self) -> usize {
+        match &self.records {
+            Some(r) => r.len(),
+            None => self.fifo.len(),
         }
     }
 
@@ -219,22 +241,106 @@ impl Gx {
         self.display_list.is_some()
     }
 
-    /// `GX_WRITE_U8`.
+    /// `GX_WRITE_U8`. With records on, only a primitive's vertices are written so (the
+    /// commands go through the writers below).
     #[inline]
     pub(crate) fn write_u8(&mut self, v: u8) {
-        self.fifo.push(v);
+        match &mut self.records {
+            None => self.fifo.push(v),
+            Some(r) => r.vertex_bytes(&[v]),
+        }
     }
 
     /// `GX_WRITE_U16`.
     #[inline]
     pub(crate) fn write_u16(&mut self, v: u16) {
-        self.fifo.extend_from_slice(&v.to_be_bytes());
+        match &mut self.records {
+            None => self.fifo.extend_from_slice(&v.to_be_bytes()),
+            Some(r) => r.vertex_bytes(&v.to_be_bytes()),
+        }
     }
 
     /// `GX_WRITE_U32`.
     #[inline]
     pub(crate) fn write_u32(&mut self, v: u32) {
-        self.fifo.extend_from_slice(&v.to_be_bytes());
+        match &mut self.records {
+            None => self.fifo.extend_from_slice(&v.to_be_bytes()),
+            Some(r) => r.vertex_bytes(&v.to_be_bytes()),
+        }
+    }
+
+    /// An XF load of `words` from `addr` (`GX_XF_LOAD_REGS` and the immediate matrix and
+    /// light loads): the command, its header and the words.
+    #[inline]
+    pub(crate) fn write_xf_words(&mut self, addr: u32, words: &[u32]) {
+        match &mut self.records {
+            None => {
+                self.fifo.push(0x10);
+                let head = ((words.len() as u32 - 1) << 16) | (addr & 0xFFFF);
+                self.fifo.extend_from_slice(&head.to_be_bytes());
+                for w in words {
+                    self.fifo.extend_from_slice(&w.to_be_bytes());
+                }
+            }
+            Some(r) => r.xf(addr as u16, words),
+        }
+    }
+
+    /// An XF load by index: `LOAD_INDX_A` to `D` (`code`) and its parameter.
+    #[inline]
+    pub(crate) fn write_xf_indexed(&mut self, code: u8, value: u32) {
+        match &mut self.records {
+            None => {
+                self.fifo.push(code);
+                self.fifo.extend_from_slice(&value.to_be_bytes());
+            }
+            Some(r) => r.ops.push(Op::XfIndexed(code, value)),
+        }
+    }
+
+    /// A primitive's command (`op`, the kind and vertex format) and vertex count, its vertices
+    /// to follow.
+    #[inline]
+    pub(crate) fn write_begin(&mut self, op: u8, count: u16) {
+        match &mut self.records {
+            None => {
+                self.fifo.push(op);
+                self.fifo.extend_from_slice(&count.to_be_bytes());
+            }
+            Some(r) => r.begin(op, count),
+        }
+    }
+
+    /// A display list called, with its name ([`Gx::list_name`]) for records.
+    #[inline]
+    pub(crate) fn write_call(&mut self, list: u32, nbytes: u32) {
+        let hint = self.list_name.take();
+        match &mut self.records {
+            None => {
+                self.fifo.push(0x40);
+                self.fifo.extend_from_slice(&list.to_be_bytes());
+                self.fifo.extend_from_slice(&nbytes.to_be_bytes());
+            }
+            Some(r) => r.call(list, nbytes, hint),
+        }
+    }
+
+    /// `n` zero bytes (NOPs).
+    #[inline]
+    pub(crate) fn write_nops(&mut self, n: u8) {
+        match &mut self.records {
+            None => self.fifo.extend(std::iter::repeat_n(0, usize::from(n))),
+            Some(r) => r.ops.push(Op::Nops(n)),
+        }
+    }
+
+    /// A one-byte command that changes no state.
+    #[inline]
+    pub(crate) fn write_single(&mut self, code: u8) {
+        match &mut self.records {
+            None => self.fifo.push(code),
+            Some(r) => r.ops.push(Op::Single(code)),
+        }
     }
 
     /// `GX_WRITE_F32` of a value already single precision.
@@ -252,24 +358,40 @@ impl Gx {
     /// `GX_WRITE_RAS_REG`: a BP register write.
     #[inline]
     pub(crate) fn write_ras_reg(&mut self, value: u32) {
-        self.write_u8(0x61);
-        self.write_u32(value);
+        match &mut self.records {
+            None => {
+                self.fifo.push(0x61);
+                self.fifo.extend_from_slice(&value.to_be_bytes());
+            }
+            Some(r) => r.ops.push(Op::Bp(value)),
+        }
     }
 
     /// `GX_WRITE_XF_REG`: one XF register.
     #[inline]
     pub(crate) fn write_xf_reg(&mut self, addr: u32, value: u32) {
-        self.write_u8(0x10);
-        self.write_u32(0x1000u32.wrapping_add(addr));
-        self.write_u32(value);
+        match &mut self.records {
+            None => {
+                self.fifo.push(0x10);
+                self.fifo
+                    .extend_from_slice(&0x1000u32.wrapping_add(addr).to_be_bytes());
+                self.fifo.extend_from_slice(&value.to_be_bytes());
+            }
+            Some(r) => r.xf(0x1000u32.wrapping_add(addr) as u16, &[value]),
+        }
     }
 
     /// `GX_WRITE_SOME_REG4`: a CP register write.
     #[inline]
     pub(crate) fn write_cp_reg(&mut self, reg: u8, value: u32) {
-        self.write_u8(0x08);
-        self.write_u8(reg);
-        self.write_u32(value);
+        match &mut self.records {
+            None => {
+                self.fifo.push(0x08);
+                self.fifo.push(reg);
+                self.fifo.extend_from_slice(&value.to_be_bytes());
+            }
+            Some(r) => r.ops.push(Op::Cp(reg, value)),
+        }
     }
 }
 

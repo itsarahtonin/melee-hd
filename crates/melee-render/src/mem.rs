@@ -562,6 +562,12 @@ impl Space {
         Some((at, over))
     }
 
+    /// Whether a copy from the EFB has ever written over loaded data, so that a view or a
+    /// place may have something over it.
+    pub fn overlaid(&self) -> bool {
+        self.overlaid.load(Ordering::Acquire)
+    }
+
     /// How the game rewrote display list `list`, if it did.
     pub fn patch(&self, list: DataRef) -> Option<Patch> {
         if !self.patched_archives.contains(&list.archive) {

@@ -296,6 +296,11 @@ impl melee_render::gpu::Observer for Recorder {
         Recorder::command(self, bytes);
     }
 
+    /// Records' marks count ops, as the stream's count bytes.
+    fn op(&self) {
+        self.offset.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn mesh(&self, state: &State, mesh: &Mesh, clips: Option<&[[f32; 4]]>) {
         self.record_mesh(self.source(), state, mesh, clips);
     }

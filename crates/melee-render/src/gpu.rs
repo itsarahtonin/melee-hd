@@ -7,6 +7,7 @@ use std::cell::RefCell;
 
 use melee_data::archive::Archives;
 use melee_gpu::{Renderer, Threaded};
+use melee_gx::records::{Counts, Hint, Records};
 use melee_gx::{Draw, Memory, Produced, Sink, State};
 
 use crate::mem::Space;
@@ -14,6 +15,7 @@ use crate::meshes::Meshes;
 
 pub use melee_gpu::Frame;
 pub use melee_gpu::mesh::{Kind as MeshKind, Mesh};
+pub use melee_gx::records::Counts as RecordCounts;
 
 /// The GPU's side of a frame: the stream's state, the renderer, and the memory it reads.
 pub struct Gpu {
@@ -30,6 +32,11 @@ pub struct Gpu {
     streamed: bool,
     /// The last streamed frame's time running its pieces ([`Gpu::fed`]).
     fed: std::time::Duration,
+    /// Whether the fast renderer builds its frames as records rather than the GX stream
+    /// ([`Gpu::fast`]; `MELEE_RENDER_RECORDS=1` turns them on).
+    records: bool,
+    /// How the last frame's records drew ([`Gpu::record_counts`]).
+    counts: Counts,
 }
 
 /// Where the renderer runs: on the game's thread, or on threads of its own that work on a frame
@@ -68,6 +75,9 @@ pub trait Observer {
     /// its vertices' clip-space positions as the GPU's transforms made them, where they ran on
     /// this thread (F3).
     fn mesh(&self, _state: &State, _mesh: &Mesh, _clips: Option<&[[f32; 4]]>) {}
+    /// Each op of a frame's records run ([`Gpu::run_records`]): what [`Observer::command`] is
+    /// to the stream.
+    fn op(&self) {}
 }
 
 /// An observer of a streamed frame ([`Gpu::run_streamed`]), told the frame's marks so far
@@ -123,6 +133,12 @@ impl Memory for Host<'_> {
         }
     }
 
+    fn op(&self) {
+        if let Some(o) = self.observer {
+            o.op();
+        }
+    }
+
     /// With the mesh cache, a display list drawn from its mesh where it has one.
     fn call(&self, state: &State, phys: u32, size: u32) -> bool {
         let Some(meshes) = self.meshes else {
@@ -134,6 +150,35 @@ impl Memory for Host<'_> {
         else {
             return false;
         };
+        self.draw_meshes(state, &parts);
+        true
+    }
+
+    /// With the mesh cache, a shape's display list named by records (its list and its arrays'
+    /// vertex descriptions, `hsd::draw`'s `pobj_disp`) drawn from its mesh where it has one.
+    fn call_named(&self, state: &State, phys: u32, size: u32, name: Hint) -> bool {
+        let Some(meshes) = self.meshes else {
+            return false;
+        };
+        let at = |archive: u32, offset: u32| melee_data::archive::DataRef {
+            archive: melee_data::archive::ArchiveId(archive as u16),
+            offset,
+        };
+        let names = (at(name[0], name[1]), at(name[2], name[3]));
+        let Some(parts) = meshes
+            .borrow_mut()
+            .get_named(self.space, self.data, state, names, phys, size, self)
+        else {
+            return false;
+        };
+        self.draw_meshes(state, &parts);
+        true
+    }
+}
+
+impl Host<'_> {
+    /// Draws a display list's mesh, in its parts.
+    fn draw_meshes(&self, state: &State, parts: &crate::meshes::Parts) {
         let mut r = self.renderer.borrow_mut();
         for mesh in parts.iter() {
             if let Some(o) = self.observer {
@@ -148,7 +193,6 @@ impl Memory for Host<'_> {
                 Backend::Threaded(t) => t.draw_mesh(state, mesh, self),
             }
         }
-        true
     }
 }
 
@@ -162,6 +206,11 @@ fn piped() -> bool {
         Ok("1") => true,
         _ => std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4),
     })
+}
+
+/// Whether the fast renderer is asked to build its frames as records (`MELEE_RENDER_RECORDS=1`).
+pub fn records_asked() -> bool {
+    std::env::var("MELEE_RENDER_RECORDS").as_deref() == Ok("1")
 }
 
 /// Memory for a stream run without drawing: the GPU's state follows it, nothing draws.
@@ -264,6 +313,8 @@ impl Gpu {
             meshes: None,
             streamed: false,
             fed: std::time::Duration::ZERO,
+            records: false,
+            counts: Counts::default(),
         }
     }
 
@@ -296,7 +347,28 @@ impl Gpu {
         };
         let mut gpu = gpu.with_meshes();
         gpu.streamed = true;
+        // Records only when asked: on the worker the stream drew 0.04 to 0.14 ms a frame faster
+        // (docs/fast-renderer.md, "Records from the `Draw` list").
+        gpu.records = records_asked();
         gpu
+    }
+
+    /// Whether frames are built as records ([`melee_gx::records`]) rather than the GX stream:
+    /// the fast renderer's with `MELEE_RENDER_RECORDS=1` (or [`Gpu::set_records`]).
+    pub fn records(&self) -> bool {
+        self.records
+    }
+
+    /// Builds the fast renderer's frames as records, or as the stream: for a renderer with the
+    /// mesh cache (records name the lists its meshes stand for), never the exact one.
+    pub fn set_records(&mut self, on: bool) {
+        self.records = on && self.meshes.is_some();
+    }
+
+    /// How the last frame's records drew: their ops, primitives, and display lists drawn from
+    /// meshes by name or by address, or run as the stream's commands (the fallback).
+    pub fn record_counts(&self) -> Counts {
+        self.counts
     }
 
     /// Whether this is the fast renderer ([`Gpu::fast`]).
@@ -319,6 +391,12 @@ impl Gpu {
         let threaded = matches!(*self.renderer.borrow(), Backend::Threaded(_));
         if self.streamed && threaded {
             self.run_streamed(frames, game, data, draws, blend, None)
+        } else if self.records {
+            frames.records = true;
+            let r = frames.frame_records(game, data, draws, blend);
+            let images = self.run_records(&frames.space, data, &r, None);
+            frames.give_back(r);
+            images
         } else {
             let fifo = frames.frame_blended(game, data, draws, blend);
             self.run(&frames.space, data, &fifo, None)
@@ -346,6 +424,8 @@ impl Gpu {
             meshes: None,
             streamed: false,
             fed: std::time::Duration::ZERO,
+            records: false,
+            counts: Counts::default(),
         }
     }
 
@@ -508,6 +588,21 @@ impl Gpu {
         self.end(space)
     }
 
+    /// Runs a frame's records ([`crate::frame::Frames::frame_records`]); returns the frames it
+    /// copied to the XFB.
+    pub fn run_records(
+        &mut self,
+        space: &Space,
+        data: &Archives,
+        records: &Records,
+        observer: Option<&dyn Observer>,
+    ) -> Vec<Frame> {
+        self.begin(space);
+        self.counts = Counts::default();
+        self.feed_records(space, data, records, observer);
+        self.end(space)
+    }
+
     /// Builds a frame with `frames` and runs its stream in pieces as it's built
     /// (`Frames::frame_streamed`), so the renderer's threads draw its first draws while the
     /// rest are built; returns the frames it copied to the XFB. The frame is the one
@@ -539,8 +634,19 @@ impl Gpu {
                 self.gpu.feed(space, self.data, bytes, o);
                 self.gpu.fed += t.elapsed();
             }
+            fn records(&mut self, space: &Space, r: &mut Records, marks: &[(u32, u32)]) {
+                if let Some(o) = self.observer {
+                    o.marks(marks);
+                }
+                let o = self.observer.map(|o| o as &dyn Observer);
+                let t = std::time::Instant::now();
+                self.gpu.feed_records(space, self.data, r, o);
+                self.gpu.fed += t.elapsed();
+            }
         }
         self.fed = std::time::Duration::ZERO;
+        self.counts = Counts::default();
+        frames.records = self.records;
         // On the renderer's threads its pieces run on a thread of their own
         // (`MELEE_RENDER_PIPE=0` runs them on the game thread).
         let threaded = matches!(*self.renderer.borrow(), Backend::Threaded(_));
@@ -561,6 +667,15 @@ impl Gpu {
                     let o = self.observer.map(|o| o as &dyn Observer);
                     let t = std::time::Instant::now();
                     self.gpu.feed(space, self.data, bytes, o);
+                    self.gpu.fed += t.elapsed();
+                }
+                fn records(&mut self, space: &Space, r: &mut Records, marks: &[(u32, u32)]) {
+                    if let Some(o) = self.observer {
+                        o.marks(marks);
+                    }
+                    let o = self.observer.map(|o| o as &dyn Observer);
+                    let t = std::time::Instant::now();
+                    self.gpu.feed_records(space, self.data, r, o);
                     self.gpu.fed += t.elapsed();
                 }
             }
@@ -611,6 +726,26 @@ impl Gpu {
             meshes: self.meshes.as_ref(),
         };
         self.state.feed(&host, fifo, &mut self.produced, false);
+        self.produced.clear();
+    }
+
+    /// Runs the frame's next records.
+    fn feed_records(
+        &mut self,
+        space: &Space,
+        data: &Archives,
+        records: &Records,
+        observer: Option<&dyn Observer>,
+    ) {
+        let host = Host {
+            space,
+            data,
+            renderer: &self.renderer,
+            observer,
+            meshes: self.meshes.as_ref(),
+        };
+        self.state
+            .run_records(&host, records, &mut self.produced, false, &mut self.counts);
         self.produced.clear();
     }
 

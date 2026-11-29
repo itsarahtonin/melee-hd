@@ -5382,6 +5382,8 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
     let mut rows = bench_frames::Frames::with_capacity((ticks * per_tick) as usize);
     let mut last = None;
     let mut rendered = 0u32;
+    // How the fast renderer's records drew, over every frame.
+    let mut recorded = melee_render::gpu::RecordCounts::default();
     // Times read back from before the first frame aren't its.
     let _ = gpu.gpu_times();
     // MELEE_BENCH_IN_FLIGHT=1: each frame's present is left in flight while the next is drawn,
@@ -5621,6 +5623,7 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
                     tick_copy: if first { beside.1 } else { Duration::ZERO },
                 });
                 rows.gpu(&gpu.gpu_times(), usize::from(in_flight));
+                recorded.add(&renderer.record_counts());
             }
         }
         session.recycle(f);
@@ -5724,6 +5727,20 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
         println!(
             "each frame left in flight while the next is drawn (MELEE_BENCH_IN_FLIGHT=1): a frame's wait is for the frame before"
         );
+    }
+    if renderer.records() {
+        let a = |v: u64| v as f64 / n.max(1) as f64;
+        println!(
+            "the frames as records (docs/fast-renderer.md, \"Records from the `Draw` list\"), a frame: {:.0} ops; display lists drawn from their meshes {:.1} by name and {:.1} by address; display lists run as GX commands (the fallback) {:.2} ({} in all); primitives sent with their vertices {:.1}",
+            a(recorded.ops),
+            a(recorded.named),
+            a(recorded.by_address),
+            a(recorded.streamed),
+            recorded.streamed,
+            a(recorded.draws)
+        );
+    } else if renderer.is_fast() {
+        println!("the frames as the GX stream (MELEE_RENDER_RECORDS=1 builds them as records)");
     }
     print!("{}", rows.report(bench_frames::INTERVAL));
     if let Ok(path) = std::env::var("MELEE_BENCH_FRAMES") {

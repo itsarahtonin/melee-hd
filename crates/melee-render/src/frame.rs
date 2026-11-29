@@ -12,6 +12,7 @@ use crate::gx::{Color, Gx};
 use crate::hsd::Hsd;
 use crate::hsd::draw::Ctx;
 use crate::mem::Space;
+use melee_gx::records::Records;
 
 /// The note for draws whose stages read a TEV register component the original left unset
 /// ([`Gx::unset`]), counted a draw each.
@@ -31,6 +32,10 @@ pub const GAME_ASPECT: f32 = 73.0 / 60.0;
 /// start on a frame's first draws early.
 pub const STREAM_PIECE: usize = 4096;
 
+/// The least a piece of a frame's records holds, in ops ([`Frames::records`]): about a stream
+/// piece's worth.
+pub const RECORDS_PIECE: usize = 512;
+
 /// What takes a frame's stream in pieces as it's built ([`Frames::frame_streamed`]).
 pub trait Stream {
     /// The frame starts: the address space is as the frame's draws find it (its ranges given
@@ -39,6 +44,12 @@ pub trait Stream {
     /// The stream's next bytes, whole commands, with the marks so far (every draw these bytes
     /// hold has its mark).
     fn piece(&mut self, space: &Space, bytes: &[u8], marks: &[(u32, u32)]);
+    /// The frame's next records, whole ops, with the marks so far (counting ops); what's left
+    /// in `records` afterwards is dropped. Without its own, the records run as the stream they
+    /// encode.
+    fn records(&mut self, space: &Space, records: &mut Records, marks: &[(u32, u32)]) {
+        self.piece(space, &records.encode(), marks);
+    }
 }
 
 /// What the frame's stream starts from and keeps from frame to frame: GX's state and HSD's.
@@ -58,6 +69,14 @@ pub struct Frames {
     /// The last piped frame's time on the game thread, from its build's start until its last
     /// piece was handed on ([`Frames::frame_piped`]; the paced bench's measurement only).
     pub handed_in: std::time::Duration,
+    /// Whether frames are built as records ([`melee_gx::records`]) rather than the GX stream's
+    /// bytes, for the fast renderer (docs/fast-renderer.md, "Records from the `Draw` list"): the
+    /// same commands, typed; [`Frames::marks`] then count ops.
+    pub records: bool,
+    /// Records' storage handed back by whatever ran them, to build into again.
+    spare: Vec<Records>,
+    /// The thread a piped frame's pieces run on ([`Frames::frame_piped`]), made at the first.
+    stream_thread: Option<rayon::ThreadPool>,
 }
 
 impl Default for Frames {
@@ -96,6 +115,31 @@ impl Frames {
             built: 0,
             marks: Vec::new(),
             handed_in: std::time::Duration::ZERO,
+            records: false,
+            spare: Vec::new(),
+            stream_thread: None,
+        }
+    }
+
+    /// The records of one frame's draws (with [`Frames::records`] on), as
+    /// [`Frames::frame_blended`] builds the stream, the copy to the XFB at their end.
+    pub fn frame_records(
+        &mut self,
+        game: &Game,
+        data: &Archives,
+        draws: &[Draw],
+        blend: Option<Blend<'_>>,
+    ) -> Records {
+        assert!(self.records, "records asked for with records off");
+        self.build(game, data, draws, blend, None, None);
+        self.gx.records.take().unwrap_or_default()
+    }
+
+    /// Gives records back to build into again.
+    pub fn give_back(&mut self, mut r: Records) {
+        r.clear();
+        if self.spare.len() < 8 {
+            self.spare.push(r);
         }
     }
 
@@ -115,7 +159,11 @@ impl Frames {
         draws: &[Draw],
         blend: Option<Blend<'_>>,
     ) -> Vec<u8> {
-        self.build(game, data, draws, blend, None, None)
+        // The stream's bytes whatever `records` says.
+        let records = std::mem::replace(&mut self.records, false);
+        let fifo = self.build(game, data, draws, blend, None, None);
+        self.records = records;
+        fifo
     }
 
     /// The frame [`Frames::frame_blended`] builds, handed to `to` in pieces as it's built
@@ -132,7 +180,13 @@ impl Frames {
         to: &mut dyn Stream,
     ) {
         let rest = self.build(game, data, draws, blend, Some(to), None);
-        to.piece(&self.space, &rest, &self.marks);
+        match self.gx.records.take() {
+            Some(mut r) => {
+                to.records(&self.space, &mut r, &self.marks);
+                self.give_back(r);
+            }
+            None => to.piece(&self.space, &rest, &self.marks),
+        }
     }
 
     /// The frame [`Frames::frame_streamed`] hands to `to`, with `to` running each piece on a
@@ -196,41 +250,67 @@ impl Frames {
         self.hsd.camera_recorded = None;
         self.hsd.model_fix = None;
         self.hsd.tags_camera = false;
+        // Storage handed back holds what was last built into it: the frame starts empty.
+        self.gx.records = self.records.then(|| {
+            let mut r = self.spare.pop().unwrap_or_default();
+            r.clear();
+            // What was written as bytes before (`GXInit`'s, at the first frame) goes first.
+            if !self.gx.fifo.is_empty() {
+                r.stream(&self.gx.fifo);
+                self.gx.fifo.clear();
+            }
+            r
+        });
         let Frames {
             gx,
             hsd,
             space,
             marks,
             handed_in,
+            spare: kept,
+            stream_thread,
             ..
         } = self;
         let space: &Space = space;
         let Some(run) = piped else {
             return build_rest(gx, hsd, space, marks, (game, data, draws, blend), to);
         };
-        // The pieces run on a thread of their own while the rest are built.
-        std::thread::scope(|s| {
+        // The pieces run on a thread of their own while the rest are built: one kept from frame
+        // to frame (making a thread each frame cost about 0.1 ms, docs/fast-renderer.md).
+        let pool = stream_thread.get_or_insert_with(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .thread_name(|_| "stream".to_owned())
+                .build()
+                .expect("the stream's thread")
+        });
+        let mut spare_records = None;
+        pool.in_place_scope(|s| {
             let (tx, rx) = std::sync::mpsc::channel::<Piece>();
             let (spare_tx, spare) = std::sync::mpsc::channel::<Vec<u8>>();
-            let runner = std::thread::Builder::new()
-                .name("stream".to_owned())
-                .spawn_scoped(s, move || {
-                    let mut marks = Vec::new();
-                    for piece in rx {
-                        match piece {
-                            Piece::Start => run.start(space),
-                            Piece::Bytes(bytes, more) => {
-                                marks.extend_from_slice(&more);
-                                run.piece(space, &bytes, &marks);
-                                let _ = spare_tx.send(bytes);
-                            }
+            let (spare_records_tx, spares) = std::sync::mpsc::channel::<Records>();
+            s.spawn(move |_| {
+                let mut marks = Vec::new();
+                for piece in rx {
+                    match piece {
+                        Piece::Start => run.start(space),
+                        Piece::Bytes(bytes, more) => {
+                            marks.extend_from_slice(&more);
+                            run.piece(space, &bytes, &marks);
+                            let _ = spare_tx.send(bytes);
+                        }
+                        Piece::Records(mut r, more) => {
+                            marks.extend_from_slice(&more);
+                            run.records(space, &mut r, &marks);
+                            let _ = spare_records_tx.send(r);
                         }
                     }
-                })
-                .expect("the stream's thread");
+                }
+            });
             let mut pipe = Pipe {
                 tx,
                 spare,
+                spare_records: spares,
                 marks: 0,
             };
             let last = build_rest(
@@ -241,11 +321,24 @@ impl Frames {
                 (game, data, draws, blend),
                 Some(&mut pipe),
             );
-            pipe.piece(space, &last, marks);
-            drop(pipe);
+            match gx.records.as_mut() {
+                Some(r) => pipe.records(space, r, marks),
+                None => pipe.piece(space, &last, marks),
+            }
+            let Pipe {
+                spare_records: spares,
+                ..
+            } = pipe;
+            spare_records = Some(spares);
             *handed_in = start.elapsed();
-            runner.join().expect("the stream's thread");
         });
+        // The scope waited for the stream's thread to run every piece.
+        if let Some(spares) = spare_records {
+            kept.extend(spares.try_iter().take(8));
+        }
+        if let Some(r) = gx.records.take() {
+            kept.push(r);
+        }
         Vec::new()
     }
 }
@@ -256,12 +349,15 @@ enum Piece {
     Start,
     /// A piece's bytes, and the marks added since the last.
     Bytes(Vec<u8>, Vec<(u32, u32)>),
+    /// A piece's records, and the marks added since the last.
+    Records(Records, Vec<(u32, u32)>),
 }
 
 /// Hands a piped frame's pieces to the thread that runs them.
 struct Pipe {
     tx: std::sync::mpsc::Sender<Piece>,
     spare: std::sync::mpsc::Receiver<Vec<u8>>,
+    spare_records: std::sync::mpsc::Receiver<Records>,
     /// The marks handed on so far.
     marks: usize,
 }
@@ -281,6 +377,23 @@ impl Stream for Pipe {
         self.marks = marks.len();
         self.tx
             .send(Piece::Bytes(piece, more))
+            .expect("the stream's thread stopped");
+    }
+
+    fn records(&mut self, _space: &Space, records: &mut Records, marks: &[(u32, u32)]) {
+        // Copied, as a piece's bytes are: the build keeps its storage, grown to a piece's size,
+        // rather than starting each piece on new storage (on the worker the build took up to
+        // 0.25 ms more a frame so).
+        let mut piece = self.spare_records.try_recv().unwrap_or_default();
+        piece.clear();
+        piece.ops.extend_from_slice(&records.ops);
+        piece.words.extend_from_slice(&records.words);
+        piece.bytes.extend_from_slice(&records.bytes);
+        piece.names.extend_from_slice(&records.names);
+        let more = marks[self.marks.min(marks.len())..].to_vec();
+        self.marks = marks.len();
+        self.tx
+            .send(Piece::Records(piece, more))
             .expect("the stream's thread stopped");
     }
 }
@@ -315,23 +428,36 @@ fn build_rest(
     ctx.gx.invalidate_tex_all();
     ctx.start_render(false);
     marks.clear();
-    // Bytes handed on so far: the marks count from the frame's start.
+    // Bytes (or ops) handed on so far: the marks count from the frame's start.
     let mut sent = 0u32;
+    let least = if ctx.gx.records.is_some() {
+        RECORDS_PIECE
+    } else {
+        STREAM_PIECE
+    };
     let mut i = 0;
     while i < draws.len() {
         if let Some(to) = to.as_deref_mut()
-            && ctx.gx.fifo.len() >= STREAM_PIECE
+            && ctx.gx.written() >= least
             && !ctx.gx.in_display_list()
         {
-            to.piece(ctx.space, &ctx.gx.fifo, marks);
-            sent += ctx.gx.fifo.len() as u32;
-            ctx.gx.fifo.clear();
+            sent += ctx.gx.written() as u32;
+            match ctx.gx.records.as_mut() {
+                Some(r) => {
+                    to.records(ctx.space, r, marks);
+                    r.clear();
+                }
+                None => {
+                    to.piece(ctx.space, &ctx.gx.fifo, marks);
+                    ctx.gx.fifo.clear();
+                }
+            }
         }
-        marks.push((sent + ctx.gx.fifo.len() as u32, i as u32));
+        marks.push((sent + ctx.gx.written() as u32, i as u32));
         i += ctx.draw(draws, i);
     }
     // What the frame sends after its draws (the copy to the XFB) is the list's end.
-    marks.push((sent + ctx.gx.fifo.len() as u32, draws.len() as u32));
+    marks.push((sent + ctx.gx.written() as u32, draws.len() as u32));
     if let Some(n) = ctx.hsd.lights_after_render_mode.take() {
         ctx.load_lights(n);
     }

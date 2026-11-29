@@ -367,3 +367,61 @@ fn project_identity() {
     let (sx, sy, sz) = project(0.5, 0.5, -0.25, &mtx, &pm, &vp);
     assert_eq!((sx, sy, sz), (480.0, 120.0, 1.25));
 }
+
+/// With records on, every SDK call writes what it writes as bytes: a sequence of calls of every
+/// kind of command (registers, matrices, lights, the viewport and projection, primitives, display
+/// lists, flushes) encodes to the same stream either way, and a list called by a name keeps it.
+#[test]
+fn records_encode_to_the_stream() {
+    let calls = |gx: &mut Gx| {
+        gx.init();
+        gx.set_viewport(0.0, 0.0, 640.0, 480.0, 0.0, 1.0);
+        let m = [
+            [1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0],
+            [9.0, 10.0, 11.0, 12.0],
+        ];
+        gx.load_pos_mtx_imm(&m, GX_PNMTX0);
+        gx.load_nrm_mtx_imm(&m, GX_PNMTX0);
+        gx.load_tex_mtx_imm(&m, GX_TEXMTX0, GX_MTX3X4);
+        gx.load_tex_mtx_imm(&m[..2], GX_TEXMTX1, GX_MTX2X4);
+        gx.load_pos_mtx_indx(3, GX_PNMTX1);
+        let mut light = LightObj::default();
+        gx.init_light_color(&mut light, Color::new(1, 2, 3, 4));
+        gx.load_light_obj_imm(&light, 1);
+        gx.clear_vtx_desc();
+        gx.set_vtx_desc(GX_VA_POS, GX_DIRECT);
+        gx.set_vtx_attr_fmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+        gx.begin(GX_TRIANGLES, GX_VTXFMT0, 3);
+        for v in [0.0, 1.0, 2.0] {
+            gx.position3f32(v, v + 0.5, -v);
+        }
+        gx.end();
+        gx.list_name = Some([1, 2, 3, 4]);
+        gx.call_display_list(0x0080_0000, 64);
+        gx.invalidate_vtx_cache();
+        gx.flush();
+    };
+    let mut bytes = Gx::new();
+    calls(&mut bytes);
+    let mut recorded = Gx::new();
+    recorded.records = Some(Default::default());
+    calls(&mut recorded);
+    assert!(recorded.fifo.is_empty());
+    let r = recorded.records.take().unwrap();
+    assert_eq!(r.encode(), bytes.fifo);
+    assert_eq!(r.names, [[1, 2, 3, 4]]);
+}
+
+/// The arrays a caller named stop being named once any array is set again.
+#[test]
+fn setting_an_array_forgets_whose_arrays_are_set() {
+    let mut gx = Gx::new();
+    let verts = melee_data::archive::DataRef {
+        archive: melee_data::archive::ArchiveId(1),
+        offset: 0x40,
+    };
+    gx.arrays_of = Some(verts);
+    gx.set_array(GX_VA_TEX0, 0x0080_0000, 2);
+    assert_eq!(gx.arrays_of, None);
+}

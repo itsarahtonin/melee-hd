@@ -63,12 +63,12 @@ pub fn project(
 impl Gx {
     /// The projection's registers, after `GXSetProjection` or `GXSetProjectionv`.
     fn write_projection(&mut self) {
-        self.write_u8(0x10);
-        self.write_u32(0x0006_1020);
-        for v in self.data.proj_mtx {
-            self.write_f32(v);
+        let mut words = [0u32; 7];
+        for (w, v) in words.iter_mut().zip(self.data.proj_mtx) {
+            *w = v.to_bits();
         }
-        self.write_u32(self.data.proj_type);
+        words[6] = self.data.proj_type;
+        self.write_xf_words(0x1020, &words);
     }
 
     #[doc(alias = "GXSetProjection")]
@@ -111,43 +111,38 @@ impl Gx {
 
     /// `WriteMTXPS4x3`: 12 floats, rows in order (`psq_st` keeps their bits).
     #[doc(alias = "WriteMTXPS4x3")]
-    fn write_mtx_ps_4x3(&mut self, mtx: &[[f32; 4]]) {
+    fn mtx_ps_4x3(mtx: &[[f32; 4]]) -> [u32; 12] {
         let broken = crate::mutation::on("WriteMTXPS4x3");
-        for row in &mtx[..3] {
-            for &v in row {
-                self.write_f32(if broken { v * 2.0 } else { v });
-            }
-        }
+        std::array::from_fn(|i| {
+            let v = mtx[i / 4][i % 4];
+            (if broken { v * 2.0 } else { v }).to_bits()
+        })
     }
 
     /// `WriteMTXPS4x2`: the first two rows.
     #[doc(alias = "WriteMTXPS4x2")]
-    fn write_mtx_ps_4x2(&mut self, mtx: &[[f32; 4]]) {
+    fn mtx_ps_4x2(mtx: &[[f32; 4]]) -> [u32; 8] {
         let broken = crate::mutation::on("WriteMTXPS4x2");
-        for row in &mtx[..2] {
-            for &v in row {
-                self.write_f32(if broken { v * 2.0 } else { v });
-            }
-        }
+        std::array::from_fn(|i| {
+            let v = mtx[i / 4][i % 4];
+            (if broken { v * 2.0 } else { v }).to_bits()
+        })
     }
 
     /// `WriteMTXPS3x3from3x4`: the 3x3 part of `mtx`, rows in order.
     #[doc(alias = "WriteMTXPS3x3from3x4")]
-    fn write_mtx_ps_3x3_from_3x4(&mut self, mtx: &[[f32; 4]; 3]) {
+    fn mtx_ps_3x3_from_3x4(mtx: &[[f32; 4]; 3]) -> [u32; 9] {
         let broken = crate::mutation::on("WriteMTXPS3x3from3x4");
-        for row in mtx {
-            for &v in &row[..3] {
-                self.write_f32(if broken { v * 2.0 } else { v });
-            }
-        }
+        std::array::from_fn(|i| {
+            let v = mtx[i / 3][i % 3];
+            (if broken { v * 2.0 } else { v }).to_bits()
+        })
     }
 
     #[doc(alias = "GXLoadPosMtxImm")]
     pub fn load_pos_mtx_imm(&mut self, mtx: &[[f32; 4]; 3], id: u32) {
         let addr = id * 4;
-        self.write_u8(0x10);
-        self.write_u32(addr | 0xB0000);
-        self.write_mtx_ps_4x3(mtx);
+        self.write_xf_words(addr, &Self::mtx_ps_4x3(mtx));
     }
 
     /// `GXLoadPosMtxIndx`.
@@ -156,29 +151,21 @@ impl Gx {
         set_field(&mut r, 12, 0, id * 4);
         set_field(&mut r, 4, 12, 11);
         set_field(&mut r, 16, 16, u32::from(mtx_indx));
-        self.write_u8(0x20);
-        self.write_u32(r);
+        self.write_xf_indexed(0x20, r);
     }
 
     /// `GXLoadNrmMtxImm`: the 3x3 part of `mtx` (`WriteMTXPS3x3from3x4`).
     #[doc(alias = "GXLoadNrmMtxImm")]
     pub fn load_nrm_mtx_imm(&mut self, mtx: &[[f32; 4]; 3], id: u32) {
         let addr = id * 3 + 0x400;
-        self.write_u8(0x10);
-        self.write_u32(addr | 0x80000);
-        self.write_mtx_ps_3x3_from_3x4(mtx);
+        self.write_xf_words(addr, &Self::mtx_ps_3x3_from_3x4(mtx));
     }
 
     /// `GXLoadNrmMtxImm3x3`.
     pub fn load_nrm_mtx_imm3x3(&mut self, mtx: &[[f32; 3]; 3], id: u32) {
         let addr = id * 3 + 0x400;
-        self.write_u8(0x10);
-        self.write_u32(addr | 0x80000);
-        for row in mtx {
-            for &v in row {
-                self.write_f32(v);
-            }
-        }
+        let words: [u32; 9] = std::array::from_fn(|i| mtx[i / 3][i % 3].to_bits());
+        self.write_xf_words(addr, &words);
     }
 
     /// `GXLoadNrmMtxIndx3x3`.
@@ -187,8 +174,7 @@ impl Gx {
         set_field(&mut r, 12, 0, id * 3 + 0x400);
         set_field(&mut r, 4, 12, 8);
         set_field(&mut r, 16, 16, u32::from(mtx_indx));
-        self.write_u8(0x28);
-        self.write_u32(r);
+        self.write_xf_indexed(0x28, r);
     }
 
     #[doc(alias = "GXSetCurrentMtx")]
@@ -205,13 +191,13 @@ impl Gx {
         } else {
             id * 4
         };
+        // The original's count follows the type, its words the rows written.
         let count = if ty == GX_MTX2X4 { 8 } else { 12 };
-        self.write_u8(0x10);
-        self.write_u32(addr | ((count - 1) << 16));
         if ty == GX_MTX3X4 {
-            self.write_mtx_ps_4x3(mtx);
+            self.write_xf_words(addr, &Self::mtx_ps_4x3(mtx));
         } else {
-            self.write_mtx_ps_4x2(mtx);
+            debug_assert_eq!(count, 8);
+            self.write_xf_words(addr, &Self::mtx_ps_4x2(mtx));
         }
     }
 
@@ -227,8 +213,7 @@ impl Gx {
         set_field(&mut r, 12, 0, offset);
         set_field(&mut r, 4, 12, count - 1);
         set_field(&mut r, 16, 16, u32::from(mtx_indx));
-        self.write_u8(0x30);
-        self.write_u32(r);
+        self.write_xf_indexed(0x30, r);
     }
 
     #[doc(alias = "GXSetViewportJitter")]
@@ -267,11 +252,8 @@ impl Gx {
             let side_x = g.fg_side_x;
             self.set_range(mem(nearz), side_x);
         }
-        self.write_u8(0x10);
-        self.write_u32(0x5101A);
-        for v in [sx, sy, sz, ox, oy, oz] {
-            self.write_f32_reg(v);
-        }
+        let words = [sx, sy, sz, ox, oy, oz].map(fp::stfs);
+        self.write_xf_words(0x101A, &words);
         self.data.bp_sent = 1;
     }
 

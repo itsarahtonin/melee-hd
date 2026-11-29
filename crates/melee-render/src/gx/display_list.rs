@@ -8,6 +8,8 @@ use super::{Gx, GxData};
 pub(super) struct Saved {
     fifo: Vec<u8>,
     data: Option<Box<GxData>>,
+    /// Records, when on: a list is built as bytes whatever the output.
+    records: Option<melee_gx::records::Records>,
 }
 
 impl Gx {
@@ -20,7 +22,12 @@ impl Gx {
         let data = (self.data.dl_save_context != 0).then(|| Box::new(self.data.clone()));
         self.data.in_disp_list = 1;
         let fifo = std::mem::take(&mut self.fifo);
-        self.display_list = Some(Saved { fifo, data });
+        let records = self.records.take();
+        self.display_list = Some(Saved {
+            fifo,
+            data,
+            records,
+        });
     }
 
     /// `GXEndDisplayList`: the list's bytes (the original returns their count). With
@@ -33,6 +40,7 @@ impl Gx {
         let list = match self.display_list.take() {
             Some(saved) => {
                 let list = std::mem::replace(&mut self.fifo, saved.fifo);
+                self.records = saved.records;
                 if let Some(data) = saved.data {
                     let cp_enable = self.data.cp_enable;
                     self.data = *data;
@@ -57,8 +65,6 @@ impl Gx {
         if self.data.unk == 0 && self.data.bp_sent == 0 {
             self.send_flush_prim();
         }
-        self.write_u8(0x40);
-        self.write_u32(list);
-        self.write_u32(nbytes);
+        self.write_call(list, nbytes);
     }
 }
