@@ -637,6 +637,8 @@ texts! {
     ReplayFailed = "The replay couldn't start: {error}";
     MeleeStopped = "Melee stopped.";
     MeleeStoppedWhy = "Melee stopped: {why}";
+    /// The GPU device lost (a driver reset): melee-hd closes (`App::gpu_lost`).
+    GpuLost = "The graphics device was lost (the graphics driver reset), so melee-hd has to close. Start it again to play on.";
     /// Restart Melee…'s question and its button.
     RestartQuestion = "Restart Melee from power-on? Anything the game hasn't saved is lost.";
     Restart = "Restart";

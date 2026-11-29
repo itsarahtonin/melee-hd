@@ -430,6 +430,7 @@ pub static TEXTS: &[(Text, &str)] = table! {
     ReplayFailed = "录像无法开始：{error}";
     MeleeStopped = "Melee 已停止。";
     MeleeStoppedWhy = "Melee 已停止：{why}";
+    GpuLost = "图形设备已丢失（图形驱动已重置），melee-hd 需要关闭。请重新启动以继续游戏。";
     RestartQuestion = "要从开机重启 Melee 吗？游戏未保存的内容将丢失。";
     Restart = "重启";
     RecordingsFolderTitle = "要列出的录像文件夹";

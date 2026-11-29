@@ -66,6 +66,8 @@ struct Shared {
     adapter: wgpu::Adapter,
     /// Each of [`SETS`]' devices, in its order, or why it couldn't be made.
     devices: Vec<Result<(wgpu::Device, wgpu::Queue), String>>,
+    /// [`device_to_lose`]'s, taken once.
+    to_lose: std::sync::Mutex<Option<Result<(wgpu::Device, wgpu::Queue), String>>>,
 }
 
 static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
@@ -79,22 +81,22 @@ fn shared() -> Option<&'static Shared> {
         if crate::needs::software(&info) {
             return Err(format!("{} is a software adapter", info.name));
         }
-        let devices = SETS
-            .iter()
-            .map(|set| {
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    label: Some("melee-gpu tests"),
-                    required_features: set.features(&adapter),
-                    required_limits: limits.clone(),
-                    ..Default::default()
-                }))
-                .map_err(|e| format!("no GPU device with {set:?}'s features ({e})"))
-            })
-            .collect();
+        let make = |set: FeatureSet| {
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("melee-gpu tests"),
+                required_features: set.features(&adapter),
+                required_limits: limits.clone(),
+                ..Default::default()
+            }))
+            .map_err(|e| format!("no GPU device with {set:?}'s features ({e})"))
+        };
+        let devices = SETS.iter().map(|&set| make(set)).collect();
+        let to_lose = std::sync::Mutex::new(Some(make(FeatureSet::Player)));
         Ok(Shared {
             instance,
             adapter,
             devices,
+            to_lose,
         })
     });
     match shared {
@@ -126,6 +128,20 @@ pub fn device(set: FeatureSet) -> Option<(wgpu::Device, wgpu::Queue)> {
     let at = SETS.iter().position(|&k| k == set).expect("a set of SETS");
     match &s.devices[at] {
         Ok(d) => Some(d.clone()),
+        Err(e) => {
+            eprintln!("skipped: {e}");
+            None
+        }
+    }
+}
+
+/// A device of its own with [`FeatureSet::Player`]'s features, and its queue, for the one test
+/// in the process that loses its device on purpose (`Device::destroy`): made with the others at
+/// the start, and given once; `None` after, or (noted on stderr) where there's none (skip).
+pub fn device_to_lose() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let s = shared()?;
+    match s.to_lose.lock().unwrap_or_else(|p| p.into_inner()).take()? {
+        Ok(d) => Some(d),
         Err(e) => {
             eprintln!("skipped: {e}");
             None

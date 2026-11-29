@@ -1781,6 +1781,11 @@ struct App {
     still: Option<melee_sim::game::vs_match::Frame>,
     /// A display setting changed while the panel shows: the paused frame is drawn again.
     redraw: bool,
+    /// `MELEE_LOSE_GPU_AT=TICK` (tests): the GPU device is lost on purpose once the match has
+    /// run this many ticks ([`melee_gpu::lost::Watch::lose`]).
+    lose_at: Option<u64>,
+    /// The GPU device was lost: the player stopped ([`App::gpu_lost`]).
+    gpu_lost: bool,
 }
 
 /// [`App::give_snapshot`], with the console's view in `view` and the GPU `gpu`: the snapshot's
@@ -3545,6 +3550,16 @@ impl App {
         self.open_panel();
     }
 
+    /// The GPU device was lost (a driver reset): nothing can be drawn any more, the panel
+    /// included, so the player stops as a quit does, its sessions' recordings saved, and says
+    /// why once the window is gone ([`run`]). Making the device and everything on it anew
+    /// would keep it going, but everything that draws holds the device.
+    fn gpu_lost(&mut self, event_loop: &ActiveEventLoop) {
+        self.gpu_lost = true;
+        self.quit = true;
+        event_loop.exit();
+    }
+
     /// Report a bug: the zip saved in the settings folder and shown; what the panel says, and
     /// whether it went well.
     fn report_bug(&mut self) -> (String, bool) {
@@ -4699,6 +4714,15 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.quit {
+            return;
+        }
+        if self.lose_at.is_some_and(|t| self.ticks >= t) {
+            self.lose_at = None;
+            eprintln!("the GPU lost on purpose at tick {}", self.ticks);
+            self.gpu.lost.lose(&self.gpu.device);
+        }
+        if self.gpu.lost.lost() {
+            self.gpu_lost(event_loop);
             return;
         }
         if std::mem::take(&mut self.leave_asked) {
@@ -6124,6 +6148,10 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         rebuild: display::Rebuild::default(),
         still: None,
         redraw: false,
+        lose_at: std::env::var("MELEE_LOSE_GPU_AT")
+            .ok()
+            .and_then(|v| v.parse().ok()),
+        gpu_lost: false,
         args,
     };
     progress::mark("the controllers opened");
@@ -6256,6 +6284,14 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     }
     if let (Some(p), Some(log)) = (&app.probe, &app.args.latency_log) {
         p.write(log);
+    }
+    if app.gpu_lost {
+        // Said with the window gone, which a fullscreen window's message box could be under.
+        app.front = None;
+        app.meter = None;
+        app.shown = None;
+        console::fatal(text::Text::GpuLost.get());
+        return ExitCode::FAILURE;
     }
     if let Err(e) = r {
         console::fatal(&format!("the window failed: {e}"));

@@ -583,7 +583,7 @@ pub fn shot(
     );
     gpu.queue.submit([encoder.finish()]);
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let _ = melee_gpu::lost::wait(&gpu.device);
     let bytes = buffer
         .slice(..)
         .get_mapped_range()
