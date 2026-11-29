@@ -352,6 +352,10 @@ struct Jobs {
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
+    /// An uber pipeline taken waits before it's made (tests: what the other threads take
+    /// meanwhile).
+    #[cfg(test)]
+    hold_uber: bool,
 }
 
 impl Jobs {
@@ -723,6 +727,13 @@ impl Specializer {
                                     jobs = queue.cond.wait(jobs).unwrap();
                                 }
                             };
+                            #[cfg(test)]
+                            if job.id == UBER {
+                                let mut jobs = queue.jobs.lock().unwrap();
+                                while jobs.hold_uber && !jobs.closed {
+                                    jobs = queue.cond.wait(jobs).unwrap();
+                                }
+                            }
                             let made = make(&maker, &modules, &job);
                             if job.id == UBER {
                                 queue.jobs.lock().unwrap().making_uber -= 1;
@@ -1129,6 +1140,14 @@ impl Specializer {
     pub(crate) fn pause(&mut self, paused: bool) {
         let w = self.workers();
         w.queue.jobs.lock().unwrap().paused = paused;
+        w.queue.cond.notify_all();
+    }
+
+    /// Holds the uber pipelines the threads take before they're made, or lets them go (tests).
+    #[cfg(test)]
+    pub(crate) fn hold_uber(&mut self, hold: bool) {
+        let w = self.workers();
+        w.queue.jobs.lock().unwrap().hold_uber = hold;
         w.queue.cond.notify_all();
     }
 
