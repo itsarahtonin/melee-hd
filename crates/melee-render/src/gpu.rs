@@ -150,7 +150,7 @@ impl Memory for Host<'_> {
         else {
             return false;
         };
-        self.draw_parts(state, &parts);
+        self.draw_meshes(state, &parts);
         true
     }
 
@@ -171,14 +171,14 @@ impl Memory for Host<'_> {
         else {
             return false;
         };
-        self.draw_parts(state, &parts);
+        self.draw_meshes(state, &parts);
         true
     }
 }
 
 impl Host<'_> {
     /// Draws a display list's mesh, in its parts.
-    fn draw_parts(&self, state: &State, parts: &crate::meshes::Parts) {
+    fn draw_meshes(&self, state: &State, parts: &crate::meshes::Parts) {
         let mut r = self.renderer.borrow_mut();
         for mesh in parts.iter() {
             if let Some(o) = self.observer {
