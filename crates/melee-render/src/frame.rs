@@ -371,9 +371,15 @@ impl Stream for Pipe {
     }
 
     fn records(&mut self, _space: &Space, records: &mut Records, marks: &[(u32, u32)]) {
+        // Copied, as a piece's bytes are: the build keeps its storage, grown to a piece's size,
+        // rather than starting each piece on new storage (on the worker the build took up to
+        // 0.25 ms more a frame so).
         let mut piece = self.spare_records.try_recv().unwrap_or_default();
         piece.clear();
-        std::mem::swap(&mut piece, records);
+        piece.ops.extend_from_slice(&records.ops);
+        piece.words.extend_from_slice(&records.words);
+        piece.bytes.extend_from_slice(&records.bytes);
+        piece.names.extend_from_slice(&records.names);
         let more = marks[self.marks.min(marks.len())..].to_vec();
         self.marks = marks.len();
         self.tx

@@ -353,10 +353,10 @@ impl Gpu {
         self.records
     }
 
-    /// Builds the fast renderer's frames as records, or as the stream (the exact renderer's
-    /// frames are always the stream's).
+    /// Builds the fast renderer's frames as records, or as the stream: for a renderer with the
+    /// mesh cache (records name the lists its meshes stand for), never the exact one.
     pub fn set_records(&mut self, on: bool) {
-        self.records = on && self.streamed;
+        self.records = on && self.meshes.is_some();
     }
 
     /// How the last frame's records drew: their ops, primitives, and display lists drawn from
