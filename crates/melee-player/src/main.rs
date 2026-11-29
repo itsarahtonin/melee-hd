@@ -1576,6 +1576,9 @@ struct App {
     inflight: VecDeque<InFlight>,
     /// With Interpolate or Extrapolate: a frame's lead before its refresh.
     frame_lead: jit::Lead,
+    /// The frames meant for refreshes, matched to when they reached the screen where the
+    /// presentation feedback says: the measured misses.
+    on_screen: jit::OnScreen,
     /// Latency log rows waiting for their frames' GPU times.
     rows: VecDeque<Row>,
     stats: Stats,
@@ -2262,6 +2265,9 @@ impl App {
             .gpu_done
             .get_or_insert_with(|| present::GpuDone::new(device));
         let id = g.watch(shown.submission.clone());
+        if let Some(t) = target {
+            self.on_screen.sent(shown.number, t, paced);
+        }
         if self.inflight.len() >= 64 {
             self.inflight.pop_front();
         }
@@ -2311,6 +2317,9 @@ impl App {
             } else {
                 self.jit.ready(f.start, f.target, at, self.grid)
             };
+            if let Some(m) = missed {
+                self.on_screen.ready(f.number, m);
+            }
             if let Some(r) = self.rows.iter_mut().find(|r| r.id == Some(id)) {
                 let from = r.tick.at.unwrap_or(f.start);
                 if let Some(t) = &mut r.tick.frame {
@@ -2336,6 +2345,13 @@ impl App {
                 if let Some(p) = &mut self.pacer {
                     p.displayed(d.at);
                 }
+                // A frame meant for a refresh: shown late, the frames queued behind it wait a
+                // refresh fewer, and the lead takes the measured miss ([`jit::OnScreen`]).
+                if let Some(g) = self.grid
+                    && let Some(v) = self.on_screen.displayed(d.number, d.at, g.period)
+                {
+                    self.measured(v);
+                }
             }
             if let Some(r) = self.rows.iter_mut().find(|r| r.number == Some(d.number))
                 && let Some(t) = &mut r.tick.frame
@@ -2358,6 +2374,33 @@ impl App {
             }
             let r = self.rows.pop_front().expect("a row");
             self.log_tick(r.tick);
+        }
+    }
+
+    /// What a frame's measured time on screen said: to the frames' lead and pacer with
+    /// Interpolate or Extrapolate, else to the ticks' schedule.
+    fn measured(&mut self, v: jit::Verdict) {
+        match v {
+            jit::Verdict::OnTime { paced: true } => self.frame_lead.shown(false),
+            jit::Verdict::OnTime { paced: false } => self.jit.lead.shown(false),
+            jit::Verdict::Late {
+                by,
+                paced: true,
+                blame,
+            } => {
+                if let Some(p) = &mut self.pacer {
+                    p.shown_late(by);
+                }
+                self.jit.counts.shown_late(blame);
+                if blame {
+                    self.frame_lead.shown(true);
+                }
+            }
+            jit::Verdict::Late {
+                by,
+                paced: false,
+                blame,
+            } => self.jit.shown_late(by, blame),
         }
     }
 
@@ -2566,6 +2609,7 @@ impl App {
             self.jit.due().max(Instant::now()),
         );
         self.frame_lead = jit::Lead::new(self.margin, self.jit.tick() / 2);
+        self.on_screen = jit::OnScreen::default();
         self.policy = None;
         self.inflight.clear();
     }
@@ -5036,6 +5080,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         gpu_done: None,
         inflight: VecDeque::new(),
         frame_lead: jit::Lead::new(args.jit_margin, Duration::from_secs_f64(0.5 / TICK_RATE)),
+        on_screen: jit::OnScreen::default(),
         rows: VecDeque::new(),
         stats: Stats::default(),
         quit: false,
@@ -5168,21 +5213,29 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         }
         log.display = display_text(app.grid, app.monitor_hz, &app.vrr);
         log.added_delay = app.delay.frames();
+        let lead = if app.mode.paced() {
+            &app.frame_lead
+        } else {
+            &app.jit.lead
+        };
         log.timing = format!(
-            "tick timing {}: {}{}, margin {:.2} ms at the end",
+            "tick timing {}: {}{}, margin {:.2} ms at the end{}",
             app.timing.key(),
             app.policy.map_or("no ticks", jit::Policy::name),
             app.grid.map_or(String::new(), |g| format!(
                 ", refreshes every {:.3} ms",
                 g.period.as_secs_f64() * 1000.0
             )),
-            if app.mode.paced() {
-                app.frame_lead.margin()
+            lead.margin().as_secs_f64() * 1000.0,
+            // Only where frames were measured late on screen ([`jit::OnScreen`]).
+            if lead.screen().is_zero() && app.jit.counts.drained == 0 {
+                String::new()
             } else {
-                app.jit.lead.margin()
+                format!(
+                    ", and {:.2} ms more for frames measured late on screen",
+                    lead.screen().as_secs_f64() * 1000.0
+                )
             }
-            .as_secs_f64()
-                * 1000.0
         );
         log.counts = app.jit.counts;
         log.finish();
