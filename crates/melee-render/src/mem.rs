@@ -346,6 +346,13 @@ impl Space {
         (n <= log.len()).then(|| log.iter().skip(log.len() - n).copied().collect())
     }
 
+    /// Where image `what` is (start, end), if it's been made ([`Space::dynamic`]).
+    pub fn dynamic_span(&self, what: Dynamic) -> Option<(u32, u32)> {
+        let ranges = self.ranges.lock().unwrap();
+        let d = ranges.dynamic.iter().find(|d| d.what == what)?;
+        Some((d.start, d.start + d.size))
+    }
+
     /// Keeps the range of the archive holding `phys`, if one does, for good: a copy from the
     /// EFB went there.
     pub fn pin_at(&self, phys: u32) {
