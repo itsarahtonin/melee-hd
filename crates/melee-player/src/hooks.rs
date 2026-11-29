@@ -49,9 +49,6 @@ use melee_sim::input::pad::{PadStatus, TRIGGER_Z};
 /// How long Z is held in the main menu's lists before the panel opens: a second.
 pub const HOLD_TICKS: u32 = 60;
 
-/// What the player draws under the Options list.
-pub const OPTIONS_LINE: &str = "Z: melee-hd settings";
-
 /// The main menu's lists' thinks (`mn_803EB6B0`'s), the Options list's among them.
 const LISTS: [u32; 10] = [
     mn::THINK_MAIN,

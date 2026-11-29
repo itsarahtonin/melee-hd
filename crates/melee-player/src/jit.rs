@@ -93,11 +93,11 @@ pub enum Timing {
 
 impl Timing {
     /// The settings panel's choices, with their names.
-    pub const CHOICES: [(Timing, &str); 4] = [
-        (Timing::Auto, "Just in time, auto (recommended)"),
-        (Timing::Refresh, "Just in time, fixed refresh"),
-        (Timing::Vrr, "Just in time, variable refresh"),
-        (Timing::Timer, "Fixed timer"),
+    pub const CHOICES: [(Timing, crate::text::Text); 4] = [
+        (Timing::Auto, crate::text::Text::TimingAuto),
+        (Timing::Refresh, crate::text::Text::TimingRefresh),
+        (Timing::Vrr, crate::text::Text::TimingVrr),
+        (Timing::Timer, crate::text::Text::TimingTimer),
     ];
 
     pub fn parse(v: &str) -> Result<Timing, String> {
@@ -125,7 +125,7 @@ impl Timing {
         Timing::CHOICES
             .iter()
             .find(|(t, _)| *t == self)
-            .map_or("?", |(_, n)| n)
+            .map_or("?", |(_, n)| n.get())
     }
 
     /// How ticks are placed for a display refreshing at `grid` (when its refresh times are

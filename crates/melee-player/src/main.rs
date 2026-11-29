@@ -140,6 +140,7 @@ mod settings;
 mod sound;
 #[cfg(test)]
 mod state_only_tests;
+mod text;
 mod timing;
 mod ui;
 mod update;
@@ -1604,9 +1605,6 @@ enum Restored {
     ChangeDisc(String),
 }
 
-/// What the meter says while Melee powers on, when that's slow.
-const STARTING: &str = "Starting Melee\u{2026}";
-
 /// A replay's or a command-line match's session, held while its renderer waits for the saved
 /// lists and its first frames are drawn ahead ([`ahead`]), the window showing the meter.
 struct First {
@@ -2317,7 +2315,7 @@ impl App {
         self.stats.ticks += 1;
         self.ticks += 1;
         if let Some(v) = &mut self.viewer {
-            v.ticked(session, self.ticks);
+            v.ticked(session, self.ticks, Some(&f.draws));
         }
         if self.max_ticks.is_some_and(|n| self.ticks >= n) {
             session.ended = true;
@@ -3574,13 +3572,11 @@ impl App {
                     || path.display().to_string(),
                     |n| n.to_string_lossy().into_owned(),
                 );
-                let said = format!(
-                    "Saved {name} ({}) in the settings folder. Nothing was sent.",
-                    report::size_text(size)
-                );
+                let said = text::Text::ReportSaved
+                    .with(&[("file", &name), ("size", &report::size_text(size))]);
                 (said, true)
             }
-            Err(e) => (format!("The bug report couldn't be saved: {e}."), false),
+            Err(e) => (text::Text::ReportFailed.with(&[("error", &e)]), false),
         }
     }
 
@@ -3671,10 +3667,7 @@ impl App {
                 event_loop.exit();
             }
             Action::Restart => {
-                if dialogs::confirm(
-                    "Restart Melee from power-on? Anything the game hasn't saved is lost.",
-                    "Restart",
-                ) {
+                if dialogs::confirm(text::Text::RestartQuestion.get(), text::Text::Restart.get()) {
                     self.restart(None);
                 }
             }
@@ -3997,6 +3990,8 @@ impl App {
             return None;
         }
         let mut v = viewer::Viewer::new(s)?;
+        // Its keyframes built ahead on a thread of their own, so any seek is short.
+        v.build_ahead(s);
         if self.front.is_some() {
             v.leave = viewer::LEAVE_PANEL;
         }
@@ -4198,7 +4193,7 @@ impl App {
         let f = s.tick([melee_sim::input::pad::PadStatus::default(); 4]);
         self.ticks += 1;
         if let (Some(v), Some(s)) = (&mut self.viewer, &self.session) {
-            v.ticked(s, self.ticks);
+            v.ticked(s, self.ticks, Some(&f.draws));
         }
         if !f.draws.is_empty() {
             self.draw_frame(&f.draws, Instant::now(), None);
@@ -4289,9 +4284,20 @@ impl App {
             let (Some(v), Some(s)) = (&mut self.viewer, &mut self.session) else {
                 return;
             };
-            let Some(seek) = v.seek else { return };
+            if v.seek.is_none() {
+                return;
+            }
             let step = v.seek_step(s);
-            self.ticks = seek.at + 1;
+            // A seek's start on Pokémon Stadium, and each stretch it draws, have the renderer
+            // forget screens' copies first (`viewer::Screens`).
+            let forget = v.take_forget();
+            if let (false, Some(r)) = (forget.is_empty(), &mut self.renderer) {
+                r.forget_images(&self.frames.space, &forget);
+            }
+            let Some(seek) = v.seek.or(v.sought) else {
+                return;
+            };
+            self.ticks = seek.at;
             match step {
                 viewer::Step::Quiet => {}
                 viewer::Step::Warm(f) => {
@@ -4350,7 +4356,7 @@ impl App {
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
         (self.booting.is_some() && !paneled && progress::shown(self.boot_started, now)).then(|| {
             progress::View {
-                what: STARTING.to_owned(),
+                what: text::Text::StartingMelee.get().to_owned(),
                 fraction: None,
                 cancelable: false,
             }
@@ -4361,9 +4367,9 @@ impl App {
     /// come, then does what `then` says ([`App::restored`]).
     fn restore(&mut self, r: restore::Pending, then: Restored) {
         let file = r.file();
-        let wait = progress::Wait::start(restore::RESTORING, true, move |p| {
+        let wait = progress::Wait::start(restore::RESTORING.get(), true, move |p| {
             r.run(|what, fraction| {
-                p.say(what);
+                p.say(what.get());
                 p.set(fraction);
                 if p.cancelled() {
                     std::ops::ControlFlow::Break(())
@@ -4383,11 +4389,11 @@ impl App {
     fn restored(&mut self, done: Result<(), Option<String>>, file: String, then: Restored) {
         let why = match done {
             Ok(()) => None,
-            Err(None) => Some(restore::CANCELLED.to_owned()),
-            Err(Some(why)) => Some(format!(
-                "melee-hd can't play {file}:\n{}",
-                settings::capitalized(&why)
-            )),
+            Err(None) => Some(restore::CANCELLED.get().to_owned()),
+            Err(Some(why)) => Some(
+                text::Text::CantPlay
+                    .with(&[("file", &file), ("why", &settings::capitalized(&why))]),
+            ),
         };
         match (then, why) {
             (Restored::PowerOn, None) => self.power_on(),
@@ -4725,7 +4731,7 @@ impl ApplicationHandler for App {
                     if stop.is_some() {
                         self.last_stop = stop;
                     }
-                    self.end_replay(Some(format!("The replay couldn't start: {e}")));
+                    self.end_replay(Some(text::Text::ReplayFailed.with(&[("error", &e)])));
                 }
                 Err((e, stop)) if self.front.is_some() => {
                     eprintln!("{e}");
@@ -4856,7 +4862,8 @@ impl ApplicationHandler for App {
                 // Melee comes back, the panel over it, saying why the replay stopped; the
                 // stop is kept for a bug report.
                 let stop = self.stopped.take();
-                let why = stop.as_ref().map(|s| format!("Melee stopped: {}", s.why));
+                let why =
+                    (stop.as_ref()).map(|s| text::Text::MeleeStoppedWhy.with(&[("why", &s.why)]));
                 if stop.is_some() {
                     self.last_stop = stop;
                 }
@@ -4869,7 +4876,7 @@ impl ApplicationHandler for App {
             } else {
                 let stop = self.stopped.take();
                 self.power_off();
-                self.halted("Melee stopped.".to_owned(), stop);
+                self.halted(text::Text::MeleeStopped.get().to_owned(), stop);
             }
         }
         // A wait's meter draws while it shows.
@@ -5870,7 +5877,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
                 restore::CHECKING
             };
             progress::View {
-                what: what.to_owned(),
+                what: what.get().to_owned(),
                 fraction: Some(f),
                 cancelable: true,
             }
@@ -6274,6 +6281,7 @@ fn main() -> ExitCode {
         settings::folder().display(),
         pipelines::dir().map_or("none".into(), |d| d.display().to_string())
     );
+    text::choose(front::Settings::kept_language());
     let mut args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -6398,7 +6406,7 @@ fn main() -> ExitCode {
         && let Some(r) = restore.take()
         && let Err(why) = r.run_printed()
     {
-        let why = why.unwrap_or_else(|| restore::CANCELLED.to_owned());
+        let why = why.unwrap_or_else(|| restore::CANCELLED.get().to_owned());
         console::fatal(&format!("melee-hd can't play {}: {why}", args.disc));
         return ExitCode::FAILURE;
     }
