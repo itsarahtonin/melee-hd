@@ -2359,12 +2359,17 @@ impl App {
         }
         // When frames reached the screen, where the system says: the rows' shown times, and
         // the display's kind from the refreshes read as they came.
-        let (measures, displayed) = match &mut self.shown {
-            Some(s) => (s.feedback().measures_frames(), s.displayed()),
-            None => (false, Vec::new()),
+        let (measures, steers, displayed) = match &mut self.shown {
+            Some(s) => (
+                s.feedback().measures_frames(),
+                s.feedback().steers(),
+                s.displayed(),
+            ),
+            None => (false, true, Vec::new()),
         };
         for d in displayed {
-            if d.exact {
+            // Watched only (`MELEE_PRESENT_FEEDBACK=watch`): the rows' times alone.
+            if d.exact && steers {
                 self.vrr.add(d.at);
                 if let Some(p) = &mut self.pacer {
                     p.displayed(d.at);
