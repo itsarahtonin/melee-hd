@@ -189,7 +189,10 @@ pub fn start(
         .name("melee-hd ahead".into())
         .stack_size(crate::GAME_STACK)
         .spawn(move || {
-            let draws = n > 0 && melee_gpu::TevMode::from_env() == melee_gpu::TevMode::Async;
+            let mode = melee_gpu::TevMode::for_device(own.device());
+            // On GL (Serial) nothing is made beside the drawing thread: the player draws nothing
+            // ahead there.
+            let draws = n > 0 && mode == melee_gpu::TevMode::Async;
             let saved = lists && crate::pipelines::saved();
             if saved || !draws {
                 if lists {

@@ -47,6 +47,26 @@ pub const ANISOTROPY_HELP: &str = "Sharper textures on surfaces seen at an angle
 pub const SUPERSAMPLING_HELP: &str =
     "Draws at a higher resolution and scales down: smoother edges, at a large cost.";
 pub const SHARPENING_HELP: &str = "Restores detail softened by antialiasing or scaling.";
+/// The renderer's line when the player draws with OpenGL, which draws with the exact one
+/// (`main.rs`' `gpu_for`).
+pub const RENDERER_OPENGL_HELP: &str =
+    "Exact with OpenGL, where the fast renderer draws some surfaces wrong.";
+/// Antialiasing's line when the player draws with OpenGL, which draws one sample a pixel
+/// (`melee_gpu::Renderer::with_device_efb`).
+pub const MSAA_OPENGL_HELP: &str =
+    "Off with OpenGL, which can't read an antialiased picture's depth back.";
+/// The notice over the picture at start when the player draws with a software rasterizer, not a
+/// GPU (`crate::present::StartNotice`).
+pub const SOFTWARE_NOTICE: &str =
+    "No usable graphics card: drawing in software, slowly and with flaws in the picture";
+
+/// The panel's Display section's warning when the player draws with the software rasterizer
+/// `adapter` (`melee_gpu::needs::software`).
+pub fn software_warning(adapter: &str) -> String {
+    format!(
+        "Drawing in software ({adapter}): no graphics card melee-hd can use was found. Expect a low frame rate and flaws in the picture. Updating the graphics driver may help."
+    )
+}
 
 /// The Screen filter's words (task 18's, proposed for Sarah's sign-off): its help line, which
 /// says it's apart from Added delay, the preset's rows and what the present found of the preset.
@@ -62,6 +82,17 @@ pub const PRESET_LOADING: &str = "Loading the preset\u{2026}";
 /// What the panel says of a preset that couldn't be loaded, or failed drawing.
 pub fn preset_failed(why: &str) -> String {
     format!("The preset couldn't be loaded: {why}")
+}
+
+/// The notice over the picture when the preset at `path` fails ([`crate::present::PresetNotice`]):
+/// its file's name and why, on one line.
+pub fn preset_notice(path: &std::path::Path, why: &str) -> String {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("The preset {name} couldn't be loaded: {why}")
 }
 
 /// The Screen filter (task 18 of docs/milestone-7.md; none by default, design call 15): the
@@ -1021,6 +1052,17 @@ pub enum Action {
     ReplaysFolder,
     /// Picks the folder the Screen filter's presets are listed from.
     ChoosePresetFolder,
+    /// The replay viewer's controls under the replay playing ([`crate::viewer`]).
+    Viewer(crate::viewer::Control),
+}
+
+/// What the Recordings tab shows of the replay viewer, while a replay plays.
+#[derive(Clone, Copy)]
+pub struct ViewerView {
+    pub paused: bool,
+    pub speed: crate::viewer::Speed,
+    /// Where the replay is (a seek's target while one runs).
+    pub position: crate::viewer::Position,
 }
 
 /// The panel's tabs.
@@ -1064,6 +1106,8 @@ pub struct Panel {
     pub recordings: crate::recordings::Recordings,
     /// The replay from the Recordings tab playing, by its file's name.
     pub playing: Option<String>,
+    /// The replay viewer's state, while a replay plays.
+    pub viewer: Option<ViewerView>,
     /// Melee or a replay is loading: nothing more starts meanwhile.
     pub busy: bool,
     pub settings: Settings,
@@ -1108,6 +1152,7 @@ impl Panel {
             quick: Default::default(),
             recordings: Default::default(),
             playing: None,
+            viewer: None,
             busy: false,
             settings,
             open: false,
@@ -1210,6 +1255,7 @@ impl Panel {
                             &self.settings.recordings_folder(),
                             !self.settings.recordings.is_empty(),
                             self.playing.as_deref(),
+                            self.viewer,
                             self.busy,
                         ),
                     };
@@ -1361,6 +1407,13 @@ impl Panel {
         let mut action = None;
         let s = &mut self.settings;
         section(ui, "Display");
+        if let Some(adapter) = crate::present::software() {
+            ui.scope(|ui| {
+                ui.set_max_width(440.0);
+                ui.colored_label(ui.visuals().warn_fg_color, software_warning(&adapter));
+            });
+            ui.add_space(4.0);
+        }
         egui::Grid::new("display")
             .num_columns(2)
             .spacing([16.0, 8.0])
@@ -1393,8 +1446,15 @@ impl Panel {
                     });
                 ui.end_row();
                 ui.label("");
-                ui.checkbox(&mut s.msaa, "Antialiasing (MSAA 4x)");
+                let opengl = crate::present::opengl();
+                ui.add_enabled(
+                    !opengl,
+                    egui::Checkbox::new(&mut s.msaa, "Antialiasing (MSAA 4x)"),
+                );
                 ui.end_row();
+                if opengl {
+                    help(ui, MSAA_OPENGL_HELP);
+                }
                 ui.label("Texture filtering");
                 let a = &mut s.anisotropy;
                 egui::ComboBox::from_id_salt("texture-filtering")
@@ -1506,16 +1566,28 @@ impl Panel {
                 help(ui, SCREEN_FILTER_HELP);
                 ui.label("Renderer");
                 let fast = &mut s.fast_renderer;
-                egui::ComboBox::from_id_salt("renderer")
-                    .selected_text(renderer_name(*fast))
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for f in [true, false] {
-                            ui.selectable_value(fast, f, renderer_name(f));
-                        }
-                    });
+                let shown = *fast && !opengl;
+                ui.add_enabled_ui(!opengl, |ui| {
+                    egui::ComboBox::from_id_salt("renderer")
+                        .selected_text(renderer_name(shown))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for f in [true, false] {
+                                ui.selectable_value(fast, f, renderer_name(f));
+                            }
+                        });
+                });
                 ui.end_row();
-                help(ui, if s.fast_renderer { RENDERER_FAST_HELP } else { RENDERER_EXACT_HELP });
+                help(
+                    ui,
+                    if opengl {
+                        RENDERER_OPENGL_HELP
+                    } else if s.fast_renderer {
+                        RENDERER_FAST_HELP
+                    } else {
+                        RENDERER_EXACT_HELP
+                    },
+                );
                 ui.label("Aspect ratio");
                 let aspect = &mut s.aspect;
                 egui::ComboBox::from_id_salt("aspect")

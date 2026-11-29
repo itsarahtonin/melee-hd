@@ -25,9 +25,11 @@
 //! feed [`Vrr`], which answers whether frames wait for a refresh (fixed refresh: every frame
 //! shows on the same grid) or show when they come (variable refresh: their times spread over
 //! the refresh period), and `auto` takes that answer rather than guessing from the rate
-//! ([`crate::jit::Timing::policy`]). Nothing here changes a tick's inputs or state, and the
-//! margin's misses stay on the GPU's finishing time, so a measured time never adds latency to
-//! the default path.
+//! ([`crate::jit::Timing::policy`]). A frame measured on screen later than the refresh it was
+//! meant for leaves a refresh empty for the frames queued behind it, and too many such frames
+//! widen the lead by the least that cures them, narrowing again once they stop
+//! ([`crate::jit::OnScreen`]); where nothing is measured late, nothing changes. Nothing here
+//! changes a tick's inputs or state.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

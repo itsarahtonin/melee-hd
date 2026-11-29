@@ -189,6 +189,15 @@ impl Paced {
         self.back.predictor.clear();
     }
 
+    /// The real state changed other than by a tick (a replay viewer's seek, frame advance or
+    /// rewind, [`crate::viewer`]): every tick is forgotten ([`Paced::clear`]), so no frame draws
+    /// the latest tick's draws on another state, and the copy the frames draw is stale, so the
+    /// next tick beside the frames copies the real state anew first ([`Paced::make_current`]).
+    pub fn state_changed(&mut self) {
+        self.clear();
+        self.current = false;
+    }
+
     /// Takes in a tick's frame, due at `due`, as `game` was left by it, with what the tick's
     /// work filled in the back ([`Back::fill`]): its copy, if it made one, becomes the state the
     /// frames draw, and its prediction the one they blend toward. Returns the frame it replaced,

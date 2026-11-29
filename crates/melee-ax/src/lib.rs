@@ -60,6 +60,7 @@ const AUXB_R: usize = 7;
 const AUXB_S: usize = 8;
 
 /// The microcode's state between command lists.
+#[derive(Clone)]
 pub struct Ax {
     crc: u32,
     /// The polyphase resampler's coefficients, when there are any (else it's linear).

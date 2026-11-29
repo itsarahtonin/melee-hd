@@ -72,15 +72,11 @@ static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
 
 fn shared() -> Option<&'static Shared> {
     let shared = SHARED.get_or_init(|| {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter ({e})"))?;
+        // As the player chooses (`WGPU_BACKEND=gl` takes GL's: the tests on GL).
+        let (instance, adapter, _) = crate::needs::choose(None)?;
+        let limits = crate::needs::limits(&adapter)?;
         let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
+        if crate::needs::software(&info) {
             return Err(format!("{} is a software adapter", info.name));
         }
         let devices = SETS
@@ -89,6 +85,7 @@ fn shared() -> Option<&'static Shared> {
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     label: Some("melee-gpu tests"),
                     required_features: set.features(&adapter),
+                    required_limits: limits.clone(),
                     ..Default::default()
                 }))
                 .map_err(|e| format!("no GPU device with {set:?}'s features ({e})"))
@@ -109,8 +106,9 @@ fn shared() -> Option<&'static Shared> {
     }
 }
 
-/// The adapter the player and [`Renderer::new`] pick (the high-performance one), or `None`,
-/// noted on stderr, when there is none or it is a software adapter: the test skips.
+/// The adapter the player and [`Renderer::new`] pick ([`crate::needs::choose`]: the
+/// high-performance one, GL's where Vulkan, DX12 and Metal give none, or `WGPU_BACKEND`'s), or
+/// `None`, noted on stderr, when there is none or it is a software adapter: the test skips.
 pub fn adapter() -> Option<wgpu::Adapter> {
     shared().map(|s| s.adapter.clone())
 }
@@ -139,4 +137,40 @@ pub fn device(set: FeatureSet) -> Option<(wgpu::Device, wgpu::Queue)> {
 pub fn renderer() -> Option<Renderer> {
     let (device, queue) = device(FeatureSet::Renderer)?;
     Some(Renderer::with_device(device, queue))
+}
+
+/// A fragment shader body for [`write_preset`] that inverts the picture.
+pub const INVERT_PRESET: &str = "FragColor = vec4(1.0 - texture(Source, vTexCoord).rgb, 1.0);";
+/// A fragment shader body for [`write_preset`] that doesn't compile: the preset fails to load.
+pub const BROKEN_PRESET: &str = "FragColor = not_a_function(Source);";
+
+/// Writes a RetroArch preset of one pass, `dir/NAME.slangp`, whose fragment shader's `main` is
+/// `body` (with `Source` and `vTexCoord`), drawn at the output's size: the presets the
+/// Screen filter's tests load ([`INVERT_PRESET`], [`BROKEN_PRESET`]).
+pub fn write_preset(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    let shader = format!(
+        "#version 450\n\
+         layout(std140, set = 0, binding = 0) uniform UBO {{ mat4 MVP; }} global;\n\
+         #pragma stage vertex\n\
+         layout(location = 0) in vec4 Position;\n\
+         layout(location = 1) in vec2 TexCoord;\n\
+         layout(location = 0) out vec2 vTexCoord;\n\
+         void main() {{ gl_Position = global.MVP * Position; vTexCoord = TexCoord; }}\n\
+         #pragma stage fragment\n\
+         layout(location = 0) in vec2 vTexCoord;\n\
+         layout(location = 0) out vec4 FragColor;\n\
+         layout(set = 0, binding = 2) uniform sampler2D Source;\n\
+         void main() {{ {body} }}\n"
+    );
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.slang")), shader).unwrap();
+    let path = dir.join(format!("{name}.slangp"));
+    std::fs::write(
+        &path,
+        format!(
+            "shaders = 1\nshader0 = {name}.slang\nfilter_linear0 = false\nscale_type0 = viewport\n"
+        ),
+    )
+    .unwrap();
+    path
 }

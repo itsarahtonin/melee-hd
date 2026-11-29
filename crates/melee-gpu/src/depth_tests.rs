@@ -58,6 +58,10 @@ fn the_gpu_writes_the_cpu_s_depth() {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
+    if crate::needs::serial(&r.device) {
+        eprintln!("skipped: GL copies no depth texture to a buffer");
+        return;
+    }
     // Cells of 20 by 20 pixels, a quad in each.
     const CELL: u32 = 20;
     let (cols, rows) = (EFB_WIDTH / CELL, EFB_HEIGHT / CELL);

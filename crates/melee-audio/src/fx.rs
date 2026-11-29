@@ -392,6 +392,19 @@ impl Effect {
         }
     }
 
+    /// About the bytes it holds: its delay lines.
+    pub fn bytes(&self) -> usize {
+        let line = |l: &DelayLine| 4 * l.inputs.len();
+        match self {
+            Effect::ReverbStd(r) => {
+                r.ap.iter().chain(&r.c).map(line).sum::<usize>()
+                    + r.pre_delay_line.iter().map(|l| 4 * l.len()).sum::<usize>()
+            }
+            Effect::Delay(d) => d.lines.iter().map(|l| 4 * l.len()).sum(),
+            Effect::Unknown(_) => 0,
+        }
+    }
+
     pub fn process(&mut self, bufs: &mut [i32; 3 * SAMPLES]) {
         match self {
             Effect::ReverbStd(r) => r.process(bufs),

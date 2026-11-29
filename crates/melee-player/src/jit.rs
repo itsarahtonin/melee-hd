@@ -41,6 +41,27 @@
 //! costs' percentile is measured), and every [`NARROW_AFTER`] frames on time narrow it by a
 //! smaller step, back down to the margin asked for (`--jit-margin`, the trade between latency
 //! and the odd late frame).
+//!
+//! **Measured misses** ([`OnScreen`], where the presentation feedback says when frames reached
+//! the screen, [`crate::feedback`]). A frame the GPU finished in time can still show a refresh
+//! late: GNOME's compositor on Wayland showed a quarter of Extrapolate's aligned frames late on
+//! the worker (2026-11-28). Two things are measured and cured, and nothing changes where nothing
+//! is measured or nothing measured is late:
+//!
+//! - *A late frame keeps the frames after it late.* The display shows frames in order, one a
+//!   refresh, so the frames already presented after a late one queue behind it, each a refresh
+//!   late, until a refresh comes that no frame was meant for (the worker's run: 351 frames in a
+//!   row, six seconds, every one with 2 to 9 ms to spare). The GPU's misses already leave that
+//!   refresh empty (the next tick takes a later one); a frame measured late does the same now
+//!   ([`Scheduler::shown_late`], [`crate::pacing::Pacer::shown_late`]), and the frames queued
+//!   behind it say nothing more.
+//! - *The display needs frames earlier than the GPU's finishing time says.* A frame measured late
+//!   though the GPU finished it in time is a measured miss, which [`Lead::shown`] counts against
+//!   the frames measured on time: more than 1% of them late (the costs' percentile allows 1%) in
+//!   at least [`WIDEN_EVERY`] frames widens the lead by [`SCREEN_STEP`] (up to [`MAX_SCREEN`]),
+//!   and [`NARROW_AFTER`] frames at 1% or fewer narrow it by [`NARROW_STEP`], back to nothing:
+//!   the least that keeps the misses to the percentile's 1%, found by trying, never estimated
+//!   (Sarah, 2026-11-28: minimum latency stays the default).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -239,6 +260,14 @@ pub const NARROW_AFTER: u32 = 600;
 /// From the GPU finishing a frame to its flip being ready for a refresh, which the miss check
 /// allows for (PresentMon measured about 0.3 ms here).
 pub const LATCH: Duration = Duration::from_micros(300);
+/// What too many frames measured late on screen add to the lead: half the margin's step, as
+/// the misses are measured, so the lead can come near the least that cures them.
+pub const SCREEN_STEP: Duration = Duration::from_micros(500);
+/// The most the measured misses add to the lead, as much as the margin's widest.
+pub const MAX_SCREEN: Duration = Duration::from_millis(4);
+/// Frames measured late on screen before they count as too many (one-off late frames, the
+/// compositor busy elsewhere, aren't cured by starting earlier).
+const SCREEN_LATE_MIN: u32 = 3;
 /// Costs kept for the percentile: five seconds of ticks.
 const WINDOW: usize = 300;
 /// Costs measured before the percentile is trusted; until then the lead is half a tick.
@@ -258,6 +287,11 @@ pub struct Lead {
     since_widen: u32,
     /// Until enough costs are measured.
     default: Duration,
+    /// What frames measured late on screen though the GPU finished them in time added
+    /// ([`Lead::shown`]), and the frames measured since it last changed and those late.
+    screen: Duration,
+    seen: u32,
+    late: u32,
 }
 
 impl Lead {
@@ -271,7 +305,38 @@ impl Lead {
             on_time: 0,
             since_widen: WIDEN_EVERY,
             default,
+            screen: Duration::ZERO,
+            seen: 0,
+            late: 0,
         }
+    }
+
+    /// What the frames measured late on screen add to the margin now.
+    pub fn screen(&self) -> Duration {
+        self.screen
+    }
+
+    /// A frame the GPU finished in time was measured on screen: at its refresh, or `late`. More
+    /// than 1% late (and at least [`SCREEN_LATE_MIN`]) over at least [`WIDEN_EVERY`] frames
+    /// widens the lead by [`SCREEN_STEP`]; [`NARROW_AFTER`] frames without that narrow it by
+    /// [`NARROW_STEP`]. Each change starts the count again, so the next one measures it. Not
+    /// before the costs' percentile is measured.
+    pub fn shown(&mut self, late: bool) {
+        if self.percentile().is_none() {
+            return;
+        }
+        self.seen += 1;
+        self.late += u32::from(late);
+        let too_many = self.late >= SCREEN_LATE_MIN && self.late * 100 > self.seen;
+        if too_many && self.seen >= WIDEN_EVERY {
+            self.screen = (self.screen + SCREEN_STEP).min(MAX_SCREEN);
+        } else if self.seen >= NARROW_AFTER {
+            self.screen = self.screen.saturating_sub(NARROW_STEP);
+        } else {
+            return;
+        }
+        self.seen = 0;
+        self.late = 0;
     }
 
     pub fn add(&mut self, cost: Duration) {
@@ -305,12 +370,15 @@ impl Lead {
     /// Whether starting just before a refresh (input to refresh: this lead) beats starting at
     /// the due time and waiting for the next refresh (on average the median cost and half a
     /// refresh), with half a millisecond of hysteresis either way from `aligned`, the choice
-    /// now. Until the costs are measured, it's taken to.
+    /// now. What measured misses added counts on both sides: a frame started at its due time
+    /// has to be ready as early before its refresh as an aligned one (on the worker, 2026-11-28,
+    /// counting it on one side alone moved a quarter of Extrapolate's frames to the cadence).
+    /// Until the costs are measured, it's taken to.
     pub fn pays(&self, period: Duration, aligned: bool) -> bool {
         let Some(median) = self.median() else {
             return true;
         };
-        let waiting = median + period / 2;
+        let waiting = median + period / 2 + self.screen;
         let hysteresis = Duration::from_micros(500);
         if aligned {
             self.get() < waiting + hysteresis
@@ -319,9 +387,9 @@ impl Lead {
         }
     }
 
-    /// The percentile and the margin.
+    /// The percentile and the margin, with what measured misses added.
     pub fn get(&self) -> Duration {
-        self.percentile().unwrap_or(self.default) + self.margin
+        self.percentile().unwrap_or(self.default) + self.margin + self.screen
     }
 
     /// A deadline was missed: the margin widens, unless it widened within the last second or
@@ -375,6 +443,115 @@ pub struct Counts {
     /// Long ticks (scene loads) waited for, and the time they added.
     pub long: u64,
     pub long_time: Duration,
+    /// Frames measured on screen a refresh or more late though the GPU finished them in time
+    /// ([`OnScreen`]), and refreshes left empty so the frames queued behind a late one show on
+    /// time again.
+    pub late_shown: u64,
+    pub drained: u64,
+}
+
+impl Counts {
+    /// A frame was measured late on screen ([`Verdict::Late`]): a refresh is left empty, and
+    /// when `blame` the display needed it earlier.
+    pub fn shown_late(&mut self, blame: bool) {
+        self.drained += 1;
+        self.late_shown += u64::from(blame);
+    }
+}
+
+/// What a frame's time on screen, measured, says ([`OnScreen::displayed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// It showed at the refresh it was meant for, the GPU having finished it in time.
+    OnTime { paced: bool },
+    /// It showed `by` (whole refreshes) after the refresh it was meant for. The frames presented
+    /// after it queue behind it, each as late, until a refresh no frame is meant for: the next
+    /// frame's refresh moves on by `by`. `blame`: the GPU had finished it in time, so the display
+    /// needed it earlier, a measured miss ([`Lead::shown`]).
+    Late {
+        by: Duration,
+        paced: bool,
+        blame: bool,
+    },
+}
+
+/// A frame meant for a refresh, waiting to hear when it reached the screen.
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    number: u64,
+    target: Instant,
+    paced: bool,
+    /// The GPU's finishing time missed the refresh, once known.
+    missed: Option<bool>,
+}
+
+/// The frames meant for refreshes, matched to when they reached the screen where the
+/// presentation feedback says (docs/player.md, "Presentation feedback"): the measured misses.
+#[derive(Debug, Default)]
+pub struct OnScreen {
+    sent: VecDeque<Sent>,
+    /// The newest frame presented, and the newest queued behind a late frame already answered.
+    newest: u64,
+    drained: u64,
+}
+
+/// Frames kept waiting for their times on screen.
+const SENT_KEPT: usize = 64;
+
+impl OnScreen {
+    /// The window's present `number` was meant for the refresh at `target`, drawn on the frames'
+    /// own schedule when `paced`.
+    pub fn sent(&mut self, number: u64, target: Instant, paced: bool) {
+        if self.sent.len() >= SENT_KEPT {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(Sent {
+            number,
+            target,
+            paced,
+            missed: None,
+        });
+        self.newest = self.newest.max(number);
+    }
+
+    /// The GPU finished present `number`, missing its refresh by the estimate when `missed`.
+    pub fn ready(&mut self, number: u64, missed: bool) {
+        if let Some(s) = self.sent.iter_mut().find(|s| s.number == number) {
+            s.missed = Some(missed);
+        }
+    }
+
+    /// Present `number` reached the screen at `at`, the display refreshing every `period`: what
+    /// it says, if anything. Nothing for frames queued behind a late one already answered, for a
+    /// frame the estimate counted missed that showed on time, or for one the ticks' schedule took
+    /// the late refresh for already (the GPU's miss with one frame a tick, [`Scheduler::ready`]).
+    pub fn displayed(&mut self, number: u64, at: Instant, period: Duration) -> Option<Verdict> {
+        // Presents reach the screen in order: those before it that never said won't now.
+        while self.sent.front().is_some_and(|s| s.number < number) {
+            self.sent.pop_front();
+        }
+        let s = self.sent.front().filter(|s| s.number == number).copied()?;
+        self.sent.pop_front();
+        if number <= self.drained || period.is_zero() {
+            return None;
+        }
+        let missed = s.missed.unwrap_or(false);
+        let after = nanos_between(s.target, at);
+        let p = period.as_nanos() as i128;
+        if after <= p / 2 {
+            return (!missed).then_some(Verdict::OnTime { paced: s.paced });
+        }
+        if missed && !s.paced {
+            return None;
+        }
+        let refreshes = ((after + p / 2) / p).max(1) as u32;
+        self.drained = self.newest;
+        Some(Verdict::Late {
+            by: period * refreshes,
+            paced: s.paced,
+            blame: !missed,
+        })
+    }
 }
 
 /// A stall longer than this many ticks puts Melee's clock back on now.
@@ -653,6 +830,20 @@ impl Scheduler {
         } else {
             self.lead.met();
             Some(false)
+        }
+    }
+
+    /// A frame was measured on screen `by` later than the refresh it was meant for
+    /// ([`Verdict::Late`]): the frames presented since queue behind it, so the next tick's frame
+    /// takes the refresh after theirs, leaving one empty for the queue to drain; when `blame`,
+    /// a measured miss for the lead.
+    pub fn shown_late(&mut self, by: Duration, blame: bool) {
+        if let Some(s) = &mut self.last_slot {
+            *s += by;
+        }
+        self.counts.shown_late(blame);
+        if blame {
+            self.lead.shown(true);
         }
     }
 
@@ -950,6 +1141,27 @@ mod tests {
         assert!(!l.pays(ms(1000.0 / 120.0), false));
     }
 
+    /// What measured misses add to the lead counts against waiting for a refresh too: a frame
+    /// started at its due time needs it as much. At 60 Hz, costs of 4 to 11 ms (lead 11 + 1 ms,
+    /// against 4 ms and half a refresh, within the hysteresis) keep the choice they have with
+    /// 2 ms added as without.
+    #[test]
+    fn measured_misses_count_on_both_sides_of_aligning() {
+        let mut l = Lead::new(ms(1.0), ms(8.0));
+        for i in 0..100 {
+            l.add(ms(if i % 10 == 0 { 11.0 } else { 4.0 }));
+        }
+        let sixty = ms(1000.0 / 60.0);
+        assert!(l.pays(sixty, true) && !l.pays(sixty, false));
+        for _ in 0..4 {
+            for i in 0..WIDEN_EVERY {
+                l.shown(i < 3);
+            }
+        }
+        assert_eq!(l.screen(), ms(2.0));
+        assert!(l.pays(sixty, true) && !l.pays(sixty, false));
+    }
+
     #[test]
     fn misses_widen_the_margin_and_runs_on_time_narrow_it_slowly() {
         let mut l = Lead::new(ms(1.0), ms(8.0));
@@ -1128,6 +1340,343 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A simulated display whose compositor needs each frame `deadline` (at `t` seconds in)
+    /// before the refresh that shows it, beyond the flip's latch, and shows frames in order, one
+    /// a refresh, as GNOME's did on the worker: a frame shows at the first refresh it's ready for,
+    /// and not before the refresh after the frame before it's. The frames numbered in `hiccups`
+    /// show a refresh later still (the compositor busy elsewhere).
+    struct Compositor {
+        grid: Grid,
+        deadline: fn(f64) -> Duration,
+        hiccups: Vec<u64>,
+        last: Option<Instant>,
+    }
+
+    impl Compositor {
+        fn show(&mut self, n: u64, ready: Instant, t: f64) -> Instant {
+            let mut at = self.grid.at_or_after(ready + LATCH + (self.deadline)(t));
+            if let Some(l) = self.last {
+                at = at.max(l + self.grid.period);
+            }
+            if self.hiccups.contains(&n) {
+                at += self.grid.period;
+            }
+            self.last = Some(at);
+            at
+        }
+    }
+
+    /// What a run against a [`Compositor`] gave.
+    struct Measured {
+        /// Each frame's (start, refresh meant for, refresh shown at).
+        frames: Vec<(Instant, Instant, Instant)>,
+        /// What measured misses added to the lead, after each tick: (seconds in, added).
+        screen: Vec<(f64, Duration)>,
+        counts: Counts,
+        t0: Instant,
+        period: Duration,
+    }
+
+    impl Measured {
+        fn late(&self, from: f64, to: f64) -> (usize, usize) {
+            let p = self.period / 2;
+            let v: Vec<_> = self
+                .frames
+                .iter()
+                .filter(|f| (from..to).contains(&secs(self.t0, f.0)))
+                .collect();
+            (v.iter().filter(|f| f.2 > f.1 + p).count(), v.len())
+        }
+
+        fn screen_at(&self, t: f64) -> Duration {
+            self.screen
+                .iter()
+                .take_while(|s| s.0 <= t)
+                .last()
+                .map_or(Duration::ZERO, |s| s.1)
+        }
+    }
+
+    /// Runs `seconds` of aligned ticks at 60 Hz against `comp`, each tick's frame costing what
+    /// `costs` gives; when `feedback`, the times frames showed at come back once they've shown
+    /// (as Wayland's presentation feedback does) through [`OnScreen`] to the scheduler.
+    fn simulate_measured(
+        seconds: f64,
+        mut costs: Costs,
+        mut comp: Compositor,
+        feedback: bool,
+    ) -> Measured {
+        let t0 = comp.grid.phase;
+        let period = comp.grid.period;
+        let mut s = Scheduler::new(TICK, DEFAULT_MARGIN, t0);
+        let mut on = OnScreen::default();
+        let mut pending: VecDeque<(u64, Instant)> = VecDeque::new();
+        let (mut frames, mut screen) = (Vec::new(), Vec::new());
+        let mut n = 0;
+        let mut now = t0;
+        while secs(t0, now) < seconds {
+            // The times of frames shown before the tick starts come in while it waits.
+            let p = loop {
+                let p = s.plan(now, Policy::Aligned, Some(comp.grid));
+                match pending.front() {
+                    Some(&(k, at)) if at <= p.start => {
+                        pending.pop_front();
+                        now = now.max(at);
+                        if feedback && let Some(v) = on.displayed(k, at, period) {
+                            match v {
+                                Verdict::OnTime { .. } => s.lead.shown(false),
+                                Verdict::Late { by, blame, .. } => s.shown_late(by, blame),
+                            }
+                        }
+                    }
+                    _ => break p,
+                }
+            };
+            now = now.max(p.start);
+            let start = now;
+            s.ran(&p);
+            let ready = start + costs.next();
+            if p.render {
+                n += 1;
+                let target = p.target.expect("aligned");
+                on.sent(n, target, false);
+                if let Some(m) = s.ready(start, p.target, ready, Some(comp.grid)) {
+                    on.ready(n, m);
+                }
+                let at = comp.show(n, ready, secs(t0, ready));
+                pending.push_back((n, at));
+                frames.push((start, target, at));
+            }
+            now = now.max(ready);
+            screen.push((secs(t0, now), s.lead.screen()));
+        }
+        Measured {
+            frames,
+            screen,
+            counts: s.counts,
+            t0,
+            period,
+        }
+    }
+
+    fn compositor(deadline: fn(f64) -> Duration, hiccups: Vec<u64>) -> Compositor {
+        Compositor {
+            grid: Grid {
+                phase: Instant::now(),
+                period: TICK,
+            },
+            deadline,
+            hiccups,
+            last: None,
+        }
+    }
+
+    /// A compositor needing frames 2.5 ms before their refresh: estimated from the GPU alone,
+    /// nearly every frame shows a refresh late (each queued behind the one before); measured,
+    /// the late frames drain and widen the lead until at most 1% show late, and the lead grows
+    /// by no more than the deadline's worth.
+    #[test]
+    fn a_compositor_deadline_widens_the_lead_until_frames_show_on_time() {
+        let deadline = |_| Duration::from_micros(2500);
+        let costs = || Costs::new(4.0, 1.5, 0, 0.0);
+        let without = simulate_measured(60.0, costs(), compositor(deadline, vec![]), false);
+        let (late, all) = without.late(40.0, 60.0);
+        assert!(late * 2 > all, "estimated: {late} of {all} late");
+        assert_eq!(without.screen_at(60.0), Duration::ZERO);
+        let with = simulate_measured(60.0, costs(), compositor(deadline, vec![]), true);
+        let (late, all) = with.late(40.0, 60.0);
+        let added = with.screen_at(60.0);
+        eprintln!(
+            "2.5 ms compositor deadline, last 20 s: estimated {} of {} late; measured {late} of {all} late, {:.2} ms added, {:?}",
+            without.late(40.0, 60.0).0,
+            without.late(40.0, 60.0).1,
+            added.as_secs_f64() * 1000.0,
+            with.counts
+        );
+        assert!(late * 100 <= all, "measured: {late} of {all} late");
+        assert!(
+            added >= ms(1.0) && added <= ms(2.5) + SCREEN_STEP,
+            "measured: {added:?} added"
+        );
+        assert!(with.counts.late_shown > 0 && with.counts.drained >= with.counts.late_shown);
+        assert_eq!(with.counts.missed, 0, "the GPU never missed");
+    }
+
+    /// No compositor deadline and no hiccups: the measured times change nothing, with the GPU's
+    /// own misses (spikes) and without, at 60 Hz: every tick starts as without them, and nothing
+    /// is added to the lead.
+    #[test]
+    fn no_measured_misses_leave_the_lead_as_it_was() {
+        for costs in [
+            || Costs::new(4.0, 1.5, 0, 0.0),
+            || Costs::new(3.0, 2.0, 97, 9.0),
+        ] {
+            let none = |_| Duration::ZERO;
+            let without = simulate_measured(60.0, costs(), compositor(none, vec![]), false);
+            let with = simulate_measured(60.0, costs(), compositor(none, vec![]), true);
+            let starts = |m: &Measured| {
+                m.frames
+                    .iter()
+                    .map(|f| nanos_between(m.t0, f.0))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(starts(&with), starts(&without));
+            assert_eq!(with.counts, without.counts);
+            assert!(with.screen.iter().all(|s| s.1.is_zero()));
+            assert_eq!((with.counts.drained, with.counts.late_shown), (0, 0));
+        }
+    }
+
+    /// The compositor's deadline goes after 30 seconds (3 ms, then none): what the measured
+    /// misses added comes off again, back to nothing.
+    #[test]
+    fn the_lead_returns_when_measured_misses_stop() {
+        let deadline = |t: f64| {
+            if t < 30.0 {
+                Duration::from_millis(3)
+            } else {
+                Duration::ZERO
+            }
+        };
+        let m = simulate_measured(
+            250.0,
+            Costs::new(4.0, 1.5, 0, 0.0),
+            compositor(deadline, vec![]),
+            true,
+        );
+        assert!(m.screen_at(30.0) >= ms(1.5), "{:?}", m.screen_at(30.0));
+        assert_eq!(m.screen_at(250.0), Duration::ZERO);
+        let (late, _) = m.late(31.0, 250.0);
+        assert_eq!(late, 0);
+    }
+
+    /// A frame the compositor shows a refresh late (busy elsewhere) keeps every frame after it
+    /// a refresh late, queued behind it, until a refresh no frame is meant for: estimated, at
+    /// 60 Hz that never comes. Measured, one refresh is left empty and the frames after show on
+    /// time again; two such frames aren't too many, so nothing is added to the lead.
+    #[test]
+    fn a_frame_shown_late_doesnt_keep_the_frames_after_it_late() {
+        let none = |_| Duration::ZERO;
+        let costs = || Costs::new(4.0, 1.5, 0, 0.0);
+        let without = simulate_measured(60.0, costs(), compositor(none, vec![300, 1500]), false);
+        let (late, all) = without.late(0.0, 60.0);
+        assert!(late > all * 9 / 10, "estimated: {late} of {all} late");
+        let with = simulate_measured(60.0, costs(), compositor(none, vec![300, 1500]), true);
+        let (late, _) = with.late(0.0, 60.0);
+        assert!(late <= 2 * 3, "measured: {late} late");
+        assert_eq!((with.counts.drained, with.counts.late_shown), (2, 2));
+        assert!(with.screen.iter().all(|s| s.1.is_zero()));
+    }
+
+    /// What a frame's measured time says: on time; late (the next refresh moves on, the frames
+    /// queued behind it say nothing); a frame the GPU missed with one a tick says nothing (the
+    /// schedule took its refresh already), with the frames' own schedule it drains but isn't
+    /// the display's miss; frames whose times never came are passed over.
+    #[test]
+    fn measured_times_say_what_they_mean() {
+        let t0 = Instant::now();
+        let p = ms(10.0);
+        let mut on = OnScreen::default();
+        for n in 1..=4 {
+            on.sent(n, t0 + p * n as u32, false);
+            on.ready(n, false);
+        }
+        assert_eq!(
+            on.displayed(1, t0 + p + ms(0.01), p),
+            Some(Verdict::OnTime { paced: false })
+        );
+        assert_eq!(
+            on.displayed(2, t0 + p * 3, p),
+            Some(Verdict::Late {
+                by: p,
+                paced: false,
+                blame: true
+            })
+        );
+        // 3 and 4 were presented before 2's time came: queued behind it.
+        assert_eq!(on.displayed(3, t0 + p * 4, p), None);
+        assert_eq!(on.displayed(4, t0 + p * 5, p), None);
+        on.sent(5, t0 + p * 6, false);
+        on.ready(5, true);
+        assert_eq!(on.displayed(5, t0 + p * 8, p), None, "the schedule took it");
+        on.sent(6, t0 + p * 9, true);
+        on.ready(6, true);
+        assert_eq!(
+            on.displayed(6, t0 + p * 9, p),
+            None,
+            "the estimate was wrong"
+        );
+        on.sent(7, t0 + p * 10, true);
+        on.ready(7, true);
+        assert_eq!(
+            on.displayed(7, t0 + p * 12 + ms(1.0), p),
+            Some(Verdict::Late {
+                by: p * 2,
+                paced: true,
+                blame: false
+            })
+        );
+        for n in 8..=9 {
+            on.sent(n, t0 + p * (n as u32 + 5), true);
+        }
+        // 8's time never came; 9's GPU time hasn't either.
+        assert_eq!(
+            on.displayed(9, t0 + p * 14, p),
+            Some(Verdict::OnTime { paced: true })
+        );
+        let mut c = Counts::default();
+        c.shown_late(true);
+        c.shown_late(false);
+        assert_eq!((c.late_shown, c.drained), (1, 2));
+    }
+
+    /// The lead's measured part: nothing before the costs are measured; one-off late frames
+    /// add nothing; more than 1% in a second's frames add a step, at most once a second, up to
+    /// the most; ten seconds at 1% or fewer take a smaller step off, back to nothing.
+    #[test]
+    fn measured_misses_widen_the_lead_and_frames_on_time_narrow_it() {
+        let mut l = Lead::new(ms(1.0), ms(8.0));
+        for _ in 0..100 {
+            l.shown(true);
+        }
+        assert_eq!(l.screen(), Duration::ZERO, "not before the costs");
+        for _ in 0..WARM_UP {
+            l.add(ms(3.0));
+        }
+        let lead = l.get();
+        // Two in ten seconds' frames, one in the first second: one-offs.
+        for i in 0..NARROW_AFTER {
+            l.shown(i == 7 || i == 30);
+        }
+        assert_eq!(l.screen(), Duration::ZERO);
+        // Three late in the first 59: a step at the 60th, and none until the next 60.
+        for i in 0..WIDEN_EVERY {
+            l.shown(i < 3);
+        }
+        assert_eq!(l.screen(), SCREEN_STEP);
+        assert_eq!(l.get(), lead + SCREEN_STEP);
+        for _ in 0..WIDEN_EVERY - 1 {
+            l.shown(true);
+        }
+        assert_eq!(l.screen(), SCREEN_STEP);
+        l.shown(true);
+        assert_eq!(l.screen(), SCREEN_STEP * 2);
+        for _ in 0..WIDEN_EVERY * 100 {
+            l.shown(true);
+        }
+        assert_eq!(l.screen(), MAX_SCREEN);
+        // 1% late is the percentile's: ten seconds of it narrow.
+        for i in 0..NARROW_AFTER {
+            l.shown(i % 100 == 99);
+        }
+        assert_eq!(l.screen(), MAX_SCREEN - NARROW_STEP);
+        for _ in 0..NARROW_AFTER * 100 {
+            l.shown(false);
+        }
+        assert_eq!(l.screen(), Duration::ZERO);
+        assert_eq!(l.get(), lead);
     }
 
     /// Ticks stay one for one with Melee's clock over minutes, whatever the display's rate,

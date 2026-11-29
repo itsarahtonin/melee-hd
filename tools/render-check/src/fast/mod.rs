@@ -14,7 +14,8 @@
 //!
 //! ```text
 //! melee-render-check fast DISC REPLAY [--renderer exact|f2|f3|fast] [--mutate NAME] [--scale N]
-//!     [--threaded] [--interpolate T | --extrapolate T] [--out DIR] FRAME...
+//!     [--threaded] [--interpolate T | --extrapolate T] [--adapter NAME|fallback] [--test-backend gl]
+//!     [--out DIR] FRAME...
 //! melee-render-check bench DISC REPLAY [--renderer exact|f2|f3|fast] [--scale N] [--from A] [--to B]
 //!     [--one-thread] [--adapter NAME|fallback] [--warm-list FILE]
 //! ```
@@ -96,8 +97,23 @@ impl Adapter {
 /// A device on `adapter`, as melee-gpu's `Renderer::new` makes one, and the adapter's
 /// description.
 pub fn device(adapter: &Adapter) -> (wgpu::Device, wgpu::Queue, String) {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let (_, device, queue, text) = device_on(None, adapter);
+    (device, queue, text)
+}
+
+/// [`device`] among `backends`' adapters (`--test-backend`), else among `WGPU_BACKEND`'s, with
+/// the instance it's on, for the caller to keep: a GL instance has a thread of its own, which
+/// ends as the instance drops, and NVIDIA's Windows driver can deadlock making a device while a
+/// thread that used it ends (`melee_gpu::testing`).
+pub fn device_on(
+    backends: Option<wgpu::Backends>,
+    adapter: &Adapter,
+) -> (wgpu::Instance, wgpu::Device, wgpu::Queue, String) {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    if let Some(b) = backends {
+        desc.backends = b;
+    }
+    let instance = wgpu::Instance::new(desc);
     let a = match adapter {
         Adapter::Named(name) => {
             pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
@@ -105,24 +121,32 @@ pub fn device(adapter: &Adapter) -> (wgpu::Device, wgpu::Queue, String) {
                 .find(|a| a.get_info().name.to_lowercase().contains(name.as_str()))
                 .unwrap_or_else(|| panic!("no GPU adapter named like {name}"))
         }
-        _ => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: matches!(adapter, Adapter::Fallback),
-            ..Default::default()
-        }))
-        .unwrap_or_else(|e| panic!("no GPU adapter: {e}")),
+        Adapter::Fallback => {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .unwrap_or_else(|e| panic!("no GPU adapter: {e}"))
+        }
+        Adapter::Default if backends.is_some() => {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .unwrap_or_else(|e| panic!("no GPU adapter: {e}"))
+        }
+        Adapter::Default => {
+            melee_gpu::needs::choose(None)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .1
+        }
     };
-    let info = a.get_info();
-    let (device, queue) = pollster::block_on(a.request_device(&wgpu::DeviceDescriptor {
-        label: Some("melee-gpu"),
-        required_features: wgpu::Features::DUAL_SOURCE_BLENDING
-            | (a.features() & wgpu::Features::SHADER_EARLY_DEPTH_TEST),
-        required_limits: wgpu::Limits::default(),
-        ..Default::default()
-    }))
-    .unwrap_or_else(|e| panic!("no GPU device: {e}"));
-    let text = format!("{} ({:?}, {})", info.name, info.backend, info.driver);
-    (device, queue, text)
+    let desc = melee_gpu::needs::descriptor(&a, "melee-gpu", wgpu::Features::empty())
+        .unwrap_or_else(|e| panic!("{}: {e}", melee_gpu::needs::describe(&a)));
+    let (device, queue) = pollster::block_on(a.request_device(&desc))
+        .unwrap_or_else(|e| panic!("no GPU device: {e}"));
+    (instance, device, queue, melee_gpu::needs::describe(&a))
 }
 
 /// A renderer on `device` for `view`.
@@ -355,6 +379,8 @@ pub fn cli(args: &[String]) -> ExitCode {
     let mut threaded = false;
     let mut blending = None;
     let mut out = None;
+    let mut adapter = Adapter::Default;
+    let mut test_backend = None;
     let mut at = Vec::new();
     let mut rest = args[3..].iter();
     while let Some(a) = rest.next() {
@@ -369,6 +395,11 @@ pub fn cli(args: &[String]) -> ExitCode {
             }
             "--scale" => scale = rest.next().and_then(|s| s.parse().ok()).expect("--scale N"),
             "--threaded" => threaded = true,
+            "--adapter" => adapter = Adapter::parse(rest.next().expect("--adapter NAME")),
+            "--test-backend" => {
+                let b = rest.next().expect("--test-backend NAME");
+                test_backend = Some(wgpu::Backends::from_comma_list(b));
+            }
             "--interpolate" | "--extrapolate" => {
                 let x: f32 = rest
                     .next()
@@ -394,15 +425,36 @@ pub fn cli(args: &[String]) -> ExitCode {
     } else {
         View::console(scale)
     };
-    let (device, queue, adapter) = device(&Adapter::Default);
+    // With --test-backend, the renderer under test draws on that backend's adapter (`--adapter`
+    // picks it there) and the reference on the default one: GL's frames against Vulkan's. Both
+    // devices are made here, the reference's first, and both instances kept to the end (see
+    // `device_on`).
+    let (_instance, device, queue, mut adapter_text) = device_on(
+        None,
+        if test_backend.is_some() {
+            &Adapter::Default
+        } else {
+            &adapter
+        },
+    );
+    let tested = test_backend.map(|b| device_on(Some(b), &adapter));
+    let (test_device, test_queue) = tested.as_ref().map_or((&device, &queue), |t| (&t.1, &t.2));
+    if let Some(t) = &tested {
+        adapter_text = format!("{adapter_text}, the renderer under test on {}", t.3);
+    }
+    let adapter = adapter_text;
     let mut reference = Exact::new(renderer(&device, &queue, view), false);
     let mut right = Mutated::new(renderer(&device, &queue, view), Mutation::Spread(true));
     let mut left = Mutated::new(renderer(&device, &queue, view), Mutation::Spread(false));
-    let mut r = renderer(&device, &queue, view);
+    let mut r = renderer(test_device, test_queue, view);
     // F4 onward draw as after their warm-up: every draw with its specialized shader, made as
-    // the draw first needs it.
+    // the draw first needs it (on GL `Serial`: the uber shader, its pipelines made at the draw).
     if matches!(which, Which::F4 | Which::Fast) {
-        r.set_tev_mode(melee_gpu::TevMode::Sync);
+        r.set_tev_mode(if melee_gpu::needs::serial(test_device) {
+            melee_gpu::TevMode::Serial
+        } else {
+            melee_gpu::TevMode::Sync
+        });
     }
     let mut test: Box<dyn FrameRenderer> = match which.fast(r, threaded) {
         Some(fast) => {
@@ -414,7 +466,10 @@ pub fn cli(args: &[String]) -> ExitCode {
             );
             Box::new(fast)
         }
-        None => Box::new(Mutated::new(renderer(&device, &queue, view), mutation)),
+        None => Box::new(Mutated::new(
+            renderer(test_device, test_queue, view),
+            mutation,
+        )),
     };
     println!(
         "{replay}: {} against {} at {scale}x on {adapter}{}",
