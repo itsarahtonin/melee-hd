@@ -1,12 +1,15 @@
-//! Extrapolate's prediction has no side effects: a match played with the next tick predicted
-//! after every tick (the player's `Session::predict`, `melee_render::predict`; every other one on
-//! the prediction's own thread beside a frame built from the real state, as the player makes it
-//! beside a tick's first frame, `Session::predict_beside`) runs the same as
+//! Extrapolate's prediction, and the player's ticks on a thread of their own, have no side
+//! effects: a match played with every tick on the tick's own thread (`paced::Ticker`, as the
+//! player runs its paced ticks) and the next tick predicted after every tick runs the same as
 //! one played straight, every tick's state equal bit for bit (`StateEq`, as the sync test
 //! compares), every tick's output (sounds, rumble, draws) the same, and its sound mixed to the
-//! same samples. Plays the Fox ditto's benchmark replay, whose predictions come out exact, and a
-//! match of the player's own with scripted controllers, whose predictions with the controllers
-//! held miss where an input changes. Skips without `SSBM_DISC`.
+//! same samples. The predictions are made each of the ways there are: after odd ticks as the
+//! player makes them, on the tick's thread beside the copy of what the tick left
+//! (`fill_back`), while a frame is drawn here from the copy of the tick before; after
+//! the rest on this thread (`Session::predict`) or beside a frame built from the real state
+//! (`Session::predict_beside`, the paced bench's). Plays the Fox ditto's benchmark replay, whose
+//! predictions come out exact, and a match of the player's own with scripted controllers, whose
+//! predictions with the controllers held miss where an input changes. Skips without `SSBM_DISC`.
 
 use melee_data::disc::Disc;
 use melee_render::predict::Predictor;
@@ -17,6 +20,8 @@ use melee_sim::state_eq::StateEq;
 use melee_slippi::Replay;
 
 use crate::Session;
+use crate::paced::{Paced, Ticker};
+use crate::pacing::Mode;
 
 pub(crate) const REPLAY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -55,16 +60,50 @@ fn compare(
     pads: impl Fn(u32) -> [PadStatus; 4],
 ) -> Predictions {
     let mut predictor = Predictor::<crate::power::Run>::default();
+    // The player's: the copies and the predictions made beside each other on the tick's thread.
+    let mut paced = Paced::default();
+    let ticker = Ticker::default();
+    // Which made the last prediction: the player's way (true) or another.
+    let mut by_player = false;
     // The real tick's frame, built beside the predictions made on their own thread.
     let mut frames = melee_render::frame::Frames::new();
     frames.space.load_dol(&predicting.dol);
     let mut drawn = Vec::new();
     let mut seen = Predictions::default();
     let mut samples = 0usize;
+    // A played-back session's controllers are its next read, held.
+    let held_of = |s: &Session, p: [PadStatus; 4]| {
+        (s.console.as_ref())
+            .and_then(|c| c.feed.as_ref())
+            .map_or(p, |(reads, next)| reads[(*next).min(reads.len() - 1)])
+    };
     for tick in 0..ticks {
         let p = pads(tick);
         let want = straight.tick(p);
-        let got = predicting.tick(p);
+        let player = tick % 2 == 1;
+        let mut back = std::mem::take(&mut paced.back);
+        let ((got, made), beside) = ticker.beside(
+            || {
+                let got = predicting.tick(p);
+                let made = (player && !predicting.ended).then(|| {
+                    let held = held_of(&predicting, p);
+                    crate::fill_back(&mut back, &predicting, Mode::Extrapolate, &got, held, true)
+                });
+                (got, made.flatten())
+            },
+            |done| {
+                let frame = paced
+                    .frame(Mode::Extrapolate, 0.5)
+                    .map(|(s, d, b)| frames.frame_blended(s.game(), s.data(), d, Some(b)));
+                done.wait();
+                frame
+            },
+        );
+        paced.back = back;
+        assert!(
+            beside.is_none_or(|f| !f.is_empty()),
+            "tick {tick}: no frame drawn beside it"
+        );
         if let Some(d) = got.state_diff(&want) {
             panic!("tick {tick}'s output differs from the straight run's at frame{d}");
         }
@@ -85,9 +124,13 @@ fn compare(
             panic!("the state after tick {tick} differs from the straight run's at game{d}");
         }
         // The last prediction against the tick it predicted.
-        if predictor.is_filled() {
-            let copy = predictor.predicted().expect("the copy");
-            match copy.game().state_diff(predicting.game()) {
+        let last = if by_player {
+            paced.predicted().then(|| paced.back.predictor.predicted())
+        } else {
+            predictor.is_filled().then(|| predictor.predicted())
+        };
+        if let Some(copy) = last {
+            match copy.expect("the copy").game().state_diff(predicting.game()) {
                 None => seen.exact += 1,
                 Some(_) => seen.missed += 1,
             }
@@ -97,19 +140,45 @@ fn compare(
         // The session's end (a console's frame ends only its scene).
         let ended = predicting.ended;
         straight.recycle(want);
-        predicting.recycle(got);
+        if player && !ended {
+            let at = std::time::Instant::now();
+            if let Some(old) = paced.landed(Mode::Extrapolate, predicting.game(), got, at) {
+                predicting.recycle(old);
+            }
+        } else {
+            predicting.recycle(got);
+        }
         if ended {
             break;
         }
-        if rendered {
-            // A played-back session's controllers are its next read, held.
-            let held = (predicting.console.as_ref())
-                .and_then(|c| c.feed.as_ref())
-                .map_or(p, |(reads, next)| reads[(*next).min(reads.len() - 1)]);
-            // As the player makes them: on odd ticks on the prediction's own thread beside the
-            // tick's first frame, built here from the real state meanwhile (the player's t = 0
-            // frame); on even ticks on this thread, as a frame at a later t makes it.
-            let made = if tick % 2 == 1 {
+        by_player = player;
+        if player {
+            if !rendered {
+                assert!(made.is_none(), "tick {tick}: predicted after no draws");
+                continue;
+            }
+            if let Some(Err(why)) = made {
+                assert!(
+                    predicting.console.is_some(),
+                    "tick {tick}'s prediction stopped: {why}"
+                );
+                seen.stopped += 1;
+                continue;
+            }
+            assert!(made.is_some(), "tick {tick}: no prediction made");
+            seen.made += u32::from(paced.predicted());
+            let copy = paced.back.predictor.predicted().expect("the copy");
+            assert!(copy.game().audio.mix.is_none(), "the copy logs its mix");
+            if let Some(d) = predicting.game().state_diff(straight.game()) {
+                panic!(
+                    "the state after tick {tick}'s prediction differs from the straight run's at game{d}"
+                );
+            }
+        } else if rendered {
+            let held = held_of(&predicting, p);
+            // On the prediction's own thread beside the tick's first frame, built here from the
+            // real state meanwhile (the paced bench's t = 0 frame), or on this thread.
+            let made = if tick % 4 == 2 {
                 let real = predicting.game();
                 let (made, stream, _) = predicting.predict_beside(&mut predictor, held, || {
                     frames.frame(real, predicting.data(), &drawn)

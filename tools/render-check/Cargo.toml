@@ -14,7 +14,7 @@ melee-render = { path = "../../crates/melee-render" }
 melee-slippi = { path = "../../crates/melee-slippi" }
 melee-sim.workspace = true
 melee-gx = { path = "../../crates/melee-gx" }
-melee-gpu = { path = "../../crates/melee-gpu" }
+melee-gpu = { path = "../../crates/melee-gpu", features = ["presets"] }
 png = "0.18"
 wgpu = "30"
 pollster = "1"

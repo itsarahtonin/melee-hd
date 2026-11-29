@@ -5,11 +5,14 @@
 //! with them off, for looking at by eye. Each image is the picture at the scale's size: the
 //! frame as drawn for off and texture filtering, filtered down for supersampling (the EFB drawn
 //! at the scale times its factor) and sharpened from the plain frame for sharpening, as the
-//! player's present makes them (`melee_gpu::post`).
+//! player's present makes them (`melee_gpu::post`). The Screen filter's (task 18) are drawn at
+//! a window's height ([`Screen`]): the CRT filter's on the frame (`crt`) and after
+//! supersampling and sharpening (`ssaa2_sharpen50_crt`), and each preset's (`preset_NAME`, or
+//! `preset_NAME_failed` with why on stderr, the picture as it is without one).
 
 use std::path::Path;
 
-use melee_gpu::post::{Filters, Post};
+use melee_gpu::post::{self, Filters, Post};
 use melee_gpu::{Anisotropy, Frame};
 
 use crate::native;
@@ -25,9 +28,24 @@ const RENDERERS: [(&str, u32, u32); 7] = [
     ("ssaa4", 4, 1),
 ];
 
+/// The Screen filter's images: their height (a window's, where the console's lines are some
+/// pixels each), and the presets to draw.
+pub struct Screen {
+    pub height: u32,
+    pub presets: Vec<std::path::PathBuf>,
+}
+
 /// Draws `at`'s frames of the replay at `scale` (as wide as `aspect` shows them) into `dir`:
 /// `frame_N_NAME.png` for each, listed on stdout.
-pub fn run(disc: &str, replay: &str, dir: &Path, scale: u32, aspect: f32, at: &[u32]) {
+pub fn run(
+    disc: &str,
+    replay: &str,
+    dir: &Path,
+    scale: u32,
+    aspect: f32,
+    screen: &Screen,
+    at: &[u32],
+) {
     std::fs::create_dir_all(dir).expect("making the output directory");
     let width = |s: u32| (480.0 * s as f32 * aspect / 2.0).round() as u32 * 2;
     let widescreen = (aspect > melee_render::frame::GAME_ASPECT + 0.001).then_some(aspect);
@@ -50,17 +68,30 @@ pub fn run(disc: &str, replay: &str, dir: &Path, scale: u32, aspect: f32, at: &[
         frame.save_png(&path).expect("saving a frame");
         println!("{}", path.display());
     };
+    let filtered_at =
+        |gpu: &(wgpu::Device, wgpu::Queue), frame: &Frame, filters: Filters, (w, h)| {
+            let (device, queue) = gpu;
+            let mut post = Post::new(device, wgpu::TextureFormat::Rgba8Unorm);
+            let texture = frame.texture.as_ref().expect("the frame on the GPU");
+            let rgba = post.image(device, queue, texture, w, h, &filters);
+            let state = post.preset_state();
+            (
+                Frame {
+                    width: w,
+                    height: h,
+                    rgba,
+                    texture: None,
+                },
+                state,
+            )
+        };
     let filtered = |gpu: &(wgpu::Device, wgpu::Queue), frame: &Frame, filters: Filters| {
-        let (device, queue) = gpu;
-        let mut post = Post::new(device, wgpu::TextureFormat::Rgba8Unorm);
-        let texture = frame.texture.as_ref().expect("the frame on the GPU");
-        Frame {
-            width: w,
-            height: h,
-            rgba: post.image(device, queue, texture, w, h, filters),
-            texture: None,
-        }
+        filtered_at(gpu, frame, filters, (w, h)).0
     };
+    let screen_size = (
+        (screen.height as f32 * aspect / 2.0).round() as u32 * 2,
+        screen.height,
+    );
     for (n, images) in native::draw_with(disc, replay, at, renderers, widescreen) {
         for ((name, factor, _), (image, gpu)) in RENDERERS.iter().zip(images.iter().zip(&gpus)) {
             if *factor == 1 {
@@ -69,14 +100,15 @@ pub fn run(disc: &str, replay: &str, dir: &Path, scale: u32, aspect: f32, at: &[
                 let filters = Filters {
                     supersampling: *factor,
                     sharpening: None,
+                    ..Filters::OFF
                 };
                 save(n, name, &filtered(gpu, image, filters));
             }
         }
         for strength in [50, 100] {
             let filters = Filters {
-                supersampling: 1,
                 sharpening: Some(strength),
+                ..Filters::OFF
             };
             save(
                 n,
@@ -87,7 +119,44 @@ pub fn run(disc: &str, replay: &str, dir: &Path, scale: u32, aspect: f32, at: &[
         let both = Filters {
             supersampling: 2,
             sharpening: Some(50),
+            ..Filters::OFF
         };
-        save(n, "ssaa2_sharpen50", &filtered(&gpus[5], &images[5], both));
+        save(
+            n,
+            "ssaa2_sharpen50",
+            &filtered(&gpus[5], &images[5], both.clone()),
+        );
+        let crt = Filters {
+            screen: post::Screen::Crt,
+            ..Filters::OFF
+        };
+        save(
+            n,
+            "crt",
+            &filtered_at(&gpus[0], &images[0], crt, screen_size).0,
+        );
+        let all = Filters {
+            screen: post::Screen::Crt,
+            ..both
+        };
+        let (image, _) = filtered_at(&gpus[5], &images[5], all, screen_size);
+        save(n, "ssaa2_sharpen50_crt", &image);
+        for path in &screen.presets {
+            let filters = Filters {
+                screen: post::Screen::Preset(path.clone()),
+                ..Filters::OFF
+            };
+            let (image, state) = filtered_at(&gpus[0], &images[0], filters, screen_size);
+            let name = path
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            match state {
+                melee_gpu::preset::State::Failed(why) => {
+                    eprintln!("{}: {why}", path.display());
+                    save(n, &format!("preset_{name}_failed"), &image);
+                }
+                _ => save(n, &format!("preset_{name}"), &image),
+            }
+        }
     }
 }

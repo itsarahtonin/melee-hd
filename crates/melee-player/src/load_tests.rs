@@ -229,10 +229,10 @@ fn present(
             ending: s.game().scene.ending,
         });
         shown.extend(hold.tick(drew, plan.due, later));
-        if let Some(old) = paced.ran(Mode::Interpolate, s.game(), f, plan.due) {
+        if let Some(old) = paced.ran(Mode::Interpolate, &s.run, f, plan.due) {
             s.recycle(old);
         }
-        if let Some((_, b)) = paced.frame(Mode::Interpolate, 0.5) {
+        if let Some((_, _, b)) = paced.frame(Mode::Interpolate, 0.5) {
             blends.push((t, b.from.is_filled()));
         }
     }

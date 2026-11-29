@@ -48,6 +48,105 @@ pub const SUPERSAMPLING_HELP: &str =
     "Draws at a higher resolution and scales down: smoother edges, at a large cost.";
 pub const SHARPENING_HELP: &str = "Restores detail softened by antialiasing or scaling.";
 
+/// The Screen filter's words (task 18's, proposed for Sarah's sign-off): its help line, which
+/// says it's apart from Added delay, the preset's rows and what the present found of the preset.
+pub const SCREEN_FILTER_HELP: &str = "The filter only changes the picture. For a CRT's feel, Added delay (Latency) adds its latency.";
+pub const PRESET_FOLDER: &str = "Preset folder";
+pub const PRESET_NO_FOLDER: &str = "None chosen";
+pub const PRESET_CHOOSE_FOLDER: &str = "Choose folder\u{2026}";
+pub const PRESET: &str = "Preset";
+pub const PRESET_NONE_PICKED: &str = "None picked";
+pub const PRESET_NONE_FOUND: &str = "No presets (.slangp) in this folder";
+pub const PRESET_LOADING: &str = "Loading the preset\u{2026}";
+
+/// What the panel says of a preset that couldn't be loaded, or failed drawing.
+pub fn preset_failed(why: &str) -> String {
+    format!("The preset couldn't be loaded: {why}")
+}
+
+/// The Screen filter (task 18 of docs/milestone-7.md; none by default, design call 15): the
+/// picture as drawn, the built-in CRT filter, or a RetroArch preset (`.slangp`) from the folder
+/// the player picked, none shipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScreenFilter {
+    #[default]
+    None,
+    Crt,
+    Preset,
+}
+
+impl ScreenFilter {
+    /// The choices in the panel's order, with their names.
+    pub const CHOICES: [(ScreenFilter, &'static str); 3] = [
+        (ScreenFilter::None, "None"),
+        (ScreenFilter::Crt, "CRT"),
+        (ScreenFilter::Preset, "Preset\u{2026}"),
+    ];
+
+    /// Its key in the settings file and on the command line.
+    pub fn key(self) -> &'static str {
+        match self {
+            ScreenFilter::None => "none",
+            ScreenFilter::Crt => "crt",
+            ScreenFilter::Preset => "preset",
+        }
+    }
+
+    pub fn parse(v: &str) -> Option<ScreenFilter> {
+        Self::CHOICES.iter().map(|(f, _)| *f).find(|f| f.key() == v)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::CHOICES
+            .iter()
+            .find(|(f, _)| *f == self)
+            .map_or("", |(_, n)| n)
+    }
+}
+
+/// The most presets a folder's list holds, and the deepest it looks (slang-shaders' own
+/// folders are four deep).
+const MAX_PRESETS: usize = 10_000;
+const MAX_PRESET_DEPTH: usize = 8;
+
+/// The RetroArch presets (`.slangp`) in `folder` and the folders in it, by their paths from it
+/// with `/` between folders, sorted.
+pub fn presets_in(folder: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, at: &str, depth: usize, found: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            if found.len() >= MAX_PRESETS {
+                return;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = if at.is_empty() {
+                name.clone()
+            } else {
+                format!("{at}/{name}")
+            };
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                if depth < MAX_PRESET_DEPTH && !name.starts_with('.') {
+                    walk(&e.path(), &path, depth + 1, found);
+                }
+            } else if std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("slangp"))
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(folder, "", 0, &mut found);
+    found.sort();
+    found
+}
+
 /// A factor's key in the settings file: `off` for 1, else the number.
 fn factor_key(n: u32) -> String {
     if n <= 1 {
@@ -94,6 +193,7 @@ pub struct Given {
     pub anisotropy: bool,
     pub supersampling: bool,
     pub sharpening: bool,
+    pub screen_filter: bool,
     pub renderer: bool,
     pub record: bool,
     pub replays: bool,
@@ -131,6 +231,12 @@ pub struct Settings {
     /// Sharpening at the present, and its strength in percent (off by default, design call 15).
     pub sharpening: bool,
     pub sharpness: u32,
+    /// The Screen filter, the present's last pass (task 18; none by default, design call 15),
+    /// and for a preset, the folder the player pointed the panel at and the preset's path in
+    /// it (`/` between folders).
+    pub screen_filter: ScreenFilter,
+    pub preset_folder: String,
+    pub preset: String,
     /// Draws with the fast renderer (docs/fast-renderer.md) rather than the exact one.
     pub fast_renderer: bool,
     /// High refresh: on is Extrapolate (the panel's toggle); the command line can give
@@ -195,8 +301,8 @@ pub struct LowSpec {
 /// Antialiasing off, Texture filtering, Supersampling and Sharpening off (task 17's; Sharpening's
 /// strength stays), the fast renderer and High refresh off (no prediction, a frame a tick); the
 /// latency settings, the audio and the game are untouched. Task 18's screen filter joins the
-/// list, off, as it lands: an entry here is all that's needed, the help line included.
-pub const LOW_SPEC: [LowSpec; 7] = [
+/// list, off: an entry here is all that's needed, the help line included.
+pub const LOW_SPEC: [LowSpec; 8] = [
     LowSpec {
         key: "scale",
         low: "1",
@@ -273,6 +379,20 @@ pub const LOW_SPEC: [LowSpec; 7] = [
                 true
             }
             _ => false,
+        },
+    },
+    LowSpec {
+        // The filter alone: the preset's folder and path stay for when it's back.
+        key: "screen-filter",
+        low: "none",
+        what: "the screen filter",
+        get: |s| s.screen_filter.key().to_owned(),
+        set: |s, v| match ScreenFilter::parse(v) {
+            Some(f) => {
+                s.screen_filter = f;
+                true
+            }
+            None => false,
         },
     },
     LowSpec {
@@ -482,6 +602,9 @@ impl Default for Settings {
             supersampling: 1,
             sharpening: false,
             sharpness: DEFAULT_SHARPNESS,
+            screen_filter: ScreenFilter::None,
+            preset_folder: String::new(),
+            preset: String::new(),
             // The fast renderer by default since 2026-11-20 (Sarah).
             fast_renderer: true,
             // Both on by default since 2026-11-14 (Sarah).
@@ -547,27 +670,32 @@ impl Settings {
             self.music,
             self.audio_device,
             on(self.audio_exclusive),
-        ) + &format!(
+        ) + &*format!(
             "early-sfx = {}\nrecordings = {}\ncompress-replays = {}\nruleset = {}\nrenderer = {}\nsettings-version = {SETTINGS_VERSION}\n",
             on(self.early_sfx),
             self.recordings,
             on(self.compress_replays),
             ruleset_key(self.ruleset),
             if self.fast_renderer { "fast" } else { "exact" }
-        ) + &format!(
+        ) + &*format!(
             "texture-filtering = {}\nsupersampling = {}\nsharpening = {}\nsharpening-strength = {}\n",
             factor_key(self.anisotropy.samples()),
             factor_key(self.supersampling),
             on(self.sharpening),
             self.sharpness,
-        ) + &format!("update-check = {}\n", on(self.update_check))
-            + &format!(
+        ) + &*format!(
+            "screen-filter = {}\nscreen-preset-folder = {}\nscreen-preset = {}\n",
+            self.screen_filter.key(),
+            self.preset_folder,
+            self.preset,
+        ) + &*format!("update-check = {}\n", on(self.update_check))
+            + &*format!(
                 "no-screen-shake = {}\npal-stock-icons = {}\n",
                 on(self.no_screen_shake),
                 on(self.pal_stock_icons),
             )
-            + &self.low_spec_lines()
-            + &self.controllers.save()
+            + &*self.low_spec_lines()
+            + &*self.controllers.save()
     }
 
     /// Low-spec mode's lines: whether it's on, and while it is, each setting it replaced.
@@ -619,7 +747,22 @@ impl Settings {
         melee_gpu::post::Filters {
             supersampling: self.supersampling,
             sharpening: self.sharpening.then_some(self.sharpness),
+            screen: match self.screen_filter {
+                ScreenFilter::None => melee_gpu::post::Screen::None,
+                ScreenFilter::Crt => melee_gpu::post::Screen::Crt,
+                // A preset not yet picked leaves the picture as it is.
+                ScreenFilter::Preset => self.preset_path().map_or(
+                    melee_gpu::post::Screen::None,
+                    melee_gpu::post::Screen::Preset,
+                ),
+            },
         }
+    }
+
+    /// The preset picked, in the folder picked: none until both are.
+    pub fn preset_path(&self) -> Option<std::path::PathBuf> {
+        (!self.preset_folder.is_empty() && !self.preset.is_empty())
+            .then(|| std::path::Path::new(&self.preset_folder).join(&self.preset))
     }
 
     /// How the sound's output device is opened.
@@ -703,6 +846,15 @@ impl Settings {
                         self.sharpness = n;
                     }
                 }
+                "screen-filter" if !given.screen_filter => {
+                    if let Some(f) = ScreenFilter::parse(v) {
+                        self.screen_filter = f;
+                    }
+                }
+                "screen-preset-folder" if !given.screen_filter => {
+                    v.clone_into(&mut self.preset_folder)
+                }
+                "screen-preset" if !given.screen_filter => v.clone_into(&mut self.preset),
                 "renderer" if !given.renderer => match v {
                     "fast" => self.fast_renderer = true,
                     "exact" => self.fast_renderer = false,
@@ -867,6 +1019,8 @@ pub enum Action {
     /// Picks the folder the Recordings tab lists, or goes back to the replays folder.
     ChooseFolder,
     ReplaysFolder,
+    /// Picks the folder the Screen filter's presets are listed from.
+    ChoosePresetFolder,
     /// The replay viewer's controls under the replay playing ([`crate::viewer`]).
     Viewer(crate::viewer::Control),
 }
@@ -953,6 +1107,9 @@ pub struct Panel {
     pub phob: crate::phob_ui::PhobPanel,
     /// A newer release, once the update check found one ([`crate::update::start`]).
     pub update: crate::update::Notice,
+    /// The presets in the Screen filter's folder, by the folder they were listed from (listed
+    /// again when the folder changes, or [`Panel::look_at_presets`] asks).
+    pub presets: Option<(String, Vec<String>)>,
 }
 
 impl Panel {
@@ -979,6 +1136,7 @@ impl Panel {
             controllers: Default::default(),
             phob: Default::default(),
             update: Default::default(),
+            presets: None,
         };
         p.look_at_save();
         p
@@ -997,6 +1155,11 @@ impl Panel {
             ),
             Err(_) => "Your save: none yet".to_owned(),
         };
+    }
+
+    /// Lists the Screen filter's presets again when the panel shows them next.
+    pub fn look_at_presets(&mut self) {
+        self.presets = None;
     }
 
     /// Looks at the output devices there are now, for the Audio section.
@@ -1283,6 +1446,79 @@ impl Panel {
                 });
                 ui.end_row();
                 help(ui, SHARPENING_HELP);
+                ui.label("Screen filter");
+                let was = s.screen_filter;
+                let f = &mut s.screen_filter;
+                egui::ComboBox::from_id_salt("screen-filter")
+                    .selected_text(f.name())
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for (c, name) in ScreenFilter::CHOICES {
+                            ui.selectable_value(f, c, name);
+                        }
+                    });
+                ui.end_row();
+                if s.screen_filter == ScreenFilter::Preset {
+                    // Picking Preset with no folder yet asks for one.
+                    if was != ScreenFilter::Preset && s.preset_folder.is_empty() {
+                        action = Some(Action::ChoosePresetFolder);
+                    }
+                    ui.label(PRESET_FOLDER);
+                    ui.horizontal(|ui| {
+                        if s.preset_folder.is_empty() {
+                            ui.weak(PRESET_NO_FOLDER);
+                        } else {
+                            ui.label(&s.preset_folder);
+                        }
+                        if ui.button(PRESET_CHOOSE_FOLDER).clicked() {
+                            action = Some(Action::ChoosePresetFolder);
+                        }
+                    });
+                    ui.end_row();
+                    if !s.preset_folder.is_empty() {
+                        if self
+                            .presets
+                            .as_ref()
+                            .is_none_or(|(folder, _)| *folder != s.preset_folder)
+                        {
+                            let list = presets_in(std::path::Path::new(&s.preset_folder));
+                            self.presets = Some((s.preset_folder.clone(), list));
+                        }
+                        let list = &self.presets.as_ref().expect("listed").1;
+                        ui.label(PRESET);
+                        if list.is_empty() {
+                            ui.weak(PRESET_NONE_FOUND);
+                        } else {
+                            let shown = if s.preset.is_empty() {
+                                PRESET_NONE_PICKED
+                            } else {
+                                &s.preset
+                            };
+                            egui::ComboBox::from_id_salt("screen-preset")
+                                .selected_text(shown)
+                                .width(320.0)
+                                .height(360.0)
+                                .show_ui(ui, |ui| {
+                                    for p in list {
+                                        ui.selectable_value(&mut s.preset, p.clone(), p);
+                                    }
+                                });
+                        }
+                        ui.end_row();
+                    }
+                    if let Some(path) = s.preset_path() {
+                        match crate::present::preset_state(&path) {
+                            Some(melee_gpu::preset::State::Loading) => help(ui, PRESET_LOADING),
+                            Some(melee_gpu::preset::State::Failed(why)) => {
+                                ui.label("");
+                                ui.colored_label(ui.visuals().error_fg_color, preset_failed(&why));
+                                ui.end_row();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                help(ui, SCREEN_FILTER_HELP);
                 ui.label("Renderer");
                 let fast = &mut s.fast_renderer;
                 egui::ComboBox::from_id_salt("renderer")
@@ -1698,6 +1934,9 @@ mod tests {
             supersampling: 4,
             sharpening: true,
             sharpness: 70,
+            screen_filter: ScreenFilter::Preset,
+            preset_folder: "D:/slang-shaders".to_owned(),
+            preset: "crt/crt-geom.slangp".to_owned(),
             fast_renderer: false,
             high_refresh: Mode::Off,
             present: Present::Immediate,
@@ -1752,6 +1991,7 @@ mod tests {
             supersampling: rng.pick(&melee_gpu::post::Filters::SUPERSAMPLING),
             sharpening: rng.yes(),
             sharpness: rng.below(101) as u32,
+            screen_filter: rng.pick(&ScreenFilter::CHOICES.map(|(f, _)| f)),
             fast_renderer: rng.yes(),
             high_refresh: rng.pick(&[Mode::Off, Mode::Interpolate, Mode::Extrapolate]),
             present: rng.pick(&Present::CHOICES.map(|(p, _)| p)),
@@ -1792,6 +2032,7 @@ mod tests {
                 anisotropy: melee_gpu::Anisotropy::OFF,
                 supersampling: 1,
                 sharpening: false,
+                screen_filter: ScreenFilter::None,
                 fast_renderer: true,
                 high_refresh: Mode::Off,
                 low_spec: s.low_spec.clone(),
@@ -1923,7 +2164,7 @@ mod tests {
     fn low_spec_help_lists_what_it_turns_off() {
         assert_eq!(
             low_spec_help(),
-            "Turns off what costs the most to draw: resolutions above the console's, antialiasing, texture filtering, supersampling, sharpening, the exact renderer and high refresh. Turning it off puts your settings back."
+            "Turns off what costs the most to draw: resolutions above the console's, antialiasing, texture filtering, supersampling, sharpening, the screen filter, the exact renderer and high refresh. Turning it off puts your settings back."
         );
     }
 
@@ -2061,6 +2302,7 @@ mod tests {
                         melee_gpu::post::Filters {
                             supersampling: ss,
                             sharpening: sharp,
+                            screen: melee_gpu::post::Screen::None,
                         }
                     );
                 }
@@ -2076,12 +2318,85 @@ mod tests {
             anisotropy: true,
             supersampling: true,
             sharpening: true,
+            screen_filter: true,
             ..Given::default()
         };
         let mut s = Settings::default();
         s.restore(&picked().save(), &given);
         assert_eq!(s.filters(), melee_gpu::post::Filters::OFF);
         assert!(s.anisotropy.is_off());
+    }
+
+    /// The Screen filter is none by default (design call 15), and comes back from the file with
+    /// its preset's folder and path; a preset not yet picked draws nothing, a value that isn't
+    /// a choice leaves it as it was, and the command line's wins.
+    #[test]
+    fn the_screen_filter_is_none_by_default_and_comes_back() {
+        use melee_gpu::post::Screen;
+        let s = Settings::default();
+        assert_eq!(
+            (s.screen_filter, s.filters().screen),
+            (ScreenFilter::None, Screen::None)
+        );
+        for (f, _) in ScreenFilter::CHOICES {
+            for (folder, preset) in [
+                ("", ""),
+                ("D:/shaders", ""),
+                ("D:/shaders", "crt/a b.slangp"),
+            ] {
+                let was = Settings {
+                    screen_filter: f,
+                    preset_folder: folder.to_owned(),
+                    preset: preset.to_owned(),
+                    ..Settings::default()
+                };
+                assert_eq!(kept(&was), was, "{}", was.save());
+                let screen = match f {
+                    ScreenFilter::None => Screen::None,
+                    ScreenFilter::Crt => Screen::Crt,
+                    ScreenFilter::Preset if preset.is_empty() => Screen::None,
+                    ScreenFilter::Preset => {
+                        Screen::Preset(std::path::Path::new(folder).join(preset))
+                    }
+                };
+                assert_eq!(was.filters().screen, screen);
+                assert_eq!(was.filters().is_off(), screen == Screen::None);
+            }
+        }
+        let mut s = Settings::default();
+        s.restore("screen-filter = sepia\n", &Given::default());
+        assert_eq!(s, Settings::default());
+        let given = Given {
+            screen_filter: true,
+            ..Given::default()
+        };
+        let mut s = Settings::default();
+        s.restore(&picked().save(), &given);
+        assert_eq!(s.filters().screen, Screen::None);
+        assert!(s.preset_folder.is_empty() && s.preset.is_empty());
+    }
+
+    /// The presets in a folder are listed from it and the folders in it, by their paths from
+    /// it, `.slangp` files alone (in any case), sorted.
+    #[test]
+    fn presets_are_listed_from_the_folder_down() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in [
+            "b/z.slangp",
+            "b/c/y.SLANGP",
+            "a.slangp",
+            "a.slang",
+            "b/readme.txt",
+            ".git/x.slangp",
+        ] {
+            let path = dir.join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        assert_eq!(presets_in(&dir), ["a.slangp", "b/c/y.SLANGP", "b/z.slangp"]);
+        assert!(presets_in(&dir.join("none")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The fast renderer is the default (Sarah, 2026-11-20); a file that names the exact one

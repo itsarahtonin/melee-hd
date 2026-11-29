@@ -474,3 +474,69 @@ fn frames_after_a_seek_are_the_straight_runs() {
         }
     });
 }
+
+/// A seek while the frames are paced with Extrapolate, each tick run beside them as the player
+/// runs it (`App::tick_beside`: the frames draw a copy of what the latest tick left, made after
+/// the tick with its prediction, `paced::Back::fill`): the seek marks the copy stale
+/// (`Paced::state_changed`, as the viewer does before it), so no frame draws the latest tick's
+/// draws meanwhile, and the next tick beside the frames copies the state the seek left, not the
+/// one before it.
+#[test]
+fn a_seek_while_paced_refreshes_the_frames_copy() {
+    crate::on_game_stack(|| {
+        let Some(disc) = disc() else { return };
+        melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
+        let path = format!("{BENCH}ganon-captain-fd.slp");
+        let mut s = start(&disc, &path);
+        let mut v = Viewer::new(&s).expect("a replay's viewer");
+        let mut paced = crate::paced::Paced::default();
+        let mode = crate::pacing::Mode::Extrapolate;
+        let none = [PadStatus::default(); 4];
+        let due = Instant::now();
+        // The copy matches the real state, the mix log aside (the copy holds none).
+        let same = |paced: &crate::paced::Paced, s: &Session| {
+            let mut diffs = Vec::new();
+            let shown = paced.shown().expect("a current copy");
+            shown.game().state_diffs(s.game(), &mut diffs);
+            diffs.retain(|d| !d.path().contains("audio.mix"));
+            diffs.first().map(|d| d.path())
+        };
+        let mut tick = 0;
+        for _ in 0..400 {
+            paced.make_current(&s.run);
+            let f = s.tick(none);
+            tick += 1;
+            v.ticked(&s, tick);
+            crate::fill_back(&mut paced.back, &s, mode, &f, none, true);
+            if let Some(old) = paced.landed(mode, s.game(), f, due) {
+                s.recycle(old);
+            }
+        }
+        assert_eq!(same(&paced, &s), None, "the landed copy isn't the state");
+        assert!(paced.draws(mode, 0.5).is_some());
+        // A seek back, as the player makes one.
+        paced.state_changed();
+        v.begin_seek(&mut s, tick, 120);
+        loop {
+            match v.seek_step(&mut s) {
+                Step::Quiet => {}
+                Step::Warm(f) => s.recycle(f),
+                Step::Done(f) | Step::Ended(f) => {
+                    s.recycle(f);
+                    break;
+                }
+            }
+        }
+        assert!(
+            paced.draws(mode, 0.5).is_none(),
+            "a frame would draw the tick before the seek on the state after it"
+        );
+        // The next tick beside the frames: meanwhile they draw a copy of the state the seek left.
+        paced.make_current(&s.run);
+        assert_eq!(
+            same(&paced, &s),
+            None,
+            "the frames' copy isn't the state the seek left"
+        );
+    });
+}
