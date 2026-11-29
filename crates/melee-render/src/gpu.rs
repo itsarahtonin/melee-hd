@@ -531,6 +531,19 @@ impl Gpu {
         }
     }
 
+    /// Has the renderer forget what it kept of the images `what` that `space` has made: the
+    /// copies from the EFB into them (and their bytes' hashes), as if none had been made there.
+    /// A replay viewer's seek on Pokémon Stadium forgets the screens' copies the frames before
+    /// it made (`melee-player`'s `viewer`), then draws the frames that make the target's.
+    pub fn forget_images(&mut self, space: &Space, what: &[crate::mem::Dynamic]) {
+        let sink = self.renderer.get_mut().sink();
+        for &w in what {
+            if let Some((start, end)) = space.dynamic_span(w) {
+                sink.forget_memory(start, end);
+            }
+        }
+    }
+
     /// Has the renderer forget what it kept by address of the ranges the address space gave
     /// back since it last did: their addresses may hold other archives' bytes now.
     fn forget_reclaimed(&mut self, space: &Space) {

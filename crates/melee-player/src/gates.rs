@@ -58,10 +58,7 @@ impl Gates {
 
 /// What the player reads when a gated entry is refused.
 pub fn note_text(g: &Gate) -> String {
-    format!(
-        "{} isn't in melee-hd yet. The single-player modes come in a later version.",
-        g.what
-    )
+    crate::text::Text::GateNote.with(&[("entry", &g.what)])
 }
 
 #[cfg(test)]

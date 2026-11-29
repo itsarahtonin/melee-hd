@@ -85,12 +85,12 @@ impl Aspect {
     }
 
     /// The settings panel's choices, with their names.
-    pub const CHOICES: [(Aspect, &str); 5] = [
-        (Aspect::GAME, "73:60 (the game's)"),
-        (Aspect::wide(16.0 / 9.0), "16:9 (widescreen)"),
-        (Aspect::wide(16.0 / 10.0), "16:10 (widescreen)"),
-        (Aspect::wide(21.0 / 9.0), "21:9 (widescreen)"),
-        (Aspect::STRETCHED, "4:3 (stretched)"),
+    pub const CHOICES: [(Aspect, crate::text::Text); 5] = [
+        (Aspect::GAME, crate::text::Text::AspectGame),
+        (Aspect::wide(16.0 / 9.0), crate::text::Text::Aspect16By9),
+        (Aspect::wide(16.0 / 10.0), crate::text::Text::Aspect16By10),
+        (Aspect::wide(21.0 / 9.0), crate::text::Text::Aspect21By9),
+        (Aspect::STRETCHED, crate::text::Text::AspectStretched),
     ];
 
     /// `--aspect W:H`: 4:3 is the stretched picture, 73:60 the game's, anything wider widens
@@ -125,7 +125,10 @@ impl Aspect {
         Aspect::CHOICES
             .iter()
             .find(|(a, _)| *a == self)
-            .map_or_else(|| format!("{:.3}:1", self.shown), |(_, n)| (*n).to_owned())
+            .map_or_else(
+                || format!("{:.3}:1", self.shown),
+                |(_, n)| n.get().to_owned(),
+            )
     }
 
     /// The EFB's width at `scale` (480 times `scale` lines for the picture): as many pixels
@@ -160,10 +163,10 @@ pub enum Present {
 
 impl Present {
     /// The settings panel's choices, with their names.
-    pub const CHOICES: [(Present, &str); 3] = [
-        (Present::Mailbox, "Mailbox (no tearing)"),
-        (Present::Fifo, "FIFO (vsync)"),
-        (Present::Immediate, "Immediate (tears, lowest latency)"),
+    pub const CHOICES: [(Present, crate::text::Text); 3] = [
+        (Present::Mailbox, crate::text::Text::PresentMailbox),
+        (Present::Fifo, crate::text::Text::PresentFifo),
+        (Present::Immediate, crate::text::Text::PresentImmediate),
     ];
 
     pub fn parse(v: &str) -> Result<Present, String> {
@@ -179,7 +182,7 @@ impl Present {
         Present::CHOICES
             .iter()
             .find(|(p, _)| *p == self)
-            .map_or("?", |(_, n)| n)
+            .map_or("?", |(_, n)| n.get())
     }
 
     /// The present mode for this choice among the display's: the one asked for, else the
@@ -286,7 +289,7 @@ fn take_adapter(
     };
     let first = software.is_none();
     *software = Some(info.name.clone());
-    notice.raise(crate::front::SOFTWARE_NOTICE);
+    notice.raise(crate::text::Text::SoftwareNotice.get());
     first.then_some(line)
 }
 
@@ -1013,6 +1016,13 @@ impl Shown {
         self.fullscreen
     }
 
+    /// Whether the desktop compositor composes the window's frames, showing each a refresh after
+    /// it takes it: a window (not fullscreen) on Windows, on Vulkan (presented by copy) and DX12
+    /// (by flip) alike. Fullscreen frames flip independently there.
+    pub fn composed(&self) -> bool {
+        cfg!(windows) && !self.fullscreen
+    }
+
     /// Makes the window borderless fullscreen on the monitor it's on, or a window again. The
     /// surface follows the resize the window then gets.
     pub fn set_fullscreen(&mut self, on: bool) {
@@ -1629,8 +1639,14 @@ mod tests {
             Some("llvmpipe (LLVM 21.1.2, 256 bits)")
         );
         // Not shown until a frame asks; then for its time.
-        assert_eq!(notice.line(at(2)), Some(crate::front::SOFTWARE_NOTICE));
-        assert_eq!(notice.line(at(6)), Some(crate::front::SOFTWARE_NOTICE));
+        assert_eq!(
+            notice.line(at(2)),
+            Some(crate::text::Text::SoftwareNotice.get())
+        );
+        assert_eq!(
+            notice.line(at(6)),
+            Some(crate::text::Text::SoftwareNotice.get())
+        );
         // The GPU made again with the window's display (Linux): no second line or notice.
         assert_eq!(take_adapter(&llvmpipe, &mut software, &mut notice), None);
         assert_eq!(notice.line(at(7)), None);

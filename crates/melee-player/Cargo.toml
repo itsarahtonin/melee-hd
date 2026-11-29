@@ -43,7 +43,7 @@ rfd = { version = "0.17", features = ["common-controls-v6"] }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 # The DX12 swap chain's frame statistics (feedback/dxgi.rs): wgpu-hal's own version, whose
 # swap chain type `Surface::as_hal` hands out.
 windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
@@ -56,11 +56,11 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 
 # The first thread's stack (main.rs's `run_on_first_thread`) and the log's file (console.rs);
-# the refresh times' display link (feedback/apple.rs).
+# the refresh times' display link (feedback/apple.rs); the system's languages (text.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObjCRuntime", "NSRunLoop", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSLocale", "NSObjCRuntime", "NSRunLoop", "NSString"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CABase", "CADisplayLink", "objc2-core-foundation"] }
 
 [dev-dependencies]

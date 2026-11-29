@@ -93,11 +93,11 @@ pub enum Timing {
 
 impl Timing {
     /// The settings panel's choices, with their names.
-    pub const CHOICES: [(Timing, &str); 4] = [
-        (Timing::Auto, "Just in time, auto (recommended)"),
-        (Timing::Refresh, "Just in time, fixed refresh"),
-        (Timing::Vrr, "Just in time, variable refresh"),
-        (Timing::Timer, "Fixed timer"),
+    pub const CHOICES: [(Timing, crate::text::Text); 4] = [
+        (Timing::Auto, crate::text::Text::TimingAuto),
+        (Timing::Refresh, crate::text::Text::TimingRefresh),
+        (Timing::Vrr, crate::text::Text::TimingVrr),
+        (Timing::Timer, crate::text::Text::TimingTimer),
     ];
 
     pub fn parse(v: &str) -> Result<Timing, String> {
@@ -125,7 +125,7 @@ impl Timing {
         Timing::CHOICES
             .iter()
             .find(|(t, _)| *t == self)
-            .map_or("?", |(_, n)| n)
+            .map_or("?", |(_, n)| n.get())
     }
 
     /// How ticks are placed for a display refreshing at `grid` (when its refresh times are
@@ -244,6 +244,27 @@ pub fn shown_at(grid: Grid, target: Instant, ready: Instant) -> Instant {
         target
     } else {
         at
+    }
+}
+
+/// When a frame meant for `target` (if aimed at a refresh) and ready at `ready` reaches the screen
+/// by the estimate, where nothing measures it. In a window the desktop compositor composes
+/// (`composed`), the compositor takes it at its first refresh at or after `ready` and scans its
+/// image out a refresh later, whether or not the display would wait for frames (DXGI's statistics
+/// put a DX12 window's frames there, 94 to 98% within a millisecond). Otherwise, where frames wait
+/// for refreshes (`waits`), at [`shown_at`] or the first refresh after `ready`; else at `ready`.
+pub fn estimated_shown(
+    grid: Option<Grid>,
+    waits: bool,
+    composed: bool,
+    target: Option<Instant>,
+    ready: Instant,
+) -> Instant {
+    match (grid, target) {
+        (Some(g), _) if composed => g.at_or_after(ready) + g.period,
+        (Some(g), Some(t)) if waits => shown_at(g, t, ready),
+        (Some(g), None) if waits => g.at_or_after(ready + LATCH),
+        _ => ready,
     }
 }
 
@@ -1142,6 +1163,43 @@ mod tests {
         assert_eq!(shown_at(g, target, t0 + ms(15.0)), target);
         assert_eq!(shown_at(g, target, t0 + ms(19.8)), t0 + ms(30.0));
         assert_eq!(shown_at(g, target, t0 + ms(31.0)), t0 + ms(40.0));
+    }
+
+    /// A composed window's frame shows a refresh after the compositor's first refresh at or
+    /// after it's ready, aimed or not and whether or not the display waits; elsewhere the
+    /// estimate is as before.
+    #[test]
+    fn a_composed_frame_shows_a_refresh_after_the_compositor_takes_it() {
+        let t0 = Instant::now();
+        let g = Grid {
+            phase: t0,
+            period: ms(10.0),
+        };
+        let target = Some(t0 + ms(20.0));
+        for waits in [false, true] {
+            for aim in [None, target] {
+                let shown = |ready| estimated_shown(Some(g), waits, true, aim, ready);
+                assert_eq!(shown(t0 + ms(12.0)), t0 + ms(30.0));
+                assert_eq!(shown(t0 + ms(20.0)), t0 + ms(30.0));
+                assert_eq!(shown(t0 + ms(20.1)), t0 + ms(40.0));
+            }
+        }
+        let ready = t0 + ms(12.0);
+        assert_eq!(estimated_shown(Some(g), false, false, target, ready), ready);
+        assert_eq!(
+            estimated_shown(Some(g), true, false, target, ready),
+            t0 + ms(20.0)
+        );
+        assert_eq!(
+            estimated_shown(Some(g), true, false, None, ready),
+            t0 + ms(20.0)
+        );
+        assert_eq!(
+            estimated_shown(Some(g), true, false, None, t0 + ms(19.8)),
+            t0 + ms(30.0)
+        );
+        // Without the refreshes, when it's ready.
+        assert_eq!(estimated_shown(None, true, true, target, ready), ready);
     }
 
     /// A missed refresh's lateness in whole refreshes, from a target a little off the grid;

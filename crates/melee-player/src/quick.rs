@@ -7,6 +7,8 @@
 
 use melee_sim::game::roster;
 
+use crate::text::Text;
+
 /// The ports' colors, as Melee's character select draws them.
 const COLORS: [egui::Color32; 4] = [
     egui::Color32::from_rgb(0xE8, 0x40, 0x40),
@@ -14,9 +16,6 @@ const COLORS: [egui::Color32; 4] = [
     egui::Color32::from_rgb(0xF0, 0xC8, 0x30),
     egui::Color32::from_rgb(0x40, 0xB8, 0x50),
 ];
-
-/// The note under Start while it waits.
-pub const WAITING: &str = "Quick match comes with the Slippi ruleset, which starts each match the way a replay plays back, so it plays exactly.";
 
 /// A port: its character (`CharacterKind`, none: empty), and human or a computer player at a
 /// level.
@@ -70,7 +69,7 @@ impl QuickMatch {
         stages.sort_by_key(|s| s.name);
         let name = |kind: Option<u8>| {
             kind.and_then(roster::character_by_kind)
-                .map_or("None", |c| c.name)
+                .map_or(Text::QuickNone.get(), |c| c.name)
         };
         ui.columns(4, |cols| {
             for (i, (ui, port)) in cols.iter_mut().zip(&mut self.ports).enumerate() {
@@ -78,7 +77,7 @@ impl QuickMatch {
                     ui.set_width(ui.available_width());
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("P{}", i + 1))
+                            egui::RichText::new(Text::QuickPort.with(&[("n", &(i + 1))]))
                                 .strong()
                                 .color(COLORS[i]),
                         );
@@ -91,7 +90,11 @@ impl QuickMatch {
                             .selected_text(name(port.character))
                             .width(ui.available_width())
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut port.character, None, "None");
+                                ui.selectable_value(
+                                    &mut port.character,
+                                    None,
+                                    Text::QuickNone.get(),
+                                );
                                 for c in &characters {
                                     ui.selectable_value(
                                         &mut port.character,
@@ -102,14 +105,14 @@ impl QuickMatch {
                             });
                         ui.add_enabled_ui(port.character.is_some(), |ui| {
                             ui.horizontal(|ui| {
-                                ui.selectable_value(&mut port.cpu, false, "Human");
-                                ui.selectable_value(&mut port.cpu, true, "CPU");
+                                ui.selectable_value(&mut port.cpu, false, Text::QuickHuman.get());
+                                ui.selectable_value(&mut port.cpu, true, Text::QuickCpu.get());
                             });
                             ui.add_enabled(
                                 port.cpu,
                                 egui::DragValue::new(&mut port.level)
                                     .range(1..=9)
-                                    .prefix("Level "),
+                                    .prefix(Text::QuickLevel.get()),
                             );
                         });
                     });
@@ -121,7 +124,7 @@ impl QuickMatch {
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Stage");
+                ui.label(Text::QuickStage.get());
                 let stage = &mut self.stage;
                 egui::ComboBox::from_id_salt("quick-stage")
                     .selected_text(roster::stage_by_kind(*stage).map_or("", |s| s.name))
@@ -133,17 +136,17 @@ impl QuickMatch {
                     });
                 ui.end_row();
                 ui.label("");
-                ui.weak("4 stocks, 8 minutes, items off.");
+                ui.weak(Text::QuickRules.get());
                 ui.end_row();
             });
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
             ui.add_enabled(
                 false,
-                egui::Button::new("Start").min_size(egui::vec2(130.0, 30.0)),
+                egui::Button::new(Text::QuickStart.get()).min_size(egui::vec2(130.0, 30.0)),
             );
             ui.add_space(4.0);
-            ui.weak(WAITING);
+            ui.weak(Text::QuickWaiting.get());
         });
     }
 }

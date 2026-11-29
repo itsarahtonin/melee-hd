@@ -181,7 +181,7 @@ pub fn start(
     let second = second_match(args);
     let n = if second.is_ok() { n } else { 0 };
     let lookahead = if args.replay.is_some() { lookahead } else { n };
-    let progress = Progress::new(crate::STARTING);
+    let progress = Progress::new(crate::text::Text::StartingMelee.get());
     let pace = Arc::new(Pace::default());
     let (p, paced) = (progress.clone(), pace.clone());
     let (give, taken) = mpsc::channel();

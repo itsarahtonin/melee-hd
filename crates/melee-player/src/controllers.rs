@@ -27,50 +27,160 @@ use melee_input::boxes::{self, BoxKeys};
 use melee_input::{Adapter, Config, DeviceId, DeviceInfo, Source, Target, bindings};
 use melee_phob::haybox;
 
-/// The tab's name.
-pub const TAB: &str = "Controllers";
-/// A port nothing plays, and a target nothing is bound to.
-pub const NONE: &str = "None";
-pub const REBIND: &str = "Rebind\u{2026}";
-pub const RESET: &str = "Reset to default";
-pub const PORTS: &str = "Ports";
-pub const DEVICES: &str = "Devices";
-pub const BINDINGS: &str = "Bindings";
-pub const EXACT: &str = "No deadzone, exact";
-pub const EXACT_LINE: &str =
-    "For box controllers and other devices whose values must reach Melee exactly.";
-pub const LAYOUT: &str = "Layout";
-/// The keyboard's layout through its bindings.
-pub const STANDARD: &str = "Standard";
-pub const BOX_KEYS: &str = "Box layout keys";
-/// A recognized box's switch (on by default): off, it reads as an ordinary gamepad.
-pub const BOX_READING: &str = "Read as a box controller";
-pub const BOX_READING_LINE: &str = "On, melee-hd reads the coordinates the box sends exactly. Turn it off for a gamepad that only shares a box's USB ids: it then reads as an ordinary gamepad, through its bindings.";
-/// Under a box read as one: where its Melee options are set.
-pub const BOX_FIRMWARE: &str =
-    "This box applies its own Melee options (set in its HayBox configuration).";
-/// The keyboard's box layout's options (HayBox's Melee mode's).
-pub const MELEE_OPTIONS: &str = "Melee options";
-pub const CROUCH_WALK: &str = "Crouch-walk option select";
-pub const CROUCH_WALK_LINE: &str = "Down and a side give 0.7000, -0.6875, so you walk out of a crouch-cancel. Off, they give 0.7000, -0.7000, which jab-cancels on its own.";
-pub const LEDGEDASH: &str = "Ledgedash override";
-pub const LEDGEDASH_LINE: &str = "Left and right held together, with no up or down, give a full 1.0 sideways over the modifiers, for the ledgedash's longest jump.";
-pub const AIRDODGE: &str = "Custom air dodge angle";
-pub const AIRDODGE_LINE: &str =
-    "Mod X with a shield button and a diagonal gives this coordinate instead of 0.6375, 0.3750.";
-pub const SOCD: &str = "SOCD resolution";
-pub const SOCD_LINE: &str = "How opposite directions held together resolve. HayBox's Melee mode uses second input priority without reactivation.";
+use crate::text::Text;
 
 /// Each SOCD resolution's name in the tab, in `boxes::SOCD_TYPES`' order.
 pub fn socd_name(s: haybox::SocdType) -> &'static str {
     use haybox::SocdType::*;
     match s {
-        SecondInputPriorityNoReactivation => "Second input priority, no reactivation",
-        SecondInputPriority => "Second input priority",
-        Neutral => "Neutral",
-        Dir1Priority => "Left and down win",
-        Dir2Priority => "Right and up win",
+        SecondInputPriorityNoReactivation => Text::SocdSecondNoReactivation,
+        SecondInputPriority => Text::SocdSecond,
+        Neutral => Text::SocdNeutral,
+        Dir1Priority => Text::SocdLeftDown,
+        Dir2Priority => Text::SocdRightUp,
     }
+    .get()
+}
+
+/// A GameCube input's name in the tab.
+pub fn target_name(t: Target) -> &'static str {
+    match t {
+        Target::A => Text::TargetA,
+        Target::B => Text::TargetB,
+        Target::X => Text::TargetX,
+        Target::Y => Text::TargetY,
+        Target::Z => Text::TargetZ,
+        Target::LAnalog => Text::TargetLAnalog,
+        Target::LClick => Text::TargetLClick,
+        Target::RAnalog => Text::TargetRAnalog,
+        Target::RClick => Text::TargetRClick,
+        Target::Start => Text::TargetStart,
+        Target::StickUp => Text::TargetStickUp,
+        Target::StickDown => Text::TargetStickDown,
+        Target::StickLeft => Text::TargetStickLeft,
+        Target::StickRight => Text::TargetStickRight,
+        Target::CUp => Text::TargetCUp,
+        Target::CDown => Text::TargetCDown,
+        Target::CLeft => Text::TargetCLeft,
+        Target::CRight => Text::TargetCRight,
+        Target::DUp => Text::TargetDUp,
+        Target::DDown => Text::TargetDDown,
+        Target::DLeft => Text::TargetDLeft,
+        Target::DRight => Text::TargetDRight,
+        Target::Modifier => Text::TargetModifier,
+    }
+    .get()
+}
+
+/// What a box layout's button does, in the tab.
+pub fn box_function(b: haybox::Button) -> &'static str {
+    use haybox::Button::*;
+    match b {
+        Lf1 => Text::BoxRight,
+        Lf2 => Text::BoxDown,
+        Lf3 => Text::BoxLeft,
+        Lf4 => Text::BoxL,
+        Lt1 => Text::BoxModX,
+        Lt2 => Text::BoxModY,
+        Mb1 => Text::BoxStart,
+        Mb2 => Text::BoxDRight,
+        Mb3 => Text::BoxDLeft,
+        Rt1 => Text::BoxA,
+        Rt2 => Text::BoxCDown,
+        Rt3 => Text::BoxCLeft,
+        Rt4 => Text::BoxCUp,
+        Rt5 => Text::BoxCRight,
+        Rf1 => Text::BoxB,
+        Rf2 => Text::BoxX,
+        Rf3 => Text::BoxZ,
+        Rf4 => Text::BoxUp,
+        Rf5 => Text::BoxR,
+        Rf6 => Text::BoxY,
+        Rf7 => Text::BoxLightShield,
+        Rf8 => Text::BoxMidShield,
+    }
+    .get()
+}
+
+/// A key's name for the player, from winit's: `KeyX` is X, `Digit1` is 1, `ArrowLeft` is Left
+/// arrow, `Numpad5` is Numpad 5, `ShiftLeft` is Left Shift, the rest winit's own.
+pub fn key_name(k: &str) -> String {
+    if let Some(c) = k.strip_prefix("Key").filter(|c| c.len() == 1) {
+        return c.to_owned();
+    }
+    if let Some(d) = k.strip_prefix("Digit").filter(|d| d.len() == 1) {
+        return d.to_owned();
+    }
+    let arrow = match k {
+        "ArrowLeft" => Some(Text::KeyArrowLeft),
+        "ArrowRight" => Some(Text::KeyArrowRight),
+        "ArrowUp" => Some(Text::KeyArrowUp),
+        "ArrowDown" => Some(Text::KeyArrowDown),
+        _ => None,
+    };
+    if let Some(a) = arrow {
+        return a.get().to_owned();
+    }
+    if let Some(d) = k.strip_prefix("Numpad") {
+        return Text::KeyNumpad.with(&[("key", &d)]);
+    }
+    for (side, text) in [("Left", Text::KeyLeft), ("Right", Text::KeyRight)] {
+        if let Some(m) = k.strip_suffix(side) {
+            return text.with(&[("key", &m)]);
+        }
+    }
+    k.to_owned()
+}
+
+/// What an input is bound to, in the tab: a key, a gamepad's button or axis, or the adapter's.
+pub fn source_name(s: &Source) -> String {
+    use melee_input::gilrs::{Axis, Button};
+    let text = match s {
+        Source::Key(k) => return key_name(k),
+        Source::Gc(t) => return target_name(*t).to_owned(),
+        Source::Button(b) => match b {
+            Button::South => Text::PadSouth,
+            Button::East => Text::PadEast,
+            Button::North => Text::PadNorth,
+            Button::West => Text::PadWest,
+            Button::C => Text::PadC,
+            Button::Z => Text::PadZ,
+            Button::LeftTrigger => Text::PadLeftBumper,
+            Button::LeftTrigger2 => Text::PadLeftTrigger,
+            Button::RightTrigger => Text::PadRightBumper,
+            Button::RightTrigger2 => Text::PadRightTrigger,
+            Button::Select => Text::PadSelect,
+            Button::Start => Text::PadStart,
+            Button::Mode => Text::PadMode,
+            Button::LeftThumb => Text::PadLeftThumb,
+            Button::RightThumb => Text::PadRightThumb,
+            Button::DPadUp => Text::PadDUp,
+            Button::DPadDown => Text::PadDDown,
+            Button::DPadLeft => Text::PadDLeft,
+            Button::DPadRight => Text::PadDRight,
+            Button::Unknown => Text::PadUnknown,
+        },
+        Source::Axis(a, pos) => match (a, pos) {
+            (Axis::LeftStickX, true) => Text::AxisLeftRight,
+            (Axis::LeftStickX, false) => Text::AxisLeftLeft,
+            (Axis::LeftStickY, true) => Text::AxisLeftUp,
+            (Axis::LeftStickY, false) => Text::AxisLeftDown,
+            (Axis::RightStickX, true) => Text::AxisRightRight,
+            (Axis::RightStickX, false) => Text::AxisRightLeft,
+            (Axis::RightStickY, true) => Text::AxisRightUp,
+            (Axis::RightStickY, false) => Text::AxisRightDown,
+            (Axis::LeftZ, true) => Text::AxisLeftZ,
+            (Axis::LeftZ, false) => Text::AxisLeftZReversed,
+            (Axis::RightZ, true) => Text::AxisRightZ,
+            (Axis::RightZ, false) => Text::AxisRightZReversed,
+            (Axis::DPadX, true) => Text::AxisDPadRight,
+            (Axis::DPadX, false) => Text::AxisDPadLeft,
+            (Axis::DPadY, true) => Text::AxisDPadUp,
+            (Axis::DPadY, false) => Text::AxisDPadDown,
+            (Axis::Unknown, _) => Text::AxisUnknown,
+        },
+    };
+    text.get().to_owned()
 }
 
 /// The custom air dodge's default when it's turned on: the B0XX's, 0.6375 0.3750.
@@ -85,8 +195,6 @@ fn stick_value(units: f64) -> String {
 pub fn angle(x: u8, y: u8) -> String {
     format!("{:.1}\u{b0}", f64::from(y).atan2(f64::from(x)).to_degrees())
 }
-/// Under the adapter's polling rate while it's at the stock rate (below [`OVERCLOCKED`]).
-pub const STOCK_RATE: &str = "That's the adapter's stock rate (125 a second). Overclocking it lowers input latency by a few milliseconds.";
 /// The reports a second from which the adapter counts as overclocked (task 21).
 pub const OVERCLOCKED: u32 = 500;
 
@@ -95,8 +203,8 @@ pub const OVERCLOCKED: u32 = 500;
 pub fn rate_lines(rate: f64) -> (String, Option<&'static str>) {
     let n = rate.round() as u32;
     (
-        format!("Adapter: {n} reports a second"),
-        (n < OVERCLOCKED).then_some(STOCK_RATE),
+        Text::AdapterRate.with(&[("n", &n)]),
+        (n < OVERCLOCKED).then(|| Text::StockRate.get()),
     )
 }
 
@@ -105,17 +213,17 @@ pub const WAIT: Duration = Duration::from_secs(5);
 
 /// A port's name: "Port 1" to "Port 4".
 pub fn port_name(p: u8) -> String {
-    format!("Port {}", p + 1)
+    Text::Port.with(&[("n", &(p + 1))])
 }
 
 /// Rebind…'s prompt for `t`.
 pub fn press(t: Target) -> String {
-    format!("Press the key or button for {} (Esc skips it)", t.name())
+    Text::PressKeyOrButton.with(&[("target", &target_name(t))])
 }
 
 /// Rebind…'s prompt for a box layout's button.
 pub fn press_box(b: haybox::Button) -> String {
-    format!("Press the key for {} (Esc skips it)", b.function())
+    Text::PressKey.with(&[("button", &box_function(b))])
 }
 
 /// What a box layout's Rebind… asks for, in turn.
@@ -123,12 +231,22 @@ fn box_buttons() -> &'static [haybox::Button] {
     &haybox::Button::ALL
 }
 
+/// A device's name: the keyboard's and the adapter's ports' melee-hd's own, a gamepad's its
+/// own.
+pub fn device_name(d: &DeviceInfo) -> String {
+    match d.id {
+        DeviceId::Keyboard => Text::Keyboard.get().to_owned(),
+        DeviceId::Adapter(n) => Text::AdapterPort.with(&[("n", &(n + 1))]),
+        _ => d.name.clone(),
+    }
+}
+
 /// A device's name, saying so while it's away.
 pub fn shown_name(d: &DeviceInfo) -> String {
     if d.connected {
-        d.name.clone()
+        device_name(d)
     } else {
-        format!("{} (not connected)", d.name)
+        Text::NotConnected.with(&[("name", &device_name(d))])
     }
 }
 
@@ -272,7 +390,7 @@ impl Controllers {
         // The devices come and go while the tab shows; Rebind… waits on presses.
         let every = if self.capture.is_some() { 30 } else { 250 };
         ui.ctx().request_repaint_after(Duration::from_millis(every));
-        section(ui, PORTS);
+        section(ui, Text::Ports.get());
         egui::Grid::new("ports")
             .num_columns(2)
             .spacing([16.0, 8.0])
@@ -284,7 +402,7 @@ impl Controllers {
                         .map(shown_name)
                         .collect();
                     let shown = if on.is_empty() {
-                        NONE.to_owned()
+                        Text::ControllersNone.get().to_owned()
                     } else {
                         on.join(" + ")
                     };
@@ -293,11 +411,17 @@ impl Controllers {
                         .selected_text(shown)
                         .width(300.0)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(on.is_empty(), NONE).clicked() {
+                            if ui
+                                .selectable_label(on.is_empty(), Text::ControllersNone.get())
+                                .clicked()
+                            {
                                 pick = Some(None);
                             }
                             for d in self.devices.iter().filter(|d| d.connected) {
-                                if ui.selectable_label(d.port == Some(p), &d.name).clicked() {
+                                if ui
+                                    .selectable_label(d.port == Some(p), device_name(d))
+                                    .clicked()
+                                {
                                     pick = Some(Some(d.id.clone()));
                                 }
                             }
@@ -308,7 +432,7 @@ impl Controllers {
                     ui.end_row();
                 }
             });
-        section(ui, DEVICES);
+        section(ui, Text::Devices.get());
         // The adapter's polling rate (task 21), while it's reporting.
         if let Some(rate) = self.adapter.as_ref().and_then(|a| a.rate()) {
             let (line, stock) = rate_lines(rate);
@@ -345,13 +469,16 @@ impl Controllers {
         ui.horizontal(|ui| {
             let idle = self.capture.is_none();
             if ui
-                .add_enabled(idle && d.connected, egui::Button::new(REBIND))
+                .add_enabled(idle && d.connected, egui::Button::new(Text::Rebind.get()))
                 .clicked()
             {
                 self.capture = Some(Capture::new(d.id.clone(), keys.is_some()));
             }
             if ui
-                .add_enabled(idle && rebound, egui::Button::new(RESET))
+                .add_enabled(
+                    idle && rebound,
+                    egui::Button::new(Text::ResetToDefault.get()),
+                )
                 .clicked()
             {
                 if keys.is_some() {
@@ -366,35 +493,38 @@ impl Controllers {
             if ui
                 .add_enabled(
                     self.capture.is_none(),
-                    egui::Checkbox::new(&mut on, BOX_READING),
+                    egui::Checkbox::new(&mut on, Text::BoxReading.get()),
                 )
-                .on_hover_text(BOX_READING_LINE)
+                .on_hover_text(Text::BoxReadingLine.get())
                 .changed()
             {
                 config.set_box_reading(&d.id, on);
             }
             if on {
-                ui.weak(BOX_FIRMWARE);
+                ui.weak(Text::BoxFirmware.get());
             }
         }
         if d.id.can_have_box_layout() {
             let idle = self.capture.is_none();
             ui.horizontal(|ui| {
-                ui.label(LAYOUT);
+                ui.label(Text::Layout.get());
                 let shown = if keys.is_some() {
-                    boxes::LAYOUT_NAME
+                    Text::LayoutBox.get()
                 } else {
-                    STANDARD
+                    Text::LayoutStandard.get()
                 };
                 ui.add_enabled_ui(idle, |ui| {
                     egui::ComboBox::from_id_salt(("layout", d.id.key()))
                         .selected_text(shown)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(keys.is_none(), STANDARD).clicked() {
+                            if ui
+                                .selectable_label(keys.is_none(), Text::LayoutStandard.get())
+                                .clicked()
+                            {
                                 config.set_box_layout(&d.id, None);
                             }
                             if ui
-                                .selectable_label(keys.is_some(), boxes::LAYOUT_NAME)
+                                .selectable_label(keys.is_some(), Text::LayoutBox.get())
                                 .clicked()
                                 && keys.is_none()
                             {
@@ -410,8 +540,8 @@ impl Controllers {
         if config.can_be_exact(&d.id) {
             let mut exact = config.is_exact(&d.id);
             if ui
-                .checkbox(&mut exact, EXACT)
-                .on_hover_text(EXACT_LINE)
+                .checkbox(&mut exact, Text::Exact.get())
+                .on_hover_text(Text::ExactLine.get())
                 .changed()
             {
                 config.set_exact(&d.id, exact);
@@ -431,11 +561,11 @@ impl Controllers {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(prompt);
-                    ui.weak(format!("{} / {}", c.at + 1, c.len()));
+                    ui.weak(Text::RebindStep.with(&[("n", &(c.at + 1)), ("of", &c.len())]));
                 });
         }
         if let Some(keys) = &keys {
-            egui::CollapsingHeader::new(BOX_KEYS)
+            egui::CollapsingHeader::new(Text::BoxKeys.get())
                 .id_salt(("box-keys", d.id.key()))
                 .show(ui, |ui| {
                     egui::Grid::new(("box-key-grid", d.id.key()))
@@ -443,18 +573,18 @@ impl Controllers {
                         .spacing([16.0, 4.0])
                         .show(ui, |ui| {
                             for b in box_buttons() {
-                                ui.label(b.function());
-                                ui.label(
-                                    keys.get(*b)
-                                        .map_or_else(|| NONE.to_owned(), bindings::key_name),
-                                );
+                                ui.label(box_function(*b));
+                                ui.label(keys.get(*b).map_or_else(
+                                    || Text::ControllersNone.get().to_owned(),
+                                    key_name,
+                                ));
                                 ui.end_row();
                             }
                         });
                 });
         } else {
             let b = config.bindings(&d.id);
-            egui::CollapsingHeader::new(BINDINGS)
+            egui::CollapsingHeader::new(Text::Bindings.get())
                 .id_salt(("bindings", d.id.key()))
                 .show(ui, |ui| {
                     egui::Grid::new(("binding-grid", d.id.key()))
@@ -462,8 +592,11 @@ impl Controllers {
                         .spacing([16.0, 4.0])
                         .show(ui, |ui| {
                             for t in Target::ALL {
-                                ui.label(t.name());
-                                ui.label(b.get(t).map_or_else(|| NONE.to_owned(), Source::name));
+                                ui.label(target_name(t));
+                                ui.label(b.get(t).map_or_else(
+                                    || Text::ControllersNone.get().to_owned(),
+                                    source_name,
+                                ));
                                 ui.end_row();
                             }
                         });
@@ -479,22 +612,22 @@ impl Controllers {
 /// select, the ledgedash override, a custom air dodge angle and the SOCD resolution.
 fn melee_options(ui: &mut egui::Ui, config: &mut Config, d: &DeviceId) {
     let mut o = config.box_options(d);
-    ui.label(MELEE_OPTIONS);
+    ui.label(Text::MeleeOptions.get());
     ui.indent(("melee-options", d.key()), |ui| {
-        ui.checkbox(&mut o.melee.crouch_walk_os, CROUCH_WALK)
-            .on_hover_text(CROUCH_WALK_LINE);
+        ui.checkbox(&mut o.melee.crouch_walk_os, Text::CrouchWalk.get())
+            .on_hover_text(Text::CrouchWalkLine.get());
         let mut ledgedash = !o.melee.disable_ledgedash_socd_override;
         if ui
-            .checkbox(&mut ledgedash, LEDGEDASH)
-            .on_hover_text(LEDGEDASH_LINE)
+            .checkbox(&mut ledgedash, Text::Ledgedash.get())
+            .on_hover_text(Text::LedgedashLine.get())
             .changed()
         {
             o.melee.disable_ledgedash_socd_override = !ledgedash;
         }
         let mut custom = o.melee.custom_airdodge.is_some();
         if ui
-            .checkbox(&mut custom, AIRDODGE)
-            .on_hover_text(AIRDODGE_LINE)
+            .checkbox(&mut custom, Text::Airdodge.get())
+            .on_hover_text(Text::AirdodgeLine.get())
             .changed()
         {
             o.melee.custom_airdodge = custom.then_some(AIRDODGE_START);
@@ -518,7 +651,7 @@ fn melee_options(ui: &mut egui::Ui, config: &mut Config, d: &DeviceId) {
             });
         }
         ui.horizontal(|ui| {
-            ui.label(SOCD);
+            ui.label(Text::Socd.get());
             egui::ComboBox::from_id_salt(("socd", d.key()))
                 .selected_text(socd_name(o.socd))
                 .width(260.0)
@@ -528,7 +661,7 @@ fn melee_options(ui: &mut egui::Ui, config: &mut Config, d: &DeviceId) {
                     }
                 })
                 .response
-                .on_hover_text(SOCD_LINE);
+                .on_hover_text(Text::SocdLine.get());
         });
     });
     if o != config.box_options(d) {
@@ -561,9 +694,12 @@ mod tests {
     fn the_stock_rate_line_shows_below_500() {
         assert_eq!(
             rate_lines(125.04),
-            ("Adapter: 125 reports a second".to_owned(), Some(STOCK_RATE))
+            (
+                "Adapter: 125 reports a second".to_owned(),
+                Some(Text::StockRate.get())
+            )
         );
-        assert_eq!(rate_lines(499.4).1, Some(STOCK_RATE));
+        assert_eq!(rate_lines(499.4).1, Some(Text::StockRate.get()));
         // 499.6 shows as 500: no stock line beside it.
         assert_eq!(
             rate_lines(499.6),

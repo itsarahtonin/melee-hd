@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::channel::Channel;
 use crate::restore::Pending;
+use crate::text::Text;
 use melee_data::disc::{Disc, DiscError, GAME_ID, REVISION};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
@@ -123,25 +124,24 @@ enum Welcome {
 
 /// The first launch's word on what melee-hd needs, after `note` if any.
 fn welcome(note: &str) -> Welcome {
-    const BROWSE: &str = "Browse\u{2026}";
+    let browse = Text::Browse.get();
     let result = MessageDialog::new()
         .set_level(MessageLevel::Info)
         .set_title("melee-hd")
-        .set_description(format!(
-            "{note}melee-hd plays Super Smash Bros. Melee from your own copy of the game.\n\n\
-             Choose a disc image of Melee, NTSC version 1.02 (game ID {GAME_ID}, revision \
-             {REVISION}), such as an .iso or .rvz file. melee-hd remembers it, so you only do \
-             this once."
-        ))
+        .set_description(Text::Welcome.with(&[
+            ("note", &note),
+            ("game_id", &GAME_ID),
+            ("revision", &REVISION),
+        ]))
         .set_buttons(MessageButtons::OkCancelCustom(
-            BROWSE.to_owned(),
-            "Quit".to_owned(),
+            browse.to_owned(),
+            Text::Quit.get().to_owned(),
         ))
         .show();
     // On Linux the dialog is zenity's, whose Quit answers Custom: plain Cancel means zenity
     // couldn't run, so go on to the disc picker (the desktop's portal) rather than quit unasked.
     if matches!(result, MessageDialogResult::Ok)
-        || matches!(&result, MessageDialogResult::Custom(s) if s == BROWSE)
+        || matches!(&result, MessageDialogResult::Custom(s) if s == browse)
     {
         Welcome::Browse
     } else if cfg!(target_os = "linux") && matches!(result, MessageDialogResult::Cancel) {
@@ -167,13 +167,10 @@ pub fn disc() -> Option<(String, Option<Pending>)> {
                 let reason = if p.exists() {
                     reason
                 } else {
-                    "the file isn't there anymore.".to_owned()
+                    Text::FileGone.get().to_owned()
                 };
-                note = format!(
-                    "melee-hd can't play the disc image it played before:\n{}\n\n{}\n\n",
-                    p.display(),
-                    capitalized(&reason)
-                );
+                note = Text::CantPlayKept
+                    .with(&[("path", &p.display()), ("why", &capitalized(&reason))]);
             }
         }
     }
@@ -183,12 +180,12 @@ pub fn disc() -> Option<(String, Option<Pending>)> {
             return None;
         }
         let Some(path) = FileDialog::new()
-            .set_title("Choose your Super Smash Bros. Melee disc image (NTSC 1.02)")
+            .set_title(Text::DiscTitle.get())
             .add_filter(
-                "Disc images",
+                Text::DiscImages.get(),
                 &["iso", "gcm", "rvz", "ciso", "gcz", "wia", "wbfs", "nfs"],
             )
-            .add_filter("All files", &["*"])
+            .add_filter(Text::AllFiles.get(), &["*"])
             .pick_file()
         else {
             // With no word shown, a cancelled picker is the only way to say quit.
@@ -208,11 +205,8 @@ pub fn disc() -> Option<(String, Option<Pending>)> {
             }
             Err(None) => note.clear(),
             Err(Some(reason)) => {
-                note = format!(
-                    "melee-hd can't play {}:\n{}\n\n",
-                    file_name(&path),
-                    capitalized(&reason)
-                )
+                note = Text::CantPlayPicked
+                    .with(&[("file", &file_name(&path)), ("why", &capitalized(&reason))])
             }
         }
     }

@@ -6,6 +6,7 @@ use std::path::Path;
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
 use crate::saves;
+use crate::text::Text;
 
 /// Asks `question` with a button `yes` and Cancel: whether `yes` was pressed.
 pub fn confirm(question: &str, yes: &str) -> bool {
@@ -15,7 +16,7 @@ pub fn confirm(question: &str, yes: &str) -> bool {
         .set_description(question)
         .set_buttons(MessageButtons::OkCancelCustom(
             yes.to_owned(),
-            "Cancel".to_owned(),
+            Text::Cancel.get().to_owned(),
         ))
         .show();
     matches!(r, MessageDialogResult::Ok) || matches!(&r, MessageDialogResult::Custom(s) if s == yes)
@@ -24,7 +25,7 @@ pub fn confirm(question: &str, yes: &str) -> bool {
 /// "Change folder…" in the Recordings tab: a folder picked, starting from `from`.
 pub fn recordings_folder(from: &Path) -> Option<std::path::PathBuf> {
     FileDialog::new()
-        .set_title("The folder of replays to list")
+        .set_title(Text::RecordingsFolderTitle.get())
         .set_directory(from)
         .pick_folder()
 }
@@ -32,7 +33,7 @@ pub fn recordings_folder(from: &Path) -> Option<std::path::PathBuf> {
 /// The Screen filter's "Choose folder…": the folder its presets are listed from, starting
 /// from `from` (or the system's own start, with none).
 pub fn preset_folder(from: &str) -> Option<std::path::PathBuf> {
-    let dialog = FileDialog::new().set_title("The folder of shader presets (.slangp)");
+    let dialog = FileDialog::new().set_title(Text::PresetFolderTitle.get());
     let dialog = if from.is_empty() {
         dialog
     } else {
@@ -54,12 +55,9 @@ fn name(path: &Path) -> String {
 /// it).
 pub fn import() -> bool {
     let Some(path) = FileDialog::new()
-        .set_title("Import a save")
-        .add_filter(
-            "Melee saves (.gci) and memory card images (.raw, .card, .gcp)",
-            &["gci", "raw", "card", "gcp"],
-        )
-        .add_filter("All files", &["*"])
+        .set_title(Text::ImportTitle.get())
+        .add_filter(Text::ImportFilter.get(), &["gci", "raw", "card", "gcp"])
+        .add_filter(Text::AllFiles.get(), &["*"])
         .pick_file()
     else {
         return false;
@@ -71,27 +69,24 @@ pub fn import() -> bool {
     let import = match found {
         Ok(i) => i,
         Err(why) => {
-            crate::settings::error_box(&format!(
-                "{file} holds no Melee save melee-hd can load: {why}."
-            ));
+            crate::settings::error_box(&Text::ImportNoSave.with(&[("file", &file), ("why", &why)]));
             return false;
         }
     };
-    let snapshots = match import.snapshots() {
-        0 => String::new(),
-        1 => " (and its Camera Mode snapshot)".to_owned(),
-        n => format!(" (and its {n} Camera Mode snapshots)"),
-    };
-    let question = format!(
-        "Replace your save with the one in {file}{snapshots}? Your current save is kept in the backups folder. Melee restarts from power-on to load it."
-    );
-    if !confirm(&question, "Import and restart") {
+    let n = import.snapshots();
+    let question = match n {
+        0 => Text::ImportQuestion,
+        1 => Text::ImportQuestionSnapshot,
+        _ => Text::ImportQuestionSnapshots,
+    }
+    .with(&[("file", &file), ("n", &n)]);
+    if !confirm(&question, Text::ImportAndRestart.get()) {
         return false;
     }
     match saves::replace(&saves::dir(), &import) {
         Ok(()) => true,
         Err(e) => {
-            crate::settings::error_box(&format!("The save couldn't be imported: {e}."));
+            crate::settings::error_box(&Text::ImportFailed.with(&[("error", &e)]));
             false
         }
     }
@@ -101,13 +96,10 @@ pub fn import() -> bool {
 /// name picked ends. What happened, for the panel.
 pub fn export() -> Option<String> {
     let path = FileDialog::new()
-        .set_title("Export the save")
+        .set_title(Text::ExportTitle.get())
         .set_file_name(saves::SAVE_FILE)
-        .add_filter(".gci (Dolphin's GCI folder, other tools)", &["gci"])
-        .add_filter(
-            ".raw (a whole memory card image, for Dolphin's memory card slot or ssbm-rs)",
-            &["raw"],
-        )
+        .add_filter(Text::ExportGci.get(), &["gci"])
+        .add_filter(Text::ExportRaw.get(), &["raw"])
         .save_file()?;
     let dir = saves::dir();
     let raw = path
@@ -120,12 +112,12 @@ pub fn export() -> Option<String> {
     };
     let r = match bytes {
         Some(b) => std::fs::write(&path, b).map_err(|e| e.to_string()),
-        None => Err("there's no save yet".to_owned()),
+        None => Err(Text::ExportNoSave.get().to_owned()),
     };
     match r {
-        Ok(()) => Some(format!("Exported to {}", path.display())),
+        Ok(()) => Some(Text::Exported.with(&[("path", &path.display())])),
         Err(e) => {
-            crate::settings::error_box(&format!("The save couldn't be exported: {e}."));
+            crate::settings::error_box(&Text::ExportFailed.with(&[("error", &e)]));
             None
         }
     }
@@ -134,17 +126,14 @@ pub fn export() -> Option<String> {
 /// "Unlock everything…": confirmed, the save edited (`unlock::unlock_all`), the old kept in
 /// the backups. Whether it was (Melee restarts to load it).
 pub fn unlock_all() -> bool {
-    if !confirm(
-        "Unlock every character, stage, trophy, event and special message? Your records (matches, times, scores, coins) stay as they are. Your current save is kept in the backups folder, so you can undo this by importing it. Melee restarts from power-on.",
-        "Unlock and restart",
-    ) {
+    if !confirm(Text::UnlockQuestion.get(), Text::UnlockAndRestart.get()) {
         return false;
     }
     let now = (crate::power::power_on_clock() / melee_sim::audio::clock::TB_HZ) as u32;
     match saves::unlock_all(&saves::dir(), now) {
         Ok(()) => true,
         Err(e) => {
-            crate::settings::error_box(&format!("The save couldn't be unlocked: {e}."));
+            crate::settings::error_box(&Text::UnlockFailed.with(&[("error", &e)]));
             false
         }
     }
@@ -163,12 +152,12 @@ pub enum Change {
 /// or an NKit image to restore first.
 pub fn change_disc() -> Option<Change> {
     let path = FileDialog::new()
-        .set_title("Choose your Super Smash Bros. Melee disc image (NTSC 1.02)")
+        .set_title(Text::DiscTitle.get())
         .add_filter(
-            "Disc images",
+            Text::DiscImages.get(),
             &["iso", "gcm", "rvz", "ciso", "gcz", "wia", "wbfs", "nfs"],
         )
-        .add_filter("All files", &["*"])
+        .add_filter(Text::AllFiles.get(), &["*"])
         .pick_file()?;
     let file = name(&path);
     let p = path.to_string_lossy().into_owned();
@@ -177,10 +166,10 @@ pub fn change_disc() -> Option<Change> {
         Ok(Some(restore)) => return Some(Change::Restore(p, restore)),
         Err(None) => return None,
         Err(Some(reason)) => {
-            crate::settings::error_box(&format!(
-                "melee-hd can't play {file}:\n{}",
-                crate::settings::capitalized(&reason)
-            ));
+            crate::settings::error_box(&Text::CantPlay.with(&[
+                ("file", &file),
+                ("why", &crate::settings::capitalized(&reason)),
+            ]));
             return None;
         }
     }
@@ -191,10 +180,8 @@ pub fn change_disc() -> Option<Change> {
 pub fn confirm_change(path: &str) -> bool {
     let file = name(Path::new(path));
     if !confirm(
-        &format!(
-            "Change the disc to {file}? Melee restarts from power-on. Anything the game hasn't saved is lost."
-        ),
-        "Change and restart",
+        &Text::ChangeDiscQuestion.with(&[("file", &file)]),
+        Text::ChangeAndRestart.get(),
     ) {
         return false;
     }

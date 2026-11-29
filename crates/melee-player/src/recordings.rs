@@ -261,20 +261,24 @@ fn viewer_controls(
     let mut out = None;
     ui.horizontal_wrapped(|ui| {
         let (label, c) = if v.paused {
-            ("Play", Control::Play)
+            (crate::text::Text::Play.get(), Control::Play)
         } else {
-            ("Pause", Control::Pause)
+            (crate::text::Text::Pause.get(), Control::Pause)
         };
         if ui.button(label).clicked() {
             out = Some(c);
         }
-        if ui.button("Frame advance").clicked() {
+        if ui.button(crate::text::Text::FrameAdvance.get()).clicked() {
             out = Some(Control::Step);
         }
-        if ui.button("Rewind").on_hover_text(REWIND_HOVER).clicked() {
+        if ui
+            .button(crate::text::Text::Rewind.get())
+            .on_hover_text(crate::text::Text::RewindHover.get())
+            .clicked()
+        {
             out = Some(Control::Back);
         }
-        ui.label("Speed");
+        ui.label(crate::text::Text::Speed.get());
         egui::ComboBox::from_id_salt("replay-speed")
             .selected_text(v.speed.name())
             .show_ui(ui, |ui| {
@@ -297,10 +301,6 @@ fn viewer_controls(
     });
     out
 }
-
-/// The Rewind button's hover text in the panel.
-const REWIND_HOVER: &str =
-    "Goes back a frame. Outside the settings, hold , (or the D-pad's left) to rewind.";
 
 fn is_replay(path: &Path) -> bool {
     path.extension().is_some_and(|x| {
@@ -386,7 +386,7 @@ impl Entry {
     fn texts(&self) -> [String; 3] {
         match &self.summary {
             State::Read(Ok(s)) if s.refused.is_some() => [
-                "Can't be played: recorded on a modified Melee".into(),
+                crate::text::Text::RowModified.get().into(),
                 s.stage.clone(),
                 s.length().unwrap_or_default(),
             ],
@@ -395,15 +395,20 @@ impl Entry {
                 s.stage.clone(),
                 s.length().unwrap_or_default(),
             ],
-            State::Read(Err(_)) => ["Can't be read".into(), String::new(), String::new()],
-            _ if self.left_in_cloud() => [CLOUD_ROW.into(), String::new(), String::new()],
+            State::Read(Err(_)) => [
+                crate::text::Text::RowUnreadable.get().into(),
+                String::new(),
+                String::new(),
+            ],
+            _ if self.left_in_cloud() => [
+                crate::text::Text::RowCloud.get().into(),
+                String::new(),
+                String::new(),
+            ],
             _ => ["\u{2026}".into(), String::new(), String::new()],
         }
     }
 }
-
-/// A placeholder's row, until it's read (milestone 7's task 16, proposed 2026-11-27).
-const CLOUD_ROW: &str = "In the cloud: not read";
 
 /// The replays in `dir` and its subfolders (to [`DEPTH`]), newest first.
 fn list(dir: &Path) -> std::io::Result<Vec<Entry>> {
@@ -468,12 +473,22 @@ enum Sort {
 }
 
 impl Sort {
-    const ALL: [(Sort, &str); 4] = [
-        (Sort::Date, "Date"),
-        (Sort::Players, "Players"),
-        (Sort::Stage, "Stage"),
-        (Sort::Length, "Length"),
+    const ALL: [(Sort, crate::text::Text); 4] = [
+        (Sort::Date, crate::text::Text::ColumnDate),
+        (Sort::Players, crate::text::Text::ColumnPlayers),
+        (Sort::Stage, crate::text::Text::ColumnStage),
+        (Sort::Length, crate::text::Text::ColumnLength),
     ];
+
+    /// Its column's hover text.
+    fn hover(self) -> crate::text::Text {
+        match self {
+            Sort::Date => crate::text::Text::SortByDate,
+            Sort::Players => crate::text::Text::SortByPlayers,
+            Sort::Stage => crate::text::Text::SortByStage,
+            Sort::Length => crate::text::Text::SortByLength,
+        }
+    }
 }
 
 /// Whether a row holds every word of a search (lowercased): in its date, its file's name, its
@@ -729,9 +744,9 @@ impl Recordings {
                 self.entries.clear();
                 self.error = Some(match e.kind() {
                     std::io::ErrorKind::NotFound => {
-                        "This folder isn't there yet: melee-hd makes it when it saves its first replay.".to_owned()
+                        crate::text::Text::FolderMissing.get().to_owned()
                     }
-                    _ => format!("This folder can't be read: {e}."),
+                    _ => crate::text::Text::FolderUnreadable.with(&[("error", &e)]),
                 });
             }
         }
@@ -860,8 +875,8 @@ impl Recordings {
         }
         if let Some(name) = playing {
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Playing {name}."));
-                if ui.button("Back to Melee").clicked() {
+                ui.label(crate::text::Text::Playing.with(&[("name", &name)]));
+                if ui.button(crate::text::Text::BackToMelee.get()).clicked() {
                     action = Some(Action::BackToMelee);
                 }
             });
@@ -873,88 +888,90 @@ impl Recordings {
             ui.add_space(8.0);
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label("Folder:");
+            ui.label(crate::text::Text::Folder.get());
             ui.weak(folder.display().to_string());
         });
         let cloud = self.entries.iter().filter(|e| e.left_in_cloud()).count();
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Change folder\u{2026}").clicked() {
+            if ui.button(crate::text::Text::ChangeFolder.get()).clicked() {
                 action = Some(Action::ChooseFolder);
             }
-            if custom && ui.button("Use the replays folder").clicked() {
+            if custom
+                && ui
+                    .button(crate::text::Text::UseReplaysFolder.get())
+                    .clicked()
+            {
                 action = Some(Action::ReplaysFolder);
             }
-            if ui.button("Refresh").clicked() {
+            if ui.button(crate::text::Text::Refresh.get()).clicked() {
                 self.stale = true;
             }
             if cloud > 0
                 && ui
-                    .button("Read all\u{2026}")
-                    .on_hover_text(format!(
-                        "Downloads and reads the {cloud} recordings kept in the cloud."
-                    ))
+                    .button(crate::text::Text::ReadAll.get())
+                    .on_hover_text(crate::text::Text::ReadAllHelp.with(&[("n", &cloud)]))
                     .clicked()
             {
                 self.queue_unread(true);
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Search");
+            ui.label(crate::text::Text::Search.get());
             let r = ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(200.0));
             if r.changed() {
                 self.view_stale = true;
             }
             ui.add_space(12.0);
-            ui.label("Sort by");
+            ui.label(crate::text::Text::SortBy.get());
             let mut sort = self.sort;
             egui::ComboBox::from_id_salt("recordings-sort")
                 .selected_text(
                     Sort::ALL
                         .iter()
                         .find(|(s, _)| *s == sort)
-                        .map_or("", |s| s.1),
+                        .map_or("", |s| s.1.get()),
                 )
                 .width(90.0)
                 .show_ui(ui, |ui| {
                     for (s, name) in Sort::ALL {
-                        ui.selectable_value(&mut sort, s, name);
+                        ui.selectable_value(&mut sort, s, name.get());
                     }
                 });
             if sort != self.sort {
                 self.sort_by(sort);
             }
-            if ui.button("Reverse").clicked() {
+            if ui.button(crate::text::Text::Reverse.get()).clicked() {
                 self.descending = !self.descending;
                 self.view_stale = true;
             }
         });
         if let Some((done, total)) = self.progress() {
-            ui.weak(format!(
-                "Reading {done} of {total} recordings for the search\u{2026}"
-            ));
+            ui.weak(
+                crate::text::Text::ReadingForSearch.with(&[("done", &done), ("total", &total)]),
+            );
         }
         ui.add_space(8.0);
         if let Some(e) = &self.error {
             ui.weak(e);
         } else if self.entries.is_empty() {
-            ui.weak("No replays (.slp or .slpz files) in this folder.");
+            ui.weak(crate::text::Text::NoReplays.get());
         } else {
             action = action.or(self.rows(ui, busy));
         }
         ui.add_space(8.0);
         if let Some(why) = self.refusal() {
-            ui.label(format!("This replay can't be played: {why}."));
+            ui.label(crate::text::Text::ReplayRefused.with(&[("why", &why)]));
             ui.add_space(4.0);
         }
         ui.horizontal(|ui| {
             let play = ui.add_enabled(
                 self.chosen().is_some() && !busy,
-                egui::Button::new("Play").min_size(egui::vec2(90.0, 26.0)),
+                egui::Button::new(crate::text::Text::Play.get()).min_size(egui::vec2(90.0, 26.0)),
             );
             if play.clicked() {
                 action = Some(Action::Play);
             }
-            ui.weak("Plays the chosen replay from start to finish, then comes back to Melee where you left it.");
+            ui.weak(crate::text::Text::PlayHelp.get());
         });
         if self.reading() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -968,13 +985,20 @@ impl Recordings {
         let mut action = None;
         let width = ui.available_width();
         // Date, players, stage and length, the players taking what's left.
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        // The length column as wide as its heading, in a language where that is longer.
+        let length = Sort::ALL[3].1.get().to_owned();
+        let length = (ui.painter())
+            .layout_no_wrap(length, font.clone(), egui::Color32::WHITE)
+            .size()
+            .x;
+        let last = (length + 8.0).max(52.0);
         let cols = [
             128.0,
-            (width - 128.0 - 160.0 - 52.0).max(120.0),
+            (width - 128.0 - 160.0 - last).max(120.0),
             160.0,
-            52.0,
+            last,
         ];
-        let font = egui::TextStyle::Body.resolve(ui.style());
         let cells = |rect: egui::Rect| {
             let mut x = rect.left() + 4.0;
             cols.map(|w| {
@@ -1006,17 +1030,17 @@ impl Recordings {
                     ui.id().with(("recordings-head", name)),
                     egui::Sense::click(),
                 )
-                .on_hover_text(format!("Sort by {}", name.to_lowercase()));
+                .on_hover_text(sort.hover().get());
             if r.clicked() {
                 self.sort_by(sort);
             }
         }
-        row(ui, head, Sort::ALL.map(|(_, name)| name), strong);
+        row(ui, head, Sort::ALL.map(|(_, name)| name.get()), strong);
         // The sorted column's arrow after its name, drawn (the fonts have no arrows): down for
         // the newest, Z or the longest first.
         if let Some(k) = Sort::ALL.iter().position(|(s, _)| *s == self.sort) {
             let cell = cells(head)[k];
-            let name = Sort::ALL[k].1.to_owned();
+            let name = Sort::ALL[k].1.get().to_owned();
             let w = ui
                 .painter()
                 .layout_no_wrap(name, font.clone(), strong)
@@ -1040,7 +1064,7 @@ impl Recordings {
         }
         let n = self.view().len();
         if n == 0 {
-            ui.weak("No recordings match.");
+            ui.weak(crate::text::Text::NoMatches.get());
             return None;
         }
         egui::ScrollArea::vertical()
@@ -1077,14 +1101,17 @@ impl Recordings {
                     row(ui, rect, [&e.date, &players, &stage, &length], color);
                     let refused = e.summary().and_then(|s| s.refused.as_deref());
                     let resp = match (&e.summary, refused) {
-                        (State::Read(Err(why)), _) => {
-                            resp.on_hover_text(format!("{}: {why}", e.shown))
+                        (State::Read(Err(why)), _) => resp.on_hover_text(
+                            crate::text::Text::RowUnreadableHover
+                                .with(&[("file", &e.shown), ("why", &why)]),
+                        ),
+                        (_, Some(why)) => {
+                            resp.on_hover_text(crate::text::Text::RowRefusedHover.with(&[
+                                ("file", &e.shown),
+                                ("why", &why),
+                                ("players", &e.summary().map_or("", |s| s.players.as_str())),
+                            ]))
                         }
-                        (_, Some(why)) => resp.on_hover_text(format!(
-                            "{}: can't be played: {why} ({})",
-                            e.shown,
-                            e.summary().map_or("", |s| s.players.as_str())
-                        )),
                         _ => resp.on_hover_text(e.shown.as_str()),
                     };
                     let refused = refused.is_some();
@@ -1439,7 +1466,7 @@ mod tests {
             ..Default::default()
         };
         assert!(tab.entries[3].left_in_cloud());
-        assert_eq!(tab.entries[3].texts()[0], CLOUD_ROW);
+        assert_eq!(tab.entries[3].texts()[0], crate::text::Text::RowCloud.get());
         tab.queue_unread(false);
         assert!(matches!(tab.entries[1].summary, State::Queued));
         assert!(matches!(tab.entries[3].summary, State::Unread));

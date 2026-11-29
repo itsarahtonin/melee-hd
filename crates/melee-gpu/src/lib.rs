@@ -380,7 +380,7 @@ struct TexEntry {
 const TEXTURE_BUDGET: u64 = 128 << 20;
 
 /// Frames a copy from the EFB's texture is kept while nothing samples it.
-const COPY_KEPT_FOR: u64 = 120;
+pub const COPY_KEPT_FOR: u64 = 120;
 
 /// The textures to drop at frame `frame`, of `entries` (each its slot, the frame it was last
 /// used and its decoded bytes, 0 for a copy's): copies unused for [`COPY_KEPT_FOR`] frames, and

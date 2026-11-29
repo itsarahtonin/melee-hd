@@ -29,6 +29,8 @@ pub struct Painter {
     pub wait: Option<View>,
     /// The meter's Cancel was pressed in the last frame.
     pub cancel: bool,
+    /// The system fonts it has ([`crate::fonts::sync`]).
+    fonts: u32,
 }
 
 /// egui's temporary data key for whether the focus is kept in view ([`keep_focus_shown`]).
@@ -132,6 +134,11 @@ impl Painter {
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Painter {
         let ctx = egui::Context::default();
         ctx.set_zoom_factor(ZOOM);
+        // A Japanese font for the player names and folders a Japanese player's replays have,
+        // whatever the language shown.
+        crate::fonts::want(crate::fonts::Script::Japanese);
+        let mut fonts = 0;
+        crate::fonts::sync(&ctx, &mut fonts);
         let renderer = egui_wgpu::Renderer::new(
             &gpu.device,
             format,
@@ -149,6 +156,7 @@ impl Painter {
             focus_ring: false,
             wait: None,
             cancel: false,
+            fonts,
         }
     }
 
@@ -190,6 +198,8 @@ impl Painter {
         h: u32,
     ) {
         let (device, queue) = (&gpu.device, &gpu.queue);
+        // Fonts wanted since (a language chosen, the Language list opened) from the next frame.
+        crate::fonts::sync(&self.ctx, &mut self.fonts);
         let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas {
@@ -871,7 +881,10 @@ mod tests {
             nth: 0,
         };
         h.press(&[Nav::Down]);
-        h.down_to(accesskit::Role::CheckBox, crate::controllers::CROUCH_WALK);
+        h.down_to(
+            accesskit::Role::CheckBox,
+            crate::text::Text::CrouchWalk.get(),
+        );
         h.press(&[Nav::Activate]);
         let k = DeviceId::Keyboard;
         assert!(
@@ -883,7 +896,10 @@ mod tests {
                 .crouch_walk_os
         );
         h.press(&[Nav::Down]);
-        assert!(h.on(accesskit::Role::CheckBox, crate::controllers::LEDGEDASH));
+        assert!(h.on(
+            accesskit::Role::CheckBox,
+            crate::text::Text::Ledgedash.get()
+        ));
         h.press(&[Nav::Activate]);
         let o = h.panel.settings.controllers.box_options(&k);
         assert!(o.melee.disable_ledgedash_socd_override);
@@ -892,14 +908,17 @@ mod tests {
         h.press(&[Nav::Right]);
         let o = h.panel.settings.controllers.box_options(&k);
         assert_eq!(o.melee.custom_airdodge, Some((52, 30)));
-        h.down_to(accesskit::Role::CheckBox, crate::controllers::BOX_READING);
+        h.down_to(
+            accesskit::Role::CheckBox,
+            crate::text::Text::BoxReading.get(),
+        );
         assert!(h.panel.settings.controllers.reads_box(&first));
         h.press(&[Nav::Activate]);
         let c = &h.panel.settings.controllers;
         assert!(!c.reads_box(&first));
         h.press(&[Nav::Down]);
         assert!(
-            h.on(accesskit::Role::CheckBox, crate::controllers::EXACT),
+            h.on(accesskit::Role::CheckBox, crate::text::Text::Exact.get()),
             "the box read as a gamepad can read exact"
         );
     }

@@ -16,10 +16,6 @@ use winit::window::{Window, WindowId};
 
 use crate::present::Gpu;
 
-/// What the window says until the GPU is up: the meter's words while Melee powers on, which
-/// follow it.
-pub const STARTING: &str = "Starting Melee\u{2026}";
-
 /// The window opened before the GPU was up, and the GPU once it is.
 pub struct Started {
     pub gpu: Gpu,
@@ -103,7 +99,7 @@ impl ApplicationHandler for Early {
             }
             WindowEvent::RedrawRequested => {
                 if let Some(w) = &self.window {
-                    paint(w, STARTING);
+                    paint(w, crate::text::Text::StartingMelee.get());
                 }
             }
             WindowEvent::Resized(_) => {
