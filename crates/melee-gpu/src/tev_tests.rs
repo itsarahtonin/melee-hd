@@ -822,7 +822,7 @@ fn a_replay_s_wait_is_for_the_player_s_own_pipelines() {
 /// drawn ahead (`Renderer::draw_ahead`).
 #[test]
 fn a_pipeline_another_renderer_made_since_is_taken_at_the_draw() {
-    let Some(mut a) = renderer() else {
+    let Some(mut a) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
@@ -865,7 +865,7 @@ fn a_pipeline_another_renderer_made_since_is_taken_at_the_draw() {
 /// go). It draws as the uber shader does.
 #[test]
 fn a_renderer_drawing_ahead_makes_no_uber_pipeline() {
-    let Some(mut r) = renderer() else {
+    let Some(mut r) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
@@ -903,7 +903,7 @@ fn a_renderer_drawing_ahead_makes_no_uber_pipeline() {
 /// renderer it draws for, rather than make them again (2.9 s with this PC's driver cache cold).
 #[test]
 fn a_renderer_drawing_ahead_takes_the_other_s_transforms() {
-    let Some(mut a) = renderer() else {
+    let Some(mut a) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
