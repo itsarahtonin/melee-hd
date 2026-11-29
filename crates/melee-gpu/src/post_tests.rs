@@ -310,6 +310,7 @@ fn the_built_in_crt_royale_draws_a_crt() {
         screen: Screen::Royale(dir.clone()),
         ..Filters::OFF
     };
+    let started = std::time::Instant::now();
     post.encode(
         &device,
         &queue,
@@ -351,6 +352,7 @@ fn the_built_in_crt_royale_draws_a_crt() {
         "{:?}",
         post.preset_state()
     );
+    eprintln!("crt-royale unpacked, loaded and drew in {:?}", started.elapsed());
     assert_eq!(post.preset_loading_since(), None, "loaded");
     assert!(crate::royale::path_in(&dir).is_file(), "unpacked");
     assert_ne!(out, plain, "drawn as a CRT");

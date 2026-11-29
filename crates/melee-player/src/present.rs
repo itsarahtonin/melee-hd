@@ -1377,6 +1377,13 @@ mod tests {
             n.line(at(22)),
             Some("The preset b.slangp couldn't be loaded: missing")
         );
+        // CRT (royale) failing is told as its preset's file.
+        let royale = Screen::Royale("cache/presets".into());
+        n.found(&royale, &State::Failed("no space".to_owned()), at(40));
+        assert_eq!(
+            n.line(at(40)),
+            Some("The preset crt-royale.slangp couldn't be loaded: no space")
+        );
     }
 
     /// An RGBA8 frame `w` by `h` of `rgba`, as the renderer leaves them on the GPU.
