@@ -141,21 +141,29 @@ pub fn run(
         };
         let (image, _) = filtered_at(&gpus[5], &images[5], all, screen_size);
         save(n, "ssaa2_sharpen50_crt", &image);
-        for path in &screen.presets {
+        // The built-in crt-royale, unpacked into the system's temporary folder.
+        let royale = post::Screen::Royale(std::env::temp_dir().join("melee-render-check-presets"));
+        let presets = std::iter::once(("crt_royale".to_owned(), royale)).chain(
+            screen.presets.iter().map(|path| {
+                let name = path
+                    .file_stem()
+                    .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+                (format!("preset_{name}"), post::Screen::Preset(path.clone()))
+            }),
+        );
+        for (name, screen) in presets {
+            let path = screen.preset().expect("a preset").path();
             let filters = Filters {
-                screen: post::Screen::Preset(path.clone()),
+                screen,
                 ..Filters::OFF
             };
             let (image, state) = filtered_at(&gpus[0], &images[0], filters, screen_size);
-            let name = path
-                .file_stem()
-                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
             match state {
                 melee_gpu::preset::State::Failed(why) => {
                     eprintln!("{}: {why}", path.display());
-                    save(n, &format!("preset_{name}_failed"), &image);
+                    save(n, &format!("{name}_failed"), &image);
                 }
-                _ => save(n, &format!("preset_{name}"), &image),
+                _ => save(n, &name, &image),
             }
         }
     }

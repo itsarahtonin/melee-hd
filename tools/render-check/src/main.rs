@@ -33,8 +33,8 @@
 //! melee-render-check filters DISC REPLAY.slp OUT_DIR [--scale N] [--aspect W:H]
 //!     [--screen-height N] [--preset FILE.slangp]... FRAME...
 //!     native frames with each of the player's Texture filtering, Supersampling and
-//!     Sharpening on, beside the frame with them off, and through the Screen filter's CRT and
-//!     each preset given, drawn N pixels tall (1440 unless given):
+//!     Sharpening on, beside the frame with them off, and through the Screen filter's CRT, its
+//!     CRT (royale) (`crt_royale`) and each preset given, drawn N pixels tall (1440 unless given):
 //!     OUT_DIR/frame_N_NAME.png, for looking at
 //! melee-render-check dashboard RESULTS_DIR OUT_DIR
 //!     a page of the results `compare` and `scaled` recorded with CHECK_RESULTS=RESULTS_DIR:
