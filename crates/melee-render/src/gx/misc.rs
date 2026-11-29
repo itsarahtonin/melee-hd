@@ -26,9 +26,7 @@ impl Gx {
         if self.data.dirty_state != 0 {
             self.set_dirty_state();
         }
-        for _ in 0..8 {
-            self.write_u32(0);
-        }
+        self.write_nops(32);
     }
 
     /// `GXResetWriteGatherPipe`: CPU registers only.

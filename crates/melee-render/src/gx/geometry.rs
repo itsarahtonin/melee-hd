@@ -36,8 +36,7 @@ impl Gx {
         if self.data.unk == 0 && self.data.bp_sent == 0 {
             self.send_flush_prim();
         }
-        self.write_u8((vtxfmt | ty) as u8);
-        self.write_u16(nverts);
+        self.write_begin((vtxfmt | ty) as u8, nverts);
     }
 
     /// `GXEnd`: only checks, in a debug build.
@@ -47,8 +46,7 @@ impl Gx {
     #[doc(alias = "__GXSendFlushPrim")]
     pub(crate) fn send_flush_prim(&mut self) {
         let num_d = u32::from(self.data.v_num) * u32::from(self.data.v_lim);
-        self.write_u8(0x98);
-        self.write_u16(self.data.v_num);
+        self.write_begin(0x98, self.data.v_num);
         for _ in (0..num_d).step_by(4) {
             self.write_u32(0);
         }

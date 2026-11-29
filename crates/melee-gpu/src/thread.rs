@@ -282,12 +282,22 @@ impl Threaded {
             return;
         }
         let data = Vec::with_capacity(self.batch.data.capacity());
+        // The next batch's changes made room for as this one's took: grown change by change,
+        // their reallocations took about 8% of the stream thread's time (docs/fast-renderer.md).
+        let d = &self.batch.delta;
+        let delta = Delta {
+            bp: Vec::with_capacity(d.bp.len()),
+            cp: Vec::with_capacity(d.cp.len()),
+            xf: Vec::with_capacity(d.xf.len()),
+            tev: None,
+            tmem: Vec::with_capacity(d.tmem.len()),
+        };
         let batch: Batch = Arc::new(std::mem::replace(
             &mut self.batch,
             Packets {
                 packets: Vec::with_capacity(BATCH + 8),
                 data,
-                delta: Delta::default(),
+                delta,
             },
         ));
         self.load.fill(0);

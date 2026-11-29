@@ -707,6 +707,12 @@ impl Ctx<'_> {
                 b
             );
         }
+        // Records name the list and its arrays' descriptions, so the fast renderer finds its
+        // mesh without looking either up by address.
+        self.gx.list_name = (self.gx.arrays_of == Some(verts)).then(|| {
+            let id = |r: DataRef| u32::from(r.archive.0);
+            [id(display), display.offset, id(verts), verts.offset]
+        });
         self.gx.call_display_list(addr, u32::from(n_display) << 5);
     }
 
@@ -1113,6 +1119,7 @@ impl Ctx<'_> {
             }
             d = d.at(0x18);
         }
+        self.gx.arrays_of = Some(verts);
         self.hsd.prev_array = Some(verts);
     }
 

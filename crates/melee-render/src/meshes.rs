@@ -69,6 +69,8 @@ pub struct Stats {
     /// Lists drawn as the stream has them: outside the archives, a copy over them, or not a
     /// mesh's (state changes among the draws, another vertex format).
     pub streamed: u64,
+    /// Lists records named whose name didn't hold their arrays, found by address instead.
+    pub unnamed: u64,
 }
 
 /// The meshes kept, by key.
@@ -361,7 +363,73 @@ impl Meshes {
             self.stats.streamed += 1;
             return None;
         };
+        self.get_keyed(key, false, space, data, state, phys, size, mem)
+    }
+
+    /// [`Meshes::get`] for a shape's display list `list` drawn with the arrays of its vertex
+    /// descriptions `verts` (`setupArrayDesc`'s, as records name them,
+    /// [`crate::hsd::draw`]'s `pobj_disp`): keyed from those places in the archives, not by
+    /// finding the list and arrays by their addresses. None as for [`Meshes::get`], and when a
+    /// name doesn't hold every array the descriptor indexes, where the list is found by its
+    /// address after all (counted, [`Stats::unnamed`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_named(
+        &mut self,
+        space: &Space,
+        data: &Archives,
+        state: &State,
+        (list, verts): (DataRef, DataRef),
+        phys: u32,
+        size: u32,
+        mem: &dyn Memory,
+    ) -> Option<Parts> {
+        let Some(key) = Self::key_named(space, data, state, list, verts, size) else {
+            self.stats.unnamed += 1;
+            return self.get(space, data, state, phys, size, mem);
+        };
+        self.get_keyed(key, true, space, data, state, phys, size, mem)
+    }
+
+    /// Whether display list name `name` (as records carry it: the list's place and its vertex
+    /// descriptions') keys the list called at `phys` as its address does (a check's).
+    pub fn names_agree(
+        space: &Space,
+        data: &Archives,
+        state: &State,
+        name: melee_gx::records::Hint,
+        phys: u32,
+        size: u32,
+    ) -> bool {
+        let at = |archive: u32, offset: u32| DataRef {
+            archive: melee_data::archive::ArchiveId(archive as u16),
+            offset,
+        };
+        let named = Self::key_named(
+            space,
+            data,
+            state,
+            at(name[0], name[1]),
+            at(name[2], name[3]),
+            size,
+        );
+        named.is_some() && named == Self::key(space, state, phys, size)
+    }
+
+    /// The mesh for `key`, named (`named`) or found by address.
+    #[allow(clippy::too_many_arguments)]
+    fn get_keyed(
+        &mut self,
+        key: Key,
+        named: bool,
+        space: &Space,
+        data: &Archives,
+        state: &State,
+        phys: u32,
+        size: u32,
+        mem: &dyn Memory,
+    ) -> Option<Parts> {
         let frame = self.frame;
+        let arrays = key.arrays;
         let (mesh, decoded) = match self.entries.get_mut(&key) {
             Some(e) => {
                 e.used = frame;
@@ -396,7 +464,13 @@ impl Meshes {
             }
         };
         match mesh {
-            Some(m) if Self::clear(space, &state.cp, &m[0]) => {
+            Some(m)
+                if if named {
+                    Self::clear_named(space, data, &state.cp, &arrays, &m[0])
+                } else {
+                    Self::clear(space, &state.cp, &m[0])
+                } =>
+            {
                 if decoded {
                     self.stats.decoded += 1;
                 } else {
@@ -434,6 +508,74 @@ impl Meshes {
             patch: space.patch(list).map(|p| (p.stride, p.pos, p.tex)),
             format: format_key(cp),
             arrays,
+        })
+    }
+
+    /// The key of shape list `list` with the arrays of vertex descriptions `verts`, if each
+    /// array the descriptor indexes is one of theirs, and no copy from the EFB lies over the
+    /// list.
+    fn key_named(
+        space: &Space,
+        data: &Archives,
+        state: &State,
+        list: DataRef,
+        verts: DataRef,
+        size: u32,
+    ) -> Option<Key> {
+        use crate::gx::enums::{GX_DIRECT, GX_VA_NBT, GX_VA_NRM, GX_VA_NULL, GX_VA_POS};
+        if space.overlaid() && space.locate(space.addr(data, list), size)?.1 {
+            return None;
+        }
+        // `setupArrayDesc`'s arrays.
+        let mut named = [None; 12];
+        let mut d = verts;
+        loop {
+            let attr = data.u32(d);
+            if attr == GX_VA_NULL {
+                break;
+            }
+            if data.u32(d.at(4)) != GX_DIRECT {
+                let a = if attr == GX_VA_NBT { GX_VA_NRM } else { attr };
+                if let Some(s) = named.get_mut(a.wrapping_sub(GX_VA_POS) as usize) {
+                    *s = Some((data.ptr(d.at(0x14))?, data.u16(d.at(0x12)) as u8));
+                }
+            }
+            d = d.at(0x18);
+        }
+        let cp = &state.cp;
+        let kinds = kinds(cp);
+        let mut arrays = [None; 12];
+        for (a, slot) in arrays.iter_mut().enumerate() {
+            if indexed(kinds[a]) {
+                *slot = Some(named[a]?);
+            }
+        }
+        Some(Key {
+            list,
+            size,
+            patch: space.patch(list).map(|p| (p.stride, p.pos, p.tex)),
+            format: format_key(cp),
+            arrays,
+        })
+    }
+
+    /// [`Meshes::clear`] for named arrays: what the mesh's indices reach of each lies in its
+    /// archive, as an address's range is its archive's, and no copy from the EFB lies over it.
+    fn clear_named(
+        space: &Space,
+        data: &Archives,
+        cp: &[u32; 256],
+        arrays: &[Option<(DataRef, u8)>; 12],
+        mesh: &Mesh,
+    ) -> bool {
+        if space.overlaid() {
+            return Self::clear(space, cp, mesh);
+        }
+        arrays.iter().zip(&mesh.reach).all(|(a, &reach)| match a {
+            Some((at, _)) => {
+                u64::from(at.offset) + u64::from(reach) <= data.get(at.archive).data().len() as u64
+            }
+            None => true,
         })
     }
 

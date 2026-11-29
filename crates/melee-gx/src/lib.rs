@@ -13,6 +13,7 @@
 //! TEV register components its stages read), so two runs' streams compare on what they draw.
 
 pub mod dff;
+pub mod records;
 pub mod tev;
 pub mod texture;
 pub mod vertex;
@@ -48,6 +49,14 @@ pub trait Memory {
     fn call(&self, _state: &State, _phys: u32, _size: u32) -> bool {
         false
     }
+    /// A display list run from records ([`records::Op::Call`]) with the host's name for it:
+    /// as [`Memory::call`], a host that draws it itself returns true.
+    fn call_named(&self, state: &State, phys: u32, size: u32, _name: records::Hint) -> bool {
+        self.call(state, phys, size)
+    }
+    /// Each op records run ([`State::run_records`]) has run: what [`Memory::command`] is to the
+    /// stream.
+    fn op(&self) {}
 }
 
 /// A draw: its primitive (the opcode's top five bits), vertex format, and vertices, each its
@@ -628,27 +637,7 @@ impl State {
                         at += 9;
                         continue;
                     }
-                    // The list where the host holds it, else read out.
-                    let read;
-                    let list = match mem.view(addr & 0x03FF_FFFF, size as usize) {
-                        Some(list) => list,
-                        None => {
-                            let mut list = vec![0; size as usize];
-                            mem.read(addr & 0x03FF_FFFF, &mut list);
-                            read = list;
-                            &read
-                        }
-                    };
-                    // A display list holds whole commands; the FIFO's parse state is untouched.
-                    let saved = std::mem::take(&mut self.buf);
-                    self.depth += 1;
-                    let used = self.run(mem, list, out, digests);
-                    self.depth -= 1;
-                    self.buf = saved;
-                    assert!(
-                        list[used..].iter().all(|&b| b == 0),
-                        "display list at {addr:#010X} ends in the middle of a command"
-                    );
+                    self.run_list(mem, addr & 0x03FF_FFFF, size, out, digests);
                     9
                 }
                 0x61 => {
@@ -664,50 +653,12 @@ impl State {
                     }
                     let vat = usize::from(op & 7);
                     let count = u16::from_be_bytes([rest[1], rest[2]]);
-                    let mut layouts = std::mem::take(&mut self.layouts);
-                    let layout = layouts.get(&self.cp, vat);
+                    let layout = self.layouts.get(&self.cp, vat);
                     let len = 3 + (u32::from(count) * vertex::stream_size(layout)) as usize;
                     if rest.len() < len {
-                        self.layouts = layouts;
                         break;
                     }
-                    let draws = mem.draws();
-                    let fetched = digests || (draws && mem.fetches());
-                    // The vertices fetched, in a buffer kept from draw to draw.
-                    let mut bytes = std::mem::take(&mut self.fetched);
-                    bytes.clear();
-                    if fetched {
-                        vertex::fetch(
-                            &self.cp,
-                            layout,
-                            u32::from(count),
-                            &rest[3..],
-                            mem,
-                            &mut bytes,
-                        );
-                    }
-                    if draws {
-                        let draw = Draw {
-                            primitive: op & 0xF8,
-                            vat: op & 7,
-                            count,
-                            layout,
-                            data: if fetched { &bytes } else { &rest[3..len] },
-                            fetched,
-                        };
-                        mem.draw(self, &draw);
-                    }
-                    let digest = digests.then(|| self.draw_digest(op, &bytes, mem));
-                    self.fetched = bytes;
-                    self.layouts = layouts;
-                    out.push(Produced {
-                        event: Event::Draw {
-                            primitive: op & 0xF8,
-                            vat: op & 7,
-                            count,
-                        },
-                        digest,
-                    });
+                    self.primitive(mem, op, count, &rest[3..len], out, digests);
                     len
                 }
                 _ => panic!(
@@ -721,6 +672,83 @@ impl State {
             at += len;
         }
         at
+    }
+
+    /// A primitive (opcode `op`, `count` vertices, `stream` their bytes as the stream has them)
+    /// handed to a host that draws, with its vertices fetched where it asks.
+    fn primitive(
+        &mut self,
+        mem: &dyn Memory,
+        op: u8,
+        count: u16,
+        stream: &[u8],
+        out: &mut Vec<Produced>,
+        digests: bool,
+    ) {
+        let mut layouts = std::mem::take(&mut self.layouts);
+        let layout = layouts.get(&self.cp, usize::from(op & 7));
+        let draws = mem.draws();
+        let fetched = digests || (draws && mem.fetches());
+        // The vertices fetched, in a buffer kept from draw to draw.
+        let mut bytes = std::mem::take(&mut self.fetched);
+        bytes.clear();
+        if fetched {
+            vertex::fetch(&self.cp, layout, u32::from(count), stream, mem, &mut bytes);
+        }
+        if draws {
+            let draw = Draw {
+                primitive: op & 0xF8,
+                vat: op & 7,
+                count,
+                layout,
+                data: if fetched { &bytes } else { stream },
+                fetched,
+            };
+            mem.draw(self, &draw);
+        }
+        let digest = digests.then(|| self.draw_digest(op, &bytes, mem));
+        self.fetched = bytes;
+        self.layouts = layouts;
+        out.push(Produced {
+            event: Event::Draw {
+                primitive: op & 0xF8,
+                vat: op & 7,
+                count,
+            },
+            digest,
+        });
+    }
+
+    /// Runs the display list of `size` bytes at `addr` as the stream's commands.
+    fn run_list(
+        &mut self,
+        mem: &dyn Memory,
+        addr: u32,
+        size: u32,
+        out: &mut Vec<Produced>,
+        digests: bool,
+    ) {
+        // The list where the host holds it, else read out.
+        let read;
+        let list = match mem.view(addr, size as usize) {
+            Some(list) => list,
+            None => {
+                let mut list = vec![0; size as usize];
+                mem.read(addr, &mut list);
+                read = list;
+                &read
+            }
+        };
+        // A display list holds whole commands; the FIFO's parse state is untouched.
+        let saved = std::mem::take(&mut self.buf);
+        self.depth += 1;
+        let used = self.run(mem, list, out, digests);
+        self.depth -= 1;
+        self.buf = saved;
+        assert!(
+            list[used..].iter().all(|&b| b == 0),
+            "display list at {addr:#010X} ends in the middle of a command"
+        );
     }
 
     /// `LOAD_INDX_A`-`D`: XF words from arrays 12-15, as a matrix load by index.

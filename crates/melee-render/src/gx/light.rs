@@ -151,21 +151,19 @@ impl Gx {
     pub fn load_light_obj_imm(&mut self, lt_obj: &LightObj, light: u32) {
         let idx = light_index(light);
         let addr = idx * 0x10 + 0x600;
-        self.write_u8(0x10);
-        self.write_u32(addr | 0xF0000);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u32(lt_obj.color);
-        for v in lt_obj
-            .a
-            .iter()
-            .chain(&lt_obj.k)
-            .chain(&lt_obj.lpos)
-            .chain(&lt_obj.ldir)
-        {
-            self.write_f32(*v);
+        let mut words = [0u32; 16];
+        words[3] = lt_obj.color;
+        for (w, v) in words[4..].iter_mut().zip(
+            lt_obj
+                .a
+                .iter()
+                .chain(&lt_obj.k)
+                .chain(&lt_obj.lpos)
+                .chain(&lt_obj.ldir),
+        ) {
+            *w = v.to_bits();
         }
+        self.write_xf_words(addr, &words);
         self.data.bp_sent = 1;
     }
 
@@ -177,8 +175,7 @@ impl Gx {
         set_field(&mut r, 12, 0, addr);
         set_field(&mut r, 4, 12, 0xF);
         set_field(&mut r, 16, 16, lt_obj_indx);
-        self.write_u8(0x38);
-        self.write_u32(r);
+        self.write_xf_indexed(0x38, r);
         self.data.bp_sent = 0;
     }
 
