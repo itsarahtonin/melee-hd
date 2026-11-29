@@ -24,7 +24,7 @@ const WARM_FRAMES: i32 = 10;
 /// The samples a dumped tick adds: its own (the mixer's 5 ms frames, three or four a tick), but
 /// of a long tick's (one that ran a load's length: the match's start) only the last, as many
 /// as bring the sound to the frames' length so far.
-fn tick_samples<'a>(samples: &'a [[i16; 2]], ticks: u64, written: u64) -> &'a [[i16; 2]] {
+fn tick_samples(samples: &[[i16; 2]], ticks: u64, written: u64) -> &[[i16; 2]] {
     let (rate, fps) = (u64::from(dump::SAMPLE_RATE), dump::FPS);
     let tick = (rate * u64::from(fps.1)).div_ceil(u64::from(fps.0)) as usize;
     if samples.len() <= 2 * tick {
