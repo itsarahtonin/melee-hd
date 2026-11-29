@@ -43,6 +43,9 @@ static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Fi
 /// asked for in ([`preset_state`]).
 static PRESET: Mutex<Option<(melee_gpu::post::Filters, melee_gpu::preset::State)>> =
     Mutex::new(None);
+/// Since when the Screen filter's preset has been loading, as the window's present last found
+/// it ([`preset_loading_since`]).
+static PRESET_LOADING: Mutex<Option<Instant>> = Mutex::new(None);
 /// How long the notice of a preset that failed stays over the picture ([`PresetNotice`]).
 pub const NOTICE_TIME: Duration = Duration::from_secs(5);
 /// Texture filtering's samples, which every renderer made here takes as it draws.
@@ -221,14 +224,19 @@ pub fn supersampling() -> u32 {
     FILTERS.lock().unwrap().supersampling.max(1)
 }
 
-/// The preset at `path` as the present last found it: loading, ready, or why it can't draw (the
-/// settings panel says so); none while the present hasn't been asked for it.
-pub fn preset_state(path: &std::path::Path) -> Option<melee_gpu::preset::State> {
-    let asked = melee_gpu::post::Screen::Preset(path.to_path_buf());
+/// The preset `screen` draws through as the present last found it: loading, ready, or why it
+/// can't draw (the settings panel says so); none while the present hasn't been asked for it.
+pub fn preset_state(screen: &melee_gpu::post::Screen) -> Option<melee_gpu::preset::State> {
     match &*PRESET.lock().unwrap() {
-        Some((filters, state)) if filters.screen == asked => Some(state.clone()),
+        Some((filters, state)) if filters.screen == *screen => Some(state.clone()),
         _ => None,
     }
+}
+
+/// Since when the Screen filter's preset has been loading, while the window's present last
+/// found it loading: the settings panel shows the meter once that's slow.
+pub fn preset_loading_since() -> Option<Instant> {
+    *PRESET_LOADING.lock().unwrap()
 }
 
 /// Windows from now on let the flicker scan copy what they present ([`crate::flicker`]).
@@ -555,8 +563,9 @@ impl PresetNotice {
         state: &melee_gpu::preset::State,
         now: Instant,
     ) {
-        match (screen, state) {
-            (melee_gpu::post::Screen::Preset(path), melee_gpu::preset::State::Failed(why)) => {
+        match (screen.preset(), state) {
+            (Some(source), melee_gpu::preset::State::Failed(why)) => {
+                let path = &source.path();
                 if self
                     .seen
                     .as_ref()
@@ -758,6 +767,7 @@ impl Blit {
                 gpu.timer.as_ref(),
             );
             let state = post.preset_state();
+            *PRESET_LOADING.lock().unwrap() = post.preset_loading_since();
             (self.notice.lock().unwrap()).found(&filters.screen, &state, Instant::now());
             *PRESET.lock().unwrap() = Some((filters, state));
             return;
@@ -765,6 +775,7 @@ impl Blit {
         if let Some(post) = self.post.lock().unwrap().as_mut() {
             // A preset no longer asked for is dropped.
             post.forget_preset(device, &gpu.queue);
+            *PRESET_LOADING.lock().unwrap() = None;
             (self.notice.lock().unwrap()).found(
                 &melee_gpu::post::Screen::None,
                 &melee_gpu::preset::State::Off,
@@ -1285,6 +1296,10 @@ impl Offscreen {
 mod tests {
     use super::*;
 
+    /// Held by the tests that draw through a preset: the present keeps what it found of one in
+    /// statics ([`preset_state`], [`preset_loading_since`]).
+    static PRESET_TESTS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn aspects_parse_to_the_game_s_stretched_or_widened() {
         assert_eq!(Aspect::parse("73:60"), Ok(Aspect::GAME));
@@ -1419,20 +1434,66 @@ mod tests {
         blit: &Blit,
         frame: &wgpu::Texture,
         view: &wgpu::TextureView,
-        (w, h): (u32, u32),
+        size: (u32, u32),
         path: &std::path::Path,
     ) -> melee_gpu::preset::State {
+        let screen = melee_gpu::post::Screen::Preset(path.to_path_buf());
+        draw_screen(gpu, blit, frame, view, size, screen)
+    }
+
+    /// `blit` drawing `frame` into `view` through the screen filter `screen`, after its preset
+    /// has loaded or failed: what the present found of it.
+    fn draw_screen(
+        gpu: &Gpu,
+        blit: &Blit,
+        frame: &wgpu::Texture,
+        view: &wgpu::TextureView,
+        (w, h): (u32, u32),
+        screen: melee_gpu::post::Screen,
+    ) -> melee_gpu::preset::State {
         let filters = melee_gpu::post::Filters {
-            screen: melee_gpu::post::Screen::Preset(path.to_path_buf()),
+            screen,
             ..melee_gpu::post::Filters::OFF
         };
         blit.draw_filtered(gpu, Some(frame), view, w, h, filters.clone());
         (blit.post.lock().unwrap().as_mut())
             .expect("the filters' passes")
             .wait_for_preset(&gpu.device, &gpu.queue, &filters);
-        blit.draw_filtered(gpu, Some(frame), view, w, h, filters);
+        blit.draw_filtered(gpu, Some(frame), view, w, h, filters.clone());
         let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-        preset_state(path).expect("the present's preset")
+        preset_state(&filters.screen).expect("the present's preset")
+    }
+
+    /// The Screen filter's CRT (royale) loads through the window's present: the present says
+    /// since when while it loads and nothing once it's ready, and raises no notice.
+    #[test]
+    fn crt_royale_loads_through_the_present() {
+        use melee_gpu::preset::State;
+        let _one = PRESET_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = Gpu::for_tests() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("melee-hd-royale-{}", std::process::id()));
+        let screen = melee_gpu::post::Screen::Royale(dir.clone());
+        let (w, h) = (320, 240);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 90, 200, 255]).collect();
+        let frame = frame_texture(&gpu, w, h, &rgba);
+        let out = target(&gpu, w * 2, h * 2);
+        let view = out.create_view(&Default::default());
+        let blit = Blit::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        let filters = melee_gpu::post::Filters {
+            screen: screen.clone(),
+            ..melee_gpu::post::Filters::OFF
+        };
+        blit.draw_filtered(&gpu, Some(&frame), &view, w * 2, h * 2, filters);
+        if preset_state(&screen) == Some(State::Loading) {
+            assert!(preset_loading_since().is_some(), "loading, since when");
+        }
+        let state = draw_screen(&gpu, &blit, &frame, &view, (w * 2, h * 2), screen);
+        assert_eq!(state, State::Ready);
+        assert_eq!(preset_loading_since(), None, "loaded");
+        assert_eq!(blit.notice(Instant::now()), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The present raises the notice when the preset it draws through fails to load (task 18's
@@ -1440,6 +1501,7 @@ mod tests {
     #[test]
     fn a_failing_preset_raises_the_notice_and_a_working_one_doesnt() {
         use melee_gpu::preset::State;
+        let _one = PRESET_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(gpu) = Gpu::for_tests() else {
             return;
         };

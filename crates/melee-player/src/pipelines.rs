@@ -33,6 +33,13 @@ pub fn dir() -> Option<PathBuf> {
     })
 }
 
+/// Where the built-in presets' files are unpacked for librashader to load (the Screen filter's
+/// CRT (royale), `melee_gpu::royale`): `presets` in the cache folder, else in the system's
+/// temporary folder.
+pub fn presets_dir() -> PathBuf {
+    dir().unwrap_or_else(std::env::temp_dir).join("presets")
+}
+
 /// The cache folder of a build of `channel`, on macOS if `mac`, with `var` the environment.
 fn dir_of(channel: Channel, mac: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     if let Some(d) = var("MELEE_HD_CACHE") {

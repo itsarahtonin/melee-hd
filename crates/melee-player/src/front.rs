@@ -96,22 +96,24 @@ pub fn preset_notice(path: &std::path::Path, why: &str) -> String {
 }
 
 /// The Screen filter (task 18 of docs/milestone-7.md; none by default, design call 15): the
-/// picture as drawn, the built-in CRT filter, or a RetroArch preset (`.slangp`) from the folder
-/// the player picked, none shipped.
+/// picture as drawn, the built-in CRT filter, the built-in crt-royale (slang-shaders' preset,
+/// `melee_gpu::royale`), or a RetroArch preset (`.slangp`) from the folder the player picked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ScreenFilter {
     #[default]
     None,
     Crt,
+    Royale,
     Preset,
 }
 
 impl ScreenFilter {
     /// The choices in the panel's order, with their names.
-    pub const CHOICES: [(ScreenFilter, &'static str); 3] = [
+    pub const CHOICES: [(ScreenFilter, &'static str); 4] = [
         (ScreenFilter::None, "None"),
         (ScreenFilter::Crt, "CRT"),
-        (ScreenFilter::Preset, "Preset\u{2026}"),
+        (ScreenFilter::Royale, "CRT (royale)"),
+        (ScreenFilter::Preset, "Preset folder\u{2026}"),
     ];
 
     /// Its key in the settings file and on the command line.
@@ -119,6 +121,7 @@ impl ScreenFilter {
         match self {
             ScreenFilter::None => "none",
             ScreenFilter::Crt => "crt",
+            ScreenFilter::Royale => "crt-royale",
             ScreenFilter::Preset => "preset",
         }
     }
@@ -781,6 +784,9 @@ impl Settings {
             screen: match self.screen_filter {
                 ScreenFilter::None => melee_gpu::post::Screen::None,
                 ScreenFilter::Crt => melee_gpu::post::Screen::Crt,
+                ScreenFilter::Royale => {
+                    melee_gpu::post::Screen::Royale(crate::pipelines::presets_dir())
+                }
                 // A preset not yet picked leaves the picture as it is.
                 ScreenFilter::Preset => self.preset_path().map_or(
                     melee_gpu::post::Screen::None,
@@ -1566,15 +1572,16 @@ impl Panel {
                         }
                         ui.end_row();
                     }
-                    if let Some(path) = s.preset_path() {
-                        match crate::present::preset_state(&path) {
-                            Some(melee_gpu::preset::State::Loading) => help(ui, PRESET_LOADING),
-                            Some(melee_gpu::preset::State::Failed(why)) => {
-                                let red = ui.visuals().error_fg_color;
-                                help_in(ui, egui::RichText::new(preset_failed(&why)).color(red));
-                            }
-                            _ => {}
+                }
+                let screen = s.filters().screen;
+                if screen.preset().is_some() {
+                    match crate::present::preset_state(&screen) {
+                        Some(melee_gpu::preset::State::Loading) => help(ui, PRESET_LOADING),
+                        Some(melee_gpu::preset::State::Failed(why)) => {
+                            let red = ui.visuals().error_fg_color;
+                            help_in(ui, egui::RichText::new(preset_failed(&why)).color(red));
                         }
+                        _ => {}
                     }
                 }
                 help(ui, SCREEN_FILTER_HELP);
@@ -2436,6 +2443,7 @@ mod tests {
                 let screen = match f {
                     ScreenFilter::None => Screen::None,
                     ScreenFilter::Crt => Screen::Crt,
+                    ScreenFilter::Royale => Screen::Royale(crate::pipelines::presets_dir()),
                     ScreenFilter::Preset if preset.is_empty() => Screen::None,
                     ScreenFilter::Preset => {
                         Screen::Preset(std::path::Path::new(folder).join(preset))
@@ -2448,6 +2456,11 @@ mod tests {
         let mut s = Settings::default();
         s.restore("screen-filter = sepia\n", &Given::default());
         assert_eq!(s, Settings::default());
+        // CRT (royale) is kept as `crt-royale`, drawn by the built-in preset.
+        s.restore("screen-filter = crt-royale\n", &Given::default());
+        assert_eq!(s.screen_filter, ScreenFilter::Royale);
+        assert!(s.save().contains("screen-filter = crt-royale\n"));
+        assert!(matches!(s.filters().screen, Screen::Royale(_)));
         let given = Given {
             screen_filter: true,
             ..Given::default()
