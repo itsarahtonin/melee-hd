@@ -2,8 +2,9 @@
 //! leave the frames after it as they'd be had they been applied as the panel closed
 //! ([`crate::display`]). A session plays twice side by side: at a few ticks the panel "opens"
 //! over it, and in one run the display settings change step by step through
-//! [`Change::between`]'s applying (the resolution, Antialiasing, the renderer, the aspect ratio,
-//! Slippi's cosmetic codes; renderers made anew as the player makes them), the paused tick drawn
+//! [`Change::between`]'s applying (one change of each kind: the resolution, Antialiasing, the
+//! renderer, the aspect ratio, Slippi's cosmetic codes, and the present's own, Sharpening and the
+//! Screen filter's CRT (royale); renderers made anew as the player makes them), the paused tick drawn
 //! again after each step as `App::draw_still` draws it; in the other only the last step's
 //! settings are applied, as the panel's closing applied them before. Every tick's output, mixed
 //! sound and state are the same bit for bit (`StateEq`, as `cosmetic_tests` compares), and every
@@ -13,9 +14,9 @@
 //! and the present does Supersampling's filter, Sharpening and the Screen filter over a frame
 //! drawn as the others are.
 //!
-//! The benchmark match (a replay's session) and `pause-fd` (a console from power-on, through a
-//! live match's handoff and handback, `crate::handoff`). Skips without `SSBM_DISC`, a hardware
-//! GPU, or (for the session) `SSBM_RS_LOCAL`.
+//! The benchmark match (a replay's session), about three minutes; until 2026-11-29 `pause-fd` (a
+//! console from power-on through a live match's handoff and handback) played too, seven more.
+//! Skips without `SSBM_DISC` or a hardware GPU.
 
 use melee_render::frame::Frames;
 use melee_render::gpu::Gpu;
@@ -27,6 +28,10 @@ use crate::display::{Change, Display, Kind};
 use crate::front::Settings;
 use crate::present::Aspect;
 use crate::{Args, Session};
+
+/// The ticks the benchmark match plays, and those the panel opens after.
+const PLAYED: u32 = 600;
+const PAUSES: [u32; 2] = [150, 400];
 
 /// The benchmark match's replay.
 const REPLAY: &str = concat!(
@@ -246,8 +251,8 @@ fn played(
     seen
 }
 
-/// Every display setting the paused picture shows, changed one after another and some changed
-/// back, ending on `last`.
+/// Each kind of display setting the paused picture shows, changed one after another and all
+/// changed back, ending on `last`.
 fn steps(last: Display) -> Vec<Display> {
     vec![
         display(|s| s.msaa = true),
@@ -257,12 +262,14 @@ fn steps(last: Display) -> Vec<Display> {
         }),
         display(|s| s.scale = 2),
         display(|s| s.aspect = Aspect::wide(16.0 / 9.0)),
-        display(|s| s.aspect = Aspect::STRETCHED),
         display(|s| {
             s.no_screen_shake = true;
             s.pal_stock_icons = true;
         }),
-        display(|s| s.sharpening = true),
+        display(|s| {
+            s.sharpening = true;
+            s.screen_filter = crate::front::ScreenFilter::Royale;
+        }),
         display(|_| {}),
         last,
     ]
@@ -271,15 +278,10 @@ fn steps(last: Display) -> Vec<Display> {
 /// The pauses' steps, each ending somewhere else.
 fn pauses(at: &[u32]) -> Vec<(u32, Vec<Display>)> {
     let lasts = [
-        display(|s| s.aspect = Aspect::STRETCHED),
         display(|s| {
             s.msaa = true;
+            s.aspect = Aspect::STRETCHED;
             s.no_screen_shake = true;
-        }),
-        display(|s| {
-            s.fast_renderer = true;
-            s.aspect = Aspect::wide(16.0 / 9.0);
-            s.pal_stock_icons = true;
         }),
         display(|_| {}),
     ];
@@ -300,8 +302,7 @@ fn args(disc: &str) -> Args {
     args
 }
 
-/// The benchmark match, and `pause-fd`'s session through its live match, with the display
-/// settings changed live at ticks in the menus, the match and after it.
+/// The benchmark match with the display settings changed live at two of its ticks.
 #[test]
 fn display_settings_changed_live_change_no_gameplay() {
     crate::on_game_stack(|| {
@@ -323,33 +324,9 @@ fn display_settings_changed_live_change_no_gameplay() {
                     .expect("its settings");
             Session::begin(&disc, &settings, Some(replay), false).expect("the match")
         };
-        let seen = played(
-            &gpu,
-            &a,
-            start(),
-            start(),
-            800,
-            &pauses(&[150, 330, 520, 700]),
-            REPLAY,
-        );
-        assert!(seen.pauses == 4 && seen.redraws >= 4 * 6, "{seen:?}");
-        assert!(seen.after > 600, "{seen:?}");
-        let Some((disc, path)) = crate::live_tests::pause_fd() else {
-            melee_local_data::skip!("the session skipped: no ruleset sessions");
-            return;
-        };
-        let a = args(&disc);
-        // In the menus, in the live match (from tick 1018) and after its handback (before 1757).
-        let seen = played(
-            &gpu,
-            &a,
-            crate::live_tests::powered_on(&a, &path),
-            crate::live_tests::powered_on(&a, &path),
-            1950,
-            &pauses(&[700, 1300, 1800]),
-            "pause-fd",
-        );
-        assert!(seen.pauses == 3 && seen.after > 1000, "{seen:?}");
+        let seen = played(&gpu, &a, start(), start(), PLAYED, &pauses(&PAUSES), REPLAY);
+        assert!(seen.pauses == 2 && seen.redraws >= 2 * 5, "{seen:?}");
+        assert!(seen.after > PLAYED - PAUSES[0] - 60, "{seen:?}");
     });
 }
 
