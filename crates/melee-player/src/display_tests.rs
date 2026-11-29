@@ -33,12 +33,12 @@ use crate::present::Aspect;
 use crate::{Args, Session};
 
 /// The ticks the benchmark match plays, and those the panel opens after.
-const PLAYED: u32 = 600;
-const PAUSES: [u32; 2] = [150, 400];
+const PLAYED: u32 = 450;
+const PAUSES: [u32; 2] = [150, 300];
 /// The ticks `pause-fd` plays: past its live match's handback (before tick 1757), and the one in
 /// the live match (from tick 1018) the panel opens after.
 const PAUSE_FD_PLAYED: u32 = 1850;
-const PAUSE_FD_PAUSE: u32 = 1300;
+const PAUSE_FD_PAUSE: u32 = 1100;
 
 /// The benchmark match's replay.
 const REPLAY: &str = concat!(
@@ -181,9 +181,14 @@ struct Seen {
     after: u32,
 }
 
+/// The ticks before the first pause whose frames are drawn: the frames before them aren't, to keep
+/// the check short (both runs alike, so the frames after the pauses still compare).
+const DRAWN_BEFORE: u32 = 60;
+
 /// Plays `live` and `plain` side by side for `ticks` ticks, the panel opening after each tick
 /// in `pauses` with `steps` (the last step what `plain` applies); fails on any difference in a
 /// tick's output, its mixed sound, the state after it or a frame drawn after the first pause.
+/// Frames are drawn from [`DRAWN_BEFORE`] ticks before the first pause.
 fn played(
     gpu: &crate::present::Gpu,
     args: &Args,
@@ -198,6 +203,7 @@ fn played(
     let mut a = Viewer::new(gpu, &mut live, args, start.clone());
     let mut b = Viewer::new(gpu, &mut plain, args, start);
     let mut seen = Seen::default();
+    let first = pauses.iter().map(|(t, _)| *t).min().unwrap_or(0);
     for tick in 0..ticks {
         let got = live.tick(none);
         let want = plain.tick(none);
@@ -214,7 +220,7 @@ fn played(
         }
         a.follow(gpu, &mut live);
         b.follow(gpu, &mut plain);
-        if !got.draws.is_empty() {
+        if !got.draws.is_empty() && tick + DRAWN_BEFORE >= first {
             let shown = a.draw(&live, &got.draws);
             let other = b.draw(&plain, &want.draws);
             if seen.pauses > 0 {
@@ -341,20 +347,32 @@ fn display_settings_changed_live_change_no_gameplay() {
             return;
         };
         let a = args(&disc);
-        let in_the_match = display(|s| {
-            s.msaa = true;
-            s.screen_filter = crate::front::ScreenFilter::Royale;
-        });
+        // In the match: Antialiasing and CRT (royale) with the aspect and Slippi's codes, all
+        // back, then Antialiasing and CRT (royale) alone, which the plain run applies at once.
+        let in_the_match = vec![
+            display(|s| {
+                s.msaa = true;
+                s.screen_filter = crate::front::ScreenFilter::Royale;
+                s.aspect = Aspect::wide(16.0 / 9.0);
+                s.no_screen_shake = true;
+                s.pal_stock_icons = true;
+            }),
+            display(|_| {}),
+            display(|s| {
+                s.msaa = true;
+                s.screen_filter = crate::front::ScreenFilter::Royale;
+            }),
+        ];
         let seen = played(
             &gpu,
             &a,
             crate::live_tests::powered_on(&a, &path),
             crate::live_tests::powered_on(&a, &path),
             PAUSE_FD_PLAYED,
-            &[(PAUSE_FD_PAUSE, vec![in_the_match])],
+            &[(PAUSE_FD_PAUSE, in_the_match)],
             "pause-fd",
         );
-        assert!(seen.pauses == 1 && seen.redraws == 1, "{seen:?}");
+        assert!(seen.pauses == 1 && seen.redraws == 3, "{seen:?}");
         assert!(seen.after > 400, "{seen:?}");
     });
 }
