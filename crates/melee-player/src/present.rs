@@ -354,6 +354,9 @@ pub struct Gpu {
     /// the saved list's during the boot and the menus, and each match's renderer, made at its
     /// start, takes them instead of drawing with the uber shader while making them again.
     pub specialized: melee_gpu::SharedSpecialized,
+    /// Whether the device was lost (a driver reset): the player then stops
+    /// ([`melee_gpu::lost`]).
+    pub lost: melee_gpu::lost::Watch,
 }
 
 impl Gpu {
@@ -444,8 +447,8 @@ impl Gpu {
     ) -> Gpu {
         let timer = melee_gpu::GpuTimer::new(&device, &queue);
         let gpu = describe(&adapter);
-        device.set_device_lost_callback(move |reason, message| {
-            eprintln!("the GPU ({gpu}) was lost: {reason:?}: {message}");
+        let lost = melee_gpu::lost::Watch::new(&device, move |why| {
+            eprintln!("the GPU ({gpu}) was lost: {why}");
         });
         Gpu {
             instance,
@@ -454,6 +457,7 @@ impl Gpu {
             queue,
             timer,
             specialized: melee_gpu::SharedSpecialized::default(),
+            lost,
         }
     }
 
@@ -1177,10 +1181,17 @@ impl GpuDone {
             .name("gpu-done".into())
             .spawn(move || {
                 for (id, index) in frames {
-                    let waited = device.poll(wgpu::PollType::Wait {
-                        submission_index: Some(index),
-                        timeout: Some(Duration::from_secs(1)),
-                    });
+                    let waited = melee_gpu::lost::poll(
+                        &device,
+                        wgpu::PollType::Wait {
+                            submission_index: Some(index),
+                            timeout: Some(Duration::from_secs(1)),
+                        },
+                    );
+                    // A lost device ends the thread: no frame finishes on it.
+                    if matches!(waited, Err(melee_gpu::lost::Failed::Lost)) {
+                        break;
+                    }
                     if waited.is_ok() && tell.send((id, Instant::now())).is_err() {
                         break;
                     }
@@ -1216,12 +1227,14 @@ impl GpuDone {
         let mut frames = frames.lock().unwrap();
         let mut done = Vec::new();
         while let Some((id, index)) = frames.front() {
-            let finished = device
-                .poll(wgpu::PollType::Wait {
+            let finished = melee_gpu::lost::poll(
+                device,
+                wgpu::PollType::Wait {
                     submission_index: Some(index.clone()),
                     timeout: Some(Duration::ZERO),
-                })
-                .is_ok();
+                },
+            )
+            .is_ok();
             if !finished {
                 break;
             }
@@ -1282,7 +1295,7 @@ impl Offscreen {
     pub fn present(&mut self, gpu: &Gpu, frame: &melee_gpu::Frame) -> std::time::Instant {
         self.present_queued(gpu, frame);
         let submitted = std::time::Instant::now();
-        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = melee_gpu::lost::wait(&gpu.device);
         submitted
     }
 
@@ -1477,7 +1490,7 @@ mod tests {
             .expect("the filters' passes")
             .wait_for_preset(&gpu.device, &gpu.queue, &filters);
         blit.draw_filtered(gpu, Some(frame), view, w, h, filters.clone());
-        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = melee_gpu::lost::wait(&gpu.device);
         preset_state(&filters.screen).expect("the present's preset")
     }
 
@@ -1624,7 +1637,7 @@ mod tests {
         );
         gpu.queue.submit([encoder.finish()]);
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = melee_gpu::lost::wait(&gpu.device);
         let bytes = buffer.slice(..).get_mapped_range().unwrap();
         let rgba: Vec<u8> = bytes
             .chunks(row as usize)

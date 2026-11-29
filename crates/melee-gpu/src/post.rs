@@ -636,10 +636,10 @@ pub fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Te
     queue.submit([encoder.finish()]);
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("GPU readback");
-    let data = slice.get_mapped_range().expect("mapped readback");
+    // A lost device reads zeros (`crate::lost`).
+    let Some(Ok(data)) = crate::lost::wait(device).then(|| slice.get_mapped_range()) else {
+        return vec![0; (row * height) as usize];
+    };
     let mut rgba = Vec::with_capacity((row * height) as usize);
     for r in data.chunks(padded as usize) {
         rgba.extend_from_slice(&r[..row as usize]);

@@ -247,7 +247,7 @@ fn read_back(gpu: &present::Gpu, texture: &wgpu::Texture) -> melee_gpu::Frame {
     gpu.queue.submit([encoder.finish()]);
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let _ = melee_gpu::lost::wait(&gpu.device);
     let mut rgba = Vec::with_capacity((row * height) as usize);
     if let Ok(data) = slice.get_mapped_range() {
         for r in data.chunks(padded as usize) {

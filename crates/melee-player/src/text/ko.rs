@@ -432,6 +432,7 @@ pub static TEXTS: &[(Text, &str)] = table! {
     ReplayFailed = "리플레이를 시작할 수 없습니다: {error}";
     MeleeStopped = "Melee가 멈췄습니다.";
     MeleeStoppedWhy = "Melee가 멈췄습니다: {why}";
+    GpuLost = "그래픽 장치가 끊어졌습니다(그래픽 드라이버가 재설정됨). melee-hd를 종료해야 합니다. 계속 플레이하려면 다시 실행하세요.";
     RestartQuestion = "Melee를 전원을 켠 시점부터 다시 시작할까요? 게임이 저장하지 않은 내용은 사라집니다.";
     Restart = "다시 시작";
     RecordingsFolderTitle = "목록에 표시할 리플레이 폴더";

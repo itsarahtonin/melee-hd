@@ -24,6 +24,7 @@ mod gpu_mesh;
 #[cfg(test)]
 mod gpu_mesh_tests;
 pub mod gpu_time;
+pub mod lost;
 pub mod made;
 mod material;
 #[cfg(test)]
@@ -2568,11 +2569,16 @@ impl Renderer {
         self.queue.drain();
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("GPU readback");
-        let data = slice.get_mapped_range().expect("mapped readback").to_vec();
-        buffer.unmap();
+        // A lost device reads zeros (`lost`).
+        let data = match lost::wait(&self.device).then(|| slice.get_mapped_range()) {
+            Some(Ok(d)) => {
+                let data = d.to_vec();
+                drop(d);
+                buffer.unmap();
+                data
+            }
+            _ => vec![0; (row * height) as usize],
+        };
         if self.scale == 1 && self.width == EFB_WIDTH && row == width * 4 {
             return data;
         }
@@ -2787,10 +2793,10 @@ impl Renderer {
         self.queue.drain();
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("GPU readback");
-        let data = slice.get_mapped_range().expect("mapped readback");
+        // A lost device reads zeros (`lost`).
+        let Some(Ok(data)) = lost::wait(&self.device).then(|| slice.get_mapped_range()) else {
+            return vec![0; (row * height) as usize];
+        };
         let mut rgba = Vec::with_capacity((row * height) as usize);
         for r in data.chunks(padded as usize) {
             rgba.extend_from_slice(&r[..row as usize]);

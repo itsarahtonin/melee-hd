@@ -432,6 +432,7 @@ pub static TEXTS: &[(Text, &str)] = table! {
     ReplayFailed = "Il replay non è potuto partire: {error}";
     MeleeStopped = "Melee si è fermato.";
     MeleeStoppedWhy = "Melee si è fermato: {why}";
+    GpuLost = "Il dispositivo grafico è andato perso (il driver grafico si è riavviato), quindi melee-hd deve chiudersi. Riavvialo per continuare a giocare.";
     RestartQuestion = "Riavviare Melee dall'accensione? Ciò che il gioco non ha salvato andrà perso.";
     Restart = "Riavvia";
     RecordingsFolderTitle = "La cartella dei replay da elencare";

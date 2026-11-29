@@ -32,10 +32,14 @@ thread_local! {
 }
 
 /// Keeps each panic's message and place for [`take_last`], then reports it as before (the
-/// default hook's line goes to the console or the log).
+/// default hook's line goes to the console or the log). wgpu's panic on a lost device, which
+/// `melee_gpu::lost::poll` catches, is neither kept nor said.
 pub fn install_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if melee_gpu::lost::quiet() {
+            return;
+        }
         let p = info.payload();
         let why = p
             .downcast_ref::<String>()

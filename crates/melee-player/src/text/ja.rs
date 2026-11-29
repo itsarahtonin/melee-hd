@@ -433,6 +433,7 @@ pub static TEXTS: &[(Text, &str)] = table! {
     ReplayFailed = "リプレイを開始できませんでした：{error}";
     MeleeStopped = "Meleeが停止しました。";
     MeleeStoppedWhy = "Meleeが停止しました：{why}";
+    GpuLost = "グラフィックデバイスが失われました（グラフィックドライバーがリセットされました）。melee-hdを終了します。続けて遊ぶにはもう一度起動してください。";
     RestartQuestion = "Meleeを電源投入から再起動しますか？ゲームが保存していない内容は失われます。";
     Restart = "再起動";
     RecordingsFolderTitle = "一覧にするリプレイのフォルダー";

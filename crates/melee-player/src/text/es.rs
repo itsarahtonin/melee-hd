@@ -432,6 +432,7 @@ pub static TEXTS: &[(Text, &str)] = table! {
     ReplayFailed = "La repetición no ha podido empezar: {error}";
     MeleeStopped = "Melee se ha detenido.";
     MeleeStoppedWhy = "Melee se ha detenido: {why}";
+    GpuLost = "Se ha perdido el dispositivo gráfico (el controlador gráfico se ha reiniciado), así que melee-hd tiene que cerrarse. Ábrelo de nuevo para seguir jugando.";
     RestartQuestion = "¿Reiniciar Melee desde el encendido? Se perderá lo que el juego no haya guardado.";
     Restart = "Reiniciar";
     RecordingsFolderTitle = "La carpeta de repeticiones que mostrar";
