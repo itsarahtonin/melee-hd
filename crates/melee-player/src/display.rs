@@ -525,9 +525,18 @@ mod tests {
     fn a_renderer_made_is_taken_once() {
         let mut m = Maker::new();
         let mut r: Rebuild<Kind> = Rebuild::default();
+        // Read before the making starts, so no stall of this thread makes it look later.
+        let before = Instant::now();
         assert!(r.want(PLAIN, EXACT, m.make()));
         assert!(r.take_done().is_none(), "taken before it's made");
-        assert!(r.view(Instant::now()).is_none(), "a meter at once");
+        assert!(r.view(before).is_none(), "a meter at once");
+        let soon = before + crate::progress::SHOW_AFTER - std::time::Duration::from_millis(1);
+        assert!(r.view(soon).is_none(), "a meter before the wait shows one");
+        assert!(
+            r.view(Instant::now() + crate::progress::SHOW_AFTER)
+                .is_some(),
+            "no meter once the wait has lasted"
+        );
         m.release();
         let start = Instant::now();
         let got = loop {

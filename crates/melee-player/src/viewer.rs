@@ -274,8 +274,9 @@ pub struct Ahead {
 
 impl Ahead {
     /// Starts building keyframes every `every` ticks up to `end` from the session `s` as it
-    /// stands before its first tick. None for a session that isn't a replay's match.
-    pub fn start(s: &Session, every: u64, end: u64) -> Option<Ahead> {
+    /// stands before its first tick, the thread at the lowest priority when `lowest`. None for a
+    /// session that isn't a replay's match.
+    pub fn start(s: &Session, every: u64, end: u64, lowest: bool) -> Option<Ahead> {
         use std::sync::atomic::{AtomicBool, AtomicU64};
         let replay = s.replay.clone()?;
         let Run::Match(_) = &s.run else { return None };
@@ -292,7 +293,9 @@ impl Ahead {
             .name("replay keyframes".into())
             .stack_size(crate::GAME_STACK)
             .spawn(move || {
-                lowest_priority();
+                if lowest {
+                    lowest_priority();
+                }
                 build(run, mixer, &replay, fp, every, end, &tx, &stop2, &reached2);
                 melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
                 finished2.store(true, std::sync::atomic::Ordering::Release);
@@ -569,9 +572,16 @@ impl Viewer {
     /// Builds the replay's keyframes ahead on a thread of its own ([`Ahead`]), from `s` as it
     /// stands before its first tick.
     pub fn build_ahead(&mut self, s: &Session) {
+        self.build_ahead_at(s, true);
+    }
+
+    /// [`Viewer::build_ahead`], the thread at the lowest priority when `lowest`; tests that
+    /// wait for every keyframe run it at the normal one, which a loaded machine's other work
+    /// doesn't starve.
+    pub fn build_ahead_at(&mut self, s: &Session, lowest: bool) {
         let every = self.keyframes.every();
         // A keyframe past the estimated end too, should the replay read on further.
-        self.ahead = Ahead::start(s, every, self.end() + every);
+        self.ahead = Ahead::start(s, every, self.end() + every, lowest);
     }
 
     /// Takes the keyframes built ahead so far.
