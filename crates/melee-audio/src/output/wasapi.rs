@@ -39,10 +39,13 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR, implement, w};
 
-use super::{Control, Info, OutputOptions, Player, Resampler, Ring, put_frame};
+use super::{
+    Control, Info, OutputOptions, Player, Resampler, Ring, Started, first_device, put_frame,
+};
 
-/// Starts the output's thread on the device `control`'s options name (else the default).
-pub(super) fn spawn(ring: &Arc<Ring>, control: &Arc<Control>) -> Result<(Player, Info), String> {
+/// Starts the output's thread on the device `control`'s options name (else the default): its
+/// first device, none if it hadn't answered in `OPEN_WAIT` (`Player::spawn`).
+pub(super) fn spawn(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
     let (ring, ctl) = (ring.clone(), control.clone());
     Player::spawn(control, move |tx| {
         // SAFETY: COM is initialized once on this thread and closed at its end; every interface
@@ -110,7 +113,8 @@ unsafe fn keep(
             match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
                 Ok(e) => e,
                 Err(e) => {
-                    let _ = first.send(Err(format!("the device enumerator: {e}")));
+                    let e = format!("the device enumerator: {e}");
+                    first_device(first, ring, control, Err(e));
                     return;
                 }
             };
@@ -132,9 +136,7 @@ unsafe fn keep(
                     control.opened.fetch_add(1, Ordering::Relaxed);
                     let info = d.info();
                     match first.take() {
-                        Some(tx) => {
-                            let _ = tx.send(Ok(info));
-                        }
+                        Some(tx) => first_device(tx, ring, control, Ok(info)),
                         None => eprintln!("sound: now {} Hz, {}", info.rate, info.describe),
                     }
                     if let Err(e) = d.play(ring, control, &enumerator) {
@@ -143,7 +145,7 @@ unsafe fn keep(
                 }
                 Err(e) => {
                     if let Some(tx) = first.take() {
-                        let _ = tx.send(Err(e));
+                        first_device(tx, ring, control, Err(e));
                         break;
                     }
                     if !said {
