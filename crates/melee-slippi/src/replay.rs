@@ -143,7 +143,12 @@ pub fn raw_events(file: &[u8]) -> Result<&[u8], ReplayError> {
         return Err(ReplayError::NotSlippi);
     }
     let len = u32::from_be_bytes(file[11..15].try_into().unwrap()) as usize;
-    let end = (15 + len).min(file.len());
+    // A replay still being written records its length as 0 until it ends: all of it so far.
+    let end = if len == 0 {
+        file.len()
+    } else {
+        (15 + len).min(file.len())
+    };
     Ok(&file[15..end])
 }
 

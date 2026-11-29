@@ -1,0 +1,785 @@
+//! Frame and audio dumps for Slippi Dolphin's command line (docs/milestone-7.md, task 13, design
+//! call 8): written where the playback Dolphin writes its own, under its names, so tools that
+//! read Slippi Dolphin's dumps (slp2mp4 and its kind) find them.
+//!
+//! **What turns them on** is the user folder's `Config/Dolphin.ini`, as for Dolphin (`-u DIR`,
+//! else the settings folder): `[Movie] DumpFrames` and `[DSP] DumpAudio`. `Config/GFX.ini`'s
+//! `[Settings]` give the video's `DumpFormat` (`avi`), `DumpCodec`, `UseFFV1`, `BitrateKbps`
+//! (2500), `DumpPath` (a whole path that wins over the rest) and `EFBScale` (the internal
+//! resolution, when `--scale` doesn't give one).
+//!
+//! **Where:** the video in `--output-directory`, else the user folder's `Dump/Frames/`, as
+//! `framedump0.avi` (`--output-filename-base NAME`: `NAME.avi`); the audio in
+//! `--output-directory`, else `Dump/Audio/`, as `dspdump.wav` (`NAME.wav`). A file already there
+//! is replaced.
+//!
+//! **What:** the frames shown, one a tick, each the frame the renderer made at the internal
+//! resolution (as Dolphin dumps with `InternalResolutionFrameDumps`, which slp2mp4 turns on),
+//! at the console's 60000/1001 frames a second; and the mix of the same ticks, 32 kHz stereo,
+//! 16-bit, so both last as long. The frames a replay fast-forwards (before its start frame) are
+//! neither, as Dolphin dumps no sound for them and draws no frame.
+//!
+//! **The video's encoder** is an `ffmpeg` found on the path, which those tools need anyway,
+//! given the frames raw on its standard input: the format's default codec as Dolphin's libav
+//! picks it (MPEG-4 Part 2 tagged XVID for AVI), at the bitrate, a keyframe every 12 frames, in
+//! YUV 4:2:0, or FFV1 or the named codec. With no `ffmpeg`, an AVI is written uncompressed
+//! (24-bit RGB, OpenDML's RIFF chunks past the first gigabyte). melee-hd links no video encoder.
+//!
+//! Both files are readable at every moment: the WAV's and the AVI's sizes are written again as
+//! they grow, and `ffmpeg` finishes its file when its input closes, so a tool that stops the
+//! program once the last frame's line is printed (as slp2mp4 stops the playback Dolphin) keeps
+//! everything.
+
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+
+/// The console's field rate, as a fraction: frames a second.
+pub const FPS: (u32, u32) = (60000, 1001);
+/// The mix's sample rate.
+pub const SAMPLE_RATE: u32 = melee_audio::output::RATE;
+
+/// An INI file as Dolphin's `IniFile` reads it: sections and keys in any case.
+#[derive(Default)]
+pub struct Ini {
+    entries: Vec<(String, String, String)>,
+}
+
+impl Ini {
+    pub fn parse(text: &str) -> Ini {
+        let mut ini = Ini::default();
+        let mut section = String::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.split(']').next()) {
+                section = name.trim().to_ascii_lowercase();
+            } else if let Some((k, v)) = line.split_once('=') {
+                ini.entries.push((
+                    section.clone(),
+                    k.trim().to_ascii_lowercase(),
+                    v.trim().trim_matches('"').to_owned(),
+                ));
+            }
+        }
+        ini
+    }
+
+    pub fn read(path: &Path) -> Ini {
+        std::fs::read_to_string(path).map_or_else(|_| Ini::default(), |t| Ini::parse(&t))
+    }
+
+    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
+        let (s, k) = (section.to_ascii_lowercase(), key.to_ascii_lowercase());
+        (self.entries.iter().rev())
+            .find(|(es, ek, _)| *es == s && *ek == k)
+            .map(|(_, _, v)| v.as_str())
+    }
+
+    /// A boolean as Dolphin's `TryParse` reads one: `true` or `1`, in any case.
+    pub fn flag(&self, section: &str, key: &str) -> bool {
+        self.get(section, key)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+}
+
+/// What the dumps are and where they go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub frames: Option<PathBuf>,
+    pub audio: Option<PathBuf>,
+    pub format: String,
+    pub codec: String,
+    pub ffv1: bool,
+    pub bitrate_kbps: u32,
+    /// The internal resolution GFX.ini's `EFBScale` asks for (none: automatic).
+    pub scale: Option<u32>,
+}
+
+impl Config {
+    /// The dumps the user folder `user` turns on, with the command line's
+    /// `--output-directory` and `--output-filename-base`.
+    pub fn read(user: &Path, output_dir: Option<&str>, base: Option<&str>) -> Config {
+        let dolphin = Ini::read(&user.join("Config").join("Dolphin.ini"));
+        let gfx = Ini::read(&user.join("Config").join("GFX.ini"));
+        Config::from(&dolphin, &gfx, user, output_dir, base)
+    }
+
+    pub fn from(
+        dolphin: &Ini,
+        gfx: &Ini,
+        user: &Path,
+        output_dir: Option<&str>,
+        base: Option<&str>,
+    ) -> Config {
+        let format = gfx
+            .get("Settings", "DumpFormat")
+            .filter(|f| !f.is_empty())
+            .unwrap_or("avi")
+            .to_owned();
+        let base = base.filter(|b| !b.is_empty());
+        let dir = |sub: &str| {
+            output_dir
+                .filter(|d| !d.is_empty())
+                .map_or_else(|| user.join("Dump").join(sub), PathBuf::from)
+        };
+        let dump_path = gfx.get("Settings", "DumpPath").filter(|p| !p.is_empty());
+        let frames = dolphin
+            .flag("Movie", "DumpFrames")
+            .then(|| match dump_path {
+                Some(p) => PathBuf::from(p),
+                None => dir("Frames").join(match base {
+                    Some(b) => format!("{b}.{format}"),
+                    None => format!("framedump0.{format}"),
+                }),
+            });
+        let audio = dolphin.flag("DSP", "DumpAudio").then(|| {
+            dir("Audio").join(match base {
+                Some(b) => format!("{b}.wav"),
+                None => "dspdump.wav".to_owned(),
+            })
+        });
+        Config {
+            frames,
+            audio,
+            format,
+            codec: gfx.get("Settings", "DumpCodec").unwrap_or("").to_owned(),
+            ffv1: gfx.flag("Settings", "UseFFV1"),
+            bitrate_kbps: gfx
+                .get("Settings", "BitrateKbps")
+                .and_then(|b| b.parse().ok())
+                .unwrap_or(2500),
+            scale: gfx
+                .get("Settings", "EFBScale")
+                .and_then(|s| s.parse().ok())
+                .and_then(efb_scale),
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.frames.is_some() || self.audio.is_some()
+    }
+}
+
+/// melee-hd's internal resolution for Dolphin's `EFBScale`: 2 is 1x, 3 1.5x, 4 2x, 5 2.5x, 6
+/// 3x, then 4x to 8x; the half steps go up to the next whole one. The automatic ones (0, 1) give
+/// none.
+pub fn efb_scale(v: i32) -> Option<u32> {
+    match v {
+        2 => Some(1),
+        3 | 4 => Some(2),
+        5 | 6 => Some(3),
+        7..=11 => Some(v as u32 - 3),
+        _ => None,
+    }
+}
+
+/// A 16-bit stereo WAV whose sizes are written again as it grows.
+pub struct Wav {
+    file: BufWriter<File>,
+    bytes: u32,
+    since: u32,
+}
+
+/// How many bytes of samples go between rewrites of the sizes: about a second.
+const WAV_RESIZE: u32 = SAMPLE_RATE * 4;
+
+impl Wav {
+    pub fn create(path: &Path) -> std::io::Result<Wav> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let mut file = BufWriter::new(File::create(path)?);
+        file.write_all(&wav_header(0))?;
+        file.flush()?;
+        Ok(Wav {
+            file,
+            bytes: 0,
+            since: 0,
+        })
+    }
+
+    pub fn write(&mut self, samples: &[[i16; 2]]) -> std::io::Result<()> {
+        for s in samples {
+            self.file.write_all(&s[0].to_le_bytes())?;
+            self.file.write_all(&s[1].to_le_bytes())?;
+        }
+        let n = (samples.len() * 4) as u32;
+        self.bytes += n;
+        self.since += n;
+        if self.since >= WAV_RESIZE {
+            self.since = 0;
+            self.resize()?;
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        let f = self.file.get_mut();
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&wav_header(self.bytes))?;
+        f.seek(SeekFrom::End(0))?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> std::io::Result<u32> {
+        self.resize()?;
+        self.file.flush()?;
+        Ok(self.bytes / 4)
+    }
+}
+
+fn wav_header(data: u32) -> [u8; 44] {
+    let mut h = [0u8; 44];
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&(36 + data).to_le_bytes());
+    h[8..16].copy_from_slice(b"WAVEfmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&1u16.to_le_bytes());
+    h[22..24].copy_from_slice(&2u16.to_le_bytes());
+    h[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+    h[28..32].copy_from_slice(&(SAMPLE_RATE * 4).to_le_bytes());
+    h[32..34].copy_from_slice(&4u16.to_le_bytes());
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&data.to_le_bytes());
+    h
+}
+
+/// The video's writer: `ffmpeg`'s standard input, or melee-hd's uncompressed AVI.
+pub enum Video {
+    Ffmpeg {
+        child: Child,
+        input: Option<BufWriter<ChildStdin>>,
+        size: (u32, u32),
+    },
+    Avi(Avi),
+}
+
+/// `ffmpeg`'s arguments for frames of `size` into `path`, as `config` asks.
+pub fn ffmpeg_args(config: &Config, size: (u32, u32), path: &Path) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgba",
+        "-video_size",
+    ]
+    .map(str::to_owned)
+    .into();
+    a.push(format!("{}x{}", size.0, size.1));
+    a.push("-framerate".into());
+    a.push(format!("{}/{}", FPS.0, FPS.1));
+    a.extend(["-i", "-"].map(str::to_owned));
+    if !config.codec.is_empty() {
+        a.extend(["-c:v".to_owned(), config.codec.clone()]);
+    } else if config.ffv1 {
+        a.extend(["-c:v", "ffv1"].map(str::to_owned));
+    } else if config.format == "avi" {
+        a.extend(["-c:v", "mpeg4", "-vtag", "XVID"].map(str::to_owned));
+    }
+    if config.ffv1 && config.codec.is_empty() {
+        a.extend(["-pix_fmt", "bgr0"].map(str::to_owned));
+    } else {
+        a.extend(["-b:v".to_owned(), format!("{}k", config.bitrate_kbps)]);
+        a.extend(["-g", "12", "-pix_fmt", "yuv420p"].map(str::to_owned));
+    }
+    a.extend(["-f".to_owned(), config.format.clone()]);
+    a.push(path.display().to_string());
+    a
+}
+
+impl Video {
+    /// Starts the video at `path` for frames of `size`: through `ffmpeg` if it's on the path,
+    /// else uncompressed (an AVI only).
+    pub fn create(config: &Config, path: &Path, size: (u32, u32)) -> Result<Video, String> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        let spawned = Command::new("ffmpeg")
+            .args(ffmpeg_args(config, size, path))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let input = child.stdin.take().map(BufWriter::new);
+                eprintln!("dumping frames to {} through ffmpeg", path.display());
+                Ok(Video::Ffmpeg { child, input, size })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if config.format != "avi" {
+                    return Err(format!(
+                        "dumping frames as {} needs ffmpeg on the path",
+                        config.format
+                    ));
+                }
+                eprintln!(
+                    "dumping frames to {} uncompressed (no ffmpeg on the path)",
+                    path.display()
+                );
+                Avi::create(path, size)
+                    .map(Video::Avi)
+                    .map_err(|e| format!("{}: {e}", path.display()))
+            }
+            Err(e) => Err(format!("ffmpeg: {e}")),
+        }
+    }
+
+    /// The frame's size.
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Video::Ffmpeg { size, .. } => *size,
+            Video::Avi(a) => (a.width, a.height),
+        }
+    }
+
+    /// One frame, RGBA rows from the top.
+    pub fn frame(&mut self, rgba: &[u8]) -> Result<(), String> {
+        match self {
+            Video::Ffmpeg { input, .. } => input
+                .as_mut()
+                .ok_or("ffmpeg's input closed")?
+                .write_all(rgba)
+                .map_err(|e| format!("ffmpeg: {e}")),
+            Video::Avi(a) => a.frame(rgba).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Ends the file: `ffmpeg` finishes it once its input closes.
+    pub fn finish(self) -> Result<(), String> {
+        match self {
+            Video::Ffmpeg {
+                mut child, input, ..
+            } => {
+                if let Some(mut i) = input {
+                    i.flush().map_err(|e| format!("ffmpeg: {e}"))?;
+                }
+                let status = child.wait().map_err(|e| format!("ffmpeg: {e}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("ffmpeg failed ({status})"))
+                }
+            }
+            Video::Avi(a) => a.finish().map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// The most bytes a RIFF chunk of the AVI holds before the next (OpenDML's `AVIX`) starts.
+const RIFF_LIMIT: u64 = 1 << 30;
+
+/// An uncompressed AVI (24-bit bottom-up RGB), its sizes and counts written again as it grows.
+pub struct Avi {
+    file: BufWriter<File>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    /// Frames in all and in the first RIFF.
+    frames: u32,
+    first_frames: u32,
+    /// Where the RIFF chunk now written starts, and its `movi` list.
+    riff: u64,
+    movi: u64,
+    at: u64,
+    row: Vec<u8>,
+}
+
+// The header's places (the first RIFF's), for the rewrites.
+const AVIH_TOTAL: u64 = 0x30;
+const STRH_LENGTH: u64 = 0x8C;
+const DMLH_TOTAL: u64 = 0xE8;
+const HEADER_LEN: u64 = 0x1EC;
+
+impl Avi {
+    pub fn create(path: &Path, (width, height): (u32, u32)) -> std::io::Result<Avi> {
+        let stride = (width * 3).next_multiple_of(4);
+        let frame = stride * height;
+        let mut h = Vec::with_capacity(HEADER_LEN as usize);
+        let u32s = |h: &mut Vec<u8>, v: &[u32]| {
+            for x in v {
+                h.extend_from_slice(&x.to_le_bytes());
+            }
+        };
+        h.extend_from_slice(b"RIFF\0\0\0\0AVI LIST");
+        u32s(&mut h, &[460]);
+        h.extend_from_slice(b"hdrlavih");
+        u32s(
+            &mut h,
+            &[
+                56,
+                (1_000_000u64 * u64::from(FPS.1) / u64::from(FPS.0)) as u32,
+                frame * 60,
+                0,
+                0x10, // AVIF_TRUSTCKTYPE
+                0,
+                0,
+                1,
+                frame,
+                width,
+                height,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        h.extend_from_slice(b"LIST");
+        u32s(&mut h, &[4 + 8 + 56 + 8 + 40]);
+        h.extend_from_slice(b"strlstrh");
+        u32s(&mut h, &[56]);
+        h.extend_from_slice(b"vidsDIB ");
+        u32s(&mut h, &[0, 0, 0, FPS.1, FPS.0, 0, 0, frame, u32::MAX, 0]);
+        for v in [0u16, 0, width as u16, height as u16] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        h.extend_from_slice(b"strf");
+        u32s(&mut h, &[40, 40, width, height]);
+        h.extend_from_slice(&1u16.to_le_bytes());
+        h.extend_from_slice(&24u16.to_le_bytes());
+        u32s(&mut h, &[0, frame, 0, 0, 0, 0]);
+        h.extend_from_slice(b"LIST");
+        u32s(&mut h, &[4 + 8 + 248]);
+        h.extend_from_slice(b"odmldmlh");
+        u32s(&mut h, &[248]);
+        h.resize(h.len() + 248, 0);
+        debug_assert_eq!(h.len(), 0x1E0);
+        // The `movi` list.
+        let movi = h.len() as u64;
+        h.extend_from_slice(b"LIST\0\0\0\0movi");
+        debug_assert_eq!(&h[AVIH_TOTAL as usize - 24..][..4], b"avih");
+        let mut file = BufWriter::new(File::create(path)?);
+        file.write_all(&h)?;
+        let at = h.len() as u64;
+        let mut a = Avi {
+            file,
+            width,
+            height,
+            stride,
+            frames: 0,
+            first_frames: 0,
+            riff: 0,
+            movi,
+            at,
+            row: Vec::with_capacity(stride as usize),
+        };
+        a.resize()?;
+        Ok(a)
+    }
+
+    pub fn frame(&mut self, rgba: &[u8]) -> std::io::Result<()> {
+        let size = self.stride * self.height;
+        if self.at + 8 + u64::from(size) - self.riff > RIFF_LIMIT {
+            // The next RIFF chunk, `AVIX`, with a `movi` list of its own.
+            self.resize()?;
+            self.riff = self.at;
+            self.file.write_all(b"RIFF\0\0\0\0AVIXLIST\0\0\0\0movi")?;
+            self.movi = self.at + 12;
+            self.at += 24;
+        }
+        self.file.write_all(b"00db")?;
+        self.file.write_all(&size.to_le_bytes())?;
+        let w = self.width as usize;
+        for y in (0..self.height as usize).rev() {
+            self.row.clear();
+            for p in rgba[y * w * 4..(y + 1) * w * 4].as_chunks::<4>().0 {
+                self.row.extend_from_slice(&[p[2], p[1], p[0]]);
+            }
+            self.row.resize(self.stride as usize, 0);
+            self.file.write_all(&self.row)?;
+        }
+        self.at += 8 + u64::from(size);
+        self.frames += 1;
+        if self.riff == 0 {
+            self.first_frames += 1;
+        }
+        if self.frames.is_multiple_of(60) {
+            self.resize()?;
+        }
+        Ok(())
+    }
+
+    /// Writes the sizes and counts as they stand.
+    fn resize(&mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        let f = self.file.get_mut();
+        let mut put = |at: u64, v: u32| -> std::io::Result<()> {
+            f.seek(SeekFrom::Start(at))?;
+            f.write_all(&v.to_le_bytes())
+        };
+        put(self.riff + 4, (self.at - self.riff - 8) as u32)?;
+        put(self.movi + 4, (self.at - self.movi - 8) as u32)?;
+        put(AVIH_TOTAL, self.first_frames)?;
+        put(STRH_LENGTH, self.frames)?;
+        put(DMLH_TOTAL, self.frames)?;
+        f.seek(SeekFrom::Start(self.at))?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> std::io::Result<()> {
+        self.resize()?;
+        self.file.flush()
+    }
+}
+
+/// The dumps of a run: the video opened at its first frame (whose size it takes), the audio
+/// at once, both kept across the replays a queue plays, as Dolphin keeps one dump for its run.
+pub struct Dump {
+    config: Config,
+    video: Option<Video>,
+    wav: Option<Wav>,
+    pub frames: u64,
+    pub samples: u64,
+    failed: bool,
+}
+
+impl Dump {
+    pub fn new(config: Config) -> Result<Dump, String> {
+        let wav = match &config.audio {
+            Some(p) => Some(Wav::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
+            None => None,
+        };
+        if let Some(p) = &config.audio {
+            eprintln!("dumping audio to {}", p.display());
+        }
+        Ok(Dump {
+            config,
+            video: None,
+            wav,
+            frames: 0,
+            samples: 0,
+            failed: false,
+        })
+    }
+
+    pub fn wants_frames(&self) -> bool {
+        self.config.frames.is_some() && !self.failed
+    }
+
+    /// One tick's frame (RGBA rows from the top, `size`) and mix.
+    pub fn tick(
+        &mut self,
+        frame: Option<(&[u8], (u32, u32))>,
+        samples: &[[i16; 2]],
+    ) -> Result<(), String> {
+        if let Some(w) = &mut self.wav {
+            w.write(samples)
+                .map_err(|e| format!("the audio dump: {e}"))?;
+            self.samples += samples.len() as u64;
+        }
+        if let (Some(path), Some((rgba, size))) = (&self.config.frames, frame)
+            && !self.failed
+        {
+            if self.video.is_none() {
+                self.video = Some(Video::create(&self.config, path, size).inspect_err(|_| {
+                    self.failed = true;
+                })?);
+            }
+            let v = self.video.as_mut().expect("the video");
+            if v.size() != size {
+                return Err(format!(
+                    "the frames changed size from {:?} to {size:?}: the video keeps the first",
+                    v.size()
+                ));
+            }
+            v.frame(rgba)?;
+            self.frames += 1;
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        if let Some(w) = self.wav {
+            w.finish().map_err(|e| format!("the audio dump: {e}"))?;
+        }
+        if let Some(v) = self.video {
+            v.finish()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("melee-hd-dump-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_dumps_go_where_dolphin_writes_them() {
+        let user = Path::new("U");
+        let on = Ini::parse("[Movie]\nDumpFrames = True\n[DSP]\ndumpaudio=1\n");
+        let c = Config::from(&on, &Ini::default(), user, None, None);
+        assert_eq!(
+            c.frames,
+            Some(user.join("Dump").join("Frames").join("framedump0.avi"))
+        );
+        assert_eq!(
+            c.audio,
+            Some(user.join("Dump").join("Audio").join("dspdump.wav"))
+        );
+        assert_eq!((c.bitrate_kbps, c.scale), (2500, None));
+        let c = Config::from(&on, &Ini::default(), user, Some("out"), Some("game"));
+        assert_eq!(c.frames, Some(Path::new("out").join("game.avi")));
+        assert_eq!(c.audio, Some(Path::new("out").join("game.wav")));
+        let gfx = Ini::parse(
+            "[Settings]\nDumpFormat = mkv\nBitrateKbps = 16000\nEFBScale = 5\nDumpPath = x/y.mkv\n",
+        );
+        let c = Config::from(&on, &gfx, user, Some("out"), None);
+        assert_eq!(c.frames, Some(PathBuf::from("x/y.mkv")));
+        assert_eq!((c.format.as_str(), c.bitrate_kbps), ("mkv", 16000));
+        assert_eq!(c.scale, Some(3));
+        let off = Ini::parse("[Movie]\nDumpFrames = False\n[DSP]\nDumpAudio = 0\n");
+        assert!(!Config::from(&off, &gfx, user, None, None).any());
+        // slp2mp4 writes DumpFramesSlient (sic): only DumpFrames counts.
+        assert!(Config::from(&on, &gfx, user, None, None).any());
+    }
+
+    #[test]
+    fn efb_scales_round_up_to_whole_ones() {
+        let got: Vec<_> = (-1..=12).map(efb_scale).collect();
+        let none = None;
+        assert_eq!(
+            got,
+            [
+                none,
+                none,
+                none,
+                Some(1),
+                Some(2),
+                Some(2),
+                Some(3),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+                none
+            ]
+        );
+    }
+
+    #[test]
+    fn ffmpeg_gets_dolphins_codec() {
+        let c = Config {
+            frames: None,
+            audio: None,
+            format: "avi".into(),
+            codec: String::new(),
+            ffv1: false,
+            bitrate_kbps: 2500,
+            scale: None,
+        };
+        let a = ffmpeg_args(&c, (640, 480), Path::new("f.avi")).join(" ");
+        assert_eq!(
+            a,
+            "-hide_banner -loglevel error -y -f rawvideo -pixel_format rgba -video_size 640x480 -framerate 60000/1001 -i - -c:v mpeg4 -vtag XVID -b:v 2500k -g 12 -pix_fmt yuv420p -f avi f.avi"
+        );
+        let ffv1 = Config {
+            ffv1: true,
+            ..c.clone()
+        };
+        assert!(
+            ffmpeg_args(&ffv1, (2, 2), Path::new("f"))
+                .join(" ")
+                .contains("-c:v ffv1 -pix_fmt bgr0 -f avi")
+        );
+        let named = Config {
+            codec: "libx264".into(),
+            format: "mp4".into(),
+            ..c
+        };
+        assert!(
+            ffmpeg_args(&named, (2, 2), Path::new("f"))
+                .join(" ")
+                .contains("-c:v libx264 -b:v 2500k")
+        );
+    }
+
+    #[test]
+    fn a_wav_is_readable_as_it_grows() {
+        let d = scratch("wav");
+        let p = d.join("a.wav");
+        let mut w = Wav::create(&p).unwrap();
+        let samples: Vec<[i16; 2]> = (0..40_000).map(|i| [i as i16, -(i as i16)]).collect();
+        w.write(&samples[..33_000]).unwrap();
+        // A second's worth rewrote the sizes: what's there reads as a whole WAV.
+        let b = std::fs::read(&p).unwrap();
+        assert_eq!(&b[..4], b"RIFF");
+        let data = u32::from_le_bytes(b[40..44].try_into().unwrap());
+        assert_eq!(data, 33_000 * 4);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 36 + data);
+        w.write(&samples[33_000..]).unwrap();
+        assert_eq!(w.finish().unwrap(), 40_000);
+        let b = std::fs::read(&p).unwrap();
+        assert_eq!(b.len(), 44 + 160_000);
+        assert_eq!(&b[..44], &wav_header(160_000));
+        assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 32_000);
+        assert_eq!(&b[44 + 4..44 + 8], &[1, 0, 0xFF, 0xFF]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The AVI's chunks, walked: (fourcc, size, offset of the data) for every chunk at the
+    /// top level and in the lists named.
+    fn walk(b: &[u8], from: usize, to: usize, out: &mut Vec<(String, u32, usize)>) {
+        let mut at = from;
+        while at + 8 <= to {
+            let id = String::from_utf8_lossy(&b[at..at + 4]).into_owned();
+            let size = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap());
+            out.push((id.clone(), size, at + 8));
+            if id == "RIFF" || id == "LIST" {
+                walk(b, at + 12, at + 8 + size as usize, out);
+            }
+            at += 8 + size as usize + (size as usize & 1);
+        }
+    }
+
+    #[test]
+    fn an_uncompressed_avi_holds_every_frame() {
+        let d = scratch("avi");
+        let p = d.join("f.avi");
+        let (w, h) = (6u32, 2u32);
+        let mut a = Avi::create(&p, (w, h)).unwrap();
+        for i in 0..3u8 {
+            let rgba: Vec<u8> = (0..w * h).flat_map(|px| [i, px as u8, 200, 255]).collect();
+            a.frame(&rgba).unwrap();
+        }
+        a.finish().unwrap();
+        let b = std::fs::read(&p).unwrap();
+        let mut chunks = Vec::new();
+        walk(&b, 0, b.len(), &mut chunks);
+        let ids: Vec<&str> = chunks.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "RIFF", "LIST", "avih", "LIST", "strh", "strf", "LIST", "dmlh", "LIST", "00db",
+                "00db", "00db"
+            ]
+        );
+        assert_eq!(chunks[0].1 as usize, b.len() - 8);
+        let total =
+            |at: u64| u32::from_le_bytes(b[at as usize..at as usize + 4].try_into().unwrap());
+        assert_eq!(
+            (total(AVIH_TOTAL), total(STRH_LENGTH), total(DMLH_TOTAL)),
+            (3, 3, 3)
+        );
+        // Bottom-up BGR rows padded to four bytes: the last frame's first stored row is its
+        // bottom one.
+        let (_, size, at) = chunks[11];
+        assert_eq!(size, 20 * 2);
+        assert_eq!(&b[at..at + 6], &[200, 6, 2, 200, 7, 2]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

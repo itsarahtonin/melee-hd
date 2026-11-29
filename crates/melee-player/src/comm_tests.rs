@@ -1,0 +1,256 @@
+//! Slippi Dolphin's command line plays as the copied playback Dolphin 3.7.0 played the same comm
+//! files (docs/player.md, "Slippi Dolphin's command line"): `--cout`'s lines, in order, the
+//! same, each mode's, with start and end frames, a queue of the six benchmark replays, and a
+//! queue whose second replay prints from its first frame though it starts later (Slippi's
+//! defect, kept). The expected lines are the playback Dolphin's own (`-i play.json -b -e ISO
+//! --cout`, offline), folded into runs of frames. And the audio dump of a replay's stretch
+//! lasts as long as its frames. Skips without `SSBM_DISC`.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use crate::dolphin;
+use crate::dump::{self, Dump};
+use crate::predict_tests::disc;
+
+/// A writer the test reads back.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Lines {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn bench(name: &str) -> String {
+    melee_local_data::bench_replay(name).display().to_string()
+}
+
+/// What the playback Dolphin printed: a replay's lines, or a run of frames.
+enum Seg {
+    /// The replay, its start frame, its last frame and its end frame.
+    Replay(&'static str, i32, i32, i32),
+    Frames(i32, i32),
+    NoGame,
+}
+use Seg::{Frames, NoGame, Replay};
+
+const MAX: i32 = i32::MAX;
+
+fn expected(segs: &[Seg]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in segs {
+        match *s {
+            Replay(name, start, last, end) => {
+                out.push(format!("[FILE_PATH] {}", bench(name)));
+                out.push(format!("[PLAYBACK_START_FRAME] {start}"));
+                out.push(format!("[GAME_END_FRAME] {last}"));
+                out.push(format!("[PLAYBACK_END_FRAME] {end}"));
+            }
+            Frames(a, b) => out.extend((a..=b).map(|i| format!("[CURRENT_FRAME] {i}"))),
+            NoGame => out.push("[NO_GAME]".into()),
+        }
+    }
+    out
+}
+
+/// A comm file of its own for `json` (with `{name}` for each benchmark replay's path).
+fn comm_file(test: &str, json: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("melee-hd-comm-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut text = json.to_owned();
+    for n in [
+        "fox-fox-fd",
+        "fox-marth-bf",
+        "fox-marth-fd",
+        "fox-marth-ps",
+        "ganon-captain-fd",
+        "ics-peach-ps",
+    ] {
+        text = text.replace(&format!("{{{n}}}"), &bench(n).replace('\\', "\\\\"));
+    }
+    let p = dir.join(format!("{test}.json"));
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+/// Plays the comm file hidden with `--cout`: its lines.
+fn play(test: &str, json: &str, dump: Option<&mut Dump>) -> Option<Vec<String>> {
+    disc()?;
+    let path = comm_file(test, json);
+    let args = crate::parse_args_from(
+        ["-i", &path.display().to_string(), "--cout", "--hidden"]
+            .map(str::to_owned)
+            .into(),
+    )
+    .expect("the arguments");
+    let lines = Lines::default();
+    let out = lines.clone();
+    // On the game's stack, as the player runs it.
+    let played = std::thread::scope(|sc| {
+        std::thread::Builder::new()
+            .stack_size(crate::GAME_STACK)
+            .spawn_scoped(sc, || dolphin::play(&args, Box::new(out), dump, None))
+            .expect("the test's thread")
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    });
+    played.expect("the replays play");
+    let b = std::mem::take(&mut *lines.0.lock().unwrap());
+    Some(
+        String::from_utf8(b)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+fn check(test: &str, json: &str, segs: &[Seg]) {
+    let Some(got) = play(test, json, None) else {
+        return;
+    };
+    let want = expected(segs);
+    if got != want {
+        let at = got.iter().zip(&want).position(|(a, b)| a != b);
+        panic!(
+            "{test}: {} lines, the playback Dolphin's {}; first difference at {at:?}: {:?} against {:?}",
+            got.len(),
+            want.len(),
+            at.map(|i| &got[i]),
+            at.map(|i| &want[i])
+        );
+    }
+}
+
+#[test]
+fn a_replay_plays_as_the_playback_dolphin_plays_it() {
+    check(
+        "normal",
+        r#"{"mode":"normal","replay":"{fox-fox-fd}","commandId":"1"}"#,
+        &[Replay("fox-fox-fd", -123, 15451, MAX), Frames(-123, 15451)],
+    );
+}
+
+#[test]
+fn a_start_and_end_frame_print_from_one_to_the_frame_past_the_other() {
+    check(
+        "range",
+        r#"{"mode":"normal","replay":"{fox-marth-bf}","startFrame":300,"endFrame":900,"commandId":"2"}"#,
+        &[Replay("fox-marth-bf", 300, 14986, 900), Frames(300, 901)],
+    );
+}
+
+#[test]
+fn mirror_mode_prints_too() {
+    check(
+        "mirror",
+        r#"{"mode":"mirror","replay":"{fox-marth-fd}","commandId":"3","isRealTimeMode":false}"#,
+        &[
+            Replay("fox-marth-fd", -123, 15117, MAX),
+            Frames(-123, 15117),
+        ],
+    );
+}
+
+#[test]
+fn a_queue_plays_in_order_with_each_entrys_frames() {
+    check(
+        "queue-range",
+        r#"{"mode":"queue","commandId":"5","queue":[
+            {"path":"{fox-fox-fd}","startFrame":-50,"endFrame":200},
+            {"path":"{fox-fox-fd}","startFrame":1000},
+            {"path":"{ics-peach-ps}","endFrame":100}]}"#,
+        &[
+            Replay("fox-fox-fd", -50, 15451, 200),
+            Frames(-50, 201),
+            Replay("fox-fox-fd", 1000, 15451, MAX),
+            Frames(1000, 15451),
+            Replay("ics-peach-ps", -123, 13535, 100),
+            Frames(-123, 101),
+            NoGame,
+        ],
+    );
+}
+
+#[test]
+fn printing_carries_over_from_a_replay_played_to_its_end() {
+    check(
+        "carry",
+        r#"{"mode":"queue","commandId":"6","queue":[
+            {"path":"{ganon-captain-fd}"},{"path":"{ganon-captain-fd}","startFrame":11900}]}"#,
+        &[
+            Replay("ganon-captain-fd", -123, 11943, MAX),
+            Frames(-123, 11943),
+            Replay("ganon-captain-fd", 11900, 11943, MAX),
+            Frames(-123, 11943),
+            NoGame,
+        ],
+    );
+}
+
+#[test]
+fn a_queue_of_the_six_benchmark_replays_plays_without_restarting() {
+    let mut segs = Vec::new();
+    for (name, last) in [
+        ("fox-fox-fd", 15451),
+        ("fox-marth-bf", 14986),
+        ("fox-marth-fd", 15117),
+        ("fox-marth-ps", 13461),
+        ("ganon-captain-fd", 11943),
+        ("ics-peach-ps", 13535),
+    ] {
+        segs.push(Replay(name, -123, last, MAX));
+        segs.push(Frames(-123, last));
+    }
+    segs.push(NoGame);
+    check(
+        "queue",
+        r#"{"mode":"queue","commandId":"4","queue":[{"path":"{fox-fox-fd}"},{"path":"{fox-marth-bf}"},
+            {"path":"{fox-marth-fd}"},{"path":"{fox-marth-ps}"},{"path":"{ganon-captain-fd}"},
+            {"path":"{ics-peach-ps}"}]}"#,
+        &segs,
+    );
+}
+
+#[test]
+fn the_audio_dump_lasts_as_long_as_the_frames_played() {
+    let dir = std::env::temp_dir().join(format!("melee-hd-comm-dump-{}", std::process::id()));
+    let wav = dir.join("dspdump.wav");
+    let config = dump::Config {
+        frames: None,
+        audio: Some(wav.clone()),
+        format: "avi".into(),
+        codec: String::new(),
+        ffv1: false,
+        bitrate_kbps: 2500,
+        scale: None,
+    };
+    let mut d = Dump::new(config).expect("the dump");
+    let json = r#"{"replay":"{fox-marth-bf}","startFrame":300,"endFrame":900,"commandId":"d"}"#;
+    if play("dump", json, Some(&mut d)).is_none() {
+        return;
+    }
+    let samples = d.samples;
+    d.finish().unwrap();
+    // Frames 300 to 900 (not 901, which ends the replay), at the console's 59.94 a second.
+    let frames = 601.0;
+    let want =
+        frames * f64::from(dump::SAMPLE_RATE) * f64::from(dump::FPS.1) / f64::from(dump::FPS.0);
+    let tick = f64::from(dump::SAMPLE_RATE) / 59.94;
+    assert!(
+        (samples as f64 - want).abs() <= tick,
+        "{samples} samples, {want:.0} wanted"
+    );
+    let b = std::fs::read(&wav).unwrap();
+    assert_eq!(b.len() as u64, 44 + samples * 4);
+    // The dump isn't silence.
+    assert!(b[44..].iter().any(|&x| x != 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,1274 @@
+//! Slippi Dolphin's playback command line and comm file (docs/milestone-7.md, task 13): the
+//! file `-i comm.json` names, which tools that drive Slippi Dolphin's playback write
+//! (Slippi Launcher, slp2mp4 and its kind; Slippi's `COMM_SPEC.md`), read and followed as the
+//! playback Dolphin follows it, and the `--cout` lines it prints as it plays.
+//!
+//! **What is followed** is the playback Dolphin's own code (Ishiiruka's `SlippiReplayComm.cpp`
+//! and `EXI_DeviceSlippi.cpp`'s `prepareIsFileReady` and `prepareFrameData`), checked against
+//! the copied playback Dolphin 3.7.0 (`-i play.json -b -e ISO --cout`, docs/player.md's
+//! "Slippi Dolphin's command line"):
+//!
+//! - The file is read again whenever its modified time changes ([`Comm::load`]): `mode`
+//!   (`normal`, `mirror` or `queue`), `replay`, `startFrame` (-123 by default), `endFrame`
+//!   (`i32::MAX`), `commandId`, `outputOverlayFiles`, `isRealTimeMode`, `shouldResync`,
+//!   `rollbackDisplayMethod`, `gameStation`, and in queue mode `queue`, each entry's `path`,
+//!   `startFrame`, `endFrame`, `gameStartAt` and `gameStation`. A file that isn't JSON resets
+//!   the settings (a bare string is the replay's path); a field of the wrong type is refused the
+//!   same way, where the playback Dolphin's JSON library throws and it stops.
+//! - A replay is new ([`Comm::is_new_replay`]) when its path, the `commandId` or the queue's
+//!   front entry changed; a new one ends the replay playing at its next frame.
+//! - Each replay loaded prints `[FILE_PATH]`, `[LRAS]` when the game ended by LRAS or wasn't
+//!   ended, `[PLAYBACK_START_FRAME]`, `[GAME_END_FRAME]` (the last frame the file holds) and
+//!   `[PLAYBACK_END_FRAME]`; each frame the game reads from the start frame on prints
+//!   `[CURRENT_FRAME] N`, the frame after the end frame included, which ends the replay; a queue
+//!   left empty prints `[NO_GAME]` once.
+//! - The frames before the start frame are fast-forwarded: run, neither drawn nor heard. Mirror
+//!   mode fast-forwards to the newest frame the file holds when it starts, and with
+//!   `isRealTimeMode` whenever it falls more than 2 frames behind.
+//!
+//! **Slippi's defects kept** (docs/slippi-bugs.md): `--cout` prints in mirror mode too (the
+//! playback Dolphin decides whether to print before it has read the comm file, so its check for
+//! mirror mode never sees it), and whether the frames print carries over from one replay to the
+//! next (a replay that played to its end without an end frame leaves the next printing its
+//! frames from its first, whatever its start frame).
+//!
+//! **Not followed:** `shouldResync` and `rollbackDisplayMethod` (melee-hd's playback has no
+//! resync and no rollbacks to show); `isRealTimeMode`'s soft fast-forward plays frames at the
+//! speed they come instead of skipping one in 15. The playback Dolphin reads the file's modified
+//! time to the second; melee-hd reads it to the file system's precision, so two writes in one
+//! second both count.
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use melee_slippi::Replay;
+use melee_slippi::replay::{GAME_FIRST_FRAME, event};
+
+/// A JSON value, as the comm file holds them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<Json>),
+    /// The members in the file's order; a repeated name's last one counts (the JSON library's
+    /// map keeps the last).
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// Parses a whole JSON text (RFC 8259, no comments).
+    pub fn parse(text: &str) -> Result<Json, String> {
+        let mut p = Parser {
+            s: text.as_bytes(),
+            at: 0,
+        };
+        p.space();
+        let v = p.value(0)?;
+        p.space();
+        if p.at != p.s.len() {
+            return Err(format!("something after the JSON value at byte {}", p.at));
+        }
+        Ok(v)
+    }
+
+    /// A member of an object (its last, if it's repeated).
+    pub fn get(&self, name: &str) -> Option<&Json> {
+        match self {
+            Json::Object(m) => m.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Json::Null => "null",
+            Json::Bool(_) => "a boolean",
+            Json::Number(_) => "a number",
+            Json::String(_) => "a string",
+            Json::Array(_) => "an array",
+            Json::Object(_) => "an object",
+        }
+    }
+}
+
+/// How deep arrays and objects may nest.
+const MAX_DEPTH: usize = 64;
+
+struct Parser<'a> {
+    s: &'a [u8],
+    at: usize,
+}
+
+impl Parser<'_> {
+    fn space(&mut self) {
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.s.get(self.at) {
+            self.at += 1;
+        }
+    }
+
+    fn err<T>(&self, what: &str) -> Result<T, String> {
+        Err(format!("{what} at byte {}", self.at))
+    }
+
+    fn literal(&mut self, word: &str, v: Json) -> Result<Json, String> {
+        if self.s[self.at..].starts_with(word.as_bytes()) {
+            self.at += word.len();
+            Ok(v)
+        } else {
+            self.err("not JSON")
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return self.err("nested too deep");
+        }
+        match self.s.get(self.at) {
+            None => self.err("the text ends where a value should be"),
+            Some(b'{') => {
+                self.at += 1;
+                let mut members = Vec::new();
+                self.space();
+                if self.s.get(self.at) == Some(&b'}') {
+                    self.at += 1;
+                    return Ok(Json::Object(members));
+                }
+                loop {
+                    self.space();
+                    if self.s.get(self.at) != Some(&b'"') {
+                        return self.err("a member's name should be a string");
+                    }
+                    let name = self.string()?;
+                    self.space();
+                    if self.s.get(self.at) != Some(&b':') {
+                        return self.err("':' expected");
+                    }
+                    self.at += 1;
+                    self.space();
+                    let v = self.value(depth + 1)?;
+                    members.push((name, v));
+                    self.space();
+                    match self.s.get(self.at) {
+                        Some(b',') => self.at += 1,
+                        Some(b'}') => {
+                            self.at += 1;
+                            return Ok(Json::Object(members));
+                        }
+                        _ => return self.err("',' or '}' expected"),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.space();
+                if self.s.get(self.at) == Some(&b']') {
+                    self.at += 1;
+                    return Ok(Json::Array(items));
+                }
+                loop {
+                    self.space();
+                    items.push(self.value(depth + 1)?);
+                    self.space();
+                    match self.s.get(self.at) {
+                        Some(b',') => self.at += 1,
+                        Some(b']') => {
+                            self.at += 1;
+                            return Ok(Json::Array(items));
+                        }
+                        _ => return self.err("',' or ']' expected"),
+                    }
+                }
+            }
+            Some(b'"') => self.string().map(Json::String),
+            Some(b't') => self.literal("true", Json::Bool(true)),
+            Some(b'f') => self.literal("false", Json::Bool(false)),
+            Some(b'n') => self.literal("null", Json::Null),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(_) => self.err("not JSON"),
+        }
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        let digits = |p: &mut Parser| {
+            let from = p.at;
+            while let Some(b'0'..=b'9') = p.s.get(p.at) {
+                p.at += 1;
+            }
+            p.at - from
+        };
+        if self.s.get(self.at) == Some(&b'-') {
+            self.at += 1;
+        }
+        let int_start = self.at;
+        let n = digits(self);
+        if n == 0 || (n > 1 && self.s[int_start] == b'0') {
+            return self.err("a malformed number");
+        }
+        if self.s.get(self.at) == Some(&b'.') {
+            self.at += 1;
+            if digits(self) == 0 {
+                return self.err("a malformed number");
+            }
+        }
+        if let Some(b'e' | b'E') = self.s.get(self.at) {
+            self.at += 1;
+            if let Some(b'+' | b'-') = self.s.get(self.at) {
+                self.at += 1;
+            }
+            if digits(self) == 0 {
+                return self.err("a malformed number");
+            }
+        }
+        let text = std::str::from_utf8(&self.s[start..self.at]).expect("ASCII");
+        text.parse()
+            .map(Json::Number)
+            .or_else(|_| self.err("a malformed number"))
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let h = self
+            .s
+            .get(self.at..self.at + 4)
+            .ok_or("a short \\u escape")?;
+        let h = std::str::from_utf8(h).map_err(|_| "a malformed \\u escape")?;
+        let v = u32::from_str_radix(h, 16).map_err(|_| "a malformed \\u escape")?;
+        self.at += 4;
+        Ok(v)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.at += 1;
+        let mut out = Vec::new();
+        loop {
+            let Some(&b) = self.s.get(self.at) else {
+                return self.err("a string that doesn't end");
+            };
+            self.at += 1;
+            match b {
+                b'"' => break,
+                b'\\' => {
+                    let Some(&e) = self.s.get(self.at) else {
+                        return self.err("a string that doesn't end");
+                    };
+                    self.at += 1;
+                    let c = match e {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let hi = self.hex4()?;
+                            let code = if (0xD800..0xDC00).contains(&hi) {
+                                if !self.s[self.at..].starts_with(b"\\u") {
+                                    return self.err("a lone surrogate");
+                                }
+                                self.at += 2;
+                                let lo = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return self.err("a lone surrogate");
+                                }
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else {
+                                hi
+                            };
+                            match char::from_u32(code) {
+                                Some(c) => c,
+                                None => return self.err("a lone surrogate"),
+                            }
+                        }
+                        _ => return self.err("a malformed escape"),
+                    };
+                    let mut buf = [0; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+                0..0x20 => return self.err("a control character in a string"),
+                _ => out.push(b),
+            }
+        }
+        String::from_utf8(out).or_else(|_| self.err("a string that isn't UTF-8"))
+    }
+}
+
+/// One replay to watch: the comm file's own (normal and mirror modes) or a queue's entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Watch {
+    pub path: String,
+    pub start_frame: i32,
+    pub end_frame: i32,
+    pub game_start_at: String,
+    pub game_station: String,
+    /// Its place in the queue as the file listed it.
+    pub index: usize,
+}
+
+impl Default for Watch {
+    fn default() -> Watch {
+        Watch {
+            path: String::new(),
+            start_frame: GAME_FIRST_FRAME,
+            end_frame: i32::MAX,
+            game_start_at: String::new(),
+            game_station: String::new(),
+            index: 0,
+        }
+    }
+}
+
+/// What the comm file says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub mode: String,
+    pub replay: String,
+    pub start_frame: i32,
+    pub end_frame: i32,
+    pub command_id: String,
+    pub output_overlay_files: bool,
+    pub real_time: bool,
+    pub should_resync: bool,
+    pub rollback_display: String,
+    pub game_station: String,
+    pub queue: VecDeque<Watch>,
+}
+
+impl Default for Settings {
+    /// As the playback Dolphin starts, before it reads the file: every string empty (so the
+    /// mode isn't "mirror" yet), the frames the whole game.
+    fn default() -> Settings {
+        Settings {
+            mode: String::new(),
+            replay: String::new(),
+            start_frame: GAME_FIRST_FRAME,
+            end_frame: i32::MAX,
+            command_id: String::new(),
+            output_overlay_files: false,
+            real_time: false,
+            should_resync: false,
+            rollback_display: String::new(),
+            game_station: String::new(),
+            queue: VecDeque::new(),
+        }
+    }
+}
+
+/// A member's value as the JSON library's `value(name, default)` gives it: the default when
+/// it's missing, an error when it's of another type (a number truncated to an integer, and a
+/// boolean read as a number, as the library converts them).
+fn int(o: &Json, name: &str, default: i32) -> Result<i32, String> {
+    match o.get(name) {
+        None => Ok(default),
+        // `as` saturates where C++'s conversion is undefined: frames are far from either end.
+        Some(Json::Number(n)) => Ok(*n as i32),
+        Some(Json::Bool(b)) => Ok(i32::from(*b)),
+        Some(v) => Err(format!("{name} is {}, not a number", v.kind())),
+    }
+}
+
+fn boolean(o: &Json, name: &str, default: bool) -> Result<bool, String> {
+    match o.get(name) {
+        None => Ok(default),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(v) => Err(format!("{name} is {}, not a boolean", v.kind())),
+    }
+}
+
+fn string(o: &Json, name: &str, default: &str) -> Result<String, String> {
+    match o.get(name) {
+        None => Ok(default.to_owned()),
+        Some(Json::String(s)) => Ok(s.clone()),
+        Some(v) => Err(format!("{name} is {}, not a string", v.kind())),
+    }
+}
+
+impl Settings {
+    /// The settings a file that can't be read leaves (`loadFile`'s reset): the queue as it was.
+    fn reset(&mut self) {
+        self.mode = "normal".into();
+        self.replay.clear();
+        self.start_frame = GAME_FIRST_FRAME;
+        self.end_frame = i32::MAX;
+        self.command_id.clear();
+        self.output_overlay_files = false;
+        self.real_time = false;
+        self.should_resync = true;
+        self.rollback_display = "off".into();
+        self.game_station.clear();
+    }
+
+    /// Reads the file's text over these settings, as `loadFile` does: whether the text was
+    /// read (else the settings are reset, and the file is read again next time even unchanged),
+    /// and whether a queue was read (`queueWasEmpty` then false).
+    fn read(&mut self, text: &str) -> (Result<(), String>, bool) {
+        let json = match Json::parse(text) {
+            Ok(j @ Json::Object(_)) => j,
+            Ok(Json::String(path)) => {
+                self.reset();
+                self.replay = path;
+                return (Ok(()), false);
+            }
+            Ok(other) => {
+                self.reset();
+                return (
+                    Err(format!("the file is {}, not an object", other.kind())),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.reset();
+                return (Err(e), false);
+            }
+        };
+        match self.read_object(&json) {
+            Ok(queued) => (Ok(()), queued),
+            Err(e) => {
+                self.reset();
+                (Err(e), false)
+            }
+        }
+    }
+
+    fn read_object(&mut self, o: &Json) -> Result<bool, String> {
+        let mut s = Settings {
+            mode: string(o, "mode", "normal")?,
+            replay: string(o, "replay", "")?,
+            start_frame: int(o, "startFrame", GAME_FIRST_FRAME)?,
+            end_frame: int(o, "endFrame", i32::MAX)?,
+            command_id: string(o, "commandId", "")?,
+            output_overlay_files: boolean(o, "outputOverlayFiles", false)?,
+            real_time: boolean(o, "isRealTimeMode", false)?,
+            should_resync: boolean(o, "shouldResync", true)?,
+            rollback_display: string(o, "rollbackDisplayMethod", "off")?,
+            game_station: string(o, "gameStation", "")?,
+            // The queue as it was unless a new one is read whole.
+            queue: self.queue.clone(),
+        };
+        let mut queued = false;
+        if s.mode == "queue"
+            && let Some(Json::Array(entries)) = o.get("queue")
+        {
+            let mut queue = VecDeque::new();
+            for (index, e) in entries.iter().enumerate() {
+                if !matches!(e, Json::Object(_)) {
+                    return Err(format!("the queue's entry {index} is {}", e.kind()));
+                }
+                queue.push_back(Watch {
+                    path: string(e, "path", "")?,
+                    start_frame: int(e, "startFrame", GAME_FIRST_FRAME)?,
+                    end_frame: int(e, "endFrame", i32::MAX)?,
+                    game_start_at: string(e, "gameStartAt", "")?,
+                    game_station: string(e, "gameStation", "")?,
+                    index,
+                });
+            }
+            s.queue = queue;
+            queued = true;
+        }
+        *self = s;
+        Ok(queued)
+    }
+
+    fn queue_mode(&self) -> bool {
+        self.mode == "queue"
+    }
+
+    pub fn mirror(&self) -> bool {
+        self.mode == "mirror"
+    }
+}
+
+/// The comm file as the playback Dolphin follows it (`SlippiReplayComm`).
+pub struct Comm {
+    path: PathBuf,
+    /// When the file was last read (none: read it at the next look).
+    read_at: Option<SystemTime>,
+    pub settings: Settings,
+    previous_replay: String,
+    previous_command: String,
+    previous_index: Option<usize>,
+    queue_was_empty: bool,
+    /// The replay playing.
+    pub current: Watch,
+    /// The last reason the file couldn't be read, said once.
+    said: Option<String>,
+}
+
+impl Comm {
+    pub fn new(path: impl Into<PathBuf>) -> Comm {
+        Comm {
+            path: path.into(),
+            read_at: None,
+            settings: Settings::default(),
+            previous_replay: String::new(),
+            previous_command: String::new(),
+            previous_index: None,
+            queue_was_empty: true,
+            current: Watch::default(),
+            said: None,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads the file again if its modified time changed (`loadFile`). A file missing or that
+    /// can't be read is read again at every look.
+    pub fn load(&mut self) {
+        let modified = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
+        if modified.is_some() && modified == self.read_at {
+            return;
+        }
+        self.read_at = modified;
+        let text = std::fs::read(&self.path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let (r, queued) = self.settings.read(&text);
+        if queued {
+            self.queue_was_empty = false;
+        }
+        match r {
+            Ok(()) => self.said = None,
+            Err(e) => {
+                // A bare string is read; anything else unreadable is read again next time (the
+                // file may be being written).
+                self.read_at = None;
+                if self.said.as_ref() != Some(&e) {
+                    eprintln!("the comm file {} can't be read: {e}", self.path.display());
+                    self.said = Some(e);
+                }
+            }
+        }
+    }
+
+    /// The replay the file names now: its own, or the queue's front in queue mode.
+    fn replay_path(&self) -> &str {
+        if self.settings.queue_mode() {
+            self.settings.queue.front().map_or("", |w| &w.path)
+        } else {
+            &self.settings.replay
+        }
+    }
+
+    /// Whether the file names a replay other than the one last loaded (`isNewReplay`): another
+    /// path, another command id or another queue entry.
+    pub fn is_new_replay(&mut self) -> bool {
+        self.load();
+        let path = self.replay_path();
+        let changed = path != self.previous_replay
+            || self.settings.command_id != self.previous_command
+            || (self.settings.queue_mode()
+                && (self.settings.queue.front())
+                    .is_some_and(|w| Some(w.index) != self.previous_index));
+        !path.is_empty() && changed
+    }
+
+    /// Moves the queue on (`nextReplay`); a queue left empty says `[NO_GAME]` once.
+    pub fn next_replay(&mut self, out: &mut dyn Write) {
+        if self.settings.queue.pop_front().is_none() {
+            if !self.queue_was_empty {
+                line(out, "[NO_GAME]");
+            }
+            self.queue_was_empty = true;
+        }
+    }
+
+    /// Loads the replay the file names (`loadGame`): none when it can't be read yet (it's read
+    /// again at the next look). Once loaded it's no longer new.
+    pub fn load_game(&mut self) -> Option<Replay> {
+        let path = self.replay_path().to_owned();
+        let replay = read_replay(Path::new(&path)).ok()?;
+        self.previous_replay = path.clone();
+        self.previous_command = self.settings.command_id.clone();
+        if self.settings.queue_mode()
+            && let Some(w) = self.settings.queue.front()
+        {
+            self.previous_index = Some(w.index);
+        }
+        let watch = match self.settings.queue.front() {
+            Some(w) if self.settings.queue_mode() => w.clone(),
+            _ => Watch {
+                path,
+                start_frame: self.settings.start_frame,
+                end_frame: self.settings.end_frame,
+                ..Watch::default()
+            },
+        };
+        if self.settings.output_overlay_files {
+            // Beside the program, in a `Slippi` folder that must exist already, as the playback
+            // Dolphin writes them.
+            if let Some(dir) = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|d| d.join("Slippi")))
+            {
+                let _ = std::fs::write(dir.join("out-station.txt"), &watch.game_station);
+                let _ = std::fs::write(dir.join("out-time.txt"), &watch.game_start_at);
+            }
+        }
+        self.current = watch;
+        Some(replay)
+    }
+}
+
+/// A replay file, `.slp` or `.slpz`.
+pub fn read_replay(path: &Path) -> Result<Replay, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Replay::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The last frame the replay holds, as the playback Dolphin counts it (`GetLatestIndex`): the
+/// frame of the last frame start or pre-frame update read.
+pub fn latest_index(r: &Replay) -> i32 {
+    (r.events.iter().rev())
+        .find(|e| matches!(e.command, event::FRAME_START | event::PRE_FRAME))
+        .and_then(|e| e.payload.get(..4))
+        .map_or(0, |b| i32::from_be_bytes(b.try_into().expect("four bytes")))
+}
+
+/// How the game ended (`GetGameEndMethod`): the game end's first byte, 0 without one.
+pub fn game_end_method(r: &Replay) -> u8 {
+    (r.events.iter().rev())
+        .find(|e| e.command == event::GAME_END)
+        .and_then(|e| e.payload.first().copied())
+        .unwrap_or(0)
+}
+
+/// A line of `--cout`, flushed at once as `std::endl` flushes.
+fn line(out: &mut dyn Write, text: &str) {
+    let _ = writeln!(out, "{text}");
+    let _ = out.flush();
+}
+
+/// Where `--cout`'s lines go: the standard output.
+pub fn stdout() -> Box<dyn Write + Send> {
+    Box::new(std::io::stdout())
+}
+
+/// The playback Dolphin's part of a replay's play: the comm file, the `--cout` lines and the
+/// fast-forwarding (`CEXISlippi`'s playback and `SlippiPlaybackStatus`).
+pub struct Player {
+    pub comm: Comm,
+    /// `--cout` (`shouldOutput`, decided before the file is read: in mirror mode too).
+    cout: bool,
+    /// The frames print: from the first at or past the start frame (`outputCurrentFrame`,
+    /// which carries over from one replay to the next).
+    printing: bool,
+    out: Box<dyn Write + Send>,
+    hard_ffw: bool,
+    /// The newest frame the replay holds, as last looked at.
+    pub latest: i32,
+}
+
+/// A replay the comm file named, loaded.
+pub struct Loaded {
+    pub replay: Replay,
+    pub watch: Watch,
+}
+
+impl Player {
+    pub fn new(comm: impl Into<PathBuf>, cout: bool, out: Box<dyn Write + Send>) -> Player {
+        Player {
+            comm: Comm::new(comm),
+            cout,
+            printing: false,
+            out,
+            hard_ffw: false,
+            latest: GAME_FIRST_FRAME,
+        }
+    }
+
+    /// The playback scene's look for a replay (`prepareIsFileReady`): the next replay the comm
+    /// file names, loaded, its lines printed; else the queue moves on.
+    pub fn poll(&mut self) -> Option<Loaded> {
+        if !self.comm.is_new_replay() {
+            self.comm.next_replay(&mut *self.out);
+            return None;
+        }
+        let replay = self.comm.load_game()?;
+        let watch = self.comm.current.clone();
+        self.latest = latest_index(&replay);
+        if self.cout {
+            line(&mut *self.out, &format!("[FILE_PATH] {}", watch.path));
+            if matches!(game_end_method(&replay), 0 | 7) {
+                line(&mut *self.out, "[LRAS]");
+            }
+            line(
+                &mut *self.out,
+                &format!("[PLAYBACK_START_FRAME] {}", watch.start_frame),
+            );
+            line(&mut *self.out, &format!("[GAME_END_FRAME] {}", self.latest));
+            line(
+                &mut *self.out,
+                &format!("[PLAYBACK_END_FRAME] {}", watch.end_frame),
+            );
+        }
+        // `resetPlayback`, then the game's start (`prepareGameInfo`): mirror mode starts
+        // fast-forwarding.
+        if !self.hard_ffw {
+            self.hard_ffw = self.comm.settings.mirror();
+        }
+        Some(Loaded { replay, watch })
+    }
+
+    /// Whether the answer to a read of frame `index` ends the replay: it's past the end frame,
+    /// or the comm file names a new replay.
+    pub fn ends_at(&mut self, index: i32) -> bool {
+        index > self.comm.current.end_frame || self.comm.is_new_replay()
+    }
+
+    /// The game read frame `index` (`prepareFrameData`), the replay holding frames up to
+    /// `latest`: its line printed, and whether the frame is fast-forwarded (run, not drawn nor
+    /// heard).
+    pub fn read(&mut self, index: i32, latest: i32) -> bool {
+        let w = &self.comm.current;
+        if self.cout && !self.printing && index >= w.start_frame {
+            self.printing = true;
+        }
+        if self.cout && self.printing {
+            line(&mut *self.out, &format!("[CURRENT_FRAME] {index}"));
+            if index >= w.end_frame {
+                self.printing = false;
+            }
+        }
+        if index > w.end_frame {
+            return false;
+        }
+        self.latest = latest;
+        if w.start_frame > GAME_FIRST_FRAME {
+            if index < w.start_frame {
+                self.hard_ffw = true;
+            } else if index == w.start_frame {
+                self.hard_ffw = false;
+            }
+        }
+        let s = &self.comm.settings;
+        // Real time mode's soft fast-forward (more than 2 behind) only speeds frames up, which
+        // the hidden window does anyway; more than 25 behind it skips them.
+        if latest - index > 2 && s.mirror() && s.real_time && !self.hard_ffw {
+            self.hard_ffw = latest - index > 25;
+        }
+        if latest == index {
+            self.hard_ffw = false;
+        }
+        self.hard_ffw
+    }
+
+    /// The file's reading again until it holds frame `index` complete or its game ended, as the
+    /// game waits on a replay still being recorded (`FRAME_RESP_WAIT`). `give_up` says when to
+    /// stop waiting: then the replay is played as it stands (it ends at its last frame).
+    pub fn wait_for(
+        &mut self,
+        replay: &mut Replay,
+        index: i32,
+        mut give_up: impl FnMut(&Replay) -> bool,
+    ) {
+        let path = PathBuf::from(&self.comm.current.path);
+        let mut size = None;
+        while !holds(replay, index) {
+            let now = std::fs::metadata(&path).map(|m| m.len()).ok();
+            if now != size {
+                size = now;
+                if let Ok(r) = read_replay(&path) {
+                    *replay = r;
+                    self.latest = latest_index(replay);
+                    continue;
+                }
+            }
+            if give_up(replay) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
+/// How long a replay that stops growing is waited for before it's played as it stands: a
+/// mirrored game paused this long ends.
+pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One tick of a replay's match the comm file named: the game waited for (a replay still being
+/// recorded), its reads answered from the replay but past the end frame or once the file names
+/// a new replay, and the frame it read with whether it's fast-forwarded.
+pub fn step(
+    m: &mut melee_sim::game::vs_match::Match,
+    replay: &mut Replay,
+    player: &mut Player,
+) -> (melee_sim::game::vs_match::Frame, Option<(i32, bool)>) {
+    use melee_sim::game::playback::Playback;
+    let next = Playback::next_index(&m.game);
+    if !holds(replay, next) {
+        let mut since = (std::time::Instant::now(), latest_index(replay));
+        player.wait_for(replay, next, |replay| {
+            let latest = latest_index(replay);
+            if latest != since.1 {
+                since = (std::time::Instant::now(), latest);
+            }
+            since.0.elapsed() > PATIENCE
+        });
+    }
+    let before = (m.game.playback.as_ref()).map(|p| (p.frame_index, p.frame.clone()));
+    let f = m.step_replay(&mut Feed { replay, player });
+    let after = (m.game.playback.as_ref()).map(|p| (p.frame_index, p.frame.clone()));
+    // A tick that counts the next frame reads it, unless the match was decided as it counted
+    // (`vs_match_over` at the count, which leaves the match decided and the last answer kept).
+    // A read whose answer equals the last one, in the tick that decides the match, is the one
+    // case this takes for no read: none of the checked replays has it.
+    let decided = m.game.vs.state.match_result != melee_sim::game::gm::vs::OUTCOME_NONE;
+    let read = match (before, after) {
+        (Some((bi, bf)), Some((ai, af))) if ai != bi && (af != bf || !decided) => Some(ai),
+        _ => None,
+    };
+    (f, read.map(|i| (i, player.read(i, player.latest))))
+}
+
+/// The command line with Dolphin's `--name=value` long options split in two, as its parser
+/// takes them.
+pub fn split_long_values(args: Vec<String>) -> Vec<String> {
+    const WITH_VALUES: [&str; 6] = [
+        "--exec",
+        "--slippi-input",
+        "--user",
+        "--output-directory",
+        "--output-filename-base",
+        "--video_backend",
+    ];
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        match a.split_once('=') {
+            Some((name, value)) if WITH_VALUES.contains(&name) => {
+                out.push(name.to_owned());
+                out.push(value.to_owned());
+            }
+            _ => out.push(a),
+        }
+    }
+    out
+}
+
+/// Whether the replay answers a read of frame `index` without waiting: it holds the frame
+/// complete, or its game ended (reads past it end the replay).
+pub fn holds(r: &Replay, index: i32) -> bool {
+    r.game_ended || r.frames.get(&index).is_some_and(|f| f.complete)
+}
+
+/// The device's answers for a replay played from the comm file: the replay's, but the end past
+/// the end frame or when the file names a new replay.
+pub struct Feed<'a> {
+    pub replay: &'a Replay,
+    pub player: &'a mut Player,
+}
+
+impl melee_sim::game::playback::Source for Feed<'_> {
+    fn frame(&mut self, index: i32) -> melee_sim::game::playback::Frame {
+        // A replay waited for that stopped growing ends where it stands.
+        if self.player.ends_at(index) || !holds(self.replay, index) {
+            return melee_sim::game::playback::Frame::terminate();
+        }
+        melee_slippi::Device(self.replay).frame(index)
+    }
+
+    fn has_player(&mut self, index: i32, port: u8) -> bool {
+        melee_slippi::Device(self.replay).has_player(index, port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A writer the test reads back.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Lines {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Lines {
+        fn take(&self) -> Vec<String> {
+            let b = std::mem::take(&mut *self.0.lock().unwrap());
+            String::from_utf8(b)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn settings(text: &str) -> (Settings, Result<(), String>, bool) {
+        let mut s = Settings::default();
+        let (r, q) = s.read(text);
+        (s, r, q)
+    }
+
+    #[test]
+    fn json_parses_what_the_comm_files_hold() {
+        let j = Json::parse(
+            r#" {"a": [1, -2.5e2, true, false, null], "b": "x\"\\\/\b\f\n\r\t\u00e9\ud83d\ude00", "c": {}, "d": []} "#,
+        )
+        .unwrap();
+        assert_eq!(
+            j.get("a"),
+            Some(&Json::Array(vec![
+                Json::Number(1.0),
+                Json::Number(-250.0),
+                Json::Bool(true),
+                Json::Bool(false),
+                Json::Null
+            ]))
+        );
+        assert_eq!(
+            j.get("b"),
+            Some(&Json::String(
+                "x\"\\/\u{8}\u{c}\n\r\t\u{e9}\u{1F600}".into()
+            ))
+        );
+        assert_eq!(j.get("c"), Some(&Json::Object(vec![])));
+        // A repeated name's last value counts.
+        assert_eq!(
+            Json::parse(r#"{"a":1,"a":2}"#).unwrap().get("a"),
+            Some(&Json::Number(2.0))
+        );
+        for bad in [
+            "",
+            "{",
+            "{\"a\"}",
+            "[1,]",
+            "{\"a\":1,}",
+            "01",
+            "1.",
+            "-",
+            "\"\\x\"",
+            "\"a",
+            "tru",
+            "{} {}",
+            "\"\\ud800\"",
+            "\"\u{1}\"",
+            "// c\n{}",
+        ] {
+            assert!(Json::parse(bad).is_err(), "{bad:?} parsed");
+        }
+        assert!(Json::parse(&"[".repeat(100)).is_err());
+    }
+
+    #[test]
+    fn the_settings_default_as_the_playback_dolphin_reads_them() {
+        let (s, r, q) = settings(r#"{"replay": "C:\\a.slp"}"#);
+        assert_eq!(r, Ok(()));
+        assert!(!q);
+        assert_eq!(s.mode, "normal");
+        assert_eq!(s.replay, "C:\\a.slp");
+        assert_eq!((s.start_frame, s.end_frame), (-123, i32::MAX));
+        assert_eq!(s.command_id, "");
+        assert!(!s.output_overlay_files && !s.real_time && s.should_resync);
+        assert_eq!(s.rollback_display, "off");
+    }
+
+    #[test]
+    fn every_field_is_read() {
+        let (s, r, q) = settings(
+            r#"{"mode":"mirror","replay":"r.slp","startFrame":300,"endFrame":900.7,
+                "commandId":"abc","outputOverlayFiles":true,"isRealTimeMode":true,
+                "shouldResync":false,"rollbackDisplayMethod":"visible","gameStation":"S1"}"#,
+        );
+        assert_eq!(r, Ok(()));
+        assert!(!q);
+        assert!(s.mirror());
+        assert_eq!((s.start_frame, s.end_frame), (300, 900));
+        assert_eq!(s.command_id, "abc");
+        assert!(s.output_overlay_files && s.real_time && !s.should_resync);
+        assert_eq!(s.rollback_display, "visible");
+        assert_eq!(s.game_station, "S1");
+        // A boolean reads as a number, as the JSON library converts it.
+        assert_eq!(settings(r#"{"startFrame":true}"#).0.start_frame, 1);
+    }
+
+    #[test]
+    fn a_queue_is_read_in_queue_mode_only() {
+        let text = r#"{"mode":"queue","queue":[{"path":"a.slp","startFrame":5,"endFrame":9,
+            "gameStartAt":"t","gameStation":"g"},{"path":"b.slp"}]}"#;
+        let (s, r, q) = settings(text);
+        assert_eq!(r, Ok(()));
+        assert!(q);
+        assert_eq!(s.queue.len(), 2);
+        assert_eq!(
+            s.queue[0],
+            Watch {
+                path: "a.slp".into(),
+                start_frame: 5,
+                end_frame: 9,
+                game_start_at: "t".into(),
+                game_station: "g".into(),
+                index: 0
+            }
+        );
+        assert_eq!((s.queue[1].start_frame, s.queue[1].index), (-123, 1));
+        let (s, _, q) = settings(&text.replace("\"queue\",", "\"normal\","));
+        assert!(!q);
+        assert!(s.queue.is_empty());
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_resets_the_settings_but_not_the_queue() {
+        let mut s = Settings::default();
+        let _ = s.read(r#"{"mode":"queue","commandId":"7","queue":[{"path":"a.slp"}]}"#);
+        for bad in [
+            "not json",
+            "[1]",
+            r#"{"startFrame":"300"}"#,
+            r#"{"replay":5}"#,
+            r#"{"isRealTimeMode":1}"#,
+            r#"{"mode":"queue","queue":[1]}"#,
+            r#"{"mode":"queue","queue":[{"path":true}]}"#,
+        ] {
+            let mut t = s.clone();
+            let (r, q) = t.read(bad);
+            assert!(r.is_err(), "{bad} read");
+            assert!(!q);
+            assert_eq!(t.mode, "normal");
+            assert_eq!(t.command_id, "");
+            assert!(t.should_resync);
+            assert_eq!(t.queue.len(), 1, "{bad}");
+        }
+        // A bare string is the replay's path.
+        let (r, _) = s.read(r#""C:\\b.slp""#);
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            (s.mode.as_str(), s.replay.as_str()),
+            ("normal", "C:\\b.slp")
+        );
+    }
+
+    /// A comm file in a test folder of its own, written with a modified time that moves on.
+    struct File {
+        dir: PathBuf,
+        n: u64,
+    }
+
+    impl File {
+        fn new(name: &str) -> File {
+            let dir =
+                std::env::temp_dir().join(format!("melee-hd-comm-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            File { dir, n: 0 }
+        }
+        fn comm(&self) -> PathBuf {
+            self.dir.join("comm.json")
+        }
+        fn write(&mut self, text: &str) {
+            let p = self.comm();
+            std::fs::write(&p, text).unwrap();
+            self.n += 1;
+            let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + self.n);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        /// A replay file: a benchmark replay's copy.
+        fn replay(&self, name: &str) -> String {
+            let p = self.dir.join(name);
+            std::fs::copy(bench("fox-fox-fd"), &p).unwrap();
+            p.display().to_string()
+        }
+    }
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn bench(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench")
+            .join(format!("{name}.slp"))
+    }
+
+    fn json_str(s: &str) -> String {
+        s.replace('\\', "\\\\")
+    }
+
+    #[test]
+    fn a_replay_is_new_when_its_path_command_or_queue_entry_changes() {
+        let mut f = File::new("new");
+        let a = json_str(&f.replay("a.slp"));
+        let b = json_str(&f.replay("b.slp"));
+        let mut c = Comm::new(f.comm());
+        // No file, no replay.
+        assert!(!c.is_new_replay());
+        f.write(&format!(r#"{{"replay":"{a}","commandId":"1"}}"#));
+        assert!(c.is_new_replay());
+        assert!(c.load_game().is_some());
+        assert!(!c.is_new_replay());
+        // The same file again with the same command isn't new; another command is.
+        f.write(&format!(r#"{{"replay":"{a}","commandId":"1"}}"#));
+        assert!(!c.is_new_replay());
+        f.write(&format!(r#"{{"replay":"{a}","commandId":"2"}}"#));
+        assert!(c.is_new_replay());
+        c.load_game();
+        f.write(&format!(r#"{{"replay":"{b}","commandId":"2"}}"#));
+        assert!(c.is_new_replay());
+        c.load_game();
+        // A queue of the same replay twice: each entry is new in turn.
+        f.write(&format!(
+            r#"{{"mode":"queue","commandId":"2","queue":[{{"path":"{b}"}},{{"path":"{b}","endFrame":10}}]}}"#
+        ));
+        assert!(c.is_new_replay());
+        c.load_game();
+        assert_eq!(c.current.end_frame, i32::MAX);
+        assert!(!c.is_new_replay());
+        let mut out = Vec::new();
+        c.next_replay(&mut out);
+        assert!(c.is_new_replay());
+        c.load_game();
+        assert_eq!((c.current.index, c.current.end_frame), (1, 10));
+        c.next_replay(&mut out);
+        assert!(out.is_empty());
+        assert!(!c.is_new_replay());
+        // The queue left empty says so once.
+        c.next_replay(&mut out);
+        c.next_replay(&mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "[NO_GAME]\n");
+    }
+
+    #[test]
+    fn a_replay_that_cant_be_read_stays_new() {
+        let mut f = File::new("unread");
+        let missing = json_str(&f.dir.join("later.slp").display().to_string());
+        f.write(&format!(r#"{{"replay":"{missing}"}}"#));
+        let mut c = Comm::new(f.comm());
+        assert!(c.is_new_replay());
+        assert!(c.load_game().is_none());
+        assert!(c.is_new_replay());
+        f.replay("later.slp");
+        assert!(c.load_game().is_some());
+        assert!(!c.is_new_replay());
+    }
+
+    /// The lines a replay's reads print, from its load to its end.
+    fn play(p: &mut Player, out: &Lines, frames: std::ops::RangeInclusive<i32>) -> Vec<String> {
+        let loaded = p.poll().expect("a replay");
+        let latest = latest_index(&loaded.replay);
+        for i in frames {
+            p.read(i, latest);
+            if p.ends_at(i) {
+                break;
+            }
+        }
+        out.take()
+    }
+
+    #[test]
+    fn the_lines_follow_the_playback_dolphins() {
+        let mut f = File::new("lines");
+        let a = f.replay("a.slp");
+        let out = Lines::default();
+        let mut p = Player::new(f.comm(), true, Box::new(out.clone()));
+        f.write(&format!(
+            r#"{{"replay":"{}","startFrame":300,"endFrame":303,"commandId":"x"}}"#,
+            json_str(&a)
+        ));
+        let lines = play(&mut p, &out, -123..=15451);
+        assert_eq!(
+            lines,
+            [
+                format!("[FILE_PATH] {a}"),
+                "[PLAYBACK_START_FRAME] 300".into(),
+                "[GAME_END_FRAME] 15451".into(),
+                "[PLAYBACK_END_FRAME] 303".into(),
+                "[CURRENT_FRAME] 300".into(),
+                "[CURRENT_FRAME] 301".into(),
+                "[CURRENT_FRAME] 302".into(),
+                "[CURRENT_FRAME] 303".into(),
+                // The frame after the end frame prints, and ends the replay.
+                "[CURRENT_FRAME] 304".into(),
+            ]
+        );
+        // Nothing until the comm file names another replay.
+        assert!(p.poll().is_none());
+        assert!(out.take().is_empty());
+    }
+
+    #[test]
+    fn printing_carries_over_to_the_next_replay() {
+        let mut f = File::new("carry");
+        let a = json_str(&f.replay("a.slp"));
+        let out = Lines::default();
+        let mut p = Player::new(f.comm(), true, Box::new(out.clone()));
+        f.write(&format!(
+            r#"{{"mode":"queue","queue":[{{"path":"{a}"}},{{"path":"{a}","startFrame":0}},{{"path":"{a}","startFrame":0}}]}}"#
+        ));
+        // The first plays to its end without an end frame: still printing.
+        let first = play(&mut p, &out, -123..=-120);
+        assert_eq!(first.last().unwrap(), "[CURRENT_FRAME] -120");
+        assert!(p.poll().is_none());
+        // So the second prints from its first frame, though it starts at 0 (Slippi's).
+        let second = play(&mut p, &out, -123..=-122);
+        assert_eq!(
+            second[4..],
+            ["[CURRENT_FRAME] -123", "[CURRENT_FRAME] -122"]
+        );
+        // Without --cout nothing prints but the queue's end.
+        let quiet = Lines::default();
+        let mut p = Player::new(f.comm(), false, Box::new(quiet.clone()));
+        for _ in 0..3 {
+            play(&mut p, &quiet, -123..=-120);
+            assert!(p.poll().is_none());
+        }
+        assert!(p.poll().is_none());
+        assert_eq!(quiet.take(), ["[NO_GAME]"]);
+    }
+
+    #[test]
+    fn frames_before_the_start_are_fast_forwarded() {
+        let mut f = File::new("ffw");
+        let a = json_str(&f.replay("a.slp"));
+        f.write(&format!(r#"{{"replay":"{a}","startFrame":10}}"#));
+        let mut p = Player::new(f.comm(), false, Box::new(Lines::default()));
+        p.poll().unwrap();
+        assert!(p.read(-123, 1000));
+        assert!(p.read(9, 1000));
+        assert!(!p.read(10, 1000));
+        assert!(!p.read(11, 1000));
+        // Mirror mode runs to the newest frame, and with real time mode catches up when behind.
+        f.write(&format!(
+            r#"{{"mode":"mirror","replay":"{a}","isRealTimeMode":true,"commandId":"m"}}"#
+        ));
+        p.poll().unwrap();
+        assert!(p.read(-123, 50));
+        assert!(!p.read(50, 50));
+        assert!(!p.read(51, 53));
+        assert!(!p.read(52, 55));
+        assert!(p.read(53, 80));
+        assert!(!p.read(80, 80));
+    }
+
+    #[test]
+    fn the_last_frame_and_end_method_are_the_playback_dolphins() {
+        let r = read_replay(&bench("fox-fox-fd")).unwrap();
+        assert_eq!(latest_index(&r), 15451);
+        assert_ne!(game_end_method(&r), 0);
+        assert_eq!(game_end_method(&Replay::default()), 0);
+    }
+}

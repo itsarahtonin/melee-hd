@@ -185,6 +185,28 @@ When melee-hd finds that Slippi does something wrong that a recording or a repla
 - **Status:** not reported.
 - **Source:** [engine notes, uninitialized values](engine.md#uninitialized-values) (lines 167 and 168); [Melee's bugs](melee-bugs.md#a-dropped-fan-lands-or-vanishes-by-a-word-it-never-sets).
 
+### `--cout` prints in mirror mode
+
+- **Where:** the playback Dolphin's `CEXISlippi` constructor (Ishiiruka's `EXI_DeviceSlippi.cpp`, `shouldOutput = m_coutEnabled && g_replayComm->getSettings().mode != "mirror"`). melee-hd: `comm::Player` (`crates/melee-player/src/comm.rs`).
+- **Defect:** the check meant to keep `--cout` quiet in mirror mode runs right after the comm file's reader is made and before it has read the file, so the mode it sees is the empty string, never "mirror".
+- **Effect:** a mirrored replay prints `[FILE_PATH]`, the frames' `[CURRENT_FRAME]` lines and the rest as a normal one does: the copied playback Dolphin 3.7.0 printed all 15,241 frames of `fox-marth-fd` in mirror mode. A tool that reads the lines while mirroring sees them; none is known to rely on their absence.
+- **melee-hd:** prints in mirror mode too, so a tool sees the same lines (`comm_tests`' `mirror_mode_prints_too`).
+- **Upstream fix:** decide whether to print after the file is read (at each replay's load, from the settings then).
+- **Fix impact:** only `--cout`'s lines in mirror mode; nothing in play or in replays.
+- **Status:** not reported.
+- **Source:** [the player](player.md#slippi-dolphins-command-line); Ishiiruka's `EXI_DeviceSlippi.cpp` (line 182 of the `slippi` branch).
+
+### Whether `--cout` prints a replay's frames carries over to the next
+
+- **Where:** the playback Dolphin's `prepareFrameData` (Ishiiruka's `EXI_DeviceSlippi.cpp`, the member `outputCurrentFrame`). melee-hd: `comm::Player::read`.
+- **Defect:** frames start printing at the first frame read at or past the start frame and stop after the end frame, but the flag isn't reset when the next replay loads: a replay that played to its own end without an end frame leaves it on.
+- **Effect:** in a queue (or a comm file changed after such a replay), the next replay prints its frames from its first, before its start frame, as though it started at -123: the copied playback Dolphin printed frames -123 to 11,943 of a queue's second entry whose `startFrame` was 11,900. A tool that takes the first `[CURRENT_FRAME]` for the start of what it records sees the fast-forwarded frames' lines.
+- **melee-hd:** carries it over the same way (`comm_tests`' `printing_carries_over_from_a_replay_played_to_its_end`).
+- **Upstream fix:** reset the flag when a replay loads (`prepareIsFileReady`).
+- **Fix impact:** only `--cout`'s lines; nothing in play or in replays.
+- **Status:** not reported.
+- **Source:** [the player](player.md#slippi-dolphins-command-line); Ishiiruka's `EXI_DeviceSlippi.cpp` (lines 978 to 985 of the `slippi` branch).
+
 ## Fixed in later Slippi versions
 
 Older replays still carry these, and melee-hd plays them as Slippi's playback does.
