@@ -169,14 +169,14 @@ impl<T> Default for Rebuild<T> {
 }
 
 /// The meter's words while a renderer is made anew (proposed 2026-11-28, awaiting Sarah's word).
-pub const REBUILDING: &str = "Changing the renderer\u{2026}";
+pub const REBUILDING: crate::text::Text = crate::text::Text::ChangingRenderer;
 
 /// The meter while the Screen filter's preset loads, `since` when the present found it loading,
 /// once that's slow (CRT (royale) compiles its 12 passes): the renderer's, as the picture is
 /// being made anew.
 pub fn preset_meter(since: Option<Instant>, now: Instant) -> Option<View> {
     since.filter(|&s| progress::shown(s, now)).map(|_| View {
-        what: REBUILDING.to_owned(),
+        what: REBUILDING.get().to_owned(),
         fraction: None,
         cancelable: false,
     })
@@ -195,7 +195,7 @@ impl<T: Send + 'static> Rebuild<T> {
         if self.making.is_some() || have == want {
             return false;
         }
-        let wait = progress::Wait::start(REBUILDING, false, move |_| make(want));
+        let wait = progress::Wait::start(REBUILDING.get(), false, move |_| make(want));
         self.making = Some((want, wait));
         true
     }
@@ -390,7 +390,7 @@ mod tests {
         assert_eq!(preset_meter(None, at(5000)), None);
         assert_eq!(preset_meter(Some(t), at(399)), None);
         let view = preset_meter(Some(t), at(400)).expect("the meter");
-        assert_eq!(view.what, REBUILDING);
+        assert_eq!(view.what, REBUILDING.get());
         assert!(view.fraction.is_none() && !view.cancelable);
     }
 

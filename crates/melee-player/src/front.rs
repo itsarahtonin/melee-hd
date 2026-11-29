@@ -19,6 +19,7 @@ use melee_sim::game::state::Ruleset;
 use crate::jit::Timing;
 use crate::pacing::Mode;
 use crate::present::{Aspect, Present};
+use crate::text::Text;
 
 /// The ruleset a player's Melee starts with until they pick one (design call 2 of
 /// `docs/slippi-ruleset.md`): Slippi since the Slippi ruleset's milestone was done (Sarah,
@@ -41,47 +42,15 @@ pub const MAX_MARGIN_MS: f32 = 8.0;
 /// Sharpening's strength until the player picks one, in percent.
 pub const DEFAULT_SHARPNESS: u32 = 50;
 
-/// Texture filtering's, Supersampling's and Sharpening's lines (task 17's, proposed for Sarah's
-/// sign-off).
-pub const ANISOTROPY_HELP: &str = "Sharper textures on surfaces seen at an angle.";
-pub const SUPERSAMPLING_HELP: &str =
-    "Draws at a higher resolution and scales down: smoother edges, at a large cost.";
-pub const SHARPENING_HELP: &str = "Restores detail softened by antialiasing or scaling.";
-/// The renderer's line when the player draws with OpenGL, which draws with the exact one
-/// (`main.rs`' `gpu_for`).
-pub const RENDERER_OPENGL_HELP: &str =
-    "Exact with OpenGL, where the fast renderer draws some surfaces wrong.";
-/// Antialiasing's line when the player draws with OpenGL, which draws one sample a pixel
-/// (`melee_gpu::Renderer::with_device_efb`).
-pub const MSAA_OPENGL_HELP: &str =
-    "Off with OpenGL, which can't read an antialiased picture's depth back.";
-/// The notice over the picture at start when the player draws with a software rasterizer, not a
-/// GPU (`crate::present::StartNotice`).
-pub const SOFTWARE_NOTICE: &str =
-    "No usable graphics card: drawing in software, slowly and with flaws in the picture";
-
 /// The panel's Display section's warning when the player draws with the software rasterizer
 /// `adapter` (`melee_gpu::needs::software`).
 pub fn software_warning(adapter: &str) -> String {
-    format!(
-        "Drawing in software ({adapter}): no graphics card melee-hd can use was found. Expect a low frame rate and flaws in the picture. Updating the graphics driver may help."
-    )
+    Text::SoftwareWarning.with(&[("adapter", &adapter)])
 }
-
-/// The Screen filter's words (task 18's, proposed for Sarah's sign-off): its help line, which
-/// says it's apart from Added delay, the preset's rows and what the present found of the preset.
-pub const SCREEN_FILTER_HELP: &str = "The filter only changes the picture. For a CRT's feel, Added delay (Latency) adds its latency.";
-pub const PRESET_FOLDER: &str = "Preset folder";
-pub const PRESET_NO_FOLDER: &str = "None chosen";
-pub const PRESET_CHOOSE_FOLDER: &str = "Choose folder\u{2026}";
-pub const PRESET: &str = "Preset";
-pub const PRESET_NONE_PICKED: &str = "None picked";
-pub const PRESET_NONE_FOUND: &str = "No presets (.slangp) in this folder";
-pub const PRESET_LOADING: &str = "Loading the preset\u{2026}";
 
 /// What the panel says of a preset that couldn't be loaded, or failed drawing.
 pub fn preset_failed(why: &str) -> String {
-    format!("The preset couldn't be loaded: {why}")
+    Text::PresetFailed.with(&[("why", &why)])
 }
 
 /// The notice over the picture when the preset at `path` fails ([`crate::present::PresetNotice`]):
@@ -92,7 +61,7 @@ pub fn preset_notice(path: &std::path::Path, why: &str) -> String {
         |n| n.to_string_lossy().into_owned(),
     );
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("The preset {name} couldn't be loaded: {why}")
+    Text::PresetNotice.with(&[("name", &name), ("why", &why)])
 }
 
 /// The Screen filter (task 18 of docs/milestone-7.md; none by default, design call 15): the
@@ -109,11 +78,11 @@ pub enum ScreenFilter {
 
 impl ScreenFilter {
     /// The choices in the panel's order, with their names.
-    pub const CHOICES: [(ScreenFilter, &'static str); 4] = [
-        (ScreenFilter::None, "None"),
-        (ScreenFilter::Crt, "CRT"),
-        (ScreenFilter::Royale, "CRT (royale)"),
-        (ScreenFilter::Preset, "Preset folder\u{2026}"),
+    pub const CHOICES: [(ScreenFilter, Text); 4] = [
+        (ScreenFilter::None, Text::ScreenFilterNone),
+        (ScreenFilter::Crt, Text::ScreenFilterCrt),
+        (ScreenFilter::Royale, Text::ScreenFilterRoyale),
+        (ScreenFilter::Preset, Text::ScreenFilterPreset),
     ];
 
     /// Its key in the settings file and on the command line.
@@ -134,7 +103,7 @@ impl ScreenFilter {
         Self::CHOICES
             .iter()
             .find(|(f, _)| *f == self)
-            .map_or("", |(_, n)| n)
+            .map_or("", |(_, n)| n.get())
     }
 }
 
@@ -199,9 +168,9 @@ fn parse_factor(v: &str, choices: &[u32]) -> Option<u32> {
 /// A factor's name in the panel: "Off", else "Nx".
 fn factor_name(n: u32) -> String {
     if n <= 1 {
-        "Off".to_owned()
+        Text::FactorOff.get().to_owned()
     } else {
-        format!("{n}x")
+        Text::Factor.with(&[("n", &n)])
     }
 }
 
@@ -317,6 +286,8 @@ pub struct Settings {
     /// Asks GitHub once a day whether a newer release exists, in release builds
     /// ([`crate::update`]; design call 11 of milestone 7: on by default).
     pub update_check: bool,
+    /// The panel's language (task 25): Automatic, the system's, by default ([`crate::text`]).
+    pub language: crate::text::Choice,
 }
 
 /// A setting low-spec mode sets: its key in `settings.txt`, the value it sets in the file's
@@ -325,7 +296,7 @@ pub struct Settings {
 pub struct LowSpec {
     pub key: &'static str,
     pub low: &'static str,
-    pub what: &'static str,
+    pub what: Text,
     get: fn(&Settings) -> String,
     set: fn(&mut Settings, &str) -> bool,
 }
@@ -340,7 +311,7 @@ pub const LOW_SPEC: [LowSpec; 8] = [
     LowSpec {
         key: "scale",
         low: "1",
-        what: "resolutions above the console's",
+        what: Text::LowSpecScale,
         get: |s| match s.scale {
             0 => "auto".to_owned(),
             n => n.to_string(),
@@ -362,7 +333,7 @@ pub const LOW_SPEC: [LowSpec; 8] = [
     LowSpec {
         key: "msaa",
         low: "off",
-        what: "antialiasing",
+        what: Text::LowSpecMsaa,
         get: |s| if s.msaa { "4" } else { "off" }.to_owned(),
         set: |s, v| match v {
             "4" => {
@@ -379,7 +350,7 @@ pub const LOW_SPEC: [LowSpec; 8] = [
     LowSpec {
         key: "texture-filtering",
         low: "off",
-        what: "texture filtering",
+        what: Text::LowSpecTextureFiltering,
         get: |s| factor_key(s.anisotropy.samples()),
         set: |s, v| match parse_factor(v, &[1, 2, 4, 8, 16]) {
             Some(n) => {
@@ -392,7 +363,7 @@ pub const LOW_SPEC: [LowSpec; 8] = [
     LowSpec {
         key: "supersampling",
         low: "off",
-        what: "supersampling",
+        what: Text::LowSpecSupersampling,
         get: |s| factor_key(s.supersampling),
         set: |s, v| match parse_factor(v, &melee_gpu::post::Filters::SUPERSAMPLING) {
             Some(n) => {
@@ -405,7 +376,7 @@ pub const LOW_SPEC: [LowSpec; 8] = [
     LowSpec {
         key: "sharpening",
         low: "off",
-        what: "sharpening",
+        what: Text::LowSpecSharpening,
         get: |s| if s.sharpening { "on" } else { "off" }.to_owned(),
         set: |s, v| match v {
             "on" | "off" => {
@@ -419,7 +390,7 @@ pub const LOW_SPEC: [LowSpec; 8] = [
         // The filter alone: the preset's folder and path stay for when it's back.
         key: "screen-filter",
         low: "none",
-        what: "the screen filter",
+        what: Text::LowSpecScreenFilter,
         get: |s| s.screen_filter.key().to_owned(),
         set: |s, v| match ScreenFilter::parse(v) {
             Some(f) => {
@@ -432,7 +403,7 @@ pub const LOW_SPEC: [LowSpec; 8] = [
     LowSpec {
         key: "renderer",
         low: "fast",
-        what: "the exact renderer",
+        what: Text::LowSpecRenderer,
         get: |s| if s.fast_renderer { "fast" } else { "exact" }.to_owned(),
         set: |s, v| match v {
             "fast" | "exact" => {
@@ -446,7 +417,7 @@ pub const LOW_SPEC: [LowSpec; 8] = [
         // The mode by its own name, so a command line's Interpolate comes back as it was.
         key: "high-refresh",
         low: "off",
-        what: "high refresh",
+        what: Text::LowSpecHighRefresh,
         get: |s| s.high_refresh.key().to_owned(),
         set: |s, v| match Mode::parse(v) {
             Ok(m) => {
@@ -461,137 +432,68 @@ pub const LOW_SPEC: [LowSpec; 8] = [
 /// The Low-spec mode switch's help line (the plan's, its list from [`LOW_SPEC`]; proposed
 /// 2026-11-28, awaiting Sarah's word).
 pub fn low_spec_help() -> String {
-    let what: Vec<&str> = LOW_SPEC.iter().map(|l| l.what).collect();
+    let what: Vec<&str> = LOW_SPEC.iter().map(|l| l.what.get()).collect();
     let list = match what.split_last() {
         Some((last, [])) => (*last).to_owned(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        Some((last, rest)) => {
+            Text::ListLast.with(&[("rest", &rest.join(Text::ListComma.get())), ("last", last)])
+        }
         None => String::new(),
     };
-    format!(
-        "Turns off what costs the most to draw: {list}. Turning it off puts your settings back."
-    )
+    Text::LowSpecHelp.with(&[("list", &list)])
 }
 
 /// The developer setting's levels (Sarah, 2026-10-29: Off, Debug ROM and Develop): each
 /// `DbLKind`, its name and what it turns on. Levels 1 and 2 only add the title's build date and
 /// the disc cache's assertions, which can only stop the game.
-pub const DEBUG_LEVELS: [(i32, &str, &str); 3] = [
-    (0, "Off", "Melee as sold."),
-    (
-        3,
-        "Debug ROM",
-        "HAL's debug menu (Y at the title), debug VS (A) and the sound test's debug mode (X); in matches, the develop tools, the debug pause and the frame step.",
-    ),
-    (
-        4,
-        "Develop",
-        "Debug ROM's tools and the develop level's extras: the effect-pool limits and the item counts' reset.",
-    ),
+pub const DEBUG_LEVELS: [(i32, Text, Text); 3] = [
+    (0, Text::DebugOff, Text::DebugOffHelp),
+    (3, Text::DebugRom, Text::DebugRomHelp),
+    (4, Text::DebugDevelop, Text::DebugDevelopHelp),
 ];
-
-/// The developer setting's help line.
-pub const DEBUG_HELP: &str = "Raises Melee's debug level, as an Action Replay code does. Applies from Melee's next start (Restart Melee\u{2026}), and never to a replay.";
-/// The warning while the debug level isn't Off.
-pub const DEBUG_WARNING: &str = "The debug menu switches your save's language to Japanese as it opens (Melee's own bug), and its entries can change unlocks and records, which Melee saves to your card. Its Yoshiki Test page can erase your save and your Camera Mode snapshots; melee-hd keeps a copy of each in the backups folder. Some debug tools aren't in melee-hd yet and stop the game.";
-/// The "Save replays" help line while the chosen ruleset is Vanilla, whose box is off and
-/// greyed: only the Slippi ruleset saves replays (Sarah, 2026-11-19: "Slippi only"; this line
-/// signed off 2026-11-20).
-pub const REPLAYS_VANILLA: &str = "Slippi ruleset only: Slippi Dolphin can't play Vanilla's matches back exactly. Record sessions, below, keeps every session exactly.";
-/// The note under Save replays while the chosen ruleset isn't the one Melee runs (proposed
-/// 2026-11-20, awaiting Sarah's word).
-pub const REPLAYS_NEXT_START: &str = "Applies from Melee's next start (Restart Melee\u{2026}).";
 
 /// How the Recording section shows Save replays: it follows the ruleset chosen (the Game
 /// section's, which Melee's next start runs), as the other next-start settings do, while what
 /// saves follows the one Melee runs (`crate::saves_replays`). Whether the box can be changed,
 /// its help line, and the note while the two differ.
-fn replays_box(chosen: Ruleset, running: Ruleset) -> (bool, &'static str, Option<&'static str>) {
+fn replays_box(chosen: Ruleset, running: Ruleset) -> (bool, Text, Option<Text>) {
     let saves = crate::saves_replays(chosen);
     let help = if saves {
-        REPLAYS_SLIPPI_HELP
+        Text::ReplaysSlippiHelp
     } else {
-        REPLAYS_VANILLA
+        Text::ReplaysVanilla
     };
     (
         saves,
         help,
-        (chosen != running).then_some(REPLAYS_NEXT_START),
+        (chosen != running).then_some(Text::ReplaysNextStart),
     )
 }
 
-/// The replays' compression's box and its line (milestone 7's task 14, proposed 2026-11-27).
-pub const COMPRESS_LABEL: &str = "Compress replays (.slpz)";
-pub const COMPRESS_HELP: &str =
-    "Saves each replay about ten times smaller. Slippi's own tools may need it uncompressed first.";
-
-/// The "Save replays" help line while Melee runs under the Slippi ruleset (approved 2026-11-18;
-/// Slo-Mo Melee dropped from it as it became a live match, proposed the same day, awaiting
-/// Sarah's word): the matches design call 6 of `docs/slippi-ruleset.md` leaves unrecorded,
-/// named.
-pub const REPLAYS_SLIPPI_HELP: &str = "VS matches' replays play back exactly in Slippi Dolphin. Sudden Death, Super Sudden Death, Stamina and Fixed-Camera Mode, a challenger's match, Camera Mode, Training and the single-player modes save none: Slippi Dolphin couldn't play them back.";
-/// The Game section's rulesets (proposed 2026-11-17, awaiting Sarah's word): each, its name and
-/// what it is.
-pub const RULESETS: [(Ruleset, &str, &str); 2] = [
+/// The Game section's rulesets: each, its name and what it is.
+pub const RULESETS: [(Ruleset, Text, Text); 2] = [
     (
         Ruleset::Vanilla,
-        "Vanilla",
-        "Melee as sold, with your save.",
+        Text::RulesetVanilla,
+        Text::RulesetVanillaHelp,
     ),
     (
         Ruleset::Slippi,
-        "Slippi",
-        "Slippi Dolphin's gameplay rules (UCF and its fixes), everything unlocked and no memory card, so nothing is saved.",
+        Text::RulesetSlippi,
+        Text::RulesetSlippiHelp,
     ),
 ];
-/// The Ruleset setting's help line (proposed 2026-11-17, awaiting Sarah's word).
-pub const RULESET_HELP: &str =
-    "Applies from Melee's next start (Restart Melee\u{2026}), and never to a replay.";
-/// The Save section while Melee runs under the Slippi ruleset (proposed 2026-11-17, awaiting
-/// Sarah's word).
-pub const SAVE_SLIPPI: &str = "The Slippi ruleset runs with no memory card: this save is Vanilla's, and stays as it is until Melee runs under Vanilla again.";
-/// The developer setting under the Slippi ruleset (proposed 2026-11-17, awaiting Sarah's word).
-pub const DEBUG_SLIPPI: &str = "Vanilla only: under the Slippi ruleset Melee runs as sold, since Slippi Dolphin can't play back a raised debug level.";
-/// The Music line's help (proposed 2026-11-27, awaiting Sarah's word).
-pub const MUSIC_HELP: &str = "The music's volume within Volume. Melee's own sound balance (Options) sets the announcer against the effects.";
-/// The Audio section's other help lines (proposed 2026-11-14, awaiting Sarah's word).
-pub const AUDIO_DEVICE_HELP: &str =
-    "The default follows the system's. An unplugged device falls back to it until it's back.";
-pub const EXCLUSIVE_HELP: &str =
-    "The lowest latency, but no other program's sound plays while melee-hd runs.";
-/// The Early sound effects line's help (proposed 2026-11-27, awaiting Sarah's word).
-pub const EARLY_SFX_HELP: &str =
-    "Starts each sound effect 5 ms sooner where it can. The music is unchanged.";
-/// What the panel says when Melee stops (proposed 2026-11-14, awaiting Sarah's word): where
-/// the simulation stops by name, at a place the original would crash or melee-hd can't follow.
-pub const STOP_TITLE: &str = "Melee stopped";
-pub const STOP_TEXT: &str = "Melee reached something melee-hd can't play yet, or a place where the original game would crash. It isn't anything you did. Report a bug saves what's needed to see it happen again; Restart Melee\u{2026} starts over from power-on.";
-/// Report a bug's button and help line (proposed 2026-11-14, awaiting Sarah's word).
-pub const REPORT_BUTTON: &str = "Report a bug";
-
-/// The panel's footer lines for a controller ([`crate::pad_nav`], [`crate::hooks`]).
-pub const PAD_KEYS: &str =
-    "Controller: the D-pad or stick moves, A: choose, B: back, Start: close.";
-pub const PAD_OPEN: &str = "Press Z on Melee's Options list, or hold Z for a second in its main menu, to open these settings with a controller.";
-pub const REPORT_HELP: &str = "Saves a zip in the settings folder with this session's recording, the log, your latest captures and your settings, and opens the folder. Nothing is sent anywhere: attach the zip to your report yourself.";
-
-/// The Display section's cosmetic toggles and their help lines (milestone 7's task 23,
-/// proposed 2026-11-28, awaiting Sarah's word).
-pub const NO_SCREEN_SHAKE: &str = "No screen shake";
-pub const NO_SCREEN_SHAKE_HELP: &str =
-    "Keeps the camera still when hits and KOs shake the screen. Gameplay is unchanged.";
-pub const PAL_STOCK_ICONS: &str = "PAL stock icons";
-pub const PAL_STOCK_ICONS_HELP: &str = "The stock icons as the PAL version draws them.";
-
-/// The Renderer setting's choices and help lines (Sarah, 2026-11-20: signed off, Fast's line
-/// with "giving high performance" for "for low-end PCs").
+/// The Renderer setting's choice's name.
 fn renderer_name(fast: bool) -> &'static str {
-    if fast { "Fast" } else { "Exact" }
+    if fast {
+        Text::RendererFast.get()
+    } else {
+        Text::RendererExact.get()
+    }
 }
-pub const RENDERER_FAST_HELP: &str = "Draws the same picture with far less of the processor's time, giving high performance and the lowest latency.";
-pub const RENDERER_EXACT_HELP: &str = "Draws every frame step by step as the console's graphics chip does: the reference the fast renderer is checked against.";
 
 /// A debug level's line of [`DEBUG_LEVELS`] (Off's for one not offered).
-fn debug_level(level: i32) -> (i32, &'static str, &'static str) {
+fn debug_level(level: i32) -> (i32, Text, Text) {
     DEBUG_LEVELS
         .into_iter()
         .find(|l| l.0 == level)
@@ -599,7 +501,7 @@ fn debug_level(level: i32) -> (i32, &'static str, &'static str) {
 }
 
 /// A ruleset's line of [`RULESETS`].
-fn ruleset(r: Ruleset) -> (Ruleset, &'static str, &'static str) {
+fn ruleset(r: Ruleset) -> (Ruleset, Text, Text) {
     RULESETS
         .into_iter()
         .find(|l| l.0 == r)
@@ -662,6 +564,7 @@ impl Default for Settings {
             controllers: melee_input::Config::default(),
             low_spec: None,
             update_check: true,
+            language: crate::text::Choice::Automatic,
         }
     }
 }
@@ -722,13 +625,15 @@ impl Settings {
             self.screen_filter.key(),
             self.preset_folder,
             self.preset,
-        ) + &*format!("update-check = {}\n", on(self.update_check))
-            + &*format!(
-                "no-screen-shake = {}\npal-stock-icons = {}\n",
-                on(self.no_screen_shake),
-                on(self.pal_stock_icons),
-            )
-            + &*self.low_spec_lines()
+        ) + &*format!(
+            "update-check = {}\nlanguage = {}\n",
+            on(self.update_check),
+            self.language.key()
+        ) + &*format!(
+            "no-screen-shake = {}\npal-stock-icons = {}\n",
+            on(self.no_screen_shake),
+            on(self.pal_stock_icons),
+        ) + &*self.low_spec_lines()
             + &*self.controllers.save()
     }
 
@@ -974,6 +879,11 @@ impl Settings {
                         self.update_check = b;
                     }
                 }
+                "language" => {
+                    if let Some(l) = crate::text::Choice::parse(v) {
+                        self.language = l;
+                    }
+                }
                 "ruleset" if !given.ruleset => {
                     if let Some(r) = parse_ruleset(v) {
                         self.ruleset = r;
@@ -1020,6 +930,14 @@ impl Settings {
         {
             self.restore(&text, given);
         }
+    }
+
+    /// The language the settings folder keeps, for what's said before the settings are read
+    /// (the disc's dialogs at start).
+    pub fn kept_language() -> crate::text::Choice {
+        let mut s = Settings::default();
+        s.load(&Given::default());
+        s.language
     }
 
     /// Keeps the settings in the settings folder.
@@ -1083,11 +1001,11 @@ pub enum Tab {
 
 impl Tab {
     /// The tabs in order, with their names.
-    pub const ALL: [(Tab, &'static str); 4] = [
-        (Tab::Settings, "Settings"),
-        (Tab::Controllers, crate::controllers::TAB),
-        (Tab::QuickMatch, "Quick match"),
-        (Tab::Recordings, "Recordings"),
+    pub const ALL: [(Tab, Text); 4] = [
+        (Tab::Settings, Text::TabSettings),
+        (Tab::Controllers, Text::TabControllers),
+        (Tab::QuickMatch, Text::TabQuickMatch),
+        (Tab::Recordings, Text::TabRecordings),
     ];
 
     /// A tab by the name `--settings-tab` takes.
@@ -1185,12 +1103,10 @@ impl Panel {
         let path = dir.join(crate::saves::SAVE_FILE);
         self.unlocked = crate::saves::unlocked(&dir);
         self.save_line = match std::fs::metadata(&path).and_then(|m| m.modified()) {
-            Ok(t) => format!(
-                "Your save: {}, last written {}",
-                crate::saves::SAVE_FILE,
-                written_at(t)
-            ),
-            Err(_) => "Your save: none yet".to_owned(),
+            Ok(t) => {
+                Text::SaveLine.with(&[("file", &crate::saves::SAVE_FILE), ("when", &written_at(t))])
+            }
+            Err(_) => Text::SaveNone.get().to_owned(),
         };
     }
 
@@ -1237,7 +1153,11 @@ impl Panel {
             ui.horizontal(|ui| {
                 ui.add_space(((ui.available_width() - 500.0) / 2.0).max(0.0));
                 for (tab, name) in Tab::ALL {
-                    ui.selectable_value(&mut self.tab, tab, egui::RichText::new(name).heading());
+                    ui.selectable_value(
+                        &mut self.tab,
+                        tab,
+                        egui::RichText::new(name.get()).heading(),
+                    );
                     ui.add_space(8.0);
                 }
             });
@@ -1287,19 +1207,22 @@ impl Panel {
                 ui.add_space(((ui.available_width() - 420.0) / 2.0).max(0.0));
                 let size = egui::vec2(130.0, 30.0);
                 if ui
-                    .add_enabled(!self.halted, egui::Button::new("Resume").min_size(size))
+                    .add_enabled(
+                        !self.halted,
+                        egui::Button::new(Text::Resume.get()).min_size(size),
+                    )
                     .clicked()
                 {
                     action = Some(Action::Resume);
                 }
                 if ui
-                    .add(egui::Button::new("Restart Melee\u{2026}").min_size(size))
+                    .add(egui::Button::new(Text::RestartMelee.get()).min_size(size))
                     .clicked()
                 {
                     action = Some(Action::Restart);
                 }
                 if ui
-                    .add(egui::Button::new("Quit melee-hd").min_size(size))
+                    .add(egui::Button::new(Text::QuitMeleeHd.get()).min_size(size))
                     .clicked()
                 {
                     action = Some(Action::Quit);
@@ -1325,9 +1248,9 @@ impl Panel {
             ui.add_space(16.0);
             ui.scope(|ui| {
                 ui.set_max_width(self.column_width() - 32.0);
-                ui.weak("Esc: settings. F11 or Alt+Enter: fullscreen. F3: latency overlay. F12: bug capture.");
-                ui.weak(PAD_KEYS);
-                ui.weak(PAD_OPEN);
+                ui.weak(Text::Keys.get());
+                ui.weak(Text::PadKeys.get());
+                ui.weak(Text::PadOpen.get());
             });
             ui.add_space(16.0);
         });
@@ -1341,7 +1264,7 @@ impl Panel {
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(release.notice());
-            if ui.link(crate::update::OPEN_RELEASE).clicked() {
+            if ui.link(Text::OpenRelease.get()).clicked() {
                 crate::update::open(&release.page());
             }
         });
@@ -1358,13 +1281,15 @@ impl Panel {
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.strong(egui::RichText::new(STOP_TITLE).color(ui.visuals().warn_fg_color));
+                ui.strong(
+                    egui::RichText::new(Text::StopTitle.get()).color(ui.visuals().warn_fg_color),
+                );
                 ui.add_space(4.0);
-                ui.label(STOP_TEXT);
+                ui.label(Text::StopBody.get());
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(egui::RichText::new(why).weak().small()).selectable(true));
                 ui.add_space(8.0);
-                if ui.button(REPORT_BUTTON).clicked() {
+                if ui.button(Text::ReportButton.get()).clicked() {
                     action = Some(Action::ReportBug);
                 }
             });
@@ -1376,12 +1301,12 @@ impl Panel {
     /// device for itself.
     fn show_audio(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
-        section(ui, "Audio");
+        section(ui, Text::SectionAudio.get());
         egui::Grid::new("audio")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Volume");
+                ui.label(Text::Volume.get());
                 // Steps of 1 for a controller's left and right (`crate::pad_nav`) in its box too.
                 ui.add(
                     egui::Slider::new(&mut s.volume, 0..=100)
@@ -1389,16 +1314,16 @@ impl Panel {
                         .suffix("%"),
                 );
                 ui.end_row();
-                ui.label("Music");
+                ui.label(Text::Music.get());
                 ui.add(egui::Slider::new(&mut s.music, 0..=100).suffix("%"));
                 ui.end_row();
-                help(ui, MUSIC_HELP);
-                ui.label("Output device");
+                help(ui, Text::MusicHelp.get());
+                ui.label(Text::OutputDevice.get());
                 let device = &mut s.audio_device;
                 let name = |d: &str| match d {
-                    "" => "System default".to_owned(),
+                    "" => Text::SystemDefault.get().to_owned(),
                     d if self.devices.iter().any(|x| x == d) => d.to_owned(),
-                    d => format!("{d} (not connected)"),
+                    d => Text::NotConnected.with(&[("name", &d)]),
                 };
                 egui::ComboBox::from_id_salt("audio-device")
                     .selected_text(name(device))
@@ -1410,24 +1335,24 @@ impl Panel {
                         }
                     });
                 ui.end_row();
-                help(ui, AUDIO_DEVICE_HELP);
+                help(ui, Text::AudioDeviceHelp.get());
                 if cfg!(windows) {
                     ui.label("");
-                    ui.checkbox(&mut s.audio_exclusive, "Exclusive mode");
+                    ui.checkbox(&mut s.audio_exclusive, Text::ExclusiveMode.get());
                     ui.end_row();
-                    help(ui, EXCLUSIVE_HELP);
+                    help(ui, Text::ExclusiveHelp.get());
                 }
                 ui.label("");
-                ui.checkbox(&mut s.early_sfx, "Early sound effects");
+                ui.checkbox(&mut s.early_sfx, Text::EarlySfx.get());
                 ui.end_row();
-                help(ui, EARLY_SFX_HELP);
+                help(ui, Text::EarlySfxHelp.get());
             });
     }
 
     fn show_sections(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
         let s = &mut self.settings;
-        section(ui, "Display");
+        section(ui, Text::SectionDisplay.get());
         if let Some(adapter) = crate::present::software() {
             ui.scope(|ui| {
                 ui.set_max_width(440.0);
@@ -1441,7 +1366,7 @@ impl Panel {
             .show(ui, |ui| {
                 ui.label("");
                 let mut low = s.low_spec.is_some();
-                if ui.checkbox(&mut low, "Low-spec mode").changed() {
+                if ui.checkbox(&mut low, Text::LowSpecMode.get()).changed() {
                     if low {
                         s.low_spec_on();
                     } else {
@@ -1450,11 +1375,15 @@ impl Panel {
                 }
                 ui.end_row();
                 help(ui, &low_spec_help());
-                ui.label("Resolution");
+                ui.label(Text::Resolution.get());
                 let (scale, aspect) = (&mut s.scale, s.aspect);
                 let name = |n: u32| match n {
-                    0 => "Auto (the window's)".to_owned(),
-                    n => format!("{n}x ({}x{})", aspect.efb_width(n), 480 * n),
+                    0 => Text::ResolutionAuto.get().to_owned(),
+                    n => Text::ResolutionScaled.with(&[
+                        ("n", &n),
+                        ("width", &aspect.efb_width(n)),
+                        ("height", &(480 * n)),
+                    ]),
                 };
                 *scale = (*scale).min(aspect.max_scale());
                 egui::ComboBox::from_id_salt("scale")
@@ -1470,13 +1399,13 @@ impl Panel {
                 let opengl = crate::present::opengl();
                 ui.add_enabled(
                     !opengl,
-                    egui::Checkbox::new(&mut s.msaa, "Antialiasing (MSAA 4x)"),
+                    egui::Checkbox::new(&mut s.msaa, Text::Antialiasing.get()),
                 );
                 ui.end_row();
                 if opengl {
-                    help(ui, MSAA_OPENGL_HELP);
+                    help(ui, Text::MsaaOpenglHelp.get());
                 }
-                ui.label("Texture filtering");
+                ui.label(Text::TextureFiltering.get());
                 let a = &mut s.anisotropy;
                 egui::ComboBox::from_id_salt("texture-filtering")
                     .selected_text(factor_name(a.samples()))
@@ -1487,8 +1416,8 @@ impl Panel {
                         }
                     });
                 ui.end_row();
-                help(ui, ANISOTROPY_HELP);
-                ui.label("Supersampling");
+                help(ui, Text::AnisotropyHelp.get());
+                ui.label(Text::Supersampling.get());
                 let ss = &mut s.supersampling;
                 egui::ComboBox::from_id_salt("supersampling")
                     .selected_text(factor_name(*ss))
@@ -1499,20 +1428,20 @@ impl Panel {
                         }
                     });
                 ui.end_row();
-                help(ui, SUPERSAMPLING_HELP);
+                help(ui, Text::SupersamplingHelp.get());
                 ui.label("");
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.sharpening, "Sharpening");
+                    ui.checkbox(&mut s.sharpening, Text::Sharpening.get());
                     ui.add_enabled(
                         s.sharpening,
                         egui::Slider::new(&mut s.sharpness, 0..=100)
                             .suffix("%")
-                            .text("Strength"),
+                            .text(Text::SharpeningStrength.get()),
                     );
                 });
                 ui.end_row();
-                help(ui, SHARPENING_HELP);
-                ui.label("Screen filter");
+                help(ui, Text::SharpeningHelp.get());
+                ui.label(Text::ScreenFilter.get());
                 let was = s.screen_filter;
                 let f = &mut s.screen_filter;
                 egui::ComboBox::from_id_salt("screen-filter")
@@ -1520,7 +1449,7 @@ impl Panel {
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for (c, name) in ScreenFilter::CHOICES {
-                            ui.selectable_value(f, c, name);
+                            ui.selectable_value(f, c, name.get());
                         }
                     });
                 ui.end_row();
@@ -1529,14 +1458,14 @@ impl Panel {
                     if was != ScreenFilter::Preset && s.preset_folder.is_empty() {
                         action = Some(Action::ChoosePresetFolder);
                     }
-                    ui.label(PRESET_FOLDER);
+                    ui.label(Text::PresetFolder.get());
                     ui.horizontal(|ui| {
                         if s.preset_folder.is_empty() {
-                            ui.weak(PRESET_NO_FOLDER);
+                            ui.weak(Text::PresetNoFolder.get());
                         } else {
                             ui.label(&s.preset_folder);
                         }
-                        if ui.button(PRESET_CHOOSE_FOLDER).clicked() {
+                        if ui.button(Text::PresetChooseFolder.get()).clicked() {
                             action = Some(Action::ChoosePresetFolder);
                         }
                     });
@@ -1551,12 +1480,12 @@ impl Panel {
                             self.presets = Some((s.preset_folder.clone(), list));
                         }
                         let list = &self.presets.as_ref().expect("listed").1;
-                        ui.label(PRESET);
+                        ui.label(Text::Preset.get());
                         if list.is_empty() {
-                            ui.weak(PRESET_NONE_FOUND);
+                            ui.weak(Text::PresetNoneFound.get());
                         } else {
                             let shown = if s.preset.is_empty() {
-                                PRESET_NONE_PICKED
+                                Text::PresetNonePicked.get()
                             } else {
                                 &s.preset
                             };
@@ -1573,10 +1502,15 @@ impl Panel {
                         ui.end_row();
                     }
                 }
+                if s.screen_filter == ScreenFilter::Royale {
+                    help(ui, Text::ScreenFilterRoyaleHelp.get());
+                }
                 let screen = s.filters().screen;
                 if screen.preset().is_some() {
                     match crate::present::preset_state(&screen) {
-                        Some(melee_gpu::preset::State::Loading) => help(ui, PRESET_LOADING),
+                        Some(melee_gpu::preset::State::Loading) => {
+                            help(ui, Text::PresetLoading.get());
+                        }
                         Some(melee_gpu::preset::State::Failed(why)) => {
                             let red = ui.visuals().error_fg_color;
                             help_in(ui, egui::RichText::new(preset_failed(&why)).color(red));
@@ -1584,8 +1518,8 @@ impl Panel {
                         _ => {}
                     }
                 }
-                help(ui, SCREEN_FILTER_HELP);
-                ui.label("Renderer");
+                help(ui, Text::ScreenFilterHelp.get());
+                ui.label(Text::Renderer.get());
                 let fast = &mut s.fast_renderer;
                 let shown = *fast && !opengl;
                 ui.add_enabled_ui(!opengl, |ui| {
@@ -1602,14 +1536,15 @@ impl Panel {
                 help(
                     ui,
                     if opengl {
-                        RENDERER_OPENGL_HELP
+                        Text::RendererOpenglHelp
                     } else if s.fast_renderer {
-                        RENDERER_FAST_HELP
+                        Text::RendererFastHelp
                     } else {
-                        RENDERER_EXACT_HELP
-                    },
+                        Text::RendererExactHelp
+                    }
+                    .get(),
                 );
-                ui.label("Aspect ratio");
+                ui.label(Text::AspectRatio.get());
                 let aspect = &mut s.aspect;
                 egui::ComboBox::from_id_salt("aspect")
                     .selected_text(aspect.name())
@@ -1625,74 +1560,65 @@ impl Panel {
                         }
                     });
                 ui.end_row();
-                help(
-                    ui,
-                    "Wider ratios show more of the stage at the sides; gameplay is unchanged.",
-                );
+                help(ui, Text::AspectHelp.get());
                 ui.label("");
-                ui.checkbox(&mut s.no_screen_shake, NO_SCREEN_SHAKE);
+                ui.checkbox(&mut s.no_screen_shake, Text::NoScreenShake.get());
                 ui.end_row();
-                help(ui, NO_SCREEN_SHAKE_HELP);
+                help(ui, Text::NoScreenShakeHelp.get());
                 ui.label("");
-                ui.checkbox(&mut s.pal_stock_icons, PAL_STOCK_ICONS);
+                ui.checkbox(&mut s.pal_stock_icons, Text::PalStockIcons.get());
                 ui.end_row();
-                help(ui, PAL_STOCK_ICONS_HELP);
+                help(ui, Text::PalStockIconsHelp.get());
                 ui.label("");
-                ui.checkbox(&mut s.fullscreen, "Fullscreen");
+                ui.checkbox(&mut s.fullscreen, Text::Fullscreen.get());
                 ui.end_row();
                 ui.label("");
                 let mut on = s.high_refresh.paced();
-                if ui.checkbox(&mut on, "High refresh").changed() {
+                if ui.checkbox(&mut on, Text::HighRefresh.get()).changed() {
                     s.high_refresh = if on { Mode::Extrapolate } else { Mode::Off };
                 }
                 ui.end_row();
-                help(
-                    ui,
-                    "Draws frames between the game's 60 a second at your display's own rate by predicting the next one. Adds no latency.",
-                );
+                help(ui, Text::HighRefreshHelp.get());
             });
-        section(ui, "Latency");
+        section(ui, Text::SectionLatency.get());
         egui::Grid::new("latency")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Present");
+                ui.label(Text::Present.get());
                 let present = &mut s.present;
                 egui::ComboBox::from_id_salt("present")
                     .selected_text(present.name())
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for (p, name) in Present::CHOICES {
-                            ui.selectable_value(present, p, name);
+                            ui.selectable_value(present, p, name.get());
                         }
                     });
                 ui.end_row();
-                ui.label("Added delay");
+                ui.label(Text::AddedDelay.get());
                 ui.add(
                     egui::DragValue::new(&mut s.added_delay)
                         .range(0..=15)
                         // A frame a step, so a controller's left and right step it (egui's
                         // whole-number speed, 0.25, rounds each step away).
                         .speed(1.0)
-                        .suffix(" frames"),
+                        .suffix(Text::AddedDelayFrames.get()),
                 );
                 ui.end_row();
-                help(
-                    ui,
-                    "Holds the controllers back on purpose, for a CRT's feel.",
-                );
-                ui.label("Tick timing");
+                help(ui, Text::AddedDelayHelp.get());
+                ui.label(Text::TickTiming.get());
                 let timing = &mut s.tick_timing;
                 egui::ComboBox::from_id_salt("tick-timing")
                     .selected_text(timing.name())
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for (t, name) in Timing::CHOICES {
-                            ui.selectable_value(timing, t, name);
+                            ui.selectable_value(timing, t, name.get());
                         }
                     });
                 ui.end_row();
-                ui.label("Timing margin");
+                ui.label(Text::TimingMargin.get());
                 ui.add_enabled(
                     s.tick_timing != Timing::Timer,
                     egui::DragValue::new(&mut s.jit_margin)
@@ -1705,38 +1631,38 @@ impl Panel {
             });
         self.show_audio(ui);
         let s = &mut self.settings;
-        section(ui, "Game");
+        section(ui, Text::SectionGame.get());
         egui::Grid::new("game")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Ruleset");
+                ui.label(Text::Ruleset.get());
                 let chosen = &mut s.ruleset;
                 egui::ComboBox::from_id_salt("ruleset")
-                    .selected_text(ruleset(*chosen).1)
+                    .selected_text(ruleset(*chosen).1.get())
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for (r, name, _) in RULESETS {
-                            ui.selectable_value(chosen, r, name);
+                            ui.selectable_value(chosen, r, name.get());
                         }
                     });
                 ui.end_row();
-                help(ui, ruleset(*chosen).2);
-                help(ui, RULESET_HELP);
+                help(ui, ruleset(*chosen).2.get());
+                help(ui, Text::RulesetHelp.get());
             });
-        section(ui, "Save");
+        section(ui, Text::SectionSave.get());
         ui.label(&self.save_line);
         if self.running == Ruleset::Slippi {
-            ui.weak(SAVE_SLIPPI);
+            ui.weak(Text::SaveSlippi.get());
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Import a save\u{2026}").clicked() {
+            if ui.button(Text::ImportSave.get()).clicked() {
                 action = Some(Action::Import);
             }
             if ui
                 .add_enabled(
                     self.unlocked.is_some(),
-                    egui::Button::new("Export the save\u{2026}"),
+                    egui::Button::new(Text::ExportSave.get()),
                 )
                 .clicked()
             {
@@ -1744,10 +1670,10 @@ impl Panel {
             }
             let b = ui.add_enabled(
                 self.unlocked == Some(false),
-                egui::Button::new("Unlock everything\u{2026}"),
+                egui::Button::new(Text::UnlockEverything.get()),
             );
             let b = if self.unlocked == Some(true) {
-                b.on_disabled_hover_text("Everything is unlocked.")
+                b.on_disabled_hover_text(Text::EverythingUnlocked.get())
             } else {
                 b
             };
@@ -1756,103 +1682,135 @@ impl Panel {
             }
         });
         if self.unlocked == Some(true) {
-            ui.weak("Everything is unlocked.");
+            ui.weak(Text::EverythingUnlocked.get());
         }
         // Replays are saved under the Slippi ruleset only: with Vanilla chosen the box shows off
         // and greyed, and the setting stays kept for the Slippi ruleset.
         let (saves, replays_help, replays_note) = replays_box(self.settings.ruleset, self.running);
         let s = &mut self.settings;
-        section(ui, "Recording");
+        section(ui, Text::SectionRecording.get());
         egui::Grid::new("recording")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
                 ui.label("");
                 if saves {
-                    ui.checkbox(&mut s.record, "Save replays");
+                    ui.checkbox(&mut s.record, Text::SaveReplays.get());
                 } else {
-                    ui.add_enabled(false, egui::Checkbox::new(&mut false, "Save replays"));
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(&mut false, Text::SaveReplays.get()),
+                    );
                 }
                 ui.end_row();
-                help(ui, replays_help);
+                help(ui, replays_help.get());
                 if let Some(note) = replays_note {
-                    help(ui, note);
+                    help(ui, note.get());
                 }
-                ui.label("Replays folder");
+                ui.label(Text::ReplaysFolder.get());
                 ui.add_enabled(
                     saves && s.record,
                     egui::TextEdit::singleline(&mut s.replays)
-                        .hint_text("replays in the settings folder")
+                        .hint_text(Text::ReplaysFolderHint.get())
                         .desired_width(220.0),
                 );
                 ui.end_row();
                 ui.label("");
                 ui.add_enabled(
                     saves && s.record,
-                    egui::Checkbox::new(&mut s.compress_replays, COMPRESS_LABEL),
+                    egui::Checkbox::new(&mut s.compress_replays, Text::CompressReplays.get()),
                 );
                 ui.end_row();
-                help(ui, COMPRESS_HELP);
+                help(ui, Text::CompressHelp.get());
                 ui.label("");
-                ui.checkbox(&mut s.record_sessions, "Record sessions");
+                ui.checkbox(&mut s.record_sessions, Text::RecordSessions.get());
                 ui.end_row();
-                help(
-                    ui,
-                    "Keeps a recording of each session from power-on, to report a bug.",
-                );
+                help(ui, Text::RecordSessionsHelp.get());
             });
-        section(ui, "Developer");
+        section(ui, Text::SectionDeveloper.get());
         egui::Grid::new("developer")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Debug level");
+                ui.label(Text::DebugLevel.get());
                 // Vanilla's only: the level stays kept for it, and a Slippi start runs at
                 // retail's (`power::setup`).
                 let vanilla = s.ruleset == Ruleset::Vanilla;
                 let level = &mut s.debug_level;
                 ui.add_enabled_ui(vanilla, |ui| {
                     egui::ComboBox::from_id_salt("debug-level")
-                        .selected_text(debug_level(if vanilla { *level } else { 0 }).1)
+                        .selected_text(debug_level(if vanilla { *level } else { 0 }).1.get())
                         .width(220.0)
                         .show_ui(ui, |ui| {
                             for (l, name, _) in DEBUG_LEVELS {
-                                ui.selectable_value(level, l, name);
+                                ui.selectable_value(level, l, name.get());
                             }
                         });
                 });
                 ui.end_row();
                 if !vanilla {
-                    help(ui, DEBUG_SLIPPI);
+                    help(ui, Text::DebugSlippi.get());
                     return;
                 }
-                help(ui, debug_level(*level).2);
-                help(ui, DEBUG_HELP);
+                help(ui, debug_level(*level).2.get());
+                help(ui, Text::DebugHelp.get());
                 if *level != 0 {
                     let warn = ui.visuals().warn_fg_color;
-                    help_in(ui, egui::RichText::new(DEBUG_WARNING).color(warn));
+                    help_in(
+                        ui,
+                        egui::RichText::new(Text::DebugWarning.get()).color(warn),
+                    );
                 }
             });
-        section(ui, "Disc");
+        section(ui, Text::SectionDisc.get());
         ui.label(&self.disc);
-        if ui.button("Change disc\u{2026}").clicked() {
+        if ui.button(Text::ChangeDisc.get()).clicked() {
             action = Some(Action::ChangeDisc);
         }
-        section(ui, "Updates");
-        ui.checkbox(&mut self.settings.update_check, crate::update::CHECK_LABEL);
-        ui.weak(crate::update::CHECK_HELP);
+        section(ui, Text::SectionUpdates.get());
+        ui.checkbox(&mut self.settings.update_check, Text::UpdateCheck.get());
+        ui.weak(Text::UpdateCheckHelp.get());
+        self.show_language(ui);
         action
+    }
+
+    /// The Language setting: Automatic or a language, shown from the next frame.
+    fn show_language(&mut self, ui: &mut egui::Ui) {
+        section(ui, Text::SectionLanguage.get());
+        let language = &mut self.settings.language;
+        let was = *language;
+        egui::Grid::new("language")
+            .num_columns(2)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(Text::Language.get());
+                egui::ComboBox::from_id_salt("language")
+                    .selected_text(language.name())
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for c in crate::text::Choice::all() {
+                            ui.selectable_value(language, c, c.name());
+                        }
+                    });
+                ui.end_row();
+                help(ui, Text::LanguageHelp.get());
+            });
+        if *language != was {
+            crate::text::choose(*language);
+            // The lines made from the words, said again in the new language.
+            self.look_at_save();
+        }
     }
 }
 
 /// Report a bug, which the panel offers whenever it shows, under its buttons.
 fn show_report(ui: &mut egui::Ui) -> Option<Action> {
     ui.add_space(12.0);
-    let pressed = ui.button(REPORT_BUTTON).clicked();
+    let pressed = ui.button(Text::ReportButton.get()).clicked();
     ui.add_space(4.0);
     ui.scope(|ui| {
         ui.set_max_width(440.0);
-        ui.weak(REPORT_HELP);
+        ui.weak(Text::ReportHelp.get());
     });
     pressed.then_some(Action::ReportBug)
 }
@@ -1960,7 +1918,7 @@ pub fn note(
 /// and its top): under the list's last entry, aligned with its entries.
 pub const OPTIONS_LINE_AT: [f32; 2] = [0.075, 0.782];
 
-/// The line under Melee's Options list ([`crate::hooks::OPTIONS_LINE`]) over a frame `w` by
+/// The line under Melee's Options list ([`Text::OptionsLine`]) over a frame `w` by
 /// `h` shown at `aspect`: placed in the game's own picture, which a widened frame keeps in its
 /// middle and a stretched one stretches.
 pub fn options_line(
@@ -1997,7 +1955,7 @@ pub fn options_line(
                     .corner_radius(4.0)
                     .show(ui, |ui| {
                         ui.label(
-                            egui::RichText::new(crate::hooks::OPTIONS_LINE)
+                            egui::RichText::new(Text::OptionsLine.get())
                                 .size(text)
                                 .color(egui::Color32::WHITE),
                         );
@@ -2047,6 +2005,7 @@ mod tests {
             controllers: picked_controllers(),
             low_spec: None,
             update_check: false,
+            language: crate::text::Choice::Is("en"),
         }
     }
 
@@ -2696,14 +2655,14 @@ mod tests {
         let (v, s) = (Ruleset::Vanilla, Ruleset::Slippi);
         assert_eq!(
             replays_box(s, v),
-            (true, REPLAYS_SLIPPI_HELP, Some(REPLAYS_NEXT_START))
+            (true, Text::ReplaysSlippiHelp, Some(Text::ReplaysNextStart))
         );
         assert_eq!(
             replays_box(v, s),
-            (false, REPLAYS_VANILLA, Some(REPLAYS_NEXT_START))
+            (false, Text::ReplaysVanilla, Some(Text::ReplaysNextStart))
         );
-        assert_eq!(replays_box(s, s), (true, REPLAYS_SLIPPI_HELP, None));
-        assert_eq!(replays_box(v, v), (false, REPLAYS_VANILLA, None));
+        assert_eq!(replays_box(s, s), (true, Text::ReplaysSlippiHelp, None));
+        assert_eq!(replays_box(v, v), (false, Text::ReplaysVanilla, None));
     }
 
     /// The audio settings come back, and the command line's exclusive mode wins; no device is

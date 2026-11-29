@@ -871,7 +871,10 @@ mod tests {
             nth: 0,
         };
         h.press(&[Nav::Down]);
-        h.down_to(accesskit::Role::CheckBox, crate::controllers::CROUCH_WALK);
+        h.down_to(
+            accesskit::Role::CheckBox,
+            crate::text::Text::CrouchWalk.get(),
+        );
         h.press(&[Nav::Activate]);
         let k = DeviceId::Keyboard;
         assert!(
@@ -883,7 +886,10 @@ mod tests {
                 .crouch_walk_os
         );
         h.press(&[Nav::Down]);
-        assert!(h.on(accesskit::Role::CheckBox, crate::controllers::LEDGEDASH));
+        assert!(h.on(
+            accesskit::Role::CheckBox,
+            crate::text::Text::Ledgedash.get()
+        ));
         h.press(&[Nav::Activate]);
         let o = h.panel.settings.controllers.box_options(&k);
         assert!(o.melee.disable_ledgedash_socd_override);
@@ -892,14 +898,17 @@ mod tests {
         h.press(&[Nav::Right]);
         let o = h.panel.settings.controllers.box_options(&k);
         assert_eq!(o.melee.custom_airdodge, Some((52, 30)));
-        h.down_to(accesskit::Role::CheckBox, crate::controllers::BOX_READING);
+        h.down_to(
+            accesskit::Role::CheckBox,
+            crate::text::Text::BoxReading.get(),
+        );
         assert!(h.panel.settings.controllers.reads_box(&first));
         h.press(&[Nav::Activate]);
         let c = &h.panel.settings.controllers;
         assert!(!c.reads_box(&first));
         h.press(&[Nav::Down]);
         assert!(
-            h.on(accesskit::Role::CheckBox, crate::controllers::EXACT),
+            h.on(accesskit::Role::CheckBox, crate::text::Text::Exact.get()),
             "the box read as a gamepad can read exact"
         );
     }

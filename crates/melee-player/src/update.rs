@@ -37,13 +37,6 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// The most of GitHub's answer read (a release's JSON is a few KB to some tens).
 const MAX_ANSWER: u64 = 1 << 20;
 
-/// The notice's link (player-facing text, task 24's).
-pub const OPEN_RELEASE: &str = "Open the release page";
-/// The setting's label and its help line.
-pub const CHECK_LABEL: &str = "Check for updates";
-pub const CHECK_HELP: &str =
-    "Once a day, asks GitHub whether a newer release exists. Nothing is downloaded.";
-
 /// A newer release than the running one, by its tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
@@ -58,7 +51,7 @@ impl Release {
 
     /// The panel's line about it.
     pub fn notice(&self) -> String {
-        format!("melee-hd {} is out.", self.version())
+        crate::text::Text::UpdateNotice.with(&[("version", &self.version())])
     }
 
     /// The release's page on GitHub, made from the repository and the tag (checked by
