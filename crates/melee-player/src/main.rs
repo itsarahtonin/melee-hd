@@ -71,6 +71,9 @@
 mod bench_frames;
 mod capture;
 mod channel;
+mod comm;
+#[cfg(test)]
+mod comm_tests;
 mod console;
 mod controllers;
 #[cfg(test)]
@@ -79,6 +82,8 @@ mod dialogs;
 mod display;
 #[cfg(test)]
 mod display_tests;
+mod dolphin;
+mod dump;
 #[cfg(windows)]
 mod early;
 mod feedback;
@@ -331,6 +336,19 @@ struct Args {
     /// The ruleset the console's next power-on runs (`--ruleset`, the panel's Ruleset): never
     /// a recorded session's (its own) or a replay's.
     ruleset: Ruleset,
+    /// Slippi Dolphin's playback command line ([`comm`]): the comm file (`-i`), `--cout`,
+    /// `--hide-seekbar`, `-b` (accepted: the playback Dolphin doesn't quit at a replay's end
+    /// either), the user folder (`-u`) and the dumps' folder and name.
+    comm: Option<String>,
+    cout: bool,
+    hide_seekbar: bool,
+    batch: bool,
+    user: Option<String>,
+    output_dir: Option<String>,
+    output_base: Option<String>,
+    /// Plays the comm file's replays in no window, as fast as they run, and quits when they
+    /// end (`--hidden`, and whenever the user folder turns a dump on: [`dolphin`]).
+    hidden: bool,
 }
 
 /// The command line's usage, with the characters and stages melee-sim has ported.
@@ -350,6 +368,7 @@ fn usage() -> String {
          developers: [--unfinished-stages] plays a stage or character not offered yet, which can stop mid-match; [--debug-level off|debug-rom|develop] the developer setting's debug level from power-on\n\
          console: [--power-on] boots Melee from power-on into its menus; [--ruleset vanilla|slippi] the ruleset it runs (Slippi's: no memory card, no debug level); [--inputs FILE.inputs] plays a recorded session from power-on (with --bench, headless); [--record-session FILE] [--no-session-record] [--saves DIR] [--holds SCRIPT] (scripted controllers by tick, MONKEY_HOLD's form) [--card-after FILE] (the card as the session leaves it)\n\
          saves: [--import-save FILE.gci|.raw] [--export-save FILE.gci|.raw] [--unlock-all], each with [--saves DIR], then quit\n\
+         slippi dolphin's playback: [-i|--slippi-input COMM.json] plays the replays a Slippi comm file names, as Slippi Dolphin's playback does (modes normal, mirror and queue), following the file as it changes; [-e|--exec ISO] the disc; [-b|--batch]; [--hide-seekbar] hides the replay viewer's bar; [--cout] prints the playback's lines ([FILE_PATH], [PLAYBACK_START_FRAME], [GAME_END_FRAME], [CURRENT_FRAME] N, ...); [-u|--user DIR] the user folder, whose Config/Dolphin.ini's DumpFrames and DumpAudio dump the frames (through ffmpeg if it's on the path, else uncompressed) and the sound to its Dump folder as framedump0.avi and dspdump.wav; [--output-directory DIR] [-o|--output-filename-base NAME] where the dumps go and their name; [--hidden] plays in no window, as dumping does, and quits when the comm file's replays end; Dolphin's -v|--video_backend, -a|--audio_emulation, -c|--confirm and --slippi-spectator-port (with their values), -d and -l are accepted and ignored\n\
          with no --p1..--p4, --stage, --replay or --inputs, Melee boots from power-on with the native save; Esc opens the settings\n\
          the disc is --disc's, else SSBM_DISC's, else the one the disc picker asked for and remembered",
         names(roster::offered_characters().map(|c| c.keys[0]).collect()),
@@ -433,10 +452,18 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         unlock_all: false,
         card_after: None,
         ruleset: front::DEFAULT_RULESET,
+        comm: None,
+        cout: false,
+        hide_seekbar: false,
+        batch: false,
+        user: None,
+        output_dir: None,
+        output_base: None,
+        hidden: false,
     };
     // Whether the command line names a match.
     let mut chosen = false;
-    let mut it = args.into_iter();
+    let mut it = comm::split_long_values(args).into_iter();
     let size = |s: &str| -> Result<(u32, u32), String> {
         let (w, h) = s.split_once('x').ok_or("a size is WxH")?;
         Ok((
@@ -447,7 +474,31 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
-            "--disc" => a.disc = value()?,
+            "--disc" | "-e" | "--exec" => a.disc = value()?,
+            // Slippi Dolphin's playback arguments ([`comm`]).
+            "-i" | "--slippi-input" => {
+                a.comm = Some(value()?);
+                chosen = true;
+            }
+            "-b" | "--batch" => a.batch = true,
+            "--hide-seekbar" => a.hide_seekbar = true,
+            "--cout" => a.cout = true,
+            "-u" | "--user" => a.user = Some(value()?),
+            "--output-directory" => a.output_dir = Some(value()?),
+            "-o" | "--output-filename-base" => a.output_base = Some(value()?),
+            "--hidden" => a.hidden = true,
+            // Dolphin's other options a tool may pass, taken and ignored: its video backend and
+            // audio emulation, confirm on stop, the spectator port, its debugger and logger.
+            "-v"
+            | "--video_backend"
+            | "-a"
+            | "--audio_emulation"
+            | "-c"
+            | "--confirm"
+            | "--slippi-spectator-port" => {
+                value()?;
+            }
+            "-d" | "--debugger" | "-l" | "--logger" => {}
             "--p1" | "--p2" | "--p3" | "--p4" => {
                 let port = usize::from(arg.as_bytes()[3] - b'1');
                 let name = value()?;
@@ -698,7 +749,7 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
     a.front = !chosen && a.bench.is_none();
     a.power_on |= a.front;
     let console = a.power_on || a.inputs.is_some();
-    if a.replay.is_none() && !a.front && !a.unfinished_stages && !console {
+    if a.replay.is_none() && a.comm.is_none() && !a.front && !a.unfinished_stages && !console {
         let characters: Vec<u8> = a.players.iter().map(|p| p.0).collect();
         if let Some(why) = roster::characters_refusal(&characters) {
             return Err(format!("{why} (--unfinished-stages plays it anyway)"));
@@ -750,6 +801,10 @@ struct Session {
     /// before every tick and prediction, on whichever thread runs them: the power-on and a
     /// replay's start run on threads of their own.
     fp: FpMode,
+    /// A replay a Slippi comm file named: the playback Dolphin's part of its play ([`comm`]),
+    /// and the frame the last tick read with whether it's fast-forwarded (not shown).
+    cli: Option<Box<comm::Player>>,
+    cli_read: Option<(i32, bool)>,
 }
 
 impl Platform {
@@ -1102,6 +1157,8 @@ impl Session {
             length: None,
             console: Some(platform),
             fp,
+            cli: None,
+            cli_read: None,
         };
         if let Some(snd) = &mut session.sound {
             let power::Run::Console(s) = &mut session.run else {
@@ -1143,12 +1200,25 @@ impl Session {
     }
 
     fn start(a: &Args) -> Result<Session, String> {
-        let disc = Disc::open(restore::playable(&a.disc))
-            .map_err(|e| format!("{}: {}", a.disc, settings::why(&e)))?;
-        let (settings, replay) = match &a.replay {
+        let replay = match &a.replay {
             Some(path) => {
                 let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-                let replay = Replay::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
+                Some((
+                    Replay::parse(&bytes).map_err(|e| format!("{path}: {e}"))?,
+                    path.clone(),
+                ))
+            }
+            None => None,
+        };
+        Session::start_with(a, replay)
+    }
+
+    /// [`Session::start`] with the replay read already (and its file's name, for errors).
+    fn start_with(a: &Args, replay: Option<(Replay, String)>) -> Result<Session, String> {
+        let disc = Disc::open(restore::playable(&a.disc))
+            .map_err(|e| format!("{}: {}", a.disc, settings::why(&e)))?;
+        let (settings, replay) = match replay {
+            Some((replay, path)) => {
                 melee_sim::gekko_fp::set_fp_mode(replay_fp(&replay));
                 let s = Settings::from_replay(&melee_slippi::start(&replay))
                     .map_err(|e| format!("{path}: {e}"))?;
@@ -1234,6 +1304,8 @@ impl Session {
             console: None,
             // The mode the match started in.
             fp: melee_sim::gekko_fp::fp_mode(),
+            cli: None,
+            cli_read: None,
         })
     }
 
@@ -1280,9 +1352,14 @@ impl Session {
                 }
                 f
             }
-            (power::Run::Match(m), _) => match &self.replay {
-                Some(r) => m.step_replay(&mut melee_slippi::Device(r)),
-                None => m.step(pads),
+            (power::Run::Match(m), _) => match (&mut self.replay, &mut self.cli) {
+                (Some(r), Some(p)) => {
+                    let (f, read) = comm::step(m, r, p);
+                    self.cli_read = read;
+                    f
+                }
+                (Some(r), None) => m.step_replay(&mut melee_slippi::Device(r)),
+                (None, _) => m.step(pads),
             },
             (power::Run::Console(_), None) => unreachable!("a console without its platform"),
         };
@@ -2880,9 +2957,9 @@ impl App {
         };
         let scan = self.scan.as_mut().map(|s| (s, meta));
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
-        // The replay viewer's bar, while it shows.
+        // The replay viewer's bar, while it shows (never with `--hide-seekbar`).
         let bar = (self.viewer.as_ref())
-            .filter(|v| v.bar_shows(Instant::now()))
+            .filter(|v| v.bar_shows(Instant::now()) && !self.args.hide_seekbar)
             .map(|v| v.bar_text(self.ticks));
         if bar.is_some() && self.bar_painter.is_none() {
             let mut p = ui::Painter::new(&self.gpu, shown.format());
@@ -3809,6 +3886,61 @@ impl App {
         self.open_panel();
     }
 
+    /// A comm file's replay starting ([`comm`]): the frames before its start frame (in mirror
+    /// mode, before the newest frame the file holds) fast-forwarded by a seek, which shows none.
+    fn comm_start(&mut self) {
+        let Some(s) = &self.session else { return };
+        let Some(p) = &s.cli else { return };
+        let Some(first) = (s.replay.as_ref()).and_then(|r| r.frames.keys().next().copied()) else {
+            return;
+        };
+        let target = if p.comm.settings.mirror() {
+            p.latest
+        } else {
+            p.comm.current.start_frame
+        };
+        if target > first {
+            self.viewer_seek((i64::from(target) - i64::from(first) + 1) as u64);
+        }
+    }
+
+    /// The comm file looked at once the comm file's replay playing ended: the next replay it
+    /// names replaces it (its sound on the same output). Whether one did.
+    fn comm_next(&mut self) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        if !s.ended || self.stopped.is_some() {
+            return false;
+        }
+        let Some(mut p) = s.cli.take() else {
+            return false;
+        };
+        let Some(loaded) = p.poll() else {
+            s.cli = Some(p);
+            return false;
+        };
+        let mut args = self.args.clone();
+        args.mute = true;
+        eprintln!("playing the replay {}", loaded.watch.path);
+        match dolphin::session_for(&args, loaded, *p) {
+            Ok(mut next) => {
+                sound::hand_over(s.sound.as_mut(), next.sound.as_mut());
+                self.drop_session();
+                self.powered_on(next);
+                self.comm_start();
+                true
+            }
+            Err((e, p)) => {
+                eprintln!("{e}");
+                if let Some(s) = &mut self.session {
+                    s.cli = Some(p);
+                }
+                false
+            }
+        }
+    }
+
     /// `--viewer-script`'s controls from now, for a replay with the viewer.
     fn start_script(&mut self) {
         if self.viewer.is_some() {
@@ -3880,7 +4012,9 @@ impl App {
         let (Some(shown), Some(image)) = (&mut self.shown, &self.last_image) else {
             return;
         };
-        let bar = (self.viewer.as_ref()).map(|v| v.bar_text(v.seek.map_or(self.ticks, |s| s.at)));
+        let bar = (self.viewer.as_ref())
+            .filter(|_| !self.args.hide_seekbar)
+            .map(|v| v.bar_text(v.seek.map_or(self.ticks, |s| s.at)));
         if bar.is_some() && self.bar_painter.is_none() {
             let mut p = ui::Painter::new(&self.gpu, shown.format());
             p.clear = false;
@@ -4542,6 +4676,11 @@ impl ApplicationHandler for App {
                 p.hooks.asked = false;
             }
             self.open_panel();
+        }
+        // A comm file's replay that ended: what the file names next plays.
+        if self.comm_next() {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
         }
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
         // A replay's viewer: its controllers read, a seek's slice or a rewind's step run; while
@@ -5670,6 +5809,9 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     if let Some(ticks) = args.bench {
         return bench(&args, ticks);
     }
+    if args.comm.is_some() && args.hidden {
+        return dolphin::run(&args);
+    }
     // The console from power-on, with the settings panel: its settings in the command line,
     // and its power-on in the background once the window is up.
     let front = args.front.then(|| {
@@ -5705,7 +5847,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     let session = if args.front {
         None
     } else {
-        match Session::open(&args) {
+        match dolphin::open(&args).unwrap_or_else(|| Session::open(&args)) {
             Ok(s) => {
                 progress::mark("the match loaded");
                 Some(s)
@@ -5886,6 +6028,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     // A replay from the command line has the viewer's controls.
     app.viewer = app.session.as_ref().and_then(|s| app.viewer_of(s));
     app.start_script();
+    app.comm_start();
     // The player's ports and bindings (the Controllers tab's).
     if let Some(f) = &app.front {
         app.inputs.set_config(f.panel.settings.controllers.clone());
@@ -6105,7 +6248,12 @@ fn main() -> ExitCode {
     }
     // The GPU starts beside the launch's dialogs and checks (a benchmark and the panel's
     // screenshot start their own).
-    let gpu = (args.bench.is_none() && args.settings_shot.is_none()).then(start_gpu);
+    // Slippi Dolphin's command line plays hidden when asked, and when it dumps ([`dolphin`]).
+    if args.comm.is_some() {
+        args.hidden |= dolphin::dump_config(&args).any();
+    }
+    let hidden = args.comm.is_some() && args.hidden;
+    let gpu = (args.bench.is_none() && args.settings_shot.is_none() && !hidden).then(start_gpu);
     // The disc picker on the main thread, where macOS wants its dialogs. An NKit image the player
     // said yes to restoring is restored in the window, which shows how far it has come.
     let mut restore = None;

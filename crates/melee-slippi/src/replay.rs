@@ -143,7 +143,12 @@ pub fn raw_events(file: &[u8]) -> Result<&[u8], ReplayError> {
         return Err(ReplayError::NotSlippi);
     }
     let len = u32::from_be_bytes(file[11..15].try_into().unwrap()) as usize;
-    let end = (15 + len).min(file.len());
+    // A replay still being written records its length as 0 until it ends: all of it so far.
+    let end = if len == 0 {
+        file.len()
+    } else {
+        (15 + len).min(file.len())
+    };
     Ok(&file[15..end])
 }
 
@@ -307,4 +312,31 @@ fn pre_frame(r: &mut Reader) -> PlayerFrame {
     p.cstick_x_raw = r.u8();
     p.cstick_y_raw = r.u8();
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A replay still being written records its event stream's length as 0 (Slippi writes it
+    /// at the end): it's read to the file's end, its last event cut short left out.
+    #[test]
+    fn a_replay_still_being_written_reads_to_its_end() {
+        let path = melee_local_data::bench_replay("ganon-captain-fd");
+        let whole = std::fs::read(&path).expect("the benchmark replay");
+        let done = Replay::parse(&whole).expect("the replay");
+        let len = u32::from_be_bytes(whole[11..15].try_into().unwrap()) as usize;
+        let mut written = whole[..15 + len].to_vec();
+        written[11..15].copy_from_slice(&[0; 4]);
+        let r = Replay::parse(&written).expect("the replay so far");
+        assert_eq!(r.frames, done.frames);
+        assert!(r.game_ended);
+        // Cut in the middle of an event: the frames before it are all there.
+        written.truncate(15 + len / 2 + 3);
+        let r = Replay::parse(&written).expect("half the replay");
+        assert!(!r.game_ended);
+        let last = *r.frames.keys().next_back().unwrap();
+        assert!(last > 5000 && last < *done.frames.keys().next_back().unwrap());
+        assert!(r.frames.range(..last).all(|(i, f)| done.frames[i] == *f));
+    }
 }
