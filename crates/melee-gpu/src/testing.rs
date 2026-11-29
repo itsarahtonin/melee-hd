@@ -76,7 +76,7 @@ fn shared() -> Option<&'static Shared> {
         let (instance, adapter, _) = crate::needs::choose(None)?;
         let limits = crate::needs::limits(&adapter)?;
         let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
+        if crate::needs::software(&info) {
             return Err(format!("{} is a software adapter", info.name));
         }
         let devices = SETS

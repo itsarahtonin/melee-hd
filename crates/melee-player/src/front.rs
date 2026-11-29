@@ -55,6 +55,18 @@ pub const RENDERER_OPENGL_HELP: &str =
 /// (`melee_gpu::Renderer::with_device_efb`).
 pub const MSAA_OPENGL_HELP: &str =
     "Off with OpenGL, which can't read an antialiased picture's depth back.";
+/// The notice over the picture at start when the player draws with a software rasterizer, not a
+/// GPU (`crate::present::StartNotice`).
+pub const SOFTWARE_NOTICE: &str =
+    "No usable graphics card: drawing in software, slowly and with flaws in the picture";
+
+/// The panel's Display section's warning when the player draws with the software rasterizer
+/// `adapter` (`melee_gpu::needs::software`).
+pub fn software_warning(adapter: &str) -> String {
+    format!(
+        "Drawing in software ({adapter}): no graphics card melee-hd can use was found. Expect a low frame rate and flaws in the picture. Updating the graphics driver may help."
+    )
+}
 
 /// The Screen filter's words (task 18's, proposed for Sarah's sign-off): its help line, which
 /// says it's apart from Added delay, the preset's rows and what the present found of the preset.
@@ -1395,6 +1407,13 @@ impl Panel {
         let mut action = None;
         let s = &mut self.settings;
         section(ui, "Display");
+        if let Some(adapter) = crate::present::software() {
+            ui.scope(|ui| {
+                ui.set_max_width(440.0);
+                ui.colored_label(ui.visuals().warn_fg_color, software_warning(&adapter));
+            });
+            ui.add_space(4.0);
+        }
         egui::Grid::new("display")
             .num_columns(2)
             .spacing([16.0, 8.0])
