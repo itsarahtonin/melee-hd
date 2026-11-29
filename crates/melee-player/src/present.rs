@@ -1016,6 +1016,13 @@ impl Shown {
         self.fullscreen
     }
 
+    /// Whether the desktop compositor composes the window's frames, showing each a refresh after
+    /// it takes it: a window (not fullscreen) on Windows, on Vulkan (presented by copy) and DX12
+    /// (by flip) alike. Fullscreen frames flip independently there.
+    pub fn composed(&self) -> bool {
+        cfg!(windows) && !self.fullscreen
+    }
+
     /// Makes the window borderless fullscreen on the monitor it's on, or a window again. The
     /// surface follows the resize the window then gets.
     pub fn set_fullscreen(&mut self, on: bool) {
