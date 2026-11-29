@@ -28,8 +28,9 @@
 //! **Aligned frames.** Where the just-in-time tick knows the display's refresh times and aligns
 //! to them ([`crate::jit`]), [`Pacer::align`] starts each frame its measured lead before the
 //! refresh it's meant for, and that refresh is the frame's display time. A frame measured on
-//! screen later than its refresh ([`crate::jit::OnScreen`]) moves the next one on past the
-//! frames queued behind it ([`Pacer::shown_late`]).
+//! screen later than its refresh, or one the GPU finished too late for it by the estimate,
+//! measured or not ([`crate::jit::OnScreen`]), moves the next one on past the frames queued
+//! behind it ([`Pacer::shown_late`]), as one frame a tick takes the late refresh after a miss.
 
 use std::time::{Duration, Instant};
 
@@ -240,10 +241,11 @@ impl Pacer {
         self.next = t.checked_sub(lead).unwrap_or(now).max(now);
     }
 
-    /// Aligned, a frame was measured on screen `by` later than the refresh it was meant for
-    /// ([`crate::jit::Verdict::Late`]): the frames presented since queue behind it, a refresh
-    /// late each, so the next frame (and its due time) moves on by `by`, leaving a refresh empty
-    /// for the queue to drain.
+    /// Aligned, a frame shows `by` later than the refresh it was meant for, measured or the GPU
+    /// having missed it by the estimate ([`crate::jit::Verdict::Late`]): the frames presented
+    /// since queue behind it, a refresh late each, so the next frame (and its due time) moves on
+    /// by `by`, leaving a refresh empty for the queue to drain. A frame already presented when
+    /// the miss is known is one of the queue: the frame after it moves on.
     pub fn shown_late(&mut self, by: Duration) {
         if let Some(l) = &mut self.last_target {
             *l += by;
@@ -589,20 +591,62 @@ mod tests {
         );
     }
 
-    /// Aligned frames a refresh each at 60 Hz (Extrapolate's), against a simulated compositor
-    /// that needs each frame `deadline` before its refresh (beyond the flip's latch) and shows
-    /// frames in order, one a refresh, frame `hiccup` a refresh later still; the frames' lead
-    /// as the player keeps it (`frame_lead`: the GPU's misses by the estimate), and when
-    /// `feedback` the measured times through [`crate::jit::OnScreen`] once each has shown:
-    /// (late frames in the last third, all frames there, what the measured misses added).
-    fn paced_against(
+    /// A simulated display for [`paced`]: aligned frames a refresh each (Extrapolate's), the
+    /// display refreshing `hz` times a second and showing frames in order, one a refresh (FIFO,
+    /// or a compositor's queue), each once it's ready and `deadline` before its refresh beyond
+    /// the flip's latch, frame `hiccup` a refresh later still.
+    struct Display {
+        hz: f64,
         deadline: Duration,
         hiccup: Option<u64>,
+        /// Frame n's cost from its start to the GPU having finished it, in ms.
+        cost: fn(u64) -> f64,
+        /// The measured times come back through [`crate::jit::OnScreen`] once each frame has
+        /// shown.
         feedback: bool,
-    ) -> (usize, usize, Duration) {
-        use crate::jit::{LATCH, Lead, OnScreen, Verdict, shown_at};
+        /// A frame the GPU missed its refresh with moves the next on as its GPU time comes in
+        /// ([`crate::jit::OnScreen::ready`]); without, main's pacer before 2026-11-28, which
+        /// left the frames queued behind it.
+        drain: bool,
+    }
+
+    /// What [`paced`] ran: each frame's (start, refresh meant for, refresh shown at), the GPU's
+    /// estimated misses, the refreshes left empty, and what the measured misses added.
+    struct Paced {
+        frames: Vec<(Instant, Instant, Instant)>,
+        missed: usize,
+        drained: usize,
+        added: Duration,
+        t0: Instant,
+        refresh: Duration,
+    }
+
+    impl Paced {
+        /// Frames shown a refresh or more after the refresh they were meant for, of those
+        /// started from `from` seconds on, and all of them.
+        fn late(&self, from: f64) -> (usize, usize) {
+            let after: Vec<_> = (self.frames.iter())
+                .filter(|f| (f.0 - self.t0).as_secs_f64() >= from)
+                .collect();
+            let late = after.iter().filter(|f| f.2 > f.1 + self.refresh / 2);
+            (late.count(), after.len())
+        }
+
+        /// Each frame's start and refresh, from the first.
+        fn timing(&self) -> Vec<(Duration, Duration)> {
+            (self.frames.iter())
+                .map(|f| (f.0 - self.t0, f.1 - self.t0))
+                .collect()
+        }
+    }
+
+    /// Runs `seconds` of aligned paced frames against `d`, the frames' lead as the player keeps
+    /// it (`frame_lead`: the GPU's misses by the estimate), the GPU's finishing times and the
+    /// measured times coming in when they happen, before the next frame due after them.
+    fn paced(d: &Display, seconds: f64) -> Paced {
+        use crate::jit::{LATCH, Lead, OnScreen, Verdict, missed_by};
         let t0 = Instant::now();
-        let refresh = TICK;
+        let refresh = Duration::from_secs_f64(1.0 / d.hz);
         let grid = Grid {
             phase: t0,
             period: refresh,
@@ -610,28 +654,35 @@ mod tests {
         let mut p = Pacer::new(TICK, refresh, false, t0);
         let mut lead = Lead::new(crate::jit::DEFAULT_MARGIN, TICK / 2);
         let mut on = OnScreen::default();
-        let mut pending: std::collections::VecDeque<(u64, Instant)> = Default::default();
-        let mut shown: Vec<(Instant, Instant, Instant)> = Vec::new();
+        // (when it comes, frame, Some(the GPU's lateness, if it missed) or None (its time on
+        // screen)), by when.
+        let mut pending: Vec<(Instant, u64, Option<Option<Duration>>)> = Vec::new();
+        let mut frames = Vec::new();
+        let (mut missed, mut drained) = (0, 0);
         let mut last: Option<Instant> = None;
         p.align(t0, Some(grid), lead.get());
-        let seconds = 60.0;
         let mut n = 0u64;
         loop {
-            // The times of frames shown before the next is due come in while it waits.
-            while let Some(&(k, at)) = pending.front()
+            pending.sort_by_key(|e| e.0);
+            while let Some(&(at, k, what)) = pending.first()
                 && at <= p.due()
             {
-                pending.pop_front();
-                if feedback && let Some(v) = on.displayed(k, at, refresh) {
-                    match v {
-                        Verdict::OnTime { .. } => lead.shown(false),
-                        Verdict::Late { by, blame, .. } => {
-                            p.shown_late(by);
-                            if blame {
-                                lead.shown(true);
-                            }
+                pending.remove(0);
+                let verdict = match what {
+                    Some(late) => on.ready(k, late).filter(|_| d.drain),
+                    None if d.feedback => on.displayed(k, at, refresh),
+                    None => None,
+                };
+                match verdict {
+                    Some(Verdict::OnTime { .. }) => lead.shown(false),
+                    Some(Verdict::Late { by, blame, .. }) => {
+                        p.shown_late(by);
+                        drained += 1;
+                        if blame {
+                            lead.shown(true);
                         }
                     }
+                    None => {}
                 }
             }
             let now = p.due();
@@ -642,36 +693,64 @@ mod tests {
             let tick_due = t0 + TICK * ((now - t0).as_nanos() / TICK.as_nanos()) as u32;
             p.start(now, tick_due);
             n += 1;
-            // Costs 4 to 5.5 ms, evenly spread.
-            let cost = ms(4.0 + 1.5 * ((n as f64 * 0.618_034) % 1.0));
+            let cost = ms((d.cost)(n));
             let ready = now + cost;
             lead.add(cost);
-            let missed = shown_at(grid, target, ready) > target;
-            if missed {
+            let late = missed_by(Some(grid), target, ready, refresh);
+            if late.is_some() {
+                missed += 1;
                 lead.missed();
             } else {
                 lead.met();
             }
             on.sent(n, target, true);
-            on.ready(n, missed);
-            let mut at = grid.at_or_after(ready + LATCH + deadline);
+            pending.push((ready, n, Some(late)));
+            let mut at = grid.at_or_after(ready + LATCH + d.deadline);
             if let Some(l) = last {
                 at = at.max(l + refresh);
             }
-            if hiccup == Some(n) {
+            if d.hiccup == Some(n) {
                 at += refresh;
             }
             last = Some(at);
-            pending.push_back((n, at));
-            shown.push((now, target, at));
+            pending.push((at, n, None));
+            frames.push((now, target, at));
             p.align(now + ms(1.0), Some(grid), lead.get());
         }
-        let third: Vec<_> = shown
-            .iter()
-            .filter(|f| (f.0 - t0).as_secs_f64() >= seconds * 2.0 / 3.0)
-            .collect();
-        let late = third.iter().filter(|f| f.2 > f.1 + refresh / 2).count();
-        (late, third.len(), lead.screen())
+        Paced {
+            frames,
+            missed,
+            drained,
+            added: lead.screen(),
+            t0,
+            refresh,
+        }
+    }
+
+    /// Costs of 4 to 5.5 ms, evenly spread: a 60 Hz display's frames never miss.
+    fn even(n: u64) -> f64 {
+        4.0 + 1.5 * ((n as f64 * 0.618_034) % 1.0)
+    }
+
+    /// Aligned paced frames at 60 Hz against a compositor needing each `deadline` before its
+    /// refresh, frame `hiccup` shown a refresh late: (late frames in the last third, all frames
+    /// there, what the measured misses added).
+    fn paced_against(
+        deadline: Duration,
+        hiccup: Option<u64>,
+        feedback: bool,
+    ) -> (usize, usize, Duration) {
+        let d = Display {
+            hz: 1.0 / TICK.as_secs_f64(),
+            deadline,
+            hiccup,
+            cost: even,
+            feedback,
+            drain: true,
+        };
+        let r = paced(&d, 60.0);
+        let (late, all) = r.late(40.0);
+        (late, all, r.added)
     }
 
     /// Aligned paced frames against a compositor with a deadline: estimated, nearly all show a
@@ -708,6 +787,99 @@ mod tests {
             paced_against(Duration::ZERO, Some(300), true),
             (0, 1200, Duration::ZERO)
         );
+    }
+
+    /// The GPU missing a paced frame's refresh (a spike every 300 frames), at 60 Hz (costs of 4
+    /// to 5.5 ms) and 144 Hz (2 to 3 ms), nothing measured: the frames after it queued behind
+    /// it, each a refresh late, until a refresh no frame was meant for, which aligned frames a
+    /// refresh each never leave (main's pacer: nearly every frame after the first spike late).
+    /// Taking the late refresh on the GPU's estimate, as one frame a tick does, the queue drains
+    /// at once: the missed frames are late and at most one frame queued behind each (presented
+    /// before the miss was known). Measured (Wayland, DX12), the same, the miss answered by the
+    /// estimate before its time on screen comes.
+    #[test]
+    fn an_estimated_miss_drains_the_frames_queued_behind_it() {
+        fn spikes60(n: u64) -> f64 {
+            even(n) + if n % 300 == 150 { 14.0 } else { 0.0 }
+        }
+        fn spikes144(n: u64) -> f64 {
+            2.0 + ((n as f64 * 0.618_034) % 1.0) + if n % 300 == 150 { 7.0 } else { 0.0 }
+        }
+        for (hz, cost) in [
+            (1.0 / TICK.as_secs_f64(), spikes60 as fn(u64) -> f64),
+            (144.0, spikes144),
+        ] {
+            let run = |feedback, drain| {
+                let d = Display {
+                    hz,
+                    deadline: Duration::ZERO,
+                    hiccup: None,
+                    cost,
+                    feedback,
+                    drain,
+                };
+                paced(&d, 30.0)
+            };
+            let main = run(false, false);
+            let (late, all) = main.late(0.0);
+            let first = main.frames.len().min(150);
+            assert!(main.missed >= 6, "{hz} Hz: {} missed", main.missed);
+            assert!(
+                late >= (all - first) * 9 / 10,
+                "{hz} Hz, main: {late} of {all} late"
+            );
+            for feedback in [false, true] {
+                let r = run(feedback, true);
+                let (late, all) = r.late(0.0);
+                eprintln!(
+                    "{hz:.0} Hz, a GPU miss every 300 frames, feedback {feedback}: {late} of {all} late ({} missed, {} refreshes left empty); main {} of {}",
+                    r.missed,
+                    r.drained,
+                    main.late(0.0).0,
+                    main.late(0.0).1
+                );
+                assert!(r.missed >= 6);
+                assert!(
+                    late <= r.missed * 2,
+                    "{hz} Hz, feedback {feedback}: {late} late"
+                );
+                assert!(r.drained >= r.missed / 2 && r.drained <= r.missed);
+                assert_eq!(r.added, Duration::ZERO, "the display never missed");
+            }
+        }
+    }
+
+    /// No miss, the GPU's or the display's: taking the late refresh on the estimate changes
+    /// nothing, every frame starting at the same time for the same refresh as main's pacer, at
+    /// 60 and 144 Hz, measured or not.
+    #[test]
+    fn no_misses_leave_the_frames_timing_as_it_was() {
+        fn quick(n: u64) -> f64 {
+            1.5 + ((n as f64 * 0.618_034) % 1.0)
+        }
+        for hz in [1.0 / TICK.as_secs_f64(), 144.0] {
+            for feedback in [false, true] {
+                let run = |drain| {
+                    let d = Display {
+                        hz,
+                        deadline: Duration::ZERO,
+                        hiccup: None,
+                        cost: if hz < 100.0 { even } else { quick },
+                        feedback,
+                        drain,
+                    };
+                    paced(&d, 30.0)
+                };
+                let (with, without) = (run(true), run(false));
+                assert_eq!((with.missed, with.drained), (0, 0), "{hz} Hz");
+                assert_eq!(with.late(0.0).0, 0);
+                assert_eq!(
+                    with.timing(),
+                    without.timing(),
+                    "{hz} Hz, feedback {feedback}"
+                );
+            }
+        }
     }
 
     #[test]
