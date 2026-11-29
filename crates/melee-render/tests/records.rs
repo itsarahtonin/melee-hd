@@ -147,6 +147,11 @@ fn records_are_the_stream(name: &str) {
         });
         let fifo = stream.frame_blended(&m.game, &m.data, draws, blend);
         let r = records.frame_records(&m.game, &m.data, draws, blend);
+        // From the first frame, whose stream starts with `GXInit`'s commands.
+        assert!(
+            r.encode() == fifo,
+            "{name} tick {n}: the records aren't the stream"
+        );
         // Piped as the fast renderer's threads take it, piece by piece on the stream's thread,
         // the pieces' storage going round from frame to frame.
         let mut pieces = Pieces::default();

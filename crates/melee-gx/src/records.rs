@@ -42,6 +42,9 @@ pub enum Op {
     /// A one-byte command that changes no state the GPU's draws read (`GXInvalidateVtxCache`'s
     /// 0x48).
     Single(u8),
+    /// Commands as the stream's bytes, `len` at `at` in [`Records::bytes`]: what was written
+    /// before records were on (`GXInit`'s, at the first frame), run as the stream runs them.
+    Stream { at: u32, len: u32 },
 }
 
 impl Op {
@@ -55,6 +58,7 @@ impl Op {
             Op::Call { .. } => 9,
             Op::Nops(n) => u32::from(n),
             Op::Single(_) => 1,
+            Op::Stream { len, .. } => len,
         }
     }
 }
@@ -82,6 +86,8 @@ pub struct Counts {
     /// Display lists run as the stream's commands: the fallback, the list read from memory and
     /// parsed as the stream would run it.
     pub streamed: u64,
+    /// Bytes of commands run as the stream's ([`Op::Stream`]).
+    pub stream_bytes: u64,
 }
 
 impl Counts {
@@ -91,6 +97,7 @@ impl Counts {
         self.named += o.named;
         self.by_address += o.by_address;
         self.streamed += o.streamed;
+        self.stream_bytes += o.stream_bytes;
     }
 }
 
@@ -129,6 +136,16 @@ impl Records {
             count,
             at,
             len: 0,
+        });
+    }
+
+    /// Adds commands as the stream's bytes, whole ones.
+    pub fn stream(&mut self, bytes: &[u8]) {
+        let at = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(bytes);
+        self.ops.push(Op::Stream {
+            at,
+            len: bytes.len() as u32,
         });
     }
 
@@ -199,6 +216,7 @@ fn encode_op(r: &Records, op: &Op, out: &mut Vec<u8>) {
         }
         Op::Nops(n) => out.extend(std::iter::repeat_n(0, usize::from(n))),
         Op::Single(code) => out.push(code),
+        Op::Stream { at, len } => out.extend_from_slice(&r.bytes[at as usize..(at + len) as usize]),
     }
 }
 
@@ -255,6 +273,12 @@ impl State {
                     self.run_list(mem, addr, size, out, digests);
                 }
                 Op::Nops(_) | Op::Single(_) => {}
+                Op::Stream { at, len } => {
+                    let bytes = &r.bytes[at as usize..(at + len) as usize];
+                    let used = self.run(mem, bytes, out, digests);
+                    assert_eq!(used, bytes.len(), "records' stream ends inside a command");
+                    counts.stream_bytes += u64::from(len);
+                }
             }
             mem.op();
         }
@@ -318,7 +342,7 @@ mod tests {
         r.ops.push(Op::Cp(0x50, 1 << 9));
         r.ops.push(Op::Cp(0x70, 1 | 4 << 1));
         for _ in 0..2000 {
-            match next() % 7 {
+            match next() % 8 {
                 0 => {
                     let reg = match next() as u8 {
                         0x52 | 0x64 | 0x65 | 0x45..=0x48 => 0xFE,
@@ -349,6 +373,11 @@ mod tests {
                     name: 0,
                 }),
                 5 => r.ops.push(Op::Single(0x48)),
+                6 => {
+                    let mut b = vec![0x61];
+                    b.extend((next() & 0x0FFF_FFFF).to_be_bytes());
+                    r.stream(&b);
+                }
                 _ => r.ops.push(Op::Nops(32)),
             }
         }

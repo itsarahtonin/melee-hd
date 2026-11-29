@@ -254,6 +254,11 @@ impl Frames {
         self.gx.records = self.records.then(|| {
             let mut r = self.spare.pop().unwrap_or_default();
             r.clear();
+            // What was written as bytes before (`GXInit`'s, at the first frame) goes first.
+            if !self.gx.fifo.is_empty() {
+                r.stream(&self.gx.fifo);
+                self.gx.fifo.clear();
+            }
             r
         });
         let Frames {
