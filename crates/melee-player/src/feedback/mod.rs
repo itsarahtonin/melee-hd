@@ -57,6 +57,8 @@ pub struct Feedback {
     /// The source's name and whether it measured frames, kept for the log after it ends.
     name: Option<&'static str>,
     measures: bool,
+    /// Whether what it measures steers the frames (not with `MELEE_PRESENT_FEEDBACK=watch`).
+    steers: bool,
 }
 
 enum Os {
@@ -73,24 +75,35 @@ enum Os {
 
 impl Feedback {
     /// The source for `surface`, presented on `adapter`, in `window`: none where the system
-    /// has none (or `MELEE_PRESENT_FEEDBACK=0`).
+    /// has none (or `MELEE_PRESENT_FEEDBACK=0`). With `MELEE_PRESENT_FEEDBACK=watch` (for
+    /// measuring) the frames' measured times go to the latency log and nothing else: the pacing
+    /// runs as on a system that measures none, with the refreshes it knows (as Windows on Vulkan
+    /// does from the compositor's timing), and the log says when its frames really showed.
     pub fn new(
         adapter: &wgpu::Adapter,
         surface: &wgpu::Surface<'static>,
         window: &winit::window::Window,
     ) -> Feedback {
-        let off = std::env::var("MELEE_PRESENT_FEEDBACK").is_ok_and(|v| v == "0" || v == "off");
+        let var = std::env::var("MELEE_PRESENT_FEEDBACK").unwrap_or_default();
+        let off = var == "0" || var == "off";
+        let steers = var != "watch";
         let os = if off {
             None
         } else {
             Os::new(adapter, surface, window)
         };
         if let Some(o) = &os {
-            eprintln!("presentation feedback: {}", o.name());
+            let watch = if steers {
+                ""
+            } else {
+                " (watched: frames' times logged, not acted on)"
+            };
+            eprintln!("presentation feedback: {}{watch}", o.name());
         }
         Feedback {
             name: os.as_ref().map(Os::name),
             measures: os.as_ref().is_some_and(Os::measures_frames),
+            steers,
             os,
         }
     }
@@ -103,6 +116,12 @@ impl Feedback {
     /// Whether the source says when frames reached the screen (not only when refreshes come).
     pub fn measures_frames(&self) -> bool {
         self.measures
+    }
+
+    /// Whether the frames' measured times steer the frames (the display's kind, the measured
+    /// misses), or only go to the latency log (`MELEE_PRESENT_FEEDBACK=watch`).
+    pub fn steers(&self) -> bool {
+        self.steers
     }
 
     /// Lets the source go while the window's display connection still lives (the event loop

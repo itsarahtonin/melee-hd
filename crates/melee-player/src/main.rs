@@ -2132,6 +2132,13 @@ impl App {
             if done.wait_until(due) {
                 break;
             }
+            // The frames the GPU finished meanwhile, as [`App::run_due`] takes them in before a
+            // frame drawn without a tick beside it: one that missed its refresh moves this one on
+            // past the frames queued behind it ([`jit::OnScreen::ready`]).
+            self.collect_done();
+            if self.pacer.as_ref().is_some_and(|p| p.due() > due) {
+                continue;
+            }
             self.draw_now(Instant::now());
             drawn += 1;
         }
@@ -2347,26 +2354,34 @@ impl App {
                 (true, Some(g), None) => g.at_or_after(at + jit::LATCH),
                 _ => at,
             };
-            let missed = if f.paced {
+            // By how much the frame missed its refresh, if it did.
+            let late = if f.paced {
                 self.frame_lead.add(at.saturating_duration_since(f.start));
+                let period = self.pacer.as_ref().map_or(Duration::ZERO, |p| p.refresh());
                 f.target.map(|t| {
-                    let missed = self
-                        .grid
-                        .map_or(at + jit::LATCH > t, |g| jit::shown_at(g, t, at) > t);
+                    let late = jit::missed_by(self.grid, t, at, period);
                     self.jit.counts.targeted += 1;
-                    if missed {
+                    if late.is_some() {
                         self.jit.counts.missed += 1;
                         self.frame_lead.missed();
                     } else {
                         self.frame_lead.met();
                     }
-                    missed
+                    late
                 })
             } else {
-                self.jit.ready(f.start, f.target, at, self.grid)
+                // One frame a tick's schedule takes the late refresh itself
+                // ([`jit::Scheduler::ready`]): only whether it missed matters here.
+                (self.jit.ready(f.start, f.target, at, self.grid))
+                    .map(|m| m.then_some(Duration::ZERO))
             };
-            if let Some(m) = missed {
-                self.on_screen.ready(f.number, m);
+            let missed = late.map(|l| l.is_some());
+            // A paced frame that missed: the frames queued behind it are passed over now, as one
+            // frame a tick's are, measured or not.
+            if let Some(l) = late
+                && let Some(v) = self.on_screen.ready(f.number, l)
+            {
+                self.measured(v);
             }
             if let Some(r) = self.rows.iter_mut().find(|r| r.id == Some(id)) {
                 let from = r.tick.at.unwrap_or(f.start);
@@ -2383,12 +2398,17 @@ impl App {
         }
         // When frames reached the screen, where the system says: the rows' shown times, and
         // the display's kind from the refreshes read as they came.
-        let (measures, displayed) = match &mut self.shown {
-            Some(s) => (s.feedback().measures_frames(), s.displayed()),
-            None => (false, Vec::new()),
+        let (measures, steers, displayed) = match &mut self.shown {
+            Some(s) => (
+                s.feedback().measures_frames(),
+                s.feedback().steers(),
+                s.displayed(),
+            ),
+            None => (false, true, Vec::new()),
         };
         for d in displayed {
-            if d.exact {
+            // Watched only (`MELEE_PRESENT_FEEDBACK=watch`): the rows' times alone.
+            if d.exact && steers {
                 self.vrr.add(d.at);
                 if let Some(p) = &mut self.pacer {
                     p.displayed(d.at);
@@ -2425,8 +2445,9 @@ impl App {
         }
     }
 
-    /// What a frame's measured time on screen said: to the frames' lead and pacer with
-    /// Interpolate or Extrapolate, else to the ticks' schedule.
+    /// What a frame's time on screen said, measured or (a paced frame the GPU missed, by the
+    /// estimate, [`jit::OnScreen::ready`]) not: to the frames' lead and pacer with Interpolate or
+    /// Extrapolate, else to the ticks' schedule.
     fn measured(&mut self, v: jit::Verdict) {
         match v {
             jit::Verdict::OnTime { paced: true } => self.frame_lead.shown(false),
@@ -5962,8 +5983,9 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
                 g.period.as_secs_f64() * 1000.0
             )),
             lead.margin().as_secs_f64() * 1000.0,
-            // Only where frames were measured late on screen ([`jit::OnScreen`]).
-            if lead.screen().is_zero() && app.jit.counts.drained == 0 {
+            // Only where frames were measured late on screen ([`jit::OnScreen`]); a GPU miss's
+            // refresh left empty is no measurement.
+            if lead.screen().is_zero() && app.jit.counts.late_shown == 0 {
                 String::new()
             } else {
                 format!(

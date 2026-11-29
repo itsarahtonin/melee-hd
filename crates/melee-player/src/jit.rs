@@ -54,7 +54,10 @@
 //!   row, six seconds, every one with 2 to 9 ms to spare). The GPU's misses already leave that
 //!   refresh empty (the next tick takes a later one); a frame measured late does the same now
 //!   ([`Scheduler::shown_late`], [`crate::pacing::Pacer::shown_late`]), and the frames queued
-//!   behind it say nothing more.
+//!   behind it say nothing more. Interpolate's and Extrapolate's frames take the late refresh
+//!   on the GPU's miss too, measured or not, as one frame a tick's do ([`OnScreen::ready`]):
+//!   with nothing measured (Windows on Vulkan, X11) their queue drained only at a refresh no
+//!   frame happened to be meant for.
 //! - *The display needs frames earlier than the GPU's finishing time says.* A frame measured late
 //!   though the GPU finished it in time is a measured miss, which [`Lead::shown`] counts against
 //!   the frames measured on time: more than 1% of them late (the costs' percentile allows 1%) in
@@ -242,6 +245,31 @@ pub fn shown_at(grid: Grid, target: Instant, ready: Instant) -> Instant {
     } else {
         at
     }
+}
+
+/// By how much a frame meant for `target` and ready at `ready` misses it, the display
+/// refreshing at `grid`: none when it shows at `target` ([`shown_at`]), else the whole refreshes
+/// from `target` to the one it shows at (one at least). Without the refreshes, a frame not ready
+/// a [`LATCH`] before `target` misses it by one refresh of `period`.
+pub fn missed_by(
+    grid: Option<Grid>,
+    target: Instant,
+    ready: Instant,
+    period: Duration,
+) -> Option<Duration> {
+    match grid {
+        Some(g) => {
+            let at = shown_at(g, target, ready);
+            (at > target).then(|| refreshes(nanos_between(target, at), g.period))
+        }
+        None => (ready + LATCH > target).then_some(period),
+    }
+}
+
+/// `after` nanoseconds past a refresh in whole refreshes of `period`, rounded, one at least.
+fn refreshes(after: i128, period: Duration) -> Duration {
+    let p = period.as_nanos().max(1) as i128;
+    period * ((after + p / 2) / p).max(1) as u32
 }
 
 /// The margin asked for when none is (`--jit-margin`).
@@ -514,17 +542,30 @@ impl OnScreen {
         self.newest = self.newest.max(number);
     }
 
-    /// The GPU finished present `number`, missing its refresh by the estimate when `missed`.
-    pub fn ready(&mut self, number: u64, missed: bool) {
-        if let Some(s) = self.sent.iter_mut().find(|s| s.number == number) {
-            s.missed = Some(missed);
-        }
+    /// The GPU finished present `number`, missing its refresh by the estimate by `late` (whole
+    /// refreshes, [`missed_by`]). A frame drawn on the frames' own schedule that missed shows
+    /// that much late, and the frames presented since queue behind it, so its verdict comes now,
+    /// measured or not: [`Verdict::Late`], not the display's miss, and the frames queued behind
+    /// it say nothing more. One frame a tick's schedule takes the late refresh itself
+    /// ([`Scheduler::ready`]), and a frame queued behind a late one already answered is late by
+    /// that one's lateness: nothing for them.
+    pub fn ready(&mut self, number: u64, late: Option<Duration>) -> Option<Verdict> {
+        let s = self.sent.iter_mut().find(|s| s.number == number)?;
+        s.missed = Some(late.is_some());
+        let by = late.filter(|_| s.paced && number > self.drained)?;
+        self.drained = self.newest;
+        Some(Verdict::Late {
+            by,
+            paced: true,
+            blame: false,
+        })
     }
 
     /// Present `number` reached the screen at `at`, the display refreshing every `period`: what
-    /// it says, if anything. Nothing for frames queued behind a late one already answered, for a
-    /// frame the estimate counted missed that showed on time, or for one the ticks' schedule took
-    /// the late refresh for already (the GPU's miss with one frame a tick, [`Scheduler::ready`]).
+    /// it says, if anything. Nothing for frames queued behind a late one already answered (a
+    /// paced frame the GPU missed with among them: its estimate answered it), for a frame the
+    /// estimate counted missed that showed on time, or for one the ticks' schedule took the late
+    /// refresh for already (the GPU's miss with one frame a tick, [`Scheduler::ready`]).
     pub fn displayed(&mut self, number: u64, at: Instant, period: Duration) -> Option<Verdict> {
         // Presents reach the screen in order: those before it that never said won't now.
         while self.sent.front().is_some_and(|s| s.number < number) {
@@ -544,10 +585,9 @@ impl OnScreen {
         if missed && !s.paced {
             return None;
         }
-        let refreshes = ((after + p / 2) / p).max(1) as u32;
         self.drained = self.newest;
         Some(Verdict::Late {
-            by: period * refreshes,
+            by: refreshes(after, period),
             paced: s.paced,
             blame: !missed,
         })
@@ -1104,6 +1144,31 @@ mod tests {
         assert_eq!(shown_at(g, target, t0 + ms(31.0)), t0 + ms(40.0));
     }
 
+    /// A missed refresh's lateness in whole refreshes, from a target a little off the grid;
+    /// without the refreshes, one refresh when not ready a latch before the target.
+    #[test]
+    fn a_miss_is_late_by_whole_refreshes() {
+        let t0 = Instant::now();
+        let p = ms(10.0);
+        let g = Some(Grid {
+            phase: t0,
+            period: p,
+        });
+        let target = t0 + ms(20.0) - Duration::from_micros(5);
+        assert_eq!(missed_by(g, target, t0 + ms(15.0), p), None);
+        assert_eq!(missed_by(g, target, t0 + ms(19.8), p), Some(p));
+        assert_eq!(missed_by(g, target, t0 + ms(31.0), p), Some(p * 2));
+        // A target a little after the grid's refresh: 19.995 ms to the refresh shown is two.
+        let target = t0 + ms(20.0) + Duration::from_micros(5);
+        assert_eq!(missed_by(g, target, t0 + ms(31.0), p), Some(p * 2));
+        let target = t0 + ms(20.0);
+        assert_eq!(missed_by(None, target, t0 + ms(19.0), ms(7.0)), None);
+        assert_eq!(
+            missed_by(None, target, t0 + ms(19.8), ms(7.0)),
+            Some(ms(7.0))
+        );
+    }
+
     #[test]
     fn the_lead_is_the_percentile_and_the_margin() {
         let mut l = Lead::new(ms(1.0), ms(8.0));
@@ -1443,7 +1508,7 @@ mod tests {
                 let target = p.target.expect("aligned");
                 on.sent(n, target, false);
                 if let Some(m) = s.ready(start, p.target, ready, Some(comp.grid)) {
-                    on.ready(n, m);
+                    assert_eq!(on.ready(n, m.then_some(period)), None, "the schedule's own");
                 }
                 let at = comp.show(n, ready, secs(t0, ready));
                 pending.push_back((n, at));
@@ -1572,8 +1637,9 @@ mod tests {
 
     /// What a frame's measured time says: on time; late (the next refresh moves on, the frames
     /// queued behind it say nothing); a frame the GPU missed with one a tick says nothing (the
-    /// schedule took its refresh already), with the frames' own schedule it drains but isn't
-    /// the display's miss; frames whose times never came are passed over.
+    /// schedule took its refresh already), with the frames' own schedule it drains on the
+    /// estimate, when the GPU's time comes, measured or not, but isn't the display's miss, and
+    /// its measured time says nothing more; frames whose times never came are passed over.
     #[test]
     fn measured_times_say_what_they_mean() {
         let t0 = Instant::now();
@@ -1581,7 +1647,7 @@ mod tests {
         let mut on = OnScreen::default();
         for n in 1..=4 {
             on.sent(n, t0 + p * n as u32, false);
-            on.ready(n, false);
+            assert_eq!(on.ready(n, None), None);
         }
         assert_eq!(
             on.displayed(1, t0 + p + ms(0.01), p),
@@ -1599,31 +1665,41 @@ mod tests {
         assert_eq!(on.displayed(3, t0 + p * 4, p), None);
         assert_eq!(on.displayed(4, t0 + p * 5, p), None);
         on.sent(5, t0 + p * 6, false);
-        on.ready(5, true);
+        assert_eq!(on.ready(5, Some(p)), None, "the schedule's own");
         assert_eq!(on.displayed(5, t0 + p * 8, p), None, "the schedule took it");
+        let drains = |by| {
+            Some(Verdict::Late {
+                by,
+                paced: true,
+                blame: false,
+            })
+        };
         on.sent(6, t0 + p * 9, true);
-        on.ready(6, true);
+        assert_eq!(on.ready(6, Some(p)), drains(p));
         assert_eq!(
             on.displayed(6, t0 + p * 9, p),
             None,
             "the estimate was wrong"
         );
         on.sent(7, t0 + p * 10, true);
-        on.ready(7, true);
+        assert_eq!(on.ready(7, Some(p * 2)), drains(p * 2));
         assert_eq!(
             on.displayed(7, t0 + p * 12 + ms(1.0), p),
-            Some(Verdict::Late {
-                by: p * 2,
-                paced: true,
-                blame: false
-            })
+            None,
+            "answered by the estimate"
         );
-        for n in 8..=9 {
-            on.sent(n, t0 + p * (n as u32 + 5), true);
+        // A paced miss presented behind a late one already answered: queued, nothing more.
+        on.sent(8, t0 + p * 13, true);
+        on.sent(9, t0 + p * 14, true);
+        assert_eq!(on.ready(8, Some(p)), drains(p));
+        assert_eq!(on.ready(9, Some(p)), None, "queued behind 8");
+        assert_eq!(on.displayed(9, t0 + p * 16, p), None);
+        for n in 10..=11 {
+            on.sent(n, t0 + p * (n as u32 + 7), true);
         }
-        // 8's time never came; 9's GPU time hasn't either.
+        // 10's time never came; 11's GPU time hasn't either.
         assert_eq!(
-            on.displayed(9, t0 + p * 14, p),
+            on.displayed(11, t0 + p * 18, p),
             Some(Verdict::OnTime { paced: true })
         );
         let mut c = Counts::default();
