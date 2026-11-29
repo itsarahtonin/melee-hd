@@ -834,13 +834,16 @@ pub fn step(
 /// The command line with Dolphin's `--name=value` long options split in two, as its parser
 /// takes them.
 pub fn split_long_values(args: Vec<String>) -> Vec<String> {
-    const WITH_VALUES: [&str; 6] = [
+    const WITH_VALUES: [&str; 9] = [
         "--exec",
         "--slippi-input",
         "--user",
         "--output-directory",
         "--output-filename-base",
         "--video_backend",
+        "--audio_emulation",
+        "--confirm",
+        "--slippi-spectator-port",
     ];
     let mut out = Vec::with_capacity(args.len());
     for a in args {

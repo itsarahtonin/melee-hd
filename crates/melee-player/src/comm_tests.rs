@@ -284,7 +284,24 @@ fn slippi_dolphins_arguments_are_taken() {
     );
     // The launcher's short ones, and `--name=value`.
     let a = args(&[
-        "-i", "p.json", "-b", "-e", "D.iso", "-u", "U", "-o", "game", "-v", "D3D",
+        "-i",
+        "p.json",
+        "-b",
+        "-e",
+        "D.iso",
+        "-u",
+        "U",
+        "-o",
+        "game",
+        "-v",
+        "D3D",
+        "-a",
+        "HLE",
+        "-d",
+        "-l",
+        "-c",
+        "False",
+        "--slippi-spectator-port=51442",
     ])
     .expect("the short arguments");
     assert_eq!(
