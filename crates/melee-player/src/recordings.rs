@@ -985,13 +985,20 @@ impl Recordings {
         let mut action = None;
         let width = ui.available_width();
         // Date, players, stage and length, the players taking what's left.
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        // The length column as wide as its heading, in a language where that is longer.
+        let length = Sort::ALL[3].1.get().to_owned();
+        let length = (ui.painter())
+            .layout_no_wrap(length, font.clone(), egui::Color32::WHITE)
+            .size()
+            .x;
+        let last = (length + 8.0).max(52.0);
         let cols = [
             128.0,
-            (width - 128.0 - 160.0 - 52.0).max(120.0),
+            (width - 128.0 - 160.0 - last).max(120.0),
             160.0,
-            52.0,
+            last,
         ];
-        let font = egui::TextStyle::Body.resolve(ui.style());
         let cells = |rect: egui::Rect| {
             let mut x = rect.left() + 4.0;
             cols.map(|w| {

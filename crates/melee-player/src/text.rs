@@ -1,16 +1,17 @@
 //! The words melee-hd shows the player (milestone 7's task 25): the settings panel, its tabs and
 //! dialogs, the meters and the notices over the game, each by its id ([`Text`]) in one table per
-//! language. English is the only table and the default; the Language setting (`language` in
-//! `settings.txt`) picks one, or the system's language when it's Automatic ([`choose`]). Melee's
-//! own text (the disc's menus, its characters' and stages' names) is the game's and isn't here,
-//! nor the log and the command line's messages, which stay English for bug reports.
+//! language. English is the default and the table here; the others, machine-drafted, are in
+//! `text/` (one file a language). The Language setting (`language` in `settings.txt`) picks one,
+//! or the system's language when it's Automatic ([`choose`]). Melee's own text (the disc's menus,
+//! its characters' and stages' names) is the game's and isn't here, nor the log and the command
+//! line's messages, which stay English for bug reports.
 //!
-//! **Adding a language** is adding a table: a [`Language`] in [`LANGUAGES`] whose `texts` give
-//! every id its words, each with the same `{name}` placeholders as English's (the test
-//! `every_language_has_every_text` checks both). A text that names something with an argument
-//! takes it as a placeholder, so a translation can put it where its grammar wants it. A script
-//! the default fonts don't draw (Japanese, Chinese, Korean) needs a font as well: see
-//! docs/player.md, "The panel's words".
+//! **Adding a language** is adding a table: a file in `text/` whose `table!` gives every id its
+//! words, each with the same `{name}` placeholders as English's (the test
+//! `every_language_has_every_text` checks both), and its [`Language`] in [`LANGUAGES`]. A text
+//! that names something with an argument takes it as a placeholder, so a translation can put it
+//! where its grammar wants it. A script the default fonts don't draw (Japanese, Korean, Chinese)
+//! takes the system's font for it ([`crate::fonts`]); without one, English shows instead.
 //!
 //! `MELEE_HD_PSEUDO_LANGUAGE=1` shows every text in a made-up language ([`pseudo`]): accented,
 //! bracketed and a third longer, so `--settings-shot` shows any words that don't come from the
@@ -19,6 +20,24 @@
 use std::fmt::Display;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::fonts::Script;
+
+/// A language's table, from `Text = "words";` lines.
+macro_rules! table {
+    ($($id:ident = $w:expr;)*) => {
+        &[$((Text::$id, $w),)*]
+    };
+}
+
+mod de;
+mod es;
+mod fr;
+mod it;
+mod ja;
+mod ko;
+mod pt_br;
+mod zh_hans;
 
 /// Defines [`Text`], one id a text, with its English words.
 macro_rules! texts {
@@ -668,18 +687,72 @@ pub struct Language {
     pub name: &'static str,
     /// Each text's words, in any order (English's are [`ENGLISH`]'s).
     texts: &'static [(Text, &'static str)],
+    /// The script it needs a system font for, if egui's own fonts don't draw it.
+    pub script: Option<Script>,
 }
 
 /// How many languages melee-hd has.
-const LANGUAGE_COUNT: usize = 1;
+const LANGUAGE_COUNT: usize = 9;
 
-/// The languages melee-hd has, English first (the default, and what a language without a text
-/// falls back to).
-pub static LANGUAGES: [Language; LANGUAGE_COUNT] = [Language {
-    key: "en",
-    name: "English",
-    texts: &[],
-}];
+/// The languages melee-hd has, English first (the default, and what a language without a text,
+/// or without a font for its script, falls back to). The translations are machine-drafted
+/// (2026-11-29), corrections welcome through GitHub issues.
+pub static LANGUAGES: [Language; LANGUAGE_COUNT] = [
+    Language {
+        key: "en",
+        name: "English",
+        texts: &[],
+        script: None,
+    },
+    Language {
+        key: "es",
+        name: "Español",
+        texts: es::TEXTS,
+        script: None,
+    },
+    Language {
+        key: "pt-BR",
+        name: "Português (Brasil)",
+        texts: pt_br::TEXTS,
+        script: None,
+    },
+    Language {
+        key: "fr",
+        name: "Français",
+        texts: fr::TEXTS,
+        script: None,
+    },
+    Language {
+        key: "de",
+        name: "Deutsch",
+        texts: de::TEXTS,
+        script: None,
+    },
+    Language {
+        key: "it",
+        name: "Italiano",
+        texts: it::TEXTS,
+        script: None,
+    },
+    Language {
+        key: "ja",
+        name: "日本語",
+        texts: ja::TEXTS,
+        script: Some(Script::Japanese),
+    },
+    Language {
+        key: "ko",
+        name: "한국어",
+        texts: ko::TEXTS,
+        script: Some(Script::Korean),
+    },
+    Language {
+        key: "zh-Hans",
+        name: "简体中文",
+        texts: zh_hans::TEXTS,
+        script: Some(Script::Chinese),
+    },
+];
 
 /// The Language setting: the system's language, or one of [`LANGUAGES`] by its key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -745,19 +818,35 @@ static SHOWN: AtomicUsize = AtomicUsize::new(0);
 /// [`SHOWN`]'s value for the made-up language.
 const PSEUDO: usize = usize::MAX;
 
-/// Shows `choice`'s language from now on (the made-up one instead when
-/// `MELEE_HD_PSEUDO_LANGUAGE` is set).
+/// Shows `choice`'s language from now on: English instead when its script has no system font
+/// (said in the log), and the made-up one when `MELEE_HD_PSEUDO_LANGUAGE` is set.
 pub fn choose(choice: Choice) {
     let shown = if std::env::var_os("MELEE_HD_PSEUDO_LANGUAGE").is_some_and(|v| v != "0") {
         PSEUDO
     } else {
-        let l = choice.language();
-        LANGUAGES
-            .iter()
-            .position(|x| std::ptr::eq(x, l))
-            .unwrap_or(0)
+        drawable(choice.language(), crate::fonts::want)
     };
     SHOWN.store(shown, Ordering::Relaxed);
+}
+
+/// `l`'s index in [`LANGUAGES`] when `has_font` finds a font for its script (or it needs none),
+/// else English's, said in the log.
+fn drawable(l: &'static Language, has_font: impl Fn(Script) -> bool) -> usize {
+    if l.script.is_some_and(|s| !has_font(s)) {
+        eprintln!("text: no font for {}: showing English", l.key);
+        return 0;
+    }
+    LANGUAGES
+        .iter()
+        .position(|x| std::ptr::eq(x, l))
+        .unwrap_or(0)
+}
+
+/// The script the language shown needs a system font for, if any.
+pub fn script() -> Option<Script> {
+    LANGUAGES
+        .get(SHOWN.load(Ordering::Relaxed))
+        .and_then(|l| l.script)
 }
 
 /// Each language's words, by [`Text::ALL`]'s order, made at first use.
@@ -883,22 +972,29 @@ fn system() -> &'static Language {
 }
 
 /// The first of the `preferred` languages (BCP 47 tags, or POSIX locales such as `pt_BR.UTF-8`)
-/// melee-hd has: by the whole tag, else by its language alone (`pt-BR` finds `pt`). English when
-/// it has none.
+/// melee-hd has: by the whole tag, else by its language alone (`pt-PT` finds `pt-BR`, `es-MX`
+/// finds `es`), but Chinese only in its simplified script (`zh-CN`, `zh-Hans-SG` or `zh`; not
+/// `zh-TW` or `zh-Hant`). English when it has none.
 fn pick(preferred: &[String]) -> usize {
     let tag = |s: &str| {
         let s = s.split(['.', '@']).next().unwrap_or("");
         s.replace('_', "-").to_ascii_lowercase()
     };
-    for p in preferred.iter().map(|p| tag(p)) {
-        let primary = p.split('-').next().unwrap_or("");
-        if let Some(i) = LANGUAGES
-            .iter()
-            .position(|l| l.key.eq_ignore_ascii_case(&p))
-        {
-            return i;
+    let serves = |key: &str, p: &str| {
+        let key = key.to_ascii_lowercase();
+        let mut parts = p.split('-');
+        let primary = parts.next().unwrap_or("");
+        if key == p {
+            return true;
         }
-        if let Some(i) = LANGUAGES.iter().position(|l| l.key == primary) {
+        if key.split('-').next() != Some(primary) {
+            return false;
+        }
+        // Traditional Chinese isn't the simplified table's.
+        primary != "zh" || parts.all(|s| !matches!(s, "hant" | "tw" | "hk" | "mo"))
+    };
+    for p in preferred.iter().map(|p| tag(p)) {
+        if let Some(i) = LANGUAGES.iter().position(|l| serves(l.key, &p)) {
             return i;
         }
     }
@@ -990,9 +1086,9 @@ mod tests {
     #[test]
     fn every_language_has_every_text() {
         assert_eq!(LANGUAGES[0].key, "en");
-        for l in &LANGUAGES {
-            assert_eq!(problems(l), Vec::<String>::new());
-        }
+        let all: Vec<String> = LANGUAGES.iter().flat_map(problems).collect();
+        assert_eq!(all, Vec::<String>::new());
+        assert_eq!(LANGUAGES.len(), 9);
         // The check finds what's missing or wrong: a table with a text dropped, one twice, and
         // one with a placeholder renamed.
         let mut texts: Vec<(Text, &'static str)> = Text::ALL
@@ -1003,6 +1099,7 @@ mod tests {
             key: "xx",
             name: "Test",
             texts: Vec::leak(texts.clone()),
+            script: None,
         };
         assert_eq!(problems(&full), Vec::<String>::new());
         texts.retain(|(t, _)| *t != Text::Volume);
@@ -1016,6 +1113,7 @@ mod tests {
             key: "xx",
             name: "Test",
             texts: Vec::leak(texts),
+            script: None,
         };
         assert_eq!(
             problems(&broken),
@@ -1066,10 +1164,23 @@ mod tests {
     #[test]
     fn the_system_language_finds_its_table() {
         let s = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(pick(&s(&["en-US"])), 0);
-        assert_eq!(pick(&s(&["en_GB.UTF-8"])), 0);
-        assert_eq!(pick(&s(&["ja-JP", "fr"])), 0);
-        assert_eq!(pick(&s(&[])), 0);
+        let key = |v: &[&str]| LANGUAGES[pick(&s(v))].key;
+        assert_eq!(key(&["en-US"]), "en");
+        assert_eq!(key(&["en_GB.UTF-8"]), "en");
+        assert_eq!(key(&["ja-JP", "fr"]), "ja");
+        assert_eq!(key(&["fr_CA.UTF-8@euro"]), "fr");
+        assert_eq!(key(&["es-MX"]), "es");
+        assert_eq!(key(&["pt-PT"]), "pt-BR");
+        assert_eq!(key(&["de-AT", "en"]), "de");
+        assert_eq!(key(&["ko-KR"]), "ko");
+        for zh in ["zh-CN", "zh-Hans-SG", "zh_CN.UTF-8", "zh"] {
+            assert_eq!(key(&[zh]), "zh-Hans", "{zh}");
+        }
+        // Traditional Chinese has no table: the next language, else English.
+        assert_eq!(key(&["zh-TW", "ja"]), "ja");
+        assert_eq!(key(&["zh-Hant-HK"]), "en");
+        assert_eq!(key(&["nl-NL", "sv"]), "en");
+        assert_eq!(key(&[]), "en");
         // Every OS's lookup answers (whatever the machine's languages are).
         let _ = system_languages();
         assert!(std::ptr::eq(
@@ -1092,6 +1203,20 @@ mod tests {
         }
     }
 
+    /// A language whose script has no font shows English; one that needs none shows itself
+    /// whatever the fonts.
+    #[test]
+    fn a_language_without_a_font_shows_english() {
+        let none = |_: Script| false;
+        let all = |_: Script| true;
+        for (i, l) in LANGUAGES.iter().enumerate() {
+            assert_eq!(drawable(l, all), i, "{}", l.key);
+            let want = if l.script.is_some() { 0 } else { i };
+            assert_eq!(drawable(l, none), want, "{}", l.key);
+        }
+        assert!(LANGUAGES.iter().filter(|l| l.script.is_some()).count() == 3);
+    }
+
     /// The Language setting's choices, as `settings.txt` keeps them.
     #[test]
     fn the_language_choice_is_kept_by_its_key() {
@@ -1100,7 +1225,10 @@ mod tests {
         }
         assert_eq!(Choice::parse("auto"), Some(Choice::Automatic));
         assert_eq!(Choice::parse("en"), Some(Choice::Is("en")));
+        assert_eq!(Choice::parse("pt-BR"), Some(Choice::Is("pt-BR")));
         assert_eq!(Choice::parse("tlh"), None);
         assert_eq!(Choice::Is("en").name(), "English");
+        assert_eq!(Choice::Is("ja").name(), "日本語");
+        assert_eq!(Choice::all().count(), LANGUAGE_COUNT + 1);
     }
 }

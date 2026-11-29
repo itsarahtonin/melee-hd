@@ -1778,6 +1778,10 @@ impl Panel {
                     .selected_text(language.name())
                     .width(220.0)
                     .show_ui(ui, |ui| {
+                        // Each language's name in its own script.
+                        for s in crate::fonts::Script::ALL {
+                            crate::fonts::want(s);
+                        }
                         for c in crate::text::Choice::all() {
                             ui.selectable_value(language, c, c.name());
                         }

@@ -29,6 +29,8 @@ pub struct Painter {
     pub wait: Option<View>,
     /// The meter's Cancel was pressed in the last frame.
     pub cancel: bool,
+    /// The system fonts it has ([`crate::fonts::sync`]).
+    fonts: u32,
 }
 
 /// egui's temporary data key for whether the focus is kept in view ([`keep_focus_shown`]).
@@ -132,6 +134,11 @@ impl Painter {
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Painter {
         let ctx = egui::Context::default();
         ctx.set_zoom_factor(ZOOM);
+        // A Japanese font for the player names and folders a Japanese player's replays have,
+        // whatever the language shown.
+        crate::fonts::want(crate::fonts::Script::Japanese);
+        let mut fonts = 0;
+        crate::fonts::sync(&ctx, &mut fonts);
         let renderer = egui_wgpu::Renderer::new(
             &gpu.device,
             format,
@@ -149,6 +156,7 @@ impl Painter {
             focus_ring: false,
             wait: None,
             cancel: false,
+            fonts,
         }
     }
 
@@ -190,6 +198,8 @@ impl Painter {
         h: u32,
     ) {
         let (device, queue) = (&gpu.device, &gpu.queue);
+        // Fonts wanted since (a language chosen, the Language list opened) from the next frame.
+        crate::fonts::sync(&self.ctx, &mut self.fonts);
         let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas {

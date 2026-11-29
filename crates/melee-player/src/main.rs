@@ -91,6 +91,7 @@ mod dump;
 mod early;
 mod feedback;
 mod flicker;
+mod fonts;
 mod front;
 mod gates;
 mod handoff;
