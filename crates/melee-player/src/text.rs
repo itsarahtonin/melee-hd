@@ -150,7 +150,11 @@ texts! {
     ScreenFilter = "Screen filter";
     ScreenFilterNone = "None";
     ScreenFilterCrt = "CRT";
-    ScreenFilterPreset = "Preset\u{2026}";
+    /// The built-in crt-royale (proposed 2026-11-29 for Sarah's sign-off), and its help line,
+    /// shown while it's chosen: its cost from the worker's 4K bench.
+    ScreenFilterRoyale = "CRT (royale)";
+    ScreenFilterRoyaleHelp = "Heavier than CRT: about 2.5 ms a frame at 4K; may drop frames at high refresh rates.";
+    ScreenFilterPreset = "Preset folder\u{2026}";
     /// The Screen filter's words (task 18's, proposed for Sarah's sign-off): its help line, which
     /// says it's apart from Added delay, the preset's rows and what the present found of the preset.
     ScreenFilterHelp = "The filter only changes the picture. For a CRT's feel, Added delay (Latency) adds its latency.";

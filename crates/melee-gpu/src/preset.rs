@@ -11,7 +11,30 @@
 //! Without the `presets` feature (the tools that don't show the present) every preset fails
 //! to load, saying so.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// A preset to draw through.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// A `.slangp` by its path.
+    File(PathBuf),
+    /// The built-in crt-royale ([`crate::royale`]), unpacked into this folder as it loads.
+    Royale(PathBuf),
+}
+
+impl Source {
+    /// The preset's path, as loaded (a built-in one's once unpacked).
+    pub fn path(&self) -> PathBuf {
+        match self {
+            Source::File(path) => path.clone(),
+            #[cfg(feature = "presets")]
+            Source::Royale(dir) => crate::royale::path_in(dir),
+            #[cfg(not(feature = "presets"))]
+            Source::Royale(dir) => dir.join("crt-royale.slangp"),
+        }
+    }
+}
 
 /// Where the preset asked for stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,7 +58,9 @@ mod chain {
     /// The preset asked for, loading or loaded.
     #[derive(Default)]
     pub struct Preset {
-        path: Option<PathBuf>,
+        source: Option<Source>,
+        /// Since when it's been loading.
+        since: Option<Instant>,
         loading: Option<std::thread::JoinHandle<Loaded>>,
         chain: Option<FilterChainWgpu>,
         failed: Option<String>,
@@ -57,9 +82,16 @@ mod chain {
         text
     }
 
-    /// The preset at `path` compiled into a filter chain on `device`, any GPU error it caused
-    /// caught. A panic in the compilers is caught as a failure too.
-    fn load(path: &Path, device: &wgpu::Device, queue: &wgpu::Queue) -> Loaded {
+    /// The preset `source` compiled into a filter chain on `device` (a built-in one unpacked
+    /// first), any GPU error it caused caught. A panic in the compilers is caught as a failure
+    /// too.
+    fn load(source: &Source, device: &wgpu::Device, queue: &wgpu::Queue) -> Loaded {
+        let path = match source {
+            Source::File(path) => path.clone(),
+            Source::Royale(dir) => crate::royale::unpack(dir)
+                .map_err(|e| format!("its files couldn't be written in {}: {e}", dir.display()))?,
+        };
+        let path = path.as_path();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let options = options::FilterChainOptionsWgpu {
             force_no_mipmaps: false,
@@ -86,23 +118,29 @@ mod chain {
     }
 
     impl Preset {
-        /// Asks for the preset at `path` (none: off). A preset not asked for before starts
+        /// Asks for the preset `source` (none: off). A preset not asked for before starts
         /// loading.
-        pub fn want(&mut self, path: Option<&Path>, device: &wgpu::Device, queue: &wgpu::Queue) {
-            if self.path.as_deref() == path {
+        pub fn want(
+            &mut self,
+            source: Option<&Source>,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+        ) {
+            if self.source.as_ref() == source {
                 return;
             }
-            self.path = path.map(Path::to_path_buf);
+            self.source = source.cloned();
+            self.since = source.map(|_| Instant::now());
             self.chain = None;
             self.failed = None;
             self.frames = 0;
             // A load still running for the preset before finishes on its own, unread.
-            self.loading = path.map(|path| {
-                let (path, device, queue) = (path.to_path_buf(), device.clone(), queue.clone());
+            self.loading = source.map(|source| {
+                let (source, device, queue) = (source.clone(), device.clone(), queue.clone());
                 std::thread::Builder::new()
                     .name("preset".into())
                     .stack_size(16 << 20)
-                    .spawn(move || load(&path, &device, &queue))
+                    .spawn(move || load(&source, &device, &queue))
                     .expect("a thread to load the preset")
             });
             // On GL the drawing thread waits for it here: a compile holds GL's one context lock,
@@ -121,10 +159,20 @@ mod chain {
                     Ok(Err(e)) => self.failed = Some(e),
                     Err(_) => self.failed = Some("the shader compiler stopped".to_owned()),
                 }
-                if let (Some(path), Some(e)) = (&self.path, &self.failed) {
-                    eprintln!("the preset {} couldn't be loaded: {e}", path.display());
+                if let (Some(source), Some(e)) = (&self.source, &self.failed) {
+                    eprintln!(
+                        "the preset {} couldn't be loaded: {e}",
+                        source.path().display()
+                    );
                 }
             }
+        }
+
+        /// Since when the preset asked for has been loading, while it is.
+        pub fn loading_since(&mut self) -> Option<Instant> {
+            (self.state() == State::Loading)
+                .then_some(self.since)
+                .flatten()
         }
 
         /// Waits for the preset to load, if it's loading.
@@ -134,7 +182,7 @@ mod chain {
 
         pub fn state(&mut self) -> State {
             self.poll(false);
-            match (&self.path, &self.chain, &self.failed) {
+            match (&self.source, &self.chain, &self.failed) {
                 (None, _, _) => State::Off,
                 (_, _, Some(e)) => State::Failed(e.clone()),
                 (_, Some(_), _) => State::Ready,
@@ -189,8 +237,8 @@ mod chain {
 
         /// The preset failed drawing: dropped, and the failure reported.
         pub fn failed(&mut self, why: String) {
-            if let Some(path) = &self.path {
-                eprintln!("the preset {} failed: {why}", path.display());
+            if let Some(source) = &self.source {
+                eprintln!("the preset {} failed: {why}", source.path().display());
             }
             self.chain = None;
             self.failed = Some(why);
@@ -205,18 +253,22 @@ mod chain {
     /// This build loads no presets.
     #[derive(Default)]
     pub struct Preset {
-        path: Option<PathBuf>,
+        source: Option<Source>,
     }
 
     impl Preset {
-        pub fn want(&mut self, path: Option<&Path>, _: &wgpu::Device, _: &wgpu::Queue) {
-            self.path = path.map(Path::to_path_buf);
+        pub fn want(&mut self, source: Option<&Source>, _: &wgpu::Device, _: &wgpu::Queue) {
+            self.source = source.cloned();
         }
 
         pub fn wait(&mut self) {}
 
+        pub fn loading_since(&mut self) -> Option<Instant> {
+            None
+        }
+
         pub fn state(&mut self) -> State {
-            match self.path {
+            match self.source {
                 None => State::Off,
                 Some(_) => State::Failed("this build of melee-hd has no presets".to_owned()),
             }

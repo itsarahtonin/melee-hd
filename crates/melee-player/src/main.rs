@@ -5,7 +5,7 @@
 //! melee-hd [--p1 fox] [--p2 marth] [--stage fd] [--stocks 4] [--minutes 8] [--disc ISO]
 //!          [--replay FILE.slp] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread]
 //!          [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH]
-//!          [--screen-filter none|crt|PRESET.slangp]
+//!          [--screen-filter none|crt|crt-royale|PRESET.slangp]
 //!          [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--ticks N]
 //! melee-hd --bench TICKS [--size WxH] [--resize-at TICK:WxH] [...]
 //!                                               plays headless, timing each frame
@@ -369,7 +369,7 @@ fn usage() -> String {
          stages: {}\n\
          latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--added-delay FRAMES] [--audio-exclusive] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS] [--probe-flash] (tools/latency-probe's square, white while F9 is held)\n\
          frames: [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]\n\
-         filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)] [--screen-filter none|crt|PRESET.slangp]\n\
+         filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)] [--screen-filter none|crt|crt-royale|PRESET.slangp]\n\
          debug: [--flicker-scan] captures a presented frame that drops out for one frame\n\
          perf: [--perf-report FILE] [--refresh HZ] [--seed N]\n\
          replays: [--no-record] [--replays DIR] [--compress-replays] each match under the Slippi ruleset is saved to DIR, else to replays in the settings folder, as .slp or compressed as .slpz; Vanilla saves none; --replay plays a .slp or a .slpz; [--viewer-script SCRIPT] the replay viewer's controls by the seconds from its start, for testing, as 2:pause,3:step,4:seek=900,6:fast,8:rewind,9:rewind-end\n\
@@ -608,10 +608,11 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
                 a.filters.screen = match value()?.as_str() {
                     "none" => melee_gpu::post::Screen::None,
                     "crt" => melee_gpu::post::Screen::Crt,
+                    "crt-royale" => melee_gpu::post::Screen::Royale(pipelines::presets_dir()),
                     v if v.to_ascii_lowercase().ends_with(".slangp") => {
                         melee_gpu::post::Screen::Preset(std::path::PathBuf::from(v))
                     }
-                    _ => return Err("--screen-filter none|crt|PRESET.slangp".into()),
+                    _ => return Err("--screen-filter none|crt|crt-royale|PRESET.slangp".into()),
                 };
                 a.given.screen_filter = true;
             }
@@ -3589,7 +3590,8 @@ impl App {
         w.set_wait(
             (self.restoring.as_ref())
                 .and_then(|r| r.wait.view(now))
-                .or_else(|| self.rebuild.view(now)),
+                .or_else(|| self.rebuild.view(now))
+                .or_else(|| display::preset_meter(present::preset_loading_since(), now)),
         );
         f.panel.playing = self.replay.clone();
         f.panel.viewer = self.viewer.as_ref().map(|v| front::ViewerView {
@@ -4880,7 +4882,10 @@ impl ApplicationHandler for App {
         // A wait's meter draws while it shows.
         let now = Instant::now();
         if now >= self.meter_drawn + progress::FRAME
-            && (self.restoring.is_some() || self.meter(now).is_some() || self.rebuild.busy())
+            && (self.restoring.is_some()
+                || self.meter(now).is_some()
+                || self.rebuild.busy()
+                || present::preset_loading_since().is_some())
             && let Some(s) = &self.shown
         {
             self.meter_drawn = now;
@@ -5754,6 +5759,9 @@ fn settings_of(args: &Args) -> front::Settings {
             }
             melee_gpu::post::Screen::Crt => {
                 (front::ScreenFilter::Crt, String::new(), String::new())
+            }
+            melee_gpu::post::Screen::Royale(_) => {
+                (front::ScreenFilter::Royale, String::new(), String::new())
             }
             melee_gpu::post::Screen::Preset(path) => (
                 front::ScreenFilter::Preset,

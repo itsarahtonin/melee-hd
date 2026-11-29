@@ -171,6 +171,17 @@ impl<T> Default for Rebuild<T> {
 /// The meter's words while a renderer is made anew (proposed 2026-11-28, awaiting Sarah's word).
 pub const REBUILDING: crate::text::Text = crate::text::Text::ChangingRenderer;
 
+/// The meter while the Screen filter's preset loads, `since` when the present found it loading,
+/// once that's slow (CRT (royale) compiles its 12 passes): the renderer's, as the picture is
+/// being made anew.
+pub fn preset_meter(since: Option<Instant>, now: Instant) -> Option<View> {
+    since.filter(|&s| progress::shown(s, now)).map(|_| View {
+        what: REBUILDING.get().to_owned(),
+        fraction: None,
+        cancelable: false,
+    })
+}
+
 impl<T: Send + 'static> Rebuild<T> {
     /// The renderer is `have` and the settings want `want`: starts making one of kind `want`
     /// with `make` on a thread of its own, unless `have` is wanted or one is being made already
@@ -286,6 +297,14 @@ mod tests {
                 },
             ),
             (
+                "screen filter: crt-royale",
+                change(|s| s.screen_filter = crate::front::ScreenFilter::Royale),
+                Change {
+                    filters: true,
+                    ..none
+                },
+            ),
+            (
                 "aspect ratio",
                 change(|s| s.aspect = Aspect::wide(16.0 / 9.0)),
                 Change {
@@ -360,6 +379,19 @@ mod tests {
         new.preset = "b.slangp".into();
         let c = Change::between(Some(&Display::of(&old, false)), &Display::of(&new, false));
         assert!(c.filters && !c.redraws(), "{c:?}");
+    }
+
+    /// A preset loading shows the renderer's meter once it's been loading 0.4 s, and none
+    /// before or with none loading.
+    #[test]
+    fn a_slow_preset_load_shows_the_meter() {
+        let t = Instant::now();
+        let at = |ms| t + std::time::Duration::from_millis(ms);
+        assert_eq!(preset_meter(None, at(5000)), None);
+        assert_eq!(preset_meter(Some(t), at(399)), None);
+        let view = preset_meter(Some(t), at(400)).expect("the meter");
+        assert_eq!(view.what, REBUILDING.get());
+        assert!(view.fraction.is_none() && !view.cancelable);
     }
 
     /// What the picture doesn't show changes nothing here: the latency, the audio, the game's
