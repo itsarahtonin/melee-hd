@@ -69,10 +69,8 @@ impl Exact {
         let mut r = Exact::f4(renderer, threaded);
         r.streamed = threaded;
         r.fast = true;
-        // Its frames built as records, as the player's fast renderer builds them
-        // (`MELEE_RENDER_RECORDS=0`: as the stream).
-        r.gpu
-            .set_records(std::env::var("MELEE_RENDER_RECORDS").as_deref() != Ok("0"));
+        // Its frames built as records with `MELEE_RENDER_RECORDS=1`, as the player's are.
+        r.gpu.set_records(melee_render::gpu::records_asked());
         r
     }
 

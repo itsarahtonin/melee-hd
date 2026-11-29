@@ -5706,7 +5706,7 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
             a(recorded.draws)
         );
     } else if renderer.is_fast() {
-        println!("the frames as the GX stream (MELEE_RENDER_RECORDS=0)");
+        println!("the frames as the GX stream (MELEE_RENDER_RECORDS=1 builds them as records)");
     }
     print!("{}", rows.report(bench_frames::INTERVAL));
     if let Ok(path) = std::env::var("MELEE_BENCH_FRAMES") {

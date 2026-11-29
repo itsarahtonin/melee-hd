@@ -33,7 +33,7 @@ pub struct Gpu {
     /// The last streamed frame's time running its pieces ([`Gpu::fed`]).
     fed: std::time::Duration,
     /// Whether the fast renderer builds its frames as records rather than the GX stream
-    /// ([`Gpu::fast`]; `MELEE_RENDER_RECORDS=0` turns them off).
+    /// ([`Gpu::fast`]; `MELEE_RENDER_RECORDS=1` turns them on).
     records: bool,
     /// How the last frame's records drew ([`Gpu::record_counts`]).
     counts: Counts,
@@ -208,6 +208,11 @@ fn piped() -> bool {
     })
 }
 
+/// Whether the fast renderer is asked to build its frames as records (`MELEE_RENDER_RECORDS=1`).
+pub fn records_asked() -> bool {
+    std::env::var("MELEE_RENDER_RECORDS").as_deref() == Ok("1")
+}
+
 /// Memory for a stream run without drawing: the GPU's state follows it, nothing draws.
 struct Quiet<'a> {
     space: &'a Space,
@@ -342,13 +347,14 @@ impl Gpu {
         };
         let mut gpu = gpu.with_meshes();
         gpu.streamed = true;
-        gpu.records = std::env::var("MELEE_RENDER_RECORDS").as_deref() != Ok("0");
+        // Records only when asked: on the worker the stream drew 0.04 to 0.14 ms a frame faster
+        // (docs/fast-renderer.md, "Records from the `Draw` list").
+        gpu.records = records_asked();
         gpu
     }
 
     /// Whether frames are built as records ([`melee_gx::records`]) rather than the GX stream:
-    /// the fast renderer's, unless `MELEE_RENDER_RECORDS=0` (or [`Gpu::set_records`]) turned
-    /// them off.
+    /// the fast renderer's with `MELEE_RENDER_RECORDS=1` (or [`Gpu::set_records`]).
     pub fn records(&self) -> bool {
         self.records
     }
