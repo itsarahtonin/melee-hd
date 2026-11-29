@@ -645,10 +645,9 @@ pub struct Renderer {
     /// The frame whose draws were last settled on, and whether they're built on the CPU
     /// ([`Renderer::cpu_frame`]).
     transforms_frame: Option<(u64, bool)>,
-    /// A stand-in for a driver that takes long: the transforms made ahead take this much longer
-    /// (tests).
-    #[cfg(test)]
-    pub(crate) slow_transforms: std::time::Duration,
+    /// What holds the transforms made ahead back, and for how long at most
+    /// ([`Renderer::hold_transforms`], tests).
+    transforms_held: Option<(std::sync::mpsc::Receiver<()>, std::time::Duration)>,
     device: wgpu::Device,
     /// The queue, its writes to buffers and its submissions in order (on a thread of their
     /// own on the render thread: `submit`).
@@ -1331,8 +1330,7 @@ impl Renderer {
             making: Making(None),
             making_xfb: Making(None),
             transforms_frame: None,
-            #[cfg(test)]
-            slow_transforms: std::time::Duration::ZERO,
+            transforms_held: None,
             mesh_runs: Vec::new(),
             mesh_geometry: Vec::new(),
             checks,
@@ -2966,6 +2964,9 @@ pub(crate) struct Scratch {
     outs: Vec<Output>,
     screens: Vec<[f32; 3]>,
     clips: Vec<[f32; 4]>,
+    /// The runs of the mesh last built (`mesh::build`): whether each is triangles, and where its
+    /// indices end in the `Built`'s.
+    pub(crate) runs: Vec<(bool, usize)>,
 }
 
 /// Decodes a draw's vertices and, unless its scissor leaves nothing to draw, transforms them
@@ -3245,20 +3246,14 @@ impl Renderer {
     /// Draws a mesh (the fast renderer's display list, decoded once) with the state as it
     /// stands, as the list's draws would be drawn: its vertices transformed on the GPU
     /// ([`Renderer::gpu_transforms`]), or here as the exact renderer's are (F2).
-    /// While the transforms aren't made ([`Renderer::cpu_frame`]), as the exact renderer's.
+    /// While the transforms aren't made, its vertices built here ([`Renderer::cpu_frame`]).
     pub fn draw_mesh(&mut self, state: &State, mesh: &Arc<mesh::Mesh>, mem: &dyn Memory) {
-        if self.gpu_transforms && !self.cpu_frame() {
+        if self.gpu_transforms {
             let normals = self.scratch.normals;
             mesh.leave_normals(&mut self.scratch.normals);
             self.draw_gpu_mesh(state, mesh, &normals, mem);
             return;
         }
-        self.draw_mesh_built(state, mesh, mem);
-    }
-
-    /// Draws a mesh with its vertices built here, from the normals the draws before left
-    /// (`scratch`'s), as the exact renderer draws it.
-    fn draw_mesh_built(&mut self, state: &State, mesh: &Arc<mesh::Mesh>, mem: &dyn Memory) {
         let t = self.profile.is_some().then(std::time::Instant::now);
         self.draws_this_frame += 1;
         let mut built = std::mem::take(&mut self.built);
@@ -3306,18 +3301,28 @@ impl Renderer {
         let (device, checks, cache) = (self.device.clone(), self.checks, self.cache.clone());
         // The lists' pipelines wait for them: beside those, the driver took them 10.9 s.
         let held = (self.tev.mode == TevMode::Async).then(|| self.hold_lists());
-        #[cfg(test)]
-        let slow = self.slow_transforms;
+        let hold = self.transforms_held.take();
         self.making.0 = std::thread::Builder::new()
             .name("transforms' pipelines".to_owned())
             .spawn(move || {
-                #[cfg(test)]
-                std::thread::sleep(slow);
+                if let Some((until, most)) = hold {
+                    let _ = until.recv_timeout(most);
+                }
                 let made = gpu_mesh::GpuMeshes::new(&device, checks, cache.as_ref());
                 drop(held);
                 made
             })
             .ok();
+    }
+
+    /// Holds back the transforms [`Renderer::make_ahead`] makes next, a stand-in for a driver
+    /// that takes long over them: they're made once what this returns is dropped, or `most` has
+    /// passed. Tests only (the player's too, hence public).
+    #[doc(hidden)]
+    pub fn hold_transforms(&mut self, most: std::time::Duration) -> std::sync::mpsc::Sender<()> {
+        let (release, until) = std::sync::mpsc::channel();
+        self.transforms_held = Some((until, most));
+        release
     }
 
     /// Holds the lists' pipelines back (those [`Renderer::warm`] and the like asked for) until
@@ -3373,8 +3378,10 @@ impl Renderer {
     /// ([`Renderer::make_ahead`]), weren't made when the frame's first draw came. No frame waits
     /// for them: on the worker's driver with nothing cached they took 2.4 to 8 s past the first
     /// frame of a power-on from the command line, which froze for them. Settled at a frame's
-    /// first draw, for all of it; the frames after take the transforms once they're made. The
-    /// frames built here are the exact renderer's, which the fast renderer's are checked against.
+    /// first draw, for all of it; the frames after take the transforms once they're made. A
+    /// frame built here is drawn as the fast renderer draws a display list it holds no mesh for
+    /// (its vertices built on the CPU), with the pipelines the transforms' frames ask for, so
+    /// the lists' pipelines draw it ([`Renderer::draw_mesh_on_cpu`]).
     fn cpu_frame(&mut self) -> bool {
         if let Some((frame, cpu)) = self.transforms_frame
             && frame == self.frame
@@ -3412,9 +3419,7 @@ impl Renderer {
         mem: &dyn Memory,
     ) {
         if self.cpu_frame() {
-            // Built here from the normals the draws before left ([`Renderer::cpu_frame`]).
-            self.scratch.normals = *normals;
-            self.draw_mesh_built(state, mesh, mem);
+            self.draw_mesh_on_cpu(state, mesh, normals, mem);
             return;
         }
         let t = self.profile.is_some().then(std::time::Instant::now);
@@ -3493,6 +3498,91 @@ impl Renderer {
         self.mesh_geometry = geometry;
     }
 
+    /// [`Renderer::draw_gpu_mesh`] in a frame whose transforms aren't made
+    /// ([`Renderer::cpu_frame`]): the mesh's vertices built here as the exact renderer builds
+    /// them (`mesh::build`, from the normals the draws before left), drawn as the fast renderer
+    /// draws a list's own vertices, each run with the pipeline the transforms' draw of it would
+    /// ask for (the GPU culling the triangles the CPU kept as it would have), so a first frame
+    /// drawn here finds the lists' pipelines made rather than ask for others.
+    fn draw_mesh_on_cpu(
+        &mut self,
+        state: &State,
+        mesh: &Arc<mesh::Mesh>,
+        normals: &vertex::NormalCache,
+        mem: &dyn Memory,
+    ) {
+        let t = self.profile.is_some().then(std::time::Instant::now);
+        self.draws_this_frame += 1;
+        self.scratch.normals = *normals;
+        if self.draw_limit.is_some_and(|n| self.draws_this_frame > n) {
+            mesh.leave_normals(&mut self.scratch.normals);
+            return;
+        }
+        let vp = Viewport::of(&state.xf);
+        let (scissor, _) = Self::scissor(state, &vp);
+        let cull = gpu_mesh::cull_mode(state);
+        let triangles_only = mesh.runs.iter().all(|r| r.0 == mesh::Kind::Triangles);
+        if scissor[2] == 0 || scissor[3] == 0 || mesh.is_empty() || cull == 3 && triangles_only {
+            mesh.leave_normals(&mut self.scratch.normals);
+            return;
+        }
+        if let Some((what, n)) = mesh.note(state) {
+            *self.unsupported.entry(what).or_default() += n;
+        }
+        if self.flush_at.is_some_and(|n| self.commands.len() >= n) {
+            self.flush();
+        }
+        let mut built = std::mem::take(&mut self.built);
+        built.clear();
+        let d = mesh::build(state, mesh, &mut self.scratch, &mut built);
+        if let (Some(p), Some(t)) = (&mut self.profile, t) {
+            p.xform += t.elapsed();
+        }
+        let Some(d) = d else {
+            self.built = built;
+            return;
+        };
+        let tg = d.texgens;
+        let stride = 6 + 3 * tg;
+        let at = self.vertices.len().next_multiple_of(stride as usize);
+        self.vertices.resize(at, 0);
+        self.vertices
+            .extend_from_slice(&built.words[d.words.clone()]);
+        let base = at as u32;
+        let front_cw = vp.wd < 0.0;
+        let mut geometry = std::mem::take(&mut self.mesh_geometry);
+        geometry.clear();
+        let mut from = d.indices.start;
+        for &(triangles, end) in &self.scratch.runs {
+            let first = self.indices.len() as u32;
+            self.indices.extend(
+                built.indices[from..end]
+                    .iter()
+                    .map(|&i| (base + i) / stride),
+            );
+            let count = (end - from) as u32;
+            from = end;
+            if count == 0 {
+                continue;
+            }
+            geometry.push(Geometry {
+                first,
+                count,
+                vertices: Vertices {
+                    mesh: true,
+                    // Lines' and points' quads aren't culled.
+                    cull: if triangles { cull as u8 } else { 0 },
+                    front_cw,
+                },
+            });
+        }
+        self.built = built;
+        if !geometry.is_empty() {
+            self.push_state(state, tg, scissor, &geometry, mem);
+        }
+        self.mesh_geometry = geometry;
+    }
+
     /// The mesh's vertices' clip-space positions as the transforms on the GPU make them, drawn
     /// with the state as it stands and the normals the draws before left: for the comparison
     /// harness's geometry, read back from the GPU at once.
@@ -3539,10 +3629,11 @@ impl Renderer {
         if count == 0 {
             return;
         }
-        let geometry = if self.gpu_transforms && !self.cpu_frame() {
+        let geometry = if self.gpu_transforms {
             // The fast renderer's: its indices name its vertices and are copied into the
             // flush's run with the meshes' (F3), so draws with the same state, a mesh's or
-            // not, are drawn as one, the GPU culling triangles as for the meshes.
+            // not, are drawn as one, the GPU culling triangles as for the meshes. In a frame
+            // whose transforms aren't made, the flush's own run ([`Renderer::cpu_frame`]).
             let stride = 6 + 3 * tg as u32;
             let at = self.vertices.len().next_multiple_of(stride as usize);
             self.vertices.resize(at, 0);
@@ -3554,7 +3645,11 @@ impl Renderer {
                     .iter()
                     .map(|&i| (base + i) / stride),
             );
-            let run = self.gpu_meshes().draw_cpu(first..first + count, stride);
+            let run = if self.cpu_frame() {
+                first..first + count
+            } else {
+                self.gpu_meshes().draw_cpu(first..first + count, stride)
+            };
             let vp_mirrored = vp.wd < 0.0;
             Geometry {
                 first: run.start,

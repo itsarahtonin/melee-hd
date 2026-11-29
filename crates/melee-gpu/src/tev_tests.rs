@@ -1060,9 +1060,11 @@ fn plain_mesh_state(rng: &mut crate::mesh_tests::Rng) -> State {
 /// No frame waits for the fast renderer's transforms made ahead (`Renderer::make_ahead`; on the
 /// worker with nothing cached they took 2.4 to 8 s, and a command-line power-on's frame froze
 /// for them): until they're made, a frame's meshes are built on the CPU as the exact renderer
-/// builds them, from the draw on the game's thread and from the render thread's alike, and the
-/// frame is the exact renderer's. Here the transforms take 6 s longer (a stand-in). The first
-/// frame settled after they're made takes them.
+/// builds them, from the draw on the game's thread and from the render thread's alike; the frame
+/// draws as the exact renderer's does, with the pipelines a frame with the transforms asks for
+/// (those the lists hold: asking for others, a cold first run made them at their draws). Here
+/// the transforms are held back up to 6 s (a stand-in). The first frame settled after they're
+/// made takes them.
 #[test]
 fn a_frame_never_waits_for_the_transforms() {
     let Some(mut r) = threads_renderer() else {
@@ -1070,17 +1072,25 @@ fn a_frame_never_waits_for_the_transforms() {
         return;
     };
     let mut exact = Renderer::with_device(r.device.clone(), r.queue().clone());
+    // A fast renderer with its transforms made.
+    let mut made = Renderer::with_device(r.device.clone(), r.queue().clone());
     let slow = std::time::Duration::from_secs(6);
-    r.tev.mode = TevMode::Off;
-    exact.tev.mode = TevMode::Off;
+    for x in [&mut r, &mut exact, &mut made] {
+        x.tev.mode = TevMode::Off;
+    }
     // As `Gpu::fast` makes it.
-    r.gpu_transforms = true;
-    r.material_records = true;
-    r.slow_transforms = slow;
+    for x in [&mut r, &mut made] {
+        x.gpu_transforms = true;
+        x.material_records = true;
+    }
+    made.gpu_meshes();
+    let release = r.hold_transforms(slow);
     r.make_ahead();
     let mut rng = crate::mesh_tests::Rng(0x3C6E_F372_FE94_F82B);
     let mem = crate::mesh_tests::Flat((0..8192).map(|_| rng.next() as u8).collect());
     let start = std::time::Instant::now();
+    // The time the held renderer's own draws took.
+    let mut took = std::time::Duration::ZERO;
     for x in [&mut r, &mut exact] {
         x.pending_clear = PendingClear {
             color: Some([10, 200, 30, 140]),
@@ -1099,6 +1109,7 @@ fn a_frame_never_waits_for_the_transforms() {
         }
         let m = std::sync::Arc::new(m);
         drawn += 1;
+        let t = std::time::Instant::now();
         if i % 2 == 0 {
             r.draw_mesh(&s, &m, &mem);
         } else {
@@ -1107,11 +1118,15 @@ fn a_frame_never_waits_for_the_transforms() {
             m.leave_normals(&mut r.scratch.normals);
             r.draw_gpu_mesh(&s, &m, &normals, &mem);
         }
+        took += t.elapsed();
         exact.draw_mesh(&s, &m, &mem);
+        made.draw_mesh(&s, &m, &mem);
     }
+    let t = std::time::Instant::now();
     r.flush();
+    took += t.elapsed();
     exact.flush();
-    let took = start.elapsed();
+    made.flush();
     assert!(drawn > 10, "only {drawn} meshes");
     assert!(
         took < slow / 2,
@@ -1127,7 +1142,17 @@ fn a_frame_never_waits_for_the_transforms() {
         "nothing drawn"
     );
     assert!(got == want, "drawn otherwise than the exact renderer");
+    let keys = |x: &Renderer| -> std::collections::HashSet<PipelineKey> {
+        x.tev.uber_keys().copied().collect()
+    };
+    assert!(!keys(&made).is_empty());
+    assert_eq!(
+        keys(&r),
+        keys(&made),
+        "the pipelines asked for aren't a frame with the transforms'"
+    );
     // Once made, the next frame takes them.
+    drop(release);
     while !r.made_ahead() {
         assert!(start.elapsed() < slow * 10, "the transforms never made");
         std::thread::sleep(std::time::Duration::from_millis(5));

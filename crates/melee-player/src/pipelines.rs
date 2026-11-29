@@ -272,7 +272,11 @@ mod tests {
     /// uber pipelines Melee asks for from power-on through its title and attract mode under both
     /// rulesets, idle, are the list's first entries, so the boot makes them before its first
     /// frame (docs/player.md, "Waits at startup"). Before, the first four were its 433rd to 436th
-    /// and the first frames waited 2.1 s for them. Skips without the disc or a hardware GPU.
+    /// and the first frames waited 2.1 s for them. The same whether or not the fast renderer's
+    /// transforms are made by the first frames, each forced here: frames drawn while they aren't
+    /// (built on the CPU, `melee_gpu::Renderer::cpu_frame`) asked for 7 pipelines the list
+    /// doesn't hold, on a machine slow enough to need them most (a merge check under load).
+    /// Skips without the disc or a hardware GPU.
     #[test]
     fn the_shipped_list_starts_with_a_first_run_s_pipelines() {
         crate::on_game_stack(|| {
@@ -291,42 +295,77 @@ mod tests {
             }
             let shipped = specialized_list(SHIPPED_SPECIALIZED);
             let shipped_uber = pipeline_list(SHIPPED_PIPELINES);
-            let rest = [melee_sim::input::pad::PadStatus::default(); 4];
-            let (mut asked, mut asked_uber) = (Vec::new(), Vec::new());
-            for ruleset in [
-                melee_sim::game::state::Ruleset::Slippi,
-                melee_sim::game::state::Ruleset::Vanilla,
-            ] {
-                let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
-                args.disc = disc.clone();
-                args.mute = true;
-                args.bench = Some(0);
-                args.ruleset = ruleset;
-                let mut s = crate::Session::power_on(&args, None, None, None).expect("power-on");
-                // A renderer with no list: it asks for each pipeline as its draws first need it.
-                let r = gpu.renderer(1, 1, crate::present::Aspect::GAME);
-                let mut r = crate::gpu_for(r, false, true);
-                let mut frames = melee_render::frame::Frames::new();
-                frames.space.load_dol(&s.dol);
-                for _ in 0..1800 {
-                    let f = s.tick(rest);
-                    if !f.draws.is_empty() {
-                        r.draw(&mut frames, s.game(), s.data(), &f.draws, None);
-                    }
-                    s.recycle(f);
-                }
-                let r = r.into_renderer();
-                asked.extend(r.specialized_keys());
-                asked_uber.extend(r.pipeline_keys());
+            for transforms_made in [true, false] {
+                first_run_s_pipelines(&disc, &gpu, &shipped, &shipped_uber, transforms_made);
             }
+        });
+    }
+
+    /// [`the_shipped_list_starts_with_a_first_run_s_pipelines`] with the transforms made before
+    /// the first frame, or held back throughout.
+    fn first_run_s_pipelines(
+        disc: &str,
+        gpu: &crate::present::Gpu,
+        shipped: &[Vec<u32>],
+        shipped_uber: &[[u32; 8]],
+        transforms_made: bool,
+    ) {
+        let case = if transforms_made {
+            "the transforms made"
+        } else {
+            "the transforms held back"
+        };
+        let rest = [melee_sim::input::pad::PadStatus::default(); 4];
+        let (mut asked, mut asked_uber) = (Vec::new(), Vec::new());
+        for ruleset in [
+            melee_sim::game::state::Ruleset::Slippi,
+            melee_sim::game::state::Ruleset::Vanilla,
+        ] {
+            let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
+            args.disc = disc.to_owned();
+            args.mute = true;
+            args.bench = Some(0);
+            args.ruleset = ruleset;
+            let mut s = crate::Session::power_on(&args, None, None, None).expect("power-on");
+            // A renderer with no list: it asks for each pipeline as its draws first need it.
+            let mut r = gpu.renderer(1, 1, crate::present::Aspect::GAME);
+            let release = if transforms_made {
+                r.make_ahead();
+                let start = std::time::Instant::now();
+                while !r.made_ahead() {
+                    assert!(start.elapsed().as_secs() < 120, "the transforms never made");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                None
+            } else {
+                Some(r.hold_transforms(std::time::Duration::from_secs(600)))
+            };
+            let mut r = crate::gpu_for(r, false, true);
+            let mut frames = melee_render::frame::Frames::new();
+            frames.space.load_dol(&s.dol);
+            for _ in 0..1800 {
+                let f = s.tick(rest);
+                if !f.draws.is_empty() {
+                    r.draw(&mut frames, s.game(), s.data(), &f.draws, None);
+                }
+                s.recycle(f);
+            }
+            let r = r.into_renderer();
+            assert_eq!(r.made_ahead(), transforms_made, "{case}");
+            asked.extend(r.specialized_keys());
+            asked_uber.extend(r.pipeline_keys());
+            // Made now, before the renderer waits for them as it goes.
+            drop(release);
+        }
+        {
             let at = |e: &Vec<u32>| shipped.iter().position(|s| s == e);
             let places: Vec<Option<usize>> = asked.iter().map(at).collect();
-            assert!(asked.len() >= 10, "{} asked for", asked.len());
+            assert!(asked.len() >= 10, "{case}: {} asked for", asked.len());
             // Each ruleset's first boot asks for a few more than these, which are listed later.
             let head = asked.len() + 8;
             assert!(
                 places.iter().all(|p| p.is_some_and(|p| p < head)),
-                "the first run's pipelines aren't the shipped list's first {head}: at {places:?}"
+                "{case}: the first run's pipelines aren't the shipped list's first {head}: at {places:?}"
             );
             let uber: Vec<Option<usize>> = (asked_uber.iter())
                 .map(|k| shipped_uber.iter().position(|s| s == k))
@@ -334,9 +373,9 @@ mod tests {
             assert!(
                 uber.iter()
                     .all(|p| p.is_some_and(|p| p < asked_uber.len() + 2)),
-                "the first run's uber pipelines aren't the shipped list's first: at {uber:?}"
+                "{case}: the first run's uber pipelines aren't the shipped list's first: at {uber:?}"
             );
-        });
+        }
     }
 
     /// A list from another build (its mark not this build's) is left out whole; a list cut

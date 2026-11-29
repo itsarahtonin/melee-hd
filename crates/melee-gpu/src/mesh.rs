@@ -474,6 +474,7 @@ pub(crate) fn build(
     let cull = bits(state.bp[0x00], 14, 2);
     let (outs, screens, clips) = (&s.outs, &s.screens, &s.clips);
     let mut note: Option<(&'static str, u64)> = None;
+    s.runs.clear();
     for (kind, run) in &mesh.runs {
         let els = &mesh.elements[run.start as usize..run.end as usize];
         match kind {
@@ -518,6 +519,7 @@ pub(crate) fn build(
                 }
             }
         }
+        s.runs.push((*kind == Kind::Triangles, built.indices.len()));
     }
     Some(BuiltDraw {
         words: w0..built.words.len(),
