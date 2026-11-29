@@ -2188,7 +2188,7 @@ impl App {
         self.stats.ticks += 1;
         self.ticks += 1;
         if let Some(v) = &mut self.viewer {
-            v.ticked(session, self.ticks);
+            v.ticked(session, self.ticks, Some(&f.draws));
         }
         if self.max_ticks.is_some_and(|n| self.ticks >= n) {
             session.ended = true;
@@ -3600,6 +3600,8 @@ impl App {
             return None;
         }
         let mut v = viewer::Viewer::new(s)?;
+        // Its keyframes built ahead on a thread of their own, so any seek is short.
+        v.build_ahead(s);
         if self.front.is_some() {
             v.leave = viewer::LEAVE_PANEL;
         }
@@ -3799,7 +3801,7 @@ impl App {
         let f = s.tick([melee_sim::input::pad::PadStatus::default(); 4]);
         self.ticks += 1;
         if let (Some(v), Some(s)) = (&mut self.viewer, &self.session) {
-            v.ticked(s, self.ticks);
+            v.ticked(s, self.ticks, Some(&f.draws));
         }
         if !f.draws.is_empty() {
             self.draw_frame(&f.draws, Instant::now(), None);
@@ -3890,9 +3892,20 @@ impl App {
             let (Some(v), Some(s)) = (&mut self.viewer, &mut self.session) else {
                 return;
             };
-            let Some(seek) = v.seek else { return };
+            if v.seek.is_none() {
+                return;
+            }
             let step = v.seek_step(s);
-            self.ticks = seek.at + 1;
+            // A seek's start on Pokémon Stadium, and each stretch it draws, have the renderer
+            // forget screens' copies first (`viewer::Screens`).
+            let forget = v.take_forget();
+            if let (false, Some(r)) = (forget.is_empty(), &mut self.renderer) {
+                r.forget_images(&self.frames.space, &forget);
+            }
+            let Some(seek) = v.seek.or(v.sought) else {
+                return;
+            };
+            self.ticks = seek.at;
             match step {
                 viewer::Step::Quiet => {}
                 viewer::Step::Warm(f) => {

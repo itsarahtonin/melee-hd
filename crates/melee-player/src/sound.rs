@@ -67,6 +67,20 @@ fn options() -> OutputOptions {
 /// of samples.
 pub const FADE: usize = 640;
 
+/// Mixes the frames a tick ran with `mixer` as [`Sound::mix`] mixes them (the music's volume
+/// and the early starts as they're set), appending the samples to `out`: a replay viewer's
+/// keyframes built ahead mix their own mixer's copy this way (`viewer::Ahead`).
+pub fn mix_with(
+    mixer: &mut Mixer,
+    audio: &mut melee_sim::audio::Audio,
+    data: &Archives,
+    out: &mut Vec<[i16; 2]>,
+) {
+    mixer.set_music(music_gain());
+    mixer.set_early(EARLY.load(Ordering::Relaxed));
+    mixer.mix(audio, data, out);
+}
+
 /// Mixes each tick's audio frames and plays them.
 pub struct Sound {
     mixer: Mixer,
@@ -97,9 +111,7 @@ impl Sound {
     /// never waits.
     pub fn mix(&mut self, audio: &mut melee_sim::audio::Audio, data: &Archives, long: bool) {
         self.samples.clear();
-        self.mixer.set_music(music_gain());
-        self.mixer.set_early(EARLY.load(Ordering::Relaxed));
-        self.mixer.mix(audio, data, &mut self.samples);
+        mix_with(&mut self.mixer, audio, data, &mut self.samples);
         if self.quiet {
             return;
         }
