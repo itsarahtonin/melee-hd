@@ -608,7 +608,9 @@ fn stadium_seeks_draw_only_what_the_screens_need() {
             let (found, v) = view(&disc, path, &want, &m, Some(&mut p), true);
             eprintln!("{path}: {found:?}; {}", v.summary());
             assert!(
-                found.frames_compared > 2000 && found.frames_compared + 10 >= found.ticks_compared,
+                // Every tick that drew a frame (all but the render skips' every 1,001).
+                found.frames_compared > 2000
+                    && found.frames_compared * 100 >= found.ticks_compared * 99,
                 "{path}: {found:?}"
             );
             assert!(

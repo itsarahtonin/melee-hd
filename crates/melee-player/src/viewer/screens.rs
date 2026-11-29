@@ -3,7 +3,8 @@
 //! straight run's screens at its target (docs/player.md, "Replay viewer controls").
 //!
 //! **What carries.** The stage copies frames into three images (`game::gr::pokemon_stadium`:
-//! the text, the feed, the zoomed view) and its big screen shows one of them. The renderer
+//! the text, the feed, the zoomed view) and its big screen shows one of them (but in the
+//! transformations' modes and two others, which hide it for their icons). The renderer
 //! keeps each copy on the GPU by its image's address, the screen sampling it until the next
 //! copy; a copy neither copied again nor sampled for [`melee_gpu::COPY_KEPT_FOR`] frames is
 //! dropped, and the screen then samples the image's memory, which no copy writes (zeros). So
@@ -41,6 +42,8 @@ const SHOWN_SHIFT: u32 = 3;
 const FEEDS: [u8; 2] = [1, 2];
 /// Every screen, as a mask.
 pub const ALL: u8 = 0x07;
+/// The display's part that shows the screen's image (`pokemon_stadium`'s `SHOWN_JOINTS`).
+const SURFACE: i16 = 0x40;
 /// The frames copying a feed one after another that make its copy the straight run's whatever
 /// it held before, by screen: its copy shows the big screen showing the copy before, so a
 /// wrong picture lives on smaller in each later copy. The feed's (a quarter as many pixels each
@@ -68,7 +71,10 @@ pub fn tick_of(game: &Game, draws: &[Draw]) -> u8 {
     b
 }
 
-/// The screen the big screen shows: its texture's image, as `apply_display` set it.
+/// The screen the big screen shows: its texture's image, as `apply_display` set it, while its
+/// surface shows (the display's part 0x40, `SHOWN_JOINTS`): the transformations' modes (2 to 6)
+/// and 15 and 16 hide it and show their icons, so the image is neither drawn nor sampled then,
+/// and a copy left there ages out ([`melee_gpu::COPY_KEPT_FOR`]).
 fn shown(game: &Game) -> Option<u8> {
     use melee_sim::game::gr::{ground, pokemon_stadium, vars::GroundVars};
     let g = ground::map_gobj(game, pokemon_stadium::MAP_DISPLAY)?;
@@ -76,6 +82,9 @@ fn shown(game: &Game) -> Option<u8> {
     let GroundVars::StadiumDisplay(v) = &*game.grounds[gp.0].u else {
         return None;
     };
+    if v.applied & SURFACE == 0 {
+        return None;
+    }
     match game.objs.tobjs[v.tobj?].imagedesc {
         Some(melee_sim::hsd::tobj::ImageRef::Screen(n)) if n < 3 => Some(n),
         _ => None,

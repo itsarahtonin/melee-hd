@@ -3,21 +3,21 @@
 //! speed, on keys, a controller and the settings panel's Recordings tab, for a replay's match
 //! (`--replay`, or Play in the Recordings tab).
 //!
-//! **What a seek restores.** The replay's session keeps a keyframe every [`KEYFRAME_TICKS`] ticks
-//! as it plays (and as a seek runs past one): the match's state (a clone, the predictor's
-//! `restore_from`) and the mixer's (`melee_audio::Mixer`, a clone whose ARAM pages it shares). A
-//! seek restores the nearest keyframe at least [`WARM_FRAMES`] before the target (or goes on
-//! from where the session is, when that's nearer), runs the ticks up to the warm-up with the
-//! state-only display pass (`Display::state_only`), and the last [`WARM_FRAMES`] ticks with the
-//! full pass, their frames drawn by the frame builder and renderer the player has and not shown,
-//! the last of them shown. The mixer mixes every tick a seek runs, so the mix after a seek is
-//! the straight run's from its first sample; what plays fades in ([`crate::sound::FADE`]). The
-//! frame builder and renderer carry from frame to frame only what the stage copied from the
-//! frames before: Pokémon Stadium's big screen shows textures copied from the frame, each until
-//! its next copy, and the feed's frame shows the copy before. Elsewhere a fresh pair draws the
-//! straight run's frame at once; there a seek runs every tick's full pass and draws each tick
-//! that copies ([`copies_frames`]), and drawing the last [`WARM_FRAMES`] (a fresh pair's frames
-//! there differ for up to 8) leaves the screens holding the straight run's pictures.
+//! **What a seek restores.** The replay's keyframes, every [`KEYFRAME_TICKS`] ticks, are built
+//! ahead on a thread of their own as the replay opens ([`Ahead`]), and kept as it plays (and as a
+//! seek runs past one): the match's state (a clone, the predictor's `restore_from`) and the
+//! mixer's (`melee_audio::Mixer`, a clone whose ARAM pages it shares). A seek draws stretches of
+//! ticks unshown ([`Plan`]): the last [`WARM_FRAMES`] before its target, and on Pokémon Stadium
+//! those its screens' copies need ([`Screens`]). It restores the latest keyframe before its first
+//! stretch (or goes on from where the session is, when that's nearer), runs the ticks before each
+//! stretch with the state-only display pass (`Display::state_only`), from a nearer keyframe when
+//! there is one, and each stretch's with the full pass, their frames drawn by the frame builder
+//! and renderer the player has and not shown, the target's shown. The mixer mixes every tick a
+//! seek runs, so the mix after a seek is the straight run's from its first sample; what plays
+//! fades in ([`crate::sound::FADE`]). Elsewhere a fresh frame builder and renderer draw the
+//! straight run's frame at once; on Pokémon Stadium the renderer carries the stage's copies of
+//! the frame, and a seek has it forget them ([`Viewer::take_forget`]) before drawing what the
+//! straight run's screens hold.
 //!
 //! **Rewinding** steps back a tick at a time at the speed's pace: within a keyframe's stretch, a
 //! state every [`REWIND_EVERY`] ticks is kept once ([`Rewind`]), each step restores the nearest
