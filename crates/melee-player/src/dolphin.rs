@@ -18,6 +18,23 @@ use crate::comm::{self, Loaded, Player};
 use crate::dump::{self, Dump};
 use crate::{Args, Session, console, cosmetic_frames, gpu_for, pipelines, prepare_match, present};
 
+/// Frames drawn, not dumped, before a replay's start frame.
+const WARM_FRAMES: i32 = 10;
+
+/// The samples a dumped tick adds: its own (the mixer's 5 ms frames, three or four a tick), but
+/// of a long tick's (one that ran a load's length: the match's start) only the last, as many
+/// as bring the sound to the frames' length so far.
+fn tick_samples<'a>(samples: &'a [[i16; 2]], ticks: u64, written: u64) -> &'a [[i16; 2]] {
+    let (rate, fps) = (u64::from(dump::SAMPLE_RATE), dump::FPS);
+    let tick = (rate * u64::from(fps.1)).div_ceil(u64::from(fps.0)) as usize;
+    if samples.len() <= 2 * tick {
+        return samples;
+    }
+    let due = (ticks * rate * u64::from(fps.1)).div_ceil(u64::from(fps.0));
+    let take = (due.saturating_sub(written) as usize).min(samples.len());
+    &samples[samples.len() - take..]
+}
+
 /// How often the comm file is looked at while nothing plays.
 const LOOK: Duration = Duration::from_millis(16);
 
@@ -37,10 +54,14 @@ pub fn dump_config(args: &Args) -> dump::Config {
     )
 }
 
-/// The comm file's next replay: looked for until one loads (said once while waiting), or none
-/// once `patient` gives up.
-pub fn first_replay(player: &mut Player, mut patient: impl FnMut() -> bool) -> Option<Loaded> {
-    let mut said = false;
+/// The comm file's next replay: looked for until one loads (said once while waiting, if
+/// `say`), or none once `patient` gives up.
+pub fn first_replay(
+    player: &mut Player,
+    say: bool,
+    mut patient: impl FnMut() -> bool,
+) -> Option<Loaded> {
+    let mut said = !say;
     loop {
         if let Some(l) = player.poll() {
             return Some(l);
@@ -81,7 +102,7 @@ pub fn session_for(
 pub fn open(args: &Args) -> Option<Result<Session, String>> {
     let comm = args.comm.as_ref()?;
     let mut p = Player::new(comm, args.cout, comm::stdout());
-    let loaded = first_replay(&mut p, || true).expect("waited for");
+    let loaded = first_replay(&mut p, true, || true).expect("waited for");
     Some(session_for(args, loaded, p).map_err(|(e, _)| e))
 }
 
@@ -151,11 +172,13 @@ pub fn play(
     let comm_path = args.comm.clone().expect("a comm file");
     let mut player = Player::new(&comm_path, args.cout, out);
     let mut played = 0u32;
+    // The ticks dumped, over all the replays.
+    let mut dumped = 0u64;
     loop {
         // Before the first replay, wait as long as it takes; after one, a replay's end with
         // nothing new (two looks: a queue moves on at the first) ends the run.
         let mut looks = 0;
-        let loaded = first_replay(&mut player, || {
+        let loaded = first_replay(&mut player, played == 0, || {
             looks += 1;
             played == 0 || looks < 2
         });
@@ -179,32 +202,59 @@ pub fn play(
             prepare_match(r, &frames, &session);
         }
         let rest = [melee_sim::input::pad::PadStatus::default(); 4];
+        // The frame shown: the last drawn (a tick that doesn't render shows the one before, as
+        // the console's video does), black before the first.
+        let mut shown_image: Option<melee_gpu::Frame> = None;
+        let size = gpu.map(|(_, scale)| (args.aspect.efb_width(scale), 480 * scale));
+        let mut at = melee_slippi::replay::GAME_FIRST_FRAME - 1;
         loop {
             let f = session.tick(rest);
-            let shown = (session.cli_read.take())
-                .filter(|&(i, ffw)| !ffw && i >= watch.start_frame && i <= watch.end_frame);
-            if let (Some(d), Some(_)) = (&mut dump, shown) {
-                let image = match &mut renderer {
-                    Some(r) if !f.draws.is_empty() => {
-                        let (game, data) = (session.game(), session.data());
-                        let images = if r.is_fast() {
-                            r.draw(&mut frames, game, data, &f.draws, None)
-                        } else {
-                            let fifo = frames.frame(game, data, &f.draws);
-                            r.run(&frames.space, data, &fifo, None)
-                        };
-                        images.into_iter().last()
-                    }
-                    _ => None,
+            let read = session.cli_read.take();
+            if let Some((i, _)) = read {
+                at = i;
+            }
+            // Drawn from a few frames before the start frame on (the frame builder and the
+            // renderer carry a little from frame to frame), the fast-forward before it not.
+            if let Some(r) = &mut renderer
+                && !f.draws.is_empty()
+                && at >= watch.start_frame.saturating_sub(WARM_FRAMES)
+            {
+                let (game, data) = (session.game(), session.data());
+                let images = if r.is_fast() {
+                    r.draw(&mut frames, game, data, &f.draws, None)
+                } else {
+                    let fifo = frames.frame(game, data, &f.draws);
+                    r.run(&frames.space, data, &fifo, None)
                 };
+                if let Some(i) = images.into_iter().last() {
+                    shown_image = Some(i);
+                }
+            }
+            let shown =
+                read.filter(|&(i, ffw)| !ffw && i >= watch.start_frame && i <= watch.end_frame);
+            if let (Some(d), Some(_)) = (&mut dump, shown) {
                 let samples = session.sound.as_ref().map_or(&[][..], |s| s.samples());
-                let frame = image.as_ref().map(|i| (&i.rgba[..], (i.width, i.height)));
+                let black;
+                let frame = match (&shown_image, size) {
+                    (Some(i), _) => Some((&i.rgba[..], (i.width, i.height))),
+                    (None, Some((w, h))) => {
+                        black = vec![0u8; (w * h * 4) as usize];
+                        Some((&black[..], (w, h)))
+                    }
+                    (None, None) => None,
+                };
+                dumped += 1;
+                let samples = tick_samples(samples, dumped, d.samples);
                 d.tick(frame, samples)?;
             }
             session.recycle(f);
             if session.ended {
                 break;
             }
+        }
+        // Before the pipelines are saved, which can wait on their compiles.
+        if let Some(d) = &mut dump {
+            d.flush()?;
         }
         if let Some(r) = renderer {
             pipelines::save(&r.into_renderer());

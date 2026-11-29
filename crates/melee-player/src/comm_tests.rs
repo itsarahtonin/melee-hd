@@ -239,13 +239,13 @@ fn the_audio_dump_lasts_as_long_as_the_frames_played() {
     }
     let samples = d.samples;
     d.finish().unwrap();
-    // Frames 300 to 900 (not 901, which ends the replay), at the console's 59.94 a second.
+    // Frames 300 to 900 (not 901, which ends the replay), a 60th of a second each.
     let frames = 601.0;
     let want =
         frames * f64::from(dump::SAMPLE_RATE) * f64::from(dump::FPS.1) / f64::from(dump::FPS.0);
-    let tick = f64::from(dump::SAMPLE_RATE) / 59.94;
+    let tick = f64::from(dump::SAMPLE_RATE) / 60.0;
     assert!(
-        (samples as f64 - want).abs() <= tick,
+        (samples as f64 - want).abs() <= tick / 2.0,
         "{samples} samples, {want:.0} wanted"
     );
     let b = std::fs::read(&wav).unwrap();
@@ -253,4 +253,60 @@ fn the_audio_dump_lasts_as_long_as_the_frames_played() {
     // The dump isn't silence.
     assert!(b[44..].iter().any(|&x| x != 0));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slippi_dolphins_arguments_are_taken() {
+    let args = |a: &[&str]| crate::parse_args_from(a.iter().map(|s| (*s).to_owned()).collect());
+    // slp2mp4's list, long options and all.
+    let a = args(&[
+        "--exec",
+        "M.iso",
+        "--batch",
+        "--video_backend",
+        "OGL",
+        "--slippi-input",
+        "c.json",
+        "--hide-seekbar",
+        "--output-directory",
+        "out",
+        "--user",
+        "u",
+        "--cout",
+    ])
+    .expect("slp2mp4's arguments");
+    assert_eq!(a.disc, "M.iso");
+    assert_eq!(a.comm.as_deref(), Some("c.json"));
+    assert!(a.batch && a.hide_seekbar && a.cout && !a.hidden && !a.front);
+    assert_eq!(
+        (a.user.as_deref(), a.output_dir.as_deref()),
+        (Some("u"), Some("out"))
+    );
+    // The launcher's short ones, and `--name=value`.
+    let a = args(&[
+        "-i", "p.json", "-b", "-e", "D.iso", "-u", "U", "-o", "game", "-v", "D3D",
+    ])
+    .expect("the short arguments");
+    assert_eq!(
+        (a.comm.as_deref(), a.disc.as_str()),
+        (Some("p.json"), "D.iso")
+    );
+    assert_eq!(
+        (a.user.as_deref(), a.output_base.as_deref()),
+        (Some("U"), Some("game"))
+    );
+    let a = args(&[
+        "--slippi-input=x=y.json",
+        "--exec=E.iso",
+        "--output-filename-base=n",
+        "--hidden",
+    ])
+    .expect("--name=value");
+    assert_eq!(
+        (a.comm.as_deref(), a.disc.as_str()),
+        (Some("x=y.json"), "E.iso")
+    );
+    assert_eq!(a.output_base.as_deref(), Some("n"));
+    assert!(a.hidden);
+    assert!(args(&["-i"]).is_err());
 }

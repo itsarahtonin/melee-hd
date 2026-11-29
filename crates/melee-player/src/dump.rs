@@ -15,8 +15,10 @@
 //!
 //! **What:** the frames shown, one a tick, each the frame the renderer made at the internal
 //! resolution (as Dolphin dumps with `InternalResolutionFrameDumps`, which slp2mp4 turns on),
-//! at the console's 60000/1001 frames a second; and the mix of the same ticks, 32 kHz stereo,
-//! 16-bit, so both last as long. The frames a replay fast-forwards (before its start frame) are
+//! a frame a tick at the ticks' 60 a second (a tick that doesn't render, about one in 1001
+//! where Melee's 59.94 Hz video skips its display pass, shows the frame before again, as the
+//! player shows it); and the mix of the same ticks, 32 kHz stereo, 16-bit, a 60th of a second
+//! of Melee's time each, so both last as long. The frames a replay fast-forwards (before its start frame) are
 //! neither, as Dolphin dumps no sound for them and draws no frame.
 //!
 //! **The video's encoder** is an `ffmpeg` found on the path, which those tools need anyway,
@@ -35,8 +37,9 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
-/// The console's field rate, as a fraction: frames a second.
-pub const FPS: (u32, u32) = (60000, 1001);
+/// Frames a second, as a fraction: a frame a tick, 60 a second (`TICK_RATE`, the rate Melee's
+/// clock and its mix run at).
+pub const FPS: (u32, u32) = (60, 1);
 /// The mix's sample rate.
 pub const SAMPLE_RATE: u32 = melee_audio::output::RATE;
 
@@ -594,6 +597,22 @@ impl Dump {
         Ok(())
     }
 
+    /// Everything written so far handed on (the WAV's sizes rewritten, `ffmpeg` given every
+    /// frame): a replay's end does it, so a tool that stops the program then keeps it all.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if let Some(w) = &mut self.wav {
+            w.resize().map_err(|e| format!("the audio dump: {e}"))?;
+        }
+        match &mut self.video {
+            Some(Video::Ffmpeg { input: Some(i), .. }) => {
+                i.flush().map_err(|e| format!("ffmpeg: {e}"))?;
+            }
+            Some(Video::Avi(a)) => a.resize().map_err(|e| e.to_string())?,
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn finish(self) -> Result<(), String> {
         if let Some(w) = self.wav {
             w.finish().map_err(|e| format!("the audio dump: {e}"))?;
@@ -685,7 +704,7 @@ mod tests {
         let a = ffmpeg_args(&c, (640, 480), Path::new("f.avi")).join(" ");
         assert_eq!(
             a,
-            "-hide_banner -loglevel error -y -f rawvideo -pixel_format rgba -video_size 640x480 -framerate 60000/1001 -i - -c:v mpeg4 -vtag XVID -b:v 2500k -g 12 -pix_fmt yuv420p -f avi f.avi"
+            "-hide_banner -loglevel error -y -f rawvideo -pixel_format rgba -video_size 640x480 -framerate 60/1 -i - -c:v mpeg4 -vtag XVID -b:v 2500k -g 12 -pix_fmt yuv420p -f avi f.avi"
         );
         let ffv1 = Config {
             ffv1: true,
