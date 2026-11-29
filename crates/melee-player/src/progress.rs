@@ -192,9 +192,6 @@ pub struct View {
     pub cancelable: bool,
 }
 
-/// The meter's Cancel button's words.
-pub const CANCEL: &str = "Cancel";
-
 /// Draws `view` as a box in the middle of `ctx`'s screen, over whatever is under it, which it
 /// keeps from being used meanwhile; whether Cancel was pressed.
 pub fn show(ctx: &egui::Context, view: &View) -> bool {
@@ -220,7 +217,10 @@ pub fn show(ctx: &egui::Context, view: &View) -> bool {
             }
             if view.cancelable {
                 ui.add_space(10.0);
-                let b = ui.add(egui::Button::new(CANCEL).min_size(egui::vec2(110.0, 28.0)));
+                let b = ui.add(
+                    egui::Button::new(crate::text::Text::Cancel.get())
+                        .min_size(egui::vec2(110.0, 28.0)),
+                );
                 if b.clicked() {
                     cancel = true;
                 }

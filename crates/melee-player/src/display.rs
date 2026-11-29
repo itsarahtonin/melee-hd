@@ -169,7 +169,7 @@ impl<T> Default for Rebuild<T> {
 }
 
 /// The meter's words while a renderer is made anew (proposed 2026-11-28, awaiting Sarah's word).
-pub const REBUILDING: &str = "Changing the renderer\u{2026}";
+pub const REBUILDING: crate::text::Text = crate::text::Text::ChangingRenderer;
 
 impl<T: Send + 'static> Rebuild<T> {
     /// The renderer is `have` and the settings want `want`: starts making one of kind `want`
@@ -184,7 +184,7 @@ impl<T: Send + 'static> Rebuild<T> {
         if self.making.is_some() || have == want {
             return false;
         }
-        let wait = progress::Wait::start(REBUILDING, false, move |_| make(want));
+        let wait = progress::Wait::start(REBUILDING.get(), false, move |_| make(want));
         self.making = Some((want, wait));
         true
     }

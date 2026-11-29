@@ -84,11 +84,12 @@ impl Speed {
     /// Its name in the panel and on the bar.
     pub fn name(self) -> &'static str {
         match self {
-            Speed::Half => "Half",
-            Speed::Normal => "Normal",
-            Speed::Double => "Double",
-            Speed::Fast => "As fast as it draws",
+            Speed::Half => crate::text::Text::SpeedHalf,
+            Speed::Normal => crate::text::Text::SpeedNormal,
+            Speed::Double => crate::text::Text::SpeedDouble,
+            Speed::Fast => crate::text::Text::SpeedFast,
         }
+        .get()
     }
 
     /// A tick's length at this speed, for Melee's own `tick`; none as fast as it draws.
@@ -278,7 +279,7 @@ pub struct Viewer {
     /// The replay reached its end and stays on its last frame, paused ([`Viewer::finish`]).
     pub finished: bool,
     /// How the replay is left, for the bar at its end ([`LEAVE_PANEL`], [`LEAVE_QUITS`]).
-    pub leave: &'static str,
+    pub leave: crate::text::Text,
     /// The replay's first and last frames (Slippi's numbering, the first -123).
     first: i32,
     last: i32,
@@ -527,20 +528,18 @@ impl Viewer {
     pub fn bar_text(&self, tick: u64) -> BarText {
         let p = self.position(tick);
         let status = if let Some(s) = self.seek {
-            format!(
-                "Seeking to {}\u{2026}",
-                time_text(&self.position(s.target).at_tick(s.target))
-            )
+            let time = time_text(&self.position(s.target).at_tick(s.target));
+            crate::text::Text::ViewerSeeking.with(&[("time", &time)])
         } else if self.rewinding.is_some() {
-            "Rewinding".to_owned()
+            crate::text::Text::ViewerRewinding.get().to_owned()
         } else if self.finished {
             format!("{END} {}", self.leave)
         } else if self.paused {
-            "Paused".to_owned()
+            crate::text::Text::ViewerPaused.get().to_owned()
         } else if self.speed != Speed::Normal {
-            format!("Speed: {}", self.speed.name())
+            crate::text::Text::ViewerSpeed.with(&[("speed", &self.speed.name())])
         } else {
-            "Playing".to_owned()
+            crate::text::Text::ViewerPlaying.get().to_owned()
         };
         BarText {
             status,
@@ -584,7 +583,7 @@ fn restore(s: &mut Session, from: &Run) {
 /// "M:SS (frame N)": the time since the replay's first frame, and Slippi's frame number.
 pub fn time_text(p: &Position) -> String {
     let frame = p.frame.clamp(p.first, p.last + 1);
-    format!("{} (frame {frame})", clock(frame - p.first))
+    crate::text::Text::ViewerTime.with(&[("time", &clock(frame - p.first)), ("frame", &frame)])
 }
 
 /// `frames` as "M:SS".
@@ -595,14 +594,9 @@ fn clock(frames: i32) -> String {
 
 /// The bar's status at the replay's end, and how it's left: from the Recordings tab, or from the
 /// command line.
-pub const END: &str = "End of the replay.";
-pub const LEAVE_PANEL: &str = "Esc, then Back to Melee, goes back to Melee.";
-pub const LEAVE_QUITS: &str = "Esc quits.";
-
-/// The keys' help line.
-pub const KEYS_HELP: &str = "Space pauses, . steps a frame, , rewinds, left and right seek five seconds, up and down change the speed";
-/// The controller's help line.
-pub const PAD_HELP: &str = "Controller: A pauses, D-pad right steps, D-pad left rewinds, L and R seek, D-pad up and down change the speed, Start opens the settings";
+pub const END: crate::text::Text = crate::text::Text::ViewerEnd;
+pub const LEAVE_PANEL: crate::text::Text = crate::text::Text::ViewerLeavePanel;
+pub const LEAVE_QUITS: crate::text::Text = crate::text::Text::ViewerLeaveQuits;
 
 /// A key's control (winit's key code's name), and whether it's the rewind key (held).
 pub fn key_control(name: &str, pressed: bool, repeat: bool) -> Option<Control> {
@@ -811,8 +805,16 @@ pub fn bar(
                         done.set_width(rect.width() * text.progress.clamp(0.0, 1.0));
                         p.rect_filled(done, 3.0, egui::Color32::from_rgb(90, 160, 255));
                         let grey = egui::Color32::from_gray(190);
-                        ui.label(egui::RichText::new(KEYS_HELP).color(grey).small());
-                        ui.label(egui::RichText::new(PAD_HELP).color(grey).small());
+                        ui.label(
+                            egui::RichText::new(crate::text::Text::ViewerKeys.get())
+                                .color(grey)
+                                .small(),
+                        );
+                        ui.label(
+                            egui::RichText::new(crate::text::Text::ViewerPad.get())
+                                .color(grey)
+                                .small(),
+                        );
                     });
             });
     });

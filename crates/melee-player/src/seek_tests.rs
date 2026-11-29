@@ -337,7 +337,7 @@ fn view(
                 );
                 let bar = v.bar_text(tick);
                 assert!(
-                    bar.status.starts_with(crate::viewer::END),
+                    bar.status.starts_with(crate::viewer::END.get()),
                     "{path}: {}",
                     bar.status
                 );

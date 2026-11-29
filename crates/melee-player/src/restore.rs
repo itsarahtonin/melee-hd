@@ -16,9 +16,9 @@ use melee_data::disc::{GAME_ID, REVISION};
 use melee_data::nkit::{Header, NKitError, Stage, Step};
 
 /// What the meter says while the restored disc is written.
-pub const RESTORING: &str = "Restoring the NKit image\u{2026}";
+pub const RESTORING: crate::text::Text = crate::text::Text::NkitRestoring;
 /// What the meter says while the RVZ written is read back and checked.
-pub const CHECKING: &str = "Checking the restored disc\u{2026}";
+pub const CHECKING: crate::text::Text = crate::text::Text::NkitChecking;
 
 /// The share of a restore's time its writing takes, the rest its check, which the meter's bar
 /// gives each so it moves at about one pace: on the PC it was measured on (indicative) the
@@ -26,7 +26,7 @@ pub const CHECKING: &str = "Checking the restored disc\u{2026}";
 pub const WRITING_SHARE: f32 = 0.75;
 
 /// The meter's words and how far a restore has come at `step`, as a fraction of the whole.
-pub fn meter(step: Step) -> (&'static str, f32) {
+pub fn meter(step: Step) -> (crate::text::Text, f32) {
     let part = if step.of == 0 {
         0.0
     } else {
@@ -40,11 +40,7 @@ pub fn meter(step: Step) -> (&'static str, f32) {
 
 /// The question before restoring `file`.
 pub fn question(file: &str) -> String {
-    format!(
-        "{file} is an NKit image, which melee-hd can't play as it is. Restore it once to a disc \
-         image melee-hd keeps (about 1 GB)? It takes a few seconds, and melee-hd goes on when it's \
-         done. Your NKit file isn't changed."
-    )
+    crate::text::Text::NkitQuestion.with(&[("file", &file)])
 }
 
 /// The words for an NKit image that doesn't restore, `e` being why.
@@ -53,7 +49,7 @@ pub fn refusal(e: &dyn std::fmt::Display) -> String {
 }
 
 /// What the panel says when a restore was cancelled.
-pub const CANCELLED: &str = "The NKit image wasn't restored.";
+pub const CANCELLED: crate::text::Text = crate::text::Text::NkitCancelled;
 
 /// The RVZ an NKit image of the retail disc with CRC32 `crc32` restores to, in `cache`: named by
 /// that CRC32, so any NKit image of the same disc finds it.
@@ -101,7 +97,7 @@ pub fn prepare(path: &Path, file: &str) -> Result<Option<Pending>, Option<String
     let Some(cache) = crate::pipelines::dir() else {
         return Err(Some(refusal(&"melee-hd has no cache folder to keep it in")));
     };
-    if !crate::dialogs::confirm(&question(file), "Restore") {
+    if !crate::dialogs::confirm(&question(file), crate::text::Text::NkitRestore.get()) {
         return Err(None);
     }
     Ok(Some(Pending {
@@ -124,7 +120,7 @@ impl Pending {
     /// didn't restore: none when it was cancelled.
     pub fn run(
         &self,
-        mut tell: impl FnMut(&'static str, f32) -> ControlFlow<()>,
+        mut tell: impl FnMut(crate::text::Text, f32) -> ControlFlow<()>,
     ) -> Result<(), Option<String>> {
         eprintln!("{RESTORING}");
         let start = std::time::Instant::now();

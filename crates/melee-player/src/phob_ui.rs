@@ -13,72 +13,55 @@ use std::path::PathBuf;
 use melee_input::Adapter;
 use melee_phob::diag::Sample;
 use melee_phob::settings::{
-    ANALOG_SCALER, CARDINAL_SNAPPING, SMOOTHING, SNAPBACK, TRIGGER_MODE, TRIGGER_MODES,
-    TRIGGER_OFFSET, WAVESHAPING,
+    ANALOG_SCALER, CARDINAL_SNAPPING, SMOOTHING, SNAPBACK, TRIGGER_MODE, TRIGGER_OFFSET,
+    WAVESHAPING,
 };
 use melee_phob::{Profile, Settings, WhichStick};
 
-const SECTION: &str = "PhobGCC";
-const ON: &str = "Process this port with PhobGCC";
-const ON_HELP: &str = "PhobGCC's calibration, snapback filter and trigger modes for a stock controller, done in melee-hd. Off for a box or a controller that has its own.";
-const PROFILE: &str = "Profile";
-const NEW_PROFILE: &str = "New profile";
-const RENAME: &str = "Rename";
-const NOT_PLUGGED: &str = "No controller in this port.";
-const NO_ADAPTER: &str = "No GameCube adapter is connected.";
-const CALIBRATE_A: &str = "Calibrate\u{2026} (control stick)";
-const CALIBRATE_C: &str = "Calibrate\u{2026} (C-stick)";
-const UNCALIBRATED: &str = "Not calibrated: the stick sends the controller's own values.";
-const UNDO: &str = "Undo";
-const SKIP: &str = "Skip";
-const SKIP_HELP: &str = "Skip measuring and adjust the notches of the last calibration.";
-const CANCEL: &str = "Cancel";
-const CENTRE_PROMPT: &str = "Let go of the stick and press A";
-const ADJUST_HELP: &str = "Hold X or Y to turn the notch, B to put it back, then press A.";
-const CALIBRATING_NOTE: &str = "The game gets nothing from this controller until calibration ends.";
-const SNAPBACK_NAME: &str = "Snapback filter";
-const WAVESHAPING_NAME: &str = "Waveshaping";
-const SMOOTHING_NAME: &str = "Smoothing";
-const CARDINAL_NAME: &str = "Cardinal snapping";
-const SCALER_NAME: &str = "Analog scaler";
-const TRIGGER_MODE_NAME: &str = "Trigger mode";
-const TRIGGER_OFFSET_NAME: &str = "Trigger offset";
-const STICK_MAP: &str = "Stick map";
-const SNAPBACK_VIEW: &str = "Snapback";
-const TRIGGERS_VIEW: &str = "Triggers";
+use crate::text::Text;
 
 /// The notches' names, counterclockwise from the right.
-const NOTCH_NAMES: [&str; 16] = [
-    "right",
-    "right, toward up-right",
-    "up-right",
-    "up, toward up-right",
-    "up",
-    "up, toward up-left",
-    "up-left",
-    "left, toward up-left",
-    "left",
-    "left, toward down-left",
-    "down-left",
-    "down, toward down-left",
-    "down",
-    "down, toward down-right",
-    "down-right",
-    "right, toward down-right",
+const NOTCH_NAMES: [Text; 16] = [
+    Text::NotchRight,
+    Text::NotchRightUpRight,
+    Text::NotchUpRight,
+    Text::NotchUpUpRight,
+    Text::NotchUp,
+    Text::NotchUpUpLeft,
+    Text::NotchUpLeft,
+    Text::NotchLeftUpLeft,
+    Text::NotchLeft,
+    Text::NotchLeftDownLeft,
+    Text::NotchDownLeft,
+    Text::NotchDownDownLeft,
+    Text::NotchDown,
+    Text::NotchDownDownRight,
+    Text::NotchDownRight,
+    Text::NotchRightDownRight,
+];
+
+/// The trigger modes' names, by mode (`melee_phob::settings::TRIGGER_MODES`' words).
+const TRIGGER_MODE_NAMES: [Text; 9] = [
+    Text::PhobTriggerMode1,
+    Text::PhobTriggerMode2,
+    Text::PhobTriggerMode3,
+    Text::PhobTriggerMode4,
+    Text::PhobTriggerMode5,
+    Text::PhobTriggerMode6,
+    Text::PhobTriggerMode7,
+    Text::PhobTriggerMode8,
+    Text::PhobTriggerMode9,
 ];
 
 /// The prompt for a calibration step.
 pub fn prompt(cal: &melee_phob::Calibration) -> String {
     match cal.notch() {
-        None => CENTRE_PROMPT.to_owned(),
-        Some(n) if cal.measuring() && n % 2 == 1 => format!(
-            "Hold the stick at the {} notch and press A (no notch there: let go of the stick and press A)",
-            NOTCH_NAMES[n]
-        ),
-        Some(n) if cal.measuring() => {
-            format!("Hold the stick at the {} notch and press A", NOTCH_NAMES[n])
+        None => Text::PhobCentrePrompt.get().to_owned(),
+        Some(n) if cal.measuring() && n % 2 == 1 => {
+            Text::PhobNotchMaybe.with(&[("notch", &NOTCH_NAMES[n])])
         }
-        Some(n) => format!("Adjust the {} notch", NOTCH_NAMES[n]),
+        Some(n) if cal.measuring() => Text::PhobNotch.with(&[("notch", &NOTCH_NAMES[n])]),
+        Some(n) => Text::PhobAdjust.with(&[("notch", &NOTCH_NAMES[n])]),
     }
 }
 
@@ -228,7 +211,7 @@ impl PhobPanel {
     /// A new profile's name: "Controller N", the first N free.
     fn new_name(&self) -> String {
         (1..)
-            .map(|n| format!("Controller {n}"))
+            .map(|n| Text::PhobProfileName.with(&[("n", &n)]))
             .find(|n| !self.profiles.contains_key(n))
             .unwrap()
     }
@@ -284,9 +267,9 @@ impl PhobPanel {
     pub fn show(&mut self, ui: &mut egui::Ui, port: usize, adapter: Option<&Adapter>) {
         self.take_calibration(port, adapter);
         ui.add_space(8.0);
-        ui.strong(SECTION);
+        ui.strong(Text::PhobSection.get());
         let mut on = self.ports[port].on;
-        if ui.checkbox(&mut on, ON).changed() {
+        if ui.checkbox(&mut on, Text::PhobOn.get()).changed() {
             if on && !self.profiles.contains_key(&self.ports[port].profile) {
                 let name = self
                     .profiles
@@ -307,18 +290,18 @@ impl PhobPanel {
                 a.set_phob(port, self.profile_on(port).cloned());
             }
         }
-        ui.weak(ON_HELP);
+        ui.weak(Text::PhobOnHelp.get());
         if !self.ports[port].on {
             return;
         }
         self.show_profile(ui, port, adapter);
         let Some(adapter) = adapter else {
-            ui.weak(NO_ADAPTER);
+            ui.weak(Text::PhobNoAdapter.get());
             self.show_settings(ui, port, None);
             return;
         };
         if !adapter.plugged(port) {
-            ui.weak(NOT_PLUGGED);
+            ui.weak(Text::PhobNotPlugged.get());
         }
         self.show_calibration(ui, port, adapter);
         self.show_settings(ui, port, Some(adapter));
@@ -330,7 +313,7 @@ impl PhobPanel {
     fn show_profile(&mut self, ui: &mut egui::Ui, port: usize, adapter: Option<&Adapter>) {
         let id = format!("phob-profile-{port}");
         ui.horizontal(|ui| {
-            ui.label(PROFILE);
+            ui.label(Text::PhobProfile.get());
             let mut chosen = self.ports[port].profile.clone();
             egui::ComboBox::from_id_salt(&id)
                 .selected_text(chosen.as_str())
@@ -340,11 +323,11 @@ impl PhobPanel {
                         ui.selectable_value(&mut chosen, name.clone(), name);
                     }
                 });
-            if ui.button(NEW_PROFILE).clicked() {
+            if ui.button(Text::PhobNewProfile.get()).clicked() {
                 chosen = self.new_name();
                 self.create(chosen.clone());
             }
-            if ui.button(RENAME).clicked() {
+            if ui.button(Text::PhobRename.get()).clicked() {
                 self.renaming = Some((port, chosen.clone()));
             }
             if chosen != self.ports[port].profile {
@@ -361,7 +344,7 @@ impl PhobPanel {
             let mut done = false;
             ui.horizontal(|ui| {
                 let r = ui.text_edit_singleline(name);
-                done = r.lost_focus() || ui.button("OK").clicked();
+                done = r.lost_focus() || ui.button(Text::PhobOk.get()).clicked();
             });
             if done {
                 let new = name.trim().to_owned();
@@ -399,16 +382,17 @@ impl PhobPanel {
         match cal {
             None => {
                 ui.horizontal(|ui| {
-                    for (label, stick) in
-                        [(CALIBRATE_A, WhichStick::A), (CALIBRATE_C, WhichStick::C)]
-                    {
-                        if ui.button(label).clicked() {
+                    for (label, stick) in [
+                        (Text::PhobCalibrateA, WhichStick::A),
+                        (Text::PhobCalibrateC, WhichStick::C),
+                    ] {
+                        if ui.button(label.get()).clicked() {
                             adapter.phob(port, |p| p.calibrate(stick));
                         }
                     }
                 });
                 if !a_done || !c_done {
-                    ui.weak(UNCALIBRATED);
+                    ui.weak(Text::PhobUncalibrated.get());
                 }
             }
             Some((prompt, step, stick, measuring, undo_ok)) => {
@@ -417,32 +401,35 @@ impl PhobPanel {
                     WhichStick::C => c_done,
                 };
                 let of = if measuring {
-                    format!("Step {} of 32", step + 1)
+                    Text::PhobStep.with(&[("n", &(step + 1))])
                 } else {
-                    format!("Notch {} of 12", step - 31)
+                    Text::PhobNotchStep.with(&[("n", &(step - 31))])
                 };
                 ui.label(egui::RichText::new(prompt).strong());
                 if !measuring {
-                    ui.label(ADJUST_HELP);
+                    ui.label(Text::PhobAdjustHelp.get());
                 }
                 ui.weak(of);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(undo_ok, egui::Button::new(UNDO)).clicked() {
+                    if ui
+                        .add_enabled(undo_ok, egui::Button::new(Text::PhobUndo.get()))
+                        .clicked()
+                    {
                         adapter.phob(port, |p| p.undo());
                     }
                     if measuring
                         && ui
-                            .add_enabled(stored, egui::Button::new(SKIP))
-                            .on_hover_text(SKIP_HELP)
+                            .add_enabled(stored, egui::Button::new(Text::PhobSkip.get()))
+                            .on_hover_text(Text::PhobSkipHelp.get())
                             .clicked()
                     {
                         adapter.phob(port, |p| p.skip());
                     }
-                    if ui.button(CANCEL).clicked() {
+                    if ui.button(Text::PhobCancel.get()).clicked() {
                         adapter.phob(port, |p| p.cancel_calibration());
                     }
                 });
-                ui.weak(CALIBRATING_NOTE);
+                ui.weak(Text::PhobCalibratingNote.get());
             }
         }
     }
@@ -454,7 +441,7 @@ impl PhobPanel {
         };
         let before = profile.settings;
         let s = &mut profile.settings;
-        egui::CollapsingHeader::new("Settings")
+        egui::CollapsingHeader::new(Text::PhobSettings.get())
             .id_salt(format!("phob-settings-{port}"))
             .default_open(true)
             .show(ui, |ui| {
@@ -465,69 +452,69 @@ impl PhobPanel {
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("");
-                        ui.weak("x");
-                        ui.weak("y");
+                        ui.weak(Text::PhobX.get());
+                        ui.weak(Text::PhobY.get());
                         ui.end_row();
                         pair(
                             ui,
-                            SNAPBACK_NAME,
+                            Text::PhobSnapback.get(),
                             &mut s.x_snapback,
                             &mut s.y_snapback,
                             SNAPBACK,
                         );
                         pair(
                             ui,
-                            SMOOTHING_NAME,
+                            Text::PhobSmoothing.get(),
                             &mut s.ax_smoothing,
                             &mut s.ay_smoothing,
                             SMOOTHING,
                         );
                         pair(
                             ui,
-                            WAVESHAPING_NAME,
+                            Text::PhobWaveshaping.get(),
                             &mut s.ax_waveshaping,
                             &mut s.ay_waveshaping,
                             WAVESHAPING,
                         );
                         pair(
                             ui,
-                            &format!("C-stick {}", SMOOTHING_NAME.to_lowercase()),
+                            Text::PhobCSmoothing.get(),
                             &mut s.cx_smoothing,
                             &mut s.cy_smoothing,
                             SMOOTHING,
                         );
                         pair(
                             ui,
-                            &format!("C-stick {}", WAVESHAPING_NAME.to_lowercase()),
+                            Text::PhobCWaveshaping.get(),
                             &mut s.cx_waveshaping,
                             &mut s.cy_waveshaping,
                             WAVESHAPING,
                         );
                         ui.label("");
-                        ui.weak("Control stick");
-                        ui.weak("C-stick");
+                        ui.weak(Text::PhobControlStick.get());
+                        ui.weak(Text::PhobCStick.get());
                         ui.end_row();
                         pair(
                             ui,
-                            CARDINAL_NAME,
+                            Text::PhobCardinal.get(),
                             &mut s.a_cardinal_snapping,
                             &mut s.c_cardinal_snapping,
                             CARDINAL_SNAPPING,
                         );
                         pair(
                             ui,
-                            SCALER_NAME,
+                            Text::PhobScaler.get(),
                             &mut s.a_analog_scaler,
                             &mut s.c_analog_scaler,
                             ANALOG_SCALER,
                         );
                         ui.label("");
-                        ui.weak("L");
-                        ui.weak("R");
+                        ui.weak(Text::PhobL.get());
+                        ui.weak(Text::PhobR.get());
                         ui.end_row();
                         pair(
                             ui,
-                            TRIGGER_OFFSET_NAME,
+                            Text::PhobTriggerOffset.get(),
                             &mut s.l_offset,
                             &mut s.r_offset,
                             TRIGGER_OFFSET,
@@ -538,8 +525,11 @@ impl PhobPanel {
                     .num_columns(2)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
-                        for (mode, side) in [(&mut s.l_mode, "L"), (&mut s.r_mode, "R")] {
-                            ui.label(format!("{side} {}", TRIGGER_MODE_NAME.to_lowercase()));
+                        for (mode, side, name) in [
+                            (&mut s.l_mode, "L", Text::PhobLTriggerMode),
+                            (&mut s.r_mode, "R", Text::PhobRTriggerMode),
+                        ] {
+                            ui.label(name.get());
                             egui::ComboBox::from_id_salt(format!("phob-mode-{port}-{side}"))
                                 .selected_text(mode_name(*mode))
                                 .width(260.0)
@@ -551,7 +541,7 @@ impl PhobPanel {
                             ui.end_row();
                         }
                     });
-                if ui.button("Reset to default").clicked() {
+                if ui.button(Text::ResetToDefault.get()).clicked() {
                     *s = Settings::default();
                 }
             });
@@ -564,9 +554,9 @@ impl PhobPanel {
     fn show_views(&mut self, ui: &mut egui::Ui, port: usize, adapter: &Adapter) {
         ui.horizontal(|ui| {
             let view = &mut self.views[port];
-            ui.selectable_value(view, View::StickMap, STICK_MAP);
-            ui.selectable_value(view, View::Snapback, SNAPBACK_VIEW);
-            ui.selectable_value(view, View::Triggers, TRIGGERS_VIEW);
+            ui.selectable_value(view, View::StickMap, Text::PhobStickMap.get());
+            ui.selectable_value(view, View::Snapback, Text::PhobSnapbackView.get());
+            ui.selectable_value(view, View::Triggers, Text::PhobTriggersView.get());
         });
         let samples: Vec<Sample> = adapter
             .phob(port, |p| p.diag().samples().copied().collect())
@@ -580,7 +570,10 @@ impl PhobPanel {
 }
 
 fn mode_name(mode: i32) -> String {
-    format!("{}: {}", mode + 1, TRIGGER_MODES[mode as usize])
+    let name = TRIGGER_MODE_NAMES
+        .get(mode as usize)
+        .map_or("", |t| t.get());
+    Text::PhobTriggerMode.with(&[("n", &(mode + 1)), ("mode", &name)])
 }
 
 /// A row of two sliders over a setting's range.
@@ -700,7 +693,7 @@ fn snapback(ui: &mut egui::Ui, samples: &[Sample]) {
     painter.text(
         rect.left_top() + egui::vec2(6.0, 4.0),
         egui::Align2::LEFT_TOP,
-        "x, last second",
+        Text::PhobSnapbackGraph.get(),
         egui::FontId::proportional(11.0),
         v.weak_text_color(),
     );
@@ -710,7 +703,7 @@ fn snapback(ui: &mut egui::Ui, samples: &[Sample]) {
 /// digital button.
 fn triggers(ui: &mut egui::Ui, samples: &[Sample]) {
     let Some(s) = samples.last() else {
-        ui.weak(NOT_PLUGGED);
+        ui.weak(Text::PhobNotPlugged.get());
         return;
     };
     let (w, h) = (ui.available_width().min(440.0), 70.0);
@@ -841,7 +834,7 @@ mod tests {
     #[test]
     fn prompts() {
         let mut cal = melee_phob::Calibration::start(WhichStick::A, Default::default());
-        assert_eq!(prompt(&cal), CENTRE_PROMPT);
+        assert_eq!(prompt(&cal), Text::PhobCentrePrompt.get());
         cal.step = 1;
         assert_eq!(
             prompt(&cal),
