@@ -154,7 +154,7 @@ pub fn choose(
     let first = suitable(&primary);
     // A GPU there is taken without asking GL (its instance costs a context).
     if let Ok(a) = &first
-        && a.get_info().device_type != wgpu::DeviceType::Cpu
+        && !software(&a.get_info())
     {
         return Ok((primary, first.expect("an adapter"), Chosen::Primary));
     }
@@ -168,13 +168,39 @@ pub fn choose(
     };
     let gl = wgpu::Instance::new(desc);
     let second = suitable(&gl);
-    let kind =
-        |r: &Result<wgpu::Adapter, String>| r.as_ref().ok().map(|a| a.get_info().device_type);
-    match (pick(kind(&first), kind(&second)), first, second) {
+    let class = |r: &Result<wgpu::Adapter, String>| r.as_ref().ok().map(|a| kind(&a.get_info()));
+    match (pick(class(&first), class(&second)), first, second) {
         (Some(Chosen::Primary), Ok(a), _) => Ok((primary, a, Chosen::Primary)),
         (Some(Chosen::Fallback), _, Ok(a)) => Ok((gl, a, Chosen::Fallback)),
         (_, Err(p), Err(g)) => Err(format!("{p}; on OpenGL: {g}")),
         _ => unreachable!("pick takes an adapter there is"),
+    }
+}
+
+/// Whether `info` is a software rasterizer rather than a GPU: what wgpu reports as a CPU (Mesa's
+/// llvmpipe and lavapipe, SwiftShader, WARP: DXGI's software flag), or a renderer wgpu's GL
+/// backend can't tell apart by type (Mesa's softpipe, which it reports as `Other`). Software draws
+/// gx.wgsl visibly unlike a GPU and slowly (docs/player.md, "The GL fallback"): [`choose`] takes
+/// one only where no GPU draws, and the player warns when it does.
+pub fn software(info: &wgpu::AdapterInfo) -> bool {
+    const NAMES: [&str; 6] = [
+        "llvmpipe",
+        "lavapipe",
+        "softpipe",
+        "swiftshader",
+        "mesa offscreen",
+        "microsoft basic render driver",
+    ];
+    let name = info.name.to_lowercase();
+    info.device_type == wgpu::DeviceType::Cpu || NAMES.iter().any(|n| name.contains(n))
+}
+
+/// `info`'s device type for [`pick`], a [`software`] rasterizer's as a CPU's.
+fn kind(info: &wgpu::AdapterInfo) -> wgpu::DeviceType {
+    if software(info) {
+        wgpu::DeviceType::Cpu
+    } else {
+        info.device_type
     }
 }
 
@@ -369,6 +395,80 @@ mod tests {
         assert_eq!(pick(Some(Cpu), Some(Cpu)), Some(Chosen::Primary));
         assert_eq!(pick(None, Some(Cpu)), Some(Chosen::Fallback));
         assert_eq!(pick(None, None), None);
+    }
+
+    fn info(
+        name: &str,
+        device_type: wgpu::DeviceType,
+        backend: wgpu::Backend,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.to_owned(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        }
+    }
+
+    #[test]
+    fn software_rasterizers_are_told_from_gpus() {
+        use wgpu::Backend::{Dx12, Gl, Metal, Vulkan};
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+        // Mesa's llvmpipe on the worker's EGL (2026-11-28), lavapipe, SwiftShader, WARP.
+        let soft = [
+            info("llvmpipe (LLVM 21.1.2, 256 bits)", Cpu, Gl),
+            info("llvmpipe (LLVM 21.1.2, 256 bits)", Cpu, Vulkan),
+            info("SwiftShader Device (Subzero)", Cpu, Vulkan),
+            info("Microsoft Basic Render Driver", Cpu, Dx12),
+            // By name where the type doesn't say: softpipe and llvmpipe as GL's `Other`.
+            info("softpipe", Other, Gl),
+            info("LLVMPIPE (LLVM 15.0.7, 256 bits)", Other, Gl),
+            // By type whatever the name.
+            info("Some Software Adapter", Cpu, Vulkan),
+        ];
+        for i in &soft {
+            assert!(software(i), "{i:?}");
+            assert_eq!(kind(i), Cpu, "{i:?}");
+        }
+        let gpus = [
+            info("NVIDIA GeForce RTX 5070 Ti", DiscreteGpu, Vulkan),
+            info("NVIDIA GeForce RTX 5070 Ti/PCIe/SSE2", Other, Gl),
+            info("NVIDIA GeForce GTX 1080 Ti", DiscreteGpu, Vulkan),
+            info("Intel(R) UHD Graphics 620", IntegratedGpu, Dx12),
+            info("AMD Radeon RX 6800 (RADV NAVI21)", DiscreteGpu, Vulkan),
+            info("Apple M2", IntegratedGpu, Metal),
+            info(
+                "Virtio-GPU Venus (NVIDIA GeForce RTX 3080)",
+                VirtualGpu,
+                Vulkan,
+            ),
+            info(
+                "zink Vulkan 1.3(NVIDIA GeForce GTX 1080 Ti (NVIDIA_PROPRIETARY))",
+                Other,
+                Gl,
+            ),
+        ];
+        for i in &gpus {
+            assert!(!software(i), "{i:?}");
+            assert_eq!(kind(i), i.device_type, "{i:?}");
+        }
+        // A GPU named as software only on GL is still taken before llvmpipe.
+        assert_eq!(
+            pick(Some(kind(&soft[1])), Some(kind(&gpus[1]))),
+            Some(Chosen::Fallback)
+        );
+        assert_eq!(
+            pick(Some(kind(&soft[1])), Some(kind(&soft[4]))),
+            Some(Chosen::Primary)
+        );
     }
 
     #[test]

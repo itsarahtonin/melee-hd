@@ -26,6 +26,16 @@ static OPENGL: AtomicBool = AtomicBool::new(false);
 pub fn opengl() -> bool {
     OPENGL.load(Ordering::Relaxed)
 }
+/// The player's adapter's name when it's a software rasterizer (`melee_gpu::needs::software`),
+/// which the panel's Display section warns of.
+static SOFTWARE: Mutex<Option<String>> = Mutex::new(None);
+/// The notice over the picture at start when the player draws in software.
+static START_NOTICE: Mutex<StartNotice> = Mutex::new(StartNotice::new());
+
+/// The player's adapter's name when it's a software rasterizer, not a GPU.
+pub fn software() -> Option<String> {
+    SOFTWARE.lock().unwrap().clone()
+}
 /// The present's filters, Supersampling, Sharpening and the Screen filter (off: the plain
 /// blit).
 static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Filters::OFF);
@@ -251,6 +261,75 @@ fn opengl_line(chosen: melee_gpu::needs::Chosen, backend: wgpu::Backend) -> Opti
     }
 }
 
+/// The log's line when the player's adapter (`info`'s) is a software rasterizer, which
+/// `melee_gpu::needs::choose` takes only where no GPU draws.
+fn software_line(info: &wgpu::AdapterInfo) -> Option<String> {
+    melee_gpu::needs::software(info).then(|| {
+        format!(
+            "drawing in software ({}, {:?}): no graphics card melee-hd can use was found; expect a low frame rate and flaws in the picture",
+            info.name, info.backend
+        )
+    })
+}
+
+/// Takes the player's adapter, `info`'s: a software rasterizer's name goes to `software` (the
+/// panel's warning) and raises `notice` (at start); the log's line is returned the first time.
+fn take_adapter(
+    info: &wgpu::AdapterInfo,
+    software: &mut Option<String>,
+    notice: &mut StartNotice,
+) -> Option<String> {
+    let Some(line) = software_line(info) else {
+        *software = None;
+        notice.clear();
+        return None;
+    };
+    let first = software.is_none();
+    *software = Some(info.name.clone());
+    notice.raise(crate::front::SOFTWARE_NOTICE);
+    first.then_some(line)
+}
+
+/// The notice over the picture at start, for [`NOTICE_TIME`] from the first frame that shows it:
+/// that the player draws in software. Raised once a run.
+pub struct StartNotice {
+    line: Option<&'static str>,
+    since: Option<Instant>,
+}
+
+impl StartNotice {
+    pub const fn new() -> StartNotice {
+        StartNotice {
+            line: None,
+            since: None,
+        }
+    }
+
+    /// Raises the notice, unless it's been raised already.
+    pub fn raise(&mut self, line: &'static str) {
+        if self.line.is_none() {
+            self.line = Some(line);
+        }
+    }
+
+    /// Drops the notice.
+    pub fn clear(&mut self) {
+        *self = StartNotice::new();
+    }
+
+    /// The notice's line at `now`, while it's shown: its time starts the first time it's asked.
+    pub fn line(&mut self, now: Instant) -> Option<&'static str> {
+        let line = self.line?;
+        let since = *self.since.get_or_insert(now);
+        (now.saturating_duration_since(since) < NOTICE_TIME).then_some(line)
+    }
+}
+
+/// The notice at start at `now`, while it's shown.
+pub fn start_notice(now: Instant) -> Option<&'static str> {
+    START_NOTICE.lock().unwrap().line(now)
+}
+
 /// The GPU: the renderer and the window share its device.
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -290,6 +369,13 @@ impl Gpu {
             adapter.get_info().backend == wgpu::Backend::Gl,
             Ordering::Relaxed,
         );
+        if let Some(line) = take_adapter(
+            &adapter.get_info(),
+            &mut SOFTWARE.lock().unwrap(),
+            &mut START_NOTICE.lock().unwrap(),
+        ) {
+            eprintln!("{line}");
+        }
         let step = Instant::now();
         let gpu = Gpu::with_adapter(instance, adapter);
         crate::progress::took("the GPU: its device made", step);
@@ -929,9 +1015,9 @@ impl Shown {
         self.config.present_mode
     }
 
-    /// Shows a frame now, with the notice of a preset that failed and `over` drawn over it
-    /// (`over` given the image's view, width and height); the flicker scan, when on, scans the
-    /// image before them.
+    /// Shows a frame now, with the notice of a preset that failed (else the notice at start) and
+    /// `over` drawn over it (`over` given the image's view, width and height); the flicker scan,
+    /// when on, scans the image before them.
     pub fn present(
         &mut self,
         gpu: &Gpu,
@@ -964,7 +1050,9 @@ impl Shown {
             let fill = |ring: &wgpu::TextureView| blit.draw(gpu, shown, ring, w, h);
             scan.record(gpu, &out.texture, self.copyable, fill, [x, y, vw, vh], meta);
         }
-        match self.blit.notice(Instant::now()) {
+        let now = Instant::now();
+        let notice = (self.blit.notice(now)).or_else(|| start_notice(now).map(str::to_owned));
+        match notice {
             Some(line) => {
                 let format = self.config.format;
                 let painter = self.notice.get_or_insert_with(|| {
@@ -1458,6 +1546,67 @@ mod tests {
         assert_eq!(Aspect::wide(16.0 / 9.0).efb_width(1), 854);
         assert_eq!(Aspect::wide(21.0 / 9.0).max_scale(), 7);
         assert_eq!(Aspect::GAME.max_scale(), 8);
+    }
+
+    fn info(
+        name: &str,
+        device_type: wgpu::DeviceType,
+        backend: wgpu::Backend,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.to_owned(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        }
+    }
+
+    /// A software rasterizer raises the warning, in the log once, over the picture for
+    /// [`NOTICE_TIME`] from the first frame that shows it, and in the panel (its name); a GPU none.
+    #[test]
+    fn only_a_software_adapter_raises_the_warning() {
+        use wgpu::Backend::{Gl, Vulkan};
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, Other};
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut software = None;
+        let mut notice = StartNotice::new();
+        for gpu in [
+            info("NVIDIA GeForce GTX 1080 Ti", DiscreteGpu, Vulkan),
+            info("NVIDIA GeForce RTX 5070 Ti/PCIe/SSE2", Other, Gl),
+        ] {
+            assert_eq!(take_adapter(&gpu, &mut software, &mut notice), None);
+            assert_eq!(software, None);
+            assert_eq!(notice.line(t0), None);
+        }
+        let llvmpipe = info("llvmpipe (LLVM 21.1.2, 256 bits)", Cpu, Gl);
+        assert_eq!(
+            take_adapter(&llvmpipe, &mut software, &mut notice).as_deref(),
+            Some(
+                "drawing in software (llvmpipe (LLVM 21.1.2, 256 bits), Gl): no graphics card \
+                 melee-hd can use was found; expect a low frame rate and flaws in the picture"
+            )
+        );
+        assert_eq!(
+            software.as_deref(),
+            Some("llvmpipe (LLVM 21.1.2, 256 bits)")
+        );
+        // Not shown until a frame asks; then for its time.
+        assert_eq!(notice.line(at(2)), Some(crate::front::SOFTWARE_NOTICE));
+        assert_eq!(notice.line(at(6)), Some(crate::front::SOFTWARE_NOTICE));
+        // The GPU made again with the window's display (Linux): no second line or notice.
+        assert_eq!(take_adapter(&llvmpipe, &mut software, &mut notice), None);
+        assert_eq!(notice.line(at(7)), None);
+        assert_eq!(notice.line(at(30)), None);
+        assert!(software.is_some());
     }
 
     #[test]
