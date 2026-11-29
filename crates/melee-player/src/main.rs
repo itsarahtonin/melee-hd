@@ -4017,6 +4017,12 @@ fn save_menus(handoff: handoff::Handoff<Option<Gpu>>) {
 }
 
 fn gpu_for(renderer: melee_gpu::Renderer, one_thread: bool, fast: bool) -> Gpu {
+    // On GL the renderer's thread and this one would wait on the context's one lock, which
+    // wgpu gives up on after a second (`melee_gpu::needs::serial`): one thread draws, with the
+    // exact renderer, since GL's transforms on the GPU put the fast renderer's Fountain of Dreams
+    // out of its tolerance (docs/player.md, "The GL fallback").
+    let gl = melee_gpu::needs::serial(renderer.device());
+    let (one_thread, fast) = (one_thread || gl, fast && !gl);
     if fast {
         Gpu::fast(renderer, !one_thread)
     } else if one_thread {
@@ -4986,6 +4992,15 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         },
         None::<std::sync::Arc<winit::window::Window>>,
     );
+    // GL's instance makes a window's surface on Linux and the BSDs (EGL) only on the event loop's
+    // display, which didn't exist when the GPU started: there a GL GPU is made again with it.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let gpu = if gpu.adapter.get_info().backend == wgpu::Backend::Gl {
+        drop(gpu);
+        present::Gpu::for_display(Some(Box::new(event_loop.owned_display_handle())))
+    } else {
+        gpu
+    };
     progress::mark(&format!(
         "the GPU ready ({})",
         present::describe(&gpu.adapter)

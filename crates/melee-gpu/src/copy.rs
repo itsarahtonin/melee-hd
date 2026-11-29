@@ -476,14 +476,26 @@ impl DepthReader {
     /// A reader of an EFB's depth with `samples` samples a pixel.
     pub fn new(device: &wgpu::Device, samples: u32) -> Self {
         let multisampled = samples > 1;
+        // On GL the depth is read as a float texture: naga writes no GLSL for `textureLoad` from
+        // a depth texture, and a depth format may be bound as an unfilterable float one, its
+        // depth in the first channel.
+        let gl = crate::needs::serial(device);
         let source = include_str!("depth_copy.wgsl").replace(
             "var depth: DEPTH;",
-            if multisampled {
-                "var depth: texture_depth_multisampled_2d;"
-            } else {
-                "var depth: texture_depth_2d;"
+            match (multisampled, gl) {
+                (true, false) => "var depth: texture_depth_multisampled_2d;",
+                (false, false) => "var depth: texture_depth_2d;",
+                (true, true) => "var depth: texture_multisampled_2d<f32>;",
+                (false, true) => "var depth: texture_2d<f32>;",
             },
         );
+        let source = if gl {
+            let load = "let d = textureLoad(depth, vec2<i32>(i32(px), i32(py)), 0);";
+            assert_eq!(source.matches(load).count(), 1, "depth_copy.wgsl's load");
+            source.replace(load, &load.replace(", 0);", ", 0).x;"))
+        } else {
+            source
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("efb depth copy"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -495,7 +507,11 @@ impl DepthReader {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
+                        sample_type: if gl {
+                            wgpu::TextureSampleType::Float { filterable: false }
+                        } else {
+                            wgpu::TextureSampleType::Depth
+                        },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled,
                     },

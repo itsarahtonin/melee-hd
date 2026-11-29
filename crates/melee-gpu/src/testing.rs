@@ -72,13 +72,9 @@ static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
 
 fn shared() -> Option<&'static Shared> {
     let shared = SHARED.get_or_init(|| {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter ({e})"))?;
+        // As the player chooses (`WGPU_BACKEND=gl` takes GL's: the tests on GL).
+        let (instance, adapter, _) = crate::needs::choose(None)?;
+        let limits = crate::needs::limits(&adapter)?;
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
             return Err(format!("{} is a software adapter", info.name));
@@ -89,6 +85,7 @@ fn shared() -> Option<&'static Shared> {
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     label: Some("melee-gpu tests"),
                     required_features: set.features(&adapter),
+                    required_limits: limits.clone(),
                     ..Default::default()
                 }))
                 .map_err(|e| format!("no GPU device with {set:?}'s features ({e})"))
@@ -109,8 +106,9 @@ fn shared() -> Option<&'static Shared> {
     }
 }
 
-/// The adapter the player and [`Renderer::new`] pick (the high-performance one), or `None`,
-/// noted on stderr, when there is none or it is a software adapter: the test skips.
+/// The adapter the player and [`Renderer::new`] pick ([`crate::needs::choose`]: the
+/// high-performance one, GL's where Vulkan, DX12 and Metal give none, or `WGPU_BACKEND`'s), or
+/// `None`, noted on stderr, when there is none or it is a software adapter: the test skips.
 pub fn adapter() -> Option<wgpu::Adapter> {
     shared().map(|s| s.adapter.clone())
 }

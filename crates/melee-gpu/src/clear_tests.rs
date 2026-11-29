@@ -150,6 +150,10 @@ fn load_operation_clears_match_drawn_ones() {
             eprintln!("skipped: no hardware GPU adapter");
             return;
         };
+        if crate::needs::serial(&native.device) {
+            eprintln!("skipped: GL copies no depth texture to a buffer");
+            return;
+        }
         for (i, step) in steps().into_iter().enumerate() {
             native.clear(&step.state, step.rect);
             drawn.clear(&step.state, step.rect);

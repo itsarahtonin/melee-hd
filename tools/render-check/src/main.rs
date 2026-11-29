@@ -9,6 +9,7 @@
 //! pixels off by more than 32 levels).
 //!
 //! ```text
+//! melee-render-check gpu                           what the renderers need of each adapter
 //! melee-render-check dump LOG.dff [FRAME]          the log's draws, one line each
 //! melee-render-check draw LOG.dff FRAME DRAW       one draw of the log in full
 //! melee-render-check play LOG.dff OUT_DIR          the log drawn by melee-gpu
@@ -174,6 +175,28 @@ fn dump(events: &[Event]) {
     }
 }
 
+/// The survey: the adapter the renderers take, then every adapter the backends give (`WGPU_BACKEND`'s,
+/// else all of them), each with what the renderers need of it and whether it has each, and the
+/// exact renderer made on it.
+fn gpu() -> ExitCode {
+    match melee_gpu::needs::choose(None) {
+        Ok((_, a, chosen)) => println!("chosen ({chosen:?}): {}", melee_gpu::needs::describe(&a)),
+        Err(e) => println!("chosen: none: {e}"),
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all()),
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    for a in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
+        println!("{}", melee_gpu::needs::report(&a));
+        match melee_gpu::Renderer::with_adapter(&a) {
+            Ok(_) => println!("  exact renderer: made"),
+            Err(e) => println!("  exact renderer: {e}"),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn run(args: &[String]) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("dump") if args.len() >= 2 => {
@@ -231,6 +254,7 @@ fn run(args: &[String]) -> ExitCode {
         }
         Some("compare") if args.len() >= 6 => compare(args),
         Some("scaled") if args.len() >= 4 => scaled(args),
+        Some("gpu") => gpu(),
         Some("fast") if args.len() >= 4 => fast::cli(args),
         Some("bench") if args.len() >= 3 => fast::bench::cli(args),
         Some("reflection") if args.len() >= 4 => reflection(args),
@@ -340,7 +364,7 @@ fn run(args: &[String]) -> ExitCode {
                  scaled DISC REPLAY FRAME [OUT] | reflection DISC REPLAY FRAME [W:H] | \
                  snap DISC REPLAY OUT [--aspect W:H] FRAME... | \
                  filters DISC REPLAY OUT [--scale N] [--aspect W:H] [--screen-height N] [--preset FILE]... FRAME... | \
-                 notes DISC REPLAY [TO] | dashboard RESULTS OUT_DIR"
+                 notes DISC REPLAY [TO] | dashboard RESULTS OUT_DIR | gpu"
             );
             ExitCode::from(2)
         }

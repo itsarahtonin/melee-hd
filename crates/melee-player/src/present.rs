@@ -19,6 +19,13 @@ static PRESENT: Mutex<Present> = Mutex::new(Present::Mailbox);
 static ASPECT: Mutex<f32> = Mutex::new(GAME_ASPECT);
 /// Windows let the flicker scan copy their images (`--flicker-scan`).
 static SCANNED: AtomicBool = AtomicBool::new(false);
+/// The player's GPU draws with OpenGL (the panel says what that turns off).
+static OPENGL: AtomicBool = AtomicBool::new(false);
+
+/// Whether the player's GPU draws with OpenGL.
+pub fn opengl() -> bool {
+    OPENGL.load(Ordering::Relaxed)
+}
 /// The present's filters, Supersampling, Sharpening and the Screen filter (off: the plain
 /// blit).
 static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Filters::OFF);
@@ -230,6 +237,20 @@ pub fn describe(adapter: &wgpu::Adapter) -> String {
     format!("{}, {:?}", info.name, info.backend)
 }
 
+/// The log's line when the player draws with OpenGL, which it does only where nothing else
+/// draws, or when `WGPU_BACKEND` asks for it.
+fn opengl_line(chosen: melee_gpu::needs::Chosen, backend: wgpu::Backend) -> Option<&'static str> {
+    match (chosen, backend) {
+        (melee_gpu::needs::Chosen::Fallback, _) => {
+            Some("drawing with OpenGL: neither Vulkan nor DirectX 12 is available")
+        }
+        (melee_gpu::needs::Chosen::FromEnv, wgpu::Backend::Gl) => {
+            Some("drawing with OpenGL: WGPU_BACKEND asks for it")
+        }
+        _ => None,
+    }
+}
+
 /// The GPU: the renderer and the window share its device.
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -246,18 +267,29 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    /// The GPU for drawing offscreen.
     pub fn new() -> Gpu {
+        Gpu::for_display(None)
+    }
+
+    /// The GPU for drawing into windows on `display`, the event loop's connection to the window
+    /// system: GL's instance needs it to make a window's surface on Linux (EGL on Wayland or X11).
+    /// The adapter is [`melee_gpu::needs::choose`]'s: Vulkan's, DX12's or Metal's, else GL's.
+    pub fn for_display(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> Gpu {
         let step = Instant::now();
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        crate::progress::took("the GPU: its backends started", step);
-        let step = Instant::now();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .expect("a GPU adapter");
-        crate::progress::took("the GPU: its adapter chosen", step);
+        let (instance, adapter, chosen) = melee_gpu::needs::choose(display)
+            .unwrap_or_else(|e| panic!("no GPU to draw with: {e}"));
+        crate::progress::took("the GPU: its backends started and its adapter chosen", step);
+        // Once: on Linux a GL GPU started early is made again with the window's display.
+        if let Some(line) = opengl_line(chosen, adapter.get_info().backend)
+            && !OPENGL.load(Ordering::Relaxed)
+        {
+            eprintln!("{line}");
+        }
+        OPENGL.store(
+            adapter.get_info().backend == wgpu::Backend::Gl,
+            Ordering::Relaxed,
+        );
         let step = Instant::now();
         let gpu = Gpu::with_adapter(instance, adapter);
         crate::progress::took("the GPU: its device made", step);
@@ -267,12 +299,11 @@ impl Gpu {
     /// The player's GPU on `adapter`, which `instance` gave.
     pub fn with_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Gpu {
         let timing = std::env::var("MELEE_GPU_TIMING").map_or(true, |v| v != "0" && v != "off");
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("melee-hd"),
-            required_features: Gpu::features(&adapter, timing),
-            ..Default::default()
-        }))
-        .expect("a GPU device");
+        let mut desc = melee_gpu::needs::descriptor(&adapter, "melee-hd", wgpu::Features::empty())
+            .unwrap_or_else(|e| panic!("{}: {e}", melee_gpu::needs::describe(&adapter)));
+        desc.required_features = Gpu::features(&adapter, timing);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&desc)).expect("a GPU device");
         Gpu::with_device(instance, adapter, device, queue)
     }
 
@@ -973,18 +1004,36 @@ pub struct Presented {
 
 /// When the GPU finishes frames: a thread waits for each frame's last submission and notes the
 /// time, which the just-in-time tick takes as the frame being ready for its refresh. It starts
-/// waiting only after the frame is presented (wgpu's present takes a lock a wait holds).
+/// waiting only after the frame is presented (wgpu's present takes a lock a wait holds). On GL
+/// there's no thread: a thread touching the device waits on GL's one context lock, which a
+/// pipeline compiling on the drawing thread holds for seconds and wgpu gives up on after one
+/// (`melee_gpu::needs::serial`), so [`GpuDone::finished`] asks without waiting instead, each time
+/// it's called, and a frame is done when it's first found so.
 pub struct GpuDone {
     send: Option<mpsc::Sender<(u64, wgpu::SubmissionIndex)>>,
     done: mpsc::Receiver<(u64, Instant)>,
     next: u64,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// On GL: the device, and the frames watched not yet found done, oldest first.
+    asked: Option<(wgpu::Device, Mutex<Watched>)>,
 }
+
+/// Frames watched and not yet found done, by their numbers, oldest first.
+type Watched = std::collections::VecDeque<(u64, wgpu::SubmissionIndex)>;
 
 impl GpuDone {
     pub fn new(device: &wgpu::Device) -> GpuDone {
         let (send, frames) = mpsc::channel::<(u64, wgpu::SubmissionIndex)>();
         let (tell, done) = mpsc::channel();
+        if melee_gpu::needs::serial(device) {
+            return GpuDone {
+                send: None,
+                done,
+                next: 0,
+                thread: None,
+                asked: Some((device.clone(), Mutex::default())),
+            };
+        }
         let device = device.clone();
         let thread = std::thread::Builder::new()
             .name("gpu-done".into())
@@ -1005,6 +1054,7 @@ impl GpuDone {
             done,
             next: 0,
             thread: Some(thread),
+            asked: None,
         }
     }
 
@@ -1013,13 +1063,34 @@ impl GpuDone {
         self.next += 1;
         if let Some(s) = &self.send {
             let _ = s.send((self.next, submission));
+        } else if let Some((_, frames)) = &self.asked {
+            frames.lock().unwrap().push_back((self.next, submission));
         }
         self.next
     }
 
     /// The frames finished since the last call, with when.
     pub fn finished(&self) -> Vec<(u64, Instant)> {
-        self.done.try_iter().collect()
+        let Some((device, frames)) = &self.asked else {
+            return self.done.try_iter().collect();
+        };
+        // The GPU finishes submissions in order: the first not done ends the search.
+        let mut frames = frames.lock().unwrap();
+        let mut done = Vec::new();
+        while let Some((id, index)) = frames.front() {
+            let finished = device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(index.clone()),
+                    timeout: Some(Duration::ZERO),
+                })
+                .is_ok();
+            if !finished {
+                break;
+            }
+            done.push((*id, Instant::now()));
+            frames.pop_front();
+        }
+        done
     }
 }
 
@@ -1387,5 +1458,22 @@ mod tests {
         assert_eq!(Aspect::wide(16.0 / 9.0).efb_width(1), 854);
         assert_eq!(Aspect::wide(21.0 / 9.0).max_scale(), 7);
         assert_eq!(Aspect::GAME.max_scale(), 8);
+    }
+
+    #[test]
+    fn the_log_says_when_the_player_draws_with_opengl() {
+        use melee_gpu::needs::Chosen;
+        use wgpu::Backend;
+        assert_eq!(
+            opengl_line(Chosen::Fallback, Backend::Gl),
+            Some("drawing with OpenGL: neither Vulkan nor DirectX 12 is available")
+        );
+        assert_eq!(
+            opengl_line(Chosen::FromEnv, Backend::Gl),
+            Some("drawing with OpenGL: WGPU_BACKEND asks for it")
+        );
+        assert_eq!(opengl_line(Chosen::FromEnv, Backend::Vulkan), None);
+        assert_eq!(opengl_line(Chosen::Primary, Backend::Vulkan), None);
+        assert_eq!(opengl_line(Chosen::Primary, Backend::Dx12), None);
     }
 }

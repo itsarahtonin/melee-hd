@@ -165,8 +165,13 @@ pub(crate) fn quad(rng: &mut Rng) -> [GpuVertex; 6] {
     [a, b, c, a, c, d]
 }
 
-/// The EFB's depth as stored, read back.
+/// The EFB's depth as stored, read back; nothing on GL, which can't copy a depth texture to a
+/// buffer (wgpu's `DEPTH_TEXTURE_AND_BUFFER_COPIES`: the renderers never do, the tests alone read
+/// depth that way).
 pub(crate) fn read_depth(r: &Renderer) -> Vec<u8> {
+    if crate::needs::serial(&r.device) {
+        return Vec::new();
+    }
     let (width, height) = (EFB_WIDTH, EFB_HEIGHT);
     let row = width * 4;
     let buffer = r.device.create_buffer(&wgpu::BufferDescriptor {
@@ -243,7 +248,7 @@ pub(crate) fn draw(
     r.pipeline(key);
     r.bind_group(ids);
     let tev = r.specialized(s, key, draw_mode);
-    assert_eq!(tev != tev::UBER, tev_mode != TevMode::Off);
+    assert_eq!(tev != tev::UBER, tev_mode.specializes());
     r.push_command(crate::Command {
         pipeline: key,
         tev,
@@ -258,11 +263,28 @@ pub(crate) fn draw(
     (r.read_efb(), read_depth(r))
 }
 
+/// [`renderer`] for a test of the specialized shaders made on threads and from lists, or `None`
+/// on GL, which makes neither (`TevMode::for_device`).
+fn threads_renderer() -> Option<Renderer> {
+    let r = renderer()?;
+    if crate::needs::serial(&r.device) {
+        eprintln!("skipped: GL makes no specialized pipeline, on a thread or from a list");
+        return None;
+    }
+    Some(r)
+}
+
 fn check(seed: u64, configs: u32) {
     let Some(mut r) = renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
+    if crate::needs::serial(&r.device) {
+        // GL draws with the uber shader alone (`TevMode::for_device`): its specialized shaders
+        // draw wrong, 13 of these 48 configurations.
+        eprintln!("skipped: GL draws no specialized shader");
+        return;
+    }
     let mut rng = Rng(seed);
     let (ids, levels) = textures(&mut r, &mut rng);
     let mut drawn = 0;
@@ -380,7 +402,7 @@ fn a_renderer_draws_with_the_specialized_pipelines_another_made() {
 /// them returns with what's made, and the rest are made after.
 #[test]
 fn the_saved_list_keeps_the_order_first_asked_for() {
-    let Some(mut a) = renderer() else {
+    let Some(mut a) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
@@ -413,7 +435,7 @@ fn the_saved_list_keeps_the_order_first_asked_for() {
 /// same, with a clear's specialized pipeline. Then the threads make the uber pipelines.
 #[test]
 fn a_draw_whose_uber_pipeline_isnt_made_draws_with_its_specialized_one_made_on_the_spot() {
-    let Some(mut r) = renderer() else {
+    let Some(mut r) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
@@ -499,11 +521,109 @@ fn a_draw_whose_uber_pipeline_isnt_made_draws_with_its_specialized_one_made_on_t
     assert_eq!(r.tev.stats.uber_waited, 0);
 }
 
+/// A renderer on GL makes its pipelines serially, elsewhere on its threads (`MELEE_TEV` unset).
+#[test]
+fn a_renderer_on_gl_makes_its_pipelines_serially() {
+    let Some(r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    if std::env::var_os("MELEE_TEV").is_some() {
+        eprintln!("skipped: MELEE_TEV is set");
+        return;
+    }
+    let gl = r.device.adapter_info().backend == wgpu::Backend::Gl;
+    let want = if gl { TevMode::Serial } else { TevMode::Async };
+    assert_eq!(TevMode::for_device(&r.device), want);
+}
+
+/// A renderer on GL draws one sample a pixel whatever it's asked for (its multisampled depth
+/// reads back as 0 there), elsewhere the four asked for.
+#[test]
+fn a_renderer_on_gl_draws_one_sample_a_pixel() {
+    let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Plain) else {
+        return;
+    };
+    let gl = crate::needs::serial(&device);
+    let r = Renderer::with_device_efb(device, queue, 1, EFB_WIDTH, 4);
+    assert_eq!(r.samples, if gl { 1 } else { 4 });
+}
+
+/// `Serial`, GL's mode (`needs::serial`): the uber shader alone, nothing made on a thread or
+/// ahead of the draws. A list's pipelines aren't made, a draw makes its uber pipeline where it's
+/// drawn and no specialized one, and the frame is `MELEE_TEV=0`'s.
+#[test]
+fn serially_a_draw_makes_its_own_uber_pipeline_and_nothing_else() {
+    let Some(mut r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    let mut uber = Renderer::with_device(r.device.clone(), r.queue().clone());
+    let seed = 0x3C6E_F372_FE94_F82B;
+    let (ids, levels) = textures(&mut r, &mut Rng(seed));
+    let (uber_ids, _) = textures(&mut uber, &mut Rng(seed));
+    r.tev.mode = TevMode::Serial;
+    let mut rng = Rng(seed ^ 1);
+    let s = state(&mut rng);
+    let vs = quad(&mut rng);
+    let listed = PipelineKey {
+        early_z: false,
+        ..Renderer::pipeline_key(&state(&mut rng))
+    };
+    r.warm(&[listed.pack()]);
+    let other = state(&mut rng);
+    let mut entry = Renderer::pipeline_key(&other).pack().to_vec();
+    entry.extend_from_slice(&tev::Uid::of(&other.bp, MODE_DRAW).0);
+    r.warm_specialized(std::slice::from_ref(&entry));
+    r.warm_shipped(&[entry]);
+    assert!(
+        r.tev.uber(listed).is_none(),
+        "a list's uber pipeline made ahead"
+    );
+    assert_eq!(
+        (r.tev.stats.made, r.tev.stats.uber_made),
+        (0, 0),
+        "a list's pipelines made ahead"
+    );
+    let drawn = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Serial);
+    let key = PipelineKey {
+        blend: None,
+        const_alpha: false,
+        write_color: true,
+        write_alpha: true,
+        depth_compare: Some(7),
+        depth_write: true,
+        early_z: false,
+        vertices: Default::default(),
+    };
+    assert!(
+        r.tev.uber(key).is_some(),
+        "the draw's uber pipeline wasn't made"
+    );
+    assert!(!r.tev.threads_started(), "a shader thread was started");
+    let st = r.tev.stats;
+    assert_eq!(
+        (st.made, st.uber_made, st.uber_waited, st.specialized_calls),
+        (0, 1, 1, 0),
+        "drawn with its uber pipeline, made at the draw, and nothing specialized"
+    );
+    let expected = draw(
+        &mut uber,
+        &s,
+        &vs,
+        uber_ids,
+        levels,
+        MODE_DRAW,
+        TevMode::Off,
+    );
+    assert!(drawn == expected, "the frame isn't the uber shader's");
+}
+
 /// Warming a list's uber pipelines doesn't make them before the first frame: they're made on
 /// the threads, after the specialized ones, and the run's keys hold them all the same.
 #[test]
 fn a_list_s_uber_pipelines_are_made_on_the_threads() {
-    let Some(mut r) = renderer() else {
+    let Some(mut r) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
@@ -536,7 +656,7 @@ fn a_list_s_uber_pipelines_are_made_on_the_threads() {
 /// a draw asks for one.
 #[test]
 fn a_list_s_entries_are_taken_where_this_build_reads_them() {
-    let Some(mut r) = renderer() else {
+    let Some(mut r) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
@@ -607,7 +727,7 @@ fn a_list_s_entries_are_taken_where_this_build_reads_them() {
 /// textures prepared before the match.
 #[test]
 fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
-    let Some(mut r) = renderer() else {
+    let Some(mut r) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
@@ -630,7 +750,7 @@ fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
 /// shipped one still to make, and counts only the player's own.
 #[test]
 fn a_replay_s_wait_is_for_the_player_s_own_pipelines() {
-    let Some(mut r) = renderer() else {
+    let Some(mut r) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
@@ -670,7 +790,7 @@ fn a_replay_s_wait_is_for_the_player_s_own_pipelines() {
 /// specialized pipelines made on the spot find threads free.
 #[test]
 fn uber_pipelines_take_a_third_of_the_threads_at_most() {
-    let Some(mut r) = renderer() else {
+    let Some(mut r) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };

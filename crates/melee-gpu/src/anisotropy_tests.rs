@@ -178,6 +178,10 @@ fn specialized_shaders_filter_as_the_uber_shader() {
     let Some(mut r) = renderer() else {
         return;
     };
+    if crate::needs::serial(&r.device) {
+        eprintln!("skipped: GL draws no specialized shader (`TevMode::for_device`)");
+        return;
+    }
     let mut rng = Rng(0x4F1B_BCDC_BFA5_3E0B);
     let (ids, levels) = textures(&mut r, &mut rng);
     r.set_anisotropy(Anisotropy::new(16));

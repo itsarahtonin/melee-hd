@@ -2,8 +2,9 @@
 
 //! RetroArch's shader presets (`.slangp`) at the present, the Screen filter's Preset (task 18
 //! of docs/milestone-7.md), through librashader's wgpu runtime (MPL-2.0) on the player's own
-//! device. A preset loads on a thread of its own, as compiling one can take seconds; until it
-//! has, and if it can't, the picture is drawn as it is without one, and [`State`] says why.
+//! device. A preset loads on a thread of its own, as compiling one can take seconds (on GL the
+//! drawing thread waits for it, `crate::needs::serial`); until it has, and if it can't, the
+//! picture is drawn as it is without one, and [`State`] says why.
 //! A preset's GPU errors while it loads or draws are caught (an error scope), never the
 //! device's: a preset that fails is dropped and reported, and the picture stays as it was.
 //!
@@ -104,6 +105,12 @@ mod chain {
                     .spawn(move || load(&path, &device, &queue))
                     .expect("a thread to load the preset")
             });
+            // On GL the drawing thread waits for it here: a compile holds GL's one context lock,
+            // which a thread drawing meanwhile would give up on after a second
+            // (`crate::needs::serial`).
+            if crate::needs::serial(device) {
+                self.poll(true);
+            }
         }
 
         /// Takes a finished load's chain or failure.

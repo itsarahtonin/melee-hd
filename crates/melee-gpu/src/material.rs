@@ -392,7 +392,7 @@ impl Renderer {
         } else {
             [pass(base, MODE_DRAW); 2]
         };
-        let on = self.tev.mode != tev::TevMode::Off;
+        let on = self.tev.mode.specializes();
         let uid = |mode| on.then(|| tev::Uid::of(&state.bp, mode));
         let uid = [uid(passes[0].mode), uid(passes[1].mode)];
         let mut maps = 0u8;

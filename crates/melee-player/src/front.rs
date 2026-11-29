@@ -47,6 +47,14 @@ pub const ANISOTROPY_HELP: &str = "Sharper textures on surfaces seen at an angle
 pub const SUPERSAMPLING_HELP: &str =
     "Draws at a higher resolution and scales down: smoother edges, at a large cost.";
 pub const SHARPENING_HELP: &str = "Restores detail softened by antialiasing or scaling.";
+/// The renderer's line when the player draws with OpenGL, which draws with the exact one
+/// (`main.rs`' `gpu_for`).
+pub const RENDERER_OPENGL_HELP: &str =
+    "Exact with OpenGL, where the fast renderer draws some surfaces wrong.";
+/// Antialiasing's line when the player draws with OpenGL, which draws one sample a pixel
+/// (`melee_gpu::Renderer::with_device_efb`).
+pub const MSAA_OPENGL_HELP: &str =
+    "Off with OpenGL, which can't read an antialiased picture's depth back.";
 
 /// The Screen filter's words (task 18's, proposed for Sarah's sign-off): its help line, which
 /// says it's apart from Added delay, the preset's rows and what the present found of the preset.
@@ -1404,8 +1412,15 @@ impl Panel {
                     });
                 ui.end_row();
                 ui.label("");
-                ui.checkbox(&mut s.msaa, "Antialiasing (MSAA 4x)");
+                let opengl = crate::present::opengl();
+                ui.add_enabled(
+                    !opengl,
+                    egui::Checkbox::new(&mut s.msaa, "Antialiasing (MSAA 4x)"),
+                );
                 ui.end_row();
+                if opengl {
+                    help(ui, MSAA_OPENGL_HELP);
+                }
                 ui.label("Texture filtering");
                 let a = &mut s.anisotropy;
                 egui::ComboBox::from_id_salt("texture-filtering")
@@ -1517,16 +1532,28 @@ impl Panel {
                 help(ui, SCREEN_FILTER_HELP);
                 ui.label("Renderer");
                 let fast = &mut s.fast_renderer;
-                egui::ComboBox::from_id_salt("renderer")
-                    .selected_text(renderer_name(*fast))
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for f in [true, false] {
-                            ui.selectable_value(fast, f, renderer_name(f));
-                        }
-                    });
+                let shown = *fast && !opengl;
+                ui.add_enabled_ui(!opengl, |ui| {
+                    egui::ComboBox::from_id_salt("renderer")
+                        .selected_text(renderer_name(shown))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for f in [true, false] {
+                                ui.selectable_value(fast, f, renderer_name(f));
+                            }
+                        });
+                });
                 ui.end_row();
-                help(ui, if s.fast_renderer { RENDERER_FAST_HELP } else { RENDERER_EXACT_HELP });
+                help(
+                    ui,
+                    if opengl {
+                        RENDERER_OPENGL_HELP
+                    } else if s.fast_renderer {
+                        RENDERER_FAST_HELP
+                    } else {
+                        RENDERER_EXACT_HELP
+                    },
+                );
                 ui.label("Aspect ratio");
                 let aspect = &mut s.aspect;
                 egui::ComboBox::from_id_salt("aspect")
