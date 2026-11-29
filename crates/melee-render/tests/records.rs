@@ -1,7 +1,8 @@
 //! The fast renderer's records (docs/fast-renderer.md, "Records from the `Draw` list"): a frame
 //! built as records is the frame built as the GX stream, command for command. Each tick of a
-//! stretch of the benchmark replays is built both ways, plain and between two ticks: the
-//! records encode to the stream's bytes exactly, their marks name the same display draws at the
+//! stretch of the benchmark replays is built both ways, plain and between two ticks, and piped
+//! piece by piece as the fast renderer's threads take it: the records encode to the stream's
+//! bytes exactly, their marks name the same display draws at the
 //! same places, and each shape's display list they name is the list at the address they call,
 //! with the arrays the GPU's state indexes there (so its mesh is the one the address finds).
 //! Skips without `SSBM_DISC`.
@@ -101,6 +102,29 @@ impl Memory for Check<'_> {
     }
 }
 
+/// What a piped frame's pieces encode to, in order.
+#[derive(Default)]
+struct Pieces {
+    bytes: Vec<u8>,
+    records: u32,
+}
+
+impl melee_render::frame::Stream for Pieces {
+    fn piece(&mut self, _space: &Space, _bytes: &[u8], _marks: &[(u32, u32)]) {
+        panic!("a piece of bytes with records on");
+    }
+
+    fn records(
+        &mut self,
+        _space: &Space,
+        records: &mut melee_gx::records::Records,
+        _marks: &[(u32, u32)],
+    ) {
+        self.bytes.extend(records.encode());
+        self.records += 1;
+    }
+}
+
 /// Builds each tick's frame both ways, plain and between two ticks, and compares them.
 fn records_are_the_stream(name: &str) {
     let Some(disc) = disc() else { return };
@@ -110,8 +134,9 @@ fn records_are_the_stream(name: &str) {
         f.space.load_dol(&dol);
         f
     };
-    let (mut stream, mut records) = (side(), side());
+    let (mut stream, mut records, mut piped) = (side(), side(), side());
     records.records = true;
+    piped.records = true;
     let mut state = State::new();
     let mut capture = Capture::default();
     let (mut checked, mut named, mut calls) = (0, 0u32, 0u32);
@@ -122,6 +147,15 @@ fn records_are_the_stream(name: &str) {
         });
         let fifo = stream.frame_blended(&m.game, &m.data, draws, blend);
         let r = records.frame_records(&m.game, &m.data, draws, blend);
+        // Piped as the fast renderer's threads take it, piece by piece on the stream's thread,
+        // the pieces' storage going round from frame to frame.
+        let mut pieces = Pieces::default();
+        piped.frame_piped(&m.game, &m.data, draws, blend, &mut pieces);
+        assert!(
+            pieces.bytes == fifo,
+            "{name} tick {n}: the piped records aren't the stream"
+        );
+        assert!(pieces.records > 1, "{name} tick {n}: a frame in one piece");
         if n >= FROM {
             checked += 1;
             assert!(

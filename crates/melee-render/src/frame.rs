@@ -250,7 +250,12 @@ impl Frames {
         self.hsd.camera_recorded = None;
         self.hsd.model_fix = None;
         self.hsd.tags_camera = false;
-        self.gx.records = self.records.then(|| self.spare.pop().unwrap_or_default());
+        // Storage handed back holds what was last built into it: the frame starts empty.
+        self.gx.records = self.records.then(|| {
+            let mut r = self.spare.pop().unwrap_or_default();
+            r.clear();
+            r
+        });
         let Frames {
             gx,
             hsd,
