@@ -1215,7 +1215,21 @@ The records drew every display list from its mesh by name on every scene, none b
 
 **The records take the stream thread's parsing away, but not the drawing's time.** The stream thread runs 0.1 to 0.35 ms less a frame (the four-player match 2.49 to 2.15 ms, `ics-peach-ps` 2.09 to 1.81, Fountain of Dreams 2.21 to 2.02), and the drawing's p99 drops on the heavy scenes (the four-player match 5.36 to 4.87, `ics-peach-ps` 4.53 to 3.96, `fox-marth-ps` 4.33 to 3.83); but the game thread's build takes 0.05 to 0.2 ms more (the four-player match 2.03 to 2.19, Fountain of Dreams 1.51 to 1.62), so the drawing's mean moves by -0.2 to +0.03 ms. The stream with the branch's other two changes, the stream's thread kept from frame to frame and the batches' room made up front, is faster than either: its drawing 0.07 to 0.24 ms below main's (the four-player match 3.10 to 2.86, Fountain of Dreams 2.64 to 2.51, `ics-peach-ps` 2.36 to 2.09) and 0.04 to 0.14 below the records', its p99 as low as the records'. The frames with presenting are where they were (each scene's p99 within 0.1 ms, 1 to 3 over), the target met as before; the GPU's frame is the same in all three.
 
-**Decision: the stream stays the default; records are `MELEE_RENDER_RECORDS=1`.** Sarah's aim is the fastest frame, and on the worker the stream with the kept thread is that. The records stay, exact and checked, for the next steps, which their typed writes make possible (below).
+**Decision: the stream stays the default; records are `MELEE_RENDER_RECORDS=1`** (the coordinator's rule, 2026-11-29: by Sarah's target metric, the frame's p99 with presenting, records win if their p99 is lower on most scenes and not worse by more than noise on the others). The frame with presenting (and its tick), p99 in ms and the frames over 6.94 ms, records' two rounds against the stream's run:
+
+| Scene | Records | Stream | |
+| --- | --- | --- | --- |
+| `fox-fox-fd` | 4.04, 4.04; 1, 1 | 4.04; 1 | the same |
+| `fox-marth-fd` | 3.87, 3.82; 2, 1 | 3.88; 2 | records lower by 0.01 and 0.06 |
+| `fox-marth-bf` | 3.76, 3.79; 2, 1 | 3.78; 1 | either side by 0.02 |
+| `fox-marth-ps` | 5.83, 5.83; 2, 2 | 5.82; 2 | the same (0.01) |
+| `ganon-captain-fd` | 4.20, 4.20; 1, 1 | 4.20; 1 | the same |
+| `ics-peach-ps` | 5.95, 5.94; 3, 2 | 5.95; 3 | the same |
+| Fountain of Dreams | 4.80, 4.86; 3, 5 | 4.78; 1 | records higher by 0.02 and 0.08, 2 to 4 more over |
+| Four players, items | 6.08, 6.08; 2, 3 | 6.07; 2 | the same (0.01) |
+| Brinstar | 3.91, 3.93; 2, 2 | 3.81; 2 | records higher by 0.10 and 0.12 |
+
+Records' p99 is lower on one scene (`fox-marth-fd`), within 0.02 ms on six, and higher on two (Fountain of Dreams, Brinstar), so the stream won. The drawing's own p99 is where records gain (above), but the frame's p99 with presenting is set by the GPU's wait for the frame before, the same either way. The records stay, exact and checked, for the next steps, which their typed writes make possible (below).
 
 **Why so much less than the profile's 0.9 to 2.0 ms.** The profile counted the stream thread's time by the nearest crate of ours to the leaf, and melee-gx's 44 to 59% held more than parsing: the registers kept for the threaded renderer and their changes taken each draw (`State::take_delta_into`), the primitives' vertices fetched and the copies' handling, which records still need. A profile of both on this PC (samply, Fountain of Dreams, 600 ticks; indicative) has the stream thread's own time as the threaded renderer's per-draw work: the CPU's primitives about 38% (`Threaded::draw`: the batch handed to the render and transform threads 38% of it, the changes taken 33%, textures and vertex arrays 29%), the meshes' draws about 20% (textures and changes), the meshes' lookups 9 to 10%, the BP writes 11% (the copies 5% of them); the parsing itself (`State::run`'s own time and each command handed to the host) about 10%, and the address space's lookups for the meshes about 7%: what the records take away. On this PC the stream thread also waits as long as it runs, for the render thread at the frame's end, so the render thread is its critical path and no stream-thread change shows here.
 
