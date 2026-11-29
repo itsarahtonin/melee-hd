@@ -1294,8 +1294,15 @@ mod tests {
         jobs.making_uber = cap;
         let rest = order(&mut jobs, 2);
         assert_eq!(rest, [1, 2], "past the cap, a list's specialized ones");
-        jobs.making_uber = 0;
-        let left = order(&mut jobs, 3);
+        // One at a time, each finished before the next, so the cap never holds one back (with
+        // two shader threads the cap is one, as on CI's runners).
+        let left: Vec<u32> = (0..3)
+            .map_while(|_| {
+                jobs.making_uber = 0;
+                jobs.next()
+            })
+            .map(|j| j.key.depth_compare.unwrap())
+            .collect();
         assert_eq!(left, [5, 3, 4][cap.min(3)..], "the uber pipelines left");
     }
 
