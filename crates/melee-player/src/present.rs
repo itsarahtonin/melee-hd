@@ -450,6 +450,33 @@ impl Gpu {
     /// (1, or 4 for MSAA), its EFB `scale` times the console's tall and as wide as `aspect`
     /// shows it with square pixels.
     pub fn renderer(&self, scale: u32, samples: u32, aspect: Aspect) -> melee_gpu::Renderer {
+        self.maker().renderer(scale, samples, aspect)
+    }
+
+    /// What makes renderers on this GPU, to make one on a thread of its own
+    /// (`crate::display::Rebuild`).
+    pub fn maker(&self) -> Maker {
+        Maker {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            timer: self.timer.clone(),
+            specialized: self.specialized.clone(),
+        }
+    }
+}
+
+/// [`Gpu::renderer`]'s makings, which a thread of its own can hold.
+#[derive(Clone)]
+pub struct Maker {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    timer: Option<melee_gpu::GpuTimer>,
+    specialized: melee_gpu::SharedSpecialized,
+}
+
+impl Maker {
+    /// [`Gpu::renderer`].
+    pub fn renderer(&self, scale: u32, samples: u32, aspect: Aspect) -> melee_gpu::Renderer {
         let mut r = melee_gpu::Renderer::with_device_efb(
             self.device.clone(),
             self.queue.clone(),
@@ -464,7 +491,9 @@ impl Gpu {
         r.share_anisotropy(ANISOTROPY.clone());
         r
     }
+}
 
+impl Gpu {
     /// Ends a presented frame's GPU timing: its passes' timestamps are read back a few frames
     /// later ([`Gpu::gpu_times`]).
     pub fn end_frame(&self) {

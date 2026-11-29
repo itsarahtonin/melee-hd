@@ -76,6 +76,9 @@ mod controllers;
 #[cfg(test)]
 mod cosmetic_tests;
 mod dialogs;
+mod display;
+#[cfg(test)]
+mod display_tests;
 #[cfg(windows)]
 mod early;
 mod feedback;
@@ -1667,6 +1670,17 @@ struct App {
     scene_rest: SceneRest,
     /// Camera Mode's frames for the game, handed over before its next tick.
     snap: Snap,
+    /// The display settings the frames, the renderer and the window show, as last applied
+    /// ([`App::apply_display`]); none: everything is applied next.
+    displayed: Option<display::Display>,
+    /// A renderer being made anew while the settings panel shows, for a change of Antialiasing
+    /// or the renderer: what it was made at (its scale and EFB width).
+    rebuild: display::Rebuild<(melee_gpu::Renderer, u32, u32)>,
+    /// With Off, the latest tick's frame, if it drew: its draws on the state it left are drawn
+    /// again while the settings panel shows ([`App::draw_still`]).
+    still: Option<melee_sim::game::vs_match::Frame>,
+    /// A display setting changed while the panel shows: the paused frame is drawn again.
+    redraw: bool,
 }
 
 /// [`App::give_snapshot`], with the console's view in `view` and the GPU `gpu`: the snapshot's
@@ -2158,6 +2172,10 @@ impl App {
         // predictor's copy.
         let forget = self.predicted(made);
         let session = self.session.as_mut().expect("a match");
+        // The tick before's draws don't draw the state this one left.
+        if let Some(old) = self.still.take() {
+            session.recycle(old);
+        }
         // The pad library's motor commands this tick, to the controllers.
         if f.pads.motors.iter().any(Option::is_some) {
             for (on, m) in self.motors.iter_mut().zip(f.pads.motors) {
@@ -2239,7 +2257,8 @@ impl App {
             // length has passed, the frame from before the load on screen meanwhile.
             self.hold.tick(Some(f), plan.due, later);
         } else {
-            if !f.draws.is_empty() && plan.render {
+            let drew = !f.draws.is_empty() && plan.render;
+            if drew {
                 if let Some((mut times, shown)) = self.draw_frame(&f.draws, start, None) {
                     times.target = plan.target.map(|t| t.saturating_duration_since(start));
                     id = Some(self.watch(&shown, start, plan.target, false));
@@ -2247,7 +2266,12 @@ impl App {
                 }
                 self.stats.frame(start.elapsed());
             }
-            self.session.as_mut().expect("a match").recycle(f);
+            // Kept to draw again while the settings panel shows ([`App::draw_still`]).
+            if drew {
+                self.still = Some(f);
+            } else {
+                self.session.as_mut().expect("a match").recycle(f);
+            }
         }
         let t = latency::Tick {
             at: Some(start),
@@ -2680,18 +2704,10 @@ impl App {
         drawn
     }
 
-    /// [`App::draw_frame`] of `m`: the session's state, or the paced frames' copy of it while
-    /// the session is the next tick's.
-    fn draw_frame_of(
-        &mut self,
-        m: &Scene<'_>,
-        draws: &[melee_sim::hsd::display::Draw],
-        start: Instant,
-        blend: Option<Blend<'_>>,
-    ) -> Option<(latency::FrameTimes, present::Presented)> {
-        let entered = Instant::now();
-        // The internal resolution follows the window's size unless `--scale` fixed it, and
-        // the EFB's width the aspect: the renderer's EFB is made again at a new one, in place.
+    /// The internal resolution as the window's size asks unless the settings or `--scale` fixed
+    /// it, and the EFB's width as the aspect asks: the renderer's EFB is made again at a new
+    /// one, in place.
+    fn follow_scale(&mut self) {
         let scale = scale_for(self.args.scale, self.window_size, self.aspect);
         let width = self.aspect.efb_width(scale);
         if (scale, width) != (self.scale, self.efb_width) {
@@ -2702,6 +2718,59 @@ impl App {
                 g.resize_efb(scale, width);
             }
         }
+    }
+
+    /// Draws the paused frame again with the display settings as they are now ([`display`]):
+    /// the latest tick's draws on the state it left, as they are (Off's frame; with high
+    /// refresh, the tick unblended), kept for the panel to show over. False when there's none
+    /// to draw (no tick drew since the session started or came back, a scene's load holds the
+    /// screen, Melee stopped): the frame shown stays, under the present's settings. The frame
+    /// builder and the renderer draw it as they draw any frame, as high refresh draws a tick
+    /// several times; the state is only read (`display_tests`).
+    fn draw_still(&mut self) -> bool {
+        if self.renderer.is_none() || self.ended() || self.hold.holds(Instant::now()) {
+            return false;
+        }
+        let Some(session) = self.session.take() else {
+            return false;
+        };
+        let paced = std::mem::take(&mut self.paced);
+        let still = self.still.take();
+        let draws = if self.mode.paced() {
+            paced.draws(self.mode, 1.0).map(|(d, _)| d)
+        } else {
+            still.as_ref().map(|f| f.draws.as_slice())
+        };
+        let image = match draws.filter(|d| !d.is_empty()) {
+            Some(draws) => {
+                self.follow_scale();
+                let m = Scene::of(&session);
+                (self.renderer.as_mut())
+                    .and_then(|g| g.draw(&mut self.frames, m.game, m.data, draws, None).pop())
+            }
+            None => None,
+        };
+        self.session = Some(session);
+        self.paced = paced;
+        self.still = still;
+        let drawn = image.is_some();
+        if image.is_some() {
+            self.last_image = image;
+        }
+        drawn
+    }
+
+    /// [`App::draw_frame`] of `m`: the session's state, or the paced frames' copy of it while
+    /// the session is the next tick's.
+    fn draw_frame_of(
+        &mut self,
+        m: &Scene<'_>,
+        draws: &[melee_sim::hsd::display::Draw],
+        start: Instant,
+        blend: Option<Blend<'_>>,
+    ) -> Option<(latency::FrameTimes, present::Presented)> {
+        let entered = Instant::now();
+        self.follow_scale();
         let last = self.frames.hsd.perf_host.take();
         self.frames.hsd.perf_host = Some(self.host_times.host(last));
         let gpu = self.renderer.get_or_insert_with(|| {
@@ -2899,13 +2968,12 @@ impl App {
             if let Some(g) = renderer {
                 self.specialized = pipelines::save(&g.into_renderer());
             }
+            // The menus' frame builder takes the aspect and the cosmetic codes changed meanwhile.
+            self.frames.hsd.widescreen = self.aspect.widescreen();
+            cosmetic_frames(&mut self.frames, &self.args);
             if (was.msaa, was.fast) != (self.msaa, self.fast) {
-                self.drop_renderer();
-                self.renderer = Some(gpu_for(
-                    pipelines::renderer(&self.gpu, self.scale, self.msaa, self.aspect),
-                    self.one_thread,
-                    self.fast,
-                ));
+                let r = pipelines::renderer(&self.gpu, self.scale, self.msaa, self.aspect);
+                self.renew(r, self.fast);
             } else if (was.scale, was.efb_width) != (self.scale, self.efb_width)
                 && let Some(g) = &mut self.renderer
             {
@@ -3084,7 +3152,10 @@ impl App {
         }
         self.frames = Frames::new();
         self.frames.space.load_dol(&session.dol);
+        // Slippi's cosmetic codes, to the new frame builder.
+        cosmetic_frames(&mut self.frames, &self.args);
         self.drop_handoff();
+        self.still = None;
         self.session = Some(session);
         let aspect = self.aspect;
         self.set_aspect(aspect);
@@ -3120,6 +3191,7 @@ impl App {
         self.drop_handoff();
         self.console_view = None;
         self.last_image = None;
+        self.still = None;
     }
 
     /// Opens the settings panel over the game, which pauses.
@@ -3148,6 +3220,8 @@ impl App {
         let s = f.panel.settings.clone();
         s.keep();
         self.apply(&s);
+        // The next tick draws as the settings are.
+        self.redraw = false;
         // A controller that worked the panel hands the game nothing it still holds (read on
         // the ports the settings just applied give it).
         let pads = self.inputs.read();
@@ -3195,42 +3269,12 @@ impl App {
         }
     }
 
-    /// The settings to the frames, the latency and the recordings.
+    /// The settings to the frames, the latency and the recordings: everything, as the panel
+    /// closes (the display settings again, applied as they changed while it showed).
     fn apply(&mut self, s: &front::Settings) {
         self.inputs.set_config(s.controllers.clone());
-        let msaa = if s.msaa { 4 } else { 1 };
-        let fast = s.fast_renderer;
-        self.args.scale = s.scale;
-        // Before the scale, which Supersampling multiplies.
-        present::set_filters(s.anisotropy, s.filters());
-        self.set_aspect(s.aspect);
-        self.args.no_screen_shake = s.no_screen_shake;
-        self.args.pal_stock_icons = s.pal_stock_icons;
-        cosmetic_frames(&mut self.frames, &self.args);
-        self.scale = scale_for(s.scale, self.window_size, s.aspect);
-        let width = s.aspect.efb_width(self.scale);
-        if (msaa, fast) != (self.msaa, self.fast) {
-            // Its pipelines take the sample count, and the fast renderer is one of its own: a
-            // renderer made anew.
-            (self.msaa, self.fast) = (msaa, fast);
-            if self.renderer.is_some() {
-                self.drop_renderer();
-                self.renderer = Some(gpu_for(
-                    pipelines::renderer(&self.gpu, self.scale, msaa, s.aspect),
-                    self.one_thread,
-                    fast,
-                ));
-            }
-        } else if let Some(g) = &mut self.renderer {
-            g.resize_efb(self.scale, width);
-        }
-        self.efb_width = width;
-        if let Some(sh) = &mut self.shown {
-            sh.set_present(&self.gpu, s.present);
-            if sh.fullscreen() != s.fullscreen {
-                sh.set_fullscreen(s.fullscreen);
-            }
-        }
+        self.displayed = None;
+        self.apply_display(display::Display::of(s, present::opengl()), true);
         self.delay = melee_input::Delay::new(s.added_delay);
         self.timing = s.tick_timing;
         self.margin = Duration::from_secs_f64(f64::from(s.jit_margin) / 1000.0);
@@ -3250,6 +3294,105 @@ impl App {
         sound::set_early(s.early_sfx);
         if let Some(snd) = self.session.as_ref().and_then(|s| s.sound.as_ref()) {
             snd.configure();
+        }
+    }
+
+    /// The display settings `new` to the frames, the renderer and the window, as far as they
+    /// changed since they were last applied ([`display`]); a change the paused frame shows has
+    /// it drawn again ([`App::redraw`]). A change of Antialiasing or the renderer makes a
+    /// renderer anew on a thread of its own while the old one draws ([`App::follow_kind`]); with
+    /// `finish` (the panel closing) it's waited for.
+    fn apply_display(&mut self, new: display::Display, finish: bool) {
+        let change = display::Change::between(self.displayed.as_ref(), &new);
+        if change.texture_filtering || change.filters {
+            // Before the scale, which Supersampling multiplies.
+            present::set_filters(new.anisotropy, new.filters.clone());
+        }
+        if change.aspect {
+            self.set_aspect(new.aspect);
+        }
+        if change.cosmetic {
+            self.args.no_screen_shake = new.no_screen_shake;
+            self.args.pal_stock_icons = new.pal_stock_icons;
+            cosmetic_frames(&mut self.frames, &self.args);
+        }
+        self.args.scale = new.scale;
+        if change.efb {
+            self.follow_scale();
+        }
+        if let Some(sh) = &mut self.shown {
+            if change.present {
+                sh.set_present(&self.gpu, new.present);
+            }
+            if sh.fullscreen() != new.fullscreen {
+                sh.set_fullscreen(new.fullscreen);
+            }
+        }
+        self.redraw |= change.redraws();
+        self.displayed = Some(new);
+        self.follow_kind(finish);
+    }
+
+    /// The renderer as Antialiasing and the renderer ask: one made anew on a thread of its own
+    /// when they changed (the paused frame drawn again once it's in), one change at a time
+    /// ([`display::Rebuild`]); with `finish` (the panel closing) the one being made is waited
+    /// for, and one still to make is made here.
+    fn follow_kind(&mut self, finish: bool) {
+        let made = if finish {
+            self.rebuild.finish()
+        } else {
+            self.rebuild.take_done()
+        };
+        if let Some((kind, (r, scale, width))) = made {
+            if self.renderer.is_some() {
+                self.renew(r, kind.fast);
+                if (scale, width) != (self.scale, self.efb_width)
+                    && let Some(g) = &mut self.renderer
+                {
+                    g.resize_efb(self.scale, self.efb_width);
+                }
+                self.redraw = true;
+            } else {
+                // The session went meanwhile: the next renderer is made as the settings say.
+                self.specialized = pipelines::save(&r);
+            }
+            (self.msaa, self.fast) = (kind.msaa, kind.fast);
+        }
+        let Some(want) = self.displayed.as_ref().map(|d| d.kind) else {
+            return;
+        };
+        let have = display::Kind::on(self.msaa, self.fast, present::opengl());
+        if have == want || self.rebuild.busy() {
+            return;
+        }
+        if self.renderer.is_none() {
+            // Made as asked when it's next needed.
+            (self.msaa, self.fast) = (want.msaa, want.fast);
+            return;
+        }
+        let (scale, aspect) = (self.scale, self.aspect);
+        if finish {
+            let r = pipelines::renderer(&self.gpu, scale, want.msaa, aspect);
+            self.renew(r, want.fast);
+            (self.msaa, self.fast) = (want.msaa, want.fast);
+            return;
+        }
+        let maker = self.gpu.maker();
+        self.rebuild.want(have, want, move |k| {
+            let step = Instant::now();
+            let r = pipelines::warmed(maker.renderer(scale, k.msaa, aspect));
+            progress::took("the renderer made anew", step);
+            (r, scale, aspect.efb_width(scale))
+        });
+    }
+
+    /// The renderer made anew as `r` (the fast one when `fast`), in place of the one drawing
+    /// ([`renew`]).
+    fn renew(&mut self, r: melee_gpu::Renderer, fast: bool) {
+        let (g, said) = renew(self.renderer.take(), r, self.one_thread, fast);
+        self.renderer = Some(g);
+        if said.is_some() {
+            self.specialized = said;
         }
     }
 
@@ -3315,10 +3458,11 @@ impl App {
         };
         let Some(w) = &mut f.window else { return };
         f.panel.busy = self.booting.is_some() || self.restoring.is_some();
+        let now = Instant::now();
         w.set_wait(
-            self.restoring
-                .as_ref()
-                .and_then(|r| r.wait.view(Instant::now())),
+            (self.restoring.as_ref())
+                .and_then(|r| r.wait.view(now))
+                .or_else(|| self.rebuild.view(now)),
         );
         f.panel.playing = self.replay.clone();
         f.panel.viewer = self.viewer.as_ref().map(|v| front::ViewerView {
@@ -3353,11 +3497,28 @@ impl App {
         {
             r.wait.cancel();
         }
-        if f.panel.settings.fullscreen != shown.fullscreen() {
-            shown.set_fullscreen(f.panel.settings.fullscreen);
-        }
+        // The display settings as they are after this frame, applied at once, the paused frame
+        // drawn again for the next to show ([`display`]).
+        let display = display::Display::of(&f.panel.settings, present::opengl());
+        self.apply_display(display, false);
+        self.show_redrawn();
         if let Some(a) = action {
             self.act(a, event_loop);
+        }
+    }
+
+    /// Draws the paused frame again when a display setting changed ([`App::draw_still`]),
+    /// unless a renderer is being made anew (it's drawn once that's in), and has the panel show
+    /// it.
+    fn show_redrawn(&mut self) {
+        if !self.redraw || self.rebuild.busy() {
+            return;
+        }
+        self.redraw = false;
+        if self.draw_still()
+            && let Some(s) = &self.shown
+        {
+            s.window.request_redraw();
         }
     }
 
@@ -3527,6 +3688,7 @@ impl App {
         };
         self.paced.clear();
         self.pending = None;
+        self.still = None;
         self.aside = Some(Box::new(Aside {
             session,
             frames: std::mem::replace(&mut self.frames, Frames::new()),
@@ -3559,6 +3721,7 @@ impl App {
         self.drop_renderer();
         self.console_view = None;
         self.last_image = None;
+        self.still = None;
     }
 
     /// Lets Melee set aside go, its recordings saved as a session's end saves them.
@@ -3615,6 +3778,8 @@ impl App {
         self.inputs.rumble(self.motors);
         let aspect = self.aspect;
         self.set_aspect(aspect);
+        // Melee's frame builder and renderer take the display settings as the panel shows them.
+        self.displayed = None;
         if let Some(f) = &mut self.front {
             f.panel.tab = front::Tab::Recordings;
             f.panel.message = why;
@@ -4457,7 +4622,7 @@ impl ApplicationHandler for App {
         // A wait's meter draws while it shows.
         let now = Instant::now();
         if now >= self.meter_drawn + progress::FRAME
-            && (self.restoring.is_some() || self.meter(now).is_some())
+            && (self.restoring.is_some() || self.meter(now).is_some() || self.rebuild.busy())
             && let Some(s) = &self.shown
         {
             self.meter_drawn = now;
@@ -4478,6 +4643,16 @@ impl ApplicationHandler for App {
         // The panel: woken by events, when egui asked for its next frame, and to read the
         // controllers.
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
+        if paneled && self.rebuild.busy() {
+            // A renderer made anew comes in once it's made, and the paused frame is drawn with it.
+            self.follow_kind(false);
+            if !self.rebuild.busy() {
+                self.show_redrawn();
+                if let Some(s) = &self.shown {
+                    s.window.request_redraw();
+                }
+            }
+        }
         if paneled {
             self.poll_pads(event_loop);
             if !self.front.as_ref().is_some_and(|f| f.panel.open) {
@@ -4581,6 +4756,25 @@ fn gpu_for(renderer: melee_gpu::Renderer, one_thread: bool, fast: bool) -> Gpu {
     } else {
         Gpu::threaded(renderer)
     }
+}
+
+/// A renderer made anew (`r`, the fast one when `fast`) in place of `old` mid-session, for a
+/// change of Antialiasing or the renderer: it goes on from the GX registers the frames before
+/// set, which a frame's stream sets only as they change (`melee_gx::State::registers_from`;
+/// without them the frames after drew black). The old one's pipelines are kept, and what its
+/// specialized shaders did is returned.
+fn renew(
+    old: Option<Gpu>,
+    r: melee_gpu::Renderer,
+    one_thread: bool,
+    fast: bool,
+) -> (Gpu, Option<String>) {
+    let mut g = gpu_for(r, one_thread, fast);
+    let said = old.and_then(|o| {
+        g.state.registers_from(&o.state);
+        pipelines::save(&o.into_renderer())
+    });
+    (g, said)
 }
 
 /// Ends the window's presentation feedback, if there's a window.
@@ -5432,6 +5626,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
             &gpu,
             &mut panel,
             wait,
+            None,
             args.size,
             std::path::Path::new(path),
         );
@@ -5564,6 +5759,9 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     frames.hsd.widescreen = args.aspect.widescreen();
     cosmetic_frames(&mut frames, &args);
     present::set_aspect(args.aspect.shown);
+    // The command line with the settings in it is what the frames and the window start with.
+    let displayed =
+        (front.as_ref()).map(|f| display::Display::of(&f.panel.settings, present::opengl()));
     let mut app = App {
         session,
         early_window,
@@ -5657,6 +5855,10 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         ),
         scene_rest: SceneRest::default(),
         snap: Snap::default(),
+        displayed,
+        rebuild: display::Rebuild::default(),
+        still: None,
+        redraw: false,
         args,
     };
     progress::mark("the controllers opened");

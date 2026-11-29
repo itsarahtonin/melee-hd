@@ -374,6 +374,29 @@ impl State {
         s
     }
 
+    /// Takes `from`'s registers and memories, as if the stream that set them had run here: a
+    /// renderer made anew mid-run (the player's Antialiasing or renderer changed) goes on from
+    /// the registers the frames before set, which a frame's stream sets only when they change.
+    /// While tracking, the next delta holds all of the state.
+    pub fn registers_from(&mut self, from: &State) {
+        self.bp = from.bp;
+        self.bp_mask = from.bp_mask;
+        self.color_ra = from.color_ra;
+        self.color_bg = from.color_bg;
+        self.konst_ra = from.konst_ra;
+        self.konst_bg = from.konst_bg;
+        self.cp = from.cp;
+        self.xf.clone_from(&from.xf);
+        self.tmem.clone_from(&from.tmem);
+        if self.hashing {
+            self.start_hashing();
+        }
+        if self.tracking.get_mut().on {
+            *self.tracking.get_mut() = Tracking::default();
+            self.track_changes();
+        }
+    }
+
     /// Starts tracking changes for `take_delta`, the first delta holding all of the state.
     pub fn track_changes(&mut self) {
         let t = self.tracking.get_mut();

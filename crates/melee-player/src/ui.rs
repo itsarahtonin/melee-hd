@@ -87,9 +87,19 @@ fn run_panel(
     let mut cancel = false;
     ctx.data_mut(|d| d.insert_temp(follow_id(), ring_it));
     let out = ctx.run_ui(input, |ui| {
-        let frame = egui::Frame::central_panel(ui.style()).fill(egui::Color32::from_black_alpha(
-            if clear { 255 } else { 200 },
-        ));
+        // Over the game, only the panel's column is dimmed: the picture beside it shows as it
+        // is, so a display setting's change is seen as it's made ([`crate::display`]).
+        let frame = egui::Frame::central_panel(ui.style())
+            .fill(egui::Color32::from_black_alpha(if clear { 255 } else { 0 }));
+        if !clear {
+            let screen = ui.ctx().content_rect();
+            let width = panel.column_width().min(screen.width());
+            let column =
+                egui::Rect::from_center_size(screen.center(), egui::vec2(width, screen.height()));
+            ui.ctx()
+                .layer_painter(egui::LayerId::background())
+                .rect_filled(column, 0.0, COLUMN_DIM);
+        }
         egui::CentralPanel::default()
             .frame(frame)
             .show(ui, |ui| action = panel.show(ui));
@@ -111,6 +121,9 @@ fn run_wait(ctx: &egui::Context, input: egui::RawInput, wait: &View) -> (bool, e
     let out = ctx.run_ui(input, |ui| cancel = crate::progress::show(ui.ctx(), wait));
     (cancel, out)
 }
+
+/// The panel's column over the game: dark enough to read over any stage.
+const COLUMN_DIM: egui::Color32 = egui::Color32::from_black_alpha(215);
 
 /// The focus ring's color: Melee's menus' yellow.
 pub const FOCUS_RING: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xD0, 0x40);
@@ -471,12 +484,14 @@ impl Window {
     }
 }
 
-/// Draws the panel offscreen at `size` and saves it as a PNG, without a window.
-/// With `wait`, the panel has a wait's meter over it.
+/// Draws the panel offscreen at `size` and saves it as a PNG, without a window, over `under`
+/// (a frame presented as the window presents it) or black. With `wait`, the panel has a wait's
+/// meter over it.
 pub fn shot(
     gpu: &Gpu,
     panel: &mut Panel,
     wait: Option<View>,
+    under: Option<&melee_gpu::Frame>,
     size: (u32, u32),
     path: &Path,
 ) -> std::io::Result<()> {
@@ -499,6 +514,15 @@ pub fn shot(
     let view = texture.create_view(&Default::default());
     let mut painter = Painter::new(gpu, format);
     painter.wait = wait;
+    let under = under.and_then(|f| f.texture.as_ref());
+    let blit = under.map(|_| crate::present::Blit::new(gpu, format));
+    painter.clear = under.is_none();
+    let paint = |painter: &mut Painter, out| {
+        if let (Some(b), Some(t)) = (&blit, under) {
+            b.draw(gpu, Some(t), &view, w, h);
+        }
+        painter.paint(gpu, out, &view, w, h);
+    };
     // The screen in points, as egui-winit gives it in a window.
     let zoom = ZOOM;
     let input = || egui::RawInput {
@@ -513,7 +537,7 @@ pub fn shot(
     let until = Instant::now() + Duration::from_secs(5);
     for i in 0.. {
         let (_, out) = painter.run(panel, input());
-        painter.paint(gpu, out, &view, w, h);
+        paint(&mut painter, out);
         // A meter fades in over a few frames.
         let settled = i >= if painter.wait.is_some() { 30 } else { 1 };
         if settled && (!panel.recordings.reading() || Instant::now() > until) {
@@ -522,7 +546,7 @@ pub fn shot(
         std::thread::sleep(Duration::from_millis(20));
     }
     let (_, out) = painter.run(panel, input());
-    painter.paint(gpu, out, &view, w, h);
+    paint(&mut painter, out);
     let row = (4 * w).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("panel shot"),
