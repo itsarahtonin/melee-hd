@@ -244,29 +244,34 @@ pub fn parse_log(text: &str) -> Result<Vec<Row>, String> {
     Ok(out)
 }
 
-/// PresentMon's CSV, run with `--qpc_time_ms` (its start times in milliseconds on the
-/// performance counter), else `--qpc_time` (counts, at `freq` a second).
+/// PresentMon's CSV, run with `--qpc_time_ms` (its frames' CPU start in milliseconds on the
+/// performance counter: 2.6's `CPUStartQPCTimeInMs`), else `--qpc_time` (counts, at `freq` a
+/// second). PresentMon 2's CPU start is when the CPU started the frame (the last present's
+/// return): the present call starts `MsCPUBusy` later, and `MsUntilDisplayed` counts from there.
 pub fn parse_presentmon(text: &str, freq: f64) -> Result<Vec<PmPresent>, String> {
     let (h, rows) = csv(text);
-    let (start, scale) = if let Ok(c) = column(&h, "CPUStartQPCTime") {
+    let (start, scale) = if let Ok(c) = column(&h, "CPUStartQPCTimeInMs") {
         (c, 1.0)
     } else if let Ok(c) = column(&h, "CPUStartQPC") {
         (c, 1000.0 / freq)
     } else {
         return Err(
-            "no CPUStartQPC or CPUStartQPCTime column: run PresentMon with --qpc_time_ms".into(),
+            "no CPUStartQPC or CPUStartQPCTimeInMs column: run PresentMon with --qpc_time_ms"
+                .into(),
         );
     };
-    let (in_present, until, mode) = (
+    let (in_present, until, busy, mode) = (
         column(&h, "MsInPresentAPI")?,
         column(&h, "MsUntilDisplayed")?,
+        column(&h, "MsCPUBusy").ok(),
         column(&h, "PresentMode").ok(),
     );
     Ok(rows
         .iter()
         .filter_map(|r| {
+            let busy = busy.and_then(|b| num(r.get(b))).unwrap_or(0.0);
             Some(PmPresent {
-                start_ms: num(r.get(start))? * scale,
+                start_ms: num(r.get(start))? * scale + busy,
                 in_present_ms: num(r.get(in_present))?,
                 until_displayed_ms: num(r.get(until)),
                 mode: mode.and_then(|m| r.get(m)).cloned().unwrap_or_default(),
@@ -622,9 +627,9 @@ mod tests {
     /// PresentMon's present is the one whose call returned when the flash's frame's did.
     #[test]
     fn presentmon_joins_by_the_present_call() {
-        let csv = "Application,ProcessID,PresentMode,CPUStartQPCTime,MsInPresentAPI,MsUntilDisplayed\n\
-                   melee-hd.exe,1,Hardware: Independent Flip,1035.000,0.400,4.000\n\
-                   melee-hd.exe,1,Hardware: Independent Flip,1040.000,0.500,NA\n";
+        let csv = "\u{feff}Application,ProcessID,PresentMode,MsInPresentAPI,MsUntilDisplayed,CPUStartQPCTimeInMs,MsCPUBusy\n\
+                   melee-hd.exe,1,Hardware: Independent Flip,0.400,4.000,1029.000,6.000\n\
+                   melee-hd.exe,1,Hardware: Independent Flip,0.500,NA,1034.000,6.000\n";
         let pm = parse_presentmon(csv, 1.0).expect("parsed");
         assert_eq!(pm.len(), 2);
         let presses = [press(true, 1000.0, 1041.0)];

@@ -32,6 +32,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -40,8 +41,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_F9, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, WM_CLOSE,
+    BringWindowToTop, EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow, WM_CLOSE,
 };
 use windows::core::{BOOL, Interface};
 
@@ -148,18 +149,41 @@ fn window_of(pid: u32) -> Option<HWND> {
     f.found
 }
 
-/// Brings `hwnd` to the front: a key event of this process's first lets it.
+/// Brings `hwnd` to the front: a key event of this process's first lets it, and this thread's
+/// input attached to the front window's thread meanwhile; a few tries over two seconds.
 fn bring_forward(hwnd: HWND) -> bool {
+    for _ in 0..10 {
+        // SAFETY: plain calls; the input is detached again before the next try.
+        unsafe {
+            let front = GetForegroundWindow();
+            if front == hwnd {
+                return true;
+            }
+            let theirs = GetWindowThreadProcessId(front, None);
+            let ours = GetCurrentThreadId();
+            let attached = theirs != 0 && AttachThreadInput(ours, theirs, true).as_bool();
+            send_key(VK_MENU, false);
+            send_key(VK_MENU, true);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(ours, theirs, false);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     // SAFETY: plain calls.
     unsafe {
-        if GetForegroundWindow() == hwnd {
-            return true;
-        }
-        send_key(VK_MENU, false);
-        send_key(VK_MENU, true);
-        let _ = SetForegroundWindow(hwnd);
-        std::thread::sleep(Duration::from_millis(200));
-        GetForegroundWindow() == hwnd
+        let front = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        let mut name = [0u16; 128];
+        let n = GetClassNameW(front, &mut name);
+        eprintln!(
+            "in front instead: process {pid}, class {}",
+            String::from_utf16_lossy(&name[..n.max(0) as usize])
+        );
+        front == hwnd
     }
 }
 
@@ -512,7 +536,18 @@ pub fn run(o: &Options) -> Result<String, String> {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     end(&mut player, Duration::from_secs(60), "the player");
-    if let Some(p) = &mut pm {
+    if let (Some(p), Some(exe)) = (&mut pm, &o.presentmon) {
+        // Unelevated, PresentMon can't tell the process ended: its session is ended for it.
+        let _ = Command::new(exe)
+            .args([
+                "--terminate_existing_session",
+                "--session_name",
+                "latency_probe",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         end(p, Duration::from_secs(20), "PresentMon");
     }
     // SAFETY: a plain call.
