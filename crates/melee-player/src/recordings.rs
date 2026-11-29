@@ -250,6 +250,58 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
 }
 
 /// Whether a file's name is a replay's: `.slp` or `.slpz`, in any case.
+/// The replay viewer's controls under "Playing NAME." ([`crate::viewer`]): Pause or Play (which
+/// closes the panel), Frame advance, Rewind (a frame back), the speed, and the seek bar with the
+/// time and the frame. What was pressed.
+fn viewer_controls(
+    ui: &mut egui::Ui,
+    v: &crate::front::ViewerView,
+) -> Option<crate::viewer::Control> {
+    use crate::viewer::{Control, Speed, time_text};
+    let mut out = None;
+    ui.horizontal_wrapped(|ui| {
+        let (label, c) = if v.paused {
+            ("Play", Control::Play)
+        } else {
+            ("Pause", Control::Pause)
+        };
+        if ui.button(label).clicked() {
+            out = Some(c);
+        }
+        if ui.button("Frame advance").clicked() {
+            out = Some(Control::Step);
+        }
+        if ui.button("Rewind").on_hover_text(REWIND_HOVER).clicked() {
+            out = Some(Control::Back);
+        }
+        ui.label("Speed");
+        egui::ComboBox::from_id_salt("replay-speed")
+            .selected_text(v.speed.name())
+            .show_ui(ui, |ui| {
+                for s in Speed::ALL {
+                    if ui.selectable_label(v.speed == s, s.name()).clicked() {
+                        out = Some(Control::Speed(s));
+                    }
+                }
+            });
+    });
+    let p = v.position;
+    let mut tick = p.tick;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(120.0);
+        let slider = egui::Slider::new(&mut tick, 1..=p.end.max(1)).show_value(false);
+        if ui.add(slider).changed() {
+            out = Some(Control::SeekTo(tick));
+        }
+        ui.label(time_text(&p.at_tick(tick)));
+    });
+    out
+}
+
+/// The Rewind button's hover text in the panel.
+const REWIND_HOVER: &str =
+    "Goes back a frame. Outside the settings, hold , (or the D-pad's left) to rewind.";
+
 fn is_replay(path: &Path) -> bool {
     path.extension().is_some_and(|x| {
         x.eq_ignore_ascii_case("slp") || x.eq_ignore_ascii_case(melee_slippi::slpz::EXTENSION)
@@ -797,6 +849,7 @@ impl Recordings {
         folder: &Path,
         custom: bool,
         playing: Option<&str>,
+        viewer: Option<crate::front::ViewerView>,
         busy: bool,
     ) -> Option<Action> {
         let mut action = None;
@@ -812,6 +865,11 @@ impl Recordings {
                     action = Some(Action::BackToMelee);
                 }
             });
+            if let Some(v) = viewer
+                && let Some(c) = viewer_controls(ui, &v)
+            {
+                action = Some(Action::Viewer(c));
+            }
             ui.add_space(8.0);
         }
         ui.horizontal_wrapped(|ui| {
