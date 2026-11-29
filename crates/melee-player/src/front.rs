@@ -1172,6 +1172,22 @@ impl Panel {
         self.devices = melee_audio::output::devices();
     }
 
+    /// The open tab's width, in egui's points.
+    fn tab_width(&self) -> f32 {
+        match self.tab {
+            Tab::Settings => 440.0,
+            Tab::Controllers => 520.0,
+            Tab::QuickMatch | Tab::Recordings => 640.0,
+        }
+    }
+
+    /// The width of the column the panel lays out in, its tabs' row and its buttons included,
+    /// with a margin, in egui's points: over the game, only it is dimmed (`crate::ui`), and the
+    /// picture shows beside it.
+    pub fn column_width(&self) -> f32 {
+        self.tab_width().max(500.0) + 64.0
+    }
+
     /// Lays the panel out; what was pressed, if anything.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
@@ -1194,11 +1210,7 @@ impl Panel {
                 }
             });
             ui.add_space(12.0);
-            let width = match self.tab {
-                Tab::Settings => 440.0,
-                Tab::Controllers => 520.0,
-                Tab::QuickMatch | Tab::Recordings => 640.0,
-            };
+            let width = self.tab_width();
             ui.horizontal(|ui| {
                 ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
                 ui.vertical(|ui| {
@@ -1278,9 +1290,12 @@ impl Panel {
                 action = Some(a);
             }
             ui.add_space(16.0);
-            ui.weak("Esc: settings. F11 or Alt+Enter: fullscreen. F3: latency overlay. F12: bug capture.");
-            ui.weak(PAD_KEYS);
-            ui.weak(PAD_OPEN);
+            ui.scope(|ui| {
+                ui.set_max_width(self.column_width() - 32.0);
+                ui.weak("Esc: settings. F11 or Alt+Enter: fullscreen. F3: latency overlay. F12: bug capture.");
+                ui.weak(PAD_KEYS);
+                ui.weak(PAD_OPEN);
+            });
             ui.add_space(16.0);
         });
         action
@@ -1521,9 +1536,8 @@ impl Panel {
                         match crate::present::preset_state(&path) {
                             Some(melee_gpu::preset::State::Loading) => help(ui, PRESET_LOADING),
                             Some(melee_gpu::preset::State::Failed(why)) => {
-                                ui.label("");
-                                ui.colored_label(ui.visuals().error_fg_color, preset_failed(&why));
-                                ui.end_row();
+                                let red = ui.visuals().error_fg_color;
+                                help_in(ui, egui::RichText::new(preset_failed(&why)).color(red));
                             }
                             _ => {}
                         }
@@ -1774,10 +1788,8 @@ impl Panel {
                 help(ui, debug_level(*level).2);
                 help(ui, DEBUG_HELP);
                 if *level != 0 {
-                    ui.label("");
                     let warn = ui.visuals().warn_fg_color;
-                    ui.colored_label(warn, DEBUG_WARNING);
-                    ui.end_row();
+                    help_in(ui, egui::RichText::new(DEBUG_WARNING).color(warn));
                 }
             });
         section(ui, "Disc");
@@ -1813,10 +1825,23 @@ fn section(ui: &mut egui::Ui, title: &str) {
 
 /// A help line under a grid's row.
 fn help(ui: &mut egui::Ui, text: &str) {
+    help_in(ui, egui::RichText::new(text).weak());
+}
+
+/// A line under a grid's row in `text`'s look, wrapped within the panel's column: over the game,
+/// the picture beside the column is undimmed.
+fn help_in(ui: &mut egui::Ui, text: egui::RichText) {
     ui.label("");
-    ui.weak(text);
+    ui.scope(|ui| {
+        ui.set_max_width(HELP_WIDTH);
+        ui.add(egui::Label::new(text).wrap());
+    });
     ui.end_row();
 }
+
+/// How wide a help line runs before it wraps, in egui's points: the Settings tab's second
+/// column.
+const HELP_WIDTH: f32 = 300.0;
 
 /// A file's time as the panel says it: the local date and time to the minute (UTC off
 /// Windows).

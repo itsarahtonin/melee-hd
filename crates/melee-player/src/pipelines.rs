@@ -112,7 +112,12 @@ const SHIPPED_SPECIALIZED: &[u8] =
 /// A renderer at `scale`, `samples` samples a pixel and an EFB as wide as `aspect` shows it,
 /// with the cached pipelines made.
 pub fn renderer(gpu: &Gpu, scale: u32, samples: u32, aspect: Aspect) -> melee_gpu::Renderer {
-    let mut r = gpu.renderer(scale, samples, aspect);
+    warmed(gpu.renderer(scale, samples, aspect))
+}
+
+/// `r` with the cached pipelines made ([`renderer`], whose renderer can be made on a thread of
+/// its own, `crate::present::Maker`).
+pub fn warmed(mut r: melee_gpu::Renderer) -> melee_gpu::Renderer {
     let driver = driver_path().and_then(|p| std::fs::read(p).ok());
     r.use_pipeline_cache(driver.as_deref());
     // The fast renderer's transforms, made beside the lists from here.
