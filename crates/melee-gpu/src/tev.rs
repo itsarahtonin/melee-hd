@@ -327,11 +327,15 @@ struct Made {
     time: Duration,
 }
 
-/// Jobs waiting: the specialized pipelines draws asked for first, then those warming from a
-/// list, then the uber shader's that draws asked for, then the uber shader's from a list. A
-/// draw is drawn meanwhile with whichever of its two is made, or its specialized one made on the
-/// spot; the uber shader's take the driver longest (seconds on some), so they wait behind the
-/// specialized ones rather than keep the threads from them.
+/// Jobs waiting: the specialized pipelines draws asked for first; then, on no more than
+/// [`uber_threads`] at once, the uber shader's that draws asked for and then those from a list;
+/// then the specialized ones warming from a list. A draw is drawn meanwhile with whichever of
+/// its two is made, or its specialized one made on the spot. An uber pipeline draws every TEV
+/// configuration made for its key, so once a scene's are made no draw of it waits, whatever
+/// configurations it comes to; they take the driver longest (seconds each with a cold cache),
+/// so they take a third of the threads, and the lists' specialized pipelines the rest. Behind
+/// the lists' 1,847 specialized ones, a cold first run's first frames waited for theirs
+/// (docs/player.md, "Waits at startup").
 #[derive(Default)]
 struct Jobs {
     needed: VecDeque<Job>,
@@ -342,6 +346,9 @@ struct Jobs {
     /// specialized pipelines made on the spot find threads free (on the worker's NVIDIA driver
     /// an uber pipeline holds its thread 2 to 3 s with nothing cached).
     making_uber: usize,
+    /// The lists' jobs wait ([`ListsHeld`]): the renderer's own setup pipelines are being made,
+    /// which the driver makes slowly beside them.
+    held: usize,
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
@@ -349,15 +356,20 @@ struct Jobs {
 
 impl Jobs {
     fn next(&mut self) -> Option<Job> {
-        if let Some(j) = self.needed.pop_front().or_else(|| self.warming.pop_front()) {
+        if let Some(j) = self.needed.pop_front() {
             return Some(j);
         }
-        if self.making_uber >= uber_threads() {
+        if self.making_uber < uber_threads()
+            && let Some(j) = (self.uber.pop_front())
+                .or_else(|| (self.held == 0).then(|| self.later.pop_front()).flatten())
+        {
+            self.making_uber += 1;
+            return Some(j);
+        }
+        if self.held > 0 {
             return None;
         }
-        let j = self.uber.pop_front().or_else(|| self.later.pop_front())?;
-        self.making_uber += 1;
-        Some(j)
+        self.warming.pop_front()
     }
 }
 
@@ -365,6 +377,28 @@ impl Jobs {
 struct Queue {
     jobs: Mutex<Jobs>,
     cond: Condvar,
+}
+
+/// A renderer's lists' pipelines held back while it lives ([`crate::Renderer::hold_lists`]);
+/// the draws' are made meanwhile. On the worker's NVIDIA driver, with nothing cached, the
+/// transforms' compute pipelines took 10.9 s beside the lists' (3 s alone), so a first run's
+/// first frames from power-on, past the boot's 7.4 s, waited 3 s for them; and a replay drawn
+/// ahead while it plays made its pipelines no sooner than the replay got to them, beside them.
+/// Any number may be held at once: the lists go on when the last goes.
+pub struct ListsHeld(Arc<Queue>);
+
+impl ListsHeld {
+    fn new(queue: Arc<Queue>) -> ListsHeld {
+        queue.jobs.lock().unwrap().held += 1;
+        ListsHeld(queue)
+    }
+}
+
+impl Drop for ListsHeld {
+    fn drop(&mut self) {
+        self.0.jobs.lock().unwrap().held -= 1;
+        self.0.cond.notify_all();
+    }
 }
 
 /// The threads that make the pipelines.
@@ -513,12 +547,18 @@ pub(crate) struct Specializer {
     /// waits for it (a second or more on some drivers): its specialized pipeline is made on the
     /// spot instead ([`Specializer::make_now`]).
     uber: FxHashMap<PipelineKey, Uber>,
+    /// `uber`'s keys in the order first asked for, as `order` keeps the specialized ones: a
+    /// saved list keeps it ([`Specializer::uber_keys`]).
+    uber_order: Vec<PipelineKey>,
     /// How many of `uber` aren't made yet.
     uber_pending: usize,
     workers: Option<Workers>,
     modules: Modules,
     /// Pipelines other renderers on the device made, and this one's for them.
     pub shared: Option<SharedSpecialized>,
+    /// The renderer draws a scene's frames ahead, for the pipelines it makes for others
+    /// ([`crate::Renderer::draw_ahead`]): it makes no uber pipeline.
+    pub ahead: bool,
     pub stats: TevStats,
 }
 
@@ -641,10 +681,12 @@ impl Specializer {
             order: Vec::new(),
             unlisted: Default::default(),
             uber: FxHashMap::default(),
+            uber_order: Vec::new(),
             uber_pending: 0,
             workers: None,
             modules: Arc::default(),
             shared: None,
+            ahead: false,
             stats: TevStats::default(),
         }
     }
@@ -828,6 +870,7 @@ impl Specializer {
             }
             return;
         }
+        self.uber_order.push(key);
         let shared = self
             .shared
             .as_ref()
@@ -852,10 +895,11 @@ impl Specializer {
             },
         );
         self.uber_pending += 1;
-        // Serial (GL): left for the draw that needs it, which makes it where it draws
+        // Drawing ahead (`ahead`): never made, its draws made with their specialized pipelines
+        // (`ready`). Serial (GL): left for the draw that needs it, which makes it where it draws
         // (`ready`): a list's would hold GL's one context lock for minutes before the first
         // frame, and other threads wait on it for a second at most.
-        if self.mode == TevMode::Serial {
+        if self.ahead || self.mode == TevMode::Serial {
             return;
         }
         if self.mode != TevMode::Async {
@@ -890,6 +934,7 @@ impl Specializer {
                 needed: true,
                 shipped: false,
             });
+            self.uber_order.push(key);
             self.uber_pending += 1;
         }
         let start = Instant::now();
@@ -914,9 +959,40 @@ impl Specializer {
         self.uber_pending > 0
     }
 
-    /// Every uber pipeline asked for, made or not.
+    /// Every uber pipeline asked for, made or not, in the order first asked for.
     pub(crate) fn uber_keys(&self) -> impl Iterator<Item = &PipelineKey> {
-        self.uber.keys()
+        self.uber_order.iter()
+    }
+
+    /// Takes those of `want` (specialized pipelines asked for, not made) that another renderer
+    /// on the device has made since ([`SharedSpecialized`]), out of `want`: a renderer that drew
+    /// a scene's first frames ahead (the player's, before a replay's first frame) made them for
+    /// this one, which asked for them before they were there, and would make them again at its
+    /// draws.
+    /// Returns those taken, whose jobs are left to drop.
+    fn take_shared(
+        &mut self,
+        want: &mut rustc_hash::FxHashSet<(PipelineKey, u32)>,
+    ) -> rustc_hash::FxHashSet<(PipelineKey, u32)> {
+        let Some(s) = &self.shared else {
+            return Default::default();
+        };
+        let samples = self.maker.samples;
+        let taken: Vec<_> = want
+            .iter()
+            .filter_map(|&(key, id)| {
+                let p = s.get(key, self.uids[id as usize], samples)?;
+                Some(((key, id), p))
+            })
+            .collect();
+        self.stats.shared += taken.len() as u32;
+        let mut keys = rustc_hash::FxHashSet::default();
+        for (k, p) in taken {
+            want.remove(&k);
+            keys.insert(k);
+            self.pipelines.insert(k, Some(p));
+        }
+        keys
     }
 
     /// Makes the specialized pipelines `wanted` names (each asked for, by what it's made for and
@@ -934,10 +1010,22 @@ impl Specializer {
         if want.is_empty() {
             return;
         }
+        let taken = self.take_shared(&mut want);
+        let queue = self.workers.as_ref().map(|w| w.queue.clone());
+        if want.is_empty() {
+            // Their jobs go: made already.
+            if let Some(q) = &queue {
+                let mut guard = q.jobs.lock().unwrap();
+                let jobs = &mut *guard;
+                for list in [&mut jobs.needed, &mut jobs.warming] {
+                    list.retain(|j| j.id == UBER || !taken.contains(&(j.key, j.id)));
+                }
+            }
+            return;
+        }
         let start = Instant::now();
         let n = want.len();
         self.stats.on_the_spot += n as u32;
-        let queue = self.workers.as_ref().map(|w| w.queue.clone());
         if let Some(q) = &queue {
             let mut guard = q.jobs.lock().unwrap();
             let jobs = &mut *guard;
@@ -948,6 +1036,8 @@ impl Specializer {
                     let j = &list[i];
                     if j.id != UBER && want.contains(&(j.key, j.id)) {
                         ours.push(list.remove(i).expect("a job"));
+                    } else if j.id != UBER && taken.contains(&(j.key, j.id)) {
+                        list.remove(i);
                     } else {
                         i += 1;
                     }
@@ -1011,6 +1101,29 @@ impl Specializer {
             .map_or(0, |w| w.queue.jobs.lock().unwrap().making_uber)
     }
 
+    /// Holds the lists' pipelines back until what it returns is dropped ([`ListsHeld`]).
+    pub(crate) fn hold_lists(&mut self) -> ListsHeld {
+        ListsHeld::new(self.workers().queue.clone())
+    }
+
+    /// Whether the lists' pipelines are held back (tests).
+    #[cfg(test)]
+    pub(crate) fn lists_held(&self) -> bool {
+        (self.workers.as_ref()).is_some_and(|w| w.queue.jobs.lock().unwrap().held > 0)
+    }
+
+    /// The jobs waiting: specialized pipelines, and uber ones (tests).
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> (usize, usize) {
+        self.workers.as_ref().map_or((0, 0), |w| {
+            let j = w.queue.jobs.lock().unwrap();
+            (
+                j.needed.len() + j.warming.len(),
+                j.uber.len() + j.later.len(),
+            )
+        })
+    }
+
     /// Pauses or resumes the threads (tests: what a flush makes itself).
     #[cfg(test)]
     pub(crate) fn pause(&mut self, paused: bool) {
@@ -1067,19 +1180,17 @@ impl Specializer {
         done
     }
 
-    /// Whether a pipeline asked for isn't made: with `own`, one the shipped list alone didn't ask
-    /// for.
+    /// Whether a pipeline asked for isn't made: with `own`, a specialized one the shipped list
+    /// alone didn't ask for. Not the uber pipelines: a draw whose specialized pipeline is made
+    /// never waits for its uber one, and with a cold driver cache a saved list's took seconds
+    /// each, so a replay's wait ran its whole 3 s for them.
     fn waiting(&self, own: bool) -> bool {
         if !own {
             return self.uber_pending > 0 || self.pipelines.values().any(Option::is_none);
         }
-        self.uber
-            .values()
-            .any(|u| u.pipeline.is_none() && !u.shipped)
-            || self
-                .pipelines
-                .iter()
-                .any(|(k, p)| p.is_none() && !self.unlisted.contains(k))
+        self.pipelines
+            .iter()
+            .any(|(k, p)| p.is_none() && !self.unlisted.contains(k))
     }
 
     /// How many specialized pipelines were asked for (a list's too).
@@ -1129,5 +1240,104 @@ impl Specializer {
             pipelines: self.pipelines.len(),
             ..self.stats
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(n: u32, id: u32) -> Job {
+        Job {
+            key: PipelineKey {
+                blend: None,
+                const_alpha: false,
+                write_color: true,
+                write_alpha: n.is_multiple_of(2),
+                depth_compare: Some(n),
+                depth_write: true,
+                early_z: false,
+                vertices: Default::default(),
+            },
+            id,
+            uid: Uid([0; UID_WORDS]),
+        }
+    }
+
+    /// The threads take a draw's specialized pipelines first; then, on a third of the threads at
+    /// most, the uber pipelines draws asked for and then a list's; then a list's specialized
+    /// ones. A cold first run's first frames waited behind the shipped list's 1,847 specialized
+    /// pipelines for the uber ones that would have drawn them.
+    #[test]
+    fn the_threads_take_the_uber_pipelines_before_a_list_s_specialized_ones() {
+        let mut jobs = Jobs::default();
+        jobs.warming.extend([job(1, 1), job(2, 2)]);
+        jobs.later.extend([job(3, UBER), job(4, UBER)]);
+        jobs.uber.push_back(job(5, UBER));
+        jobs.needed.push_back(job(6, 6));
+        let order = |jobs: &mut Jobs, n: usize| -> Vec<u32> {
+            (0..n)
+                .map_while(|_| jobs.next())
+                .map(|j| j.key.depth_compare.unwrap())
+                .collect()
+        };
+        let cap = uber_threads();
+        assert_eq!(
+            order(&mut jobs, 1),
+            [6],
+            "a draw's specialized pipeline first"
+        );
+        let ubers = order(&mut jobs, cap.min(3));
+        assert_eq!(ubers, [5, 3, 4][..cap.min(3)], "the uber pipelines next");
+        assert_eq!(jobs.making_uber, ubers.len());
+        // With a third of the threads making uber pipelines, the rest take the list's.
+        jobs.making_uber = cap;
+        let rest = order(&mut jobs, 2);
+        assert_eq!(rest, [1, 2], "past the cap, a list's specialized ones");
+        jobs.making_uber = 0;
+        let left = order(&mut jobs, 3);
+        assert_eq!(left, [5, 3, 4][cap.min(3)..], "the uber pipelines left");
+    }
+
+    /// Two holds at once (the transforms' and a replay drawn ahead): the lists go on when the
+    /// last goes, not the first.
+    #[test]
+    fn the_lists_go_on_when_the_last_hold_goes() {
+        let queue = Arc::new(Queue::default());
+        let (a, b) = (ListsHeld::new(queue.clone()), ListsHeld::new(queue.clone()));
+        queue.jobs.lock().unwrap().warming.push_back(job(1, 1));
+        drop(a);
+        assert!(
+            queue.jobs.lock().unwrap().next().is_none(),
+            "a list's taken"
+        );
+        drop(b);
+        assert!(queue.jobs.lock().unwrap().next().is_some());
+    }
+
+    /// While the renderer's transforms are made ([`ListsHeld`]), the lists' pipelines wait and
+    /// the draws' are made.
+    #[test]
+    fn held_lists_wait_and_the_draws_pipelines_go_on() {
+        let mut jobs = Jobs {
+            held: 1,
+            ..Jobs::default()
+        };
+        jobs.warming.push_back(job(1, 1));
+        jobs.later.push_back(job(2, UBER));
+        jobs.uber.push_back(job(3, UBER));
+        jobs.needed.push_back(job(4, 4));
+        let mut taken = Vec::new();
+        while let Some(j) = jobs.next() {
+            taken.push(j.key.depth_compare.unwrap());
+            jobs.making_uber = 0;
+        }
+        assert_eq!(taken, [4, 3], "a list's taken while held");
+        jobs.held = 0;
+        while let Some(j) = jobs.next() {
+            taken.push(j.key.depth_compare.unwrap());
+            jobs.making_uber = 0;
+        }
+        assert_eq!(taken, [4, 3, 2, 1]);
     }
 }

@@ -55,7 +55,7 @@ mod written_over_tests;
 mod xfb;
 
 pub use gpu_time::GpuTimer;
-pub use tev::{SharedSpecialized, TevMode, TevStats};
+pub use tev::{ListsHeld, SharedSpecialized, TevMode, TevStats};
 pub use thread::Threaded;
 
 use std::collections::HashMap;
@@ -637,9 +637,11 @@ impl Digest {
 pub type Unsupported = HashMap<&'static str, u64>;
 
 pub struct Renderer {
-    /// The transforms being made ahead on a thread ([`Renderer::make_ahead`]): first, so a
-    /// renderer let go joins that thread before anything else of it drops.
-    making: Making,
+    /// The transforms and the copy to the XFB's pipelines being made ahead on threads
+    /// ([`Renderer::make_ahead`]): first, so a renderer let go joins those threads before
+    /// anything else of it drops.
+    making: Making<gpu_mesh::GpuMeshes>,
+    making_xfb: Making<xfb::Pipelines>,
     device: wgpu::Device,
     /// The queue, its writes to buffers and its submissions in order (on a thread of their
     /// own on the render thread: `submit`).
@@ -922,12 +924,19 @@ fn ready(commands: &[Command], tev: &mut tev::Specializer) {
     }
 }
 
-/// The transforms being made ahead on a thread ([`Renderer::make_ahead`]), joined if the renderer
-/// goes first: the thread holds the device, which mustn't be dropped last by a thread the
-/// process's exit races (see `tev::Workers`).
-struct Making(Option<std::thread::JoinHandle<gpu_mesh::GpuMeshes>>);
+/// The transforms, or the copy to the XFB's pipelines, being made ahead on a thread
+/// ([`Renderer::make_ahead`]), joined if the renderer goes first: the thread holds the device,
+/// which mustn't be dropped last by a thread the process's exit races (see `tev::Workers`).
+struct Making<T>(Option<std::thread::JoinHandle<T>>);
 
-impl Drop for Making {
+impl<T> Making<T> {
+    /// Whether nothing is being made: none asked for, or its thread done.
+    fn done(&self) -> bool {
+        (self.0.as_ref()).is_none_or(std::thread::JoinHandle::is_finished)
+    }
+}
+
+impl<T> Drop for Making<T> {
     fn drop(&mut self) {
         if let Some(h) = self.0.take() {
             let _ = h.join();
@@ -1313,6 +1322,7 @@ impl Renderer {
             gpu_transforms: false,
             gpu_meshes: None,
             making: Making(None),
+            making_xfb: Making(None),
             mesh_runs: Vec::new(),
             mesh_geometry: Vec::new(),
             checks,
@@ -1356,16 +1366,16 @@ impl Renderer {
     }
 
     /// The pipelines made so far, by what they're made for, to make again at the next run's
-    /// start ([`Renderer::warm`]): a frame never waits for a pipeline it has needed before.
+    /// start ([`Renderer::warm`]): a frame never waits for a pipeline it has needed before. In
+    /// the order first asked for, so the next run makes first what it's likely to need first.
     pub fn pipeline_keys(&self) -> Vec<[u32; 8]> {
-        let mut keys: Vec<[u32; 8]> = self.tev.uber_keys().map(|k| k.pack()).collect();
-        keys.sort_unstable();
-        keys
+        self.tev.uber_keys().map(|k| k.pack()).collect()
     }
 
     /// Makes the pipelines `keys` name, as [`Renderer::pipeline_keys`] gave them, on the shader
-    /// threads after the specialized ones (at once with `MELEE_TEV=0` or `sync`): a draw whose
-    /// uber pipeline isn't made yet has its specialized one made on the spot instead.
+    /// threads, in their order, before the lists' specialized ones on a third of the threads (at
+    /// once with `MELEE_TEV=0` or `sync`): a draw whose uber pipeline isn't made yet has its
+    /// specialized one made on the spot instead.
     pub fn warm(&mut self, keys: &[[u32; 8]]) {
         for k in keys {
             if let Some(mut key) = PipelineKey::unpack(*k) {
@@ -1475,6 +1485,16 @@ impl Renderer {
     /// device). Set it before [`Renderer::warm_specialized`], which then takes what's there.
     pub fn share_specialized(&mut self, shared: Option<SharedSpecialized>) {
         self.tev.shared = shared;
+    }
+
+    /// Makes this renderer one that draws a scene's first frames ahead of the renderer that
+    /// will show them, for the specialized pipelines it makes, which it shares
+    /// ([`Renderer::share_specialized`]; the other takes them at its draws). It makes no uber
+    /// pipeline (seconds each with a cold driver cache, and a thread held while it's dropped):
+    /// every draw is drawn with its specialized pipeline, made on the spot. What it draws is
+    /// thrown away.
+    pub fn draw_ahead(&mut self) {
+        self.tev.ahead = true;
     }
 
     /// Filters textures seen at an angle with `a` from the next draw on.
@@ -1608,7 +1628,8 @@ impl Renderer {
     fn make_xfb(&mut self) {
         if self.gpu_xfb.is_none() {
             let start = std::time::Instant::now();
-            let mut x = xfb::GpuXfb::new(&self.device, &self.queue, &self.efb_view);
+            let pipelines = self.xfb_pipelines();
+            let mut x = xfb::GpuXfb::new(&self.device, &self.queue, &self.efb_view, pipelines);
             x.timer = self.timer.clone();
             self.gpu_xfb = Some(x);
             made::add(made::What::Setup, start);
@@ -3247,18 +3268,83 @@ impl Renderer {
     /// nothing cached), on a thread of their own, through the driver's pipeline cache, so a
     /// match's renderer has them by its first frame. The player calls it as it makes each
     /// renderer, after its pipeline cache (a renderer that stays the exact one keeps them unused,
-    /// two buffers of 1 MB); `Gpu::fast` calls it too.
+    /// two buffers of 1 MB); `Gpu::fast` calls it too. The copy to the XFB's pipelines too, on a
+    /// thread of their own: made at the first copy, they froze a cold first run's first frames
+    /// from power-on 3.6 s on the worker (a match's are made before its first frame with its
+    /// textures, [`Renderer::prepare_textures`]).
     pub fn make_ahead(&mut self) {
         // On GL a thread compiling holds the context's lock that the drawing thread waits on
         // (`needs::serial`): the first frame makes them.
-        if self.gpu_meshes.is_some() || self.making.0.is_some() || needs::serial(&self.device) {
+        let serial = needs::serial(&self.device);
+        if !serial && self.gpu_xfb.is_none() && self.making_xfb.0.is_none() {
+            let (device, cache) = (self.device.clone(), self.cache.clone());
+            self.making_xfb.0 = std::thread::Builder::new()
+                .name("the XFB copy's pipelines".to_owned())
+                .spawn(move || xfb::Pipelines::new(&device, cache.as_ref()))
+                .ok();
+        }
+        if self.gpu_meshes.is_some() || self.making.0.is_some() || serial {
             return;
         }
         let (device, checks, cache) = (self.device.clone(), self.checks, self.cache.clone());
+        // The lists' pipelines wait for them: beside those, the driver took them 10.9 s.
+        let held = (self.tev.mode == TevMode::Async).then(|| self.hold_lists());
         self.making.0 = std::thread::Builder::new()
             .name("transforms' pipelines".to_owned())
-            .spawn(move || gpu_mesh::GpuMeshes::new(&device, checks, cache.as_ref()))
+            .spawn(move || {
+                let made = gpu_mesh::GpuMeshes::new(&device, checks, cache.as_ref());
+                drop(held);
+                made
+            })
             .ok();
+    }
+
+    /// Holds the lists' pipelines back (those [`Renderer::warm`] and the like asked for) until
+    /// what it returns is dropped; the draws' are made meanwhile ([`ListsHeld`]).
+    pub fn hold_lists(&mut self) -> ListsHeld {
+        self.tev.hold_lists()
+    }
+
+    /// Whether what [`Renderer::make_ahead`] makes is made (or wasn't asked for): the player holds
+    /// a console's first frame until it is, its meter showing, rather than freeze at the first
+    /// mesh (on the worker's driver, cold, the transforms took 7 s, past the boot's 5 to 7).
+    pub fn made_ahead(&self) -> bool {
+        self.making.done() && self.making_xfb.done()
+    }
+
+    /// Takes `from`'s transforms' and copy to the XFB's pipelines (a renderer on this device),
+    /// waiting for them if they're still being made ([`Renderer::make_ahead`]), rather than make
+    /// them again: a renderer drawing ahead ([`Renderer::draw_ahead`]) for `from`, whose own are
+    /// made already or being made, which took a cold driver 2.9 s on this PC.
+    pub fn share_transforms(&mut self, from: &mut Renderer) {
+        if self.gpu_meshes.is_none() && self.making.0.is_none() {
+            let device = self.device.clone();
+            self.gpu_meshes = Some(from.gpu_meshes().alongside(&device));
+        }
+        if self.gpu_xfb.is_none() && self.making_xfb.0.is_none() {
+            from.make_xfb();
+            let p = from
+                .gpu_xfb
+                .as_ref()
+                .expect("the XFB copy")
+                .pipelines
+                .clone();
+            let mut x = xfb::GpuXfb::new(&self.device, &self.queue, &self.efb_view, p);
+            x.timer = self.timer.clone();
+            self.gpu_xfb = Some(x);
+        }
+    }
+
+    /// The copy to the XFB's pipelines: those made ahead ([`Renderer::make_ahead`]), waiting
+    /// for them if they're still being made, else made now.
+    fn xfb_pipelines(&mut self) -> xfb::Pipelines {
+        if let Some(x) = &self.gpu_xfb {
+            return x.pipelines.clone();
+        }
+        match self.making_xfb.0.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(p)) => p,
+            _ => xfb::Pipelines::new(&self.device, self.cache.as_ref()),
+        }
     }
 
     /// Takes the transforms made ahead, waiting for them if they're still being made.

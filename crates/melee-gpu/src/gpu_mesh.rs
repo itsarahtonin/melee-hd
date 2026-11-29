@@ -487,6 +487,39 @@ impl GpuMeshes {
         }
     }
 
+    /// Transforms of their own (no mesh on the GPU yet) with these' pipelines, for another
+    /// renderer on `device`: the pipelines are what they're made from, and making them again
+    /// takes a cold driver seconds.
+    pub(crate) fn alongside(&self, device: &wgpu::Device) -> GpuMeshes {
+        GpuMeshes {
+            pipeline: self.pipeline.clone(),
+            layout: self.layout.clone(),
+            copier: self.copier.clone(),
+            copier_layout: self.copier_layout.clone(),
+            arena: Pool::new(device, "mesh vertices", wgpu::BufferUsages::STORAGE),
+            index: Pool::new(device, "mesh indices", wgpu::BufferUsages::STORAGE),
+            resident: FxHashMap::default(),
+            dead: (0, 0),
+            batch: Batch::default(),
+            records: None,
+            xf: None,
+            work: None,
+            out: None,
+            copies: None,
+            indices: None,
+            out_group: None,
+            group: None,
+            copy_group: None,
+            uploaded: 0,
+        }
+    }
+
+    /// Whether `other` has these' pipelines (tests).
+    #[cfg(test)]
+    pub(crate) fn same_pipelines(&self, other: &GpuMeshes) -> bool {
+        self.pipeline == other.pipeline && self.copier == other.copier
+    }
+
     /// How many meshes are on the GPU.
     #[cfg(test)]
     pub(crate) fn resident_count(&self) -> usize {

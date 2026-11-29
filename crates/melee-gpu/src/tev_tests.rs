@@ -620,7 +620,8 @@ fn serially_a_draw_makes_its_own_uber_pipeline_and_nothing_else() {
 }
 
 /// Warming a list's uber pipelines doesn't make them before the first frame: they're made on
-/// the threads, after the specialized ones, and the run's keys hold them all the same.
+/// the threads, and the run's keys hold them all the same, in the order first asked for (a
+/// saved list's then makes first what the next run needs first).
 #[test]
 fn a_list_s_uber_pipelines_are_made_on_the_threads() {
     let Some(mut r) = threads_renderer() else {
@@ -640,9 +641,12 @@ fn a_list_s_uber_pipelines_are_made_on_the_threads() {
     }
     keys.sort_unstable();
     keys.dedup();
+    // Not in the keys' order.
+    keys.reverse();
     r.warm(&keys);
     assert_eq!(r.tev.stats.uber_made, 0, "made before the first frame");
-    assert_eq!(r.pipeline_keys(), keys);
+    assert!(keys.len() > 1);
+    assert_eq!(r.pipeline_keys(), keys, "in the order first asked for");
     r.tev.pause(false);
     r.finish_specialized();
     assert_eq!(r.tev.stats.uber_made as usize, keys.len());
@@ -723,18 +727,36 @@ fn a_list_s_entries_are_taken_where_this_build_reads_them() {
 
 /// A match's renderer makes what its first frame would otherwise make: the transforms'
 /// pipelines on a thread of their own from when the renderer is made
-/// (`Renderer::make_ahead`), taken at the first mesh drawn, and the copy to the XFB's with the
-/// textures prepared before the match.
+/// (`Renderer::make_ahead`), taken at the first mesh drawn, and the copy to the XFB's on a
+/// thread of their own from then too (a console's first copy took them 3.6 s to make on the
+/// worker, cold), taken with the textures prepared before the match.
 #[test]
 fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
     let Some(mut r) = threads_renderer() else {
         eprintln!("skipped: no hardware GPU adapter");
         return;
     };
+    r.tev.mode = TevMode::Async;
     r.make_ahead();
     assert!(r.making.0.is_some(), "the transforms not made ahead");
+    assert!(r.tev.lists_held(), "the lists not held for the transforms");
+    // Made, not taken yet: the player then takes up a console's first frame.
+    let start = std::time::Instant::now();
+    while !r.made_ahead() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "what was made ahead never said so"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(r.making.0.is_some() && r.making_xfb.0.is_some());
+    assert!(
+        r.making_xfb.0.is_some(),
+        "the copy to the XFB's pipelines not made ahead"
+    );
     r.gpu_meshes();
     assert!(r.making.0.is_none() && r.gpu_meshes.is_some());
+    assert!(!r.tev.lists_held(), "the lists still held");
     r.xfb_on_gpu = true;
     assert!(r.gpu_xfb.is_none());
     r.prepare_textures(&[]);
@@ -742,12 +764,15 @@ fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
         r.gpu_xfb.is_some(),
         "the copy to the XFB's pipelines not made before the match"
     );
+    assert!(r.making_xfb.0.is_none(), "those made ahead not taken");
 }
 
-/// A replay's wait before its first frame waits for the player's own lists, not the shipped
-/// one's (1,847 pipelines took the worker's driver 3.6 s with its cache warm): here, with the
-/// shader threads paused, the own pipeline made by hand, the wait returns at once with the
-/// shipped one still to make, and counts only the player's own.
+/// A replay's wait before its first frame waits for the player's own specialized pipelines, not
+/// the shipped list's (1,847 pipelines took the worker's driver 3.6 s with its cache warm) nor
+/// any uber pipeline (with a cold driver cache the saved list's ran the wait's whole 3 s on this
+/// PC): here, with the shader threads paused, the own pipeline made by hand, the wait returns at
+/// once with the shipped one and an own uber one still to make, and counts only the player's
+/// own.
 #[test]
 fn a_replay_s_wait_is_for_the_player_s_own_pipelines() {
     let Some(mut r) = threads_renderer() else {
@@ -771,19 +796,131 @@ fn a_replay_s_wait_is_for_the_player_s_own_pipelines() {
     r.warm_specialized(&[entry(a, &ua)]);
     r.warm_shipped(&[entry(c, &uc)]);
     r.warm_shipped_pipelines(&[c.pack()]);
+    let own_uber = PipelineKey {
+        depth_compare: Some(if c.depth_compare == Some(5) { 6 } else { 5 }),
+        ..c
+    };
+    r.warm(&[own_uber.pack()]);
     let id = r.tev.request(a, ua, false);
     r.tev.make_now(&[(a, id)]);
     let start = std::time::Instant::now();
     let made = r.finish_specialized_within(std::time::Duration::from_secs(5));
     assert!(
         start.elapsed() < std::time::Duration::from_secs(2),
-        "waited for the shipped list"
+        "waited for the shipped list or an uber pipeline"
     );
     assert_eq!(made, (1, 1));
-    assert!(r.tev.uber(c).is_none());
+    assert!(r.tev.uber(c).is_none() && r.tev.uber(own_uber).is_none());
     r.tev.pause(false);
     r.finish_specialized();
-    assert!(r.tev.uber(c).is_some());
+    assert!(r.tev.uber(c).is_some() && r.tev.uber(own_uber).is_some());
+}
+
+/// A renderer's draw whose specialized pipeline another renderer on the device has made since
+/// it asked (its job still waiting in a list) takes that one rather than make it on the spot,
+/// and its job goes: what the player's first frames do after a replay's first frames were
+/// drawn ahead (`Renderer::draw_ahead`).
+#[test]
+fn a_pipeline_another_renderer_made_since_is_taken_at_the_draw() {
+    let Some(mut a) = threads_renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    let mut b = Renderer::with_device(a.device.clone(), a.queue().clone());
+    let shared = SharedSpecialized::default();
+    a.share_specialized(Some(shared.clone()));
+    b.share_specialized(Some(shared.clone()));
+    a.tev.mode = TevMode::Async;
+    a.tev.pause(true);
+    let s = state(&mut Rng(0x9B05_688C));
+    let key = PipelineKey {
+        early_z: false,
+        ..Renderer::pipeline_key(&s)
+    };
+    let uid = tev::Uid::of(&s.bp, MODE_DRAW);
+    let mut entry = key.pack().to_vec();
+    entry.extend_from_slice(&uid.0);
+    // `a` asks first, from a list; `b` makes it after.
+    assert_eq!(a.warm_shipped(&[entry]), 1);
+    assert_eq!(a.tev.queued().0, 1);
+    b.tev.mode = TevMode::Sync;
+    b.tev.request(key, uid, true);
+    assert_eq!(shared.len(), 1);
+    let id = a.tev.request(key, uid, true);
+    a.tev.make_now(&[(key, id)]);
+    let st = a.tev.stats;
+    assert_eq!(
+        (st.on_the_spot, st.shared, st.made),
+        (0, 1, 0),
+        "made again at the draw"
+    );
+    assert!(a.tev.pipeline(key, id).is_some());
+    assert_eq!(a.tev.queued().0, 0, "its job left to make it again");
+    a.tev.pause(false);
+}
+
+/// A renderer drawing ahead for another (`Renderer::draw_ahead`) makes no uber pipeline: its
+/// draws are drawn with their specialized pipelines, made on the spot, and no uber job waits
+/// on its threads (with a cold driver cache one held a thread seconds as the renderer was let
+/// go). It draws as the uber shader does.
+#[test]
+fn a_renderer_drawing_ahead_makes_no_uber_pipeline() {
+    let Some(mut r) = threads_renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    let mut uber = Renderer::with_device(r.device.clone(), r.queue().clone());
+    let seed = 0x1F83_D9AB_FB41_BD6B;
+    let (ids, levels) = textures(&mut r, &mut Rng(seed));
+    let (uber_ids, _) = textures(&mut uber, &mut Rng(seed));
+    r.draw_ahead();
+    r.tev.mode = TevMode::Async;
+    r.tev.pause(true);
+    let mut rng = Rng(seed ^ 1);
+    let s = state(&mut rng);
+    let vs = quad(&mut rng);
+    let drawn = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Async);
+    assert_eq!(r.tev.stats.on_the_spot, 1);
+    assert_eq!(r.tev.queued().1, 0, "an uber pipeline asked for");
+    assert_eq!(r.tev.stats.uber_made + r.tev.stats.uber_waited, 0);
+    let expected = draw(
+        &mut uber,
+        &s,
+        &vs,
+        uber_ids,
+        levels,
+        MODE_DRAW,
+        TevMode::Off,
+    );
+    assert!(
+        drawn == expected,
+        "drawn otherwise than the uber shader draws it"
+    );
+    r.tev.pause(false);
+}
+
+/// A renderer drawing ahead takes the transforms' and the copy to the XFB's pipelines of the
+/// renderer it draws for, rather than make them again (2.9 s with this PC's driver cache cold).
+#[test]
+fn a_renderer_drawing_ahead_takes_the_other_s_transforms() {
+    let Some(mut a) = threads_renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    let mut b = Renderer::with_device(a.device.clone(), a.queue().clone());
+    a.make_ahead();
+    b.share_transforms(&mut a);
+    assert!(b.making.0.is_none());
+    let (ma, mb) = (
+        a.gpu_meshes.as_ref().unwrap(),
+        b.gpu_meshes.as_ref().unwrap(),
+    );
+    assert!(ma.same_pipelines(mb), "made again");
+    let (xa, xb) = (a.gpu_xfb.as_ref().unwrap(), b.gpu_xfb.as_ref().unwrap());
+    assert!(
+        xa.pipelines.same(&xb.pipelines),
+        "the XFB copy's made again"
+    );
 }
 
 /// The uber pipelines take no more than a third of the shader threads at once, so a flush's
