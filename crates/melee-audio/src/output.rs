@@ -36,6 +36,16 @@
 //! fill it and are dropped. The options and the volume can change while it plays
 //! ([`Output::configure`], [`Output::set_volume`]). None of it reaches the mix, let alone a
 //! tick.
+//!
+//! **Decision: nothing waits long on the device (2026-11-29).** Opening the output waits at
+//! most [`OPEN_WAIT`] for the first device. On the worker's Linux desktop a wedged desktop
+//! portal held every PipeWire client's start for 75 s (three 25 s D-Bus timeouts asking it for
+//! real-time scheduling); cpal's opening of ALSA's default device waited with it, and so did the
+//! player's boot, which waited for the device: the power-on hung. Now a device that hasn't
+//! answered by then leaves the output playing nothing while the game goes on; when it answers,
+//! it plays from the newest samples (the log says so), and if it fails, the log says why.
+//! Letting the output go doesn't wait for a thread still in the backend either
+//! ([`CLOSE_WAIT`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -66,6 +76,15 @@ const MARGIN_MAX: usize = RATE as usize / 50;
 const TOO_LONG: usize = 2 * TICK;
 /// The most the rate is nudged off nominal, either way.
 const MAX_NUDGE: f64 = 0.005;
+/// The longest opening the output waits for its first device: past it, the game goes on and the
+/// device plays once it answers. A device opens in 40 to 150 ms (Windows and the worker's
+/// PipeWire, 2026-11-28), and a wait at startup under a second shows nothing
+/// (`docs/player.md`, "No silent waits").
+pub const OPEN_WAIT: Duration = Duration::from_millis(500);
+/// The longest letting the output go waits for its thread to end once a device has opened (the
+/// thread looks every 20 ms); a thread still in the backend's first open isn't waited for at
+/// all. A thread not waited for ends by itself when the backend lets it go.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// How to open the output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -155,6 +174,9 @@ struct Ring {
     /// What each sample is multiplied by as it's played (the volume), as `f32` bits: 1 plays
     /// the mix as it is.
     gain: AtomicU32,
+    /// A restart asked for while a device may be playing ([`Ring::ask_restart`]): the device's
+    /// callback makes it.
+    restart_asked: AtomicBool,
     meters: Meters,
 }
 
@@ -166,6 +188,7 @@ impl Ring {
             tail: AtomicUsize::new(0),
             keep: AtomicUsize::new(0),
             gain: AtomicU32::new(1.0f32.to_bits()),
+            restart_asked: AtomicBool::new(false),
             meters: Meters::default(),
         }
     }
@@ -182,6 +205,13 @@ impl Ring {
         let w = self.head.load(Ordering::Acquire);
         self.tail.store(w, Ordering::Release);
         self.meters.silent.store(0, Ordering::Relaxed);
+    }
+
+    /// [`Ring::restart`] from any thread while a device may be playing: the device's next
+    /// callback makes it. A device that answered late, its stream started, plays the newest
+    /// samples, not those queued while it didn't answer.
+    fn ask_restart(&self) {
+        self.restart_asked.store(true, Ordering::Release);
     }
 
     /// Appends what fits; the rest is dropped. A long tick's samples (`whole`) are kept from
@@ -282,6 +312,9 @@ impl Resampler {
     /// Makes `frames` device samples, handing each to `put`.
     fn fill(&mut self, frames: usize, mut put: impl FnMut([f32; 2])) {
         let ring = Arc::clone(&self.ring);
+        if ring.restart_asked.swap(false, Ordering::Acquire) {
+            ring.restart();
+        }
         let meters = &ring.meters;
         meters
             .callback_frames
@@ -461,6 +494,10 @@ struct Info {
     describe: String,
 }
 
+/// The output's thread started, with its first device (none: it hadn't answered in
+/// [`OPEN_WAIT`]), or why it couldn't open one.
+type Started = Result<(Player, Option<Info>), String>;
+
 /// The output's thread, which keeps a device playing the ring; dropping it stops the thread
 /// and lets the device go.
 struct Player {
@@ -469,12 +506,13 @@ struct Player {
 }
 
 impl Player {
-    /// Starts `run` on the output's thread and waits for its first device: `run` sends what it
-    /// opened, or why it couldn't, once.
+    /// Starts `run` on the output's thread and waits up to [`OPEN_WAIT`] for its first device:
+    /// `run` sends what it opened, or why it couldn't, once ([`first_device`]). No answer by
+    /// then is no `Info`: the thread goes on, and plays once the device answers.
     fn spawn(
         control: &Arc<Control>,
         run: impl FnOnce(mpsc::Sender<Result<Info, String>>) + Send + 'static,
-    ) -> Result<(Player, Info), String> {
+    ) -> Started {
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("audio-out".into())
@@ -484,24 +522,61 @@ impl Player {
             control: control.clone(),
             thread: Some(thread),
         };
-        match rx.recv() {
-            Ok(Ok(info)) => Ok((player, info)),
+        match rx.recv_timeout(OPEN_WAIT) {
+            Ok(Ok(info)) => Ok((player, Some(info))),
             Ok(Err(e)) => {
                 player.close();
                 Err(e)
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok((player, None)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 player.close();
                 Err("the audio thread stopped".into())
             }
         }
     }
 
+    /// Stops the thread and waits for it to end: up to [`CLOSE_WAIT`] once a device has opened,
+    /// not at all before (the thread is still in the backend's first open).
     fn close(&mut self) {
         self.control.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
+        let Some(t) = self.thread.take() else { return };
+        let most = if self.control.opened.load(Ordering::Relaxed) > 0 {
+            CLOSE_WAIT
+        } else {
+            Duration::ZERO
+        };
+        let until = Instant::now() + most;
+        while !t.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if t.is_finished() {
             let _ = t.join();
         }
+    }
+}
+
+/// The output's thread's first device, or why it couldn't open one, to the opener, once. An
+/// opener that stopped waiting ([`OPEN_WAIT`]) is gone: then the log says what came (unless the
+/// output was let go meanwhile), and a device that opened plays the newest samples
+/// ([`Ring::ask_restart`]).
+fn first_device(
+    tx: mpsc::Sender<Result<Info, String>>,
+    ring: &Ring,
+    control: &Control,
+    first: Result<Info, String>,
+) {
+    match tx.send(first) {
+        Ok(()) => {}
+        Err(_) if control.stopping() => {}
+        Err(mpsc::SendError(Ok(info))) => {
+            ring.ask_restart();
+            eprintln!(
+                "sound: the output device answered late: {} Hz, {}",
+                info.rate, info.describe
+            );
+        }
+        Err(mpsc::SendError(Err(e))) => eprintln!("no sound: {e}"),
     }
 }
 
@@ -521,6 +596,9 @@ pub struct Output {
     pub rate: u32,
     pub buffer: Option<u32>,
     pub describe: String,
+    /// The first device hadn't answered in [`OPEN_WAIT`]: nothing plays until it does (the
+    /// thread logs it then), and `rate`, `buffer` and `describe` say only that.
+    pub waiting: bool,
 }
 
 impl Output {
@@ -531,22 +609,16 @@ impl Output {
 
     /// Opens the output device the options name (else the default), and keeps one playing
     /// until it's dropped.
+    /// A device that hasn't answered in [`OPEN_WAIT`] is no error: the output plays nothing
+    /// until it does ([`Output::waiting`]); on Windows, if WASAPI's then fails, cpal isn't tried.
     pub fn open_with(options: OutputOptions) -> Result<Output, String> {
         let ring = Arc::new(Ring::new());
         let exclusive = options.exclusive;
-        let output = |control: Arc<Control>, player: Player, info: Info| Output {
-            ring: ring.clone(),
-            control,
-            _player: player,
-            rate: info.rate,
-            buffer: info.buffer,
-            describe: info.describe,
-        };
         #[cfg(windows)]
         {
             let control = Arc::new(Control::new(options.clone()));
             match wasapi::spawn(&ring, &control) {
-                Ok((player, info)) => return Ok(output(control, player, info)),
+                Ok((player, info)) => return Ok(Output::with(ring, control, player, info)),
                 Err(e) => eprintln!("sound: WASAPI: {e}; trying cpal"),
             }
         }
@@ -555,9 +627,41 @@ impl Output {
             eprintln!("sound: exclusive mode is Windows only; sharing the device");
         }
         let _ = exclusive;
+        Output::open_by(options, ring, spawn_cpal)
+    }
+
+    /// The output on the device `spawn`'s thread opens.
+    fn open_by(
+        options: OutputOptions,
+        ring: Arc<Ring>,
+        spawn: impl FnOnce(&Arc<Ring>, &Arc<Control>) -> Started,
+    ) -> Result<Output, String> {
         let control = Arc::new(Control::new(options));
-        let (player, info) = spawn_cpal(&ring, &control)?;
-        Ok(output(control, player, info))
+        let (player, info) = spawn(&ring, &control)?;
+        Ok(Output::with(ring, control, player, info))
+    }
+
+    /// The output playing on `player`'s thread, which opened `info`'s device (none: it hadn't
+    /// answered in [`OPEN_WAIT`]).
+    fn with(ring: Arc<Ring>, control: Arc<Control>, player: Player, info: Option<Info>) -> Output {
+        let waiting = info.is_none();
+        let info = info.unwrap_or_else(|| Info {
+            rate: 0,
+            buffer: None,
+            describe: format!(
+                "no device yet: it didn't answer in {:.1} s",
+                OPEN_WAIT.as_secs_f64()
+            ),
+        });
+        Output {
+            ring,
+            control,
+            _player: player,
+            rate: info.rate,
+            buffer: info.buffer,
+            describe: info.describe,
+            waiting,
+        }
     }
 
     /// Queues 32 kHz stereo samples; never waits (what doesn't fit is dropped).
@@ -664,7 +768,7 @@ impl Simulated {
 /// The output's thread through cpal: it keeps the device the options name (else the default)
 /// playing, opening one again when its stream fails, the options change, or, following the
 /// default, the system's default changes (cpal tells of none, so it looks every second).
-fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Result<(Player, Info), String> {
+fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
     let (ring, ctl) = (ring.clone(), control.clone());
     Player::spawn(control, move |tx| {
         let host = cpal::default_host();
@@ -694,9 +798,7 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Result<(Player, Info)
                         ),
                     };
                     match first.take() {
-                        Some(tx) => {
-                            let _ = tx.send(Ok(info));
-                        }
+                        Some(tx) => first_device(tx, &ring, &ctl, Ok(info)),
                         None => eprintln!("sound: now {} Hz, {}", info.rate, info.describe),
                     }
                     let mut looked = Instant::now();
@@ -728,7 +830,7 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Result<(Player, Info)
                 }
                 Err(e) => {
                     if let Some(tx) = first.take() {
-                        let _ = tx.send(Err(e));
+                        first_device(tx, &ring, &ctl, Err(e));
                         return;
                     }
                     if !said {
@@ -1216,5 +1318,133 @@ mod tests {
         let (stats, ring_ms) = simulate(128, 6000, 30);
         assert!(stats.underruns <= 1, "{} underruns", stats.underruns);
         assert!(ring_ms < 12.0, "{ring_ms:.2} ms queued at a push");
+    }
+
+    /// A stand-in backend whose thread opens its "device" when `release` says (or gives up
+    /// after 5 s, sending nothing), as a backend's open stuck in the system's sound service
+    /// would: `answer` then goes to the opener. Sets `done` when the thread ends.
+    fn stuck_backend(
+        release: mpsc::Receiver<()>,
+        answer: Result<Info, String>,
+        done: Arc<AtomicBool>,
+    ) -> impl FnOnce(&Arc<Ring>, &Arc<Control>) -> Started {
+        move |ring, control| {
+            let (ring, ctl) = (ring.clone(), control.clone());
+            Player::spawn(control, move |tx| {
+                if release.recv_timeout(Duration::from_secs(5)).is_ok() {
+                    if answer.is_ok() {
+                        ctl.opened.fetch_add(1, Ordering::Relaxed);
+                    }
+                    first_device(tx, &ring, &ctl, answer);
+                    while !ctl.stopping() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                done.store(true, Ordering::Relaxed);
+            })
+        }
+    }
+
+    fn info() -> Info {
+        Info {
+            rate: 48_000,
+            buffer: Some(240),
+            describe: "a stand-in device".into(),
+        }
+    }
+
+    /// A device that never answers (its open stuck in the system's sound service, as PipeWire's
+    /// was behind a wedged desktop portal on the worker, 2026-11-29): opening the output gives
+    /// up on it after `OPEN_WAIT` and the game goes on, pushing as ever; letting the output go
+    /// doesn't wait for the stuck thread, which ends by itself once the backend lets it go.
+    #[test]
+    fn a_device_that_never_answers_holds_nothing_up() {
+        let (release, released) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Instant::now();
+        let backend = stuck_backend(released, Ok(info()), done.clone());
+        let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+            .expect("an output, waiting for its device");
+        let took = start.elapsed();
+        assert!(
+            took >= OPEN_WAIT && took < OPEN_WAIT + Duration::from_millis(400),
+            "opening took {took:?}"
+        );
+        assert!(out.waiting);
+        assert_eq!((out.rate, out.buffer), (0, None));
+        assert_eq!(out.opened(), 0);
+        out.push(&tone(TICK, 0));
+        let start = Instant::now();
+        drop(out);
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "letting the output go took {:?}",
+            start.elapsed()
+        );
+        assert!(!done.load(Ordering::Relaxed), "the backend still stuck");
+        release.send(()).expect("the stuck thread");
+        let until = Instant::now() + Duration::from_secs(2);
+        while !done.load(Ordering::Relaxed) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done.load(Ordering::Relaxed), "the thread ended once let go");
+    }
+
+    /// A device that answers in time is waited for: the output plays on it from the start.
+    #[test]
+    fn a_device_that_answers_in_time_is_waited_for() {
+        let (release, released) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let backend = stuck_backend(released, Ok(info()), done);
+        let answering = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = release.send(());
+        });
+        let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+            .expect("an output");
+        answering.join().unwrap();
+        assert!(!out.waiting);
+        assert_eq!((out.rate, out.buffer), (48_000, Some(240)));
+        assert_eq!(out.describe, "a stand-in device");
+        assert_eq!(out.opened(), 1);
+    }
+
+    /// A device that answers after `OPEN_WAIT` plays the newest samples, not the seconds queued
+    /// while it didn't answer; one that fails in time is the opener's error.
+    #[test]
+    fn a_device_that_answers_late_plays_the_newest_samples() {
+        let (release, released) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let backend = stuck_backend(released, Ok(info()), done.clone());
+        let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+            .expect("an output, waiting for its device");
+        assert!(out.waiting);
+        for tick in 0..60 {
+            out.push(&tone(TICK, tick * TICK));
+        }
+        release.send(()).expect("the stuck thread");
+        let until = Instant::now() + Duration::from_secs(2);
+        while out.opened() == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(out.opened(), 1, "the device answered");
+        // The device's first callback.
+        let mut r = Resampler::new(out.ring.clone(), 48_000);
+        r.fill(240, |_| {});
+        let (head, tail) = (
+            out.ring.head.load(Ordering::Relaxed),
+            out.ring.tail.load(Ordering::Relaxed),
+        );
+        assert_eq!(head, 60 * TICK);
+        assert_eq!(tail, head, "the second queued while waiting dropped");
+        drop(out);
+
+        let (release, released) = mpsc::channel();
+        let backend = stuck_backend(released, Err("no device".into()), done);
+        release.send(()).unwrap();
+        let e = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+            .err()
+            .expect("the device's error");
+        assert_eq!(e, "no device");
     }
 }

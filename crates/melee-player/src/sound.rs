@@ -180,12 +180,21 @@ pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
     }
 }
 
-/// The output device when `play`, else none.
+/// The output device when `play`, else none. A device that doesn't answer at once (within
+/// `melee_audio::output::OPEN_WAIT`) holds nothing up: the sound plays once it answers.
 fn output(play: bool) -> Option<Output> {
     if !play {
         return None;
     }
     match Output::open_with(options()) {
+        Ok(o) if o.waiting => {
+            eprintln!(
+                "sound: the output device hasn't answered in {:.1} s: going on without sound until it does",
+                melee_audio::output::OPEN_WAIT.as_secs_f64()
+            );
+            o.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
+            Some(o)
+        }
         Ok(o) => {
             eprintln!("sound: {} Hz, {}", o.rate, o.describe);
             o.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
