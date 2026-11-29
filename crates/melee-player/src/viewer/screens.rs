@@ -17,7 +17,7 @@
 //! and for each feed (the feed and the zoomed view) whose copy those frames need (shown in
 //! them, or held after the target) and that the straight run still holds there, the frame of
 //! its last copy with the [`WARM_FRAMES`] - 1 before it, and so on for what those need. A
-//! feed copied in every one of its last few drawn frames ([`HEAL`]: 10 for the feed, 20 for
+//! feed copied in every one of its last few drawn frames ([`HEAL`]: 10 for the feed, 15 for
 //! the zoomed view) needs nothing from before them: its copy shows the screen with the copy
 //! before, and the picture a frame back shrinks to nothing within them. The text
 //! is copied every frame and shows no other screen. Before drawing, the seek has the renderer
@@ -50,8 +50,8 @@ const SURFACE: i16 = 0x40;
 /// frame) is gone within [`WARM_FRAMES`]; the zoomed view's, close on a player in front of the
 /// big screen, can shrink far less a frame: over both Pokémon Stadium benchmark replays one seek
 /// still differed after 10 (916 on `fox-marth-ps`), and none of 507 (about 250 into the zoomed
-/// view's stretches, every 7th or 11th tick) after 15, so 20.
-const HEAL: [u64; 3] = [WARM_FRAMES, WARM_FRAMES, 20];
+/// view's stretches, every 7th or 11th tick) after 15.
+const HEAL: [u64; 3] = [WARM_FRAMES, WARM_FRAMES, 15];
 
 /// What the tick that left `game` and drew `draws` (its full display pass's) did with the
 /// screens.
@@ -304,13 +304,13 @@ mod tests {
         assert_eq!(s.dead(250) & 0b010, 0);
         assert_eq!(s.dead(500) & 0b100, 0b100, "never copied");
         assert_eq!(s.dead(500) & 1, 0);
-        // The zoomed view copied every frame: its last 20 drawn.
+        // The zoomed view copied every frame: its last 15 drawn.
         let mut t = vec![b(1, Some(0)); 400];
         for x in &mut t[99..300] {
             *x = b(0b101, Some(2));
         }
         let s = screens(&t);
-        assert_eq!(s.plan(250), vec![(231, 250)]);
+        assert_eq!(s.plan(250), vec![(236, 250)]);
         // Its run starting 11 frames back: from its start, with nothing before (never copied).
         assert_eq!(s.plan(110), vec![(100, 110)]);
     }
