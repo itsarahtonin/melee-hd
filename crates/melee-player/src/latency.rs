@@ -294,6 +294,12 @@ impl Log {
                 c.missed, c.targeted, c.unshown, c.stalls
             );
         }
+        if c.drained > 0 {
+            s += &format!(
+                "  frames measured late on screen though the GPU finished them in time: {}; refreshes left empty for the frames queued behind a late one: {}\n",
+                c.late_shown, c.drained
+            );
+        }
         if let Some(rate) = self.adapter_rate() {
             s += &format!("  adapter: {rate:.0} reports a second\n");
         }
@@ -667,6 +673,14 @@ mod tests {
         let summary = log.summary();
         assert!(
             summary.contains("shown times: measured by DXGI frame statistics for 30 of 60 frames, the rest estimated; display: variable refresh (measured)"),
+            "{summary}"
+        );
+        assert!(!summary.contains("measured late on screen"), "{summary}");
+        log.counts.shown_late(true);
+        log.counts.shown_late(false);
+        let summary = log.summary();
+        assert!(
+            summary.contains("frames measured late on screen though the GPU finished them in time: 1; refreshes left empty for the frames queued behind a late one: 2"),
             "{summary}"
         );
         log.finish();

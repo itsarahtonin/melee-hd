@@ -27,7 +27,9 @@
 //!
 //! **Aligned frames.** Where the just-in-time tick knows the display's refresh times and aligns
 //! to them ([`crate::jit`]), [`Pacer::align`] starts each frame its measured lead before the
-//! refresh it's meant for, and that refresh is the frame's display time.
+//! refresh it's meant for, and that refresh is the frame's display time. A frame measured on
+//! screen later than its refresh ([`crate::jit::OnScreen`]) moves the next one on past the
+//! frames queued behind it ([`Pacer::shown_late`]).
 
 use std::time::{Duration, Instant};
 
@@ -236,6 +238,20 @@ impl Pacer {
         let t = g.at_or_after(earliest);
         self.target = Some(t);
         self.next = t.checked_sub(lead).unwrap_or(now).max(now);
+    }
+
+    /// Aligned, a frame was measured on screen `by` later than the refresh it was meant for
+    /// ([`crate::jit::Verdict::Late`]): the frames presented since queue behind it, a refresh
+    /// late each, so the next frame (and its due time) moves on by `by`, leaving a refresh empty
+    /// for the queue to drain.
+    pub fn shown_late(&mut self, by: Duration) {
+        if let Some(l) = &mut self.last_target {
+            *l += by;
+        }
+        if let Some(t) = &mut self.target {
+            *t += by;
+            self.next += by;
+        }
     }
 
     /// When a frame started at `now` should reach the screen.
@@ -537,6 +553,161 @@ mod tests {
         p.displayed(t0 + ms(4.0));
         assert_eq!(p.display_time(t0), t0 + ms(4.0), "mailbox, measured fixed");
         assert_eq!(p.display_time(t0 + ms(3.0)), t0 + ms(9.0));
+    }
+
+    /// A measured late frame moves the aligned frames on by as much: the one already aligned
+    /// and its due time, and the refresh the next is aligned after.
+    #[test]
+    fn a_late_frame_moves_the_aligned_frames_on() {
+        let t0 = Instant::now();
+        let refresh = ms(10.0);
+        let grid = Grid {
+            phase: t0,
+            period: refresh,
+        };
+        let mut p = Pacer::new(TICK, refresh, false, t0);
+        p.align(t0, Some(grid), ms(3.0));
+        assert_eq!(p.target(), Some(t0 + refresh));
+        p.start(p.due(), t0);
+        p.align(t0 + ms(8.0), Some(grid), ms(3.0));
+        assert_eq!(
+            (p.target(), p.due()),
+            (Some(t0 + refresh * 2), t0 + ms(17.0))
+        );
+        p.shown_late(refresh);
+        assert_eq!(
+            (p.target(), p.due()),
+            (Some(t0 + refresh * 3), t0 + ms(27.0))
+        );
+        p.start(p.due(), t0);
+        p.shown_late(refresh);
+        p.align(t0 + ms(28.0), Some(grid), ms(3.0));
+        assert_eq!(
+            p.target(),
+            Some(t0 + refresh * 5),
+            "after the moved last one"
+        );
+    }
+
+    /// Aligned frames a refresh each at 60 Hz (Extrapolate's), against a simulated compositor
+    /// that needs each frame `deadline` before its refresh (beyond the flip's latch) and shows
+    /// frames in order, one a refresh, frame `hiccup` a refresh later still; the frames' lead
+    /// as the player keeps it (`frame_lead`: the GPU's misses by the estimate), and when
+    /// `feedback` the measured times through [`crate::jit::OnScreen`] once each has shown:
+    /// (late frames in the last third, all frames there, what the measured misses added).
+    fn paced_against(
+        deadline: Duration,
+        hiccup: Option<u64>,
+        feedback: bool,
+    ) -> (usize, usize, Duration) {
+        use crate::jit::{LATCH, Lead, OnScreen, Verdict, shown_at};
+        let t0 = Instant::now();
+        let refresh = TICK;
+        let grid = Grid {
+            phase: t0,
+            period: refresh,
+        };
+        let mut p = Pacer::new(TICK, refresh, false, t0);
+        let mut lead = Lead::new(crate::jit::DEFAULT_MARGIN, TICK / 2);
+        let mut on = OnScreen::default();
+        let mut pending: std::collections::VecDeque<(u64, Instant)> = Default::default();
+        let mut shown: Vec<(Instant, Instant, Instant)> = Vec::new();
+        let mut last: Option<Instant> = None;
+        p.align(t0, Some(grid), lead.get());
+        let seconds = 60.0;
+        let mut n = 0u64;
+        loop {
+            // The times of frames shown before the next is due come in while it waits.
+            while let Some(&(k, at)) = pending.front()
+                && at <= p.due()
+            {
+                pending.pop_front();
+                if feedback && let Some(v) = on.displayed(k, at, refresh) {
+                    match v {
+                        Verdict::OnTime { .. } => lead.shown(false),
+                        Verdict::Late { by, blame, .. } => {
+                            p.shown_late(by);
+                            if blame {
+                                lead.shown(true);
+                            }
+                        }
+                    }
+                }
+            }
+            let now = p.due();
+            if (now - t0).as_secs_f64() >= seconds {
+                break;
+            }
+            let target = p.target().expect("aligned");
+            let tick_due = t0 + TICK * ((now - t0).as_nanos() / TICK.as_nanos()) as u32;
+            p.start(now, tick_due);
+            n += 1;
+            // Costs 4 to 5.5 ms, evenly spread.
+            let cost = ms(4.0 + 1.5 * ((n as f64 * 0.618_034) % 1.0));
+            let ready = now + cost;
+            lead.add(cost);
+            let missed = shown_at(grid, target, ready) > target;
+            if missed {
+                lead.missed();
+            } else {
+                lead.met();
+            }
+            on.sent(n, target, true);
+            on.ready(n, missed);
+            let mut at = grid.at_or_after(ready + LATCH + deadline);
+            if let Some(l) = last {
+                at = at.max(l + refresh);
+            }
+            if hiccup == Some(n) {
+                at += refresh;
+            }
+            last = Some(at);
+            pending.push_back((n, at));
+            shown.push((now, target, at));
+            p.align(now + ms(1.0), Some(grid), lead.get());
+        }
+        let third: Vec<_> = shown
+            .iter()
+            .filter(|f| (f.0 - t0).as_secs_f64() >= seconds * 2.0 / 3.0)
+            .collect();
+        let late = third.iter().filter(|f| f.2 > f.1 + refresh / 2).count();
+        (late, third.len(), lead.screen())
+    }
+
+    /// Aligned paced frames against a compositor with a deadline: estimated, nearly all show a
+    /// refresh late; measured, at most 1% do, the lead having grown by no more than the
+    /// deadline's worth. No deadline: nothing added and nothing late, measured or not. One frame
+    /// shown late keeps all after it late, estimated; measured, a refresh is left empty and they
+    /// show on time.
+    #[test]
+    fn measured_misses_pace_aligned_frames_against_a_compositor() {
+        let d = ms(2.5);
+        let (late, all, added) = paced_against(d, None, false);
+        assert!(late * 2 > all, "estimated: {late} of {all}");
+        assert_eq!(added, Duration::ZERO);
+        let (late, all, added) = paced_against(d, None, true);
+        eprintln!(
+            "paced, 2.5 ms compositor deadline, last 20 s: measured {late} of {all} late, {:.2} ms added",
+            added.as_secs_f64() * 1000.0
+        );
+        assert!(late * 100 <= all, "measured: {late} of {all}");
+        assert!(
+            added >= ms(1.0) && added <= d + crate::jit::SCREEN_STEP,
+            "{added:?}"
+        );
+        for feedback in [false, true] {
+            assert_eq!(
+                paced_against(Duration::ZERO, None, feedback),
+                (0, 1200, Duration::ZERO),
+                "no deadline, feedback {feedback}"
+            );
+        }
+        let (late, all, _) = paced_against(Duration::ZERO, Some(300), false);
+        assert_eq!(late, all, "estimated: the queue never drains");
+        assert_eq!(
+            paced_against(Duration::ZERO, Some(300), true),
+            (0, 1200, Duration::ZERO)
+        );
     }
 
     #[test]
