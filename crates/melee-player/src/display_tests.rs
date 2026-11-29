@@ -14,9 +14,12 @@
 //! and the present does Supersampling's filter, Sharpening and the Screen filter over a frame
 //! drawn as the others are.
 //!
-//! The benchmark match (a replay's session), about three minutes; until 2026-11-29 `pause-fd` (a
-//! console from power-on through a live match's handoff and handback) played too, seven more.
-//! Skips without `SSBM_DISC` or a hardware GPU.
+//! The benchmark match (a replay's session), with one change of each kind at two ticks; and
+//! `pause-fd` (a console from power-on through a live match's handoff and handback,
+//! `crate::handoff`), with one change in the live match that the frames after the handback must
+//! keep (live-display's bug: the menus' frame builder kept the settings from before the match).
+//! Until 2026-11-29 both played longer, with more pauses (about ten minutes). Skips without
+//! `SSBM_DISC`, a hardware GPU, or (for the session) `SSBM_RS_LOCAL`.
 
 use melee_render::frame::Frames;
 use melee_render::gpu::Gpu;
@@ -32,6 +35,10 @@ use crate::{Args, Session};
 /// The ticks the benchmark match plays, and those the panel opens after.
 const PLAYED: u32 = 600;
 const PAUSES: [u32; 2] = [150, 400];
+/// The ticks `pause-fd` plays: past its live match's handback (before tick 1757), and the one in
+/// the live match (from tick 1018) the panel opens after.
+const PAUSE_FD_PLAYED: u32 = 1850;
+const PAUSE_FD_PAUSE: u32 = 1300;
 
 /// The benchmark match's replay.
 const REPLAY: &str = concat!(
@@ -302,7 +309,9 @@ fn args(disc: &str) -> Args {
     args
 }
 
-/// The benchmark match with the display settings changed live at two of its ticks.
+/// The benchmark match with the display settings changed live at two of its ticks, and
+/// `pause-fd`'s session with Antialiasing and the Screen filter's CRT (royale) changed live in
+/// its live match, played on through the handback.
 #[test]
 fn display_settings_changed_live_change_no_gameplay() {
     crate::on_game_stack(|| {
@@ -327,6 +336,26 @@ fn display_settings_changed_live_change_no_gameplay() {
         let seen = played(&gpu, &a, start(), start(), PLAYED, &pauses(&PAUSES), REPLAY);
         assert!(seen.pauses == 2 && seen.redraws >= 2 * 5, "{seen:?}");
         assert!(seen.after > PLAYED - PAUSES[0] - 60, "{seen:?}");
+        let Some((disc, path)) = crate::live_tests::pause_fd() else {
+            melee_local_data::skip!("the session skipped: no ruleset sessions");
+            return;
+        };
+        let a = args(&disc);
+        let in_the_match = display(|s| {
+            s.msaa = true;
+            s.screen_filter = crate::front::ScreenFilter::Royale;
+        });
+        let seen = played(
+            &gpu,
+            &a,
+            crate::live_tests::powered_on(&a, &path),
+            crate::live_tests::powered_on(&a, &path),
+            PAUSE_FD_PLAYED,
+            &[(PAUSE_FD_PAUSE, vec![in_the_match])],
+            "pause-fd",
+        );
+        assert!(seen.pauses == 1 && seen.redraws == 1, "{seen:?}");
+        assert!(seen.after > 400, "{seen:?}");
     });
 }
 
