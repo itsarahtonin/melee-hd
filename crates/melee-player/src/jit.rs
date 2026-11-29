@@ -1158,6 +1158,9 @@ mod tests {
         assert_eq!(missed_by(g, target, t0 + ms(15.0), p), None);
         assert_eq!(missed_by(g, target, t0 + ms(19.8), p), Some(p));
         assert_eq!(missed_by(g, target, t0 + ms(31.0), p), Some(p * 2));
+        // A target a little after the grid's refresh: 19.995 ms to the refresh shown is two.
+        let target = t0 + ms(20.0) + Duration::from_micros(5);
+        assert_eq!(missed_by(g, target, t0 + ms(31.0), p), Some(p * 2));
         let target = t0 + ms(20.0);
         assert_eq!(missed_by(None, target, t0 + ms(19.0), ms(7.0)), None);
         assert_eq!(
