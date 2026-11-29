@@ -34,6 +34,7 @@ mod mesh_tests;
 pub mod post;
 #[cfg(test)]
 mod post_tests;
+pub mod preset;
 #[cfg(test)]
 mod scaled_copy_tests;
 mod submit;

@@ -122,6 +122,24 @@ impl PassTime {
     }
 }
 
+impl PassTime {
+    /// `timestamp_writes` for the first of several passes timed as one: its start.
+    pub fn begin_writes(&self) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            end_of_pass_write_index: None,
+            ..self.writes()
+        }
+    }
+
+    /// `timestamp_writes` for the last of several passes timed as one: its end.
+    pub fn end_writes(&self) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            beginning_of_pass_write_index: None,
+            ..self.writes()
+        }
+    }
+}
+
 /// `timestamp_writes` for a pass with or without its queries.
 pub fn writes(t: &Option<PassTime>) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
     t.as_ref().map(PassTime::writes)
