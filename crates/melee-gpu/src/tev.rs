@@ -352,15 +352,42 @@ struct Jobs {
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
-    /// A stand-in for a driver that takes long: each pipeline a thread makes takes this much
-    /// longer (tests).
+    /// Which jobs a thread takes wait before they're made (tests).
     #[cfg(test)]
-    slow: Duration,
-    /// An uber pipeline taken waits before it's made (tests: what the other threads take
-    /// meanwhile).
+    hold: Hold,
+    /// The jobs held now (tests).
     #[cfg(test)]
-    hold_uber: bool,
+    held_jobs: Vec<(PipelineKey, u32)>,
 }
+
+/// Which jobs the shader threads hold, taken and not made (tests): a stand-in for a driver that
+/// takes long, until the test lets them go.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Hold {
+    #[default]
+    Nothing,
+    /// The uber pipelines.
+    Uber,
+    /// Every pipeline.
+    All,
+}
+
+#[cfg(test)]
+impl Hold {
+    fn holds(self, id: u32) -> bool {
+        match self {
+            Hold::Nothing => false,
+            Hold::Uber => id == UBER,
+            Hold::All => true,
+        }
+    }
+}
+
+/// How long a job is held at most, and how long a test waits for a thread at most: only a broken
+/// test runs it out, however loaded the machine.
+#[cfg(test)]
+pub(crate) const HELD_AT_MOST: Duration = Duration::from_secs(300);
 
 impl Jobs {
     fn next(&mut self) -> Option<Job> {
@@ -385,6 +412,24 @@ impl Jobs {
 struct Queue {
     jobs: Mutex<Jobs>,
     cond: Condvar,
+}
+
+#[cfg(test)]
+impl Queue {
+    /// Holds a job just taken while [`Jobs::hold`] says so, [`HELD_AT_MOST`] at most.
+    fn hold(&self, job: &Job) {
+        let held = (job.key, job.id);
+        let mut jobs = self.jobs.lock().unwrap();
+        if !jobs.hold.holds(job.id) {
+            return;
+        }
+        jobs.held_jobs.push(held);
+        let (mut jobs, _) = self
+            .cond
+            .wait_timeout_while(jobs, HELD_AT_MOST, |j| j.hold.holds(held.1) && !j.closed)
+            .unwrap();
+        jobs.held_jobs.retain(|&h| h != held);
+    }
 }
 
 /// A renderer's lists' pipelines held back while it lives ([`crate::Renderer::hold_lists`]);
@@ -568,6 +613,9 @@ pub(crate) struct Specializer {
     /// ([`crate::Renderer::draw_ahead`]): it makes no uber pipeline.
     pub ahead: bool,
     pub stats: TevStats,
+    /// The waits that ran out their limit ([`Specializer::finish_within`], tests).
+    #[cfg(test)]
+    pub(crate) ran_out: u32,
 }
 
 /// An uber pipeline asked for.
@@ -702,6 +750,8 @@ impl Specializer {
             shared: None,
             ahead: false,
             stats: TevStats::default(),
+            #[cfg(test)]
+            ran_out: 0,
         }
     }
 
@@ -732,23 +782,13 @@ impl Specializer {
                                     if !jobs.paused
                                         && let Some(j) = jobs.next()
                                     {
-                                        #[cfg(test)]
-                                        let slow = jobs.slow;
-                                        drop(jobs);
-                                        #[cfg(test)]
-                                        std::thread::sleep(slow);
                                         break j;
                                     }
                                     jobs = queue.cond.wait(jobs).unwrap();
                                 }
                             };
                             #[cfg(test)]
-                            if job.id == UBER {
-                                let mut jobs = queue.jobs.lock().unwrap();
-                                while jobs.hold_uber && !jobs.closed {
-                                    jobs = queue.cond.wait(jobs).unwrap();
-                                }
-                            }
+                            queue.hold(&job);
                             let made = make(&maker, &modules, &job);
                             if job.id == UBER {
                                 queue.jobs.lock().unwrap().making_uber -= 1;
@@ -1176,12 +1216,6 @@ impl Specializer {
         })
     }
 
-    /// Makes each pipeline the threads make take `slow` longer (tests: a driver that takes long).
-    #[cfg(test)]
-    pub(crate) fn slow_threads(&mut self, slow: Duration) {
-        self.workers().queue.jobs.lock().unwrap().slow = slow;
-    }
-
     /// Pauses or resumes the threads (tests: what a flush makes itself).
     #[cfg(test)]
     pub(crate) fn pause(&mut self, paused: bool) {
@@ -1190,12 +1224,21 @@ impl Specializer {
         w.queue.cond.notify_all();
     }
 
-    /// Holds the uber pipelines the threads take before they're made, or lets them go (tests).
+    /// Holds the jobs the threads take before they're made, or lets them go (tests).
     #[cfg(test)]
-    pub(crate) fn hold_uber(&mut self, hold: bool) {
+    pub(crate) fn hold(&mut self, hold: Hold) {
         let w = self.workers();
-        w.queue.jobs.lock().unwrap().hold_uber = hold;
+        w.queue.jobs.lock().unwrap().hold = hold;
         w.queue.cond.notify_all();
+    }
+
+    /// Whether a thread holds the job of this pipeline, taken and not made (tests).
+    #[cfg(test)]
+    pub(crate) fn holds(&self, key: PipelineKey, id: u32) -> bool {
+        self.workers.as_ref().is_some_and(|w| {
+            let jobs = w.queue.jobs.lock().unwrap();
+            jobs.held_jobs.contains(&(key, id))
+        })
     }
 
     /// Takes the pipelines the threads have made since.
@@ -1229,6 +1272,10 @@ impl Specializer {
                     match w.made.recv_timeout(left) {
                         Ok(m) => Some(m),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            #[cfg(test)]
+                            {
+                                self.ran_out += 1;
+                            }
                             done = false;
                             break;
                         }
