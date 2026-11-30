@@ -250,9 +250,10 @@ pub fn shown_at(grid: Grid, target: Instant, ready: Instant) -> Instant {
 /// When a frame meant for `target` (if aimed at a refresh) and ready at `ready` reaches the screen
 /// by the estimate, where nothing measures it. In a window the desktop compositor composes
 /// (`composed`), the compositor takes it at its first refresh at or after `ready` and scans its
-/// image out a refresh later, whether or not the display would wait for frames (DXGI's statistics
-/// put a DX12 window's frames there, 94 to 98% within a millisecond). Otherwise, where frames wait
-/// for refreshes (`waits`), at [`shown_at`] or the first refresh after `ready`; else at `ready`.
+/// image out a refresh later, whether or not the display would wait for frames (fitted to DXGI's
+/// statistics in DX12 windows, 94 to 98% of frames within a millisecond; PresentMon puts a Vulkan
+/// window's frames there or a refresh sooner, docs/player.md). Otherwise, where frames wait for
+/// refreshes (`waits`), at [`shown_at`] or the first refresh after `ready`; else at `ready`.
 pub fn estimated_shown(
     grid: Option<Grid>,
     waits: bool,
