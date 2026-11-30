@@ -32,10 +32,9 @@ pub struct FrameTimes {
     pub ready: Option<Duration>,
     /// The refresh the just-in-time tick meant the frame for.
     pub target: Option<Duration>,
-    /// When it reached the screen: measured where the system says (`measured`), else estimated
-    /// ([`crate::jit::estimated_shown`]): in a composed window a refresh after the compositor's
-    /// first refresh at or after it's ready, else the first refresh after it's ready where the
-    /// refresh times are known and frames wait for them, else when it's ready.
+    /// When it reached the screen: measured where the system says (`measured`), else estimated,
+    /// the first refresh after it's ready where the refresh times are known and frames wait for
+    /// them, else when it's ready.
     pub shown: Option<Duration>,
     pub measured: bool,
     /// Whether it came too late for the refresh it was meant for.
