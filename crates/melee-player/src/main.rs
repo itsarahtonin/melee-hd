@@ -2455,8 +2455,11 @@ impl App {
             };
             // Frames before it that never reported won't now.
             let f = self.inflight.drain(..=i).next_back().expect("the frame");
-            let composed = self.shown.as_ref().is_some_and(present::Shown::composed);
-            let shown = jit::estimated_shown(self.grid, self.waits, composed, f.target, at);
+            let shown = match (self.waits, self.grid, f.target) {
+                (true, Some(g), Some(t)) => jit::shown_at(g, t, at),
+                (true, Some(g), None) => g.at_or_after(at + jit::LATCH),
+                _ => at,
+            };
             // By how much the frame missed its refresh, if it did.
             let late = if f.paced {
                 self.frame_lead.add(at.saturating_duration_since(f.start));

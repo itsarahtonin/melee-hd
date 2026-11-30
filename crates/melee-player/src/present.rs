@@ -871,11 +871,6 @@ pub struct Shown {
     fixed_period: Option<Duration>,
 }
 
-/// [`Shown::composed`]'s rule: a window that isn't fullscreen, on Windows.
-fn composes(windows: bool, fullscreen: bool) -> bool {
-    windows && !fullscreen
-}
-
 /// The window's icon (icon/window.rgba, 64 by 64 RGBA pixels, which icon/make.py draws).
 fn window_icon() -> winit::window::Icon {
     const RGBA: &[u8] = include_bytes!("../icon/window.rgba");
@@ -1034,13 +1029,6 @@ impl Shown {
     /// Whether the window is fullscreen.
     pub fn fullscreen(&self) -> bool {
         self.fullscreen
-    }
-
-    /// Whether the desktop compositor composes the window's frames, showing each a refresh after
-    /// it takes it: a window (not fullscreen) on Windows, on Vulkan (presented by copy) and DX12
-    /// (by flip) alike. Fullscreen frames flip independently there.
-    pub fn composed(&self) -> bool {
-        composes(cfg!(windows), self.fullscreen)
     }
 
     /// Makes the window borderless fullscreen on the monitor it's on, or a window again. The
@@ -1340,14 +1328,6 @@ mod tests {
         assert!(Aspect::parse("1:1").is_err());
         assert!(Aspect::parse("16x9").is_err());
         assert!(Aspect::parse("16:0").is_err());
-    }
-
-    #[test]
-    fn only_a_window_on_windows_is_composed() {
-        assert!(composes(true, false));
-        assert!(!composes(true, true));
-        assert!(!composes(false, false));
-        assert!(!composes(false, true));
     }
 
     #[test]
