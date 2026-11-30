@@ -9,7 +9,8 @@ use melee_gx::State;
 
 use crate::{
     EFB_HEIGHT, EFB_WIDTH, GpuVertex, MODE_DEPTH_ONLY, MODE_DRAW, PendingClear, PipelineKey,
-    Renderer, SharedSpecialized, TevMode, tev,
+    Renderer, SharedSpecialized, TevMode,
+    tev::{self, HELD_AT_MOST},
 };
 
 pub(crate) struct Rng(pub(crate) u64);
@@ -272,6 +273,15 @@ fn threads_renderer() -> Option<Renderer> {
         return None;
     }
     Some(r)
+}
+
+/// Waits until `done`, or panics with `else_` after [`HELD_AT_MOST`].
+fn wait_until(else_: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed() < HELD_AT_MOST, "{else_}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 fn check(seed: u64, configs: u32) {
@@ -737,18 +747,14 @@ fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
         return;
     };
     r.tev.mode = TevMode::Async;
+    // Held, so they aren't made (and the lists let go) before the checks.
+    let release = r.hold_transforms(HELD_AT_MOST);
     r.make_ahead();
     assert!(r.making.0.is_some(), "the transforms not made ahead");
     assert!(r.tev.lists_held(), "the lists not held for the transforms");
     // Made, not taken yet: the player then takes up a console's first frame.
-    let start = std::time::Instant::now();
-    while !r.made_ahead() {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(60),
-            "what was made ahead never said so"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    release.send(()).expect("the transforms held");
+    wait_until("what was made ahead never said so", || r.made_ahead());
     assert!(r.making.0.is_some() && r.making_xfb.0.is_some());
     assert!(
         r.making_xfb.0.is_some(),
@@ -808,16 +814,17 @@ fn a_replay_s_wait_is_for_the_player_s_own_pipelines() {
         r.tev.finish_within(Some(std::time::Duration::ZERO), true),
         "the wait counts the shipped list's or an uber pipeline"
     );
-    // With the threads paused, a wait for anything else runs to its limit; this one returns
-    // before it, however slowly this thread runs.
-    let limit = std::time::Duration::from_secs(30);
-    let start = std::time::Instant::now();
-    let made = r.finish_specialized_within(limit);
-    assert!(
-        start.elapsed() < limit,
+    // With the threads paused, a wait for anything else runs its limit out; this one doesn't
+    // wait.
+    let made = r.finish_specialized_within(std::time::Duration::from_millis(1));
+    assert_eq!(
+        r.tev.ran_out, 0,
         "waited for the shipped list or an uber pipeline"
     );
     assert_eq!(made, (1, 1));
+    // As a wait for everything does.
+    assert!(!r.tev.finish_within(Some(std::time::Duration::ZERO), false));
+    assert_eq!(r.tev.ran_out, 1);
     assert!(r.tev.uber(c).is_none() && r.tev.uber(own_uber).is_none());
     r.tev.pause(false);
     r.finish_specialized();
@@ -982,14 +989,14 @@ fn uber_pipelines_take_a_third_of_the_threads_at_most() {
         keys.len() > tev::threads(),
         "uber pipelines enough for every thread"
     );
-    r.tev.hold_uber(true);
+    r.tev.hold(tev::Hold::Uber);
     r.tev.pause(false);
     // A list's specialized pipeline is taken only once the uber ones being made reach their
     // cap: with every thread on an uber pipeline, none would be made.
     let start = std::time::Instant::now();
     while r.tev.made_of() != (listed, listed) {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(60),
+            start.elapsed() < HELD_AT_MOST,
             "the list's pipelines weren't made beside the uber ones ({} uber pipelines made at once, {:?} of the list's)",
             r.tev.making_uber(),
             r.tev.made_of()
@@ -1003,7 +1010,7 @@ fn uber_pipelines_take_a_third_of_the_threads_at_most() {
         "uber pipelines made at once, with threads free and uber ones waiting"
     );
     assert!(keys.iter().all(|&k| r.tev.uber(k).is_none()));
-    r.tev.hold_uber(false);
+    r.tev.hold(tev::Hold::Nothing);
     r.finish_specialized();
     assert!(keys.iter().all(|&k| r.tev.uber(k).is_some()));
     assert_eq!(r.tev.making_uber(), 0);
@@ -1011,22 +1018,26 @@ fn uber_pipelines_take_a_third_of_the_threads_at_most() {
 
 /// No draw waits on a shader thread's make, however long the driver takes over it: a draw whose
 /// uber pipeline isn't made, and whose specialized one a thread is making, waits for the thread
-/// [`tev::THREAD_PATIENCE`] and then makes it itself. Here every make on the threads takes 6 s
-/// longer (a stand-in for the worker's warm power-on whose longest pipeline took 15 s while a
-/// frame waited 14 s); the frame takes a fraction of that, and draws as the uber shader does.
+/// [`tev::THREAD_PATIENCE`] and then makes it itself. Here the threads hold every job they take
+/// (a stand-in for the worker's warm power-on whose longest pipeline took 15 s while a frame
+/// waited 14 s): the draw ends with its job still held, so it can't have waited for it, however
+/// long it took on a loaded machine, and draws as the uber shader does.
 #[test]
 fn a_draw_never_waits_long_for_a_thread_s_make() {
-    let Some(mut r) = threads_renderer() else {
+    if draw_beside_a_held_make().is_none() {
         eprintln!("skipped: no hardware GPU adapter");
-        return;
-    };
+    }
+}
+
+/// [`a_draw_never_waits_long_for_a_thread_s_make`]'s check: how long the draw took.
+fn draw_beside_a_held_make() -> Option<std::time::Duration> {
+    let mut r = threads_renderer()?;
     let mut uber = Renderer::with_device(r.device.clone(), r.queue().clone());
     let seed = 0x5BE0_CD19_137E_2179;
     let (ids, levels) = textures(&mut r, &mut Rng(seed));
     let (uber_ids, _) = textures(&mut uber, &mut Rng(seed));
     r.tev.mode = TevMode::Async;
-    let slow = std::time::Duration::from_secs(6);
-    r.tev.slow_threads(slow);
+    r.tev.hold(tev::Hold::All);
     let mut rng = Rng(seed ^ 1);
     let s = state(&mut rng);
     let vs = quad(&mut rng);
@@ -1040,21 +1051,21 @@ fn a_draw_never_waits_long_for_a_thread_s_make() {
         early_z: false,
         vertices: Default::default(),
     };
-    // Asked for, and taken by a thread, before the draw that needs them.
-    r.pipeline(key);
-    r.specialized(&s, key, MODE_DRAW);
-    let asked = std::time::Instant::now();
-    while r.tev.queued().0 > 0 {
-        assert!(asked.elapsed() < slow, "no thread took the job");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    // Asked for, and taken by a thread, before the draw that needs it. The draw asks for its
+    // uber pipeline, held too if a thread takes it.
+    let id = r.specialized(&s, key, MODE_DRAW);
+    wait_until("no thread took the job", || r.tev.holds(key, id));
     let start = std::time::Instant::now();
     let drawn = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Async);
     let took = start.elapsed();
     assert!(
-        took < slow / 2,
+        r.tev.holds(key, id),
         "the draw waited {took:?} for a thread's make"
     );
+    // What it does wait is bounded whatever the hold.
+    const {
+        assert!(tev::THREAD_PATIENCE.as_millis() <= 250);
+    }
     assert!(
         r.tev.uber(key).is_none(),
         "the uber pipeline made meanwhile"
@@ -1073,6 +1084,7 @@ fn a_draw_never_waits_long_for_a_thread_s_make() {
         drawn == expected,
         "drawn otherwise than the uber shader draws it"
     );
+    Some(took)
 }
 
 /// A simple state for drawing random meshes: no texture, the rasterized color and alpha written
@@ -1102,18 +1114,22 @@ fn plain_mesh_state(rng: &mut crate::mesh_tests::Rng) -> State {
 /// and a list's built on a transform thread); the frame
 /// draws as the exact renderer's does, with the pipelines a frame with the transforms asks for
 /// (those the lists hold: asking for others, a cold first run made them at their draws). Here
-/// the transforms are held back up to 6 s (a stand-in). The first frame settled after they're
-/// made takes them.
+/// the transforms are held back (a stand-in): the frame ends with them still held, so it can't
+/// have waited for them, however long it took on a loaded machine. The first frame settled after
+/// they're made takes them.
 #[test]
 fn a_frame_never_waits_for_the_transforms() {
-    let Some(mut r) = threads_renderer() else {
+    if frame_beside_held_transforms().is_none() {
         eprintln!("skipped: no hardware GPU adapter");
-        return;
-    };
+    }
+}
+
+/// [`a_frame_never_waits_for_the_transforms`]'s check: how long the frame took.
+fn frame_beside_held_transforms() -> Option<std::time::Duration> {
+    let mut r = threads_renderer()?;
     let mut exact = Renderer::with_device(r.device.clone(), r.queue().clone());
     // A fast renderer with its transforms made.
     let mut made = Renderer::with_device(r.device.clone(), r.queue().clone());
-    let slow = std::time::Duration::from_secs(6);
     for x in [&mut r, &mut exact, &mut made] {
         x.tev.mode = TevMode::Off;
     }
@@ -1123,11 +1139,10 @@ fn a_frame_never_waits_for_the_transforms() {
         x.material_records = true;
     }
     made.gpu_meshes();
-    let release = r.hold_transforms(slow);
+    let release = r.hold_transforms(HELD_AT_MOST);
     r.make_ahead();
     let mut rng = crate::mesh_tests::Rng(0x3C6E_F372_FE94_F82B);
     let mem = crate::mesh_tests::Flat((0..8192).map(|_| rng.next() as u8).collect());
-    let start = std::time::Instant::now();
     // The time the held renderer's own draws took.
     let mut took = std::time::Duration::ZERO;
     for x in [&mut r, &mut exact] {
@@ -1177,12 +1192,8 @@ fn a_frame_never_waits_for_the_transforms() {
     made.flush();
     assert!(drawn > 10, "only {drawn} meshes");
     assert!(
-        took < slow / 2,
-        "the frame waited {took:?} for the transforms"
-    );
-    assert!(
         r.gpu_meshes.is_none() && r.making.0.is_some(),
-        "the transforms taken"
+        "the transforms taken: the frame waited {took:?} for them"
     );
     let (got, want) = (r.read_efb(), exact.read_efb());
     assert!(
@@ -1199,12 +1210,12 @@ fn a_frame_never_waits_for_the_transforms() {
         keys(&made),
         "the pipelines asked for aren't a frame with the transforms'"
     );
-    // Once made, the next frame takes them.
-    drop(release);
-    while !r.made_ahead() {
-        assert!(start.elapsed() < slow * 10, "the transforms never made");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    // Held throughout: letting them go reaches the thread. Once made, the next frame takes them.
+    assert!(
+        release.send(()).is_ok(),
+        "the frame waited {took:?} for the transforms"
+    );
+    wait_until("the transforms never made", || r.made_ahead());
     let m = loop {
         let s = plain_mesh_state(&mut rng);
         let list = crate::mesh_tests::list(&mut rng, &s.cp);
@@ -1223,4 +1234,28 @@ fn a_frame_never_waits_for_the_transforms() {
         r.gpu_meshes.is_some() && r.making.0.is_none(),
         "the next frame didn't take them"
     );
+    Some(took)
+}
+
+/// How long the draw and the frame beside held makes take themselves, the quickest of three:
+/// under 3 s (a fraction of a second on a quiet machine). Only a quiet machine can say, so it's
+/// run by hand (docs/oracle.md, "Tests that pass under load").
+#[test]
+#[ignore]
+fn a_draw_and_a_frame_beside_held_makes_are_quick() {
+    for (what, took) in [
+        ("draw", draw_beside_a_held_make as fn() -> Option<_>),
+        ("frame", frame_beside_held_transforms),
+    ] {
+        let best = (0..3).filter_map(|_| took()).min();
+        let Some(best) = best else {
+            eprintln!("skipped: no hardware GPU adapter");
+            return;
+        };
+        eprintln!("the {what} took {best:?}");
+        assert!(
+            best < std::time::Duration::from_secs(3),
+            "the {what} took {best:?}"
+        );
+    }
 }

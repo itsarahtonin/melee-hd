@@ -336,8 +336,10 @@ fn the_built_in_crt_royale_draws_a_crt() {
         &filters,
         None,
     );
+    // Since when first: still loading after, it was loading then (it may load in between).
+    let since = post.preset_loading_since();
     if post.preset_state() == State::Loading {
-        assert!(post.preset_loading_since().is_some(), "loading, since when");
+        assert!(since.is_some(), "loading, since when");
     }
     let out = screened(
         &mut post,
