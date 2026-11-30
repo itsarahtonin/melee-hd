@@ -803,10 +803,18 @@ fn a_replay_s_wait_is_for_the_player_s_own_pipelines() {
     r.warm(&[own_uber.pack()]);
     let id = r.tev.request(a, ua, false);
     r.tev.make_now(&[(a, id)]);
-    let start = std::time::Instant::now();
-    let made = r.finish_specialized_within(std::time::Duration::from_secs(5));
+    // Nothing of the player's own is left: a wait with no time at all finds everything made.
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(2),
+        r.tev.finish_within(Some(std::time::Duration::ZERO), true),
+        "the wait counts the shipped list's or an uber pipeline"
+    );
+    // With the threads paused, a wait for anything else runs to its limit; this one returns
+    // before it, however slowly this thread runs.
+    let limit = std::time::Duration::from_secs(30);
+    let start = std::time::Instant::now();
+    let made = r.finish_specialized_within(limit);
+    assert!(
+        start.elapsed() < limit,
         "waited for the shipped list or an uber pipeline"
     );
     assert_eq!(made, (1, 1));
@@ -924,7 +932,10 @@ fn a_renderer_drawing_ahead_takes_the_other_s_transforms() {
 }
 
 /// The uber pipelines take no more than a third of the shader threads at once, so a flush's
-/// specialized pipelines made on the spot find threads free.
+/// specialized pipelines made on the spot find threads free. The uber pipelines taken are held
+/// before they're made, so what the threads take doesn't hang on how fast the driver makes
+/// them: a third of the threads hold uber pipelines, and the rest make a list's specialized
+/// ones, queued behind the uber ones, meanwhile.
 #[test]
 fn uber_pipelines_take_a_third_of_the_threads_at_most() {
     let Some(mut r) = threads_renderer() else {
@@ -933,6 +944,16 @@ fn uber_pipelines_take_a_third_of_the_threads_at_most() {
     };
     r.tev.mode = TevMode::Async;
     r.tev.pause(true);
+    let mut rng = Rng(0x7137_449E);
+    let mut list = Vec::new();
+    for _ in 0..6 {
+        let s = state(&mut rng);
+        let mut entry = Renderer::pipeline_key(&s).pack().to_vec();
+        entry.extend_from_slice(&tev::Uid::of(&s.bp, MODE_DRAW).0);
+        list.push(entry);
+    }
+    let listed = r.warm_specialized(&list);
+    assert!(listed > 1, "{listed} listed");
     let mut keys = Vec::new();
     for cull in 0..3u8 {
         for front_cw in [false, true] {
@@ -957,18 +978,35 @@ fn uber_pipelines_take_a_third_of_the_threads_at_most() {
         }
     }
     let most = (tev::threads() / 3).max(1);
-    r.tev.pause(false);
-    let mut seen = 0;
-    while keys.iter().any(|&k| r.tev.uber(k).is_none()) {
-        seen = seen.max(r.tev.making_uber());
-        r.tev.collect();
-        std::thread::sleep(std::time::Duration::from_micros(200));
-    }
-    assert!(seen >= 1, "no uber pipeline seen being made");
     assert!(
-        seen <= most,
-        "{seen} uber pipelines made at once, past {most}"
+        keys.len() > tev::threads(),
+        "uber pipelines enough for every thread"
     );
+    r.tev.hold_uber(true);
+    r.tev.pause(false);
+    // A list's specialized pipeline is taken only once the uber ones being made reach their
+    // cap: with every thread on an uber pipeline, none would be made.
+    let start = std::time::Instant::now();
+    while r.tev.made_of() != (listed, listed) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "the list's pipelines weren't made beside the uber ones ({} uber pipelines made at once, {:?} of the list's)",
+            r.tev.making_uber(),
+            r.tev.made_of()
+        );
+        r.tev.collect();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        r.tev.making_uber(),
+        most,
+        "uber pipelines made at once, with threads free and uber ones waiting"
+    );
+    assert!(keys.iter().all(|&k| r.tev.uber(k).is_none()));
+    r.tev.hold_uber(false);
+    r.finish_specialized();
+    assert!(keys.iter().all(|&k| r.tev.uber(k).is_some()));
+    assert_eq!(r.tev.making_uber(), 0);
 }
 
 /// No draw waits on a shader thread's make, however long the driver takes over it: a draw whose

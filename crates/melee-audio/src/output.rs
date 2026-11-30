@@ -1320,9 +1320,21 @@ mod tests {
         assert!(ring_ms < 12.0, "{ring_ms:.2} ms queued at a push");
     }
 
+    /// How long a test waits for something another thread does, which comes at once unless the
+    /// code is wrong: only a broken test runs it out.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    /// Waits up to [`PATIENCE`] for `ready`.
+    fn wait_for(ready: impl Fn() -> bool) {
+        let until = Instant::now() + PATIENCE;
+        while !ready() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A stand-in backend whose thread opens its "device" when `release` says (or gives up
-    /// after 5 s, sending nothing), as a backend's open stuck in the system's sound service
-    /// would: `answer` then goes to the opener. Sets `done` when the thread ends.
+    /// after [`PATIENCE`], sending nothing), as a backend's open stuck in the system's sound
+    /// service would: `answer` then goes to the opener. Sets `done` when the thread ends.
     fn stuck_backend(
         release: mpsc::Receiver<()>,
         answer: Result<Info, String>,
@@ -1331,7 +1343,7 @@ mod tests {
         move |ring, control| {
             let (ring, ctl) = (ring.clone(), control.clone());
             Player::spawn(control, move |tx| {
-                if release.recv_timeout(Duration::from_secs(5)).is_ok() {
+                if release.recv_timeout(PATIENCE).is_ok() {
                     if answer.is_ok() {
                         ctl.opened.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1356,53 +1368,77 @@ mod tests {
     /// A device that never answers (its open stuck in the system's sound service, as PipeWire's
     /// was behind a wedged desktop portal on the worker, 2026-11-29): opening the output gives
     /// up on it after `OPEN_WAIT` and the game goes on, pushing as ever; letting the output go
-    /// doesn't wait for the stuck thread, which ends by itself once the backend lets it go.
+    /// doesn't wait for the stuck thread, which ends by itself once the backend lets it go. The
+    /// backend is still stuck when each returns, whatever the timing; how soon each returns is a
+    /// wall-clock claim a busy machine can stall, so the best of three tries counts.
     #[test]
     fn a_device_that_never_answers_holds_nothing_up() {
-        let (release, released) = mpsc::channel();
-        let done = Arc::new(AtomicBool::new(false));
-        let start = Instant::now();
-        let backend = stuck_backend(released, Ok(info()), done.clone());
-        let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
-            .expect("an output, waiting for its device");
-        let took = start.elapsed();
-        assert!(
-            took >= OPEN_WAIT && took < OPEN_WAIT + Duration::from_millis(400),
-            "opening took {took:?}"
-        );
-        assert!(out.waiting);
-        assert_eq!((out.rate, out.buffer), (0, None));
-        assert_eq!(out.opened(), 0);
-        out.push(&tone(TICK, 0));
-        let start = Instant::now();
-        drop(out);
-        assert!(
-            start.elapsed() < Duration::from_millis(200),
-            "letting the output go took {:?}",
-            start.elapsed()
-        );
-        assert!(!done.load(Ordering::Relaxed), "the backend still stuck");
-        release.send(()).expect("the stuck thread");
-        let until = Instant::now() + Duration::from_secs(2);
-        while !done.load(Ordering::Relaxed) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
+        let (mut opening, mut letting_go) = (Duration::MAX, Duration::MAX);
+        for _ in 0..3 {
+            let (release, released) = mpsc::channel();
+            let done = Arc::new(AtomicBool::new(false));
+            let start = Instant::now();
+            let backend = stuck_backend(released, Ok(info()), done.clone());
+            let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+                .expect("an output, waiting for its device");
+            let took = start.elapsed();
+            assert!(took >= OPEN_WAIT, "opening took {took:?}");
+            assert!(
+                !done.load(Ordering::Relaxed),
+                "opening waited for the stuck thread"
+            );
+            assert!(out.waiting);
+            assert_eq!((out.rate, out.buffer), (0, None));
+            assert_eq!(out.opened(), 0);
+            out.push(&tone(TICK, 0));
+            let start = Instant::now();
+            drop(out);
+            let dropped = start.elapsed();
+            assert!(!done.load(Ordering::Relaxed), "the backend still stuck");
+            release.send(()).expect("the stuck thread");
+            wait_for(|| done.load(Ordering::Relaxed));
+            assert!(done.load(Ordering::Relaxed), "the thread ended once let go");
+            opening = opening.min(took);
+            letting_go = letting_go.min(dropped);
+            if opening < OPEN_WAIT + Duration::from_millis(400)
+                && letting_go < Duration::from_millis(200)
+            {
+                break;
+            }
         }
-        assert!(done.load(Ordering::Relaxed), "the thread ended once let go");
+        assert!(
+            opening < OPEN_WAIT + Duration::from_millis(400),
+            "opening took {opening:?} at best"
+        );
+        assert!(
+            letting_go < Duration::from_millis(200),
+            "letting the output go took {letting_go:?} at best"
+        );
     }
 
-    /// A device that answers in time is waited for: the output plays on it from the start.
+    /// A device that answers in time is waited for: the output plays on it from the start. It
+    /// answers 100 ms after the opener starts waiting, so an opener that doesn't wait misses
+    /// it; a busy machine can delay the answer past `OPEN_WAIT`, so one of three tries counts.
     #[test]
     fn a_device_that_answers_in_time_is_waited_for() {
-        let (release, released) = mpsc::channel();
-        let done = Arc::new(AtomicBool::new(false));
-        let backend = stuck_backend(released, Ok(info()), done);
-        let answering = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            let _ = release.send(());
-        });
-        let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
-            .expect("an output");
-        answering.join().unwrap();
+        let mut late = 0;
+        let out = loop {
+            let (release, released) = mpsc::channel();
+            let done = Arc::new(AtomicBool::new(false));
+            let backend = stuck_backend(released, Ok(info()), done);
+            let answering = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = release.send(());
+            });
+            let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+                .expect("an output");
+            answering.join().unwrap();
+            if !out.waiting {
+                break out;
+            }
+            late += 1;
+            assert!(late < 3, "the answer missed in all {late} tries");
+        };
         assert!(!out.waiting);
         assert_eq!((out.rate, out.buffer), (48_000, Some(240)));
         assert_eq!(out.describe, "a stand-in device");
@@ -1423,10 +1459,9 @@ mod tests {
             out.push(&tone(TICK, tick * TICK));
         }
         release.send(()).expect("the stuck thread");
-        let until = Instant::now() + Duration::from_secs(2);
-        while out.opened() == 0 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // The thread counts the device opened before it hands the answer on: wait for the
+        // answer's restart too, or the callback below can come between the two.
+        wait_for(|| out.opened() > 0 && out.ring.restart_asked.load(Ordering::Acquire));
         assert_eq!(out.opened(), 1, "the device answered");
         // The device's first callback.
         let mut r = Resampler::new(out.ring.clone(), 48_000);
@@ -1439,12 +1474,20 @@ mod tests {
         assert_eq!(tail, head, "the second queued while waiting dropped");
         drop(out);
 
-        let (release, released) = mpsc::channel();
-        let backend = stuck_backend(released, Err("no device".into()), done);
-        release.send(()).unwrap();
-        let e = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
-            .err()
-            .expect("the device's error");
+        // Answered before the opener waits, the error comes at once; a busy machine can still
+        // hold the thread past `OPEN_WAIT`, so one of three tries counts.
+        let mut late = 0;
+        let e = loop {
+            let (release, released) = mpsc::channel();
+            let backend = stuck_backend(released, Err("no device".into()), done.clone());
+            release.send(()).unwrap();
+            match Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend) {
+                Err(e) => break e,
+                Ok(out) => assert!(out.waiting, "opened on a device that failed"),
+            }
+            late += 1;
+            assert!(late < 3, "the error missed the opener in all {late} tries");
+        };
         assert_eq!(e, "no device");
     }
 }

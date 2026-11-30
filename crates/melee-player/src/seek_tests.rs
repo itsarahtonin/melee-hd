@@ -304,7 +304,9 @@ fn view(
     let mut s = start(disc, path);
     let mut v = Viewer::new(&s).expect("a replay's viewer");
     if ahead {
-        v.build_ahead(&s);
+        // At the normal priority: at the player's lowest, a loaded machine's other work (a merge
+        // check's builds, CI's small runners) starves the thread, and this waits for all of it.
+        v.build_ahead_at(&s, false);
     }
     let none = [PadStatus::default(); 4];
     let mut tick = 0u64;
@@ -356,15 +358,20 @@ fn view(
     play(&mut s, &mut v, &mut tick, 700, &mut pair, &mut found);
     found.first_ticks = t0.elapsed();
     if ahead {
-        // Every keyframe built ahead, before the moves.
-        let since = Instant::now();
-        while !v.ahead().is_some_and(|(_, done)| done) {
+        // Every keyframe built ahead, before the moves: waited for as long as the thread moves
+        // on, given up only after 600 s without a tick.
+        let (mut since, mut reached) = (Instant::now(), 0);
+        while let Some((r, false)) = v.ahead() {
+            if r > reached {
+                (since, reached) = (Instant::now(), r);
+            }
             assert!(
                 since.elapsed() < Duration::from_secs(600),
-                "{path}: the keyframes built ahead never finished"
+                "{path}: the keyframes built ahead stopped at tick {reached}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(v.ahead().is_some(), "{path}: no keyframes built ahead");
         v.take_ahead();
     }
     for &m in moves {

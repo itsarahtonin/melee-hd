@@ -1549,9 +1549,12 @@ mod tests {
         let state = draw_preset(&gpu, &blit, &frame, &view, (w, h), &invert);
         assert_eq!(state, State::Ready);
         assert_eq!(blit.notice(Instant::now()), None, "a preset that works");
+        // Looked at as of before the present found it failed: the notice's first moment, however
+        // slowly this thread gets there.
+        let before = Instant::now();
         let state = draw_preset(&gpu, &blit, &frame, &view, (w, h), &broken);
         assert!(matches!(state, State::Failed(_)), "{state:?}");
-        let line = blit.notice(Instant::now()).expect("the notice");
+        let line = blit.notice(before).expect("the notice");
         assert!(
             line.starts_with("The preset broken.slangp couldn't be loaded: ") && line.len() > 45,
             "{line}"

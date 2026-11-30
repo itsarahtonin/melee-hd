@@ -394,13 +394,20 @@ impl Done {
 mod tests {
     use super::*;
 
-    /// The frames' side sees the tick's end, and both sides' results come back.
+    /// The frames' side sees the tick's end, and both sides' results come back. The tick runs
+    /// until the frames' side lets it end, so the checks before then hold however late either
+    /// thread is scheduled.
     #[test]
     fn a_tick_beside_the_frames_hands_both_back() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let ticker = Ticker::default();
+        let (end, ending) = std::sync::mpsc::channel::<()>();
+        let ended = &AtomicBool::new(false);
         let (tick, frames) = ticker.beside(
-            || {
-                std::thread::sleep(Duration::from_millis(20));
+            move || {
+                // Never waits forever: a frames' side that failed doesn't let it end.
+                let _ = ending.recv_timeout(Duration::from_secs(60));
+                ended.store(true, Ordering::Relaxed);
                 std::thread::current().name().map(str::to_owned)
             },
             |done| {
@@ -408,8 +415,14 @@ mod tests {
                 let early = Instant::now() + Duration::from_millis(2);
                 assert!(!done.wait_until(early), "a deadline before the tick's end");
                 assert!(Instant::now() >= early, "woke before the deadline");
+                assert!(!done.is_done(), "done before the tick ended");
+                end.send(()).expect("the tick");
                 done.wait();
                 assert!(done.is_done());
+                assert!(
+                    ended.load(Ordering::Relaxed),
+                    "the wait ended before the tick"
+                );
                 assert!(
                     done.wait_until(Instant::now() + Duration::from_secs(1)),
                     "the tick ended"

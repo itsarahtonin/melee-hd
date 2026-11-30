@@ -295,12 +295,18 @@ mod tests {
         assert!(!w.view(later).unwrap().cancelable);
         assert_eq!(w.join(), "stopped");
 
-        let w = Wait::start("Booting", false, |p| {
-            std::thread::sleep(Duration::from_millis(20));
+        // The job reads whether it was asked to stop only after the cancel below, and the meter
+        // is looked at before the wait started, so neither check hangs on the threads' timing.
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        let before = Instant::now();
+        let w = Wait::start("Booting", false, move |p| {
+            let _ = going.recv_timeout(Duration::from_secs(60));
             p.cancelled()
         });
-        assert_eq!(w.view(Instant::now()), None);
+        assert_eq!(w.view(before), None);
+        assert_eq!(w.view(before + SHOW_AFTER - Duration::from_millis(1)), None);
         w.cancel();
+        go.send(()).expect("the job");
         assert!(!w.join(), "a job that can't stop was asked to");
     }
 
@@ -311,7 +317,8 @@ mod tests {
         let ended = Arc::new(AtomicBool::new(false));
         let e = ended.clone();
         let w = Wait::start("Restoring", true, move |p| {
-            let until = Instant::now() + Duration::from_secs(2);
+            // Never waits forever: only a wait that's never let go runs this out.
+            let until = Instant::now() + Duration::from_secs(60);
             while !p.cancelled() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(1));
             }
