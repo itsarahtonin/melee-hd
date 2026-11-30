@@ -153,7 +153,7 @@ texts! {
     /// The built-in crt-royale (proposed 2026-11-29 for Sarah's sign-off), and its help line,
     /// shown while it's chosen: its cost from the worker's 4K bench.
     ScreenFilterRoyale = "CRT (royale)";
-    ScreenFilterRoyaleHelp = "Heavier than CRT: about 2.5 ms a frame at 4K; may drop frames at high refresh rates.";
+    ScreenFilterRoyaleHelp = "Heavier than CRT: about 2.5 ms a frame at 4K on a GTX 1080 Ti; may drop frames at high refresh rates.";
     ScreenFilterPreset = "Preset folder\u{2026}";
     /// The Screen filter's words (task 18's, proposed for Sarah's sign-off): its help line, which
     /// says it's apart from Added delay, the preset's rows and what the present found of the preset.
@@ -274,7 +274,7 @@ texts! {
     ReplaysFolderHint = "replays in the settings folder";
     /// The replays' compression's box and its line (milestone 7's task 14, proposed 2026-11-27).
     CompressReplays = "Compress replays (.slpz)";
-    CompressHelp = "Saves each replay about ten times smaller. Slippi's own tools may need it uncompressed first.";
+    CompressHelp = "Saves each replay compressed (.slpz). Slippi Launcher and Slippi Dolphin open only .slp files.";
     RecordSessions = "Record sessions";
     RecordSessionsHelp = "Keeps a recording of each session from power-on, to report a bug.";
 
@@ -352,9 +352,9 @@ texts! {
     SocdNeutral = "Neutral";
     SocdLeftDown = "Left and down win";
     SocdRightUp = "Right and up win";
-    /// The adapter's polling rate, and under it while it's at the stock rate.
+    /// The adapter's polling rate, and under it, below `controllers::OVERCLOCKED`, what the stock rate is.
     AdapterRate = "Adapter: {n} reports a second";
-    StockRate = "That's the adapter's stock rate (125 a second). Overclocking it lowers input latency by a few milliseconds.";
+    StockRate = "The adapter's stock rate is 125 a second. Overclocking it lowers input latency.";
     /// The devices melee-hd names itself (a gamepad's name is its own).
     Keyboard = "Keyboard";
     AdapterPort = "GameCube adapter, port {n}";
@@ -642,7 +642,7 @@ texts! {
     MeleeStopped = "Melee stopped.";
     MeleeStoppedWhy = "Melee stopped: {why}";
     /// The GPU device lost (a driver reset): melee-hd closes (`App::gpu_lost`).
-    GpuLost = "The graphics device was lost (the graphics driver reset), so melee-hd has to close. Start it again to play on.";
+    GpuLost = "The graphics device was lost, so melee-hd has to close. Start it again to play on.";
     /// Restart Melee…'s question and its button.
     RestartQuestion = "Restart Melee from power-on? Anything the game hasn't saved is lost.";
     Restart = "Restart";

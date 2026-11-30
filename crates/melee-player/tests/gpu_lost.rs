@@ -86,9 +86,7 @@ fn a_lost_device_stops_the_player_without_a_panic_or_a_hang() {
     );
     assert!(!said.contains("panicked"), "a thread panicked\n{said}");
     assert!(
-        said.contains(
-            "The graphics device was lost (the graphics driver reset), so melee-hd has to close."
-        ),
+        said.contains("The graphics device was lost, so melee-hd has to close."),
         "the player didn't say the device was lost\n{said}"
     );
     assert!(!status.success(), "the player succeeded\n{said}");

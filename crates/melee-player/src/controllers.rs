@@ -18,7 +18,7 @@
 //!
 //! The adapter's polling rate (task 21): while the adapter reports, the Devices section opens
 //! with its reports a second over the last second (`melee_input::Adapter::rate`) and, below
-//! [`OVERCLOCKED`], a line that it's at its stock rate.
+//! [`OVERCLOCKED`], a line with what the stock rate is.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
