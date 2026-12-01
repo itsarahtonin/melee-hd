@@ -488,7 +488,7 @@ fn build(
     let mut mismatches = 0;
     let stderr = child.stderr.take().expect("piped");
     for line in std::io::BufReader::new(stderr).lines() {
-        let line = line.map_err(|e| format!("{cargo}: {e}"))?;
+        let line = pgo::plain(&line.map_err(|e| format!("{cargo}: {e}"))?);
         if pgo::is_mismatch(&line) {
             mismatches += 1;
         }
