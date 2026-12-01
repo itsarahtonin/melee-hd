@@ -223,6 +223,21 @@ pub fn files(target: &str) -> (String, String) {
     )
 }
 
+/// A line of cargo's output without its terminal colors (`ESC [ ... m`), which it writes when
+/// `CARGO_TERM_COLOR` is `always`, as the release workflow sets it.
+pub fn plain(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("\u{1b}[") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 2..];
+        rest = rest
+            .find(|c: char| c.is_ascii_alphabetic())
+            .map_or("", |end| &rest[end + 1..]);
+    }
+    out + rest
+}
+
 /// Whether a line of the build's output is LLVM's warning that a function's code differs from
 /// the profile's (rustc 1.98: "function control flow change detected (hash mismatch)"): its
 /// counts are dropped, so that function isn't profile-guided.
@@ -385,6 +400,24 @@ mod tests {
         let log = "       Fresh cfg-if v1.0.4\n     Running `/rustc --crate-name melee_hd --edition=2024 crates/melee-player/src/lib.rs --crate-type lib -C metadata=1111aaaa -C extra-filename=-x`\n     Running `/rustc --crate-name melee_hd --edition=2024 crates/melee-player/src/main.rs --error-format=json --crate-type bin --emit=link -C opt-level=3 -C metadata=9f3a0c21bd7e44e1 -C extra-filename=-0e6f`\n";
         assert_eq!(player_metadata(log).as_deref(), Some("9f3a0c21bd7e44e1"));
         assert_eq!(player_metadata("   Fresh melee-hd v0.1.0\n"), None);
+    }
+
+    #[test]
+    fn reads_colored_output() {
+        // As the release workflow's cargo wrote it (CARGO_TERM_COLOR=always), 2026-12-01.
+        let colored = "\u{1b}[1m\u{1b}[92m     Running\u{1b}[0m `/rustc --crate-name melee_hd --edition=2024 crates/melee-player/src/main.rs --crate-type bin --emit=dep-info,link -C opt-level=3 -C metadata=d4bccd0764d34981 -C extra-filename=-b3a6`";
+        assert_eq!(player_metadata(colored), None, "the parser alone");
+        let line = plain(colored);
+        assert!(line.trim_start().starts_with("Running `"), "{line}");
+        assert_eq!(player_metadata(&line).as_deref(), Some("d4bccd0764d34981"));
+        assert!(is_mismatch(&plain(
+            "\u{1b}[33mwarning\u{1b}[0m: function control flow change detected (hash \u{1b}[1mmismatch\u{1b}[0m) x"
+        )));
+        assert_eq!(
+            plain("   Compiling melee-sim v0.2.0"),
+            "   Compiling melee-sim v0.2.0"
+        );
+        assert_eq!(plain("\u{1b}["), "");
     }
 
     #[test]
