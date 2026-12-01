@@ -19,8 +19,9 @@
 //! `--shortcut-dir`.
 //!
 //! The build remaps the home folder, the repository and the target folder in the source paths
-//! rustc embeds (`--remap-path-prefix`, added to the rustflags in effect), so the copy carries no
-//! user name or local path.
+//! rustc embeds (`--remap-path-prefix`, added to the rustflags in effect), and builds the C++
+//! dependencies without asserts, whose messages hold their source paths, so the copy carries no
+//! user name or local path. It reads the copy's bytes for them, and on Windows fails if there is one.
 //!
 //! On macOS, `--app` makes the app bundle, `melee-hd.app` ([`app`]), around the build instead of
 //! copying the bare executable, and `--universal` builds it for both Apple Silicon and Intel and
@@ -346,6 +347,72 @@ fn encoded_rustflags(extra: &[String]) -> String {
     flags.join("\x1f")
 }
 
+/// The C++ flags in effect (CXXFLAGS) with the asserts off. `assert` writes the source path it's
+/// in into the program (glslang's headers do, in the RetroArch presets' compiler), which
+/// `--remap-path-prefix` doesn't reach.
+fn cxxflags() -> String {
+    let mut flags = std::env::var("CXXFLAGS").unwrap_or_default();
+    if !flags.is_empty() {
+        flags.push(' ');
+    }
+    flags + "-DNDEBUG"
+}
+
+/// The folders whose names the program must not hold: the home folder, the repository and the
+/// target folder.
+fn local_folders(target: &Path) -> Vec<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    home.into_iter()
+        .chain([root().to_owned(), target.to_owned()])
+        .collect()
+}
+
+/// The first of `folders` a program's bytes name, if any: as ASCII or UTF-16 (Windows' wide
+/// strings), with either slash, whatever the case. Names too short to be a folder of their own
+/// (`/root`) are left out.
+fn names_folder<'a>(exe: &[u8], folders: &'a [PathBuf]) -> Option<&'a Path> {
+    let bytes = exe.to_ascii_lowercase();
+    let holds = |pattern: &[u8]| {
+        bytes
+            .windows(pattern.len())
+            .any(|w| w[0] == pattern[0] && w == pattern)
+    };
+    folders.iter().map(PathBuf::as_path).find(|folder| {
+        let name = folder.display().to_string().to_ascii_lowercase();
+        if name.len() < 6 {
+            return false;
+        }
+        [name.replace('/', "\\"), name.replace('\\', "/")]
+            .iter()
+            .any(|n| {
+                let wide: Vec<u8> = n.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                holds(n.as_bytes()) || holds(&wide)
+            })
+    })
+}
+
+/// Fails (on Windows) or warns (elsewhere, where a build's machine may be anyone's) if `exe` names a
+/// folder of this machine.
+fn check_paths(exe: &Path, target: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let folders = local_folders(target);
+    let Some(found) = names_folder(&bytes, &folders) else {
+        return Ok(());
+    };
+    let why = format!(
+        "{} names {}: a path of this machine's is in the program",
+        exe.display(),
+        found.display()
+    );
+    if cfg!(windows) {
+        return Err(why);
+    }
+    eprintln!("warning: {why}");
+    Ok(())
+}
+
 /// A PGO build's place: its target folder, its `--target` and its profile flag.
 struct Pgo<'a> {
     dir: &'a Path,
@@ -399,6 +466,7 @@ fn build(
         .env("MELEE_HD_CHANNEL", a.channel.name())
         .env("MELEE_HD_COMMIT", commit)
         .env("CARGO_ENCODED_RUSTFLAGS", encoded_rustflags(&flags))
+        .env("CXXFLAGS", cxxflags())
         .env_remove("RUSTFLAGS");
     if a.app {
         cmd.env("MACOSX_DEPLOYMENT_TARGET", app::MACOS_MIN);
@@ -467,14 +535,19 @@ fn run(a: &Args) -> Result<(), String> {
         }
         let joined = target.join("dist").join("melee-hd-universal");
         app::lipo(&parts, &joined)?;
-        return finish(a, &joined);
+        return finish(a, &joined, &target);
     }
     build(a, &commit, &target, None, None)?;
-    finish(a, &target.join("dist").join(format!("melee-hd{EXE}")))
+    finish(
+        a,
+        &target.join("dist").join(format!("melee-hd{EXE}")),
+        &target,
+    )
 }
 
 /// Copies the build to `--out`, with the shortcut if asked; or puts the app bundle there.
-fn finish(a: &Args, built: &Path) -> Result<(), String> {
+fn finish(a: &Args, built: &Path, target: &Path) -> Result<(), String> {
+    check_paths(built, target)?;
     if a.app {
         let bundle = app::bundle(built, &a.out, env!("CARGO_PKG_VERSION"))?;
         app::seal(&bundle)?;
@@ -592,7 +665,7 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
         return Err(why);
     }
     println!("profile-guided by {}", profile.display());
-    finish(a, &exe_in(&use_dir))
+    finish(a, &exe_in(&use_dir), target)
 }
 
 fn main() -> ExitCode {
@@ -655,6 +728,30 @@ mod tests {
         assert_eq!(flags.last().unwrap(), "--remap-path-prefix=T=/target");
         let repo = format!("--remap-path-prefix={}=/melee-hd", root().display());
         assert!(flags.contains(&repo));
+    }
+
+    #[test]
+    fn finds_a_folder_in_the_programs_bytes() {
+        let folders = [PathBuf::from("D:\\homes\\player"), PathBuf::from("/x")];
+        let wide = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let mut exe = b"..C:/melee-hd/src.rs..".to_vec();
+        exe.extend(wide("/x"));
+        assert_eq!(names_folder(&exe, &folders), None);
+        for named in [
+            b"..d:\\Homes\\Player\\.cargo".to_vec(),
+            b"..D:/homes/player/.cargo".to_vec(),
+            wide("D:\\homes\\player\\.cargo\\glslang"),
+            wide("D:/homes/player"),
+        ] {
+            let mut e = exe.clone();
+            e.extend(&named);
+            assert_eq!(names_folder(&e, &folders), Some(folders[0].as_path()));
+        }
+    }
+
+    #[test]
+    fn the_asserts_are_off() {
+        assert!(cxxflags().ends_with("-DNDEBUG"));
     }
 
     #[test]
