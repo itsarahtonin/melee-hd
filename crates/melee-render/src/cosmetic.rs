@@ -122,12 +122,13 @@ pub struct PassCamera {
     pub unshake: Option<Unshake>,
 }
 
-/// The game camera of the last two display passes the frame builder drew, for the players'
+/// The game camera of the last three display passes the frame builder drew, for the players'
 /// tags, which the tick after a pass placed through it. A frame draws its own pass's camera
-/// before or after the tags, so the pass before's must stay beside it.
+/// before or after the tags, so the passes before stay beside it (three cover Interpolate's A,
+/// whose tags were placed through pass N-2, as well as B's pass N-1 and Extrapolate's pass N).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassCameras {
-    kept: [Option<PassCamera>; 2],
+    kept: [Option<PassCamera>; 3],
 }
 
 impl PassCameras {
@@ -145,11 +146,21 @@ impl PassCameras {
             view: *view,
             unshake,
         });
-        if self.kept[1].is_some_and(|k| k.pass == pass) {
-            self.kept[1] = kept;
+        if self.kept[2].is_some_and(|k| k.pass == pass) {
+            self.kept[2] = kept;
         } else {
-            self.kept = [self.kept[1], kept];
+            self.kept = [self.kept[1], self.kept[2], kept];
         }
+    }
+
+    /// Whether any kept pass within two frames of `game`'s current pass had a shaking game
+    /// camera (covering Interpolate's pass N-2, B's pass N-1, and Extrapolate's pass N).
+    pub fn any_shaking(&self, game: &Game) -> bool {
+        let pass = game.scene.frames_drawn;
+        self.kept
+            .iter()
+            .flatten()
+            .any(|k| k.unshake.is_some() && pass.wrapping_sub(k.pass) <= 2)
     }
 
     /// The game camera as the display pass before `game`'s left it: what this tick's logic
@@ -430,13 +441,18 @@ mod tests {
         // Pass 8 drawn again (a frame between ticks): pass 7 still beside it.
         keep(&mut kept, &game, 8);
         let before = kept.before(&game).expect("pass 7");
-        assert_eq!((before.pass, before.view.near), (7, 7.0));
-        assert!(before.unshake.is_some());
+        assert_eq!(before.pass, 7);
+        assert!(kept.any_shaking(&game));
         game.scene.frames_drawn = 9;
         assert_eq!(kept.before(&game).map(|k| k.pass), Some(8));
-        // Pass 9 not drawn: pass 10's tags have no camera to undo.
+        assert!(kept.any_shaking(&game));
+        // Pass 9 not drawn: pass 10's tags have no camera to undo, and pass 8 is still within 2.
         game.scene.frames_drawn = 10;
         assert_eq!(kept.before(&game), None);
+        assert!(kept.any_shaking(&game));
+        // Three passes past the last shake: no longer shaking.
+        game.scene.frames_drawn = 11;
+        assert!(!kept.any_shaking(&game));
         // Another camera isn't kept.
         let hud = CObjId(
             game.objs
@@ -445,7 +461,7 @@ mod tests {
                 .alloc(melee_sim::hsd::cobj::CObj::default()),
         );
         kept.keep(&game, hud, &view_of(v), None);
-        game.scene.frames_drawn = 11;
+        game.scene.frames_drawn = 12;
         assert_eq!(kept.before(&game), None);
     }
 

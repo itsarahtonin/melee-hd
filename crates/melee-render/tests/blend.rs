@@ -1,7 +1,7 @@
 //! Frames between two ticks (`melee_render::blend`) at their ends: at t = 1 the frame is the
 //! tick's own frame command for command, and at t = 0 every draw sits where the tick before
-//! drew it, but for what snaps to the later tick (the HUD, and point particles); midway the
-//! moving draws lie between and the HUD stays put.
+//! drew it, the in-match HUD included, but for what snaps to the later tick (screen wipes, point
+//! particles); midway the moving draws lie between.
 //!
 //! Extrapolate's pair (`melee_render::predict`), the tick and the next predicted, the same way:
 //! at t = 0 the frame is the tick's own, command for command, and at t = 1 every draw sits where
@@ -195,10 +195,10 @@ fn a_frame_at_t_1_is_the_tick_s_own() {
     assert_eq!(checked, TO - FROM);
 }
 
-/// At t = 0 each draw is where the tick before drew it, but for what snaps to the tick (the
-/// HUD's cameras, point particles) and what the tick before didn't draw (new particles, drawn
-/// where the tick has them through the tick before's camera); at t = 0.5 what snapped is still
-/// the tick's and the rest lies between.
+/// At t = 0 each draw is where the tick before drew it, the HUD included, but for what snaps to
+/// the tick (screen wipes, point particles) and what the tick before didn't draw (new particles,
+/// drawn where the tick has them through the tick before's camera); at t = 0.5 what snapped is
+/// still the tick's and the rest lies between.
 #[test]
 fn a_frame_at_t_0_draws_the_tick_before() {
     let Some(disc) = disc() else { return };
@@ -286,7 +286,7 @@ fn a_frame_at_t_0_draws_the_tick_before() {
                     }
                 }
             } else if d0[i] == b[i] {
-                // Snapped to the tick: the HUD, a point particle. So it stays at t = 0.5.
+                // Snapped to the tick (a wipe, a jump, a point particle): stays at t = 0.5.
                 assert_eq!(
                     d5[i], b[i],
                     "tick {n}: draw {i} snapped at t = 0, not at 0.5"
@@ -323,7 +323,12 @@ fn a_frame_at_t_0_draws_the_tick_before() {
             "tick {n}: few moved draws lie between"
         );
     }
-    assert!(snapped_moving > 0, "no draw that snaps to the tick moved");
+    // In continuous gameplay on Final Destination, the in-match HUD blends too rather than
+    // snapping to the tick.
+    assert_eq!(
+        snapped_moving, 0,
+        "{snapped_moving} moving draws snapped unexpectedly"
+    );
 }
 
 /// The replay, for the predictions' ticks.
@@ -363,10 +368,10 @@ fn a_predicted_frame_at_t_0_is_the_tick_s_own() {
     assert_eq!(checked, TO - FROM + 1);
 }
 
-/// Extrapolate at t = 1: each draw is where the next tick draws it, but for what snaps to the
-/// tick (the HUD's cameras, point particles) and what the prediction didn't draw (drawn where
-/// the tick has it, through the predicted cameras); at t = 0.5 what snapped is still the tick's
-/// and the rest lies between.
+/// Extrapolate at t = 1: each draw is where the next tick draws it, the HUD included, but for
+/// what snaps to the tick (screen wipes, point particles) and what the prediction didn't draw
+/// (drawn where the tick has it, through the predicted cameras); at t = 0.5 what snapped is
+/// still the tick's and the rest lies between.
 #[test]
 fn a_predicted_frame_at_t_1_draws_the_next_tick() {
     let Some(disc) = disc() else { return };
@@ -454,7 +459,7 @@ fn a_predicted_frame_at_t_1_draws_the_next_tick() {
                     }
                 }
             } else if d1[i] == a[i] {
-                // Snapped to the tick: the HUD, a point particle. So it stays at t = 0.5.
+                // Snapped to the tick (a wipe, a jump, a point particle): stays at t = 0.5.
                 assert_eq!(
                     d5[i], a[i],
                     "tick {n}: draw {i} snapped at t = 1, not at 0.5"
@@ -490,5 +495,8 @@ fn a_predicted_frame_at_t_1_draws_the_next_tick() {
         );
         assert!(from_b * 10 >= a.len() * 9, "tick {n}: few draws predicted");
     }
-    assert!(snapped_moving > 0, "no draw that snaps to the tick moved");
+    assert_eq!(
+        snapped_moving, 0,
+        "{snapped_moving} moving draws snapped unexpectedly"
+    );
 }

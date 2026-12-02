@@ -7,13 +7,14 @@
 //! transforms blend, and only for what both passes drew: joints' world matrices (keyed by the
 //! joint's handle and the descriptor it was loaded from), cameras (by handle and the how-manyth
 //! time this frame the camera draws), instance joints' view matrices, particles' app-SRT views
-//! and particles' positions. Everything else is B's as it is: colors, textures and their
-//! matrices, materials, lights, the HUD and other 2D (drawn through cameras of their own that
-//! cover the screen, [`camera_blends`]), text, quads, afterimages, and what only one pass drew
-//! (spawned, freed or shown in one), which is drawn where B has it, seen through the blended
-//! camera. Discontinuities snap to B too: a joint or particle that moved more than [`JUMP`]
-//! in a tick, a joint whose handedness flipped, and a camera that cut ([`CUT_DISTANCE`],
-//! [`CUT_ANGLE`]) or changed its projection's kind.
+//! and particles' positions. Every camera blends except full-screen wipes and full-screen
+//! post-process copies ([`camera_blends`]: `bgflash` and clear-screen `Draw::Blur`), so gameplay,
+//! the in-match HUD, results screens, menus, trophies and single-player scenes all animate above
+//! 60 fps. Everything else is B's as it is: colors, materials, lights, quads, afterimages, point
+//! particles, and what only one pass drew (spawned, freed or shown in one), which is drawn where
+//! B has it, seen through the blended camera. Discontinuities snap to B too: a joint or particle
+//! that moved more than [`JUMP`] in a tick, a joint whose handedness flipped, and a camera that
+//! cut ([`CUT_DISTANCE`], [`CUT_ANGLE`]) or changed its projection's kind.
 //!
 //! **Blend method.** A joint's world matrix is decomposed as `Q U + T`: `Q` a rotation, `U`
 //! upper triangular (scale and shear, from Gram-Schmidt on its columns, the third column's sign
@@ -269,6 +270,11 @@ impl Capture {
         self.filled
     }
 
+    /// Whether any camera captured from A had screen shake ([`Unshake`]).
+    pub fn any_unshake(&self) -> bool {
+        self.cameras.iter().any(|(_, _, u)| u.is_some())
+    }
+
     fn joint(&mut self, objs: &Objects, j: JObjId) {
         let slot = j.0 as usize;
         if self.joints.len() <= slot {
@@ -455,13 +461,34 @@ impl Blend<'_> {
     }
 }
 
-/// Whether camera `c`'s draws blend: the game camera's, and those of the cameras that draw
-/// into part of the frame or a texture (shadows, Fountain of Dreams' reflection, Pokémon
-/// Stadium's screen, the magnifier's bubbles), not those of the other cameras that cover the
-/// screen: the HUD's and other 2D (damage, timer, text, the background flash), which draw
-/// through cameras of their own, some of them perspective.
-pub fn camera_blends(game: &Game, c: CObjId, v: &CameraView) -> bool {
-    v.viewport != [0.0, 640.0, 0.0, 480.0] || game_camera(game) == Some(c)
+/// Whether camera `c` (whose remaining draws start at `after`) draws something made to cover
+/// the whole 640 by 480 screen, which widescreen stretches to the picture's edges rather than
+/// widening and which blending leaves untouched: the background flash's (`lbbgflash.c`), whose
+/// color and wipes are 640 by 480 quads seen by a camera framing exactly that, and the
+/// single-player clear screen's blur (`lbspdisplay.c`), which draws back a 640 by 480 copy of
+/// the widened frame.
+pub fn fills_screen(game: &Game, c: CObjId, after: &[Draw]) -> bool {
+    if game.bgflash.data.camera.is_some_and(|g| {
+        !game.world.gobjs.is_free(g.0) && game.world.gobj(g).obj == Some(Obj::CObj(c))
+    }) {
+        return true;
+    }
+    for d in after {
+        match d {
+            Draw::Camera(..) | Draw::EndCamera => return false,
+            Draw::Blur { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether camera `c`'s draws (starting at `after`) blend: every camera across the game (the
+/// game camera, the in-match HUD, results winner and portrait copy cameras, menus, CSS/SSS,
+/// trophies, 1P scenes, shadows, reflection, stadium screen and magnifier bubbles), except
+/// full-screen wipes and post-process copies ([`fills_screen`]).
+pub fn camera_blends(game: &Game, c: CObjId, after: &[Draw]) -> bool {
+    !fills_screen(game, c, after)
 }
 
 /// The game camera's CObj (`Camera_Create`'s), none when it went with its scene's heap: the
@@ -1030,23 +1057,67 @@ mod tests {
     }
 
     #[test]
-    fn only_the_game_camera_and_partial_cameras_blend() {
+    fn every_camera_blends_except_screen_wipes_and_blur() {
         use melee_sim::hsd::cobj::CObj;
         let mut game = Game::default();
         let hud = CObjId(game.objs.cobjs.pool.alloc(CObj::default()));
-        let v = camera(Vec3::default(), 0.0, 30.0);
-        // No game camera yet: a full-screen camera is the HUD's.
-        assert!(!camera_blends(&game, hud, &v));
-        let shadow = CameraView {
-            projection_type: cobj::ORTHO,
-            viewport: [0.0, 128.0, 0.0, 128.0],
-            ..v
-        };
-        assert!(camera_blends(&game, hud, &shadow));
+        // Regular full-screen cameras (HUD, menus, results, trophies) blend.
+        assert!(camera_blends(&game, hud, &[Draw::EndCamera]));
+        // The game camera blends too.
         melee_sim::game::camera::create(&mut game);
         let main = game_camera(&game).expect("the game camera");
-        assert!(camera_blends(&game, main, &v));
-        assert!(!camera_blends(&game, hud, &v));
+        assert!(camera_blends(&game, main, &[Draw::EndCamera]));
+        // Results portrait copy camera blends.
+        assert!(camera_blends(
+            &game,
+            hud,
+            &[
+                Draw::ResultsCopy {
+                    image: 5,
+                    x: 294,
+                    y: 132,
+                    clear: true,
+                },
+                Draw::EndCamera,
+            ],
+        ));
+        // Clear-screen blur camera does not blend.
+        assert!(!camera_blends(
+            &game,
+            hud,
+            &[
+                Draw::Blur {
+                    pos: [0.0, 0.0],
+                    scale: [1.0, 1.0],
+                    alpha: 0x32,
+                    size: Some(1),
+                    tint: 0.5,
+                },
+                Draw::EndCamera,
+            ],
+        ));
+        // A blur in a later camera does not stop an earlier camera from blending.
+        assert!(camera_blends(
+            &game,
+            hud,
+            &[
+                Draw::EndCamera,
+                Draw::Blur {
+                    pos: [0.0, 0.0],
+                    scale: [1.0, 1.0],
+                    alpha: 0x32,
+                    size: Some(1),
+                    tint: 0.5,
+                },
+            ],
+        ));
+        // The bgflash wipe/fade camera does not blend.
+        let bg = CObjId(game.objs.cobjs.pool.alloc(CObj::default()));
+        let g = game.world.create(1, 0, 0);
+        game.world.gobj_mut(g).obj = Some(Obj::CObj(bg));
+        game.bgflash.data.camera = Some(g);
+        assert!(!camera_blends(&game, bg, &[Draw::EndCamera]));
+        assert!(camera_blends(&game, hud, &[Draw::EndCamera]));
     }
 
     /// No screen shake leaves A's shake out as it leaves B's: a game camera A kept shaking

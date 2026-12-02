@@ -168,7 +168,8 @@ pub struct Motion {
     /// The current camera as B has it, before blending: views the pass derived from it (the
     /// lights') take the blended one.
     pub camera_b: Option<CameraView>,
-    /// The current camera's draws blend: not the HUD's (`blend::camera_blends`).
+    /// The current camera's draws blend: every camera except screen wipes and blur
+    /// (`blend::camera_blends`).
     pub camera_blends: bool,
     /// The joints being drawn blend: A drew the shape too.
     pub joints: bool,

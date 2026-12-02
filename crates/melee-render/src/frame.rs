@@ -531,7 +531,12 @@ impl Ctx<'_> {
                     let m = &mut self.hsd.motion;
                     let n = m.next_camera(*c);
                     m.camera_b = Some(v);
-                    m.camera_blends = crate::blend::camera_blends(self.game, *c, &v);
+                    // While no screen shake is on and a recent pass shook, snap the tags camera to
+                    // B's unshaken positions so A's shaken tag placement never leaks in.
+                    let tags_shaking = self.hsd.tags_camera
+                        && (self.hsd.pass_cameras.any_shaking(self.game) || b.from.any_unshake());
+                    m.camera_blends = crate::blend::camera_blends(self.game, *c, &draws[i + 1..])
+                        && !tags_shaking;
                     if m.camera_blends
                         && let Some(x) = b.camera(*c, n, &v, self.hsd.no_screen_shake)
                     {
@@ -554,7 +559,7 @@ impl Ctx<'_> {
                 // pass, as the original's does.
                 else if v.viewport == [0.0, 640.0, 0.0, 480.0]
                     && let Some(aspect) = self.hsd.widescreen
-                    && !fills_screen(self.game, *c, &draws[i + 1..])
+                    && !crate::blend::fills_screen(self.game, *c, &draws[i + 1..])
                     && !renders_to_copy(&draws[i + 1..])
                 {
                     widen(&mut v, aspect / GAME_ASPECT);
@@ -925,8 +930,8 @@ impl Ctx<'_> {
 /// keeping its height, so the frame, shown at `aspect`, keeps the proportions it has at the
 /// game's 73:60. The gameplay camera (the simulation's, which decides who is off screen) stays
 /// as it is; only the view widens, and the 2D cameras' content (the HUD) keeps its shape and
-/// its place in the 73:60 middle. What's made to cover the screen ([`fills_screen`]) isn't
-/// widened, so it stretches across the picture.
+/// its place in the 73:60 middle. What's made to cover the screen ([`crate::blend::fills_screen`])
+/// isn't widened, so it stretches across the picture.
 fn widen(v: &mut melee_sim::hsd::display::CameraView, k: f32) {
     use melee_sim::hsd::cobj;
     match v.projection_type {
@@ -939,29 +944,6 @@ fn widen(v: &mut melee_sim::hsd::display::CameraView, k: f32) {
         }
         _ => {}
     }
-}
-
-/// Whether camera `c` (whose remaining draws start at `after`) draws something made to cover
-/// the whole 640 by 480 screen, which widescreen stretches to the picture's edges rather than
-/// widening: the background flash's (`lbbgflash.c`), whose color and wipes are 640 by 480 quads
-/// seen by a camera framing exactly that, and the single-player clear screen's blur
-/// (`lbspdisplay.c`), which draws back a 640 by 480 copy of the widened frame. Widened, either
-/// would leave the added sides uncovered (and squash the clear screen's frozen match).
-fn fills_screen(game: &Game, c: melee_sim::hsd::cobj::CObjId, after: &[Draw]) -> bool {
-    use melee_sim::game::state::Obj;
-    if game.bgflash.data.camera.is_some_and(|g| {
-        !game.world.gobjs.is_free(g.0) && game.world.gobj(g).obj == Some(Obj::CObj(c))
-    }) {
-        return true;
-    }
-    for d in after {
-        match d {
-            Draw::Camera(..) | Draw::EndCamera => return false,
-            Draw::Blur { .. } => return true,
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Whether a camera whose remaining draws start at `after` renders into an EFB-to-texture copy
