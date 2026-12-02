@@ -89,6 +89,7 @@ impl Ahead for Run {
                 c.data.clone_from(&r.data);
                 c.setup.clone_from(&r.setup);
                 c.card.clone_from(&r.card);
+                c.joiner_files.clone_from(&r.joiner_files);
                 // A live match's tick and display pass are the match's own
                 // (`Session::in_live_match`), so the copy steps as the session does. A predicted
                 // tick never hands off or back ([`step_predicted`]) and so never reads the
@@ -98,6 +99,9 @@ impl Ahead for Run {
                     c.aside.clone_from(&r.aside);
                 }
                 c.live_files.clone_from(&r.live_files);
+                c.live_model = r.live_model;
+                c.follow_playback_camera = r.follow_playback_camera;
+                c.song_read = r.song_read;
             }
             (c, r) => {
                 *c = r.clone();
@@ -403,5 +407,41 @@ mod tests {
             disc.entrynum("MnSlChr.usd").ok()
         );
         assert_eq!(dir.entrynum("/no-such-file.dat"), None);
+    }
+
+    /// `Ahead::restore_from` for `Run::Console` copies `joiner_files` and `song_read` so
+    /// Extrapolate predictions in Classic/Adventure/Multi-Man don't miss joiner loads.
+    #[test]
+    fn restore_from_copies_joiner_files_and_song_read() {
+        crate::on_game_stack(|| {
+            use melee_data::archive::Archive;
+            use melee_sim::game::vs_match::JoinerFile;
+
+            let mut real_s = Session::new(Setup::default());
+            let id = real_s.data.add(Archive::raw(&[1, 2, 3, 4]));
+            real_s
+                .joiner_files
+                .files
+                .push(("PlFx.dat".to_owned(), 42, 4, JoinerFile::Archive(id)));
+            let mut stem = [0u8; 0x40];
+            stem[..4].copy_from_slice(b"test");
+            real_s.song_read = Some((stem, 99));
+            real_s.live_model = true;
+            real_s.follow_playback_camera = true;
+
+            let copy_s = Session::new(Setup::default());
+            let real = Run::Console(Box::new(real_s));
+            let mut copy = Run::Console(Box::new(copy_s));
+            copy.restore_from(&real);
+            let Run::Console(c) = copy else {
+                unreachable!()
+            };
+            assert_eq!(c.joiner_files.files.len(), 1);
+            assert_eq!(c.joiner_files.files[0].0, "PlFx.dat");
+            assert_eq!(c.joiner_files.files[0].1, 42);
+            assert_eq!(c.song_read, Some((stem, 99)));
+            assert!(c.live_model);
+            assert!(c.follow_playback_camera);
+        });
     }
 }

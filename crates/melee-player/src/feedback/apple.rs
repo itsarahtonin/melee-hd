@@ -67,8 +67,9 @@ impl Link {
         let target: Retained<Target> = unsafe { msg_send![super(target), init] };
         // SAFETY: the view answers the selector (checked above); the target answers `step:`
         // with the display link, as the method expects, and lives as long as the link.
-        let link: Retained<CADisplayLink> =
+        let link: Option<Retained<CADisplayLink>> =
             unsafe { msg_send![view, displayLinkWithTarget: &*target, selector: sel!(step:)] };
+        let link = link?;
         // SAFETY: the main run loop and its common modes, a valid pair; the player's thread is
         // the main thread on macOS.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };

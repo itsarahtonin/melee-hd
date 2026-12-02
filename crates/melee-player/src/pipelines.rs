@@ -113,9 +113,17 @@ fn specialized_list(b: &[u8]) -> Vec<Vec<u32>> {
     }
 }
 
-/// A list of uber pipelines: what each is made for, eight words each.
+/// A list of uber pipelines: what each is made for, eight words each. Every entry carries its own
+/// format mark (`melee_gpu::Renderer::reads_pipeline_key`); a list containing any unreadable entry
+/// (corrupt or from another build's format) is discarded whole.
 fn pipeline_list(b: &[u8]) -> Vec<[u32; 8]> {
-    words(b).as_chunks::<8>().0.to_vec()
+    let w = words(b);
+    let keys = w.as_chunks::<8>().0;
+    if keys.iter().all(melee_gpu::Renderer::reads_pipeline_key) {
+        keys.to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 /// The saved specialized pipelines.
@@ -690,6 +698,36 @@ mod tests {
         assert!(specialized_list(&list(mark, 0, 0)).is_empty());
         assert!(specialized_list(&[]).is_empty());
         assert_eq!(entry.len(), n);
+    }
+
+    /// An uber pipeline list with an unreadable or wrong-mark entry (e.g. corrupt or from
+    /// another build's format) is discarded whole; a truncated valid list keeps its whole entries.
+    #[test]
+    fn unreadable_uber_pipeline_list_is_discarded() {
+        let valid = pipeline_list(SHIPPED_PIPELINES);
+        assert!(!valid.is_empty());
+        let first = valid[0];
+        let mut raw: Vec<u8> = [first, first]
+            .iter()
+            .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
+            .collect();
+        assert_eq!(pipeline_list(&raw).len(), 2);
+        // Truncating a trailing partial entry keeps the whole entry before it.
+        raw.truncate(raw.len() - 7);
+        assert_eq!(pipeline_list(&raw).len(), 1);
+        // Corrupting the per-entry format mark discards the whole list.
+        let mut bad = first;
+        bad[7] ^= 1;
+        let bad_bytes: Vec<u8> = [first, bad]
+            .iter()
+            .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
+            .collect();
+        assert!(pipeline_list(&bad_bytes).is_empty());
+        // Prepending an unexpected 4-byte header shifts entries and is discarded cleanly.
+        let mut shifted = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        shifted.extend_from_slice(&SHIPPED_PIPELINES[..64.min(SHIPPED_PIPELINES.len())]);
+        assert!(pipeline_list(&shifted).is_empty());
+        assert!(pipeline_list(&[]).is_empty());
     }
 
     /// Saving keeps what's saved and adds what the renderer asked for that isn't, in order: the

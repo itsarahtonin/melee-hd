@@ -270,6 +270,7 @@ pub struct Scan {
     last_log: Option<Instant>,
     unlogged: u64,
     saves: Vec<Save>,
+    writers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Scan {
@@ -381,6 +382,7 @@ impl Scan {
             last_log: None,
             unlogged: 0,
             saves: Vec::new(),
+            writers: Vec::new(),
         }
     }
 
@@ -612,11 +614,12 @@ impl Scan {
             self.unlogged += 1;
         }
         let dir = dir?;
-        self.captures += 1;
-        self.last_capture = Some(now);
         if let Err(e) = self.save(gpu, &dir, &hit, mode) {
             eprintln!("flicker scan: the capture failed: {e}");
+            return None;
         }
+        self.captures += 1;
+        self.last_capture = Some(now);
         Some(dir)
     }
 
@@ -726,6 +729,14 @@ impl Scan {
 
     /// Writes the images of saves whose readback finished, on a thread of their own.
     fn finish_saves(&mut self) {
+        let mut w = 0;
+        while w < self.writers.len() {
+            if self.writers[w].is_finished() {
+                let _ = self.writers.swap_remove(w).join();
+            } else {
+                w += 1;
+            }
+        }
         let mut i = 0;
         while i < self.saves.len() {
             let states: Vec<u8> = self.saves[i]
@@ -755,7 +766,7 @@ impl Scan {
                 frames.push((name, w, h, rgba));
             }
             let (dir, bgra) = (save.dir, save.bgra);
-            let _ = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("flicker capture".into())
                 .spawn(move || {
                     for (name, width, height, mut rgba) in frames {
@@ -775,7 +786,18 @@ impl Scan {
                             eprintln!("flicker scan: {}: {e}", path.display());
                         }
                     }
-                });
+                }) {
+                Ok(h) => self.writers.push(h),
+                Err(e) => eprintln!("flicker scan: couldn't start capture writer: {e}"),
+            }
+        }
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        for h in self.writers.drain(..) {
+            let _ = h.join();
         }
     }
 }

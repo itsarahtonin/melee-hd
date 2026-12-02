@@ -39,6 +39,7 @@ pub fn sleep_until(deadline: Instant) {
 #[derive(Debug)]
 pub struct Guard {
     late: std::collections::VecDeque<Duration>,
+    cached: Duration,
 }
 
 /// The guard's least and most.
@@ -51,6 +52,7 @@ impl Default for Guard {
     fn default() -> Guard {
         Guard {
             late: std::collections::VecDeque::with_capacity(GUARD_WINDOW),
+            cached: Duration::from_millis(2),
         }
     }
 }
@@ -62,17 +64,23 @@ impl Guard {
             self.late.pop_front();
         }
         self.late.push_back(woke.saturating_duration_since(asked));
+        let n = self.late.len();
+        if n < 20 {
+            self.cached = Duration::from_millis(2);
+            return;
+        }
+        let mut buf = [Duration::ZERO; GUARD_WINDOW];
+        for (dst, &src) in buf.iter_mut().zip(&self.late) {
+            *dst = src;
+        }
+        let idx = ((n as f64 * 0.99).ceil() as usize).clamp(1, n) - 1;
+        let (_, &mut p99, _) = buf[..n].select_nth_unstable(idx);
+        self.cached = (p99 + Duration::from_micros(250)).clamp(GUARD_MIN, GUARD_MAX);
     }
 
     /// How long before a deadline to wake.
     pub fn get(&self) -> Duration {
-        let mut v: Vec<Duration> = self.late.iter().copied().collect();
-        if v.len() < 20 {
-            return Duration::from_millis(2);
-        }
-        v.sort();
-        let p99 = v[((v.len() as f64 * 0.99).ceil() as usize).clamp(1, v.len()) - 1];
-        (p99 + Duration::from_micros(250)).clamp(GUARD_MIN, GUARD_MAX)
+        self.cached
     }
 }
 
@@ -240,6 +248,30 @@ mod tests {
             g.woke(t, t);
         }
         assert_eq!(g.get(), GUARD_MIN);
+    }
+
+    #[test]
+    fn the_guard_matches_sorted_p99_across_window_sizes() {
+        let mut g = Guard::default();
+        let mut reference = std::collections::VecDeque::new();
+        let t = Instant::now();
+        for i in 0..320u64 {
+            let d = Duration::from_micros(((i * 73) % 5000) + 100);
+            g.woke(t, t + d);
+            if reference.len() == GUARD_WINDOW {
+                reference.pop_front();
+            }
+            reference.push_back(d);
+            let want = if reference.len() < 20 {
+                Duration::from_millis(2)
+            } else {
+                let mut v: Vec<Duration> = reference.iter().copied().collect();
+                v.sort();
+                let idx = ((v.len() as f64 * 0.99).ceil() as usize).clamp(1, v.len()) - 1;
+                (v[idx] + Duration::from_micros(250)).clamp(GUARD_MIN, GUARD_MAX)
+            };
+            assert_eq!(g.get(), want, "step {i}");
+        }
     }
 
     #[test]

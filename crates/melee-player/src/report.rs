@@ -285,17 +285,54 @@ fn redact(text: &str) -> String {
 }
 
 fn redact_home(text: &str, home: &str) -> String {
+    redact_home_os(text, home, cfg!(windows))
+}
+
+fn path_char_eq(a: char, b: char, case_insensitive: bool) -> bool {
+    let slash = |c| c == '/' || c == '\\';
+    if slash(a) && slash(b) {
+        return true;
+    }
+    if !case_insensitive {
+        return a == b;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a.to_lowercase().eq(b.to_lowercase())
+    }
+}
+
+fn redact_home_os(text: &str, home: &str, case_insensitive: bool) -> String {
     let home = home.trim_end_matches(['/', '\\']);
     if home.len() < 3 {
         return text.to_owned();
     }
-    let mut out = text.to_owned();
-    for h in [
-        home.to_owned(),
-        home.replace('\\', "/"),
-        home.replace('/', "\\"),
-    ] {
-        out = out.replace(&h, "~");
+    let pat: Vec<char> = home.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let mut iter = text[i..].char_indices();
+        let mut matched = true;
+        let mut end_rel = 0;
+        for &p in &pat {
+            match iter.next() {
+                Some((off, ch)) if path_char_eq(ch, p, case_insensitive) => {
+                    end_rel = off + ch.len_utf8();
+                }
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            out.push('~');
+            i += end_rel;
+        } else if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        }
     }
     out
 }
@@ -500,6 +537,22 @@ mod tests {
             "~/.config/melee-hd"
         );
         assert_eq!(redact_home("C:\\x", ""), "C:\\x");
+        // Windows redaction is case-insensitive and slash-normalized (including mixed slashes).
+        let home = "C:\\Users\\USER";
+        let lower_home = home.to_ascii_lowercase();
+        let upper_slash_home = "C:/Users/USER".to_ascii_uppercase();
+        let mixed_home = format!("c:\\Users/{}", "USER".to_ascii_lowercase());
+        let mixed = format!("a={lower_home}\\AppData b={upper_slash_home}/Docs c={mixed_home}\\x");
+        assert_eq!(
+            redact_home_os(&mixed, home, true),
+            "a=~\\AppData b=~/Docs c=~\\x"
+        );
+        // Unix redaction stays case-sensitive.
+        let unix_lower = format!("{}/.config", "/home/USER".to_ascii_lowercase());
+        assert_eq!(
+            redact_home_os(&unix_lower, "/home/USER/", false),
+            unix_lower
+        );
     }
 
     /// The session named and the two newest others, oldest first; none named, the newest

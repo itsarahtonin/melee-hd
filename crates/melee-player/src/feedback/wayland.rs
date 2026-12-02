@@ -71,10 +71,11 @@ impl Presentation {
             return None;
         };
         // SAFETY: the display is winit's, which lives as long as the event loop, longer than
-        // the window this is kept with.
+        // the window this is kept with. Wrap `conn` and `queue` in `ManuallyDrop` right away so
+        // an early return after proxies attach never destroys the queue with attached proxies.
         let backend = unsafe { Backend::from_foreign_display(d.display.as_ptr().cast()) };
-        let conn = Connection::from_backend(backend);
-        let mut queue = conn.new_event_queue::<State>();
+        let conn = ManuallyDrop::new(Connection::from_backend(backend));
+        let mut queue = ManuallyDrop::new(conn.new_event_queue::<State>());
         let qh = queue.handle();
         let mut state = State::default();
         let _registry = conn.display().get_registry(&qh, ());
@@ -91,8 +92,8 @@ impl Presentation {
             .ok()?;
         let surface = WlSurface::from_id(&conn, id).ok()?;
         Some(Presentation {
-            conn: ManuallyDrop::new(conn),
-            queue: ManuallyDrop::new(queue),
+            conn,
+            queue,
             presentation,
             surface,
             state,
