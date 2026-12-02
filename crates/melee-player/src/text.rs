@@ -195,6 +195,9 @@ texts! {
     PalStockIcons = "PAL stock icons";
     PalStockIconsHelp = "The stock icons as the PAL version draws them.";
     Fullscreen = "Fullscreen";
+    /// The Display section's cursor hiding toggle (on by default).
+    HideCursor = "Hide cursor";
+    HideCursorHelp = "Hides the mouse pointer over the window during play. In the replay viewer, it reappears when you move the mouse and hides after two seconds idle.";
     HighRefresh = "High refresh";
     HighRefreshHelp = "Draws frames between the game's 60 a second at your display's own rate by predicting the next one. Adds no latency.";
 

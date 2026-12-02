@@ -219,6 +219,9 @@ pub struct Settings {
     pub no_screen_shake: bool,
     pub pal_stock_icons: bool,
     pub fullscreen: bool,
+    /// Hides the OS mouse cursor over the game window during live play (and after 2 s idle in
+    /// the replay viewer), keeping it visible when the settings panel is open or unfocused.
+    pub hide_cursor: bool,
     /// The internal resolution's scale: 0 follows the window, else that many times the
     /// console's.
     pub scale: u32,
@@ -532,6 +535,7 @@ impl Default for Settings {
             no_screen_shake: false,
             pal_stock_icons: false,
             fullscreen: false,
+            hide_cursor: true,
             scale: 0,
             msaa: false,
             anisotropy: melee_gpu::Anisotropy::OFF,
@@ -630,9 +634,10 @@ impl Settings {
             on(self.update_check),
             self.language.key()
         ) + &*format!(
-            "no-screen-shake = {}\npal-stock-icons = {}\n",
+            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\n",
             on(self.no_screen_shake),
             on(self.pal_stock_icons),
+            on(self.hide_cursor),
         ) + &*self.low_spec_lines()
             + &*self.controllers.save()
     }
@@ -754,6 +759,11 @@ impl Settings {
                 "fullscreen" if !given.fullscreen => {
                     if let Ok(f) = v.parse() {
                         self.fullscreen = f;
+                    }
+                }
+                "hide-cursor" => {
+                    if let Some(b) = on(v) {
+                        self.hide_cursor = b;
                     }
                 }
                 "scale" if !given.scale => {
@@ -1576,6 +1586,10 @@ impl Panel {
                 ui.checkbox(&mut s.fullscreen, Text::Fullscreen.get());
                 ui.end_row();
                 ui.label("");
+                ui.checkbox(&mut s.hide_cursor, Text::HideCursor.get());
+                ui.end_row();
+                help(ui, Text::HideCursorHelp.get());
+                ui.label("");
                 let mut on = s.high_refresh.paced();
                 if ui.checkbox(&mut on, Text::HighRefresh.get()).changed() {
                     s.high_refresh = if on { Mode::Extrapolate } else { Mode::Off };
@@ -1988,6 +2002,7 @@ mod tests {
             no_screen_shake: true,
             pal_stock_icons: true,
             fullscreen: true,
+            hide_cursor: false,
             scale: 3,
             msaa: true,
             anisotropy: melee_gpu::Anisotropy::new(8),
@@ -2046,6 +2061,7 @@ mod tests {
         Settings {
             aspect: rng.pick(&Aspect::CHOICES.map(|(a, _)| a)),
             fullscreen: rng.yes(),
+            hide_cursor: rng.yes(),
             scale: rng.below(9) as u32,
             msaa: rng.yes(),
             anisotropy: rng.pick(&melee_gpu::Anisotropy::CHOICES),
@@ -2218,6 +2234,44 @@ mod tests {
         assert!(back.low_spec.is_some());
         back.restore("low-spec = off\n", &Given::default());
         assert_eq!(back.low_spec, None);
+    }
+
+    /// `hide-cursor` defaults to on, round-trips `on` and `off`, and stays on when absent from
+    /// an older `settings.txt` file.
+    #[test]
+    fn hide_cursor_defaults_on_and_round_trips() {
+        let mut s = Settings::default();
+        assert!(s.hide_cursor);
+        assert!(s.save().contains("hide-cursor = on\n"));
+
+        s.hide_cursor = false;
+        let saved_off = s.save();
+        assert!(saved_off.contains("hide-cursor = off\n"));
+        let mut back = Settings::default();
+        back.restore(&saved_off, &Given::default());
+        assert!(!back.hide_cursor);
+
+        // Switching back to on round-trips cleanly.
+        back.hide_cursor = true;
+        let saved_on = back.save();
+        let mut back2 = Settings {
+            hide_cursor: false,
+            ..Settings::default()
+        };
+        back2.restore(&saved_on, &Given::default());
+        assert!(back2.hide_cursor);
+
+        // Older settings file without `hide-cursor` keeps default true.
+        let mut legacy = Settings::default();
+        legacy.restore(
+            "fullscreen = true\nsettings-version = 2\n",
+            &Given::default(),
+        );
+        assert!(legacy.hide_cursor);
+
+        // Unrecognized value leaves the setting untouched.
+        legacy.restore("hide-cursor = sometimes\n", &Given::default());
+        assert!(legacy.hide_cursor);
     }
 
     /// The switch's help line, its list from [`LOW_SPEC`].

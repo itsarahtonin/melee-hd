@@ -1181,7 +1181,7 @@ pub struct BarText {
 pub const METER_AFTER: Duration = Duration::from_secs(1);
 
 /// The bar over a frame `w` by `h`: what plays, a line of how far, the time and the frame, and
-/// the keys' and the controller's help.
+/// the keys' and the controller's help. Returns the bar's bounds in physical window pixels.
 pub fn bar(
     painter: &mut crate::ui::Painter,
     gpu: &crate::present::Gpu,
@@ -1189,15 +1189,16 @@ pub fn bar(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
-) {
+) -> crate::cursor::Rect {
     let zoom = painter.ctx.zoom_factor();
     let size = egui::vec2(w as f32, h as f32) / zoom;
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
         ..Default::default()
     };
+    let mut area_rect = egui::Rect::NOTHING;
     let out = painter.ctx.run_ui(input, |ui| {
-        egui::Area::new(egui::Id::new("replay-bar"))
+        let resp = egui::Area::new(egui::Id::new("replay-bar"))
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -12.0])
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
@@ -1249,8 +1250,15 @@ pub fn bar(
                         );
                     });
             });
+        area_rect = resp.response.rect;
     });
     painter.paint(gpu, out, view, w, h);
+    crate::cursor::Rect {
+        min_x: area_rect.min.x * zoom,
+        min_y: area_rect.min.y * zoom,
+        max_x: area_rect.max.x * zoom,
+        max_y: area_rect.max.y * zoom,
+    }
 }
 
 #[cfg(test)]

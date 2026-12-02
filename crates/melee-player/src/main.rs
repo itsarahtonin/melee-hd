@@ -81,6 +81,7 @@ mod console;
 mod controllers;
 #[cfg(test)]
 mod cosmetic_tests;
+mod cursor;
 mod dialogs;
 mod display;
 #[cfg(test)]
@@ -1938,6 +1939,10 @@ struct App {
     gpu_lost: bool,
     /// A command-line power-on failed: exit unsuccessfully once the event loop ends.
     failed: bool,
+    /// Hides the OS mouse cursor over the game window during live play (and after 2 s idle in
+    /// the replay viewer).
+    hide_cursor: bool,
+    cursor: cursor::CursorVisibility,
 }
 
 /// [`App::give_snapshot`], with the console's view in `view` and the GPU `gpu`: the snapshot's
@@ -2137,6 +2142,40 @@ struct ConsoleView {
 impl App {
     fn ended(&self) -> bool {
         self.session.as_ref().is_none_or(|s| s.ended)
+    }
+
+    fn cursor_context(&self) -> cursor::Context {
+        let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
+        let active_session = self.session.is_some()
+            && self.booting.is_none()
+            && self.restoring.is_none()
+            && self.first.is_none();
+        cursor::Context {
+            hide_cursor: self.hide_cursor,
+            active_session,
+            paneled,
+            viewer: self.viewer.is_some(),
+        }
+    }
+
+    fn sync_cursor(&mut self, now: Instant) {
+        let ctx = self.cursor_context();
+        if let Some(visible) = self.cursor.sync(ctx, now)
+            && let Some(s) = &self.shown
+        {
+            s.window.set_cursor_visible(visible);
+        }
+    }
+
+    fn clamp_cursor_wait(&self, flow: ControlFlow, now: Instant) -> ControlFlow {
+        let Some(deadline) = self.cursor.hide_deadline(self.cursor_context(), now) else {
+            return flow;
+        };
+        match flow {
+            ControlFlow::Wait => ControlFlow::WaitUntil(deadline),
+            ControlFlow::WaitUntil(t) => ControlFlow::WaitUntil(t.min(deadline)),
+            ControlFlow::Poll => ControlFlow::Poll,
+        }
     }
 
     /// How ticks are placed now, with the display's refreshes where they're known; says so when
@@ -3238,12 +3277,13 @@ impl App {
             self.last_image = Some(frame);
             return None;
         }
+        let mut drawn_bar = None;
         let presented = shown.present(gpu, &frame, scan, |view, w, h| {
             if let (Some(p), Some(text)) = (overlay, text) {
                 latency::overlay(p, gpu, &text, view, w, h);
             }
             if let (Some(p), Some(b)) = (bar_painter, &bar) {
-                viewer::bar(p, gpu, b, view, w, h);
+                drawn_bar = Some(viewer::bar(p, gpu, b, view, w, h));
             }
             match (note_painter, note) {
                 (Some(p), Some(text)) => front::note(p, gpu, &text, view, w, h),
@@ -3255,6 +3295,7 @@ impl App {
                 p.draw(&gpu.device, &gpu.queue, view, format, w, h);
             }
         });
+        self.cursor.set_bar_rect(drawn_bar);
         if self.last_image.is_none()
             && !FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
@@ -3560,6 +3601,7 @@ impl App {
             self.args.high_refresh
         };
         self.start_pacing(mode);
+        self.sync_cursor(Instant::now());
     }
 
     /// Powers the console off: the session ends (its recordings saved), its renderer goes.
@@ -3577,6 +3619,7 @@ impl App {
         self.console_view = None;
         self.last_image = None;
         self.still = None;
+        self.sync_cursor(Instant::now());
     }
 
     /// Opens the settings panel over the game, which pauses.
@@ -3595,6 +3638,7 @@ impl App {
         if let Some(s) = &self.shown {
             s.window.request_redraw();
         }
+        self.sync_cursor(Instant::now());
     }
 
     /// Closes the panel: its settings kept and applied, and the game resumes on Melee's clock
@@ -3626,6 +3670,7 @@ impl App {
             // Through a scene's load the frame held shows again, not the panel over it.
             self.show_again();
         }
+        self.sync_cursor(Instant::now());
     }
 
     /// A controller asked for the settings ([`hooks`]) in Melee from power-on.
@@ -3669,6 +3714,7 @@ impl App {
         self.effective_mode = self.session.as_ref().map_or(s.high_refresh, |sess| {
             s.high_refresh.for_scene(sess.run.is_match_scene())
         });
+        self.hide_cursor = s.hide_cursor;
         self.args.record = s.record;
         self.args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
         self.args.compress_replays = s.compress_replays;
@@ -4276,6 +4322,7 @@ impl App {
 
     /// Lets the replay viewer go, saying what its keyframes came to.
     fn drop_viewer(&mut self) {
+        self.cursor.set_bar_rect(None);
         if let Some(v) = self.viewer.take() {
             eprintln!("{}", v.summary());
         }
@@ -4348,11 +4395,13 @@ impl App {
             self.bar_painter = Some(p);
         }
         let (gpu, painter) = (&self.gpu, &mut self.bar_painter);
+        let mut drawn_bar = None;
         let _ = shown.present(gpu, image, None, |view, w, h| {
             if let (Some(p), Some(b)) = (painter, &bar) {
-                viewer::bar(p, gpu, b, view, w, h);
+                drawn_bar = Some(viewer::bar(p, gpu, b, view, w, h));
             }
         });
+        self.cursor.set_bar_rect(drawn_bar);
     }
 
     /// The sound as the viewer has it: heard while it plays forward at normal speed (fading in
@@ -4839,6 +4888,7 @@ impl ApplicationHandler for App {
                 self.meter = Some(ui::Window::new(&self.gpu, &shown));
             }
             progress::mark("the window shown");
+            self.cursor.on_focus(shown.window.has_focus());
             self.shown = Some(shown);
             self.start_clock();
             if self.args.latency_overlay {
@@ -4847,6 +4897,7 @@ impl ApplicationHandler for App {
             if self.session.is_some() {
                 self.start_pacing(self.args.high_refresh);
             }
+            self.sync_cursor(Instant::now());
         }
     }
 
@@ -5003,12 +5054,34 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => self.update_refresh(),
             WindowEvent::ModifiersChanged(m) => self.alt = m.state().alt_key(),
-            WindowEvent::Focused(false) => {
-                // Alt+Tab or clicking away drops release events: clear Alt, held keyboard
-                // inputs, and any active replay-viewer rewind so none sticks.
-                self.alt = false;
-                self.inputs.keyboard = Default::default();
-                self.cancel_rewind();
+            WindowEvent::Focused(focused) => {
+                self.cursor.on_focus(focused);
+                if !focused {
+                    // Alt+Tab or clicking away drops release events: clear Alt, held keyboard
+                    // inputs, and any active replay-viewer rewind so none sticks.
+                    self.alt = false;
+                    self.inputs.keyboard = Default::default();
+                    self.cancel_rewind();
+                }
+                self.sync_cursor(Instant::now());
+            }
+            WindowEvent::CursorEntered { .. } => {
+                self.cursor.on_cursor_entered();
+                self.sync_cursor(Instant::now());
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor.on_cursor_left();
+                self.sync_cursor(Instant::now());
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor
+                    .on_cursor_moved(position.x as f32, position.y as f32, Instant::now());
+                self.sync_cursor(Instant::now());
+            }
+            WindowEvent::MouseInput { state, .. } => {
+                self.cursor
+                    .on_mouse_input(state == ElementState::Pressed, Instant::now());
+                self.sync_cursor(Instant::now());
             }
             WindowEvent::RedrawRequested if paneled => self.redraw_panel(event_loop),
             WindowEvent::RedrawRequested if self.session.is_none() => {
@@ -5193,11 +5266,12 @@ impl ApplicationHandler for App {
             event_loop.set_control_flow(ControlFlow::Poll);
             return;
         }
+        self.sync_cursor(Instant::now());
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
         // A replay's viewer: its controllers read, a seek's slice or a rewind's step run; while
         // it doesn't play on the clock, the loop waits on it.
         if let Some(flow) = self.run_viewer(paneled) {
-            event_loop.set_control_flow(flow);
+            event_loop.set_control_flow(self.clamp_cursor_wait(flow, Instant::now()));
             return;
         }
         // A controller's Start may have opened the panel.
@@ -5235,12 +5309,19 @@ impl ApplicationHandler for App {
                 // A frame held through a scene's load shows when the load's length has passed.
                 let next = self.hold.until().map_or(next, |h| h.min(next));
                 if self.policy == Some(jit::Policy::Timer) {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+                    event_loop.set_control_flow(
+                        self.clamp_cursor_wait(ControlFlow::WaitUntil(next), Instant::now()),
+                    );
                     return;
                 }
                 let guard = self.guard.get();
                 if next > Instant::now() + guard {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(next - guard));
+                    event_loop.set_control_flow(
+                        self.clamp_cursor_wait(
+                            ControlFlow::WaitUntil(next - guard),
+                            Instant::now(),
+                        ),
+                    );
                     return;
                 }
                 timing::sleep_until(next);
@@ -5266,7 +5347,10 @@ impl ApplicationHandler for App {
             self.show_still_if_unchanged();
         }
         if self.viewer.as_ref().is_some_and(|v| v.finished) && !paneled {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + pad_nav::POLL));
+            let now = Instant::now();
+            event_loop.set_control_flow(
+                self.clamp_cursor_wait(ControlFlow::WaitUntil(now + pad_nav::POLL), now),
+            );
             return;
         }
         if self.session.is_some() && !paneled && self.ended() {
@@ -6496,6 +6580,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         sync_window_size(args.size, (s.width, s.height))
     });
     let initial_scale = scale_for(args.scale, initial_size, args.aspect);
+    let hide_cursor = front.as_ref().is_none_or(|f| f.panel.settings.hide_cursor);
     let mut app = App {
         session,
         early_window,
@@ -6610,6 +6695,8 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         }),
         gpu_lost: false,
         failed: false,
+        hide_cursor,
+        cursor: cursor::CursorVisibility::default(),
         args,
     };
     progress::mark("the controllers opened");
