@@ -178,3 +178,60 @@ fn load_operation_clears_match_drawn_ones() {
         }
     }
 }
+
+/// Deferring MSAA resolves on mid-frame `flush_unresolved` calls leaves `efb_msaa_dirty` true
+/// until an explicit `flush()`, and resolves bit-identically both with zero extra draws after
+/// `flush_unresolved` and with subsequent draws/clears.
+#[test]
+fn deferred_msaa_resolve_matches_immediate_resolve() {
+    let (Some(mut deferred), Some(mut immediate)) = (renderer(4, false), renderer(4, false)) else {
+        return;
+    };
+    if deferred.efb_msaa.is_none() {
+        // GL uses 1 sample; MSAA resolve deferral only applies when multisampled.
+        return;
+    }
+    let whole_blue = clear_state(0, 0xFF10_40C0, 0xFF_FFFF, true, false, true);
+    let patch_red = clear_state(0, 0xFFE0_2010, 0x80_0000, true, false, true);
+    let depth_only = clear_state(0, 0xFF00_0000, 0x40_0000, false, false, true);
+
+    // Case 1: whole clear + flush_unresolved, followed by flush() with no further commands.
+    deferred.clear(&whole_blue, WHOLE);
+    deferred.flush_unresolved();
+    assert!(
+        deferred.efb_msaa_dirty,
+        "flush_unresolved must defer MSAA resolve"
+    );
+    deferred.flush();
+    assert!(
+        !deferred.efb_msaa_dirty,
+        "flush must resolve deferred MSAA clear"
+    );
+
+    immediate.clear(&whole_blue, WHOLE);
+    immediate.flush();
+    assert_eq!(deferred.read_efb(), immediate.read_efb());
+
+    // Case 2: rect draw + flush_unresolved + second rect draw + flush().
+    deferred.clear(&patch_red, [32, 24, 128, 96]);
+    deferred.flush_unresolved();
+    assert!(
+        deferred.efb_msaa_dirty,
+        "mid-frame draw flush_unresolved must defer MSAA resolve"
+    );
+    deferred.clear(&patch_red, [200, 120, 64, 64]);
+    deferred.flush();
+    assert!(!deferred.efb_msaa_dirty);
+
+    immediate.clear(&patch_red, [32, 24, 128, 96]);
+    immediate.flush();
+    immediate.clear(&patch_red, [200, 120, 64, 64]);
+    immediate.flush();
+    assert_eq!(deferred.read_efb(), immediate.read_efb());
+
+    // Case 3: depth-only clear on a clean EFB does not dirty MSAA color.
+    deferred.clear(&depth_only, WHOLE);
+    deferred.flush();
+    assert!(!deferred.efb_msaa_dirty);
+    assert_eq!(deferred.read_efb(), immediate.read_efb());
+}

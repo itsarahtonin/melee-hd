@@ -27,8 +27,16 @@ const AHEAD: u64 = 2;
 /// Draws and copies sent before the threads take them, in order.
 const BATCH: usize = 64;
 
-/// Draw calls the render thread queues before it flushes them.
+/// Draw calls the render thread queues before it flushes them (when transforming on the CPU).
 const FLUSH_AT: usize = 160;
+
+/// Recycled `Packets` batches kept in flight back to the stream thread.
+const SPARE_BATCHES: usize = 8;
+/// Capacity caps applied when recycling a batch so a one-off burst never ratchets allocation size.
+const MAX_SPARE_DATA: usize = 64 * 1024;
+const MAX_SPARE_PACKETS: usize = 512;
+const MAX_SPARE_DELTA: usize = 4096;
+const MAX_SPARE_TMEM: usize = 256;
 
 enum Packet {
     /// The state's changes, in the batch's `delta`.
@@ -84,6 +92,38 @@ struct Packets {
     packets: Vec<Packet>,
     data: Vec<u8>,
     delta: Delta,
+}
+
+impl Packets {
+    /// Clears packets and trims oversized capacities before returning the batch to the stream
+    /// thread so inner `Arc`s drop immediately and one-off bursts do not ratchet memory.
+    fn clear_for_reuse(&mut self) {
+        self.packets.clear();
+        if self.packets.capacity() > MAX_SPARE_PACKETS {
+            self.packets.shrink_to(MAX_SPARE_PACKETS);
+        }
+        self.data.clear();
+        if self.data.capacity() > MAX_SPARE_DATA {
+            self.data.shrink_to(MAX_SPARE_DATA);
+        }
+        self.delta.bp.clear();
+        if self.delta.bp.capacity() > MAX_SPARE_DELTA {
+            self.delta.bp.shrink_to(MAX_SPARE_DELTA);
+        }
+        self.delta.cp.clear();
+        if self.delta.cp.capacity() > MAX_SPARE_DELTA {
+            self.delta.cp.shrink_to(MAX_SPARE_DELTA);
+        }
+        self.delta.xf.clear();
+        if self.delta.xf.capacity() > MAX_SPARE_DELTA {
+            self.delta.xf.shrink_to(MAX_SPARE_DELTA);
+        }
+        self.delta.tmem.clear();
+        if self.delta.tmem.capacity() > MAX_SPARE_TMEM {
+            self.delta.tmem.shrink_to(MAX_SPARE_TMEM);
+        }
+        self.delta.tev = None;
+    }
 }
 
 /// Where one change of the state is in its batch's `delta`.
@@ -150,9 +190,13 @@ struct Worker {
 /// A `Renderer` on its own threads, as a sink for the game thread's GX stream.
 pub struct Threaded {
     tx: Option<mpsc::Sender<Batch>>,
+    spare_batches: mpsc::Receiver<Packets>,
     workers: Vec<Worker>,
     render: Option<std::thread::JoinHandle<Renderer>>,
     batch: Packets,
+    /// Recycled batches reused via `spare_batches` (tests).
+    #[cfg(test)]
+    pub(crate) recycled_batches: u64,
     /// The vertices given to each transform thread in this batch, to share them out evenly.
     load: Vec<u32>,
     /// How many frames the game may run ahead of the renderer.
@@ -217,7 +261,7 @@ impl Threaded {
         renderer.flush_at = std::env::var("MELEE_GPU_FLUSH_AT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .or(Some(FLUSH_AT))
+            .or_else(|| (!gpu_transforms).then_some(FLUSH_AT))
             .filter(|&n| n > 0);
         // The flushes encoded and submitted on a thread of their own, while the render thread
         // records the next, where the processor runs four threads or more at once (on two cores
@@ -235,6 +279,7 @@ impl Threaded {
             let _ = frames_tx.send(f);
         });
         let (tx, rx) = mpsc::channel();
+        let (spare_batches_tx, spare_batches) = mpsc::sync_channel(SPARE_BATCHES);
         let done = Arc::new(Done::default());
         let renderer_done = done.clone();
         let mut workers = Vec::new();
@@ -255,14 +300,26 @@ impl Threaded {
         }
         let render = std::thread::Builder::new()
             .name("render".to_owned())
-            .spawn(move || run(renderer, &rx, &results, &renderer_done, copies))
+            .spawn(move || {
+                run(
+                    renderer,
+                    &rx,
+                    &results,
+                    &spare_batches_tx,
+                    &renderer_done,
+                    copies,
+                )
+            })
             .expect("the render thread");
         let n = workers.len();
         Self {
             tx: Some(tx),
+            spare_batches,
             workers,
             render: Some(render),
             batch: Packets::default(),
+            #[cfg(test)]
+            recycled_batches: 0,
             load: vec![0; n],
             ahead,
             finished,
@@ -285,25 +342,32 @@ impl Threaded {
         if self.batch.packets.is_empty() {
             return;
         }
-        let data = Vec::with_capacity(self.batch.data.capacity());
-        // The next batch's changes made room for as this one's took: grown change by change,
-        // their reallocations took about 8% of the stream thread's time (docs/fast-renderer.md).
-        let d = &self.batch.delta;
-        let delta = Delta {
-            bp: Vec::with_capacity(d.bp.len()),
-            cp: Vec::with_capacity(d.cp.len()),
-            xf: Vec::with_capacity(d.xf.len()),
-            tev: None,
-            tmem: Vec::with_capacity(d.tmem.len()),
+        let next = match self.spare_batches.try_recv() {
+            Ok(p) => {
+                #[cfg(test)]
+                {
+                    self.recycled_batches += 1;
+                }
+                p
+            }
+            Err(_) => {
+                // Cold-path fallback before recycled batches arrive: size to this batch's used
+                // length (capped) rather than its capacity so a single burst never ratchets.
+                let d = &self.batch.delta;
+                Packets {
+                    packets: Vec::with_capacity(BATCH + 8),
+                    data: Vec::with_capacity(self.batch.data.len().min(MAX_SPARE_DATA)),
+                    delta: Delta {
+                        bp: Vec::with_capacity(d.bp.len().min(MAX_SPARE_DELTA)),
+                        cp: Vec::with_capacity(d.cp.len().min(MAX_SPARE_DELTA)),
+                        xf: Vec::with_capacity(d.xf.len().min(MAX_SPARE_DELTA)),
+                        tev: None,
+                        tmem: Vec::with_capacity(d.tmem.len().min(MAX_SPARE_TMEM)),
+                    },
+                }
+            }
         };
-        let batch: Batch = Arc::new(std::mem::replace(
-            &mut self.batch,
-            Packets {
-                packets: Vec::with_capacity(BATCH + 8),
-                data,
-                delta,
-            },
-        ));
+        let batch: Batch = Arc::new(std::mem::replace(&mut self.batch, next));
         self.load.fill(0);
         for w in &self.workers {
             w.tx.send(batch.clone())
@@ -347,6 +411,18 @@ impl Threaded {
     #[cfg(test)]
     pub(crate) fn send_now(&mut self) {
         self.send();
+    }
+
+    /// Capacity of the current staging batch's vertex data buffer (tests).
+    #[cfg(test)]
+    pub(crate) fn batch_data_capacity(&self) -> usize {
+        self.batch.data.capacity()
+    }
+
+    /// Reserves `bytes` in the current staging batch's vertex data buffer (tests).
+    #[cfg(test)]
+    pub(crate) fn push_test_data(&mut self, bytes: usize) {
+        self.batch.data.resize(bytes, 0xAB);
     }
 
     /// Makes the renderer's EFB `scale` times the console's tall and `width` wide, between
@@ -799,6 +875,9 @@ fn work(
                 _ => {}
             }
         }
+        // Release this worker's Arc ref before signaling `run()` so `Arc::try_unwrap(batch)`
+        // succeeds deterministically once all workers report.
+        drop(batch);
         if tx.send(built).is_err() {
             return;
         }
@@ -810,6 +889,7 @@ fn run(
     mut renderer: Renderer,
     rx: &mpsc::Receiver<Batch>,
     workers: &[(mpsc::Receiver<Built>, mpsc::Sender<Built>)],
+    spare_batches: &mpsc::SyncSender<Packets>,
     done: &Done,
     mut copies: u64,
 ) -> Renderer {
@@ -898,6 +978,11 @@ fn run(
         // The buffers back to their transform threads, to build into again.
         for (b, (_, spare)) in built.drain(..).zip(workers) {
             let _ = spare.send(b);
+        }
+        // Workers dropped `batch` before sending `built`, so this thread holds the sole Arc.
+        if let Ok(mut packets) = Arc::try_unwrap(batch) {
+            packets.clear_for_reuse();
+            let _ = spare_batches.try_send(packets);
         }
     }
     renderer

@@ -112,3 +112,58 @@ fn on_cpu_fallback_returns_written_rows_instead_of_dropping() {
     assert!(written.iter().any(|w| w.address == addr));
     assert!(written.iter().all(|w| w.before.is_none()));
 }
+
+/// `Threaded::send` recycles `Packets` batches back from the render thread once workers release
+/// their `Arc` references, and caps oversized `data` capacities so a one-off burst does not
+/// permanently ratchet subsequent batches.
+#[test]
+fn send_recycles_batches_and_caps_oversized_data() {
+    let Some(r) = crate::testing::renderer() else {
+        return;
+    };
+    let mut t = Threaded::spawn_synced(r);
+    let ram = Ram(RefCell::new(vec![0; 0x20_0000]));
+    let (end_s, _) = copy_state(4, 16, 16, 0, 4 * 32);
+
+    // Trigger a 256 KiB burst in batch 0's `data`, then flush a frame so it travels through
+    // workers and the render thread and returns via `spare_batches`.
+    t.push_test_data(256 * 1024);
+    t.copy(&end_s, 1 << 14 | 0x52 << 24, &ram);
+    // Synced `copy` waits for `done.frames` before returning, and `run` recycles the batch right
+    // after `for packet in &batch.packets`; run several more frames so recycled batches return.
+    for _ in 0..4 {
+        t.copy(&end_s, 1 << 14 | 0x52 << 24, &ram);
+    }
+    assert!(
+        t.recycled_batches > 0,
+        "expected Threaded::send to recycle completed Packets batches"
+    );
+    assert!(
+        t.batch_data_capacity() <= 64 * 1024,
+        "batch data capacity ratcheted to {} bytes after burst",
+        t.batch_data_capacity()
+    );
+    let _ = t.into_renderer();
+}
+
+/// `Threaded` disables default mid-frame `FLUSH_AT` splits when `gpu_transforms` is enabled (and
+/// keeps them when transforming on the CPU), unless `MELEE_GPU_FLUSH_AT` overrides it.
+#[test]
+fn gpu_transforms_disables_default_flush_at() {
+    if std::env::var_os("MELEE_GPU_FLUSH_AT").is_some() {
+        return;
+    }
+    let Some(mut r_gpu) = crate::testing::renderer() else {
+        return;
+    };
+    r_gpu.gpu_transforms = true;
+    let r_gpu = Threaded::spawn_synced(r_gpu).into_renderer();
+    assert_eq!(r_gpu.flush_at, None);
+
+    let Some(mut r_cpu) = crate::testing::renderer() else {
+        return;
+    };
+    r_cpu.gpu_transforms = false;
+    let r_cpu = Threaded::spawn_synced(r_cpu).into_renderer();
+    assert_eq!(r_cpu.flush_at, Some(160));
+}

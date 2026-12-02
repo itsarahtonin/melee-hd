@@ -201,7 +201,7 @@ impl Renderer {
         if whole_color.is_some() || whole_depth.is_some() {
             // What's drawn before the clear is drawn first; clears in a row make one.
             if !self.commands.is_empty() {
-                self.flush();
+                self.flush_unresolved();
             }
             if let Some(c) = whole_color {
                 self.pending_clear.color = Some(c);
@@ -274,11 +274,14 @@ impl Renderer {
         });
     }
 
-    /// The render pass that draws into the EFB, making the pending clear first.
+    /// The render pass that draws into the EFB, making the pending clear first. When `resolve` is
+    /// true and the EFB is multisampled, resolves into `self.efb_view`; mid-frame splits omit the
+    /// resolve until an EFB reader needs single-sample color.
     pub(crate) fn efb_pass<'e>(
         &self,
         encoder: &'e mut wgpu::CommandEncoder,
         clear: PendingClear,
+        resolve: bool,
         time: &Option<gpu_time::PassTime>,
     ) -> wgpu::RenderPass<'e> {
         let color = clear.color.map_or(wgpu::LoadOp::Load, |c| {
@@ -296,11 +299,16 @@ impl Renderer {
             .map_or(wgpu::LoadOp::Load, |z| wgpu::LoadOp::Clear(efb_depth(z)));
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("efb"),
-            // With samples, every sample is cleared and the pass resolves them into `efb`.
+            // With samples, every sample is cleared and the pass resolves into `efb` only when
+            // requested (`resolve`).
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: self.efb_msaa.as_ref().unwrap_or(&self.efb_view),
                 depth_slice: None,
-                resolve_target: self.efb_msaa.as_ref().map(|_| &self.efb_view),
+                resolve_target: if resolve {
+                    self.efb_msaa.as_ref().map(|_| &self.efb_view)
+                } else {
+                    None
+                },
                 ops: wgpu::Operations {
                     load: color,
                     store: wgpu::StoreOp::Store,
@@ -326,6 +334,10 @@ impl Renderer {
 
     /// The EFB's color, read back: RGBA rows of 640.
     pub(crate) fn read_efb(&mut self) -> Vec<u8> {
+        debug_assert!(
+            !self.efb_msaa_dirty,
+            "read_efb called with unresolved MSAA EFB"
+        );
         let (width, height) = (self.width, EFB_HEIGHT * self.scale);
         // Rows padded to what a copy to a buffer needs (an EFB as wide as 73:60's 584 isn't).
         let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -466,7 +478,7 @@ impl Renderer {
         if (scale, width) == (self.scale, self.width) {
             return;
         }
-        self.flush();
+        self.flush_unresolved();
         let t = EfbTargets::new(&self.device, scale, width, self.samples);
         if let Some(c) = &mut self.copier {
             c.set_efb(&self.device, &t.efb_view);
@@ -476,6 +488,7 @@ impl Renderer {
         }
         (self.efb, self.efb_view, self.efb_msaa, self.depth_view) =
             (t.efb, t.efb_view, t.efb_msaa, t.depth_view);
+        self.efb_msaa_dirty = false;
         self.known = Known::new();
         (self.scale, self.width) = (scale, width);
         for (_, c) in self.gpu_copies.drain() {

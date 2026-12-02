@@ -334,6 +334,8 @@ pub struct Renderer {
     efb_view: wgpu::TextureView,
     /// The multisampled EFB the draws go to, with `samples` above 1, resolved into `efb`.
     efb_msaa: Option<wgpu::TextureView>,
+    /// Whether `efb_msaa` has draws or color clears not yet resolved into `efb`.
+    efb_msaa_dirty: bool,
     samples: u32,
     depth_view: wgpu::TextureView,
     uniform_layout: wgpu::BindGroupLayout,
@@ -646,6 +648,7 @@ impl Renderer {
         let mut r = Renderer {
             efb_view: targets.efb_view,
             efb_msaa: targets.efb_msaa,
+            efb_msaa_dirty: false,
             samples,
             depth_view: targets.depth_view,
             efb: targets.efb,
@@ -963,7 +966,13 @@ impl Renderer {
         let right = (left + bits(wh, 0, 10) + 1).min(EFB_WIDTH);
         let bottom = (top + bits(wh, 10, 10) + 1).min(EFB_HEIGHT);
         let t = std::time::Instant::now();
-        self.flush();
+        // Depth-only copies read `depth_view`, not resolved color `efb_view`.
+        let reads_color = bits(value, 14, 1) != 0 || bits(state.bp[0x43], 0, 3) != 3;
+        if reads_color {
+            self.flush();
+        } else {
+            self.flush_unresolved();
+        }
         if let Some(d) = &mut self.digest {
             d.add(u64::from(value) << 32 ^ hash_bytes(bytemuck::cast_slice(&state.bp[0x49..0x55])));
         }

@@ -569,18 +569,27 @@ impl Renderer {
         [x, y, clip[2] + w, w]
     }
 
-    /// Draws what's batched into the EFB, after the pending clear: everything that reads the
-    /// EFB (copies, readbacks) flushes first, so a clear with nothing drawn after it still
-    /// happens, in a pass of its own.
+    /// Draws what's batched into the EFB, after the pending clear, resolving the multisampled EFB
+    /// into `self.efb` so any subsequent reader (copies, readbacks) sees up-to-date color pixels.
     pub(crate) fn flush(&mut self) {
+        self.flush_mode(true);
+    }
+
+    /// Draws what's batched into the EFB without resolving the multisampled EFB (for mid-frame
+    /// batch splits, pre-clear flushes, depth-only copies, and resize).
+    pub(crate) fn flush_unresolved(&mut self) {
+        self.flush_mode(false);
+    }
+
+    fn flush_mode(&mut self, resolve: bool) {
         let t = self.profile.is_some().then(std::time::Instant::now);
-        self.flush_untimed();
+        self.flush_untimed(resolve);
         if let (Some(p), Some(t)) = (&mut self.profile, t) {
             p.flush_all += t.elapsed();
         }
     }
 
-    fn flush_untimed(&mut self) {
+    fn flush_untimed(&mut self, resolve: bool) {
         let clear = std::mem::take(&mut self.pending_clear);
         if let Some(mut d) = self.digest.take() {
             d.flush(clear, self);
@@ -590,11 +599,20 @@ impl Renderer {
             if let Some(m) = &mut self.gpu_meshes {
                 m.drop_batch();
             }
-            if clear.color.is_some() || clear.depth.is_some() {
+            let has_clear = clear.color.is_some() || clear.depth.is_some();
+            let need_resolve = resolve
+                && self.efb_msaa.is_some()
+                && (self.efb_msaa_dirty || clear.color.is_some());
+            if has_clear || need_resolve {
                 let mut encoder = self.device.create_command_encoder(&Default::default());
                 let time = self.pass_time(gpu_time::Stage::Scene);
-                drop(self.efb_pass(&mut encoder, clear, &time));
+                drop(self.efb_pass(&mut encoder, clear, need_resolve, &time));
                 self.queue.submit(encoder);
+                if need_resolve {
+                    self.efb_msaa_dirty = false;
+                } else if clear.color.is_some() && self.efb_msaa.is_some() {
+                    self.efb_msaa_dirty = true;
+                }
             }
             return;
         }
@@ -712,8 +730,9 @@ impl Renderer {
         ready(&self.commands, &mut self.tev);
         let mut changes = [0u64; 4];
         let (mut specialized_calls, mut uber_calls) = (0, 0);
+        let do_resolve = resolve && self.efb_msaa.is_some();
         {
-            let mut pass = self.efb_pass(&mut encoder, clear, &time);
+            let mut pass = self.efb_pass(&mut encoder, clear, do_resolve, &time);
             pass.set_bind_group(2, vgroup, &[]);
             pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
             // Each state set only when it changes.
@@ -778,6 +797,9 @@ impl Renderer {
                 *n += c;
             }
             p.flushes += 1;
+        }
+        if self.efb_msaa.is_some() {
+            self.efb_msaa_dirty = !do_resolve;
         }
         self.queue.submit(encoder);
         self.vertices.clear();
@@ -891,7 +913,7 @@ impl Renderer {
         }
         // Draw calls queued so far go to the GPU while more come, a pass at a time.
         if self.flush_at.is_some_and(|n| self.commands.len() >= n) {
-            self.flush();
+            self.flush_unresolved();
         }
         let tg = texgens(state) as u32;
         let frame = self.frame;
@@ -974,7 +996,7 @@ impl Renderer {
             *self.unsupported.entry(what).or_default() += n;
         }
         if self.flush_at.is_some_and(|n| self.commands.len() >= n) {
-            self.flush();
+            self.flush_unresolved();
         }
         let mut built = std::mem::take(&mut self.built);
         built.clear();
@@ -1057,7 +1079,7 @@ impl Renderer {
         }
         // Draw calls queued so far go to the GPU while more come, a pass at a time.
         if self.flush_at.is_some_and(|n| self.commands.len() >= n) {
-            self.flush();
+            self.flush_unresolved();
         }
         let first = self.indices.len() as u32;
         let count = d.indices.len() as u32;
