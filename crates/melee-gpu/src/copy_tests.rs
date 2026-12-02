@@ -592,3 +592,67 @@ fn footprints_contiguous_read_and_skip_already_checked_in_same_frame() {
     assert_eq!(gone2.len(), 1);
     assert!(gone2[0].takes(0x1000, 0));
 }
+
+/// When `Memory::write_generation` reports `Some(gen)`, `Footprints` skips hashing entries already
+/// verified at `gen` across frames, and re-hashes immediately once `gen` advances.
+#[test]
+fn footprints_skip_hashing_when_write_generation_is_unchanged() {
+    use std::cell::{Cell, RefCell};
+    struct GenRam {
+        bytes: RefCell<Vec<u8>>,
+        write_gen: Cell<u64>,
+        reads: Cell<usize>,
+    }
+    impl melee_gx::Memory for GenRam {
+        fn read(&self, phys: u32, out: &mut [u8]) {
+            self.reads.set(self.reads.get() + 1);
+            let at = phys as usize;
+            out.copy_from_slice(&self.bytes.borrow()[at..at + out.len()]);
+        }
+        fn write_generation(&self) -> Option<u64> {
+            Some(self.write_gen.get())
+        }
+    }
+    let ram = GenRam {
+        bytes: RefCell::new(vec![0x22; 0x6000]),
+        write_gen: Cell::new(10),
+        reads: Cell::new(0),
+    };
+    let mut fp = copy::Footprints::default();
+    let f = copy::Footprint {
+        address: 0x1000,
+        stride: 128,
+        row_bytes: 128,
+        rows: 8,
+    };
+    fp.record(f, 0, &ram);
+    assert_eq!(ram.reads.get(), 1);
+
+    // Next frame with unchanged write_generation: both check paths do zero reads.
+    fp.new_frame();
+    assert_eq!(fp.take_if_overwritten(0x1000, &ram), None);
+    assert!(fp.take_overwritten(&ram).is_empty());
+    assert_eq!(
+        ram.reads.get(),
+        1,
+        "unchanged write_generation must skip re-hashing"
+    );
+
+    // Unrelated write bumps generation without touching f: hashes once, records new gen, then skips.
+    fp.new_frame();
+    ram.write_gen.set(11);
+    assert!(fp.take_overwritten(&ram).is_empty());
+    assert_eq!(ram.reads.get(), 2);
+    fp.new_frame();
+    assert!(fp.take_overwritten(&ram).is_empty());
+    assert_eq!(ram.reads.get(), 2);
+
+    // Write touching f bumps generation: overwrite is detected on the very next check.
+    fp.new_frame();
+    ram.bytes.borrow_mut()[0x1080] = 0xAA;
+    ram.write_gen.set(12);
+    let gone = fp.take_overwritten(&ram);
+    assert_eq!(ram.reads.get(), 3);
+    assert_eq!(gone.len(), 1);
+    assert!(gone[0].takes(0x1000, 0));
+}

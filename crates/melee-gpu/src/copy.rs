@@ -186,13 +186,14 @@ pub(crate) fn encode_texels(c: &Copied, texels: &[u8]) -> Vec<(u32, Vec<u8>)> {
         .collect()
 }
 
-/// Where copies from the EFB went, with each copy's number (counting the copies to textures)
-/// and a hash of the memory under it as the copy was made. The game never sees what a copy
-/// writes (the renderer keeps it), so memory that later hashes differently was written over by
-/// the game, and on hardware the copy would be gone.
+/// Where copies from the EFB went, with each copy's number (counting the copies to textures),
+/// a hash of the memory under it as the copy was made, and the memory write generation at which
+/// that hash was last confirmed unchanged. The game never sees what a copy writes (the renderer
+/// keeps it), so memory that later hashes differently was written over by the game, and on
+/// hardware the copy would be gone.
 #[derive(Default)]
 pub(crate) struct Footprints {
-    entries: FxHashMap<u32, (Footprint, u64, u64)>,
+    entries: FxHashMap<u32, (Footprint, u64, u64, Option<u64>)>,
     checked: FxHashSet<u32>,
     scratch: Vec<u8>,
 }
@@ -237,14 +238,15 @@ fn hash_footprint(f: &Footprint, mem: &dyn Memory, scratch: &mut Vec<u8>) -> u64
 impl Footprints {
     /// Notes copy number `copy` to `f`, with the memory under it as it stands.
     pub fn record(&mut self, f: Footprint, copy: u64, mem: &dyn Memory) {
+        let write_gen = mem.write_generation();
         let hash = hash_footprint(&f, mem, &mut self.scratch);
         self.checked.remove(&f.address);
-        self.entries.insert(f.address, (f, copy, hash));
+        self.entries.insert(f.address, (f, copy, hash, write_gen));
     }
 
     /// Forgets the copies that reach into `start..end`.
     pub fn forget(&mut self, start: u32, end: u32) {
-        self.entries.retain(|_, (f, _, _)| {
+        self.entries.retain(|_, (f, _, _, _)| {
             let (s, e) = f.span();
             let (s, e) = (s & crate::PHYS_MASK, e & crate::PHYS_MASK);
             !melee_gx::overlaps(s, e.saturating_sub(s), start, end)
@@ -262,11 +264,19 @@ impl Footprints {
     /// Forgets the copy at `address` if the game has written its memory since, returning its
     /// span and number.
     pub fn take_if_overwritten(&mut self, address: u32, mem: &dyn Memory) -> Option<Gone> {
-        let (f, copy, hash) = *self.entries.get(&address)?;
+        let (f, copy, hash, verified_gen) = *self.entries.get(&address)?;
         if self.checked.contains(&address) {
             return None;
         }
+        let write_gen = mem.write_generation();
+        if write_gen.is_some() && verified_gen == write_gen {
+            self.checked.insert(address);
+            return None;
+        }
         if hash_footprint(&f, mem, &mut self.scratch) == hash {
+            if let Some(entry) = self.entries.get_mut(&address) {
+                entry.3 = write_gen;
+            }
             self.checked.insert(address);
             return None;
         }
@@ -279,14 +289,20 @@ impl Footprints {
     /// numbers.
     pub fn take_overwritten(&mut self, mem: &dyn Memory) -> Vec<Gone> {
         let mut gone = Vec::new();
+        let write_gen = mem.write_generation();
         let checked = &self.checked;
         let scratch = &mut self.scratch;
-        self.entries.retain(|addr, (f, copy, hash)| {
+        self.entries.retain(|addr, (f, copy, hash, verified_gen)| {
             if checked.contains(addr) {
                 return true;
             }
+            if write_gen.is_some() && *verified_gen == write_gen {
+                return true;
+            }
             let same = hash_footprint(f, mem, scratch) == *hash;
-            if !same {
+            if same {
+                *verified_gen = write_gen;
+            } else {
                 gone.push(Gone::of(f, *copy));
             }
             same

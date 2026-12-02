@@ -295,7 +295,7 @@ impl Platform {
         self.after(next);
         self.finish_replay_step(s, was_live);
         if let (Some(k), Some(card)) = (&mut self.kept, s.card.as_ref().and_then(|c| c.card())) {
-            for name in k.update(card.image()) {
+            for name in k.update_card(card) {
                 eprintln!("saved {name}");
             }
         }

@@ -917,7 +917,7 @@ impl App {
     /// while the screen holds it through a scene's load.
     fn show_again(&mut self) {
         if let (Some(shown), Some(image)) = (&mut self.shown, &self.last_image) {
-            let _ = shown.present(&self.gpu, image, None, |_, _, _| None);
+            let _ = shown.present_frame(&self.gpu, image, None);
         }
     }
 
@@ -1916,29 +1916,37 @@ impl App {
             return None;
         }
         let mut drawn_bar = None;
-        let presented = shown.present(gpu, &frame, scan, |view, w, h| {
-            let mut sub = None;
-            if let (Some(p), Some(text)) = (overlay, text) {
-                sub = Some(latency::overlay(p, gpu, &text, view, w, h));
-            }
-            if let (Some(p), Some(b)) = (bar_painter, &bar) {
-                let (rect, s) = viewer::bar(p, gpu, b, view, w, h);
-                drawn_bar = Some(rect);
-                sub = Some(s);
-            }
-            match (note_painter, note) {
-                (Some(p), Some(text)) => sub = Some(front::note(p, gpu, &text, view, w, h)),
-                (Some(p), None) if options => {
-                    sub = Some(front::options_line(p, gpu, aspect, view, w, h));
+        let has_over = (overlay.is_some() && text.is_some())
+            || (bar_painter.is_some() && bar.is_some())
+            || (note_painter.is_some() && (note.is_some() || options))
+            || probe.is_some();
+        let presented = if has_over {
+            shown.present(gpu, &frame, scan, |view, w, h| {
+                let mut sub = None;
+                if let (Some(p), Some(text)) = (overlay, text) {
+                    sub = Some(latency::overlay(p, gpu, &text, view, w, h));
                 }
-                _ => {}
-            }
-            // Last, over everything.
-            if let Some((p, format)) = probe {
-                sub = Some(p.draw(&gpu.device, &gpu.queue, view, format, w, h));
-            }
-            sub
-        });
+                if let (Some(p), Some(b)) = (bar_painter, &bar) {
+                    let (rect, s) = viewer::bar(p, gpu, b, view, w, h);
+                    drawn_bar = Some(rect);
+                    sub = Some(s);
+                }
+                match (note_painter, note) {
+                    (Some(p), Some(text)) => sub = Some(front::note(p, gpu, &text, view, w, h)),
+                    (Some(p), None) if options => {
+                        sub = Some(front::options_line(p, gpu, aspect, view, w, h));
+                    }
+                    _ => {}
+                }
+                // Last, over everything.
+                if let Some((p, format)) = probe {
+                    sub = Some(p.draw(&gpu.device, &gpu.queue, view, format, w, h));
+                }
+                sub
+            })
+        } else {
+            shown.present_frame(gpu, &frame, scan)
+        };
         self.cursor.set_bar_rect(drawn_bar);
         if self.last_image.is_none()
             && !FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -3055,15 +3063,15 @@ impl App {
         }
         let (gpu, painter) = (&self.gpu, &mut self.bar_painter);
         let mut drawn_bar = None;
-        let _ = shown.present(gpu, image, None, |view, w, h| {
-            if let (Some(p), Some(b)) = (painter, &bar) {
+        if let (Some(p), Some(b)) = (painter.as_mut(), &bar) {
+            let _ = shown.present(gpu, image, None, |view, w, h| {
                 let (rect, sub) = viewer::bar(p, gpu, b, view, w, h);
                 drawn_bar = Some(rect);
                 Some(sub)
-            } else {
-                None
-            }
-        });
+            });
+        } else {
+            let _ = shown.present_frame(gpu, image, None);
+        }
         self.cursor.set_bar_rect(drawn_bar);
     }
 

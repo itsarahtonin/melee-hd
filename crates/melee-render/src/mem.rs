@@ -278,6 +278,9 @@ pub struct Space {
     write_gen: AtomicU64,
 }
 
+/// Per-`Space` generation prefix so two distinct `Space` instances never share a `write_gen` value.
+static NEXT_SPACE_GEN: AtomicU64 = AtomicU64::new(1);
+
 impl Default for Space {
     fn default() -> Self {
         Space {
@@ -292,7 +295,7 @@ impl Default for Space {
             dol: Vec::new(),
             overlay: Mutex::new(Vec::new()),
             overlaid: AtomicBool::new(false),
-            write_gen: AtomicU64::new(0),
+            write_gen: AtomicU64::new(NEXT_SPACE_GEN.fetch_add(1, Ordering::Relaxed) << 36),
         }
     }
 }

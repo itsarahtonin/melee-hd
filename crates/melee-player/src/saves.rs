@@ -100,6 +100,9 @@ pub fn read_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 pub struct Kept {
     dir: PathBuf,
     image: Vec<u8>,
+    last_write_gen: Option<u64>,
+    #[cfg(test)]
+    image_compares: u64,
     files: BTreeMap<String, Vec<u8>>,
 }
 
@@ -134,17 +137,37 @@ impl Kept {
             dir: dir.to_owned(),
             files: files_of(&image),
             image: image.clone(),
+            last_write_gen: None,
+            #[cfg(test)]
+            image_compares: 0,
         };
         (image, kept)
+    }
+
+    /// O(1) per-tick wrapper around [`Kept::update`] that short-circuits on `card.write_gen()`
+    /// whenever the card has not been written since the last check.
+    pub fn update_card(&mut self, card: &Card) -> Vec<String> {
+        let write_gen = card.write_gen();
+        if self.last_write_gen == Some(write_gen) {
+            return Vec::new();
+        }
+        let written = self.update(card.image());
+        self.last_write_gen = Some(write_gen);
+        written
     }
 
     /// Writes what the card changed since the last call: each changed file whole, the old one
     /// kept in the backups, and a file the card no longer holds moved there. Returns the names
     /// written.
     pub fn update(&mut self, image: &[u8]) -> Vec<String> {
+        #[cfg(test)]
+        {
+            self.image_compares += 1;
+        }
         if image == self.image.as_slice() {
             return Vec::new();
         }
+        self.last_write_gen = None;
         self.image.clear();
         self.image.extend_from_slice(image);
         let now = files_of(image);
@@ -350,6 +373,37 @@ mod tests {
         unlock_all(&dir, 900_000_000).unwrap();
         assert_eq!(unlocked(&dir), Some(true));
         assert!(backups(&dir).join(format!("{SAVE_FILE}.bak")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Kept::update_card` short-circuits on `Card::write_gen()` without comparing the 512 KiB
+    /// card image on steady-state ticks, and immediately persists changes when the card mutates.
+    #[test]
+    fn kept_update_card_skips_when_write_gen_matches_and_saves_on_change() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-saves-gen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (image, mut kept) = Kept::open(&dir);
+        let mut card = Card::from_image(image).unwrap();
+
+        // First tick compares once and records the card's write_gen; subsequent unchanged ticks
+        // skip the 512 KiB comparison completely.
+        assert!(kept.update_card(&card).is_empty());
+        assert_eq!(kept.image_compares, 1);
+        for _ in 0..10 {
+            assert!(kept.update_card(&card).is_empty());
+        }
+        assert_eq!(
+            kept.image_compares, 1,
+            "unchanged Card::write_gen must skip 512 KiB image compare"
+        );
+
+        // Mutating the card advances write_gen and triggers an update check on the next tick.
+        card.format(&console(), 42);
+        assert!(kept.update_card(&card).is_empty());
+        assert_eq!(kept.image_compares, 2);
+        assert!(kept.update_card(&card).is_empty());
+        assert_eq!(kept.image_compares, 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

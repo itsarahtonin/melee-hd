@@ -931,8 +931,8 @@ impl Blit {
 
     /// Draws `frame` into `view` (`w` by `h`), letterboxed to the aspect ratio shown; with no
     /// frame, only the black around it. With Supersampling or Sharpening on, through their
-    /// passes ([`melee_gpu::post`]); else the plain blit. Returns the queue submission index when
-    /// the plain blit submitted directly.
+    /// passes ([`melee_gpu::post`]); else the plain blit. Submits directly and returns the
+    /// queue submission index.
     pub fn draw(
         &self,
         gpu: &Gpu,
@@ -945,6 +945,21 @@ impl Blit {
         self.draw_filtered(gpu, frame, view, w, h, filters)
     }
 
+    /// Encodes [`Blit::draw`] into `encoder` without submitting it so the caller can fold
+    /// [`melee_gpu::GpuTimer::end_frame_into`] into the same submission.
+    pub fn encode(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: Option<&wgpu::Texture>,
+        view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+    ) {
+        let filters = FILTERS.lock().unwrap().clone();
+        self.encode_filtered(gpu, encoder, frame, view, (w, h), filters);
+    }
+
     /// [`Blit::draw`] through `filters`.
     fn draw_filtered(
         &self,
@@ -955,15 +970,38 @@ impl Blit {
         h: u32,
         filters: melee_gpu::post::Filters,
     ) -> Option<wgpu::SubmissionIndex> {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        self.encode_filtered(gpu, &mut encoder, frame, view, (w, h), filters);
+        let submission = {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            gpu.queue.submit([encoder.finish()])
+        };
+        Some(submission)
+    }
+
+    /// Encodes [`Blit::draw`] through `filters` into `encoder`.
+    fn encode_filtered(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: Option<&wgpu::Texture>,
+        view: &wgpu::TextureView,
+        (w, h): (u32, u32),
+        filters: melee_gpu::post::Filters,
+    ) {
         let device = &gpu.device;
         if let Some(frame) = frame
             && !filters.is_off()
         {
             let mut post = self.post.lock().unwrap();
-            let post = post.get_or_insert_with(|| melee_gpu::post::Post::new(device, self.format));
-            post.draw(
+            let post = post.get_or_insert_with(|| {
+                let cache = gpu.pipeline_cache();
+                melee_gpu::post::Post::with_cache(device, self.format, cache.as_ref())
+            });
+            post.draw_into(
                 device,
                 &gpu.queue,
+                encoder,
                 frame,
                 view,
                 picture(w, h),
@@ -974,7 +1012,7 @@ impl Blit {
             *PRESET_LOADING.lock().unwrap() = post.preset_loading_since();
             (self.notice.lock().unwrap()).found(&filters.screen, &state, Instant::now());
             *PRESET.lock().unwrap() = Some((filters, state));
-            return None;
+            return;
         }
         if let Some(post) = self.post.lock().unwrap().as_mut() {
             // A preset no longer asked for is dropped.
@@ -994,7 +1032,6 @@ impl Blit {
                 frame,
             )
         });
-        let mut encoder = device.create_command_encoder(&Default::default());
         let time = gpu
             .timer
             .as_ref()
@@ -1022,11 +1059,6 @@ impl Blit {
                 pass.draw(0..3, 0..1);
             }
         }
-        let submission = {
-            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-            gpu.queue.submit([encoder.finish()])
-        };
-        Some(submission)
     }
 }
 
@@ -1286,6 +1318,23 @@ impl Shown {
         self.config.present_mode
     }
 
+    /// Shows a frame now with no extra overlay, folding the blit/post pass and GPU timestamp
+    /// resolve into a single `CommandEncoder` / `queue.submit` whenever no notice or flicker scan
+    /// is active.
+    pub fn present_frame(
+        &mut self,
+        gpu: &Gpu,
+        frame: &melee_gpu::Frame,
+        scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
+    ) -> Option<Presented> {
+        self.present_inner(
+            gpu,
+            frame,
+            scan,
+            None::<fn(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>>,
+        )
+    }
+
     /// Shows a frame now, with the notice of a preset that failed (else the notice at start) and
     /// `over` drawn over it (`over` given the image's view, width and height); the flicker scan,
     /// when on, scans the image before them.
@@ -1295,6 +1344,16 @@ impl Shown {
         frame: &melee_gpu::Frame,
         scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
         over: impl FnOnce(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>,
+    ) -> Option<Presented> {
+        self.present_inner(gpu, frame, scan, Some(over))
+    }
+
+    fn present_inner(
+        &mut self,
+        gpu: &Gpu,
+        frame: &melee_gpu::Frame,
+        scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
+        over: Option<impl FnOnce(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>>,
     ) -> Option<Presented> {
         let texture = frame.texture.as_ref()?;
         // The statistics name only the latest frame shown: read them each frame.
@@ -1307,40 +1366,58 @@ impl Shown {
         let (w, h) = (self.config.width, self.config.height);
         let blank = scan.as_ref().is_some_and(|(s, _)| s.blank_next());
         let shown = (!blank).then_some(texture);
-        let mut submission = self.blit.draw(gpu, shown, &view, w, h);
-        if let Some((scan, meta)) = scan {
-            let [x, y, vw, vh] = picture(w, h).map(|v| v.round() as u32);
-            let blit = &self.blit;
-            let fill = |ring: &wgpu::TextureView| {
-                blit.draw(gpu, shown, ring, w, h);
-            };
-            scan.record(gpu, &out.texture, self.copyable, fill, [x, y, vw, vh], meta);
-            submission = None;
-        }
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        self.blit.encode(gpu, &mut encoder, shown, &view, w, h);
         let now = Instant::now();
         let notice = (self.blit.notice(now)).or_else(|| start_notice(now).map(str::to_owned));
-        match notice {
-            Some(line) => {
-                let format = self.config.format;
-                let painter = self.notice.get_or_insert_with(|| {
-                    let mut p = crate::ui::Painter::new(gpu, format);
-                    p.clear = false;
-                    p
-                });
-                submission = Some(draw_notice(painter, gpu, &line, &view, w, h));
+        let submission = if scan.is_none() && notice.is_none() && over.is_none() {
+            self.notice = None;
+            let resolved = gpu.timer.as_ref().map(|t| t.end_frame_into(&mut encoder));
+            let submission = {
+                let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+                gpu.queue.submit([encoder.finish()])
+            };
+            if let Some(r) = resolved {
+                r.map();
             }
-            None => self.notice = None,
-        }
-        if let Some(sub) = over(&view, w, h) {
-            submission = Some(sub);
-        }
-        gpu.end_frame();
-        // Done when the GPU has finished everything the frame submitted (avoiding an empty submit
-        // on the hot path when blit/notice/over already returned their SubmissionIndex).
-        let submission = submission.unwrap_or_else(|| {
-            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-            gpu.queue.submit(std::iter::empty())
-        });
+            submission
+        } else {
+            let mut submission = Some({
+                let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+                gpu.queue.submit([encoder.finish()])
+            });
+            if let Some((scan, meta)) = scan {
+                let [x, y, vw, vh] = picture(w, h).map(|v| v.round() as u32);
+                let blit = &self.blit;
+                let fill = |ring: &wgpu::TextureView| {
+                    blit.draw(gpu, shown, ring, w, h);
+                };
+                scan.record(gpu, &out.texture, self.copyable, fill, [x, y, vw, vh], meta);
+                submission = None;
+            }
+            match notice {
+                Some(line) => {
+                    let format = self.config.format;
+                    let painter = self.notice.get_or_insert_with(|| {
+                        let mut p = crate::ui::Painter::new(gpu, format);
+                        p.clear = false;
+                        p
+                    });
+                    submission = Some(draw_notice(painter, gpu, &line, &view, w, h));
+                }
+                None => self.notice = None,
+            }
+            if let Some(over) = over
+                && let Some(sub) = over(&view, w, h)
+            {
+                submission = Some(sub);
+            }
+            gpu.end_frame();
+            submission.unwrap_or_else(|| {
+                let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+                gpu.queue.submit(std::iter::empty())
+            })
+        };
         let number = self.queue_present(gpu, out);
         Some(Presented {
             acquire,
@@ -1543,22 +1620,32 @@ impl Offscreen {
         submitted
     }
 
-    /// Draws a frame into the target without waiting: the submission the GPU finishes it with,
-    /// as a window's present leaves the frame in flight.
+    /// Draws a frame into the target without waiting, folding blit/post and GPU timestamp resolve
+    /// into one `CommandEncoder` / `queue.submit` as a window's present does.
     pub fn present_queued(
         &mut self,
         gpu: &Gpu,
         frame: &melee_gpu::Frame,
     ) -> Option<wgpu::SubmissionIndex> {
         let texture = frame.texture.as_ref()?;
-        let sub = self
-            .blit
-            .draw(gpu, Some(texture), &self.view, self.width, self.height);
-        gpu.end_frame();
-        Some(sub.unwrap_or_else(|| {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        self.blit.encode(
+            gpu,
+            &mut encoder,
+            Some(texture),
+            &self.view,
+            self.width,
+            self.height,
+        );
+        let resolved = gpu.timer.as_ref().map(|t| t.end_frame_into(&mut encoder));
+        let sub = {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-            gpu.queue.submit(std::iter::empty())
-        }))
+            gpu.queue.submit([encoder.finish()])
+        };
+        if let Some(r) = resolved {
+            r.map();
+        }
+        Some(sub)
     }
 }
 
@@ -2183,6 +2270,37 @@ mod tests {
         {
             let c = blit.bind_cache.lock().unwrap();
             assert_eq!((c.misses, c.hits, c.entries.len()), (7, 3, 1));
+        }
+    }
+
+    /// `Offscreen::present_queued` encodes both the blit pass and `GpuTimer::end_frame_into` into
+    /// one submission and maps the timestamp readback cleanly after submit.
+    #[test]
+    fn offscreen_present_queued_resolves_gpu_times_in_single_submit() {
+        let Some(gpu) = Gpu::for_tests() else {
+            eprintln!("skipped: no hardware GPU");
+            return;
+        };
+        let (w, h) = (64, 48);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 40, 120, 255]).collect();
+        let tex = frame_texture(&gpu, w, h, &rgba);
+        let frame = melee_gpu::Frame {
+            width: w,
+            height: h,
+            rgba: Vec::new(),
+            texture: Some(tex),
+        };
+        let mut off = Offscreen::new(&gpu, w, h);
+        for _ in 0..3 {
+            assert!(off.present_queued(&gpu, &frame).is_some());
+        }
+        let _ = melee_gpu::lost::wait(&gpu.device);
+        if gpu.timer.is_some() {
+            let times = gpu.gpu_times();
+            assert!(
+                !times.is_empty(),
+                "single-submit Offscreen::present_queued must resolve and map GPU timestamps"
+            );
         }
     }
 }
