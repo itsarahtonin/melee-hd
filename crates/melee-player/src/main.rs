@@ -1870,8 +1870,11 @@ struct App {
     capture_note: Option<(String, Instant)>,
     /// `--flicker-scan`'s scan of the presented frames.
     scan: Option<flicker::Scan>,
-    /// How frames are drawn between ticks, and with Interpolate or Extrapolate, when.
+    /// How frames are drawn between ticks (the user/CLI choice), the effective mode for the
+    /// current scene (`Mode::Extrapolate` becomes `Mode::Interpolate` outside playable matches),
+    /// and when paced frames are due.
     mode: pacing::Mode,
+    effective_mode: pacing::Mode,
     pacer: Option<pacing::Pacer>,
     /// With Interpolate or Extrapolate: the ticks the frames draw from.
     paced: paced::Paced,
@@ -2269,10 +2272,11 @@ impl App {
             .map_err(|p| (panic_text(&p), report::take_last()));
         let simulated = start.elapsed();
         // Paced frames draw the session itself until a tick runs beside them: no copy.
+        let effective = self.mode.for_scene(session.run.is_match_scene());
         let made = match &f {
-            Ok(f) if self.mode.paced() => {
+            Ok(f) if effective.paced() => {
                 let next = self.delay.next().unwrap_or(pads);
-                fill_back(&mut self.paced.back, session, self.mode, f, next, false)
+                fill_back(&mut self.paced.back, session, effective, f, next, false)
             }
             _ => None,
         };
@@ -2324,10 +2328,11 @@ impl App {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.tick(pads)))
                         .map_err(|p| (panic_text(&p), report::take_last()));
                 let simulated = start.elapsed();
+                let effective = mode.for_scene(session.run.is_match_scene());
                 let made = match &f {
                     Ok(f) => {
                         let next = delay.next().unwrap_or(pads);
-                        fill_back(&mut back, &session, mode, f, next, true)
+                        fill_back(&mut back, &session, effective, f, next, true)
                     }
                     Err(_) => None,
                 };
@@ -2473,6 +2478,10 @@ impl App {
         let mut frame = None;
         let mut id = None;
         let long = !later.is_zero();
+        let effective = self
+            .mode
+            .for_scene(self.session.as_ref().expect("a match").run.is_match_scene());
+        self.effective_mode = effective;
         if self.mode.paced() {
             // A tick that draws nothing is kept too: the frames hold the image shown until a
             // tick draws again, rather than draw the last tick's draws on the new state
@@ -2492,7 +2501,7 @@ impl App {
             self.scene_rest = SceneRest::of(session);
             if let Some(old) = self
                 .paced
-                .landed(self.mode, session.game(), f, plan.due + later)
+                .landed(effective, session.game(), f, plan.due + later)
             {
                 session.recycle(old);
             }
@@ -2844,8 +2853,9 @@ impl App {
         let drawn = if self.hold.holds(now) {
             None
         } else {
+            let draw_mode = paced.mode().unwrap_or(self.effective_mode);
             paced
-                .draws(self.mode, t)
+                .draws(draw_mode, t)
                 .and_then(|(draws, blend)| match paced.shown() {
                     Some(shown) => {
                         Some(self.draw_frame_of(&rest.with(shown), draws, now, Some(blend)))
@@ -2927,6 +2937,10 @@ impl App {
     /// Starts drawing frames as `mode` says, from the next tick.
     fn start_pacing(&mut self, mode: pacing::Mode) {
         self.mode = mode;
+        self.effective_mode = self
+            .session
+            .as_ref()
+            .map_or(mode, |s| mode.for_scene(s.run.is_match_scene()));
         self.paced.clear();
         self.pending = None;
         self.prediction_failed = false;
@@ -2998,8 +3012,9 @@ impl App {
         };
         let paced = std::mem::take(&mut self.paced);
         let still = self.still.take();
+        let draw_mode = paced.mode().unwrap_or(self.effective_mode);
         let draws = (self.mode.paced())
-            .then(|| paced.draws(self.mode, 1.0).map(|(d, _)| d))
+            .then(|| paced.draws(draw_mode, 1.0).map(|(d, _)| d))
             .flatten()
             .or_else(|| still.as_ref().map(|f| f.draws.as_slice()));
         let image = match draws.filter(|d| !d.is_empty()) {
@@ -3035,7 +3050,7 @@ impl App {
         fifo: &[u8],
     ) -> bool {
         let about = capture::About {
-            mode: self.mode.key(),
+            mode: self.effective_mode.key(),
             tick: self.ticks,
             scale: self.scale,
             msaa: self.msaa,
@@ -3095,8 +3110,9 @@ impl App {
         };
         let paced = std::mem::take(&mut self.paced);
         let still = self.still.take();
+        let draw_mode = paced.mode().unwrap_or(self.effective_mode);
         let draws = (self.mode.paced())
-            .then(|| paced.draws(self.mode, 1.0).map(|(d, _)| d))
+            .then(|| paced.draws(draw_mode, 1.0).map(|(d, _)| d))
             .flatten()
             .or_else(|| still.as_ref().map(|f| f.draws.as_slice()));
         let mut saved = false;
@@ -3247,7 +3263,7 @@ impl App {
         // Kept to draw the settings panel over.
         self.last_image = Some(frame);
         if let Some(s) = &mut self.scan
-            && let Some(dir) = s.collect(gpu, self.mode.key()).pop()
+            && let Some(dir) = s.collect(gpu, self.effective_mode.key()).pop()
         {
             self.capture_next = Some(dir.join("after"));
         }
@@ -3650,6 +3666,9 @@ impl App {
         self.timing = s.tick_timing;
         self.margin = Duration::from_secs_f64(f64::from(s.jit_margin) / 1000.0);
         self.mode = s.high_refresh;
+        self.effective_mode = self.session.as_ref().map_or(s.high_refresh, |sess| {
+            s.high_refresh.for_scene(sess.run.is_match_scene())
+        });
         self.args.record = s.record;
         self.args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
         self.args.compress_replays = s.compress_replays;
@@ -6545,6 +6564,11 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         capture_note: None,
         scan,
         mode: if args.front {
+            args.high_refresh
+        } else {
+            pacing::Mode::Off
+        },
+        effective_mode: if args.front {
             args.high_refresh
         } else {
             pacing::Mode::Off

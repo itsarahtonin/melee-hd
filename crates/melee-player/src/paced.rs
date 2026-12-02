@@ -162,6 +162,9 @@ impl Back {
 pub struct Paced {
     /// The latest tick's frame and when the tick was due.
     latest: Option<(Frame, Instant)>,
+    /// The effective mode the latest tick landed with, so frames drawn beside the next tick
+    /// keep matching the latest tick's blend buffers across scene transitions.
+    mode: Option<Mode>,
     /// The state the frames draw while the next tick runs beside them: a copy of what the latest
     /// tick left, when `current`. A tick that ran on the frames' thread makes none: the frames
     /// draw the real state until the next tick runs beside them ([`Paced::make_current`]).
@@ -185,10 +188,16 @@ impl Paced {
         self.latest.take().map(|(f, _)| f)
     }
 
+    /// The effective mode the latest tick landed with, if any.
+    pub fn mode(&self) -> Option<Mode> {
+        self.mode
+    }
+
     /// Forgets every tick, for a new match or mode. What a tick that just ran filled in the
     /// back stays, for its landing ([`Paced::landed`]): the paced frames start again from it.
     pub fn clear(&mut self) {
         self.latest = None;
+        self.mode = None;
         self.before.clear();
         self.after.clear();
         self.toward.clear();
@@ -214,6 +223,16 @@ impl Paced {
             std::mem::swap(&mut self.shown, &mut self.back.copy);
         }
         std::mem::swap(&mut self.toward, &mut self.back.toward);
+        if self.mode != Some(mode) {
+            self.before.clear();
+            self.after.clear();
+            if mode != Mode::Extrapolate {
+                self.toward.clear();
+                self.back.toward.clear();
+                self.back.predictor.clear();
+            }
+            self.mode = Some(mode);
+        }
         if mode == Mode::Interpolate && !f.draws.is_empty() {
             // B is this tick; A, the last that drew, whose transforms were kept then.
             std::mem::swap(&mut self.before, &mut self.after);
@@ -255,6 +274,12 @@ impl Paced {
     #[cfg(test)]
     pub fn predicted(&self) -> bool {
         self.toward.is_filled()
+    }
+
+    /// Whether the frames blend from a captured previous tick (Interpolate's `before`).
+    #[cfg(test)]
+    pub fn interpolated(&self) -> bool {
+        self.before.is_filled()
     }
 
     /// When the latest tick was due.
@@ -473,5 +498,54 @@ mod tests {
         assert_eq!(taken.draws.len(), 1);
         assert!(p.take_latest().is_none());
         p.clear();
+    }
+
+    /// Switching effective modes (`Interpolate -> Extrapolate -> Interpolate`) in `Paced::landed`
+    /// clears stale blend captures so scene transitions never blend across unrelated scenes.
+    #[test]
+    fn mode_transitions_clear_stale_blend_buffers() {
+        crate::on_game_stack(|| {
+            let game = Box::<Game>::default();
+            let mut p = Paced::default();
+            let frame = || Frame {
+                events: Vec::new(),
+                pads: Default::default(),
+                ended: false,
+                draws: vec![melee_sim::hsd::display::Draw::SnapCopy],
+            };
+            let due = Instant::now();
+
+            // Two menu ticks in Interpolate: tick 0 fills `after` (`before` empty), tick 1 fills `before`.
+            p.landed(Mode::Interpolate, &game, frame(), due);
+            assert_eq!(p.mode(), Some(Mode::Interpolate));
+            assert!(!p.interpolated());
+            assert!(!p.predicted());
+            p.landed(Mode::Interpolate, &game, frame(), due);
+            assert!(p.interpolated());
+            assert!(!p.predicted());
+
+            // Enter a match in Extrapolate with a predicted `back.toward`: `before`/`after` clear,
+            // `toward` takes the prediction.
+            p.back.toward.fill(&game, &frame().draws);
+            p.landed(Mode::Extrapolate, &game, frame(), due);
+            assert_eq!(p.mode(), Some(Mode::Extrapolate));
+            assert!(!p.interpolated(), "stale Interpolate capture must clear");
+            assert!(p.predicted());
+
+            // Exit match back to Results/CSS in Interpolate: `toward` clears, and tick 0 has an
+            // empty `before` (drawn exact, no stale blend from before the match).
+            p.landed(Mode::Interpolate, &game, frame(), due);
+            assert_eq!(p.mode(), Some(Mode::Interpolate));
+            assert!(!p.predicted(), "stale Extrapolate prediction must clear");
+            assert!(
+                !p.interpolated(),
+                "first Interpolate tick after Extrapolate must not blend from stale before"
+            );
+
+            // Second Interpolate tick starts blending `N-1 -> N` normally.
+            p.landed(Mode::Interpolate, &game, frame(), due);
+            assert!(p.interpolated());
+            assert!(!p.predicted());
+        });
     }
 }

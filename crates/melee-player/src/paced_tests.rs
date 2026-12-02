@@ -235,3 +235,342 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
         );
     });
 }
+
+/// On the character select screen (CSS), `Mode::Extrapolate` resolves to `Mode::Interpolate`
+/// via `Mode::for_scene(run.is_match_scene())`, skipping `Predictor::predict_to` and blending
+/// `N-1 -> N`. Releasing the stick abruptly after moving the P1 CSS hand right produces zero
+/// overshoot and zero backward snapback across sub-frames, whereas raw `Mode::Extrapolate` on
+/// the same CSS ticks overshoots past the resting X and snaps back when the release lands.
+/// Skips without `SSBM_DISC` and `SSBM_RS_LOCAL`.
+#[test]
+fn css_stick_release_uses_interpolate_with_zero_hand_snapback() {
+    crate::on_game_stack(|| {
+        use melee_sim::game::gm::GameScene;
+        use melee_sim::game::gm::machine::scene_kind;
+        use melee_sim::hsd::jobj::JObjId;
+
+        let Some((disc, path)) = crate::live_tests::ruleset_session("select-sessions/cpus.inputs")
+        else {
+            melee_local_data::skip!("skipped: no disc or no select-sessions/cpus.inputs");
+            return;
+        };
+        let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
+        args.disc = disc;
+        args.mute = true;
+        args.bench = Some(0);
+        let mut session = crate::live_tests::powered_on(&args, &path);
+        let none = [PadStatus::default(); 4];
+
+        // Advance using the recorded feed until we are settled inside CharacterSelect.
+        let mut css_ticks = 0u32;
+        for _ in 0..2000 {
+            let f = session.tick(none);
+            session.recycle(f);
+            if scene_kind(session.game().machine.scene_info) == Some(GameScene::CharacterSelect) {
+                css_ticks += 1;
+                if css_ticks >= 30 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            scene_kind(session.game().machine.scene_info),
+            Some(GameScene::CharacterSelect),
+            "did not reach CSS"
+        );
+        assert!(
+            !session.run.is_match_scene(),
+            "CSS must not classify as a match scene"
+        );
+
+        // Detach the recorded feed so we drive live CSS stick inputs directly.
+        if let Some(p) = session.console.as_mut() {
+            p.feed = None;
+        }
+
+        // First settle P1's stick at neutral for a few ticks, then hold right, then release.
+        let mut right = [PadStatus::default(); 4];
+        right[0].stick_x = 100;
+        let script: Vec<[PadStatus; 4]> = std::iter::repeat_n(none, 4)
+            .chain(std::iter::repeat_n(right, 10))
+            .chain(std::iter::repeat_n(none, 6))
+            .collect();
+
+        let mut effective_paced = Paced::default();
+        let mut raw_extrapolate = Paced::default();
+
+        // Track every drawn joint's X translation across the hold and release ticks.
+        let mut eff_trace: std::collections::BTreeMap<u32, Vec<f32>> = Default::default();
+        let mut raw_trace: std::collections::BTreeMap<u32, Vec<f32>> = Default::default();
+        let mut tick_xs: std::collections::BTreeMap<u32, Vec<f32>> = Default::default();
+
+        for (step, &pads) in script.iter().enumerate() {
+            let f = session.tick(pads);
+            let effective = Mode::Extrapolate.for_scene(session.run.is_match_scene());
+            assert_eq!(
+                effective,
+                Mode::Interpolate,
+                "step {step}: CSS must resolve Extrapolate to Interpolate"
+            );
+
+            // Effective mode path (as App runs it): no prediction made on CSS.
+            let eff_made = crate::fill_back(
+                &mut effective_paced.back,
+                &session,
+                effective,
+                &f,
+                pads,
+                true,
+            );
+            assert!(
+                eff_made.is_none(),
+                "step {step}: Interpolate must skip Predictor::predict_to on CSS"
+            );
+
+            // Control path: raw Extrapolate with held stick input.
+            let raw_made = crate::fill_back(
+                &mut raw_extrapolate.back,
+                &session,
+                Mode::Extrapolate,
+                &f,
+                pads,
+                true,
+            );
+            if !f.draws.is_empty() {
+                assert!(
+                    raw_made.as_ref().is_some_and(Result::is_ok),
+                    "step {step}: control raw Extrapolate should predict on CSS"
+                );
+            }
+
+            let due = Instant::now();
+            let drawn_joints: std::collections::BTreeSet<u32> = f
+                .draws
+                .iter()
+                .filter_map(|d| match d {
+                    Draw::Shape { jobj, .. } => Some(jobj.0),
+                    _ => None,
+                })
+                .collect();
+
+            if let Some(old) = effective_paced.landed(effective, session.game(), f.clone(), due) {
+                session.recycle(old);
+            }
+            if let Some(old) = raw_extrapolate.landed(Mode::Extrapolate, session.game(), f, due) {
+                session.recycle(old);
+            }
+            assert!(
+                !effective_paced.predicted(),
+                "step {step}: CSS must hold no Extrapolate prediction"
+            );
+
+            // Only record after the neutral warm-up (steps 4..20: 10 hold-right + 6 release).
+            if step >= 4 {
+                for &j in &drawn_joints {
+                    let x = session.game().objs.jobjs.pool[j].mtx.m[0][3];
+                    tick_xs.entry(j).or_default().push(x);
+                }
+                for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    if let Some((s, _, b)) = effective_paced.frame(effective, t) {
+                        for &j in &drawn_joints {
+                            let x = b.joint(&s.game().objs, JObjId(j)).m[0][3];
+                            eff_trace.entry(j).or_default().push(x);
+                        }
+                    }
+                    if let Some((s, _, b)) = raw_extrapolate.frame(Mode::Extrapolate, t) {
+                        for &j in &drawn_joints {
+                            let x = b.joint(&s.game().objs, JObjId(j)).m[0][3];
+                            raw_trace.entry(j).or_default().push(x);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Find the CSS hand joints: drawn on every recorded tick, moved significantly right
+        // during the hold phase, and stopped completely during the release phase.
+        let hand_joints: Vec<u32> = tick_xs
+            .iter()
+            .filter(|(_, xs)| {
+                if xs.len() < 16 {
+                    return false;
+                }
+                let moved_right = xs[9] - xs[0] > 1.0;
+                let monotone_hold = xs[..10].windows(2).all(|w| w[1] >= w[0] - 1e-4);
+                let stopped_on_release =
+                    (xs[11] - xs[10]).abs() < 1e-4 && (xs[15] - xs[10]).abs() < 1e-4;
+                moved_right && monotone_hold && stopped_on_release
+            })
+            .map(|(&j, _)| j)
+            .collect();
+        assert!(
+            !hand_joints.is_empty(),
+            "expected to find moving P1 CSS hand joint(s)"
+        );
+
+        let mut raw_snapped_back = false;
+        for j in &hand_joints {
+            let resting_x = *tick_xs[j].last().expect("resting x");
+            let eff = &eff_trace[j];
+            for (i, w) in eff.windows(2).enumerate() {
+                assert!(
+                    w[1] >= w[0] - 1e-4,
+                    "joint {j:?} snapped backward under effective Interpolate at sample {i}: {} -> {}",
+                    w[0],
+                    w[1]
+                );
+            }
+            let max_eff = eff.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                max_eff <= resting_x + 1e-4,
+                "joint {j:?} overshot resting X {resting_x} under effective Interpolate (max {max_eff})"
+            );
+
+            // Confirm the bug exists under raw Extrapolate: the hand overshoots past resting_x
+            // on the last hold tick and then snaps backward when the stick release lands.
+            let raw = &raw_trace[j];
+            let max_raw = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let backward = raw.windows(2).any(|w| w[1] < w[0] - 0.05);
+            if max_raw > resting_x + 0.05 && backward {
+                raw_snapped_back = true;
+            }
+        }
+        assert!(
+            raw_snapped_back,
+            "control check failed: expected raw Extrapolate to overshoot and snap back on CSS stick release"
+        );
+    });
+}
+
+/// Full menu -> live match -> results -> CSS transition through `Paced` with `Mode::Extrapolate`
+/// resolved per scene via `Mode::for_scene(run.is_match_scene())`, ticking on `Ticker::beside`
+/// as the player does: menus/CSS/SSS/results run `Interpolate` (no predictions, exact at t = 1),
+/// the live match runs `Extrapolate` (predictions active, exact at t = 0), and both transitions
+/// clear stale blend buffers cleanly. Skips without `SSBM_DISC` and `SSBM_RS_LOCAL`.
+#[test]
+fn menu_match_results_transitions_switch_effective_mode_cleanly() {
+    crate::on_game_stack(|| {
+        let Some((disc, path)) = crate::live_tests::pause_fd() else {
+            melee_local_data::skip!("skipped: no disc or no ruleset sessions");
+            return;
+        };
+        let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
+        args.disc = disc;
+        args.mute = true;
+        args.bench = Some(0);
+        let mut session = crate::live_tests::powered_on(&args, &path);
+        let dol = session.dol.clone();
+        let none = [PadStatus::default(); 4];
+        let mut paced = Paced::default();
+        let ticker = Ticker::default();
+
+        let (mut pre_match_interp, mut match_extrap, mut post_match_interp) = (0u32, 0u32, 0u32);
+        let mut prev_mode: Option<Mode> = None;
+
+        for tick in 0..3100u32 {
+            let mut back = std::mem::take(&mut paced.back);
+            let ((f, effective, made), _) = ticker.beside(
+                || {
+                    let f = session.tick(none);
+                    let effective = Mode::Extrapolate.for_scene(session.run.is_match_scene());
+                    let made = crate::fill_back(&mut back, &session, effective, &f, none, true);
+                    (f, effective, made)
+                },
+                |done| {
+                    // Draw a mid-tick frame from the copy using the previous tick's landed mode,
+                    // just as `App::frames_beside` does across scene transitions.
+                    if let Some(m) = paced.mode() {
+                        let _ = paced.frame(m, 0.5);
+                    }
+                    done.wait();
+                },
+            );
+            paced.back = back;
+
+            let draws = f.draws.clone();
+            let due = Instant::now();
+            if let Some(old) = paced.landed(effective, session.game(), f, due) {
+                session.recycle(old);
+            }
+            assert_eq!(paced.mode(), Some(effective), "tick {tick}");
+
+            let transitioned = prev_mode.is_some_and(|p| p != effective);
+            match effective {
+                Mode::Interpolate => {
+                    assert!(made.is_none(), "tick {tick}: Interpolate must not predict");
+                    assert!(
+                        !paced.predicted(),
+                        "tick {tick}: Interpolate must hold no prediction"
+                    );
+                    if transitioned && !draws.is_empty() {
+                        assert!(
+                            !paced.interpolated(),
+                            "tick {tick}: first Interpolate tick after match must not blend from stale capture"
+                        );
+                        // First tick after transition draws exact at t = 0, 0.5, and 1.
+                        let own = fresh(&dol).frame(session.game(), session.data(), &draws);
+                        for t in [0.0, 0.5, 1.0] {
+                            let (s, d, b) = paced.frame(effective, t).expect("a frame");
+                            assert_eq!(
+                                fresh(&dol).frame_blended(s.game(), s.data(), d, Some(b)),
+                                own,
+                                "tick {tick}: transition frame at t = {t} must be exact"
+                            );
+                        }
+                    } else if !draws.is_empty() && tick % 250 == 0 {
+                        let own = fresh(&dol).frame(session.game(), session.data(), &draws);
+                        let (s, d, b) = paced.frame(effective, 1.0).expect("a frame");
+                        assert_eq!(
+                            fresh(&dol).frame_blended(s.game(), s.data(), d, Some(b)),
+                            own,
+                            "tick {tick}: Interpolate at t = 1 must equal Off"
+                        );
+                    }
+                    if match_extrap == 0 {
+                        pre_match_interp += 1;
+                    } else {
+                        post_match_interp += 1;
+                    }
+                }
+                Mode::Extrapolate => {
+                    assert!(
+                        !paced.interpolated(),
+                        "tick {tick}: Extrapolate must not keep stale Interpolate capture"
+                    );
+                    if !draws.is_empty() {
+                        assert!(
+                            made.as_ref().is_some_and(Result::is_ok),
+                            "tick {tick}: Extrapolate must predict in match ({made:?})"
+                        );
+                        if transitioned || tick % 250 == 0 {
+                            let own = fresh(&dol).frame(session.game(), session.data(), &draws);
+                            let (s, d, b) = paced.frame(effective, 0.0).expect("a frame");
+                            assert_eq!(
+                                fresh(&dol).frame_blended(s.game(), s.data(), d, Some(b)),
+                                own,
+                                "tick {tick}: Extrapolate at t = 0 must equal Off"
+                            );
+                        }
+                    }
+                    match_extrap += 1;
+                }
+                Mode::Off => unreachable!(),
+            }
+            prev_mode = Some(effective);
+        }
+
+        melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
+        assert!(
+            pre_match_interp > 800,
+            "expected menu/CSS/SSS Interpolate ticks, got {pre_match_interp}"
+        );
+        assert!(
+            match_extrap > 600,
+            "expected live match Extrapolate ticks, got {match_extrap}"
+        );
+        assert!(
+            post_match_interp > 1000,
+            "expected results/CSS Interpolate ticks after match, got {post_match_interp}"
+        );
+    });
+}

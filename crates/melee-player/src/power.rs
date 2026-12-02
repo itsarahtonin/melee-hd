@@ -50,6 +50,21 @@ impl Run {
         }
     }
 
+    /// Whether this run is currently in a playable match scene (VS, Sudden Death, Training, or
+    /// any standalone or Slippi live match), as opposed to menus, character/stage select,
+    /// results, trophies, cutscenes, or endings.
+    pub fn is_match_scene(&self) -> bool {
+        match self {
+            Run::Match(_) => true,
+            Run::Console(s) => {
+                s.in_live_match()
+                    || melee_sim::game::gm::machine::is_match_scene(
+                        melee_sim::game::gm::machine::scene_kind(s.game.machine.scene_info),
+                    )
+            }
+        }
+    }
+
     /// Takes a frame's buffers back.
     pub fn recycle(&mut self, f: Frame) {
         match self {
@@ -442,6 +457,153 @@ mod tests {
             assert_eq!(c.song_read, Some((stem, 99)));
             assert!(c.live_model);
             assert!(c.follow_playback_camera);
+        });
+    }
+
+    /// Scene classification for high-refresh pacing: playable match scenes (VS, Sudden Death,
+    /// Training, 1P stages, Target Test, HRC, Multi-Man, Events, Tournament matches, standalone
+    /// matches, and Slippi live matches) use Extrapolate; menus, CSS, SSS, results, trophies,
+    /// cutscenes, intros, endings, and staff roll use Interpolate.
+    #[test]
+    fn is_match_scene_classifies_all_modes_and_scenes() {
+        crate::on_game_stack(|| {
+            use crate::pacing::Mode;
+            use melee_sim::game::gm::registry::{MODES, states};
+            use melee_sim::game::gm::{GameMode, GameScene};
+            use melee_sim::game::vs_match::Match;
+
+            // Standalone match / replay is always a match scene.
+            let standalone =
+                Run::Match(Box::new(Match::resume(Box::default(), Default::default())));
+            assert!(standalone.is_match_scene());
+            assert_eq!(
+                Mode::Extrapolate.for_scene(standalone.is_match_scene()),
+                Mode::Extrapolate
+            );
+
+            // Console session before entering a scene (boot).
+            let mut s = Session::new(Setup::default());
+            let mut run = Run::Console(Box::new(s.clone()));
+            assert!(!run.is_match_scene());
+
+            // Slippi live match (`in_live_match() == true`) is always a match scene even though
+            // the live match's `Game` has `machine.scene_info == None`.
+            s.aside = Some(Box::new(melee_sim::game::session::Aside {
+                game: Game::default(),
+                data: Default::default(),
+                cache: None,
+                cache_clock: None,
+                console: melee_sim::game::live::ConsoleAt::of(&s.game),
+            }));
+            let live_run = Run::Console(Box::new(s));
+            assert!(live_run.is_match_scene());
+            assert_eq!(
+                Mode::Extrapolate.for_scene(live_run.is_match_scene()),
+                Mode::Extrapolate
+            );
+
+            // Helper to check a specific `(GameMode, GameScene)` entry in the registry.
+            let check = |run: &mut Run, mode: GameMode, scene: GameScene, want: bool| {
+                let idx = states(mode.id())
+                    .iter()
+                    .position(|st| st.scene == scene)
+                    .unwrap_or_else(|| panic!("{mode:?} has no {scene:?} state"));
+                run.game_mut().machine.scene_info = Some((mode.id(), idx as u8));
+                assert_eq!(
+                    run.is_match_scene(),
+                    want,
+                    "{mode:?} / {scene:?}: expected is_match_scene={want}"
+                );
+                let expected_mode = if want {
+                    Mode::Extrapolate
+                } else {
+                    Mode::Interpolate
+                };
+                assert_eq!(
+                    Mode::Extrapolate.for_scene(run.is_match_scene()),
+                    expected_mode,
+                    "{mode:?} / {scene:?}"
+                );
+            };
+
+            // Playable gameplay/match scenes -> Extrapolate.
+            for (mode, scene) in [
+                (GameMode::Vs, GameScene::Vs),
+                (GameMode::Vs, GameScene::SuddenDeath),
+                (GameMode::Training, GameScene::Training),
+                (GameMode::Classic, GameScene::Vs),
+                (GameMode::Adventure, GameScene::Vs),
+                (GameMode::AllStar, GameScene::Vs),
+                (GameMode::TargetTest, GameScene::Vs),
+                (GameMode::HomeRunContest, GameScene::Vs),
+                (GameMode::TenMan, GameScene::Vs),
+                (GameMode::HundredMan, GameScene::Vs),
+                (GameMode::ThreeMinute, GameScene::Vs),
+                (GameMode::FifteenMinute, GameScene::Vs),
+                (GameMode::Endless, GameScene::Vs),
+                (GameMode::Cruel, GameScene::Vs),
+                (GameMode::Event, GameScene::Vs),
+                (GameMode::Tournament, GameScene::Vs),
+                (GameMode::Tournament, GameScene::SuddenDeath),
+                (GameMode::Stamina, GameScene::Vs),
+                (GameMode::Lightning, GameScene::Vs),
+                (GameMode::CameraMode, GameScene::Vs),
+                (GameMode::ChallengerApproach, GameScene::Vs),
+                (GameMode::DebugVs, GameScene::Vs),
+            ] {
+                check(&mut run, mode, scene, true);
+            }
+
+            // Menus, selects, results, trophies, cutscenes, intros, endings, staff roll -> Interpolate.
+            for (mode, scene) in [
+                (GameMode::Title, GameScene::Title),
+                (GameMode::Menu, GameScene::Menu),
+                (GameMode::Vs, GameScene::CharacterSelect),
+                (GameMode::Vs, GameScene::StageSelect),
+                (GameMode::Vs, GameScene::Results),
+                (GameMode::TrophyGallery, GameScene::TrophyGallery),
+                (GameMode::TrophyLottery, GameScene::TrophyLottery),
+                (GameMode::TrophyCollection, GameScene::TrophyCollection),
+                (GameMode::Classic, GameScene::CharacterSelect),
+                (GameMode::Classic, GameScene::ClassicIntro),
+                (GameMode::Classic, GameScene::GameOver),
+                (GameMode::Adventure, GameScene::AdventureIntro),
+                (GameMode::Adventure, GameScene::CutsceneLuigi),
+                (GameMode::Adventure, GameScene::CutsceneBrinstar),
+                (GameMode::ClassicEnding, GameScene::TrophyFall),
+                (GameMode::ClassicEnding, GameScene::StaffRoll),
+                (GameMode::ClassicEnding, GameScene::EndingMovie),
+                (GameMode::ClassicEnding, GameScene::Congratulations),
+                (GameMode::Tournament, GameScene::TournamentSetup),
+                (GameMode::Tournament, GameScene::TournamentBracket),
+                (GameMode::Tournament, GameScene::TournamentAlt),
+                (GameMode::Tournament, GameScene::StageSelect),
+                (GameMode::Tournament, GameScene::Results),
+                (GameMode::Boot, GameScene::MemCard),
+                (GameMode::ProgressiveScan, GameScene::ProgressiveScan),
+                (GameMode::Debug, GameScene::DebugMenu),
+            ] {
+                check(&mut run, mode, scene, false);
+            }
+
+            // Exhaustive check across every mode state in the registry.
+            for mode in &MODES {
+                for (i, st) in mode.states.iter().enumerate() {
+                    run.game_mut().machine.scene_info = Some((mode.kind.id(), i as u8));
+                    let want = matches!(
+                        st.scene,
+                        GameScene::Vs | GameScene::SuddenDeath | GameScene::Training
+                    );
+                    assert_eq!(
+                        run.is_match_scene(),
+                        want,
+                        "{:?} state {} ({:?})",
+                        mode.kind,
+                        st.id,
+                        st.scene
+                    );
+                }
+            }
         });
     }
 }

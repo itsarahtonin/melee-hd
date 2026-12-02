@@ -95,6 +95,17 @@ impl Mode {
     pub fn paced(self) -> bool {
         self != Mode::Off
     }
+
+    /// The effective pacing mode for a scene: [`Mode::Extrapolate`] runs as
+    /// [`Mode::Interpolate`] outside playable match scenes (menus, CSS, SSS, results, trophies,
+    /// cutscenes, endings) so zero-inertia cursors never overshoot or snap back, while keeping
+    /// [`Mode::Extrapolate`] for zero added latency during playable matches.
+    pub fn for_scene(self, match_scene: bool) -> Mode {
+        match self {
+            Mode::Extrapolate if !match_scene => Mode::Interpolate,
+            other => other,
+        }
+    }
 }
 
 /// A moving average: the mean of its first ten samples, then each new one counting a tenth.
@@ -325,6 +336,16 @@ mod tests {
             assert_eq!(Mode::parse(m.key()), Ok(m));
         }
         assert_eq!(Mode::default(), Mode::Extrapolate);
+    }
+
+    #[test]
+    fn for_scene_uses_interpolate_outside_matches_and_extrapolate_in_matches() {
+        assert_eq!(Mode::Off.for_scene(false), Mode::Off);
+        assert_eq!(Mode::Off.for_scene(true), Mode::Off);
+        assert_eq!(Mode::Interpolate.for_scene(false), Mode::Interpolate);
+        assert_eq!(Mode::Interpolate.for_scene(true), Mode::Interpolate);
+        assert_eq!(Mode::Extrapolate.for_scene(false), Mode::Interpolate);
+        assert_eq!(Mode::Extrapolate.for_scene(true), Mode::Extrapolate);
     }
 
     /// The settings file keeps on or off, and reads an older file's Interpolate as on.
