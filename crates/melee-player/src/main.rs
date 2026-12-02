@@ -830,6 +830,22 @@ impl Platform {
         }
     }
 
+    /// Whether `r` has already started recording a match (so it is no longer an idle waiting
+    /// recorder).
+    fn recorder_dirty(r: &melee_sim::game::record::Recorder) -> bool {
+        !r.raw().is_empty() || r.last_frame().is_some()
+    }
+
+    /// Discards any unended non-live recording and installs a fresh waiting recorder when
+    /// replay saving is enabled.
+    fn reset_waiting_recorder(&mut self, s: &mut melee_sim::game::session::Session) {
+        use melee_sim::game::record::{Recorder, Setup};
+        self.slp = None;
+        self.live_replay.clear();
+        s.game.recorder = (self.replays.is_some() && saves_replays(s.setup.ruleset))
+            .then(|| Box::new(Recorder::new(Setup::slippi())));
+    }
+
     /// The VS matches' Slippi replays, under the Slippi ruleset only ([`saves_replays`]): a
     /// recorder waits in the menus' game for the next match's start (it records nothing before
     /// it), which tells the handoff to record a live match (`Session::hand_off`), and the
@@ -845,11 +861,18 @@ impl Platform {
         let Some(dir) = self.replays.as_ref().filter(|_| saves) else {
             if let Some(r) = g.recorder.take() {
                 self.save_replay(&r);
+            } else {
+                self.slp = None;
+                self.live_replay.clear();
             }
             return;
         };
         match &g.recorder {
-            None => g.recorder = Some(Box::new(Recorder::new(Setup::slippi()))),
+            None => {
+                self.slp = None;
+                self.live_replay.clear();
+                g.recorder = Some(Box::new(Recorder::new(Setup::slippi())));
+            }
             Some(r) => {
                 if self.slp.is_none() && r.last_frame().is_some() && g.vs.start.match_kind == 3 {
                     // A Bonus match's placements at its end take its bonuses' tally
@@ -929,6 +952,40 @@ impl Platform {
         self.after(next);
     }
 
+    /// Saves a live match's replay or discards an unended non-live recording (Training Mode,
+    /// title attract, etc.) right before a scene ends, so a dirty non-live recorder never
+    /// poisons `aside.game` or subsequent VS matches.
+    fn prepare_replay_step(&mut self, s: &mut melee_sim::game::session::Session) -> bool {
+        let was_live = s.in_live_match();
+        if s.game.scene.ending != 0 {
+            if was_live {
+                if let Some(r) = s.game.recorder.take() {
+                    self.save_replay(&r);
+                }
+            } else if s.game.recorder.as_deref().is_some_and(Self::recorder_dirty) {
+                self.reset_waiting_recorder(s);
+            } else if self.slp.is_some() {
+                self.slp = None;
+                self.live_replay.clear();
+            }
+        }
+        was_live
+    }
+
+    /// Reconciles replay state after a console step, clearing any stale slot across live-match
+    /// handoff/handback transitions before updating the recorder.
+    fn finish_replay_step(&mut self, s: &mut melee_sim::game::session::Session, was_live: bool) {
+        let is_live = s.in_live_match();
+        if was_live != is_live {
+            self.slp = None;
+            self.live_replay.clear();
+            if !is_live && s.game.recorder.as_deref().is_some_and(Self::recorder_dirty) {
+                self.reset_waiting_recorder(s);
+            }
+        }
+        self.replay(s);
+    }
+
     /// One tick with the controllers `pads`; the card's changes written to the saves folder.
     fn step(
         &mut self,
@@ -936,13 +993,10 @@ impl Platform {
         pads: melee_sim::input::controller::PadData,
     ) -> melee_sim::game::vs_match::Frame {
         // A live match whose scene ended hands back in this tick, its game let go: its replay
-        // is saved first, however it ended.
-        if s.in_live_match()
-            && s.game.scene.ending != 0
-            && let Some(r) = s.game.recorder.take()
-        {
-            self.save_replay(&r);
-        }
+        // is saved first, however it ended. A non-live scene that started recording without
+        // firing `game_end` (Training Mode, attract mode) is discarded and replaced with a
+        // fresh waiting recorder before the scene changes.
+        let was_live = self.prepare_replay_step(s);
         let feed = self.feed.take();
         let gated = match &feed {
             Some(_) => pads,
@@ -972,7 +1026,7 @@ impl Platform {
         };
         self.feed = feed;
         self.after(next);
-        self.replay(s);
+        self.finish_replay_step(s, was_live);
         if let (Some(k), Some(card)) = (&mut self.kept, s.card.as_ref().and_then(|c| c.card())) {
             for name in k.update(card.image()) {
                 eprintln!("saved {name}");
@@ -1496,6 +1550,16 @@ fn melee_time(before: u64, after: u64) -> Duration {
     )
 }
 
+/// Restores `gekko_fp`'s thread-local mode to `FpMode::Hardware` on scope exit or panic,
+/// preventing background threads from leaking `SLIPPI_THREADS` counts.
+pub(crate) struct ResetFpMode;
+
+impl Drop for ResetFpMode {
+    fn drop(&mut self) {
+        melee_sim::gekko_fp::set_fp_mode(FpMode::Hardware);
+    }
+}
+
 fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
     p.downcast_ref::<String>()
         .cloned()
@@ -1530,9 +1594,13 @@ struct Stats {
     ended: Option<Instant>,
 }
 
+/// Cached `MELEE_TEV_STATS` env check so `Stats::frame` avoids per-frame OS env lookups.
+static TEV_STATS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("MELEE_TEV_STATS").is_some());
+
 impl Stats {
     fn frame(&mut self, work: Duration) {
-        if std::env::var_os("MELEE_TEV_STATS").is_some() {
+        if *TEV_STATS {
             let now = melee_gpu::made::Made::now();
             let gap = self.ended.map_or(Duration::ZERO, |e| e.elapsed());
             if gap > Duration::from_millis(100) {
@@ -1636,6 +1704,7 @@ struct Aside {
     fast: bool,
     console_view: Option<ConsoleView>,
     last_image: Option<melee_gpu::Frame>,
+    still: Option<melee_sim::game::vs_match::Frame>,
     hold: jit::Hold<melee_sim::game::vs_match::Frame>,
     ticks: u64,
     motors: [bool; 4],
@@ -1797,6 +1866,8 @@ struct App {
     /// F12 was pressed, or the flicker scan hit: the next frame drawn is captured into this
     /// folder ([`capture`]).
     capture_next: Option<std::path::PathBuf>,
+    /// Transient on-screen note after an F12 capture completes or fails.
+    capture_note: Option<(String, Instant)>,
     /// `--flicker-scan`'s scan of the presented frames.
     scan: Option<flicker::Scan>,
     /// How frames are drawn between ticks, and with Interpolate or Extrapolate, when.
@@ -2170,9 +2241,7 @@ impl App {
         let start = Instant::now();
         self.draw_frame(&f.draws, start, None);
         self.stats.frame(start.elapsed());
-        if let Some(s) = &mut self.session {
-            s.recycle(f);
-        }
+        self.keep_still(f);
     }
 
     /// Shows the last frame shown again: the window resized, or the settings panel closed,
@@ -2339,21 +2408,10 @@ impl App {
             made,
             done,
         } = ran;
-        let session = self.session.as_mut().expect("a match");
         let f = match f {
             Ok(f) => f,
             Err((why, last)) => {
-                let what = if self.replay.is_some() {
-                    "The replay"
-                } else if self.front.is_some() {
-                    "Melee"
-                } else {
-                    "the match"
-                };
-                eprintln!("{what} stopped: {why}");
-                session.ended = true;
-                let at = last.and_then(|l| l.at);
-                self.stopped = Some(report::Stop { why, at });
+                self.record_stop(why, last);
                 return false;
             }
         };
@@ -2940,11 +2998,10 @@ impl App {
         };
         let paced = std::mem::take(&mut self.paced);
         let still = self.still.take();
-        let draws = if self.mode.paced() {
-            paced.draws(self.mode, 1.0).map(|(d, _)| d)
-        } else {
-            still.as_ref().map(|f| f.draws.as_slice())
-        };
+        let draws = (self.mode.paced())
+            .then(|| paced.draws(self.mode, 1.0).map(|(d, _)| d))
+            .flatten()
+            .or_else(|| still.as_ref().map(|f| f.draws.as_slice()));
         let image = match draws.filter(|d| !d.is_empty()) {
             Some(draws) => {
                 self.follow_scale();
@@ -2962,6 +3019,106 @@ impl App {
             self.last_image = image;
         }
         drawn
+    }
+
+    /// Saves a bug capture of a freshly drawn frame into `dir` and records brief feedback.
+    #[allow(clippy::too_many_arguments)]
+    fn save_capture(
+        &mut self,
+        dir: &std::path::Path,
+        tex: &wgpu::Texture,
+        m: &Scene<'_>,
+        draws: &[melee_sim::hsd::display::Draw],
+        blend: Option<Blend<'_>>,
+        before: capture::Regs,
+        after: capture::Regs,
+        fifo: &[u8],
+    ) -> bool {
+        let about = capture::About {
+            mode: self.mode.key(),
+            tick: self.ticks,
+            scale: self.scale,
+            msaa: self.msaa,
+            aspect: self.aspect,
+            widescreen: self.frames.hsd.widescreen,
+            cosmetic: (
+                self.frames.hsd.no_screen_shake,
+                self.frames.hsd.pal_stock_icons,
+            ),
+            notes: format!("{:?}", self.frames.hsd.notes),
+        };
+        let live = capture::Live {
+            before,
+            after,
+            fifo,
+            space: &self.frames.space,
+            hsd: format!("{:?}", self.frames.hsd.state),
+        };
+        match capture::save(
+            dir, &self.gpu, tex, m.game, m.data, m.dol, draws, blend, &about, &live,
+        ) {
+            Ok(()) => {
+                eprintln!("captured to {}", dir.display());
+                let name = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let note = if name.is_empty() {
+                    "Captured frame for bug report".to_owned()
+                } else {
+                    format!("Captured frame ({name})")
+                };
+                self.capture_note = Some((note, Instant::now()));
+                true
+            }
+            Err(e) => {
+                eprintln!("the capture failed: {e}");
+                self.capture_note = Some((format!("Capture failed: {e}"), Instant::now()));
+                false
+            }
+        }
+    }
+
+    /// Captures the paused frame immediately if a capture is pending (`self.capture_next`) and
+    /// paused draws are available (e.g. F12 pressed while paused/paneled, or flushing before
+    /// `report_bug()`). Returns true when a capture was written.
+    fn capture_still(&mut self) -> bool {
+        if self.capture_next.is_none()
+            || self.renderer.is_none()
+            || self.ended()
+            || self.hold.holds(Instant::now())
+        {
+            return false;
+        }
+        let Some(session) = self.session.take() else {
+            return false;
+        };
+        let paced = std::mem::take(&mut self.paced);
+        let still = self.still.take();
+        let draws = (self.mode.paced())
+            .then(|| paced.draws(self.mode, 1.0).map(|(d, _)| d))
+            .flatten()
+            .or_else(|| still.as_ref().map(|f| f.draws.as_slice()));
+        let mut saved = false;
+        if let Some(draws) = draws.filter(|d| !d.is_empty()) {
+            self.follow_scale();
+            let m = Scene::of(&session);
+            if let Some(gpu) = self.renderer.as_mut() {
+                let before = capture::Regs::of(&gpu.state);
+                let fifo = self.frames.frame_blended(m.game, m.data, draws, None);
+                let images = gpu.run(&self.frames.space, m.data, &fifo, None);
+                let after = capture::Regs::of(&gpu.state);
+                if let Some(tex) = images.last().and_then(|f| f.texture.as_ref())
+                    && let Some(dir) = self.capture_next.take()
+                {
+                    saved = self.save_capture(&dir, tex, &m, draws, None, before, after, &fifo);
+                }
+            }
+        }
+        self.session = Some(session);
+        self.paced = paced;
+        self.still = still;
+        saved
     }
 
     /// [`App::draw_frame`] of `m`: the session's state, or the paced frames' copy of it while
@@ -2998,36 +3155,13 @@ impl App {
             (images, Vec::new())
         };
         let after = before.as_ref().map(|_| capture::Regs::of(&gpu.state));
-        if let Some(dir) = self.capture_next.take()
-            && let (Some(before), Some(after)) = (before, after)
-            && let Some(tex) = images.last().and_then(|f| f.texture.as_ref())
+        if let (Some(before), Some(after), Some(tex)) = (
+            before,
+            after,
+            images.last().and_then(|f| f.texture.as_ref()),
+        ) && let Some(dir) = self.capture_next.take()
         {
-            let about = capture::About {
-                mode: self.mode.key(),
-                tick: self.ticks,
-                scale: self.scale,
-                msaa: self.msaa,
-                aspect: self.aspect,
-                widescreen: self.frames.hsd.widescreen,
-                cosmetic: (
-                    self.frames.hsd.no_screen_shake,
-                    self.frames.hsd.pal_stock_icons,
-                ),
-                notes: format!("{:?}", self.frames.hsd.notes),
-            };
-            let live = capture::Live {
-                before,
-                after,
-                fifo: &fifo,
-                space: &self.frames.space,
-                hsd: format!("{:?}", self.frames.hsd.state),
-            };
-            match capture::save(
-                &dir, &self.gpu, tex, m.game, m.data, m.dol, draws, blend, &about, &live,
-            ) {
-                Ok(()) => eprintln!("captured to {}", dir.display()),
-                Err(e) => eprintln!("the capture failed: {e}"),
-            }
+            self.save_capture(&dir, tex, m, draws, blend, before, after, &fifo);
         }
         let rendered = start.elapsed();
         let built = Instant::now();
@@ -3039,10 +3173,16 @@ impl App {
                 &display_text(self.grid, self.monitor_hz, &self.vrr),
             )
         });
-        // The menus' gate note, for three seconds after a refusal.
+        // The menus' gate note, for three seconds after a refusal, or an F12 capture's note.
         let note = (m.refused)
             .filter(|(_, at)| at.elapsed() < gates::NOTE)
-            .map(|(g, _)| gates::note_text(g));
+            .map(|(g, _)| gates::note_text(g))
+            .or_else(|| {
+                self.capture_note
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < gates::NOTE)
+                    .map(|(t, _)| t.clone())
+            });
         // The line under Melee's Options list: Z there opens the settings ([`hooks`]).
         let options = note.is_none()
             && self.front.is_some()
@@ -3408,6 +3548,10 @@ impl App {
 
     /// Powers the console off: the session ends (its recordings saved), its renderer goes.
     fn power_off(&mut self) {
+        if let Some(h) = self.booting.take() {
+            let _ = h.join();
+        }
+        self.next_renderer = None;
         self.drop_viewer();
         self.paced.clear();
         self.hold = jit::Hold::default();
@@ -3428,6 +3572,8 @@ impl App {
         f.panel.recordings.refresh();
         // Every key goes up: none stays held into the game when it resumes.
         self.inputs.keyboard = Default::default();
+        // End any active replay rewind: its release event won't reach the viewer once paneled.
+        self.cancel_rewind();
         // What the controllers hold as it opens (the Z that opened it) does nothing in it.
         self.pad_nav.reset(&self.inputs.read());
         if let Some(s) = &self.shown {
@@ -3654,6 +3800,11 @@ impl App {
     /// Report a bug: the zip saved in the settings folder and shown; what the panel says, and
     /// whether it went well.
     fn report_bug(&mut self) -> (String, bool) {
+        // Flush any pending F12 capture (e.g. pressed while paused or right before opening the
+        // panel) so it is included in the zip.
+        if self.capture_next.is_some() {
+            self.capture_still();
+        }
         // The session's recording as it stands (Melee's, set aside while a replay plays),
         // written out first.
         let aside = self.aside.as_mut().map(|a| &mut a.session);
@@ -3763,6 +3914,15 @@ impl App {
         // While an NKit image restores, the panel waits for it (its meter's Cancel stops it),
         // and only quitting goes ahead, stopping it.
         if self.restoring.is_some() && !matches!(action, Action::Quit) {
+            return;
+        }
+        // While a power-on or replay load is in flight, refuse actions that would restart it.
+        if self.booting.is_some()
+            && matches!(
+                action,
+                Action::Restart | Action::ChangeDisc | Action::Import | Action::UnlockAll
+            )
+        {
             return;
         }
         match action {
@@ -3880,11 +4040,21 @@ impl App {
         args.replay = Some(path.display().to_string());
         args.power_on = false;
         args.inputs = None;
-        // Melee's output device plays the replay's sound (`sound::hand_over`).
-        args.mute = true;
+        // Melee's output device plays the replay's sound (`sound::hand_over`) when Melee is set
+        // aside with an active output; if Melee had halted (no `self.aside` or no output), the
+        // replay opens its own output unless the player was launched muted.
+        if self
+            .aside
+            .as_ref()
+            .and_then(|a| a.session.sound.as_ref())
+            .is_some_and(sound::Sound::has_output)
+        {
+            args.mute = true;
+        }
         self.replay = Some(name);
         if let Some(f) = &mut self.front {
             f.panel.halted = false;
+            f.panel.stop = None;
             f.panel.message = None;
         }
         self.boot_started = Instant::now();
@@ -3892,6 +4062,7 @@ impl App {
             std::thread::Builder::new()
                 .stack_size(GAME_STACK)
                 .spawn(move || {
+                    let _fp = ResetFpMode;
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         Session::start(&args)
                     })) {
@@ -3917,9 +4088,9 @@ impl App {
         let Some(session) = self.session.take() else {
             return;
         };
+        let still = self.still.take().or_else(|| self.paced.take_latest());
         self.paced.clear();
         self.pending = None;
-        self.still = None;
         self.aside = Some(Box::new(Aside {
             session,
             frames: std::mem::replace(&mut self.frames, Frames::new()),
@@ -3930,6 +4101,7 @@ impl App {
             fast: self.fast,
             console_view: self.console_view.take(),
             last_image: self.last_image.take(),
+            still,
             hold: std::mem::take(&mut self.hold),
             ticks: self.ticks,
             motors: self.motors,
@@ -4002,6 +4174,7 @@ impl App {
         (self.scale, self.efb_width, self.msaa, self.fast) = (a.scale, a.efb_width, a.msaa, a.fast);
         self.console_view = a.console_view;
         self.last_image = a.last_image;
+        self.still = a.still;
         self.hold = a.hold;
         self.ticks = a.ticks;
         self.motors = a.motors;
@@ -4277,11 +4450,60 @@ impl App {
         }
     }
 
+    /// Records a simulation panic as a clean stop so the loop hands control back to the panel
+    /// (or returns to Melee if a replay stopped) instead of unwinding out of the event loop.
+    fn record_stop(&mut self, why: String, last: Option<report::Stop>) {
+        let what = if self.replay.is_some() {
+            "The replay"
+        } else if self.front.is_some() {
+            "Melee"
+        } else {
+            "the match"
+        };
+        eprintln!("{what} stopped: {why}");
+        if let Some(s) = &mut self.session {
+            s.ended = true;
+        }
+        if let Some(v) = &mut self.viewer {
+            v.seek = None;
+            v.rewinding = None;
+            v.finished = false;
+        }
+        let at = last.and_then(|l| l.at);
+        self.stopped = Some(report::Stop { why, at });
+    }
+
+    /// Keeps `f` as the paused frame's draws (`self.still`) when it drew, recycling any
+    /// previous frame (or `f` itself when it drew nothing).
+    fn keep_still(&mut self, f: melee_sim::game::vs_match::Frame) {
+        if let Some(old) = self.still.take()
+            && let Some(s) = &mut self.session
+        {
+            s.recycle(old);
+        }
+        if !f.draws.is_empty() {
+            self.still = Some(f);
+        } else if let Some(s) = &mut self.session {
+            s.recycle(f);
+        }
+    }
+
+    /// Ends an active replay-viewer rewind (for focus loss or opening the settings panel, where
+    /// the key or button release will not reach the viewer).
+    fn cancel_rewind(&mut self) {
+        if self.viewer.as_ref().is_some_and(|v| v.rewinding.is_some()) {
+            self.viewer_control(viewer::Control::Rewind(false));
+        }
+    }
+
     /// Starts a seek to `target` ticks, run a slice at a time ([`App::run_viewer`]).
     fn viewer_seek(&mut self, target: u64) {
         let (Some(v), Some(s)) = (&mut self.viewer, &mut self.session) else {
             return;
         };
+        if let Some(old) = self.still.take() {
+            s.recycle(old);
+        }
         let now = v.seek.map_or(self.ticks, |s| s.at);
         v.begin_seek(s, now, target);
         // The ticks the session has run: a keyframe's, when one was restored.
@@ -4295,7 +4517,15 @@ impl App {
         if s.ended {
             return;
         }
-        let f = s.tick([melee_sim::input::pad::PadStatus::default(); 4]);
+        let f = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.tick([melee_sim::input::pad::PadStatus::default(); 4])
+        })) {
+            Ok(f) => f,
+            Err(p) => {
+                self.record_stop(panic_text(&p), report::take_last());
+                return;
+            }
+        };
         self.ticks += 1;
         if let (Some(v), Some(s)) = (&mut self.viewer, &self.session) {
             v.ticked(s, self.ticks, Some(&f.draws));
@@ -4303,9 +4533,7 @@ impl App {
         if !f.draws.is_empty() {
             self.draw_frame(&f.draws, Instant::now(), None);
         }
-        if let Some(s) = &mut self.session {
-            s.recycle(f);
-        }
+        self.keep_still(f);
     }
 
     /// The replay viewer's part of the loop, outside the panel and in it: the controllers read
@@ -4355,14 +4583,21 @@ impl App {
             let (Some(v), Some(s)) = (&mut self.viewer, &mut self.session) else {
                 return None;
             };
-            if let Some(f) = v.rewind_step(s, self.ticks) {
+            let rewound = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                v.rewind_step(s, self.ticks)
+            })) {
+                Ok(f) => f,
+                Err(p) => {
+                    self.record_stop(panic_text(&p), report::take_last());
+                    return None;
+                }
+            };
+            if let Some(f) = rewound {
                 self.ticks -= 1;
                 if !f.draws.is_empty() {
                     self.draw_frame(&f.draws, now, None);
                 }
-                if let Some(s) = &mut self.session {
-                    s.recycle(f);
-                }
+                self.keep_still(f);
             }
             let period = match self.speed() {
                 viewer::Speed::Fast => Duration::ZERO,
@@ -4392,7 +4627,14 @@ impl App {
             if v.seek.is_none() {
                 return;
             }
-            let step = v.seek_step(s);
+            let step =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.seek_step(s))) {
+                    Ok(step) => step,
+                    Err(p) => {
+                        self.record_stop(panic_text(&p), report::take_last());
+                        return;
+                    }
+                };
             // A seek's start on Pokémon Stadium, and each stretch it draws, have the renderer
             // forget screens' copies first (`viewer::Screens`).
             let forget = v.take_forget();
@@ -4426,9 +4668,7 @@ impl App {
                     if !f.draws.is_empty() {
                         self.draw_frame(&f.draws, Instant::now(), None);
                     }
-                    if let Some(s) = &mut self.session {
-                        s.recycle(f);
-                    }
+                    self.keep_still(f);
                     let v = self.viewer.as_ref().expect("the viewer");
                     if v.plays() {
                         self.viewer_resume();
@@ -4569,6 +4809,11 @@ impl ApplicationHandler for App {
                 Some(w) => present::Shown::with_window(&self.gpu, w, self.args.fullscreen),
                 None => present::Shown::new(&self.gpu, event_loop, self.args.fullscreen),
             };
+            // Sync the real window size right away (on Windows fullscreen launch, `early`
+            // already consumed the initial `Resized` event before `App` took over the window).
+            let inner = shown.window.inner_size();
+            self.window_size = sync_window_size(self.window_size, (inner.width, inner.height));
+            self.follow_scale();
             if let Some(f) = &mut self.front {
                 f.window = Some(ui::Window::new(&self.gpu, &shown));
             } else if self.first.is_some() || self.booting.is_some() {
@@ -4625,7 +4870,7 @@ impl ApplicationHandler for App {
             self.toggle_fullscreen();
             return;
         }
-        // F12 captures the next frame drawn, for a bug report.
+        // F12 captures the next frame drawn (or the paused frame immediately), for a bug report.
         if let WindowEvent::KeyboardInput {
             event:
                 KeyEvent {
@@ -4638,7 +4883,28 @@ impl ApplicationHandler for App {
         } = &event
         {
             if self.session.is_some() {
-                self.capture_next = Some(capture::folder(""));
+                let dir = capture::folder("");
+                eprintln!("F12: queued capture to {}", dir.display());
+                self.capture_next = Some(dir);
+                let paused_panel = self.front.as_ref().is_some_and(|f| f.panel.open);
+                let paused_viewer = self.viewer.as_ref().is_some_and(|v| !v.plays());
+                if paused_panel || paused_viewer {
+                    let saved = self.capture_still();
+                    if paused_panel && let Some(f) = &mut self.front {
+                        f.panel.message = Some(if saved {
+                            self.capture_note.as_ref().map_or_else(
+                                || "Captured frame for bug report".to_owned(),
+                                |(t, _)| t.clone(),
+                            )
+                        } else {
+                            "Capture queued for the next frame.".to_owned()
+                        });
+                        f.panel.message_ok = true;
+                        if let Some(s) = &self.shown {
+                            s.window.request_redraw();
+                        }
+                    }
+                }
             }
             return;
         }
@@ -4718,6 +4984,13 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => self.update_refresh(),
             WindowEvent::ModifiersChanged(m) => self.alt = m.state().alt_key(),
+            WindowEvent::Focused(false) => {
+                // Alt+Tab or clicking away drops release events: clear Alt, held keyboard
+                // inputs, and any active replay-viewer rewind so none sticks.
+                self.alt = false;
+                self.inputs.keyboard = Default::default();
+                self.cancel_rewind();
+            }
             WindowEvent::RedrawRequested if paneled => self.redraw_panel(event_loop),
             WindowEvent::RedrawRequested if self.session.is_none() => {
                 let wait = self.meter(Instant::now());
@@ -5084,6 +5357,7 @@ fn boot(args: Args) -> std::thread::JoinHandle<Booted> {
     std::thread::Builder::new()
         .stack_size(GAME_STACK)
         .spawn(move || {
+            let _fp = ResetFpMode;
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Session::open(&args)));
             // A boot that stopped panicked on this thread; a disc that can't be read didn't.
             let stop = report::take_last();
@@ -5175,6 +5449,16 @@ fn display_text(grid: Option<jit::Grid>, monitor_hz: Option<u32>, vrr: &feedback
         |g| 1.0 / g.period.as_secs_f64(),
     );
     format!("display {hz:.2} Hz, {}", vrr.describe())
+}
+
+/// Updates the tracked window size with `inner` when both dimensions are non-zero (minimized
+/// windows report 0x0 on Windows and should keep the last non-zero size).
+fn sync_window_size(current: (u32, u32), inner: (u32, u32)) -> (u32, u32) {
+    if inner.0 > 0 && inner.1 > 0 {
+        inner
+    } else {
+        current
+    }
 }
 
 /// The internal resolution's scale: as asked, or the smallest whose 480 lines cover the
@@ -6188,6 +6472,11 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     // The command line with the settings in it is what the frames and the window start with.
     let displayed =
         (front.as_ref()).map(|f| display::Display::of(&f.panel.settings, present::opengl()));
+    let initial_size = early_window.as_ref().map_or(args.size, |w| {
+        let s = w.inner_size();
+        sync_window_size(args.size, (s.width, s.height))
+    });
+    let initial_scale = scale_for(args.scale, initial_size, args.aspect);
     let mut app = App {
         session,
         early_window,
@@ -6235,15 +6524,13 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         quit: false,
         ticks: 0,
         max_ticks: args.ticks,
-        scale: scale_for(args.scale, args.size, args.aspect),
+        scale: initial_scale,
         aspect: args.aspect,
-        efb_width: args
-            .aspect
-            .efb_width(scale_for(args.scale, args.size, args.aspect)),
+        efb_width: args.aspect.efb_width(initial_scale),
         one_thread: args.one_thread,
         msaa: args.msaa,
         fast: args.fast,
-        window_size: args.size,
+        window_size: initial_size,
         alt: false,
         stopped: None,
         last_stop: None,
@@ -6255,6 +6542,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         overlay: None,
         probe: args.probe_flash.then(probe::Flash::new),
         capture_next: None,
+        capture_note: None,
         scan,
         mode: if args.front {
             args.high_refresh
@@ -6353,20 +6641,41 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         let other = app.gpu.renderer(1, app.msaa, app.aspect);
         let how = (app.one_thread, app.fast);
         // A match's first frames (a replay's, or a match's from the command line), never a
-        // console's: a second power-on would record a session of its own.
+        // console's: a second power-on would record a session of its own. For windowed `-i
+        // comm.json`, point `ahead` at the replay the comm file loaded rather than warming the
+        // default match.
+        let mut ahead_args = app.args.clone();
+        if ahead_args.replay.is_none()
+            && let Some(p) = &session.cli
+        {
+            ahead_args.replay = Some(p.comm.current.path.clone());
+        }
         let n = if session.is_match() {
             ahead::ticks()
         } else {
             0
         };
-        let ahead = ahead::start(r, other, &app.args, how, (n, ahead::LOOKAHEAD, true));
+        let ahead = ahead::start(r, other, &ahead_args, how, (n, ahead::LOOKAHEAD, true));
         app.first = Some(First { ahead, session });
     }
     let watchdog = present::start_watchdog(&app.gpu, present::saver().clone());
     let r = event_loop.run_app(&mut app);
-    // Drop the active session first so its recording and in-progress replay save cleanly before
-    // joining any GPU threads that may be wedged after a driver fault.
+    // Drop both active and set-aside sessions first so their recordings and in-progress replays
+    // save cleanly (and aren't double-saved by `save_all()`) before joining any GPU threads that
+    // may be wedged after a driver fault.
     app.session = None;
+    let aside_gpu = app.aside.take().map(|a| {
+        let Aside {
+            session,
+            renderer,
+            console_view,
+            last_image,
+            handoff,
+            ..
+        } = *a;
+        drop(session);
+        (renderer, console_view, last_image, handoff)
+    });
     if app.gpu_lost {
         present::saver().save_all();
     }
@@ -6378,10 +6687,13 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
             .gpu_lost
             .then(|| melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop));
         // A restore still running stops, its part deleted; so does drawing a match's first frames
-        // ahead.
+        // ahead, rebuilding a renderer, or building replay keyframes.
         app.restoring = None;
         app.first = None;
         app.ahead = None;
+        app.viewer = None;
+        app.rebuild = display::Rebuild::default();
+        app.next_renderer = None;
         // `exiting` ended the presentation feedback while winit's display connection lived; if the
         // loop returned without calling it, the connection is gone now and dropping the feedback's
         // objects would touch freed memory, so it's leaked instead (the process is ending).
@@ -6395,7 +6707,20 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         }
         app.drop_renderer();
         app.drop_handoff();
-        app.drop_aside();
+        if let Some((renderer, console_view, last_image, handoff)) = aside_gpu {
+            if let Some(g) = renderer {
+                app.specialized = pipelines::save(&g.into_renderer());
+            }
+            save_menus(handoff);
+            drop(console_view);
+            drop(last_image);
+        }
+        app.console_view = None;
+        app.last_image = None;
+        app.scan = None;
+        app.note_painter = None;
+        app.bar_painter = None;
+        app.overlay = None;
         // The rows still waiting for their frames' GPU times.
         app.collect_done();
         app.gpu_done = None;
@@ -6451,11 +6776,15 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     }
     if app.gpu_lost {
         // Said with the window gone, which a fullscreen window's message box could be under.
+        // Drop every remaining GPU-owning field — including `app.gpu` itself — inside `GpuDrop`
+        // before stopping the watchdog so a driver hang during device teardown cannot wedge exit.
         {
             let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
             app.front = None;
             app.meter = None;
+            app.probe = None;
             app.shown = None;
+            drop(app);
         }
         drop(watchdog);
         console::fatal(text::Text::GpuLost.get());
@@ -6653,4 +6982,49 @@ fn run_on_first_thread(
         );
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args, restore, gpu)))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    /// Adopting an early fullscreen window syncs `window_size` from `inner_size()` so Auto
+    /// internal resolution matches the real display instead of staying stuck at 2x (`1280x960`).
+    /// Minimized `(0, 0)` sizes keep the previous non-zero size.
+    #[test]
+    fn fullscreen_window_size_syncs_auto_scale() {
+        let default = (1280, 960);
+        assert_eq!(scale_for(0, default, present::Aspect::GAME), 2);
+        let qhd = sync_window_size(default, (2560, 1440));
+        assert_eq!(qhd, (2560, 1440));
+        assert_eq!(scale_for(0, qhd, present::Aspect::GAME), 3);
+        let uhd = sync_window_size(default, (3840, 2160));
+        assert_eq!(uhd, (3840, 2160));
+        assert_eq!(scale_for(0, uhd, present::Aspect::GAME), 5);
+        assert_eq!(sync_window_size(qhd, (0, 0)), qhd);
+        assert_eq!(sync_window_size(qhd, (1920, 0)), qhd);
+    }
+
+    /// `ResetFpMode` always restores `FpMode::Hardware` on normal exit and on panic unwind so
+    /// background threads cannot leak `gekko_fp::SLIPPI_THREADS`.
+    #[test]
+    fn reset_fp_mode_restores_hardware_on_return_and_panic() {
+        std::thread::spawn(|| {
+            {
+                let _fp = ResetFpMode;
+                melee_sim::gekko_fp::set_fp_mode(FpMode::Slippi);
+                assert_eq!(melee_sim::gekko_fp::fp_mode(), FpMode::Slippi);
+            }
+            assert_eq!(melee_sim::gekko_fp::fp_mode(), FpMode::Hardware);
+            let panicked = std::panic::catch_unwind(|| {
+                let _fp = ResetFpMode;
+                melee_sim::gekko_fp::set_fp_mode(FpMode::Slippi);
+                panic!("simulated worker panic");
+            });
+            assert!(panicked.is_err());
+            assert_eq!(melee_sim::gekko_fp::fp_mode(), FpMode::Hardware);
+        })
+        .join()
+        .expect("fp guard test thread");
+    }
 }

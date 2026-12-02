@@ -1920,3 +1920,208 @@ fn emergency_saver_saves_in_progress_live_match_replay() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// Letting the title's attract match (or Training Mode) start recording and exit without
+/// `record::game_end` must not leave a dirty non-live recorder or `slp = Some((_, false))`
+/// that poisons subsequent live VS matches' `.slp` replay saving or GPU-hang emergency saves.
+/// Skips without `SSBM_DISC` and `SSBM_RS_LOCAL`.
+#[test]
+fn attract_mode_does_not_poison_subsequent_live_match_replay() {
+    crate::on_game_stack(|| {
+        let (Some((disc, menu_tour)), Some((_, player_fd))) = (
+            crate::live_tests::ruleset_session("m6s-ruleset/menu-tour.inputs"),
+            crate::live_tests::ruleset_session("m6s-player/player-fd.inputs"),
+        ) else {
+            melee_local_data::skip!("skipped: no disc or no ruleset sessions");
+            return;
+        };
+        let _fp = crate::ResetFpMode;
+
+        // Part 1: Run `m6s-ruleset/menu-tour.inputs`, a real Slippi session that enters and
+        // exits the title's attract match. Verify attract starts a non-live recording
+        // (`slp = Some((_, false))`) and that exiting attract cleanly resets both `slp` and
+        // `game.recorder` without writing any `.slp` file.
+        let attract_dir =
+            std::env::temp_dir().join(format!("melee-hd-attract-poison-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&attract_dir);
+        let mut attract_args = crate::parse_args_from(Vec::new()).expect("the defaults");
+        attract_args.disc = disc.clone();
+        attract_args.mute = true;
+        attract_args.bench = Some(0);
+        attract_args.record = true;
+        attract_args.replays = Some(attract_dir.display().to_string());
+        attract_args.given.replays = true;
+
+        let tour_rec = melee_sim::game::inputs::Recording::read(&menu_tour).unwrap();
+        let mut attract_session =
+            Session::power_on(&attract_args, None, Some(tour_rec), None).expect("tour power-on");
+        let rest = [PadStatus::default(); 4];
+        let mut start_pad = [PadStatus::default(); 4];
+        start_pad[0].button = 0x1000;
+        let mut saw_attract = false;
+        while !attract_session.ended {
+            let f = attract_session.tick(rest);
+            attract_session.recycle(f);
+            let recording_non_live = !attract_session.in_live_match()
+                && attract_session
+                    .game()
+                    .recorder
+                    .as_ref()
+                    .is_some_and(|r| r.last_frame().is_some());
+            if recording_non_live {
+                assert!(
+                    matches!(
+                        attract_session
+                            .console
+                            .as_ref()
+                            .and_then(|p| p.slp.as_ref()),
+                        Some((_, false))
+                    ),
+                    "attract mode should mark slp as unkept"
+                );
+                saw_attract = true;
+                break;
+            }
+        }
+        assert!(saw_attract, "menu-tour did not enter attract match");
+        // Switch from the recorded feed to live pads and press Start to exit attract mode back
+        // to the title screen without `record::game_end`.
+        attract_session.console.as_mut().expect("console").feed = None;
+        let mut saw_clean_after_attract = false;
+        for t in 0..240 {
+            let pads = if t < 4 { start_pad } else { rest };
+            let f = attract_session.tick(pads);
+            attract_session.recycle(f);
+            if attract_session.game().scene_fighters() == 0 && t > 10 {
+                assert!(
+                    attract_session
+                        .console
+                        .as_ref()
+                        .expect("console")
+                        .slp
+                        .is_none(),
+                    "slp slot stayed poisoned after exiting title attract"
+                );
+                assert!(
+                    attract_session
+                        .game()
+                        .recorder
+                        .as_ref()
+                        .is_some_and(|r| r.last_frame().is_none() && r.raw().is_empty()),
+                    "menus recorder stayed dirty after exiting title attract"
+                );
+                saw_clean_after_attract = true;
+                break;
+            }
+        }
+        assert!(
+            saw_clean_after_attract,
+            "did not exit attract match back to menus after Start"
+        );
+        drop(attract_session);
+        assert!(
+            !attract_dir.exists() || std::fs::read_dir(&attract_dir).unwrap().next().is_none(),
+            "attract mode should not write any .slp file"
+        );
+        let _ = std::fs::remove_dir_all(&attract_dir);
+
+        // Part 2: Take a genuine unended `Recorder` (a few ticks recorded without `game_end`,
+        // matching Training Mode / title attract) and inject it into a Slippi session right
+        // before it enters a real live VS match (`m6s-player/player-fd.inputs`), proving that
+        // exiting the non-live scene and handing off into a live VS match still populates
+        // `live_replay`, saves the VS match's `.slp`, and returns to a clean menu recorder.
+        let opened_disc = Disc::open(&disc).expect("open disc");
+        let mut dirty_session = start(
+            &opened_disc,
+            &Settings {
+                rules: Rules::slippi_online(),
+                record: Some(Setup::slippi()),
+                ..settings()
+            },
+            None,
+        );
+        for _ in 0..5 {
+            let f = dirty_session.tick(rest);
+            dirty_session.recycle(f);
+        }
+        let mut dirty_recorder = dirty_session.game_mut().recorder.take();
+        assert!(
+            dirty_recorder
+                .as_deref()
+                .is_some_and(|r| r.last_frame().is_some() && !r.ended()),
+            "dirty non-live recorder should have recorded frames without ending"
+        );
+        drop(dirty_session);
+
+        let vs_dir =
+            std::env::temp_dir().join(format!("melee-hd-vs-after-attract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vs_dir);
+        let mut vs_args = crate::parse_args_from(Vec::new()).expect("the defaults");
+        vs_args.disc = disc;
+        vs_args.mute = true;
+        vs_args.bench = Some(0);
+        vs_args.record = true;
+        vs_args.replays = Some(vs_dir.display().to_string());
+        vs_args.given.replays = true;
+        let rec = melee_sim::game::inputs::Recording::read(&player_fd).unwrap();
+        let mut s = Session::power_on(&vs_args, None, Some(rec), None).expect("vs power-on");
+        let mut injected = false;
+        let mut checked_live = false;
+        let mut saw_handback = false;
+        let mut was_live = false;
+        let mut tick = 0u32;
+        while !s.ended {
+            // On an early menu tick before CSS->VS, simulate a non-live match that recorded
+            // frames without `game_end` so `Platform::replay` sets `slp = Some((_, false))`.
+            if !injected && tick == 30 && !s.in_live_match() {
+                s.game_mut().recorder = dirty_recorder.take();
+                injected = true;
+            }
+            let f = s.tick(rest);
+            s.recycle(f);
+            let live = s.in_live_match();
+            if live
+                && !checked_live
+                && s.game()
+                    .recorder
+                    .as_ref()
+                    .is_some_and(|r| r.last_frame().is_some())
+            {
+                assert!(
+                    matches!(
+                        s.console.as_ref().and_then(|p| p.slp.as_ref()),
+                        Some((_, true))
+                    ),
+                    "live VS match after non-live recording was poisoned into kept=false"
+                );
+                checked_live = true;
+            }
+            if was_live && !live {
+                saw_handback = true;
+                assert!(
+                    s.console.as_ref().expect("console").slp.is_none(),
+                    "slp was re-poisoned on handback from live VS match"
+                );
+                assert!(
+                    s.game()
+                        .recorder
+                        .as_ref()
+                        .is_some_and(|r| r.last_frame().is_none() && r.raw().is_empty()),
+                    "aside.game.recorder carried dirty state back to menus"
+                );
+            }
+            was_live = live;
+            tick += 1;
+        }
+        drop(s);
+        assert!(injected && checked_live && saw_handback);
+        let saved: Vec<_> = std::fs::read_dir(&vs_dir)
+            .expect("the replays folder")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(saved.len(), 1, "expected 1 saved VS replay, got {saved:?}");
+        let parsed = Replay::parse(&std::fs::read(&saved[0]).unwrap()).expect("replay parses");
+        assert!(parsed.game_ended, "saved VS replay should be complete");
+        let _ = std::fs::remove_dir_all(&vs_dir);
+    });
+}

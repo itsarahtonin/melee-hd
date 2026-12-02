@@ -179,6 +179,12 @@ pub struct Paced {
 }
 
 impl Paced {
+    /// Takes the latest tick's frame out (e.g. to preserve it as the paused still frame before
+    /// clearing paced state).
+    pub fn take_latest(&mut self) -> Option<Frame> {
+        self.latest.take().map(|(f, _)| f)
+    }
+
     /// Forgets every tick, for a new match or mode. What a tick that just ran filled in the
     /// back stays, for its landing ([`Paced::landed`]): the paced frames start again from it.
     pub fn clear(&mut self) {
@@ -449,5 +455,23 @@ mod tests {
         // The thread is still there for the next tick.
         let (t, ()) = ticker.beside(|| 1u32, |done| done.wait());
         assert_eq!(t, 1);
+    }
+
+    /// `take_latest` extracts the latest tick's frame before `clear()` drops it, so `Aside`
+    /// swaps can keep the paused frame's draws for live display previews.
+    #[test]
+    fn take_latest_preserves_frame_before_clear() {
+        let mut p = Paced::default();
+        let f = Frame {
+            events: Vec::new(),
+            pads: Default::default(),
+            ended: false,
+            draws: vec![melee_sim::hsd::display::Draw::SnapCopy],
+        };
+        p.latest = Some((f, Instant::now()));
+        let taken = p.take_latest().expect("latest frame");
+        assert_eq!(taken.draws.len(), 1);
+        assert!(p.take_latest().is_none());
+        p.clear();
     }
 }

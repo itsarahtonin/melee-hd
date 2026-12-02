@@ -294,11 +294,11 @@ impl Ahead {
             .name("replay keyframes".into())
             .stack_size(crate::GAME_STACK)
             .spawn(move || {
+                let _fp = crate::ResetFpMode;
                 if lowest {
                     lowest_priority();
                 }
                 build(run, mixer, &replay, fp, every, end, &tx, &stop2, &reached2);
-                melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
                 finished2.store(true, std::sync::atomic::Ordering::Release);
             })
             .ok()?;

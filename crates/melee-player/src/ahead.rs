@@ -154,6 +154,9 @@ fn second_match(args: &Args) -> Result<Args, String> {
     if args.power_on || args.inputs.is_some() || args.front {
         return Err("a console's session isn't drawn ahead".to_owned());
     }
+    if args.comm.is_some() && args.replay.is_none() {
+        return Err("a comm file's session needs its replay path to draw ahead".to_owned());
+    }
     let mut a = args.clone();
     a.mute = true;
     a.record_session = None;
@@ -189,6 +192,7 @@ pub fn start(
         .name("melee-hd ahead".into())
         .stack_size(crate::GAME_STACK)
         .spawn(move || {
+            let _fp = crate::ResetFpMode;
             let mode = melee_gpu::TevMode::for_device(own.device());
             // On GL (Serial) nothing is made beside the drawing thread: the player draws nothing
             // ahead there.
@@ -403,11 +407,20 @@ mod tests {
                 a.inputs = Some("s.inputs".to_owned())
             }),
             ("front", |a: &mut Args| a.front = true),
+            ("comm without replay", |a: &mut Args| {
+                a.comm = Some("play.json".to_owned());
+                a.replay = None;
+            }),
         ] {
             let mut a = replay.clone();
             f(&mut a);
             assert!(second_match(&a).is_err(), "{name} drawn ahead");
         }
+        // A comm file with its resolved replay path is drawn ahead as that replay.
+        let mut comm_with_replay = replay.clone();
+        comm_with_replay.comm = Some("play.json".to_owned());
+        let a = second_match(&comm_with_replay).expect("comm with replay path");
+        assert_eq!(a.replay.as_deref(), Some("r.slp"));
     }
 
     /// The drawing ahead keeps ahead of the replay: it draws before the replay starts and while

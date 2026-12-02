@@ -1216,7 +1216,10 @@ impl Panel {
                     action = Some(Action::Resume);
                 }
                 if ui
-                    .add(egui::Button::new(Text::RestartMelee.get()).min_size(size))
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(Text::RestartMelee.get()).min_size(size),
+                    )
                     .clicked()
                 {
                     action = Some(Action::Restart);
@@ -1656,7 +1659,10 @@ impl Panel {
             ui.weak(Text::SaveSlippi.get());
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button(Text::ImportSave.get()).clicked() {
+            if ui
+                .add_enabled(!self.busy, egui::Button::new(Text::ImportSave.get()))
+                .clicked()
+            {
                 action = Some(Action::Import);
             }
             if ui
@@ -1669,7 +1675,7 @@ impl Panel {
                 action = Some(Action::Export);
             }
             let b = ui.add_enabled(
-                self.unlocked == Some(false),
+                !self.busy && self.unlocked == Some(false),
                 egui::Button::new(Text::UnlockEverything.get()),
             );
             let b = if self.unlocked == Some(true) {
@@ -1764,7 +1770,10 @@ impl Panel {
             });
         section(ui, Text::SectionDisc.get());
         ui.label(&self.disc);
-        if ui.button(Text::ChangeDisc.get()).clicked() {
+        if ui
+            .add_enabled(!self.busy, egui::Button::new(Text::ChangeDisc.get()))
+            .clicked()
+        {
             action = Some(Action::ChangeDisc);
         }
         section(ui, Text::SectionUpdates.get());

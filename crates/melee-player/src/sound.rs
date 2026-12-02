@@ -157,6 +157,11 @@ impl Sound {
         &self.samples
     }
 
+    /// Whether this session currently holds an active audio output device.
+    pub fn has_output(&self) -> bool {
+        self.output.is_some()
+    }
+
     /// What the output device has measured, while it plays.
     pub fn stats(&self) -> Option<OutputStats> {
         self.output.as_ref().map(Output::stats)
@@ -275,5 +280,12 @@ mod tests {
         assert_eq!(faded(s, FADE - 1)[0], 998);
         assert_eq!(faded(s, FADE), s);
         assert_eq!(faded(s, 10 * FADE), s);
+    }
+
+    /// A muted `Sound` (created with `play = false`) reports `has_output() == false`.
+    #[test]
+    fn muted_sound_reports_no_output() {
+        let s = Sound::new(Mixer::new(), false);
+        assert!(!s.has_output());
     }
 }
