@@ -1749,6 +1749,31 @@ fn scaled_fox_marth_ps_9000() {
     scaled(&FOX_MARTH_PS, 9000, Group::Standard);
 }
 
+/// Results-screen portraits in widescreen: the per-player portrait cameras render into
+/// offscreen EFB copies and clear, so widescreen leaves them unwidened and their cards keep
+/// 73:60 proportions.
+#[test]
+#[ignore = "needs ssbm-rs's local sessions and the disc; run with --ignored"]
+fn scaled_results_stock_3201() {
+    scaled(&RESULTS_STOCK, 3201, Group::Standard);
+}
+
+/// Single-player clear screen's blurred copy in widescreen: the blur camera draws a 640 by 480
+/// copy of the widened frame, so widescreen leaves it unwidened to fill the screen.
+#[test]
+#[ignore = "needs ssbm-rs's local sessions and the disc; run with --ignored"]
+fn scaled_m6p_as_win_6250() {
+    scaled(&M6P_AS_WIN, 6250, Group::Standard);
+}
+
+/// Trophy fall cut 1's copies in widescreen: the falling fighter's copy camera stays unwidened
+/// and the frame's feedback copy narrows to the 73:60 columns so both align with the 3D trophy.
+#[test]
+#[ignore = "needs ssbm-rs's local sessions and the disc; run with --ignored"]
+fn scaled_m6e2_regend_adv_1850() {
+    scaled(&M6E2_REGEND_ADV, 1850, Group::Standard);
+}
+
 /// Fountain of Dreams' water in 16:9, the reflection in the added sides (the right at 2600,
 /// the left at 6000): its coordinates stay inside the reflection's image.
 #[test]
