@@ -197,6 +197,13 @@ impl Ring {
         f32::from_bits(self.gain.load(Ordering::Relaxed))
     }
 
+    fn set_gain(&self, gain: f32) {
+        if gain.is_finite() {
+            self.gain
+                .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
     /// A new device's start: what was queued for the last one is dropped (while no device
     /// played, that's the first seconds after it went, the ring full), so the new one plays the
     /// next tick's samples, and no dry spell carries over. The consumer's to call, between
@@ -290,9 +297,12 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn new(ring: Arc<Ring>, device_rate: u32) -> Resampler {
-        let window = device_rate as usize / 4;
-        Resampler {
+    fn try_new(ring: Arc<Ring>, device_rate: u32) -> Result<Resampler, String> {
+        if device_rate == 0 {
+            return Err("the audio device reported a 0 Hz sample rate".into());
+        }
+        let window = (device_rate as usize / 4).max(1);
+        Ok(Resampler {
             ring,
             step: f64::from(RATE) / f64::from(device_rate),
             frac: 0.0,
@@ -306,7 +316,11 @@ impl Resampler {
             window_left: window,
             window,
             nudge: 0.0,
-        }
+        })
+    }
+
+    fn new(ring: Arc<Ring>, device_rate: u32) -> Resampler {
+        Resampler::try_new(ring, device_rate).expect("device_rate must be non-zero")
     }
 
     /// Makes `frames` device samples, handing each to `put`.
@@ -314,6 +328,10 @@ impl Resampler {
         let ring = Arc::clone(&self.ring);
         if ring.restart_asked.swap(false, Ordering::Acquire) {
             ring.restart();
+            self.frac = 0.0;
+            self.primed = false;
+            self.dry = None;
+            self.silent = 0.0;
         }
         let meters = &ring.meters;
         meters
@@ -333,10 +351,13 @@ impl Resampler {
         };
         // What this callback takes, and what the ring needs to start playing: that, the
         // margin, and a tick's worth, so it lasts until the next tick's samples.
-        let need = (frames as f64 * step).ceil() as usize + 1;
+        let need = ((frames as f64 * step).ceil() as usize).saturating_add(1);
         self.need = need;
-        let start = need + self.margin + TICK;
-        if !held && w - r > start + TOO_LONG {
+        let start = need
+            .saturating_add(self.margin)
+            .saturating_add(TICK)
+            .min(CAPACITY - 1);
+        if !held && w - r > start.saturating_add(TOO_LONG) {
             meters.dropped.fetch_add(w - start - r, Ordering::Relaxed);
             r = w - start;
             meters.skips.fetch_add(1, Ordering::Relaxed);
@@ -374,20 +395,26 @@ impl Resampler {
                 let (a, b) = (ring.get(r), ring.get(r + 1));
                 let t = self.frac as f32;
                 self.frac += step;
-                while self.frac >= 1.0 && w - r >= 2 {
+                while self.frac >= 1.0 && r < w {
                     self.frac -= 1.0;
                     r += 1;
+                }
+                if self.frac >= 1.0 {
+                    self.primed = false;
+                    self.frac = 0.0;
                 }
                 [
                     (a[0] + (b[0] - a[0]) * t) * gain,
                     (a[1] + (b[1] - a[1]) * t) * gain,
                 ]
             } else {
+                self.frac = 0.0;
                 [0.0; 2]
             };
             put(s);
         }
         if playing && !self.primed {
+            self.frac = 0.0;
             meters.underruns.fetch_add(1, Ordering::Relaxed);
             self.margin = (self.margin + MARGIN_STEP).min(MARGIN_MAX);
             self.calm = 0;
@@ -559,24 +586,29 @@ impl Player {
 /// The output's thread's first device, or why it couldn't open one, to the opener, once. An
 /// opener that stopped waiting ([`OPEN_WAIT`]) is gone: then the log says what came (unless the
 /// output was let go meanwhile), and a device that opened plays the newest samples
-/// ([`Ring::ask_restart`]).
+/// ([`Ring::ask_restart`]). Returns `true` when the opener was still waiting and received the
+/// answer.
 fn first_device(
     tx: mpsc::Sender<Result<Info, String>>,
     ring: &Ring,
     control: &Control,
     first: Result<Info, String>,
-) {
+) -> bool {
     match tx.send(first) {
-        Ok(()) => {}
-        Err(_) if control.stopping() => {}
+        Ok(()) => true,
+        Err(_) if control.stopping() => false,
         Err(mpsc::SendError(Ok(info))) => {
             ring.ask_restart();
             eprintln!(
                 "sound: the output device answered late: {} Hz, {}",
                 info.rate, info.describe
             );
+            false
         }
-        Err(mpsc::SendError(Err(e))) => eprintln!("no sound: {e}"),
+        Err(mpsc::SendError(Err(e))) => {
+            eprintln!("no sound: {e}");
+            false
+        }
     }
 }
 
@@ -682,11 +714,9 @@ impl Output {
     }
 
     /// Plays every sample from now on multiplied by `gain`, 0 to 1 (1 plays the mix as it is,
-    /// 0 is silence).
+    /// 0 is silence). Non-finite values are ignored.
     pub fn set_volume(&self, gain: f32) {
-        self.ring
-            .gain
-            .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.ring.set_gain(gain);
     }
 
     /// Plays by `options` from now on: the device is opened again if they change which device
@@ -798,7 +828,9 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
                         ),
                     };
                     match first.take() {
-                        Some(tx) => first_device(tx, &ring, &ctl, Ok(info)),
+                        Some(tx) => {
+                            let _ = first_device(tx, &ring, &ctl, Ok(info));
+                        }
                         None => eprintln!("sound: now {} Hz, {}", info.rate, info.describe),
                     }
                     let mut looked = Instant::now();
@@ -815,12 +847,13 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
                             eprintln!("sound: the device stopped; opening the output again");
                             break;
                         }
-                        let follows = ctl.options().device.is_none();
+                        let opts = ctl.options();
+                        let poll = opts.device.as_deref() != Some(name.as_str());
                         let look = ctl.recheck.swap(false, Ordering::Relaxed)
-                            || follows && looked.elapsed() >= Duration::from_secs(1);
+                            || poll && looked.elapsed() >= Duration::from_secs(1);
                         if look {
                             looked = Instant::now();
-                            let wanted = cpal_device(&host, &ctl.options()).map(|d| d.1);
+                            let wanted = cpal_device(&host, &opts).map(|d| d.1);
                             if wanted.as_deref() != Ok(name.as_str()) {
                                 break;
                             }
@@ -830,8 +863,12 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
                 }
                 Err(e) => {
                     if let Some(tx) = first.take() {
-                        first_device(tx, &ring, &ctl, Err(e));
-                        return;
+                        if first_device(tx, &ring, &ctl, Err(e)) {
+                            return;
+                        }
+                        said = true;
+                        ctl.idle(Duration::from_secs(1));
+                        continue;
                     }
                     if !said {
                         eprintln!("sound: no output ({e}); trying again as the devices change");
@@ -872,6 +909,12 @@ fn open_cpal(
         .default_output_config()
         .map_err(|e| format!("the audio device's configuration: {e}"))?;
     let mut config = supported.config();
+    if config.sample_rate == 0 || config.channels == 0 {
+        return Err(format!(
+            "the audio device reported invalid geometry ({} Hz, {} channels)",
+            config.sample_rate, config.channels
+        ));
+    }
     let want = config.sample_rate / 200;
     let buffer = match supported.buffer_size() {
         cpal::SupportedBufferSize::Range { min, max } => Some(want.clamp(*min, *max)),
@@ -895,6 +938,9 @@ fn open_cpal(
             (build(&config)?, None)
         }
     };
+    if control.stopping() {
+        return Err("stopping".into());
+    }
     stream
         .play()
         .map_err(|e| format!("starting the audio stream: {e}"))?;
@@ -908,7 +954,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
     control: &Arc<Control>,
 ) -> Result<cpal::Stream, String> {
     let channels = usize::from(config.channels);
-    let mut r = Resampler::new(ring.clone(), config.sample_rate);
+    let mut r = Resampler::try_new(ring.clone(), config.sample_rate)?;
     let control = control.clone();
     device
         .build_output_stream(
@@ -1489,5 +1535,76 @@ mod tests {
             assert!(late < 3, "the error missed the opener in all {late} tries");
         };
         assert_eq!(e, "no device");
+    }
+
+    #[test]
+    fn sub_32khz_underrun_resets_frac_without_extrapolation_pop() {
+        let ring = Arc::new(Ring::new());
+        // 16 kHz device -> step = 2.0 (Bluetooth HFP / telephony headset).
+        let mut r = Resampler::new(ring.clone(), 16_000);
+        // Prime and play until underrun with a non-zero frac.
+        ring.push(&tone(2000, 0), false);
+        r.frac = 0.5;
+        r.fill(2000, |_| {});
+        assert!(!r.primed, "drained into underrun");
+        assert_eq!(r.frac, 0.0, "frac reset on underrun");
+
+        // Refill with a step edge from -0.5 to +0.5: any frac >= 1.0 would extrapolate outside
+        // [-0.5, 0.5].
+        let mut block = vec![[-16_384i16, -16_384i16]; 2];
+        block.extend(vec![[16_384i16, 16_384i16]; 2000]);
+        ring.push(&block, false);
+        let mut out = Vec::new();
+        r.fill(64, |s| out.push(s));
+        assert!(r.primed);
+        for s in &out {
+            assert!(
+                s[0].abs() <= 0.5001 && s[1].abs() <= 0.5001,
+                "extrapolated sample: {s:?}"
+            );
+        }
+
+        // Also check restart_asked resets frac and primed.
+        r.frac = 0.75;
+        ring.ask_restart();
+        r.fill(16, |_| {});
+        assert_eq!(r.frac, 0.0);
+        assert!(!r.primed);
+    }
+
+    #[test]
+    fn non_finite_volume_and_zero_rate_are_rejected() {
+        let ring = Arc::new(Ring::new());
+        ring.set_gain(0.5);
+        ring.set_gain(f32::NAN);
+        assert_eq!(ring.gain(), 0.5);
+        ring.set_gain(f32::INFINITY);
+        assert_eq!(ring.gain(), 0.5);
+        ring.set_gain(f32::NEG_INFINITY);
+        assert_eq!(ring.gain(), 0.5);
+        ring.set_gain(2.0);
+        assert_eq!(ring.gain(), 1.0);
+
+        assert!(Resampler::try_new(ring.clone(), 0).is_err());
+
+        // Huge callback frame count caps `start < CAPACITY` so a full ring can still prime.
+        let mut r = Resampler::new(ring.clone(), 48_000);
+        ring.push(&vec![[1000i16, 1000i16]; CAPACITY], false);
+        let mut nonzero = false;
+        r.fill(CAPACITY * 2, |s| nonzero |= s != [0.0; 2]);
+        assert!(nonzero, "ring primed despite oversized callback");
+    }
+
+    #[test]
+    fn late_first_open_error_returns_false_so_retry_loop_continues() {
+        let ring = Arc::new(Ring::new());
+        let control = Arc::new(Control::new(OutputOptions::default()));
+        let (tx, rx) = mpsc::channel();
+        drop(rx); // Caller timed out past OPEN_WAIT.
+        assert!(!first_device(tx, &ring, &control, Err("busy".into())));
+
+        let (tx, rx) = mpsc::channel();
+        assert!(first_device(tx, &ring, &control, Err("busy".into())));
+        assert_eq!(rx.recv().unwrap().err().as_deref(), Some("busy"));
     }
 }

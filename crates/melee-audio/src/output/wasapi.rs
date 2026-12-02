@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use cpal::Sample as _;
 use cpal::traits::{DeviceTrait, HostTrait};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -39,22 +40,58 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR, implement, w};
 
-use super::{
-    Control, Info, OutputOptions, Player, Resampler, Ring, Started, first_device, put_frame,
-};
+use super::{Control, Info, OutputOptions, Player, Resampler, Ring, Started, first_device};
+
+/// RAII guard for COM initialization on the audio thread: calls `CoUninitialize` only when
+/// `CoInitializeEx` succeeded.
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: matches a successful `CoInitializeEx` on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// RAII guard for a Win32 event `HANDLE`.
+struct EventHandle(HANDLE);
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        // SAFETY: handle owned by this guard, closed once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// RAII guard for an MMCSS task registration (`AvSetMmThreadCharacteristicsW`).
+struct MmcssGuard(HANDLE);
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        // SAFETY: handle returned by `AvSetMmThreadCharacteristicsW` on this thread.
+        unsafe {
+            let _ = AvRevertMmThreadCharacteristics(self.0);
+        }
+    }
+}
 
 /// Starts the output's thread on the device `control`'s options name (else the default): its
 /// first device, none if it hadn't answered in `OPEN_WAIT` (`Player::spawn`).
 pub(super) fn spawn(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
     let (ring, ctl) = (ring.clone(), control.clone());
     Player::spawn(control, move |tx| {
-        // SAFETY: COM is initialized once on this thread and closed at its end; every interface
-        // below is used on this thread only, but the notification client, which only sets
-        // flags.
+        // SAFETY: COM is initialized once on this thread and closed at its end if init
+        // succeeded; every interface below is used on this thread only, except the
+        // notification client, which only sets flags.
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
             keep(&ring, &ctl, tx);
-            CoUninitialize();
         }
     })
 }
@@ -133,11 +170,19 @@ unsafe fn keep(
             match Device::open(&enumerator, &options) {
                 Ok(mut d) => {
                     said = false;
+                    if control.stopping() {
+                        break;
+                    }
                     control.opened.fetch_add(1, Ordering::Relaxed);
                     let info = d.info();
                     match first.take() {
-                        Some(tx) => first_device(tx, ring, control, Ok(info)),
+                        Some(tx) => {
+                            let _ = first_device(tx, ring, control, Ok(info));
+                        }
                         None => eprintln!("sound: now {} Hz, {}", info.rate, info.describe),
+                    }
+                    if control.stopping() {
+                        break;
                     }
                     if let Err(e) = d.play(ring, control, &enumerator) {
                         eprintln!("sound: {e}; opening the output again");
@@ -145,8 +190,12 @@ unsafe fn keep(
                 }
                 Err(e) => {
                     if let Some(tx) = first.take() {
-                        first_device(tx, ring, control, Err(e));
-                        break;
+                        if first_device(tx, ring, control, Err(e)) {
+                            break;
+                        }
+                        said = true;
+                        control.idle(Duration::from_secs(1));
+                        continue;
                     }
                     if !said {
                         eprintln!("sound: no output ({e}); trying again as the devices change");
@@ -286,51 +335,92 @@ impl Format {
         }
     }
 
-    /// The format WASAPI hands back (the engine's mix format), copied, and freed.
-    ///
-    /// # Safety
-    /// `p` is a `WAVEFORMATEX` (or the extensible one its tag says) from `CoTaskMemAlloc`.
-    unsafe fn take(p: *mut WAVEFORMATEX) -> Result<Format, String> {
-        // SAFETY: as the caller promises; the extensible part is read only when the tag says
-        // it's there.
-        unsafe {
-            let base = p.read_unaligned();
-            let mut wave = WAVEFORMATEXTENSIBLE {
+    /// Validates a copied `WAVEFORMATEX` (and its extensible tail when `wFormatTag ==
+    /// WAVE_FORMAT_EXTENSIBLE`).
+    fn from_raw(base: WAVEFORMATEX, ext: Option<WAVEFORMATEXTENSIBLE>) -> Result<Format, String> {
+        let rate = base.nSamplesPerSec;
+        let channels = usize::from(base.nChannels);
+        if rate == 0 || channels == 0 {
+            return Err(format!(
+                "the mix format has invalid geometry ({rate} Hz, {channels} channels)"
+            ));
+        }
+        let tag = u32::from(base.wFormatTag);
+        let extensible_min = (size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()) as u16;
+        let (wave, float, pcm, valid) = if tag == WAVE_FORMAT_EXTENSIBLE {
+            let cb = base.cbSize;
+            let Some(wave) = ext.filter(|_| cb >= extensible_min) else {
+                return Err(format!(
+                    "the mix format (extensible, cbSize {cb}) is truncated"
+                ));
+            };
+            let sub = wave.SubFormat;
+            let samples = wave.Samples;
+            // SAFETY: for PCM/float extensible audio formats, the union holds wValidBitsPerSample.
+            let valid = unsafe { samples.wValidBitsPerSample };
+            (
+                wave,
+                sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                sub == KSDATAFORMAT_SUBTYPE_PCM,
+                valid,
+            )
+        } else {
+            let wave = WAVEFORMATEXTENSIBLE {
                 Format: base,
                 ..Default::default()
             };
-            let tag = u32::from(base.wFormatTag);
-            let (float, valid) = if tag == WAVE_FORMAT_EXTENSIBLE {
-                wave = p.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned();
-                let sub = wave.SubFormat;
-                let samples = wave.Samples;
-                (
-                    sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
-                    samples.wValidBitsPerSample,
-                )
+            (
+                wave,
+                tag == WAVE_FORMAT_IEEE_FLOAT,
+                tag == WAVE_FORMAT_PCM,
+                base.wBitsPerSample,
+            )
+        };
+        let sample = match (float, pcm, base.wBitsPerSample) {
+            (true, _, 32) => Sample::F32,
+            (_, true, 16) => Sample::I16,
+            (_, true, 32) => Sample::I32 { bits: valid },
+            _ => {
+                let bits = base.wBitsPerSample;
+                return Err(format!(
+                    "the mix format (tag {tag:#x}, {bits} bits) isn't one the player writes"
+                ));
+            }
+        };
+        Ok(Format {
+            wave,
+            sample,
+            channels,
+            rate,
+        })
+    }
+
+    /// The format WASAPI hands back (the engine's mix format), copied, and freed.
+    ///
+    /// # Safety
+    /// `p` is a `WAVEFORMATEX` (or the extensible one its tag and `cbSize` say) from
+    /// `CoTaskMemAlloc`.
+    unsafe fn take(p: *mut WAVEFORMATEX) -> Result<Format, String> {
+        if p.is_null() {
+            return Err("the mix format was null".into());
+        }
+        // SAFETY: as the caller promises; the extensible part is read only when both the tag
+        // and `cbSize` confirm those bytes are present, and `p` is always freed once.
+        let (base, ext) = unsafe {
+            let base = p.read_unaligned();
+            let extensible_min =
+                (size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()) as u16;
+            let ext = if u32::from(base.wFormatTag) == WAVE_FORMAT_EXTENSIBLE
+                && base.cbSize >= extensible_min
+            {
+                Some(p.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned())
             } else {
-                (tag == WAVE_FORMAT_IEEE_FLOAT, base.wBitsPerSample)
+                None
             };
             CoTaskMemFree(Some(p as *const _));
-            let pcm = tag == WAVE_FORMAT_PCM || (tag == WAVE_FORMAT_EXTENSIBLE && !float);
-            let sample = match (float, pcm, base.wBitsPerSample) {
-                (true, _, 32) => Sample::F32,
-                (_, true, 16) => Sample::I16,
-                (_, true, 32) => Sample::I32 { bits: valid },
-                _ => {
-                    let bits = base.wBitsPerSample;
-                    return Err(format!(
-                        "the mix format (tag {tag:#x}, {bits} bits) isn't one the player writes"
-                    ));
-                }
-            };
-            Ok(Format {
-                wave,
-                sample,
-                channels: usize::from(base.nChannels),
-                rate: base.nSamplesPerSec,
-            })
-        }
+            (base, ext)
+        };
+        Format::from_raw(base, ext)
     }
 
     fn ptr(&self) -> *const WAVEFORMATEX {
@@ -356,7 +446,7 @@ struct Device {
     client: IAudioClient,
     render: IAudioRenderClient,
     clock: IAudioClock,
-    event: HANDLE,
+    event: EventHandle,
     format: Format,
     exclusive: bool,
     /// The period the events come at, and the device buffer, in device samples.
@@ -430,23 +520,33 @@ impl Device {
                 CoTaskMemFree(Some(current_format as *const _));
             }
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-            let low = if periods && min > 0 && min < default {
-                [min, current]
-                    .into_iter()
-                    .filter(|&p| p > 0 && p < default)
-                    .find(|&p| {
-                        client3
-                            .InitializeSharedAudioStream(flags, p, format.ptr(), None)
-                            .is_ok()
-                    })
-            } else {
-                None
-            };
+            let mut low: Option<(IAudioClient3, u32)> = None;
+            if periods && min > 0 && min < default {
+                let mut candidates = Vec::with_capacity(2);
+                candidates.push(min);
+                if current > 0 && current < default && current != min {
+                    candidates.push(current);
+                }
+                let mut next_client = Some(client3);
+                for p in candidates {
+                    // A client whose initialization failed can't be initialized again.
+                    let c: IAudioClient3 = match next_client.take() {
+                        Some(c) => c,
+                        None => device
+                            .Activate(CLSCTX_ALL, None)
+                            .map_err(err("the audio client"))?,
+                    };
+                    if c.InitializeSharedAudioStream(flags, p, format.ptr(), None)
+                        .is_ok()
+                    {
+                        low = Some((c, p));
+                        break;
+                    }
+                }
+            }
             let (client, period, how) = match low {
-                Some(p) => (
-                    client3
-                        .cast::<IAudioClient>()
-                        .map_err(err("IAudioClient"))?,
+                Some((c, p)) => (
+                    c.cast::<IAudioClient>().map_err(err("IAudioClient"))?,
                     p,
                     format!(
                         "WASAPI shared, low-latency engine period (smallest {min}, standard {default})"
@@ -560,9 +660,10 @@ impl Device {
     ) -> Result<Device, String> {
         // SAFETY: plain COM and kernel calls on this thread's objects.
         unsafe {
-            let event = CreateEventW(None, false, false, None).map_err(err("an event"))?;
+            let event =
+                EventHandle(CreateEventW(None, false, false, None).map_err(err("an event"))?);
             client
-                .SetEventHandle(event)
+                .SetEventHandle(event.0)
                 .map_err(err("the stream's event"))?;
             let buffer = client.GetBufferSize().map_err(err("the buffer size"))?;
             let render: IAudioRenderClient =
@@ -635,9 +736,14 @@ impl Device {
         // SAFETY: plain COM and kernel calls on this thread's objects; each buffer WASAPI hands
         // out is written within the frames asked for, in its format, before it's released.
         unsafe {
+            if control.stopping() {
+                return Ok(());
+            }
             let mut task = 0;
-            let mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task).ok();
-            let mut resampler = Resampler::new(ring.clone(), self.format.rate);
+            let _mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task)
+                .ok()
+                .map(MmcssGuard);
+            let mut resampler = Resampler::try_new(ring.clone(), self.format.rate)?;
             let freq = self.clock.GetFrequency().map_err(err("the clock's rate"))?;
             let mut qpc = 0;
             let _ = QueryPerformanceFrequency(&mut qpc);
@@ -655,6 +761,9 @@ impl Device {
                 .ReleaseBuffer(first, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
                 .map_err(err("the device's buffer"))?;
             let mut written = u64::from(first);
+            if control.stopping() {
+                return Ok(());
+            }
             self.client.Start().map_err(err("starting the stream"))?;
             let result = loop {
                 if control.stopping() {
@@ -673,7 +782,7 @@ impl Device {
                 if control.lost.swap(false, Ordering::Relaxed) {
                     break Err("the device stopped".to_owned());
                 }
-                if WaitForSingleObject(self.event, 200) != WAIT_OBJECT_0 {
+                if WaitForSingleObject(self.event.0, 200) != WAIT_OBJECT_0 {
                     // No period for 200 ms: the device may be gone, which only its calls say
                     // (AUDCLNT_E_DEVICE_INVALIDATED); it sends no more events.
                     if let Err(e) = self.client.GetCurrentPadding() {
@@ -713,52 +822,73 @@ impl Device {
                 };
                 let n = frames as usize;
                 let ch = self.format.channels;
-                match self.format.sample {
-                    Sample::F32 => write(&mut resampler, data.cast::<f32>(), n, ch),
-                    Sample::I16 => write(&mut resampler, data.cast::<i16>(), n, ch),
-                    Sample::I32 { .. } => write(&mut resampler, data.cast::<i32>(), n, ch),
-                }
+                write(&mut resampler, data, n, ch, self.format.sample);
                 if let Err(e) = self.render.ReleaseBuffer(frames, 0) {
                     break Err(format!("the device's buffer: {e}"));
                 }
                 written += u64::from(frames);
             };
             let _ = self.client.Stop();
-            if let Some(h) = mmcss {
-                let _ = AvRevertMmThreadCharacteristics(h);
-            }
             result
         }
     }
 }
 
-/// Fills `frames` frames of `channels` samples at `data` from the resampler.
+/// Fills `frames` frames of `channels` samples at `data` from the resampler using unaligned-safe
+/// byte writes.
 ///
 /// # Safety
-/// `data` points at that many writable, aligned samples.
-unsafe fn write<T: cpal::Sample + cpal::FromSample<f32>>(
+/// `data` points at `frames * channels * sample.bytes()` writable bytes.
+unsafe fn write(
     resampler: &mut Resampler,
-    data: *mut T,
+    data: *mut u8,
     frames: usize,
     channels: usize,
+    sample: Sample,
 ) {
-    // SAFETY: as the caller promises.
-    let out = unsafe { std::slice::from_raw_parts_mut(data, frames * channels) };
-    let mut it = out.chunks_mut(channels.max(1));
-    resampler.fill(frames, |s| {
-        if let Some(frame) = it.next() {
-            put_frame(frame, s);
-        }
-    });
+    if data.is_null() || frames == 0 || channels == 0 {
+        return;
+    }
+    let Some(total_bytes) = frames
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(usize::from(sample.bytes())))
+    else {
+        return;
+    };
+    // SAFETY: `data` is non-null and points at `total_bytes` writable bytes; alignment of `u8` is 1.
+    let out = unsafe { std::slice::from_raw_parts_mut(data, total_bytes) };
+    write_bytes(resampler, out, frames, channels, sample);
 }
 
-impl Drop for Device {
-    fn drop(&mut self) {
-        // SAFETY: the event is this device's, closed once.
-        unsafe {
-            let _ = CloseHandle(self.event);
+/// Fills a raw byte buffer of `frames` frames of `channels` samples in `sample`'s native-endian
+/// format, with no alignment requirement on `out`.
+fn write_bytes(
+    resampler: &mut Resampler,
+    out: &mut [u8],
+    frames: usize,
+    channels: usize,
+    sample: Sample,
+) {
+    let bytes = usize::from(sample.bytes());
+    let frame_bytes = channels.max(1) * bytes;
+    let mut it = out.chunks_exact_mut(frame_bytes);
+    resampler.fill(frames, |s| {
+        if let Some(frame) = it.next() {
+            for (c, slot) in frame.chunks_exact_mut(bytes).enumerate() {
+                let v = match (channels, c) {
+                    (1, _) => 0.5 * (s[0] + s[1]),
+                    (_, 0) => s[0],
+                    (_, 1) => s[1],
+                    _ => 0.0,
+                };
+                match sample {
+                    Sample::F32 => slot.copy_from_slice(&v.to_ne_bytes()),
+                    Sample::I16 => slot.copy_from_slice(&i16::from_sample(v).to_ne_bytes()),
+                    Sample::I32 { .. } => slot.copy_from_slice(&i32::from_sample(v).to_ne_bytes()),
+                }
+            }
         }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -782,5 +912,45 @@ mod tests {
         assert_eq!({ base.cbSize }, 22);
         let samples = f.wave.Samples;
         assert_eq!(unsafe { samples.wValidBitsPerSample }, 24);
+    }
+
+    #[test]
+    fn from_raw_rejects_bad_extensible_and_zero_geometry() {
+        let valid = Format::new(48_000, 2, Sample::F32).wave;
+        assert!(Format::from_raw(valid.Format, Some(valid)).is_ok());
+
+        // Truncated WAVEFORMATEXTENSIBLE (cbSize < 22).
+        let mut short = valid;
+        short.Format.cbSize = 10;
+        assert!(Format::from_raw(short.Format, Some(short)).is_err());
+
+        // Unknown SubFormat (neither PCM nor IEEE_FLOAT).
+        let mut unknown = valid;
+        unknown.SubFormat =
+            windows::core::GUID::from_u128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00);
+        assert!(Format::from_raw(unknown.Format, Some(unknown)).is_err());
+
+        // Zero sample rate or zero channels.
+        let mut zero_rate = valid;
+        zero_rate.Format.nSamplesPerSec = 0;
+        assert!(Format::from_raw(zero_rate.Format, Some(zero_rate)).is_err());
+
+        let mut zero_ch = valid;
+        zero_ch.Format.nChannels = 0;
+        assert!(Format::from_raw(zero_ch.Format, Some(zero_ch)).is_err());
+    }
+
+    #[test]
+    fn write_bytes_handles_unaligned_output_buffers() {
+        let ring = Arc::new(Ring::new());
+        let src = vec![[16_384i16, -16_384i16]; 1200];
+        ring.push(&src, false);
+        let mut r = Resampler::new(ring, super::super::RATE);
+        let mut raw = [0xAAu8; 1 + 4 * 2 * 4];
+        write_bytes(&mut r, &mut raw[1..], 4, 2, Sample::F32);
+        let l = f32::from_ne_bytes(raw[1..5].try_into().unwrap());
+        let r_ch = f32::from_ne_bytes(raw[5..9].try_into().unwrap());
+        assert!((l - 0.5).abs() < 1e-4, "left={l}");
+        assert!((r_ch + 0.5).abs() < 1e-4, "right={r_ch}");
     }
 }

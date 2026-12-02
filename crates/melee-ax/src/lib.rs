@@ -362,10 +362,11 @@ impl Ax {
     /// A voice's samples for one millisecond, read through the accelerator and resampled.
     fn input_samples(&self, bus: &dyn Bus, pb: &mut Pb, out: &mut [i16; 32]) {
         let mut acc = Accelerator::setup(pb);
-        let coeffs = self
-            .coeffs
-            .as_deref()
-            .map(|c| &c[usize::from(pb.w[pb::COEF_SELECT]) * 0x200..]);
+        let coeffs = self.coeffs.as_deref().and_then(|c| {
+            let off = usize::from(pb.w[pb::COEF_SELECT]).checked_mul(0x200)?;
+            let end = off.checked_add(0x200)?;
+            c.get(off..end)
+        });
         let ratio = hilo(pb.w[pb::SRC_RATIO], pb.w[pb::SRC_RATIO + 1]);
         let mut pos = u32::from(pb.w[pb::SRC_FRAC]);
         let src_type = pb.w[pb::SRC_TYPE];
@@ -483,9 +484,10 @@ impl Ax {
     }
 
     fn compressor(&mut self, bus: &dyn Bus, threshold: u16, release_frames: u32, table: u32) {
-        let t = i32::from(threshold);
-        let triggered = (0..SAMPLES)
-            .any(|i| self.buffers[MAIN_L][i].abs() > t || self.buffers[MAIN_R][i].abs() > t);
+        let t = u32::from(threshold);
+        let triggered = (0..SAMPLES).any(|i| {
+            self.buffers[MAIN_L][i].unsigned_abs() > t || self.buffers[MAIN_R][i].unsigned_abs() > t
+        });
         let frame_bytes = (SAMPLES * 2) as u32;
         let offset = if triggered {
             let o = self.compressor_pos * frame_bytes;
@@ -549,5 +551,41 @@ impl Ax {
                 *b = b.wrapping_add(v);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ZeroBus;
+    impl Bus for ZeroBus {
+        fn read(&self, _: u32, out: &mut [u8]) {
+            out.fill(0);
+        }
+        fn write(&mut self, _: u32, _: &[u8]) {}
+        fn aram(&self, _: u32) -> u8 {
+            0
+        }
+    }
+
+    #[test]
+    fn compressor_handles_i32_min_without_overflow() {
+        let mut ax = Ax::new(CRC_EARLY, None);
+        ax.buffers[MAIN_L][0] = i32::MIN;
+        ax.compressor(&ZeroBus, 1000, 4, 0);
+        assert_eq!(ax.compressor_pos, 4);
+        assert_eq!(ax.buffers[MAIN_L][0], 0);
+    }
+
+    #[test]
+    fn input_samples_handles_out_of_range_coef_select() {
+        let ax = Ax::new(CRC_EARLY, Some(vec![0i16; 0x800]));
+        let mut pb = Pb::read(&ZeroBus, 0, false);
+        pb.w[pb::COEF_SELECT] = 999;
+        pb.w[pb::SRC_TYPE] = 0;
+        let mut out = [0i16; 32];
+        ax.input_samples(&ZeroBus, &mut pb, &mut out);
+        assert_eq!(out, [0i16; 32]);
     }
 }
