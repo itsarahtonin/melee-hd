@@ -728,8 +728,8 @@ impl Mixer {
         } else {
             base
         };
-        let list = command_list(&f.list, self.aux_write, head);
-        self.mem.put_words(LIST, &list);
+        let (list, list_len) = command_list(&f.list, self.aux_write, head);
+        self.mem.put_words(LIST, &list[..list_len]);
         let mut bus = Bus {
             mem: &mut self.mem,
             aram: &self.aram,
@@ -945,37 +945,46 @@ fn get_pbs(f: &MixFrame) -> u32 {
 /// `__AXNextFrame`'s command list: the studio, the mode's main buses from the surround
 /// buffer, the blocks, the aux mixes, the output.
 #[doc(alias = "__AXNextFrame")]
-fn command_list(l: &List, aux_write: usize, pbs: u32) -> Vec<u16> {
-    let mut c = Vec::with_capacity(32);
-    let pair = |c: &mut Vec<u16>, a: u32| c.extend([(a >> 16) as u16, a as u16]);
-    c.push(0);
-    pair(&mut c, STUDIO);
+fn command_list(l: &List, aux_write: usize, pbs: u32) -> ([u16; 32], usize) {
+    let mut c = [0u16; 32];
+    let mut len = 0;
+    let push = |c: &mut [u16; 32], len: &mut usize, w: u16| {
+        c[*len] = w;
+        *len += 1;
+    };
+    let pair = |c: &mut [u16; 32], len: &mut usize, a: u32| {
+        c[*len] = (a >> 16) as u16;
+        c[*len + 1] = a as u16;
+        *len += 2;
+    };
+    push(&mut c, &mut len, 0);
+    pair(&mut c, &mut len, STUDIO);
     match l.mode {
-        0 => c.push(7),
-        1 | 4 => c.push(0x11),
+        0 => push(&mut c, &mut len, 7),
+        1 | 4 => push(&mut c, &mut len, 0x11),
         _ => {}
     }
     if matches!(l.mode, 0 | 1 | 4) {
-        pair(&mut c, SBUFFER);
+        pair(&mut c, &mut len, SBUFFER);
     }
-    c.push(2);
-    pair(&mut c, pbs);
-    c.push(3);
+    push(&mut c, &mut len, 2);
+    pair(&mut c, &mut len, pbs);
+    push(&mut c, &mut len, 3);
     let (write, read) = (aux_write as u32, (aux_write as u32 + 1) % 3);
     if l.aux_a {
-        c.push(4);
-        pair(&mut c, AUX_A + write * AUX_BYTES);
-        pair(&mut c, AUX_A + read * AUX_BYTES);
+        push(&mut c, &mut len, 4);
+        pair(&mut c, &mut len, AUX_A + write * AUX_BYTES);
+        pair(&mut c, &mut len, AUX_A + read * AUX_BYTES);
         // `__AXGetAuxBInput` checks aux A's callback.
-        c.push(if l.mode == 4 { 0x10 } else { 5 });
-        pair(&mut c, AUX_B + write * AUX_BYTES);
-        pair(&mut c, AUX_B + read * AUX_BYTES);
+        push(&mut c, &mut len, if l.mode == 4 { 0x10 } else { 5 });
+        pair(&mut c, &mut len, AUX_B + write * AUX_BYTES);
+        pair(&mut c, &mut len, AUX_B + read * AUX_BYTES);
     }
-    c.push(0xE);
-    pair(&mut c, SBUFFER);
-    pair(&mut c, OUTPUT);
-    c.push(0xF);
-    c
+    push(&mut c, &mut len, 0xE);
+    pair(&mut c, &mut len, SBUFFER);
+    pair(&mut c, &mut len, OUTPUT);
+    push(&mut c, &mut len, 0xF);
+    (c, len)
 }
 
 #[cfg(test)]

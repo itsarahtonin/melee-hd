@@ -157,6 +157,12 @@ pub struct Inputs {
     /// The box layouts' Melee mode for each device played through one, with the SOCD
     /// resolution's memory from one read to the next.
     box_modes: Vec<(DeviceId, melee_phob::haybox::Melee20Button)>,
+    /// Scratch buffers reused across `read` ticks to avoid per-tick heap allocations.
+    connected_scratch: Vec<gilrs::GamepadId>,
+    present_scratch: Vec<DeviceId>,
+    ports_scratch: Vec<Option<u8>>,
+    decided_scratch: Vec<bool>,
+    pad_taps_scratch: Vec<gilrs::Button>,
     started: Instant,
 }
 
@@ -195,6 +201,11 @@ impl Inputs {
                 Bindings::keyboard(),
             ],
             box_modes: Vec::new(),
+            connected_scratch: Vec::new(),
+            present_scratch: Vec::new(),
+            ports_scratch: Vec::new(),
+            decided_scratch: Vec::new(),
+            pad_taps_scratch: Vec::new(),
             started: Instant::now(),
         }
     }
@@ -278,7 +289,8 @@ impl Inputs {
     /// Takes in the gamepads connected now: a new one gets its identity (a box by its USB ids,
     /// any other by gilrs's UUID), one gone is let go.
     fn connect(&mut self, g: &gilrs::Gilrs) {
-        let mut connected = Vec::new();
+        let mut connected = std::mem::take(&mut self.connected_scratch);
+        connected.clear();
         for (id, gp) in g.gamepads() {
             // The adapter, where gilrs sees it (macOS's HID driver), is the adapter's to read,
             // its controllers `DeviceId::Adapter`: never a gamepad device.
@@ -326,17 +338,18 @@ impl Inputs {
             .retain(|t| connected.iter().any(|&c| usize::from(c) == t.0));
         self.ui_taps
             .retain(|t| connected.iter().any(|&c| usize::from(c) == t.0));
+        self.connected_scratch = connected;
     }
 
-    /// The devices present, in [`Ports::assign`]'s order: the adapter's controllers, the
-    /// gamepads, the keyboard.
-    fn present(&mut self, gc: &[Option<PadStatus>; 4]) -> Vec<DeviceId> {
-        let mut present = Vec::with_capacity(4 + self.pads.len() + 1);
+    /// Fills `self.present_scratch` with the devices present, in [`Ports::assign`]'s order:
+    /// the adapter's controllers, the gamepads, the keyboard.
+    fn fill_present(&mut self, gc: &[Option<PadStatus>; 4]) {
+        self.present_scratch.clear();
         for (n, p) in gc.iter().enumerate() {
             if p.is_some() {
                 let d = DeviceId::Adapter(n as u8);
-                remember(&mut self.names, &d, &ports::adapter_name(n as u8));
-                present.push(d);
+                remember(&mut self.names, &d, ports::adapter_name_str(n as u8));
+                self.present_scratch.push(d);
             }
         }
         for p in &self.pads {
@@ -346,11 +359,10 @@ impl Inputs {
                 ((g, _), _) => g,
             };
             remember(&mut self.names, &p.device, name);
-            present.push(p.device.clone());
+            self.present_scratch.push(p.device.clone());
         }
         remember(&mut self.names, &DeviceId::Keyboard, ports::KEYBOARD);
-        present.push(DeviceId::Keyboard);
-        present
+        self.present_scratch.push(DeviceId::Keyboard);
     }
 
     /// Whether the adapter has had its chance to report its controllers, so where devices go
@@ -400,31 +412,39 @@ impl Inputs {
 
     /// The `PADStatus` device `d` plays now. A box layout's Melee mode moves on by one report.
     fn pad_of(&mut self, d: &DeviceId, gc: &[Option<PadStatus>; 4]) -> Option<PadStatus> {
-        let b = self.bindings(d);
-        // A GameCube report's own inputs as themselves: the report as `PADRead` gives it.
-        let report = |p: PadStatus| {
-            if *b == self.defaults[0] {
-                p
-            } else {
-                b.pad(&bindings::GcReader(&p))
-            }
-        };
         match d {
-            DeviceId::Adapter(n) => Some(report(gc[*n as usize]?)),
+            DeviceId::Adapter(n) => {
+                let p = gc[*n as usize]?;
+                let b = self.bindings(d);
+                Some(if *b == self.defaults[0] {
+                    p
+                } else {
+                    b.pad(&bindings::GcReader(&p))
+                })
+            }
             DeviceId::Box { .. } | DeviceId::Gamepad { .. } => {
-                let g = self.gilrs.as_ref()?;
-                let (pad, how) = self.pad(d)?;
-                let How::Pad { exact } = how else {
-                    return Some(report(self.box_report(d)?));
+                let (pad_id, how) = {
+                    let (pad, how) = self.pad(d)?;
+                    (pad.id, how)
                 };
-                let pad_id = usize::from(pad.id);
-                let taps: Vec<_> = (self.taps.iter())
-                    .filter(|t| t.0 == pad_id)
-                    .map(|t| t.1)
-                    .collect();
+                let How::Pad { exact } = how else {
+                    let p = self.box_report(d)?;
+                    let b = self.bindings(d);
+                    return Some(if *b == self.defaults[0] {
+                        p
+                    } else {
+                        b.pad(&bindings::GcReader(&p))
+                    });
+                };
+                let pad_idx = usize::from(pad_id);
+                self.pad_taps_scratch.clear();
+                self.pad_taps_scratch
+                    .extend(self.taps.iter().filter(|t| t.0 == pad_idx).map(|t| t.1));
+                let g = self.gilrs.as_ref()?;
+                let b = self.bindings(d);
                 Some(b.pad(&bindings::GamepadReader {
-                    state: &g.gamepad(pad.id),
-                    taps: &taps,
+                    state: &g.gamepad(pad_id),
+                    taps: &self.pad_taps_scratch,
                     exact,
                 }))
             }
@@ -441,7 +461,7 @@ impl Inputs {
                     };
                     Some(boxes::haybox_status(&mode.update(held)))
                 }
-                None => Some(b.pad(&self.keyboard)),
+                None => Some(self.bindings(d).pad(&self.keyboard)),
             },
         }
     }
@@ -470,19 +490,31 @@ impl Inputs {
         let gc = self.adapter.as_ref().map_or([None; 4], |a| a.ports());
         let newest = self.pump(false);
         self.ages.gamepad = newest.map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
-        let present = self.present(&gc);
-        let ports = if self.settled() {
-            self.ports.assign(&present, &self.config)
+        self.fill_present(&gc);
+        if self.settled() {
+            self.ports.assign_into(
+                &self.present_scratch,
+                &self.config,
+                &mut self.ports_scratch,
+                &mut self.decided_scratch,
+            );
         } else {
-            self.ports.clone().assign(&present, &self.config)
-        };
+            let mut preview = self.ports.clone();
+            preview.assign_into(
+                &self.present_scratch,
+                &self.config,
+                &mut self.ports_scratch,
+                &mut self.decided_scratch,
+            );
+        }
         let mut out = [none; 4];
         let mut filled = [false; 4];
-        for (d, port) in present.iter().zip(&ports) {
-            let Some(port) = port.map(usize::from) else {
+        for i in 0..self.present_scratch.len() {
+            let Some(port) = self.ports_scratch[i].map(usize::from) else {
                 continue;
             };
-            if let Some(p) = self.pad_of(d, &gc) {
+            let d = self.present_scratch[i].clone();
+            if let Some(p) = self.pad_of(&d, &gc) {
                 combine(&mut out[port], filled[port], p);
                 filled[port] = true;
             }
@@ -490,7 +522,13 @@ impl Inputs {
         self.keyboard.tapped.clear();
         self.taps.clear();
         self.ui_taps.clear();
-        self.playing = present.into_iter().zip(ports).collect();
+        self.playing.clear();
+        self.playing.extend(
+            self.present_scratch
+                .iter()
+                .cloned()
+                .zip(self.ports_scratch.iter().copied()),
+        );
         out
     }
 
@@ -501,8 +539,9 @@ impl Inputs {
         self.taps.clear();
         self.ui_taps.clear();
         self.pump(true);
-        let present = self.present(&gc);
-        let ports = self.ports.clone().assign(&present, config);
+        self.fill_present(&gc);
+        let present = &self.present_scratch;
+        let ports = self.ports.clone().assign(present, config);
         let name = |names: &[(DeviceId, String)], d: &DeviceId| {
             names
                 .iter()
@@ -529,7 +568,7 @@ impl Inputs {
                 });
             }
         }
-        for (d, port) in self.ports.away(&present) {
+        for (d, port) in self.ports.away(present) {
             if config.chosen(d).is_none() && !config.ports.iter().any(|c| c.port == Some(port)) {
                 out.push(DeviceInfo {
                     id: d.clone(),
@@ -877,6 +916,11 @@ mod tests {
                 Bindings::keyboard(),
             ],
             box_modes: Vec::new(),
+            connected_scratch: Vec::new(),
+            present_scratch: Vec::new(),
+            ports_scratch: Vec::new(),
+            decided_scratch: Vec::new(),
+            pad_taps_scratch: Vec::new(),
             started: Instant::now(),
         }
     }

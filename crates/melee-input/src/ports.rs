@@ -125,9 +125,28 @@ impl DeviceId {
     }
 }
 
+/// The adapter's port's name in the Controllers tab ("GameCube adapter, port N"), as a
+/// static string for ports 0..4 to avoid per-tick allocations.
+pub fn adapter_name_str(n: u8) -> &'static str {
+    const NAMES: [&str; 4] = [
+        "GameCube adapter, port 1",
+        "GameCube adapter, port 2",
+        "GameCube adapter, port 3",
+        "GameCube adapter, port 4",
+    ];
+    NAMES
+        .get(usize::from(n))
+        .copied()
+        .unwrap_or("GameCube adapter, port ?")
+}
+
 /// The adapter's port's name in the Controllers tab ("GameCube adapter, port N").
 pub fn adapter_name(n: u8) -> String {
-    format!("GameCube adapter, port {}", n + 1)
+    if n < 4 {
+        adapter_name_str(n).to_owned()
+    } else {
+        format!("GameCube adapter, port {}", n + 1)
+    }
 }
 
 /// The keyboard's name in the Controllers tab.
@@ -422,8 +441,25 @@ impl Ports {
     /// they placed, else the one it took, else a new one ([`Ports`]' rules). `present` lists
     /// the adapter's controllers, then the gamepads in gilrs's order, then the keyboard.
     pub fn assign(&mut self, present: &[DeviceId], config: &Config) -> Vec<Option<u8>> {
-        let mut out = vec![None; present.len()];
-        let mut decided = vec![false; present.len()];
+        let mut out = Vec::new();
+        let mut decided = Vec::new();
+        self.assign_into(present, config, &mut out, &mut decided);
+        out
+    }
+
+    /// [`Ports::assign`] writing into caller-owned scratch buffers to avoid per-tick
+    /// allocations.
+    pub fn assign_into(
+        &mut self,
+        present: &[DeviceId],
+        config: &Config,
+        out: &mut Vec<Option<u8>>,
+        decided: &mut Vec<bool>,
+    ) {
+        out.clear();
+        out.resize(present.len(), None);
+        decided.clear();
+        decided.resize(present.len(), false);
         let mut held = [false; 4];
         for c in &config.ports {
             if let Some(p) = c.port {
@@ -476,7 +512,7 @@ impl Ports {
         if let Some(k) = present.iter().position(|d| *d == DeviceId::Keyboard)
             && !decided[k]
         {
-            let pad = present.iter().zip(&out).find(|(d, p)| {
+            let pad = present.iter().zip(out.iter()).find(|(d, p)| {
                 matches!(d, DeviceId::Gamepad { .. } | DeviceId::Box { .. }) && p.is_some()
             });
             out[k] = match pad {
@@ -484,7 +520,6 @@ impl Ports {
                 None => (0..4).find(|&p| !held[p as usize]),
             };
         }
-        out
     }
 
     /// The devices that took a port on their own and are away, with it.
