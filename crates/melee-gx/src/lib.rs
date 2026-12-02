@@ -32,6 +32,12 @@ pub trait Memory {
     fn view(&self, _phys: u32, _len: usize) -> Option<&[u8]> {
         None
     }
+    /// Monotonic counter bumped whenever bytes visible through [`Memory::read`] or
+    /// [`Memory::view`] may have changed (writes back from copies, overlay mutations, or
+    /// reclaimed ranges). `None` when the host does not track writes.
+    fn write_generation(&self) -> Option<u64> {
+        None
+    }
     fn command(&self, _bytes: &[u8]) {}
     fn draws(&self) -> bool {
         false

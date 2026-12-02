@@ -36,6 +36,22 @@ pub const STREAM_PIECE: usize = 4096;
 /// piece's worth.
 pub const RECORDS_PIECE: usize = 512;
 
+/// Maximum cached `Records` buffers kept on [`Frames`] between frames.
+const SPARE_RECORDS_CAP: usize = 8;
+
+/// Maximum cached byte piece buffers kept on [`Frames`] between piped frames.
+const SPARE_BYTES_CAP: usize = 16;
+
+/// Cached value of `MELEE_RENDER_DL`: the frame number whose display lists are printed.
+fn debug_dl_frame() -> Option<u32> {
+    static FRAME: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *FRAME.get_or_init(|| {
+        std::env::var("MELEE_RENDER_DL")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+    })
+}
+
 /// What takes a frame's stream in pieces as it's built ([`Frames::frame_streamed`]).
 pub trait Stream {
     /// The frame starts: the address space is as the frame's draws find it (its ranges given
@@ -49,6 +65,11 @@ pub trait Stream {
     /// encode.
     fn records(&mut self, space: &Space, records: &mut Records, marks: &[(u32, u32)]) {
         self.piece(space, &records.encode(), marks);
+    }
+    /// Whether this stream inspects the `marks` slice passed to [`Stream::piece`] and
+    /// [`Stream::records`]. Returning `false` lets piped builds skip per-piece mark copies.
+    fn wants_marks(&self) -> bool {
+        true
     }
 }
 
@@ -75,6 +96,8 @@ pub struct Frames {
     pub records: bool,
     /// Records' storage handed back by whatever ran them, to build into again.
     spare: Vec<Records>,
+    /// Byte piece buffers kept between piped frames so steady-state frames avoid piece allocs.
+    spare_bytes: Vec<Vec<u8>>,
     /// The thread a piped frame's pieces run on ([`Frames::frame_piped`]), made at the first.
     stream_thread: Option<rayon::ThreadPool>,
 }
@@ -117,6 +140,7 @@ impl Frames {
             handed_in: std::time::Duration::ZERO,
             records: false,
             spare: Vec::new(),
+            spare_bytes: Vec::new(),
             stream_thread: None,
         }
     }
@@ -138,7 +162,7 @@ impl Frames {
     /// Gives records back to build into again.
     pub fn give_back(&mut self, mut r: Records) {
         r.clear();
-        if self.spare.len() < 8 {
+        if self.spare.len() < SPARE_RECORDS_CAP {
             self.spare.push(r);
         }
     }
@@ -179,13 +203,17 @@ impl Frames {
         blend: Option<Blend<'_>>,
         to: &mut dyn Stream,
     ) {
-        let rest = self.build(game, data, draws, blend, Some(to), None);
+        let mut rest = self.build(game, data, draws, blend, Some(to), None);
         match self.gx.records.take() {
             Some(mut r) => {
                 to.records(&self.space, &mut r, &self.marks);
                 self.give_back(r);
             }
-            None => to.piece(&self.space, &rest, &self.marks),
+            None => {
+                to.piece(&self.space, &rest, &self.marks);
+                rest.clear();
+                self.gx.fifo = rest;
+            }
         }
     }
 
@@ -238,10 +266,7 @@ impl Frames {
             self.space.set_patches(list);
         }
         self.built += 1;
-        self.hsd.debug_dl = std::env::var("MELEE_RENDER_DL")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            == Some(self.built - 1);
+        self.hsd.debug_dl = debug_dl_frame() == Some(self.built - 1);
         let blend = blend.filter(|b| b.from.is_filled());
         if blend.is_some() {
             self.hsd.motion.start();
@@ -268,6 +293,7 @@ impl Frames {
             marks,
             handed_in,
             spare: kept,
+            spare_bytes: kept_bytes,
             stream_thread,
             ..
         } = self;
@@ -284,23 +310,29 @@ impl Frames {
                 .build()
                 .expect("the stream's thread")
         });
-        let mut spare_records = None;
+        let need_marks = run.wants_marks();
+        let mut spare_bytes_rx_out = None;
+        let mut spare_records_rx_out = None;
         pool.in_place_scope(|s| {
             let (tx, rx) = std::sync::mpsc::channel::<Piece>();
-            let (spare_tx, spare) = std::sync::mpsc::channel::<Vec<u8>>();
-            let (spare_records_tx, spares) = std::sync::mpsc::channel::<Records>();
+            let (spare_tx, spare_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (spare_records_tx, spare_records_rx) = std::sync::mpsc::channel::<Records>();
             s.spawn(move |_| {
                 let mut marks = Vec::new();
                 for piece in rx {
                     match piece {
                         Piece::Start => run.start(space),
                         Piece::Bytes(bytes, more) => {
-                            marks.extend_from_slice(&more);
+                            if !more.is_empty() {
+                                marks.extend_from_slice(&more);
+                            }
                             run.piece(space, &bytes, &marks);
                             let _ = spare_tx.send(bytes);
                         }
                         Piece::Records(mut r, more) => {
-                            marks.extend_from_slice(&more);
+                            if !more.is_empty() {
+                                marks.extend_from_slice(&more);
+                            }
                             run.records(space, &mut r, &marks);
                             let _ = spare_records_tx.send(r);
                         }
@@ -309,11 +341,14 @@ impl Frames {
             });
             let mut pipe = Pipe {
                 tx,
-                spare,
-                spare_records: spares,
+                spare_bytes_rx: spare_rx,
+                spare_records_rx,
+                spare_bytes: kept_bytes,
+                spare_records: kept,
+                need_marks,
                 marks: 0,
             };
-            let last = build_rest(
+            let mut last = build_rest(
                 gx,
                 hsd,
                 space,
@@ -323,20 +358,44 @@ impl Frames {
             );
             match gx.records.as_mut() {
                 Some(r) => pipe.records(space, r, marks),
-                None => pipe.piece(space, &last, marks),
+                None => {
+                    pipe.piece(space, &last, marks);
+                    last.clear();
+                    gx.fifo = last;
+                }
             }
             let Pipe {
-                spare_records: spares,
+                spare_bytes_rx,
+                spare_records_rx,
                 ..
             } = pipe;
-            spare_records = Some(spares);
+            spare_bytes_rx_out = Some(spare_bytes_rx);
+            spare_records_rx_out = Some(spare_records_rx);
             *handed_in = start.elapsed();
         });
         // The scope waited for the stream's thread to run every piece.
-        if let Some(spares) = spare_records {
-            kept.extend(spares.try_iter().take(8));
+        if let Some(spares) = spare_bytes_rx_out {
+            for mut b in spares.try_iter() {
+                if kept_bytes.len() >= SPARE_BYTES_CAP {
+                    break;
+                }
+                b.clear();
+                kept_bytes.push(b);
+            }
         }
-        if let Some(r) = gx.records.take() {
+        if let Some(spares) = spare_records_rx_out {
+            for mut r in spares.try_iter() {
+                if kept.len() >= SPARE_RECORDS_CAP {
+                    break;
+                }
+                r.clear();
+                kept.push(r);
+            }
+        }
+        if let Some(mut r) = gx.records.take()
+            && kept.len() < SPARE_RECORDS_CAP
+        {
+            r.clear();
             kept.push(r);
         }
         Vec::new()
@@ -354,15 +413,18 @@ enum Piece {
 }
 
 /// Hands a piped frame's pieces to the thread that runs them.
-struct Pipe {
+struct Pipe<'a> {
     tx: std::sync::mpsc::Sender<Piece>,
-    spare: std::sync::mpsc::Receiver<Vec<u8>>,
-    spare_records: std::sync::mpsc::Receiver<Records>,
+    spare_bytes_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    spare_records_rx: std::sync::mpsc::Receiver<Records>,
+    spare_bytes: &'a mut Vec<Vec<u8>>,
+    spare_records: &'a mut Vec<Records>,
+    need_marks: bool,
     /// The marks handed on so far.
     marks: usize,
 }
 
-impl Stream for Pipe {
+impl Stream for Pipe<'_> {
     fn start(&mut self, _space: &Space) {
         self.tx
             .send(Piece::Start)
@@ -370,11 +432,21 @@ impl Stream for Pipe {
     }
 
     fn piece(&mut self, _space: &Space, bytes: &[u8], marks: &[(u32, u32)]) {
-        let mut piece = self.spare.try_recv().unwrap_or_default();
+        let mut piece = self
+            .spare_bytes_rx
+            .try_recv()
+            .ok()
+            .or_else(|| self.spare_bytes.pop())
+            .unwrap_or_default();
         piece.clear();
         piece.extend_from_slice(bytes);
-        let more = marks[self.marks.min(marks.len())..].to_vec();
-        self.marks = marks.len();
+        let more = if self.need_marks {
+            let m = marks[self.marks.min(marks.len())..].to_vec();
+            self.marks = marks.len();
+            m
+        } else {
+            Vec::new()
+        };
         self.tx
             .send(Piece::Bytes(piece, more))
             .expect("the stream's thread stopped");
@@ -384,14 +456,24 @@ impl Stream for Pipe {
         // Copied, as a piece's bytes are: the build keeps its storage, grown to a piece's size,
         // rather than starting each piece on new storage (on the worker the build took up to
         // 0.25 ms more a frame so).
-        let mut piece = self.spare_records.try_recv().unwrap_or_default();
+        let mut piece = self
+            .spare_records_rx
+            .try_recv()
+            .ok()
+            .or_else(|| self.spare_records.pop())
+            .unwrap_or_default();
         piece.clear();
         piece.ops.extend_from_slice(&records.ops);
         piece.words.extend_from_slice(&records.words);
         piece.bytes.extend_from_slice(&records.bytes);
         piece.names.extend_from_slice(&records.names);
-        let more = marks[self.marks.min(marks.len())..].to_vec();
-        self.marks = marks.len();
+        let more = if self.need_marks {
+            let m = marks[self.marks.min(marks.len())..].to_vec();
+            self.marks = marks.len();
+            m
+        } else {
+            Vec::new()
+        };
         self.tx
             .send(Piece::Records(piece, more))
             .expect("the stream's thread stopped");
@@ -1402,5 +1484,94 @@ mod tests {
                 clear: false,
             },
         ]));
+    }
+
+    /// Piped builds keep `spare` and `spare_bytes` bounded across many frames, reuse pooled
+    /// buffers, and skip per-piece mark copying when `wants_marks` is false.
+    #[test]
+    fn frame_piped_bounds_spares_and_honors_wants_marks() {
+        struct Sink {
+            wants_marks: bool,
+            bytes: Vec<u8>,
+            records_seen: usize,
+            pieces_seen: usize,
+            marks_seen: usize,
+        }
+        impl Stream for Sink {
+            fn piece(&mut self, _space: &Space, bytes: &[u8], marks: &[(u32, u32)]) {
+                self.bytes.extend_from_slice(bytes);
+                self.pieces_seen += 1;
+                self.marks_seen = marks.len();
+            }
+            fn records(&mut self, _space: &Space, r: &mut Records, marks: &[(u32, u32)]) {
+                self.bytes.extend_from_slice(&r.encode());
+                self.records_seen += 1;
+                self.marks_seen = marks.len();
+            }
+            fn wants_marks(&self) -> bool {
+                self.wants_marks
+            }
+        }
+
+        let game = Game::default();
+        let data = Archives::default();
+        // Alternate values so HSD's state cache emits a GX command on every draw, exceeding both
+        // `STREAM_PIECE` (bytes) and `RECORDS_PIECE` (ops) so multiple pieces fly per frame.
+        let draws: Vec<Draw> = (0..2000u32)
+            .map(|i| Draw::PointSize(16 + (i & 1) as u8, 0))
+            .collect();
+
+        // Records mode: `spare` must remain bounded at <= SPARE_RECORDS_CAP over many frames.
+        let mut rec_frames = Frames::new();
+        rec_frames.records = true;
+        for i in 0..40 {
+            let mut sink = Sink {
+                wants_marks: i == 0,
+                bytes: Vec::new(),
+                records_seen: 0,
+                pieces_seen: 0,
+                marks_seen: 0,
+            };
+            rec_frames.frame_piped(&game, &data, &draws, None, &mut sink);
+            assert!(sink.records_seen >= 2);
+            assert!(!sink.bytes.is_empty());
+            if i == 0 {
+                assert!(sink.marks_seen > 0);
+            } else {
+                assert_eq!(sink.marks_seen, 0);
+            }
+            assert!(
+                rec_frames.spare.len() <= SPARE_RECORDS_CAP,
+                "frame {i}: spare grew to {}",
+                rec_frames.spare.len()
+            );
+        }
+        assert!(!rec_frames.spare.is_empty());
+
+        // Bytes mode: `spare_bytes` stays bounded and pooled across frames.
+        let mut byte_frames = Frames::new();
+        for i in 0..40 {
+            let mut sink = Sink {
+                wants_marks: i == 0,
+                bytes: Vec::new(),
+                records_seen: 0,
+                pieces_seen: 0,
+                marks_seen: 0,
+            };
+            byte_frames.frame_piped(&game, &data, &draws, None, &mut sink);
+            assert!(sink.pieces_seen >= 2);
+            assert!(!sink.bytes.is_empty());
+            if i == 0 {
+                assert!(sink.marks_seen > 0);
+            } else {
+                assert_eq!(sink.marks_seen, 0);
+            }
+            assert!(
+                byte_frames.spare_bytes.len() <= SPARE_BYTES_CAP,
+                "frame {i}: spare_bytes grew to {}",
+                byte_frames.spare_bytes.len()
+            );
+        }
+        assert!(!byte_frames.spare_bytes.is_empty());
     }
 }

@@ -95,6 +95,10 @@ impl Memory for Host<'_> {
         self.space.view(self.data, phys, len)
     }
 
+    fn write_generation(&self) -> Option<u64> {
+        Some(self.space.write_gen())
+    }
+
     fn draws(&self) -> bool {
         true
     }
@@ -677,6 +681,9 @@ impl Gpu {
                     let t = std::time::Instant::now();
                     self.gpu.feed_records(space, self.data, r, o);
                     self.gpu.fed += t.elapsed();
+                }
+                fn wants_marks(&self) -> bool {
+                    self.observer.is_some()
                 }
             }
             let mut run = Run {

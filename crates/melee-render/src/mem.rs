@@ -10,8 +10,8 @@
 //! what the renderers kept of the old range by address goes ([`Space::reclaimed_since`],
 //! `Gpu::run`). Until the space first fills, every archive keeps the range it was given.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use melee_data::archive::{ArchiveId, Archives, DataRef};
 
@@ -71,14 +71,13 @@ pub const ARCHIVES: std::ops::Range<u32> = ARCHIVE_BASE..DYNAMIC_BASE;
 const RECLAIM_LOG: usize = 1024;
 
 /// An archive's range, by the archive.
-#[derive(Clone, Copy)]
 struct Slot {
     start: u32,
     /// The last frame that drew something of it ([`Space::begin_frame`]).
-    used: u32,
+    used: AtomicU32,
     /// Whether a copy from the EFB wrote into it: the copy lives at its addresses (in the
     /// renderers' memory, as in the console's), so the range stays.
-    pinned: bool,
+    pinned: AtomicBool,
 }
 
 #[derive(Default)]
@@ -108,7 +107,7 @@ struct DynImage {
     size: u32,
     what: Dynamic,
     bytes: Vec<u8>,
-    used: u32,
+    used: AtomicU32,
 }
 
 impl Ranges {
@@ -128,7 +127,8 @@ impl Ranges {
         let mut gone = Vec::new();
         let seeds = &self.seeds;
         self.dynamic.retain(|d| {
-            let keep = d.used == frame || seeds.iter().any(|s| s.0 == d.what);
+            let keep =
+                d.used.load(Ordering::Relaxed) == frame || seeds.iter().any(|s| s.0 == d.what);
             if !keep {
                 gone.push((d.start, d.start + d.size));
             }
@@ -165,10 +165,10 @@ impl Ranges {
         } = self;
         archives.retain(|&(start, end, archive)| {
             let i = usize::from(archive.0);
-            let Some(slot) = slots[i] else {
+            let Some(slot) = slots[i].as_ref() else {
                 return true;
             };
-            if slot.used == frame || slot.pinned {
+            if slot.used.load(Ordering::Relaxed) == frame || slot.pinned.load(Ordering::Relaxed) {
                 return true;
             }
             slots[i] = None;
@@ -197,8 +197,9 @@ impl Ranges {
             .archives
             .iter()
             .filter_map(|&(_, _, archive)| {
-                let slot = self.slots[usize::from(archive.0)]?;
-                (slot.pinned && slot.used != frame).then_some((slot.used, archive))
+                let slot = self.slots[usize::from(archive.0)].as_ref()?;
+                let used = slot.used.load(Ordering::Relaxed);
+                (slot.pinned.load(Ordering::Relaxed) && used != frame).then_some((used, archive))
             })
             .collect();
         stale.sort_by_key(|&(used, _)| used);
@@ -257,7 +258,7 @@ pub struct Patch {
 /// Shared with the thread that runs a piped frame's stream (`Frames::frame_piped`) while the
 /// game thread builds it, so what changes is behind locks.
 pub struct Space {
-    ranges: Mutex<Ranges>,
+    ranges: RwLock<Ranges>,
     /// Display lists the game rewrote in place (refraction's matrix indices): each list, its
     /// length, and the vertex stride and the offsets of the two indices, as
     /// `PObjs::refract_patches` holds them, in order ([`Space::set_patches`]).
@@ -272,12 +273,15 @@ pub struct Space {
     overlay: Mutex<Vec<(u32, Vec<u8>)>>,
     /// Whether `overlay` has ever held any, so reads skip its lock until it has.
     overlaid: AtomicBool,
+    /// Monotonic counter bumped whenever visible memory bytes change (writes, reclaims,
+    /// overlay mutations, display-list patches, or DOL loads).
+    write_gen: AtomicU64,
 }
 
 impl Default for Space {
     fn default() -> Self {
         Space {
-            ranges: Mutex::new(Ranges {
+            ranges: RwLock::new(Ranges {
                 next: ARCHIVE_BASE,
                 next_dynamic: DYNAMIC_BASE,
                 ..Ranges::default()
@@ -288,11 +292,17 @@ impl Default for Space {
             dol: Vec::new(),
             overlay: Mutex::new(Vec::new()),
             overlaid: AtomicBool::new(false),
+            write_gen: AtomicU64::new(0),
         }
     }
 }
 
 impl Space {
+    /// Monotonic counter bumped whenever bytes visible through [`Space`] may have changed.
+    pub fn write_gen(&self) -> u64 {
+        self.write_gen.load(Ordering::Acquire)
+    }
+
     /// The display lists the game rewrote, which reads see rewritten and views leave out.
     pub fn set_patches(&mut self, mut patches: Vec<Patch>) {
         patches.sort_by_key(|p| (p.list, p.len));
@@ -301,6 +311,7 @@ impl Space {
         self.patched_archives = patches.iter().map(|p| p.list.archive).collect();
         self.patched_archives.dedup();
         self.patches = patches;
+        self.write_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Whether a rewritten display list lies over any of the bytes from `at` to `end` in
@@ -322,25 +333,33 @@ impl Space {
     /// Starts building a frame: the archives `keep` names (those whose addresses HSD's caches
     /// hold from the frames before, `prev_array`'s) count as drawn in it.
     pub fn begin_frame(&self, keep: &[Option<ArchiveId>]) {
-        let mut ranges = self.ranges.lock().unwrap();
+        let mut ranges = self.ranges.write().unwrap();
         ranges.frame = ranges.frame.wrapping_add(1);
         let frame = ranges.frame;
         for a in keep.iter().flatten() {
             if let Some(Some(slot)) = ranges.slots.get_mut(usize::from(a.0)) {
-                slot.used = frame;
+                slot.used.store(frame, Ordering::Relaxed);
             }
         }
     }
 
     /// The address of a place in an archive, giving the archive its range if it has none.
     pub fn addr(&self, data: &Archives, r: DataRef) -> u32 {
-        let mut ranges = self.ranges.lock().unwrap();
+        {
+            let ranges = self.ranges.read().unwrap();
+            if let Some(Some(slot)) = ranges.slots.get(usize::from(r.archive.0)) {
+                slot.used.store(ranges.frame, Ordering::Relaxed);
+                return slot.start + r.offset;
+            }
+        }
+        let mut ranges = self.ranges.write().unwrap();
         let frame = ranges.frame;
-        if let Some(Some(slot)) = ranges.slots.get_mut(usize::from(r.archive.0)) {
-            slot.used = frame;
+        if let Some(Some(slot)) = ranges.slots.get(usize::from(r.archive.0)) {
+            slot.used.store(frame, Ordering::Relaxed);
             return slot.start + r.offset;
         }
         let len = data.get(r.archive).data().len() as u32;
+        let reclaims_before = ranges.reclaims;
         let start = match ranges.next.checked_add(len) {
             Some(end) if end <= DYNAMIC_BASE => ranges.next,
             _ => {
@@ -377,26 +396,29 @@ impl Space {
         ranges.archives.insert(at, (start, end, r.archive));
         let i = usize::from(r.archive.0);
         if ranges.slots.len() <= i {
-            ranges.slots.resize(i + 1, None);
+            ranges.slots.resize_with(i + 1, || None);
         }
         ranges.slots[i] = Some(Slot {
             start,
-            used: frame,
-            pinned: false,
+            used: AtomicU32::new(frame),
+            pinned: AtomicBool::new(false),
         });
+        if ranges.reclaims != reclaims_before {
+            self.write_gen.fetch_add(1, Ordering::Release);
+        }
         start + r.offset
     }
 
     /// How many ranges have gone back so far.
     pub fn reclaims(&self) -> u64 {
-        self.ranges.lock().unwrap().reclaims
+        self.ranges.read().unwrap().reclaims
     }
 
     /// The ranges (start, end) that went back since there had been `seen` ([`Space::reclaims`]),
     /// whose addresses may now hold another archive's bytes; `None` when that's more than the
     /// space remembers, so everything kept by an archive's address must go.
     pub fn reclaimed_since(&self, seen: u64) -> Option<Vec<(u32, u32)>> {
-        let ranges = self.ranges.lock().unwrap();
+        let ranges = self.ranges.read().unwrap();
         let n = usize::try_from(ranges.reclaims.checked_sub(seen)?).ok()?;
         let log = &ranges.reclaimed;
         (n <= log.len()).then(|| log.iter().skip(log.len() - n).copied().collect())
@@ -404,7 +426,7 @@ impl Space {
 
     /// Where image `what` is (start, end), if it's been made ([`Space::dynamic`]).
     pub fn dynamic_span(&self, what: Dynamic) -> Option<(u32, u32)> {
-        let ranges = self.ranges.lock().unwrap();
+        let ranges = self.ranges.read().unwrap();
         let d = ranges.dynamic.iter().find(|d| d.what == what)?;
         Some((d.start, d.start + d.size))
     }
@@ -413,15 +435,15 @@ impl Space {
     /// EFB went there.
     pub fn pin_at(&self, phys: u32) {
         let phys = phys & 0x03FF_FFFF;
-        let mut ranges = self.ranges.lock().unwrap();
+        let ranges = self.ranges.read().unwrap();
         let i = ranges.archives.partition_point(|a| a.0 <= phys);
         let Some(&(_, end, archive)) = i.checked_sub(1).and_then(|i| ranges.archives.get(i)) else {
             return;
         };
         if phys < end
-            && let Some(Some(slot)) = ranges.slots.get_mut(usize::from(archive.0))
+            && let Some(Some(slot)) = ranges.slots.get(usize::from(archive.0))
         {
-            slot.pinned = true;
+            slot.pinned.store(true, Ordering::Release);
         }
     }
 
@@ -431,11 +453,21 @@ impl Space {
     /// their block's leftovers), as do the old addresses of images made again larger, and the
     /// new image takes the lowest gap that holds it.
     pub fn dynamic(&self, what: Dynamic, size: u32) -> u32 {
-        let mut ranges = self.ranges.lock().unwrap();
+        {
+            let ranges = self.ranges.read().unwrap();
+            if let Some(d) = ranges.dynamic.iter().find(|d| d.what == what)
+                && d.size >= size
+            {
+                d.used.store(ranges.frame, Ordering::Relaxed);
+                return d.start;
+            }
+        }
+        let mut ranges = self.ranges.write().unwrap();
         let frame = ranges.frame;
-        if let Some(d) = ranges.dynamic.iter_mut().find(|d| d.what == what) {
+        let reclaims_before = ranges.reclaims;
+        if let Some(d) = ranges.dynamic.iter().find(|d| d.what == what) {
             if d.size >= size {
-                d.used = frame;
+                d.used.store(frame, Ordering::Relaxed);
                 return d.start;
             }
             let (start, end) = (d.start, d.start + d.size);
@@ -460,9 +492,12 @@ impl Space {
                 size,
                 what,
                 bytes: vec![0; size as usize],
-                used: frame,
+                used: AtomicU32::new(frame),
             },
         );
+        if ranges.reclaims != reclaims_before {
+            self.write_gen.fetch_add(1, Ordering::Release);
+        }
         start
     }
 
@@ -470,7 +505,7 @@ impl Space {
     /// new block the game took for it.
     pub fn seed(&self, what: Dynamic, at: u32, seed: &Seed) {
         {
-            let mut ranges = self.ranges.lock().unwrap();
+            let mut ranges = self.ranges.write().unwrap();
             if ranges
                 .seeds
                 .iter()
@@ -486,7 +521,7 @@ impl Space {
 
     /// Marks image `what` copied into since its seed.
     pub fn seed_copied(&self, what: Dynamic) {
-        for s in &mut self.ranges.lock().unwrap().seeds {
+        for s in &mut self.ranges.write().unwrap().seeds {
             if s.0 == what {
                 s.2 = true;
             }
@@ -496,7 +531,7 @@ impl Space {
     /// Whether image `what` still shows its seed's bytes and the game didn't know them all.
     pub fn seed_unknown(&self, what: Dynamic) -> bool {
         self.ranges
-            .lock()
+            .read()
             .unwrap()
             .seeds
             .iter()
@@ -515,18 +550,20 @@ impl Space {
             });
             o.push((addr, bytes.to_vec()));
             self.overlaid.store(true, Ordering::Release);
+            self.write_gen.fetch_add(1, Ordering::Release);
             return;
         }
-        let mut ranges = self.ranges.lock().unwrap();
+        let mut ranges = self.ranges.write().unwrap();
         let frame = ranges.frame;
         for d in &mut ranges.dynamic {
             if addr >= d.start && addr < d.start + d.size {
                 let at = (addr - d.start) as usize;
                 let n = bytes.len().min(d.bytes.len() - at);
                 d.bytes[at..at + n].copy_from_slice(&bytes[..n]);
-                d.used = frame;
+                d.used.store(frame, Ordering::Relaxed);
             }
         }
+        self.write_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Maps the executable's text and data sections (`main.dol`'s header: 18 file offsets,
@@ -542,6 +579,7 @@ impl Space {
             self.dol
                 .push((addr & 0x01FF_FFFF, dol[off..off + size as usize].to_vec()));
         }
+        self.write_gen.fetch_add(1, Ordering::Release);
     }
 
     /// The `len` bytes at an address in the executable's loaded sections, if they lie in one.
@@ -562,7 +600,7 @@ impl Space {
             return None;
         }
         let (start, end, archive) = {
-            let ranges = self.ranges.lock().unwrap();
+            let ranges = self.ranges.read().unwrap();
             let i = ranges.archives.partition_point(|a| a.0 <= phys);
             *ranges.archives.get(i.checked_sub(1)?)?
         };
@@ -594,12 +632,19 @@ impl Space {
     /// Where `len` bytes at a physical address are in a loaded archive, if they lie in one
     /// archive's range, and whether a copy from the EFB lies over any of them.
     pub fn locate(&self, phys: u32, len: u32) -> Option<(DataRef, bool)> {
+        self.locate_with_remaining(phys, len)
+            .map(|(at, over, _)| (at, over))
+    }
+
+    /// [`Space::locate`], also returning how many bytes remain in the archive from `phys` to
+    /// the archive's end (`end - phys`).
+    pub fn locate_with_remaining(&self, phys: u32, len: u32) -> Option<(DataRef, bool, u32)> {
         let phys = phys & 0x03FF_FFFF;
         if !(ARCHIVE_BASE..DYNAMIC_BASE).contains(&phys) {
             return None;
         }
         let (start, end, archive) = {
-            let ranges = self.ranges.lock().unwrap();
+            let ranges = self.ranges.read().unwrap();
             let i = ranges.archives.partition_point(|a| a.0 <= phys);
             *ranges.archives.get(i.checked_sub(1)?)?
         };
@@ -607,15 +652,26 @@ impl Space {
         if hi > u64::from(end) {
             return None;
         }
-        let over = self.overlaid.load(Ordering::Acquire)
-            && self.overlay.lock().unwrap().iter().any(|(a, b)| {
-                u64::from(*a) < hi && u64::from(*a) + b.len() as u64 > u64::from(phys)
-            });
+        let over = self.overlaps_overlay(phys, len);
         let at = DataRef {
             archive,
             offset: phys - start,
         };
-        Some((at, over))
+        Some((at, over, end - phys))
+    }
+
+    /// Whether a copy from the EFB overlay overlaps `[phys, phys + len)`.
+    pub fn overlaps_overlay(&self, phys: u32, len: u32) -> bool {
+        if !self.overlaid.load(Ordering::Acquire) {
+            return false;
+        }
+        let phys = phys & 0x03FF_FFFF;
+        let hi = u64::from(phys) + u64::from(len);
+        self.overlay
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(a, b)| u64::from(*a) < hi && u64::from(*a) + b.len() as u64 > u64::from(phys))
     }
 
     /// Whether a copy from the EFB has ever written over loaded data, so that a view or a
@@ -637,18 +693,7 @@ impl Space {
     /// rewrites applied) or an image the presentation made; zeros elsewhere.
     pub fn read(&self, data: &Archives, phys: u32, out: &mut [u8]) {
         out.fill(0);
-        let ranges = self.ranges.lock().unwrap();
         let phys = phys & 0x03FF_FFFF;
-        if phys >= DYNAMIC_BASE {
-            for d in &ranges.dynamic {
-                if phys >= d.start && phys < d.start + d.size {
-                    let at = (phys - d.start) as usize;
-                    let n = out.len().min(d.bytes.len() - at);
-                    out[..n].copy_from_slice(&d.bytes[at..at + n]);
-                }
-            }
-            return;
-        }
         if phys < ARCHIVE_BASE {
             for (start, bytes) in &self.dol {
                 if phys >= *start && ((phys - start) as usize) < bytes.len() {
@@ -659,11 +704,25 @@ impl Space {
             }
             return;
         }
-        let i = ranges.archives.partition_point(|a| a.0 <= phys);
-        if i == 0 {
+        if phys >= DYNAMIC_BASE {
+            let ranges = self.ranges.read().unwrap();
+            for d in &ranges.dynamic {
+                if phys >= d.start && phys < d.start + d.size {
+                    let at = (phys - d.start) as usize;
+                    let n = out.len().min(d.bytes.len() - at);
+                    out[..n].copy_from_slice(&d.bytes[at..at + n]);
+                }
+            }
             return;
         }
-        let (start, end, archive) = ranges.archives[i - 1];
+        let (start, end, archive) = {
+            let ranges = self.ranges.read().unwrap();
+            let i = ranges.archives.partition_point(|a| a.0 <= phys);
+            let Some(&entry) = i.checked_sub(1).and_then(|i| ranges.archives.get(i)) else {
+                return;
+            };
+            entry
+        };
         if phys >= end {
             return;
         }
@@ -681,11 +740,13 @@ impl Space {
             }
         }
         // The game's rewrites of refracting shapes' display lists.
-        for p in &self.patches {
-            if p.list.archive != archive {
-                continue;
+        if self.patched_archives.contains(&archive) {
+            for p in &self.patches {
+                if p.list.archive != archive {
+                    continue;
+                }
+                patch_display_list(bytes, p, at, &mut out[..n]);
             }
-            patch_display_list(bytes, p, at, &mut out[..n]);
         }
     }
 }
@@ -944,5 +1005,56 @@ mod tests {
         let mut b = [0; 4];
         space.read(&data, fresh + 0x100, &mut b);
         assert_eq!(b, [31; 4]);
+    }
+
+    /// `write_gen` increments on archive overlay writes, dynamic image writes, and range
+    /// reclaims (both archive and dynamic), while staying stable across reads, views, locates,
+    /// and mapped `addr`/`dynamic` fast-path hits.
+    #[test]
+    fn write_gen_tracks_mutations_and_stays_stable_on_reads() {
+        let data = archives(35, 1);
+        let space = Space::default();
+        space.begin_frame(&[]);
+        let a0 = space.addr(&data, at(0, 0));
+        let dyn_addr = space.dynamic(Dynamic::Shadow(0), 64);
+
+        let g0 = space.write_gen();
+        // Read-only operations and fast-path hits must not bump write_gen.
+        let mut buf = [0u8; 16];
+        space.read(&data, a0 + 0x10, &mut buf);
+        assert_eq!(space.view(&data, a0 + 0x10, 16), Some(&[0u8; 16][..]));
+        assert_eq!(
+            space.locate_with_remaining(a0 + 0x10, 16),
+            Some((at(0, 0x10), false, (1 << 20) - 0x10))
+        );
+        assert_eq!(space.addr(&data, at(0, 0x20)), a0 + 0x20);
+        assert_eq!(space.dynamic(Dynamic::Shadow(0), 64), dyn_addr);
+        assert_eq!(space.write_gen(), g0);
+
+        // Dynamic image write bumps write_gen.
+        space.write(dyn_addr, &[1, 2, 3, 4]);
+        let g1 = space.write_gen();
+        assert!(g1 > g0);
+
+        // Archive overlay write bumps write_gen.
+        space.write(a0 + 0x100, &[0xAB; 4]);
+        let g2 = space.write_gen();
+        assert!(g2 > g1);
+
+        // Dynamic growth (which reclaims the old span) bumps write_gen.
+        let _ = space.dynamic(Dynamic::Shadow(0), 128);
+        let g3 = space.write_gen();
+        assert!(g3 > g2);
+
+        // Archive reclaim bumps write_gen.
+        for a in 1..31 {
+            space.begin_frame(&[]);
+            space.addr(&data, at(a, 0));
+        }
+        let g_before_reclaim = space.write_gen();
+        space.begin_frame(&[]);
+        space.addr(&data, at(31, 0));
+        assert!(space.reclaims() > 0);
+        assert!(space.write_gen() > g_before_reclaim);
     }
 }

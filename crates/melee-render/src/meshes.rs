@@ -17,7 +17,7 @@ use std::sync::Arc;
 use melee_data::archive::{Archives, DataRef};
 use melee_gpu::mesh::Mesh;
 use melee_gx::{Memory, State, vertex};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::mem::Space;
 
@@ -222,6 +222,7 @@ impl Meshes {
         type Todo = (Key, Box<[u32; 256]>, Vec<u8>, [Option<(DataRef, u8)>; 12]);
         let pool = &pobjs.pool;
         let mut todo: Vec<Todo> = Vec::new();
+        let mut queued: FxHashSet<Key> = FxHashSet::default();
         for h in pool.handles() {
             let Some(p) = pool.get(h).filter(|_| !pool.is_free(h)) else {
                 continue;
@@ -286,7 +287,7 @@ impl Meshes {
                 format: format_key(&cp),
                 arrays: std::array::from_fn(|a| arrays[a].filter(|_| indexed(kinds[a]))),
             };
-            if self.entries.contains_key(&key) || todo.iter().any(|t| t.0 == key) {
+            if self.entries.contains_key(&key) || !queued.insert(key.clone()) {
                 continue;
             }
             let at = display.offset as usize;
@@ -359,11 +360,11 @@ impl Meshes {
         size: u32,
         mem: &dyn Memory,
     ) -> Option<Parts> {
-        let Some(key) = Self::key(space, state, phys, size) else {
+        let Some((key, remaining)) = Self::key(space, state, phys, size) else {
             self.stats.streamed += 1;
             return None;
         };
-        self.get_keyed(key, false, space, data, state, phys, size, mem)
+        self.get_keyed(key, Some(&remaining), space, data, state, phys, size, mem)
     }
 
     /// [`Meshes::get`] for a shape's display list `list` drawn with the arrays of its vertex
@@ -387,7 +388,7 @@ impl Meshes {
             self.stats.unnamed += 1;
             return self.get(space, data, state, phys, size, mem);
         };
-        self.get_keyed(key, true, space, data, state, phys, size, mem)
+        self.get_keyed(key, None, space, data, state, phys, size, mem)
     }
 
     /// Whether display list name `name` (as records carry it: the list's place and its vertex
@@ -412,15 +413,16 @@ impl Meshes {
             at(name[2], name[3]),
             size,
         );
-        named.is_some() && named == Self::key(space, state, phys, size)
+        named.is_some() && named == Self::key(space, state, phys, size).map(|(k, _)| k)
     }
 
-    /// The mesh for `key`, named (`named`) or found by address.
+    /// The mesh for `key`, named (`remaining` is `None`) or found by address (`remaining` holds
+    /// each indexed array's remaining bytes in its archive from [`Self::key`]).
     #[allow(clippy::too_many_arguments)]
     fn get_keyed(
         &mut self,
         key: Key,
-        named: bool,
+        remaining: Option<&[u32; 12]>,
         space: &Space,
         data: &Archives,
         state: &State,
@@ -465,10 +467,9 @@ impl Meshes {
         };
         match mesh {
             Some(m)
-                if if named {
-                    Self::clear_named(space, data, &state.cp, &arrays, &m[0])
-                } else {
-                    Self::clear(space, &state.cp, &m[0])
+                if match remaining {
+                    Some(rem) => Self::clear_located(space, &state.cp, rem, &m[0]),
+                    None => Self::clear_named(space, data, &state.cp, &arrays, &m[0]),
                 } =>
             {
                 if decoded {
@@ -486,29 +487,35 @@ impl Meshes {
     }
 
     /// The key of the list at `phys`, if it and its arrays are in the archives with no copy
-    /// from the EFB over the list.
-    fn key(space: &Space, state: &State, phys: u32, size: u32) -> Option<Key> {
-        let (list, over) = space.locate(phys, size)?;
+    /// from the EFB over the list, plus each indexed array's remaining bytes in its archive.
+    fn key(space: &Space, state: &State, phys: u32, size: u32) -> Option<(Key, [u32; 12])> {
+        let (list, over, _) = space.locate_with_remaining(phys, size)?;
         if over {
             return None;
         }
         let cp = &state.cp;
         let kinds = kinds(cp);
         let mut arrays = [None; 12];
+        let mut remaining = [0u32; 12];
         for (a, slot) in arrays.iter_mut().enumerate() {
             if indexed(kinds[a]) {
                 let base = cp[vertex::ARRAY_BASE as usize + a] & 0x03FF_FFFF;
                 let stride = (cp[vertex::ARRAY_STRIDE as usize + a] & 0xFF) as u8;
-                *slot = Some((space.locate(base, 0)?.0, stride));
+                let (at, _, rem) = space.locate_with_remaining(base, 0)?;
+                *slot = Some((at, stride));
+                remaining[a] = rem;
             }
         }
-        Some(Key {
-            list,
-            size,
-            patch: space.patch(list).map(|p| (p.stride, p.pos, p.tex)),
-            format: format_key(cp),
-            arrays,
-        })
+        Some((
+            Key {
+                list,
+                size,
+                patch: space.patch(list).map(|p| (p.stride, p.pos, p.tex)),
+                format: format_key(cp),
+                arrays,
+            },
+            remaining,
+        ))
     }
 
     /// The key of shape list `list` with the arrays of vertex descriptions `verts`, if each
@@ -576,6 +583,22 @@ impl Meshes {
                 u64::from(at.offset) + u64::from(reach) <= data.get(at.archive).data().len() as u64
             }
             None => true,
+        })
+    }
+
+    /// [`Meshes::clear`] using each indexed array's remaining archive bytes already returned by
+    /// [`Meshes::key`], avoiding a second `Space::ranges` lock per array.
+    fn clear_located(space: &Space, cp: &[u32; 256], remaining: &[u32; 12], mesh: &Mesh) -> bool {
+        let kinds = kinds(cp);
+        let overlaid = space.overlaid();
+        (0..12).all(|a| {
+            !indexed(kinds[a])
+                || (mesh.reach[a] <= remaining[a]
+                    && (!overlaid
+                        || !space.overlaps_overlay(
+                            cp[vertex::ARRAY_BASE as usize + a] & 0x03FF_FFFF,
+                            mesh.reach[a],
+                        )))
         })
     }
 
@@ -811,5 +834,45 @@ mod tests {
             data: &data,
         };
         assert!(meshes.get(&space, &data, &s, list, 32, &mem).is_none());
+    }
+
+    /// `clear_located` matches `clear` across in-bounds, out-of-bounds, and overlaid arrays.
+    #[test]
+    fn clear_located_matches_clear() {
+        let mut data = Archives::default();
+        let a = data.add(shape(1.0));
+        let space = Space::default();
+        let mut meshes = Meshes::default();
+        let m = mesh(&mut meshes, &space, &data, a);
+        let list = space.addr(&data, at(a, 0));
+
+        // In-bounds, no overlay.
+        let s = state(&space, &data, a);
+        let (_, rem) = Meshes::key(&space, &s, list, 32).expect("key");
+        assert!(Meshes::clear(&space, &s.cp, &m));
+        assert_eq!(
+            Meshes::clear_located(&space, &s.cp, &rem, &m),
+            Meshes::clear(&space, &s.cp, &m)
+        );
+
+        // Array pushed near the archive's end so `mesh.reach[0] > remaining[0]`.
+        let mut s_oob = state(&space, &data, a);
+        s_oob.cp[vertex::ARRAY_BASE as usize] = space.addr(&data, at(a, 0x20 + 24));
+        let (_, rem_oob) = Meshes::key(&space, &s_oob, list, 32).expect("key oob");
+        assert!(!Meshes::clear(&space, &s_oob.cp, &m));
+        assert_eq!(
+            Meshes::clear_located(&space, &s_oob.cp, &rem_oob, &m),
+            Meshes::clear(&space, &s_oob.cp, &m)
+        );
+
+        // Overlay at the very start of the array (where `locate(base, 0)` would report false).
+        let base = s.cp[vertex::ARRAY_BASE as usize];
+        space.write(base, &[0xAA; 4]);
+        let (_, rem_ov) = Meshes::key(&space, &s, list, 32).expect("key overlaid");
+        assert!(!Meshes::clear(&space, &s.cp, &m));
+        assert_eq!(
+            Meshes::clear_located(&space, &s.cp, &rem_ov, &m),
+            Meshes::clear(&space, &s.cp, &m)
+        );
     }
 }
