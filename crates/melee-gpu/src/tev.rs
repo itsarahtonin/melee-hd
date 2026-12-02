@@ -349,6 +349,9 @@ struct Jobs {
     /// The lists' jobs wait ([`ListsHeld`]): the renderer's own setup pipelines are being made,
     /// which the driver makes slowly beside them.
     held: usize,
+    /// The lists' specialized pipelines taken while they're held all the same, first first
+    /// ([`ListsHeld::after`]): a power-on's first frames', made during its boot.
+    through: usize,
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
@@ -402,7 +405,12 @@ impl Jobs {
             return Some(j);
         }
         if self.held > 0 {
-            return None;
+            if self.through == 0 {
+                return None;
+            }
+            let j = self.warming.pop_front()?;
+            self.through -= 1;
+            return Some(j);
         }
         self.warming.pop_front()
     }
@@ -443,6 +451,20 @@ pub struct ListsHeld(Arc<Queue>);
 impl ListsHeld {
     fn new(queue: Arc<Queue>) -> ListsHeld {
         queue.jobs.lock().unwrap().held += 1;
+        ListsHeld(queue)
+    }
+
+    /// A hold that lets the lists' first `n` specialized pipelines through, whatever holds them
+    /// meanwhile (the transforms' too).
+    fn after(queue: Arc<Queue>, n: usize) -> ListsHeld {
+        {
+            let mut jobs = queue.jobs.lock().unwrap();
+            jobs.through = jobs.through.max(n);
+            jobs.held += 1;
+        }
+        if n > 0 {
+            queue.cond.notify_all();
+        }
         ListsHeld(queue)
     }
 }
@@ -680,9 +702,14 @@ impl std::fmt::Display for TevStats {
     }
 }
 
+/// Whether `MELEE_TEV_STATS` asks for pipeline and startup timing logs.
+pub(crate) fn stats_wanted() -> bool {
+    std::env::var_os("MELEE_TEV_STATS").is_some()
+}
+
 impl Drop for Specializer {
     fn drop(&mut self) {
-        if std::env::var_os("MELEE_TEV_STATS").is_some() {
+        if stats_wanted() {
             eprintln!("specialized shaders: {}", self.stats());
         }
     }
@@ -1198,8 +1225,12 @@ impl Specializer {
         ListsHeld::new(self.workers().queue.clone())
     }
 
-    /// Whether the lists' pipelines are held back (tests).
-    #[cfg(test)]
+    /// [`Specializer::hold_lists`], their first `n` specialized pipelines let through.
+    pub(crate) fn hold_lists_after(&mut self, n: usize) -> ListsHeld {
+        ListsHeld::after(self.workers().queue.clone(), n)
+    }
+
+    /// Whether the lists' pipelines are held back.
     pub(crate) fn lists_held(&self) -> bool {
         (self.workers.as_ref()).is_some_and(|w| w.queue.jobs.lock().unwrap().held > 0)
     }
@@ -1417,6 +1448,69 @@ mod tests {
             .map(|j| j.key.depth_compare.unwrap())
             .collect();
         assert_eq!(left, [5, 3, 4][cap.min(3)..], "the uber pipelines left");
+    }
+
+    /// A power-on's hold ([`ListsHeld::after`]) lets the lists' first specialized pipelines
+    /// through, the transforms' hold too, and no more; their uber pipelines wait.
+    #[test]
+    fn a_hold_after_lets_the_lists_first_through() {
+        let queue = Arc::new(Queue::default());
+        let transforms = ListsHeld::new(queue.clone());
+        let boot = ListsHeld::after(queue.clone(), 2);
+        {
+            let mut jobs = queue.jobs.lock().unwrap();
+            for n in 1..=4 {
+                jobs.warming.push_back(job(n, n));
+            }
+            jobs.later.push_back(job(9, UBER));
+        }
+        let take = || {
+            let mut jobs = queue.jobs.lock().unwrap();
+            let mut taken = Vec::new();
+            while let Some(j) = jobs.next() {
+                taken.push(j.key.depth_compare.unwrap());
+                jobs.making_uber = 0;
+            }
+            taken
+        };
+        assert_eq!(
+            take(),
+            [1, 2],
+            "the lists' first two, and only those, while held"
+        );
+        drop(transforms);
+        assert_eq!(
+            take(),
+            Vec::<u32>::new(),
+            "a list's taken while the boot holds them"
+        );
+        drop(boot);
+        assert_eq!(take(), [9, 3, 4]);
+    }
+
+    /// Calling [`ListsHeld::after`] after warming jobs are already queued while held still
+    /// unlocks the first `n` specialized jobs and wakes waiters.
+    #[test]
+    fn a_hold_after_unlocks_already_queued_warming_jobs() {
+        let queue = Arc::new(Queue::default());
+        let first = ListsHeld::new(queue.clone());
+        {
+            let mut jobs = queue.jobs.lock().unwrap();
+            for n in 1..=3 {
+                jobs.warming.push_back(job(n, n));
+            }
+            assert!(jobs.next().is_none());
+        }
+        let boot = ListsHeld::after(queue.clone(), 2);
+        let taken: Vec<u32> = {
+            let mut jobs = queue.jobs.lock().unwrap();
+            std::iter::from_fn(|| jobs.next())
+                .map(|j| j.key.depth_compare.unwrap())
+                .collect()
+        };
+        assert_eq!(taken, [1, 2]);
+        drop(boot);
+        drop(first);
     }
 
     /// Two holds at once (the transforms' and a replay drawn ahead): the lists go on when the

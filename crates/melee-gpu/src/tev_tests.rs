@@ -770,6 +770,10 @@ fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
         r.gpu_xfb.is_some(),
         "the copy to the XFB's pipelines not made before the match"
     );
+    assert!(
+        r.depth_reader.is_some(),
+        "the depth readback's pipeline not made ahead"
+    );
     assert!(r.making_xfb.0.is_none(), "those made ahead not taken");
 }
 

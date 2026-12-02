@@ -473,8 +473,9 @@ pub(crate) struct DepthReader {
 }
 
 impl DepthReader {
-    /// A reader of an EFB's depth with `samples` samples a pixel.
-    pub fn new(device: &wgpu::Device, samples: u32) -> Self {
+    /// A reader of an EFB's depth with `samples` samples a pixel, made through the driver's
+    /// pipeline `cache`, where there is one.
+    pub fn new(device: &wgpu::Device, samples: u32, cache: Option<&wgpu::PipelineCache>) -> Self {
         let multisampled = samples > 1;
         // On GL the depth is read as a float texture: naga writes no GLSL for `textureLoad` from
         // a depth texture, and a depth format may be bound as an unfilterable float one, its
@@ -563,7 +564,7 @@ impl DepthReader {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("efb depth copy"),
