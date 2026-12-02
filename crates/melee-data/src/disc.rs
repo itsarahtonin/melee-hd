@@ -3,11 +3,12 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use nod::common::PartitionKind;
 
 use crate::nkit::NKitError;
-use nod::read::{DiscOptions, DiscReader, PartitionOptions};
+use nod::read::{DiscOptions, DiscReader, PartitionMeta, PartitionOptions, PartitionReader};
 
 /// Game ID and revision of the supported disc.
 pub const GAME_ID: &str = "GALE01";
@@ -34,6 +35,11 @@ pub enum DiscError {
 /// An opened disc.
 pub struct Disc {
     reader: DiscReader,
+    /// The data partition kept open across reads so nod's sector group buffer stays warm and its
+    /// header/DOL/FST aren't re-read on every lookup.
+    partition: Mutex<Option<Box<dyn PartitionReader>>>,
+    /// The data partition's metadata (DOL and FST), read once on first use.
+    meta: OnceLock<PartitionMeta>,
 }
 
 impl Disc {
@@ -68,33 +74,58 @@ impl Disc {
                 revision: header.disc_version,
             });
         }
-        Ok(Disc { reader })
+        Ok(Disc {
+            reader,
+            partition: Mutex::new(None),
+            meta: OnceLock::new(),
+        })
+    }
+
+    /// Runs `f` on the cached data partition, opening it once on first use.
+    fn with_partition<T>(
+        &self,
+        f: impl FnOnce(&mut dyn PartitionReader) -> Result<T, DiscError>,
+    ) -> Result<T, DiscError> {
+        let mut slot = self.partition.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(
+                self.reader
+                    .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?,
+            );
+        }
+        f(slot.as_mut().expect("opened").as_mut())
+    }
+
+    /// The data partition's metadata (DOL and FST), cached after the first read.
+    fn meta(&self) -> Result<&PartitionMeta, DiscError> {
+        if let Some(meta) = self.meta.get() {
+            return Ok(meta);
+        }
+        let meta = self.with_partition(|p| Ok(p.meta()?))?;
+        Ok(self.meta.get_or_init(|| meta))
     }
 
     /// A file from the disc's file system, such as `PlFxNr.dat`.
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, DiscError> {
-        let mut partition = self
-            .reader
-            .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
-        let meta = partition.meta()?;
+        let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
         let (_, node) = fst
             .find(path)
             .filter(|(_, node)| node.is_file())
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))?;
         let mut data = Vec::with_capacity((node.length() as usize).min(64 * 1024 * 1024));
-        partition.open_file(node)?.read_to_end(&mut data)?;
+        self.with_partition(|partition| {
+            partition.open_file(node)?.read_to_end(&mut data)?;
+            Ok(())
+        })?;
         Ok(data)
     }
 
     /// The bytes a disc read of the file brings past its end (`DVDRead`'s lengths are 32-byte
     /// multiples): the disc's next bytes, up to the file's length rounded up to 32.
     pub fn read_after(&self, path: &str) -> Result<Vec<u8>, DiscError> {
-        use std::io::{Seek, SeekFrom};
-        let mut partition = self
-            .reader
-            .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
-        let meta = partition.meta()?;
+        use std::io::SeekFrom;
+        let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
         let (_, node) = fst
             .find(path)
@@ -103,35 +134,35 @@ impl Disc {
         let len = node.length();
         let rem = (len % 32) as usize;
         let n = if rem == 0 { 0 } else { 32 - rem };
-        let end = node.offset(partition.is_wii()) + u64::from(len);
-        partition.seek(SeekFrom::Start(end))?;
-        let mut out = vec![0; n];
-        let mut got = 0;
-        while got < n {
-            let k = partition.read(&mut out[got..])?;
-            if k == 0 {
-                break;
-            }
-            got += k;
+        if n == 0 {
+            return Ok(Vec::new());
         }
+        let mut out = vec![0; n];
+        let got = self.with_partition(|partition| {
+            let end = node.offset(partition.is_wii()) + u64::from(len);
+            partition.seek(SeekFrom::Start(end))?;
+            let mut got = 0;
+            while got < n {
+                let k = partition.read(&mut out[got..])?;
+                if k == 0 {
+                    break;
+                }
+                got += k;
+            }
+            Ok(got)
+        })?;
         out.truncate(got);
         Ok(out)
     }
 
     /// The game's executable (`main.dol`), as the disc holds it.
     pub fn dol(&self) -> Result<Vec<u8>, DiscError> {
-        let mut partition = self
-            .reader
-            .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
-        Ok(partition.meta()?.raw_dol.to_vec())
+        Ok(self.meta()?.raw_dol.to_vec())
     }
 
     /// A file's entry number (`DVDConvertPathToEntrynum`): its index in the file system table.
     pub fn entrynum(&self, path: &str) -> Result<i32, DiscError> {
-        let mut partition = self
-            .reader
-            .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
-        let meta = partition.meta()?;
+        let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
         fst.find(path)
             .map(|(i, _)| i as i32)
@@ -140,10 +171,7 @@ impl Disc {
 
     /// A file's entry number and size, from the file system table alone.
     pub fn file_info(&self, path: &str) -> Result<(i32, u32), DiscError> {
-        let mut partition = self
-            .reader
-            .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
-        let meta = partition.meta()?;
+        let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
         fst.find(path)
             .filter(|(_, node)| node.is_file())
@@ -154,10 +182,7 @@ impl Disc {
     /// Where a file starts on the disc, from the file system table: the offset its reads
     /// send the drive.
     pub fn file_offset(&self, path: &str) -> Result<u32, DiscError> {
-        let mut partition = self
-            .reader
-            .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
-        let meta = partition.meta()?;
+        let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
         fst.find(path)
             .filter(|(_, node)| node.is_file())
@@ -167,10 +192,7 @@ impl Disc {
 
     /// The path of the file with entry number `entrynum`.
     pub fn path_of(&self, entrynum: i32) -> Result<String, DiscError> {
-        let mut partition = self
-            .reader
-            .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
-        let meta = partition.meta()?;
+        let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
         fst.iter()
             .find(|(i, node, _)| *i as i32 == entrynum && node.is_file())
@@ -181,10 +203,7 @@ impl Disc {
     /// Every file's entry number and path, in file-system order: [`Disc::entrynum`]'s table read
     /// once.
     pub fn entries(&self) -> Result<Vec<(i32, String)>, DiscError> {
-        let mut partition = self
-            .reader
-            .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
-        let meta = partition.meta()?;
+        let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
         Ok(fst
             .iter()
@@ -195,10 +214,7 @@ impl Disc {
 
     /// The paths of every file on the disc, in file-system order.
     pub fn files(&self) -> Result<Vec<String>, DiscError> {
-        let mut partition = self
-            .reader
-            .open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
-        let meta = partition.meta()?;
+        let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
         // The iterator gives each node's whole path.
         Ok(fst

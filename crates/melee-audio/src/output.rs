@@ -150,6 +150,8 @@ struct Meters {
     /// playing (zero while it plays), and that as the last push found it.
     silent: AtomicU32,
     dry_at_push: AtomicU32,
+    /// Cumulative source samples' worth of silence played after underruns since start.
+    silent_total: AtomicUsize,
     /// Samples dropped as a stall's backlog, and pushed with no room for them.
     dropped: AtomicUsize,
     overflowed: AtomicUsize,
@@ -257,6 +259,12 @@ impl Ring {
                 f64::from(m.dry_at_push.load(Ordering::Relaxed)) / f64::from(RATE),
             ),
         }
+    }
+
+    fn silent_total(&self) -> Duration {
+        Duration::from_secs_f64(
+            self.meters.silent_total.load(Ordering::Relaxed) as f64 / f64::from(RATE),
+        )
     }
 
     fn get(&self, at: usize) -> [f32; 2] {
@@ -381,8 +389,13 @@ impl Resampler {
         }
         if let (false, Some(d)) = (self.primed, &mut self.dry) {
             *d += frames;
+            let prev = self.silent as u32;
             self.silent += frames as f64 * step;
-            meters.silent.store(self.silent as u32, Ordering::Relaxed);
+            let now = self.silent as u32;
+            meters.silent.store(now, Ordering::Relaxed);
+            meters
+                .silent_total
+                .fetch_add(now.saturating_sub(prev) as usize, Ordering::Relaxed);
         }
         let playing = self.primed;
         // How much more than this callback takes the ring holds: the next callback runs dry
@@ -713,6 +726,11 @@ impl Output {
         self.ring.stats()
     }
 
+    /// Cumulative silence played after underruns since the output started.
+    pub fn silent_total(&self) -> Duration {
+        self.ring.silent_total()
+    }
+
     /// Plays every sample from now on multiplied by `gain`, 0 to 1 (1 plays the mix as it is,
     /// 0 is silence). Non-finite values are ignored.
     pub fn set_volume(&self, gain: f32) {
@@ -792,6 +810,11 @@ impl Simulated {
     /// As [`Output::stats`].
     pub fn stats(&self) -> OutputStats {
         self.ring.stats()
+    }
+
+    /// As [`Output::silent_total`].
+    pub fn silent_total(&self) -> Duration {
+        self.ring.silent_total()
     }
 }
 

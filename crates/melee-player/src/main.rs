@@ -102,6 +102,7 @@ mod jit;
 mod latency;
 #[cfg(test)]
 mod live_tests;
+mod load;
 #[cfg(test)]
 mod load_tests;
 mod monitor;
@@ -1433,17 +1434,52 @@ impl Session {
     }
 
     /// One engine tick with these controllers; the frame's draws if it renders. Its length on
-    /// Melee's timeline is kept, and a long tick's samples play whole.
+    /// Melee's timeline is kept, and a long tick's samples stream live as audio frames arrive so
+    /// the output ring never runs dry during long scene loads.
     fn tick(
         &mut self,
         pads: [melee_sim::input::pad::PadStatus; 4],
     ) -> melee_sim::game::vs_match::Frame {
+        self.tick_with_sink(pads, None)
+    }
+
+    /// [`Session::tick`], optionally forwarding each streamed mid-tick audio chunk to `sink`
+    /// (used by real-time audio-hitch tests driving `melee_audio::Simulated`).
+    fn tick_with_sink(
+        &mut self,
+        pads: [melee_sim::input::pad::PadStatus; 4],
+        mut sink: Option<sound::ChunkSink<'_>>,
+    ) -> melee_sim::game::vs_match::Frame {
         melee_sim::gekko_fp::set_fp_mode(self.fp);
         let before = self.timeline();
         let tick = engine_tick(self.game());
+        let scene_ending = self.game().scene.ending != 0;
+        if let Some(snd) = &mut self.sound {
+            snd.begin_tick();
+        }
         let f = match (&mut self.run, &mut self.console) {
             (power::Run::Console(s), Some(p)) => {
-                let f = p.step(s, pads);
+                let f = if let Some(snd) = &mut self.sound {
+                    let has_sink = sink.is_some();
+                    let mut hook =
+                        |audio: &mut melee_sim::audio::Audio,
+                         data: &melee_data::archive::Archives| {
+                            let mut forward = |chunk: &[[i16; 2]]| {
+                                if let Some(cb) = sink.as_deref_mut() {
+                                    cb(chunk);
+                                }
+                            };
+                            snd.stream_ready(
+                                audio,
+                                data,
+                                scene_ending,
+                                has_sink.then_some(&mut forward as &mut dyn FnMut(&[[i16; 2]])),
+                            );
+                        };
+                    melee_sim::audio::mix::with_frame_hook(&mut hook, || p.step(s, pads))
+                } else {
+                    p.step(s, pads)
+                };
                 // A scene's end isn't the session's; a played-back session's is its last read.
                 if p.feed.as_ref().is_some_and(|(r, n)| *n >= r.len()) {
                     self.ended = true;
@@ -1468,7 +1504,7 @@ impl Session {
                 power::Run::Console(s) => (&mut s.game, &s.data),
                 power::Run::Match(m) => (&mut *m.game, &m.data),
             };
-            snd.mix(&mut game.audio, data, long);
+            snd.finish_tick(&mut game.audio, data, long);
         }
         if matches!(self.run, power::Run::Match(_)) {
             self.ended |= f.ended;
@@ -1882,6 +1918,9 @@ struct App {
     /// A scene's load: the screen keeps the frame shown before it until the load's length has
     /// passed, and Off's frame from after it waits until then.
     hold: jit::Hold<melee_sim::game::vs_match::Frame>,
+    /// Persistent worker and in-flight state for asynchronous scene-transition loads ([`load`]).
+    loader: Option<load::Worker>,
+    loading: Option<load::Pending<LoadState, Ran>>,
     /// With Extrapolate: a prediction stopped, which is said once.
     prediction_failed: bool,
     /// With Interpolate or Extrapolate: a tick's latency measures, waiting for the first frame
@@ -2133,6 +2172,13 @@ fn fill_back(
     back.fill(&s.run, step, copy)
 }
 
+/// State lent to [`load::Worker`] while a scene-transition tick runs off the event-loop thread.
+struct LoadState {
+    session: Session,
+    snap: Snap,
+    back: paced::Back,
+}
+
 /// A renderer drawing the frames as the console does (640 by 480, unwidened), never shown.
 struct ConsoleView {
     frames: Frames,
@@ -2140,13 +2186,20 @@ struct ConsoleView {
 }
 
 impl App {
+    fn has_session(&self) -> bool {
+        self.session.is_some() || self.loading.is_some()
+    }
+
     fn ended(&self) -> bool {
+        if self.loading.is_some() {
+            return false;
+        }
         self.session.as_ref().is_none_or(|s| s.ended)
     }
 
     fn cursor_context(&self) -> cursor::Context {
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
-        let active_session = self.session.is_some()
+        let active_session = self.has_session()
             && self.booting.is_none()
             && self.restoring.is_none()
             && self.first.is_none();
@@ -2253,14 +2306,122 @@ impl App {
         }
     }
 
+    /// Whether the next console tick is a known scene transition (`scene.ending != 0`) that can
+    /// start immediately on the load worker thread, giving the audio ring ~16 ms of extra cushion
+    /// while keeping the window event loop responsive.
+    fn can_start_early_load(&self, now: Instant) -> bool {
+        if self.loading.is_some()
+            || self.ended()
+            || self.hold.holds(now)
+            || self.viewer.is_some()
+            || self.max_ticks.is_some_and(|n| self.ticks >= n)
+        {
+            return false;
+        }
+        self.session
+            .as_ref()
+            .is_some_and(|s| !s.is_match() && s.game().scene.ending != 0)
+    }
+
+    /// Launches a scene-transition tick asynchronously on [`load::Worker`].
+    fn start_async_load(&mut self, plan: jit::Plan) {
+        let held = self.hold.take();
+        self.show_held(held);
+        let session = self.session.take().expect("a console session");
+        if self.mode.paced() {
+            self.paced.make_current(&session.run);
+        }
+        let mut pads = self.delay.apply(self.inputs.read());
+        if let Some(h) = &self.args.holds {
+            pads = h.at(self.ticks);
+        }
+        let next = self.delay.next().unwrap_or(pads);
+        let mode = self.mode;
+        let state = LoadState {
+            session,
+            snap: std::mem::take(&mut self.snap),
+            back: std::mem::take(&mut self.paced.back),
+        };
+        let worker = self.loader.get_or_insert_with(load::Worker::default);
+        let pending = worker.spawn(plan, state, move |st| {
+            let start = Instant::now();
+            st.snap.give();
+            let f =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.session.tick(pads)))
+                    .map_err(|p| (panic_text(&p), report::take_last()));
+            let simulated = start.elapsed();
+            let effective = mode.for_scene(st.session.run.is_match_scene());
+            let made = match &f {
+                Ok(f) if effective.paced() => {
+                    fill_back(&mut st.back, &st.session, effective, f, next, true)
+                }
+                _ => None,
+            };
+            Ran {
+                start,
+                simulated,
+                f,
+                made,
+                done: Instant::now(),
+            }
+        });
+        self.loading = Some(pending);
+    }
+
+    /// Lands an in-flight scene load once the worker finishes and `now >= plan.start`.
+    fn poll_loading(&mut self, now: Instant) -> bool {
+        let Some(pending) = self.loading.take() else {
+            return false;
+        };
+        match pending.take_ready(now) {
+            Ok((plan, state, ran)) => {
+                self.session = Some(state.session);
+                self.snap = state.snap;
+                self.paced.back = state.back;
+                self.after_tick(plan, ran);
+                true
+            }
+            Err(pending) => {
+                self.loading = Some(pending);
+                false
+            }
+        }
+    }
+
+    /// Blocks until any in-flight scene load finishes and restores `self.session`.
+    fn finish_loading(&mut self) {
+        let Some(pending) = self.loading.take() else {
+            return;
+        };
+        let (plan, state, ran) = pending.wait();
+        self.session = Some(state.session);
+        self.snap = state.snap;
+        self.paced.back = state.back;
+        self.after_tick(plan, ran);
+    }
+
     /// Runs the ticks that are due: controllers read, tick, and with Off its frame drawn and
     /// presented. Returns when the next tick starts.
     fn run_due(&mut self) -> Instant {
         loop {
             self.collect_done();
             let now = Instant::now();
+            self.poll_loading(now);
+            if let Some(pending) = &self.loading {
+                let poll = now + load::POLL;
+                return if pending.start() > now {
+                    poll.min(pending.start())
+                } else {
+                    poll
+                };
+            }
             let held = self.hold.end(now);
             self.show_held(held);
+            if self.can_start_early_load(now) {
+                let plan = self.plan_tick(now);
+                self.start_async_load(plan);
+                return now + load::POLL;
+            }
             let plan = self.plan_tick(now);
             if self.ended() || now < plan.start {
                 return plan.start;
@@ -2547,7 +2708,9 @@ impl App {
             if forget {
                 self.paced.forget();
             }
-            self.jit.tick_done(start, done, plan.target);
+            if !long {
+                self.jit.tick_done(start, done, plan.target);
+            }
         } else if long && !f.draws.is_empty() {
             // A long tick's frame is the scene's first after the load: it waits until the load's
             // length has passed, the frame from before the load on screen meanwhile.
@@ -3606,6 +3769,7 @@ impl App {
 
     /// Powers the console off: the session ends (its recordings saved), its renderer goes.
     fn power_off(&mut self) {
+        self.finish_loading();
         if let Some(h) = self.booting.take() {
             let _ = h.join();
         }
@@ -3624,6 +3788,7 @@ impl App {
 
     /// Opens the settings panel over the game, which pauses.
     fn open_panel(&mut self) {
+        self.finish_loading();
         let Some(f) = &mut self.front else { return };
         f.panel.open = true;
         f.panel.look_at_save();
@@ -5021,7 +5186,7 @@ impl ApplicationHandler for App {
             && matches!(event, WindowEvent::KeyboardInput { .. });
         // The panel takes the window's events, and so does a meter over the black window (its
         // Cancel, the window's size and scale).
-        if (paneled || self.session.is_none())
+        if (paneled || !self.has_session())
             && !rebinding
             && let (
                 Some(Front {
@@ -5045,7 +5210,7 @@ impl ApplicationHandler for App {
                 self.update_refresh();
                 if paneled && let Some(s) = &self.shown {
                     s.window.request_redraw();
-                } else if !paneled && self.hold.holds(Instant::now()) {
+                } else if !paneled && (self.hold.holds(Instant::now()) || self.loading.is_some()) {
                     // The swap chain is new: the frame held through the load, at the new size.
                     self.show_again();
                 } else if !paneled && self.viewer.as_ref().is_some_and(|v| !v.plays()) {
@@ -5084,7 +5249,7 @@ impl ApplicationHandler for App {
                 self.sync_cursor(Instant::now());
             }
             WindowEvent::RedrawRequested if paneled => self.redraw_panel(event_loop),
-            WindowEvent::RedrawRequested if self.session.is_none() => {
+            WindowEvent::RedrawRequested if !self.has_session() => {
                 let wait = self.meter(Instant::now());
                 if let (Some(w), Some(shown)) = (&mut self.meter, &mut self.shown) {
                     w.set_wait(wait.clone());
@@ -5166,6 +5331,7 @@ impl ApplicationHandler for App {
     /// display connection (Wayland's, which its objects live on) still does; the window and the
     /// rest go after `run_app` returns.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.finish_loading();
         end_feedback(&mut self.shown);
     }
 
@@ -5296,7 +5462,7 @@ impl ApplicationHandler for App {
                 return;
             }
         }
-        if self.session.is_some() && !paneled && !fast {
+        if self.has_session() && !paneled && !fast {
             // Ticks and frames that are due run; the event loop sleeps until shortly before the
             // next (it wakes for window events too), and a precise wait takes it the rest of the
             // way. The fixed timer only sleeps.
@@ -5308,6 +5474,10 @@ impl ApplicationHandler for App {
                 let next = self.draw_due().map_or(next_tick, |f| f.min(next_tick));
                 // A frame held through a scene's load shows when the load's length has passed.
                 let next = self.hold.until().map_or(next, |h| h.min(next));
+                if self.loading.is_some() {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+                    return;
+                }
                 if self.policy == Some(jit::Policy::Timer) {
                     event_loop.set_control_flow(
                         self.clamp_cursor_wait(ControlFlow::WaitUntil(next), Instant::now()),
@@ -6661,6 +6831,8 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         pacer: None,
         paced: paced::Paced::default(),
         hold: jit::Hold::default(),
+        loader: None,
+        loading: None,
         prediction_failed: false,
         pending: None,
         perf: args.perf_report.as_deref().map(perf::Perf::new),

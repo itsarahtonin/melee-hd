@@ -1214,8 +1214,19 @@ impl Session {
         settings.record = self.game.recorder.is_some().then_some(setup);
         let fresh = super::oracle_hooks::fresh_counters();
         settings.counters = (!fresh).then_some(counters);
+        let reuse = super::vs_match::Reuse {
+            data: &self.data,
+            game: &self.game,
+            skip_tail_check: !self.live_model,
+        };
+        let console = std::cell::RefCell::new(console);
         let mut m = super::live::with_entry_sounds(sounds, || {
-            super::vs_match::Match::start(&settings, &mut |n| console.file(n))
+            super::vs_match::Match::start_reusing(
+                &settings,
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().entrynum(n),
+                &reuse,
+            )
         });
         let (cache, cache_clock) = (at.audio.dvd.clone(), at.audio.clock.clone());
         m.game.take_console_statics(&console_at);

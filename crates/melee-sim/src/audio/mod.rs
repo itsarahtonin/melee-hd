@@ -117,6 +117,9 @@ impl Audio {
             log.next_list(&self.ax);
         }
         self.ax.out_frame = (self.ax.out_frame + 1) & 1;
+        if self.mix.is_some() {
+            mix::notify_frame(self, data);
+        }
     }
 
     /// `__AXServiceCallbackStack`, with the dropped voices' callbacks reaching the synth.

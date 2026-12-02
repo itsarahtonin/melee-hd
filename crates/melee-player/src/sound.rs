@@ -6,11 +6,15 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 use melee_audio::{Mixer, Output, OutputOptions, OutputStats};
 use melee_data::archive::Archives;
 use melee_sim::game::session::{Session, Setup};
 use melee_sim::game::vs_match::{DiscFile, Match, Settings};
+
+/// Optional mid-tick chunk observer for real-time audio-hitch tests.
+pub type ChunkSink<'a> = &'a mut dyn FnMut(&[[i16; 2]]);
 
 /// How the output device is opened (`--audio-exclusive`, the settings panel's Audio).
 static OPTIONS: Mutex<OutputOptions> = Mutex::new(OutputOptions {
@@ -81,6 +85,11 @@ pub fn mix_with(
     mixer.mix(audio, data, out);
 }
 
+/// How many audio frames logged inside one tick trigger mid-tick streaming even when the tick
+/// did not start with `scene.ending != 0` (e.g. a trophy model loading mid-scene: 6 frames =
+/// 30 ms > 1.5 ticks, so the tick is guaranteed long).
+const STREAM_THRESHOLD: usize = 6;
+
 /// Mixes each tick's audio frames and plays them.
 pub struct Sound {
     mixer: Mixer,
@@ -92,6 +101,14 @@ pub struct Sound {
     /// Samples into the fade-in, while one runs, and the faded samples played.
     fade: Option<usize>,
     faded: Vec<[i16; 2]>,
+    /// Whether the current tick streamed chunks mid-tick via [`Sound::stream_ready`].
+    streamed: bool,
+    /// How many samples of `samples` have already been pushed to the output this tick.
+    pushed: usize,
+    /// Cumulative output silence at the start of the current tick, and silence accumulated during
+    /// the last finished tick.
+    dry_start: Duration,
+    tick_dry: Duration,
 }
 
 impl Sound {
@@ -104,33 +121,116 @@ impl Sound {
             quiet: false,
             fade: None,
             faded: Vec::new(),
+            streamed: false,
+            pushed: 0,
+            dry_start: Duration::ZERO,
+            tick_dry: Duration::ZERO,
+        }
+    }
+
+    /// Prepares for a tick that may stream audio frames mid-tick via [`Sound::stream_ready`].
+    pub fn begin_tick(&mut self) {
+        self.samples.clear();
+        self.streamed = false;
+        self.pushed = 0;
+        self.dry_start = self
+            .output
+            .as_ref()
+            .map_or(Duration::ZERO, Output::silent_total);
+        self.tick_dry = Duration::ZERO;
+    }
+
+    /// Mixes and pushes any completed audio frames logged so far during a long tick (known scene
+    /// transition `scene_ending`, or a mid-scene load past [`STREAM_THRESHOLD`] frames), keeping
+    /// the latest frame in `audio.mix` for exact early-start lookahead. Does nothing when neither
+    /// a live output device nor a test `sink` is active, or on normal 3–4 frame ticks.
+    pub fn stream_ready(
+        &mut self,
+        audio: &mut melee_sim::audio::Audio,
+        data: &Archives,
+        scene_ending: bool,
+        mut sink: Option<ChunkSink<'_>>,
+    ) -> usize {
+        let has_dest = (!self.quiet && self.output.is_some()) || sink.is_some();
+        if !has_dest {
+            return 0;
+        }
+        if !self.streamed
+            && !scene_ending
+            && audio
+                .mix
+                .as_ref()
+                .is_none_or(|m| m.frames.len() < STREAM_THRESHOLD)
+        {
+            return 0;
+        }
+        self.mixer.set_music(music_gain());
+        self.mixer.set_early(EARLY.load(Ordering::Relaxed));
+        let prev = self.samples.len();
+        let mixed = self.mixer.mix_ready(audio, data, &mut self.samples);
+        if mixed > 0 {
+            self.streamed = true;
+            if let Some(s) = &mut sink {
+                s(&self.samples[prev..]);
+            }
+            self.push_range(prev, true);
+            self.pushed = self.samples.len();
+        }
+        mixed
+    }
+
+    /// Mixes any frames remaining in `audio.mix` at the end of a tick and queues the unpushed tail
+    /// (to play whole when the tick was `long` or streamed mid-tick); never waits.
+    pub fn finish_tick(
+        &mut self,
+        audio: &mut melee_sim::audio::Audio,
+        data: &Archives,
+        long: bool,
+    ) {
+        mix_with(&mut self.mixer, audio, data, &mut self.samples);
+        let whole = long || self.streamed;
+        self.push_range(self.pushed, whole);
+        self.pushed = self.samples.len();
+        if let Some(out) = &self.output {
+            self.tick_dry = out.silent_total().saturating_sub(self.dry_start);
         }
     }
 
     /// Mixes the frames the tick ran and queues them, to play whole when the tick was `long`;
     /// never waits.
     pub fn mix(&mut self, audio: &mut melee_sim::audio::Audio, data: &Archives, long: bool) {
-        self.samples.clear();
-        mix_with(&mut self.mixer, audio, data, &mut self.samples);
-        if self.quiet {
+        self.begin_tick();
+        self.finish_tick(audio, data, long);
+    }
+
+    /// Pushes `self.samples[from..]` to the output device (applying fade-in if active).
+    fn push_range(&mut self, from: usize, long: bool) {
+        if self.quiet || from >= self.samples.len() {
             return;
         }
+        let slice = &self.samples[from..];
         let played = match self.fade.take() {
             Some(at) => {
                 self.faded.clear();
                 self.faded
-                    .extend((self.samples.iter().enumerate()).map(|(i, s)| faded(*s, at + i)));
-                let at = at + self.samples.len();
+                    .extend(slice.iter().enumerate().map(|(i, s)| faded(*s, at + i)));
+                let at = at + slice.len();
                 self.fade = (at < FADE).then_some(at);
                 &self.faded
             }
-            None => &self.samples,
+            None => slice,
         };
         match &self.output {
             Some(out) if long => out.push_long(played),
             Some(out) => out.push(played),
             None => {}
         }
+    }
+
+    /// Whether the last tick streamed chunks mid-tick.
+    #[cfg(test)]
+    pub fn streamed_last_tick(&self) -> bool {
+        self.streamed
     }
 
     /// The mixer as it stands, to go on from later ([`Sound::restore`]).
@@ -164,7 +264,15 @@ impl Sound {
 
     /// What the output device has measured, while it plays.
     pub fn stats(&self) -> Option<OutputStats> {
-        self.output.as_ref().map(Output::stats)
+        self.output.as_ref().map(|o| {
+            let mut s = o.stats();
+            if self.streamed {
+                s.dry = self.tick_dry;
+            } else {
+                s.dry = s.dry.max(self.tick_dry);
+            }
+            s
+        })
     }
 
     /// Plays by the output's options and volume as they stand now (the device is opened again

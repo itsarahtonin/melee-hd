@@ -309,6 +309,264 @@ fn a_scene_s_load_holds_the_frame_from_before_it() {
     });
 }
 
+/// Real-time audio simulation over a console session: drives `Simulated` at 48 kHz using real
+/// host elapsed time (`real_host == true`) or a deterministic per-frame mix cost (`false`),
+/// streaming chunks as `Session::tick_with_sink` produces them (`stream == true`) or batching at
+/// tick end (`false`), and optionally starting known scene transitions (`scene.ending != 0`)
+/// immediately after the previous tick (`early_start`, matching `App::run_due`).
+struct StreamRun {
+    mixed: usize,
+    dropped: usize,
+    skips: u32,
+    underruns: u32,
+    total_dry: Duration,
+    max_dry: Duration,
+    streamed_ticks: u32,
+    long_ticks: u32,
+    reached_vs: bool,
+}
+
+fn play_realtime(
+    inputs: Option<&str>,
+    ticks: u64,
+    stream: bool,
+    early_start: bool,
+    per_frame_cost: Option<Duration>,
+) -> Option<StreamRun> {
+    let mut s = console(inputs)?;
+    let mut out = Simulated::new(48_000);
+    let t0 = Instant::now();
+    let tick = Duration::from_secs_f64(1.0 / crate::TICK_RATE);
+    let mut jit = jit::Scheduler::new(tick, jit::DEFAULT_MARGIN, t0);
+    let (mut clock, mut device) = (t0, t0);
+    let callback = Duration::from_secs_f64(128.0 / 48_000.0);
+    let mut menu = None;
+    let mut run = StreamRun {
+        mixed: 0,
+        dropped: 0,
+        skips: 0,
+        underruns: 0,
+        total_dry: Duration::ZERO,
+        max_dry: Duration::ZERO,
+        streamed_ticks: 0,
+        long_ticks: 0,
+        reached_vs: false,
+    };
+    for t in 0..ticks {
+        let plan = jit.plan(clock, jit::Policy::Timer, None);
+        let ending_before = s.game().scene.ending != 0;
+        // Mirror `App::run_due`: start a known scene transition right away instead of sleeping
+        // ~16 ms until `plan.start`, giving the ring an extra tick of headroom.
+        if !(early_start && ending_before) {
+            clock = clock.max(plan.start);
+        }
+        while device + callback <= clock {
+            out.fill(128, |_| {});
+            device += callback;
+        }
+        let pads = if inputs.is_some() {
+            [melee_sim::input::pad::PadStatus::default(); 4]
+        } else {
+            vs_entry(&s, t, &mut menu)
+        };
+        let dry_before = out.silent_total();
+        let tick_base = clock;
+        let t_start = Instant::now();
+        let mut streamed_samples = 0usize;
+        let mut synth_elapsed = Duration::ZERO;
+        let f = if stream {
+            let mut sink = |chunk: &[[i16; 2]]| {
+                let elapsed = match per_frame_cost {
+                    Some(c) => {
+                        let frames = chunk.len() / melee_audio::FRAME_SAMPLES;
+                        synth_elapsed += c * frames as u32;
+                        synth_elapsed
+                    }
+                    None => t_start.elapsed(),
+                };
+                let now_clock = tick_base + elapsed;
+                while device + callback <= now_clock {
+                    out.fill(128, |_| {});
+                    device += callback;
+                }
+                out.push_long(chunk);
+                streamed_samples += chunk.len();
+            };
+            s.tick_with_sink(pads, Some(&mut sink))
+        } else {
+            s.tick(pads)
+        };
+        let total_host = match per_frame_cost {
+            Some(c) => {
+                let total_frames =
+                    s.sound.as_ref().expect("sound").samples().len() / melee_audio::FRAME_SAMPLES;
+                c * total_frames as u32
+            }
+            None => t_start.elapsed(),
+        };
+        s.recycle(f);
+        run.reached_vs |= mode(&s) == Some(GameMode::Vs.id());
+        clock = tick_base + total_host;
+        while device + callback <= clock {
+            out.fill(128, |_| {});
+            device += callback;
+        }
+        let length = s.length.expect("a timeline");
+        let long = jit::is_long(length, tick);
+        if long {
+            run.long_ticks += 1;
+        }
+        let snd = s.sound.as_ref().expect("sound");
+        let samples = snd.samples();
+        let streamed = snd.streamed_last_tick();
+        if streamed {
+            run.streamed_ticks += 1;
+        }
+        run.mixed += samples.len();
+        let tail = &samples[streamed_samples..];
+        if !tail.is_empty() {
+            if long || streamed {
+                out.push_long(tail);
+            } else {
+                out.push(tail);
+            }
+        }
+        let dry = out.silent_total().saturating_sub(dry_before);
+        run.total_dry += dry;
+        run.max_dry = run.max_dry.max(dry);
+        jit.ran(&plan);
+        jit.took(length, dry);
+        if s.ended {
+            break;
+        }
+    }
+    let stats = out.stats();
+    run.skips = stats.skips;
+    run.underruns = stats.underruns;
+    run.dropped = out.dropped();
+    assert_eq!(out.pushed() + out.overflowed(), run.mixed);
+    Some(run)
+}
+
+/// Live mid-tick audio streaming produces the exact same samples as end-of-tick batch mixing
+/// across every tick and every scene transition (opening movie, title, main menu, VS CSS, back).
+#[test]
+fn streamed_scene_loads_match_batch_mix_bit_for_bit() {
+    crate::on_game_stack(|| {
+        let Some(mut streamed) = console(None) else {
+            melee_local_data::skip!("skipped: no disc");
+            return;
+        };
+        // Start both from the exact same booted state (same `power_on` clock, RNG seed, mix log
+        // `next_list`, and mixer state) so the only difference is mid-tick streaming vs batching.
+        let mut batched = console(None).unwrap();
+        batched.run = streamed.run.clone();
+        batched.game_mut().audio.mix = streamed.game().audio.mix.clone();
+        let kept = streamed.sound.as_ref().unwrap().keep();
+        batched.sound.as_mut().unwrap().restore(&kept);
+        let (mut m1, mut m2) = (None, None);
+        let mut streamed_ticks = 0u32;
+        for t in 0..900 {
+            let p1 = vs_entry(&streamed, t, &mut m1);
+            let p2 = vs_entry(&batched, t, &mut m2);
+            let mut got_chunks = Vec::new();
+            let mut sink = |chunk: &[[i16; 2]]| got_chunks.extend_from_slice(chunk);
+            let f1 = streamed.tick_with_sink(p1, Some(&mut sink));
+            streamed.recycle(f1);
+            let f2 = batched.tick(p2);
+            batched.recycle(f2);
+            let s1 = streamed.sound.as_ref().unwrap().samples();
+            let s2 = batched.sound.as_ref().unwrap().samples();
+            assert_eq!(s1, s2, "tick {t}: streamed samples differ from batch");
+            if streamed.sound.as_ref().unwrap().streamed_last_tick() {
+                streamed_ticks += 1;
+                assert!(!got_chunks.is_empty(), "tick {t}: streamed with no chunks");
+                assert_eq!(
+                    &s1[..got_chunks.len()],
+                    got_chunks.as_slice(),
+                    "tick {t}: streamed prefix mismatch"
+                );
+            }
+        }
+        assert!(streamed_ticks >= 4, "only {streamed_ticks} streamed loads");
+    });
+}
+
+/// Deterministic regression test: with a 0.15 ms simulated mix cost per 5 ms audio frame (~55 ms
+/// for the 370-frame VS CSS load), batch mixing starves the audio ring on every scene transition,
+/// whereas live streaming keeps dry time at 0 ms with zero underruns, zero drops, and zero skips.
+#[test]
+fn streaming_prevents_underrun_under_slow_mix_cost() {
+    crate::on_game_stack(|| {
+        let cost = Some(Duration::from_micros(150));
+        let Some(streamed) = play_realtime(None, 900, true, false, cost) else {
+            melee_local_data::skip!("skipped: no disc");
+            return;
+        };
+        assert!(streamed.reached_vs, "VS CSS wasn't reached");
+        assert_eq!(
+            (streamed.skips, streamed.dropped, streamed.underruns),
+            (0, 0, 0),
+            "streamed had underruns/drops: total_dry={:?}",
+            streamed.total_dry
+        );
+        assert_eq!(streamed.total_dry, Duration::ZERO);
+        assert!(streamed.streamed_ticks >= 4);
+
+        let batched = play_realtime(None, 900, false, false, cost).unwrap();
+        assert!(
+            batched.total_dry >= Duration::from_millis(60) && batched.underruns >= 3,
+            "expected batching to starve under slow mix cost, got dry={:?} underruns={}",
+            batched.total_dry,
+            batched.underruns
+        );
+    });
+}
+
+/// Real-time wall-clock regression test: scripted VS entry/exit (and, when local lockstep
+/// sessions are present, full Vanilla VS CSS -> SSS -> Match -> Results -> CSS) stream every
+/// mixed sample without audio dropouts.
+#[test]
+fn scene_transitions_stream_without_audio_dry_spells() {
+    crate::on_game_stack(|| {
+        let Some(vs) = play_realtime(None, 900, true, true, None) else {
+            melee_local_data::skip!("skipped: no disc");
+            return;
+        };
+        assert!(vs.reached_vs, "VS CSS wasn't reached");
+        assert!(vs.long_ticks >= 4);
+        assert_eq!((vs.skips, vs.dropped), (0, 0));
+        assert!(
+            vs.total_dry <= Duration::from_millis(10),
+            "VS entry/exit had real-time audio dry spell: {:?} (max {:?}, underruns {})",
+            vs.total_dry,
+            vs.max_dry,
+            vs.underruns
+        );
+        assert!(vs.streamed_ticks >= 4);
+
+        if let Ok(local) = std::env::var("SSBM_RS_LOCAL") {
+            let stock = std::path::Path::new(&local)
+                .join("lockstep")
+                .join("results-sessions")
+                .join("stock.inputs");
+            if stock.exists() {
+                let run =
+                    play_realtime(stock.to_str(), 4000, true, true, None).expect("stock session");
+                assert!(run.long_ticks >= 6);
+                assert_eq!((run.skips, run.dropped), (0, 0));
+                assert!(
+                    run.total_dry <= Duration::from_millis(15),
+                    "VS match/results/CSS had real-time audio dry spell: {:?} (max {:?}, underruns {})",
+                    run.total_dry,
+                    run.max_dry,
+                    run.underruns
+                );
+            }
+        }
+    });
+}
+
 /// 48 kHz stereo 16-bit WAV bytes.
 fn wav(samples: &[[f32; 2]]) -> Vec<u8> {
     let data = samples.len() as u32 * 4;
@@ -381,5 +639,129 @@ fn explore() {
                 break;
             }
         }
+    });
+}
+
+/// Measures per-transition host time, streaming timing (`first_push`, `max_gap`), and real-time
+/// `Simulated` audio dry time on `LOAD_INPUTS` (or scripted VS entry if unset) for `LOAD_TICKS`.
+#[test]
+#[ignore]
+fn profile_loads() {
+    crate::on_game_stack(|| {
+        let inputs = std::env::var("LOAD_INPUTS").ok();
+        let Some(mut s) = console(inputs.as_deref()) else {
+            melee_local_data::skip!("skipped: no disc");
+            return;
+        };
+        let Some(ticks) = std::env::var("LOAD_TICKS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        else {
+            eprintln!("skipped: LOAD_TICKS isn't set");
+            return;
+        };
+        let mut out = Simulated::new(48_000);
+        let t0 = Instant::now();
+        let tick = Duration::from_secs_f64(1.0 / crate::TICK_RATE);
+        let mut jit = jit::Scheduler::new(tick, jit::DEFAULT_MARGIN, t0);
+        let (mut clock, mut device) = (t0, t0);
+        let callback = Duration::from_secs_f64(128.0 / 48_000.0);
+        let mut menu = None;
+        let mut phase = format!("{:?}", s.game().machine.phase);
+        let mut total_dry = Duration::ZERO;
+        let mut last_push = clock;
+        let early_start = std::env::var("LOAD_EARLY").is_ok_and(|v| v != "0");
+        for t in 0..ticks {
+            let plan = jit.plan(clock, jit::Policy::Timer, None);
+            let ending_before = s.game().scene.ending;
+            if !(early_start && ending_before != 0) {
+                clock = clock.max(plan.start);
+            }
+            while device + callback <= clock {
+                out.fill(128, |_| {});
+                device += callback;
+            }
+            let pads = if inputs.is_some() {
+                [melee_sim::input::pad::PadStatus::default(); 4]
+            } else {
+                vs_entry(&s, t, &mut menu)
+            };
+            let live_before = s.in_live_match();
+            let dry_before = out.silent_total();
+            let underruns_before = out.stats().underruns;
+            let tick_base = clock;
+            let t_start = Instant::now();
+            let mut streamed_samples = 0usize;
+            let mut first_push: Option<Duration> = None;
+            let mut max_gap = Duration::ZERO;
+            let mut sink = |chunk: &[[i16; 2]]| {
+                let elapsed = t_start.elapsed();
+                if first_push.is_none() {
+                    first_push = Some(elapsed);
+                }
+                let now_clock = tick_base + elapsed;
+                let gap = now_clock.saturating_duration_since(last_push);
+                max_gap = max_gap.max(gap);
+                while device + callback <= now_clock {
+                    out.fill(128, |_| {});
+                    device += callback;
+                }
+                out.push_long(chunk);
+                last_push = now_clock;
+                streamed_samples += chunk.len();
+            };
+            let f = s.tick_with_sink(pads, Some(&mut sink));
+            let total_host = t_start.elapsed();
+            s.recycle(f);
+            clock = tick_base + total_host;
+            while device + callback <= clock {
+                out.fill(128, |_| {});
+                device += callback;
+            }
+            let length = s.length.expect("a timeline");
+            let long = jit::is_long(length, tick);
+            let samples = s.sound.as_ref().expect("sound").samples();
+            let streamed = s.sound.as_ref().expect("sound").streamed_last_tick();
+            let tail = &samples[streamed_samples..];
+            if !tail.is_empty() {
+                let gap = clock.saturating_duration_since(last_push);
+                max_gap = max_gap.max(gap);
+                if long || streamed {
+                    out.push_long(tail);
+                } else {
+                    out.push(tail);
+                }
+                last_push = clock;
+            }
+            let dry = out.silent_total().saturating_sub(dry_before);
+            let new_underruns = out.stats().underruns - underruns_before;
+            total_dry += dry;
+            jit.ran(&plan);
+            jit.took(length, dry);
+            let p_str = format!("{:?}", s.game().machine.phase);
+            let live_after = s.in_live_match();
+            if long || p_str != phase || live_after != live_before || !dry.is_zero() {
+                println!(
+                    "tick {t:5}: melee {:7.1}ms | host {:6.1}ms | 1st {:5.1}ms | gap {:5.1}ms | {:6} smp | dry {:5.1}ms (u+{new_underruns}) | end={ending_before} live={live_before}->{live_after} {p_str}",
+                    length.as_secs_f64() * 1000.0,
+                    total_host.as_secs_f64() * 1000.0,
+                    first_push.unwrap_or(total_host).as_secs_f64() * 1000.0,
+                    max_gap.as_secs_f64() * 1000.0,
+                    samples.len(),
+                    dry.as_secs_f64() * 1000.0,
+                );
+                phase = p_str;
+            }
+            if s.ended {
+                break;
+            }
+        }
+        println!(
+            "SUMMARY: total_dry={:.1}ms, total_underruns={}, skips={}, dropped={}",
+            total_dry.as_secs_f64() * 1000.0,
+            out.stats().underruns,
+            out.stats().skips,
+            out.dropped()
+        );
     });
 }

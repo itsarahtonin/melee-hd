@@ -67,18 +67,52 @@ pub fn boot(
     settings: &Settings,
     load: &mut dyn FnMut(&str) -> DiscFile,
 ) {
-    let file = load(SOUND_BANK);
-    let bank = SoundBank {
-        len: file.bytes.len() as u32,
-        entrynum: file.entrynum,
-        archive: data.add(Archive::raw(&file.bytes)),
+    boot_with(game, data, settings, load, None, None);
+}
+
+/// [`boot`], optionally reusing already-loaded immutable bank archives from `reuse` (a menus'
+/// session handing off to a live match).
+pub(crate) fn boot_with(
+    game: &mut Game,
+    data: &mut Archives,
+    settings: &Settings,
+    load: &mut dyn FnMut(&str) -> DiscFile,
+    reuse: Option<&super::vs_match::Reuse<'_>>,
+    mut entrynum: Option<super::vs_match::EntrynumLookup<'_>>,
+) {
+    let bank = if let Some(r) = reuse
+        && let Some(b) = r.game.audio.lang_banks[super::gm::main_lib::LANG_US as usize]
+    {
+        SoundBank {
+            len: b.len,
+            entrynum: b.entrynum,
+            archive: data.share(r.data, b.archive),
+        }
+    } else {
+        let file = load(SOUND_BANK);
+        SoundBank {
+            len: file.bytes.len() as u32,
+            entrynum: file.entrynum,
+            archive: data.add(Archive::raw(&file.bytes)),
+        }
     };
     let audio = &mut game.audio;
     audio.dsp = settings.dsp;
     audio.disc = settings.disc;
     // The bank files the device command queue reads.
     for name in SSM_NAMES {
-        let file = load(&format!("audio/us/{name}"));
+        let path = format!("audio/us/{name}");
+        if let (Some(r), Some(lookup)) = (reuse, entrynum.as_deref_mut())
+            && let Some(e) = lookup(&path)
+            && let Some(&(_, id)) = r.game.audio.devcom.files.iter().find(|f| f.0 == e)
+        {
+            if !audio.devcom.files.iter().any(|f| f.0 == e) {
+                let shared = data.share(r.data, id);
+                audio.devcom.files.push((e, shared));
+            }
+            continue;
+        }
+        let file = load(&path);
         if !audio.devcom.files.iter().any(|f| f.0 == file.entrynum) {
             let id = data.add(Archive::raw(&file.bytes));
             audio.devcom.files.push((file.entrynum, id));

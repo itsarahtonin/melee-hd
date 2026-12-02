@@ -115,11 +115,25 @@ impl Archives {
     pub fn share(&mut self, from: &Archives, id: ArchiveId) -> ArchiveId {
         let a = &from.list[id.0 as usize];
         let raw = a.relocs.is_empty() && a.header == [0; HEADER];
-        if let Some(found) = raw.then(|| self.find_raw(&a.data)).flatten() {
+        if let Some(found) = raw.then(|| self.find_raw_arc(&a.data)).flatten() {
             return found;
         }
         self.list.push(Arc::clone(a));
         ArchiveId((self.list.len() - 1) as u16)
+    }
+
+    /// Like [`Archives::find_raw`], short-circuiting byte comparisons when two archives already
+    /// share the same `Arc<[u8]>` allocation (`share_data` / prior `share`).
+    fn find_raw_arc(&self, file: &Arc<[u8]>) -> Option<ArchiveId> {
+        self.list
+            .iter()
+            .position(|a| {
+                a.data.len() == file.len()
+                    && a.relocs.is_empty()
+                    && a.header == [0; HEADER]
+                    && (Arc::ptr_eq(&a.data, file) || *a.data == **file)
+            })
+            .map(|i| ArchiveId(i as u16))
     }
 
     /// The raw file ([`Archive::raw`]) holding exactly `file`, if one was added.
@@ -507,5 +521,21 @@ mod tests {
         let mut b = Archive::raw(&cyc);
         b.externs = Box::new([("cycle".into(), 0)]);
         assert_eq!(b.extern_slots("cycle"), vec![0, 4]);
+    }
+
+    #[test]
+    fn share_deduplicates_raw_archives_by_arc_and_by_bytes() {
+        let mut src = Archives::default();
+        let a = src.add(Archive::raw(&[1, 2, 3, 4]));
+        let mut dst = Archives::default();
+        let first = dst.share(&src, a);
+        let second = dst.share(&src, a);
+        assert_eq!(first, second);
+        assert!(Arc::ptr_eq(&dst.get(first).data, &src.get(a).data));
+
+        // Identical bytes in a distinct Arc still deduplicate to the existing slot.
+        let mut other = Archives::default();
+        let b = other.add(Archive::raw(&[1, 2, 3, 4]));
+        assert_eq!(dst.share(&other, b), first);
     }
 }

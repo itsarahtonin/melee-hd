@@ -4,6 +4,11 @@
 //! presentation turns it on, and the presentation empties it as it mixes. Its vectors keep
 //! their storage, so recording allocates nothing once warmed up.
 
+use std::cell::Cell;
+
+use melee_data::archive::Archives;
+
+use super::Audio;
 use super::ax::{Ax, Pb, VOICES};
 
 /// The frames and ARAM transfers since the presentation last emptied the log.
@@ -147,4 +152,52 @@ impl MixLog {
         self.frames.clear();
         self.aram.clear();
     }
+}
+
+type FrameHook<'a> = dyn FnMut(&mut Audio, &Archives) + 'a;
+type FrameHookPtr = *mut FrameHook<'static>;
+
+thread_local! {
+    /// Presentation-only callback notified after each `Audio::ax_frame` records a frame
+    /// ([`with_frame_hook`]). Never read by simulation code; has no effect on `Game` state.
+    static FRAME_HOOK: Cell<Option<FrameHookPtr>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with presentation callback `hook` invoked right after each `Audio::ax_frame` records
+/// a frame into `Audio::mix`, so a player can mix and stream long scene loads as frames arrive
+/// instead of waiting until the whole load tick returns. `hook` must only read `Audio` and drain
+/// completed presentation entries from `Audio::mix`; it must never alter simulation state.
+pub fn with_frame_hook<R>(hook: &mut dyn FnMut(&mut Audio, &Archives), f: impl FnOnce() -> R) -> R {
+    // SAFETY: `ptr` is only dereferenced on this thread while `Guard` is live on the stack,
+    // strictly within the lifetime of `hook`, and `Guard::drop` restores `prev` even on unwind.
+    // `notify_frame` clears `FRAME_HOOK` around each invocation so no aliased `&mut` can exist.
+    #[allow(clippy::transmute_ptr_to_ptr)]
+    let ptr: FrameHookPtr =
+        unsafe { std::mem::transmute::<*mut FrameHook<'_>, _>(hook as *mut FrameHook<'_>) };
+    struct Guard(Option<FrameHookPtr>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FRAME_HOOK.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FRAME_HOOK.with(|c| c.replace(Some(ptr)));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Notifies the active [`with_frame_hook`] callback, if any, after `Audio::ax_frame`.
+pub(super) fn notify_frame(audio: &mut Audio, data: &Archives) {
+    let Some(ptr) = FRAME_HOOK.with(|c| c.replace(None)) else {
+        return;
+    };
+    struct Restore(FrameHookPtr);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FRAME_HOOK.with(|c| c.set(Some(self.0)));
+        }
+    }
+    let _restore = Restore(ptr);
+    // SAFETY: `ptr` was installed by an active `with_frame_hook` on this thread and temporarily
+    // removed from `FRAME_HOOK` above so there is no re-entrant aliasing.
+    unsafe { (&mut *ptr)(audio, data) };
 }

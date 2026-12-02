@@ -485,6 +485,62 @@ const _: () = assert!(
      the ceiling knowingly after checking the tests on 2 MiB threads still fit"
 );
 
+/// Already-loaded immutable archives from a menus' session (`Session::hand_off`), so a live
+/// match shares them (`Archives::share`) instead of re-reading and re-parsing the same disc files.
+pub(crate) struct Reuse<'a> {
+    pub data: &'a Archives,
+    pub game: &'a Game,
+    /// True when the live match does not run the heap image model, so trailing padding bytes past
+    /// a file's end (`Archive::parse_in`) are never read and any cached DAT archive can be shared.
+    pub skip_tail_check: bool,
+}
+
+pub(crate) type EntrynumLookup<'a> = &'a mut dyn FnMut(&str) -> Option<i32>;
+
+impl Reuse<'_> {
+    fn entry(&self, name: &str) -> Option<(i32, u32)> {
+        self.game
+            .ft
+            .data
+            .files
+            .entries
+            .iter()
+            .find(|e| e.0 == name)
+            .map(|e| (e.1, e.2))
+    }
+
+    fn archive(&self, name: &str) -> Option<(i32, u32, ArchiveId)> {
+        let (entrynum, len) = self.entry(name)?;
+        if !self.skip_tail_check && !len.is_multiple_of(32) {
+            return None;
+        }
+        let id = self
+            .game
+            .ft
+            .data
+            .files
+            .archives
+            .iter()
+            .find(|a| a.0 == name)?
+            .1;
+        Some((entrynum, len, id))
+    }
+
+    fn anim_file(&self, name: &str) -> Option<(i32, u32, &super::ft::AnimFile)> {
+        let (entrynum, len) = self.entry(name)?;
+        let anim = &self
+            .game
+            .ft
+            .data
+            .files
+            .anim_files
+            .iter()
+            .find(|a| a.0 == name)?
+            .1;
+        Some((entrynum, len, anim))
+    }
+}
+
 impl Match {
     /// Starts a match: the boot's pad and frame-clock setup, the VS scene's setup
     /// (`gm_801A4BD4`) and entry (`gm_Scene_Vs_OnEnter`), loading the files the match's own
@@ -502,6 +558,27 @@ impl Match {
         settings: &Settings,
         load: &mut dyn FnMut(&str) -> DiscFile,
         boot: &mut dyn FnMut(&mut Game, &mut Archives),
+    ) -> Match {
+        Match::start_with(settings, load, boot, None, None)
+    }
+
+    /// [`Match::start`] reusing already-loaded immutable archives from a menus' session
+    /// (`Session::hand_off`), falling back to `load` for any file not already loaded.
+    pub(crate) fn start_reusing(
+        settings: &Settings,
+        load: &mut dyn FnMut(&str) -> DiscFile,
+        entrynum: &mut dyn FnMut(&str) -> Option<i32>,
+        reuse: &Reuse<'_>,
+    ) -> Match {
+        Match::start_with(settings, load, &mut |_, _| {}, Some(reuse), Some(entrynum))
+    }
+
+    fn start_with(
+        settings: &Settings,
+        load: &mut dyn FnMut(&str) -> DiscFile,
+        boot: &mut dyn FnMut(&mut Game, &mut Archives),
+        reuse: Option<&Reuse<'_>>,
+        mut entrynum: Option<EntrynumLookup<'_>>,
     ) -> Match {
         let mut game = Box::<Game>::default();
         game.game_mode = settings.game_mode;
@@ -546,47 +623,77 @@ impl Match {
         boot(&mut game, &mut data);
         // Before the boot's audio setup reads the disc, and over a seeded boot state's.
         game.audio.disc = settings.disc;
-        if settings.boot_audio && game.audio.clock.is_none() {
-            super::boot::boot(&mut game, &mut data, settings, load);
+        let ran_boot = settings.boot_audio && game.audio.clock.is_none();
+        if ran_boot {
+            let has_entrynum = entrynum.is_some();
+            let mut lookup = |p: &str| entrynum.as_deref_mut().and_then(|f| f(p));
+            super::boot::boot_with(
+                &mut game,
+                &mut data,
+                settings,
+                load,
+                reuse,
+                has_entrynum.then_some(&mut lookup as &mut dyn FnMut(&str) -> Option<i32>),
+            );
         }
         // After the boot's state, which may bring its own audio library.
         game.audio.dsp = settings.dsp;
-        if game.audio.clock.is_some() {
+        if game.audio.clock.is_some() && !ran_boot {
             // The sound banks the match's bank choice may load, for the device command queue
-            // to read.
+            // to read (boot_with already loaded SSM_NAMES when `ran_boot`).
             for name in crate::lb::audio::SSM_NAMES {
-                let file = load(&format!("audio/us/{name}"));
+                let path = format!("audio/us/{name}");
+                if let (Some(r), Some(lookup)) = (reuse, entrynum.as_deref_mut())
+                    && let Some(e) = lookup(&path)
+                    && let Some(&(_, id)) = r.game.audio.devcom.files.iter().find(|f| f.0 == e)
+                {
+                    if !game.audio.devcom.files.iter().any(|f| f.0 == e) {
+                        let shared = data.share(r.data, id);
+                        game.audio.devcom.files.push((e, shared));
+                    }
+                    continue;
+                }
+                let file = load(&path);
                 if !game.audio.devcom.files.iter().any(|f| f.0 == file.entrynum) {
                     let id = data.add(Archive::raw(&file.bytes));
                     game.audio.devcom.files.push((file.entrynum, id));
                 }
             }
         }
+        let reuse_ref = reuse;
         // `lb_80014534`: the rumble scripts, then the match's own files in the order its
         // setup loads them, each with its disc entry for the loads the audio timeline times.
         let entries = &mut game.ft.data.files.entries;
-        let mut archive = |name: &str| {
+        let mut add_archive = |data: &mut Archives, name: &str| -> ArchiveId {
+            let clean = name.trim_start_matches('/');
+            if let Some(r) = reuse_ref
+                && let Some((entrynum, len, id)) = r.archive(clean)
+            {
+                entries.push((name.to_owned(), entrynum, len));
+                return data.share(r.data, id);
+            }
             let file = load(name);
             entries.push((name.to_owned(), file.entrynum, file.bytes.len() as u32));
-            Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            data.add(a)
         };
-        let rumble = data.add(archive("LbRb.dat"));
+        let rumble = add_archive(&mut data, "LbRb.dat");
         let table = data.get(rumble).public("lbRumbleData");
         let files = vs::MatchArchives {
             // `lbRefract_800222A4`'s refraction table.
-            lb_rf: data.add(archive("LbRf.dat")),
-            pdpm: data.add(archive("PdPm.dat")),
-            gm_pause: data.add(archive("GmPause.usd")),
+            lb_rf: add_archive(&mut data, "LbRf.dat"),
+            pdpm: add_archive(&mut data, "PdPm.dat"),
+            gm_pause: add_archive(&mut data, "GmPause.usd"),
             // `ifAll_802F390C`'s: `IfAll`, the names' font, the coin counter.
             hud: hud::all::HudArchives {
-                if_all: data.add(archive("IfAll.usd")),
-                sd_intro: data.add(archive("SdIntro.dat")),
-                if_coget: data.add(archive("IfCoGet.dat")),
+                if_all: add_archive(&mut data, "IfAll.usd"),
+                sd_intro: add_archive(&mut data, "SdIntro.dat"),
+                if_coget: add_archive(&mut data, "IfCoGet.dat"),
             },
             // `lbBgFlash_Init`'s.
-            lb_bf: data.add(archive("LbBf.dat")),
+            lb_bf: add_archive(&mut data, "LbBf.dat"),
             // `Item_80266F70`'s.
-            it_co: data.add(archive("ItCo.usd")),
+            it_co: add_archive(&mut data, "ItCo.usd"),
             // `Stage_802251E8`'s stage archive.
             stage: {
                 let grkind =
@@ -594,7 +701,7 @@ impl Match {
                 super::gr::registry::stage(GrKind::from_raw(grkind as i32))
                     .data
                     .file
-                    .map(|name| data.add(archive(name)))
+                    .map(|name| add_archive(&mut data, name))
             },
         };
         // Pokémon Stadium's transformation files, which it loads during the match: disc data
@@ -607,7 +714,7 @@ impl Match {
         {
             super::gr::pokemon_stadium::FILES
                 .iter()
-                .map(|&name| (name, data.add(archive(name))))
+                .map(|&name| (name, add_archive(&mut data, name)))
                 .collect()
         } else {
             Vec::new()
@@ -617,19 +724,35 @@ impl Match {
         }
         // The trophies' data the stage load reads in (`Toy_803124BC`), for its disc load's
         // timing.
-        let ty = load(super::gm::TROPHY_DATA_FILE);
-        entries.push((
-            super::gm::TROPHY_DATA_FILE.to_owned(),
-            ty.entrynum,
-            ty.bytes.len() as u32,
-        ));
-        load_fighter_files(&mut game, &mut data, &settings.start, load);
+        if let Some((entrynum, len)) = reuse_ref.and_then(|r| r.entry(super::gm::TROPHY_DATA_FILE))
+        {
+            entries.push((super::gm::TROPHY_DATA_FILE.to_owned(), entrynum, len));
+        } else {
+            let ty = load(super::gm::TROPHY_DATA_FILE);
+            entries.push((
+                super::gm::TROPHY_DATA_FILE.to_owned(),
+                ty.entrynum,
+                ty.bytes.len() as u32,
+            ));
+        }
+        load_fighter_files_with(&mut game, &mut data, &settings.start, load, reuse_ref);
         // The effect files `efAsync_LoadSync` takes as the match and its fighters ask for
         // them: disc data, each read before it's needed. The common and menu effects
         // (`EfCoData.dat`, `EfMnData.dat`) are among them: the scene preloads those, and the
         // match's setup registers them (`efAsync_LoadSync(0)` and `(0x1F)`).
         for (i, f) in super::ef::FILES.iter().enumerate() {
             if let Some((name, _)) = f {
+                if let Some(r) = reuse_ref
+                    && let Some((entrynum, len, id)) = r.archive(name)
+                {
+                    game.ef.files[i] = Some(data.share(r.data, id));
+                    game.ft
+                        .data
+                        .files
+                        .entries
+                        .push(((*name).to_owned(), entrynum, len));
+                    continue;
+                }
                 let file = load(name);
                 let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
                 game.ef.files[i] = Some(data.add(a));
@@ -746,17 +869,31 @@ impl Match {
         let len = stem.iter().position(|&c| c == 0).unwrap_or(stem.len());
         if m.game.audio.clock.is_some() && len > 1 {
             let path = std::str::from_utf8(&stem[1..len]).expect("a music path");
-            let file = load(path);
-            if !m
-                .game
-                .audio
-                .devcom
-                .files
-                .iter()
-                .any(|f| f.0 == file.entrynum)
+            let reused = if let (Some(r), Some(lookup)) = (reuse, entrynum)
+                && let Some(e) = lookup(path)
+                && let Some(&(_, id)) = r.game.audio.devcom.files.iter().find(|f| f.0 == e)
             {
-                let id = m.data.add(Archive::raw(&file.bytes));
-                m.game.audio.devcom.files.push((file.entrynum, id));
+                if !m.game.audio.devcom.files.iter().any(|f| f.0 == e) {
+                    let shared = m.data.share(r.data, id);
+                    m.game.audio.devcom.files.push((e, shared));
+                }
+                true
+            } else {
+                false
+            };
+            if !reused {
+                let file = load(path);
+                if !m
+                    .game
+                    .audio
+                    .devcom
+                    .files
+                    .iter()
+                    .any(|f| f.0 == file.entrynum)
+                {
+                    let id = m.data.add(Archive::raw(&file.bytes));
+                    m.game.audio.devcom.files.push((file.entrynum, id));
+                }
             }
         }
         // Mushroom Kingdom's or Mushroom Kingdom II's fast song, which its last 20 seconds
@@ -1028,9 +1165,28 @@ pub fn load_fighter_files(
     start: &StartMeleeData,
     load: &mut dyn FnMut(&str) -> DiscFile,
 ) {
+    load_fighter_files_with(game, data, start, load, None);
+}
+
+fn load_fighter_files_with(
+    game: &mut Game,
+    data: &mut Archives,
+    start: &StartMeleeData,
+    load: &mut dyn FnMut(&str) -> DiscFile,
+    reuse: Option<&Reuse<'_>>,
+) {
     use super::ft::data::{LoadedFiles, kind_tables};
     let mut add = |files: &mut LoadedFiles, data: &mut Archives, name: &str| {
         if !files.archives.iter().any(|(n, _)| n == name) {
+            if let Some(r) = reuse
+                && let Some((entrynum, len, id)) = r.archive(name)
+            {
+                files
+                    .archives
+                    .push((name.to_owned(), data.share(r.data, id)));
+                files.entries.push((name.to_owned(), entrynum, len));
+                return;
+            }
             let file = load(name);
             let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             files.archives.push((name.to_owned(), data.add(a)));
@@ -1109,7 +1265,7 @@ pub fn load_fighter_files(
     }
     let mut aram = ARAM_ANIM_BASE;
     for name in anims {
-        aram += read_anim_file(files, data, name, aram, load);
+        aram += read_anim_file(files, data, name, aram, load, reuse);
     }
 }
 
@@ -1121,7 +1277,22 @@ fn read_anim_file(
     name: &str,
     aram: u32,
     load: &mut dyn FnMut(&str) -> DiscFile,
+    reuse: Option<&Reuse<'_>>,
 ) -> u32 {
+    if let Some(r) = reuse
+        && let Some((entrynum, len, prev)) = r.anim_file(name)
+    {
+        files.entries.push((name.to_owned(), entrynum, len));
+        let anims = prev
+            .anims
+            .iter()
+            .map(|&(off, id)| (off, data.share(r.data, id)))
+            .collect();
+        files
+            .anim_files
+            .push((name.to_owned(), super::ft::AnimFile { aram, anims }));
+        return len.next_multiple_of(32);
+    }
     let DiscFile { entrynum, bytes } = load(name);
     files
         .entries
@@ -1331,7 +1502,7 @@ fn give_files(
         if !read.files.iter().any(|f| *f.0 == *name) {
             let mut scratch = super::ft::data::LoadedFiles::default();
             let (entrynum, len, file) = if anim {
-                read_anim_file(&mut scratch, data, &name, 0, load);
+                read_anim_file(&mut scratch, data, &name, 0, load, None);
                 let (_, f) = scratch
                     .anim_files
                     .pop()

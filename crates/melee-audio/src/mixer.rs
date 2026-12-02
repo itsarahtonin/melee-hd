@@ -464,12 +464,8 @@ impl Mixer {
         &self.effects
     }
 
-    /// Mixes the frames the simulation logged since the last call, appending their samples
-    /// to `out` (left, right), and empties the log.
-    pub fn mix(&mut self, audio: &mut Audio, data: &Archives, out: &mut Vec<[i16; 2]>) {
-        let Some(mut log) = audio.mix.take() else {
-            return;
-        };
+    /// Ensures aux effects and boot ARAM groups are initialized before mixing frames.
+    fn prepare(&mut self, audio: &Audio, data: &Archives) {
         // Without a boot state's memory, the effects the driver set up start new, as its
         // setup made them.
         for (k, shift) in [8, 12].into_iter().enumerate() {
@@ -480,6 +476,15 @@ impl Mixer {
         for g in std::mem::take(&mut self.boot_groups) {
             self.place_group(audio, data, &g);
         }
+    }
+
+    /// Mixes the frames the simulation logged since the last call, appending their samples
+    /// to `out` (left, right), and empties the log.
+    pub fn mix(&mut self, audio: &mut Audio, data: &Archives, out: &mut Vec<[i16; 2]>) {
+        let Some(mut log) = audio.mix.take() else {
+            return;
+        };
+        self.prepare(audio, data);
         let music = Music::of(&audio.synth.stream, self.music);
         let stream = Music::stream(&audio.synth.stream);
         let on: &Audio = audio;
@@ -493,6 +498,71 @@ impl Mixer {
         );
         log.clear();
         audio.mix = Some(log);
+    }
+
+    /// Mixes all completed frames logged so far except the latest one, appending their samples to
+    /// `out` and draining them from `audio.mix`. Leaving the latest frame in the log preserves
+    /// exact one-frame lookahead (`set_early`) and ARAM-write boundaries; any frame at or after a
+    /// disc-backed ARAM write whose file is not yet registered in `audio.devcom.files` is also
+    /// deferred until [`Mixer::mix`] runs at tick end. Returns how many frames were mixed.
+    pub fn mix_ready(
+        &mut self,
+        audio: &mut Audio,
+        data: &Archives,
+        out: &mut Vec<[i16; 2]>,
+    ) -> usize {
+        let Some(mut log) = audio.mix.take() else {
+            return 0;
+        };
+        if log.frames.len() < 2 {
+            audio.mix = Some(log);
+            return 0;
+        }
+        self.prepare(audio, data);
+        let mut limit = log.frames.len() - 1;
+        for w in &log.aram {
+            let wf = w.frame as usize;
+            if wf >= limit {
+                break;
+            }
+            if let AramSource::Disc { entrynum, .. } = w.from
+                && file(audio, data, entrynum).is_none()
+            {
+                limit = wf;
+                break;
+            }
+        }
+        if limit == 0 {
+            audio.mix = Some(log);
+            return 0;
+        }
+        let music = Music::of(&audio.synth.stream, self.music);
+        let stream = Music::stream(&audio.synth.stream);
+        let on: &Audio = audio;
+        let mut write_idx = 0;
+        for i in 0..limit {
+            while write_idx < log.aram.len() && log.aram[write_idx].frame as usize <= i {
+                let w = log.aram[write_idx];
+                self.aram_write(on, data, &w);
+                write_idx += 1;
+            }
+            let between = log
+                .aram
+                .get(write_idx)
+                .is_some_and(|w| w.frame as usize == i + 1);
+            let next = (self.early && !between).then(|| Next {
+                frame: &log.frames[i + 1],
+                stream: stream.as_ref(),
+            });
+            self.frame(&log.frames[i], next, music.as_ref(), out);
+        }
+        log.frames.drain(..limit);
+        log.aram.drain(..write_idx);
+        for w in &mut log.aram {
+            w.frame -= limit as u32;
+        }
+        audio.mix = Some(log);
+        limit
     }
 
     /// A tick's frames, each after the ARAM writes before it (`write`). With the early starts
@@ -1405,5 +1475,105 @@ mod tests {
             m.pages().zip(kept.pages()).filter(|(a, b)| a != b).count(),
             1
         );
+    }
+
+    /// Streaming completed frames mid-tick (`Mixer::mix_ready`) and flushing the tail at tick end
+    /// (`Mixer::mix`) produces bit-for-bit identical samples and stats to batch `Mixer::mix`, with
+    /// early starts both off and on, across ARAM writes between frames and a deferred disc write
+    /// whose file is registered only before tick end.
+    #[test]
+    fn streaming_mix_ready_matches_batch_mix_bit_for_bit() {
+        let events = [
+            (0, A, Cpu::On(sound(A, 0, 0x1_0000))),
+            (2, B, Cpu::On(sound(B, 1, 0x1_0000))),
+            (5, C, Cpu::On(sound(C, 2, 0xC123))),
+            (8, B, Cpu::Off),
+            (11, D, Cpu::On(sound(D, 3, 0x1_0000))),
+        ];
+        let frames = game(&events, 16);
+        let mut data = Archives::default();
+        let raw_id = data.add(melee_data::archive::Archive::raw(&[0x55; 64]));
+        for early in [false, true] {
+            let mut batch_mixer = Mixer::new();
+            let mut stream_mixer = Mixer::new();
+            batch_mixer.set_early(early);
+            stream_mixer.set_early(early);
+            for n in 0..4 {
+                fill_varied(&mut batch_mixer, SOUNDS + 0x1000 * n, n + 1);
+                fill_varied(&mut stream_mixer, SOUNDS + 0x1000 * n, n + 1);
+            }
+            // Batch reference: all 16 frames + ARAM writes mixed at once after file 42 is present.
+            let mut batch_audio = Audio::default();
+            batch_audio.devcom.files.push((42, raw_id));
+            let mut batch_log = MixLog::default();
+            batch_log.frames.extend_from_slice(&frames);
+            batch_log.aram.push(AramWrite {
+                frame: 5,
+                dest: SOUNDS + 0x5000,
+                size: 32,
+                from: AramSource::Zero,
+            });
+            batch_log.aram.push(AramWrite {
+                frame: 10,
+                dest: SOUNDS + 0x6000,
+                size: 64,
+                from: AramSource::Disc {
+                    entrynum: 42,
+                    offset: 0,
+                },
+            });
+            batch_audio.mix = Some(batch_log);
+            let mut batch_out = Vec::new();
+            batch_mixer.mix(&mut batch_audio, &data, &mut batch_out);
+
+            // Streamed: feed frames one by one, calling `mix_ready` after each. File 42 is NOT
+            // registered until after frame 15 (simulating `Session::read_song` running after
+            // `next_scene`), so frames 10..15 must defer until tick end.
+            let mut stream_audio = Audio {
+                mix: Some(MixLog::default()),
+                ..Audio::default()
+            };
+            let mut stream_out = Vec::new();
+            let mut streamed_frames = 0usize;
+            for (i, &f) in frames.iter().enumerate() {
+                let log = stream_audio.mix.as_mut().unwrap();
+                if i == 5 {
+                    log.aram(SOUNDS + 0x5000, 32, AramSource::Zero);
+                }
+                if i == 10 {
+                    log.aram(
+                        SOUNDS + 0x6000,
+                        64,
+                        AramSource::Disc {
+                            entrynum: 42,
+                            offset: 0,
+                        },
+                    );
+                }
+                log.frames.push(f);
+                let n = stream_mixer.mix_ready(&mut stream_audio, &data, &mut stream_out);
+                streamed_frames += n;
+                // Frame 9 finishes as frame 10 arrives (the missing write is at frame 10);
+                // frames 10..15 must defer until file 42 is registered at tick end.
+                if i > 10 {
+                    assert_eq!(n, 0, "frames at/after missing disc write must defer");
+                }
+            }
+            assert_eq!(
+                streamed_frames, 10,
+                "frames before missing write streamed live"
+            );
+            stream_audio.devcom.files.push((42, raw_id));
+            stream_mixer.mix(&mut stream_audio, &data, &mut stream_out);
+
+            assert_eq!(
+                stream_out, batch_out,
+                "early={early}: streamed mix differs from batch mix"
+            );
+            assert_eq!(stream_mixer.stats.frames, batch_mixer.stats.frames);
+            assert_eq!(stream_mixer.stats.early, batch_mixer.stats.early);
+            assert_eq!(stream_mixer.stats.missing_files, 0);
+            assert_eq!(stream_mixer.stats.drift, 0);
+        }
     }
 }
