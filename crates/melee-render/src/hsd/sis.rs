@@ -32,7 +32,18 @@ impl Ctx<'_> {
         } else {
             self.hsd.state.set_z_mode(self.gx, false, GX_NEVER, false);
         }
-        let view = d.view.unwrap_or_else(|| self.hsd.view_mtx());
+        let occ = self.blend.map(|_| self.hsd.motion.next_sis_text(d.text));
+        let blended = match (self.blend, occ) {
+            (Some(b), Some(n)) if self.hsd.motion.camera_blends => {
+                b.sis_text(d, n, self.hsd.no_screen_shake)
+            }
+            _ => None,
+        };
+        let view = blended
+            .as_ref()
+            .and_then(|x| x.view)
+            .or(d.view)
+            .unwrap_or_else(|| self.hsd.view_mtx());
         let gx = &mut *self.gx;
         gx.set_current_mtx(0);
         gx.load_pos_mtx_imm(&view.m, 0);
@@ -76,7 +87,7 @@ impl Ctx<'_> {
             GX_FALSE,
             GX_TEVPREV,
         );
-        let z = d.z;
+        let z = blended.as_ref().map_or(d.z, |x| x.z);
         // No screen shake: the players' names where the still camera would have placed them
         // (`crate::cosmetic::name_shifts`).
         let shifts = self
@@ -85,7 +96,8 @@ impl Ctx<'_> {
             .then(|| crate::cosmetic::name_shifts(game, self.data, &self.hsd.pass_cameras))
             .filter(|s| s.iter().any(Option::is_some));
         let gx = &mut *self.gx;
-        if let Some(([l, t, r, b], c)) = d.background {
+        if let Some((rect, c)) = d.background {
+            let [l, t, r, b] = blended.as_ref().and_then(|x| x.background).unwrap_or(rect);
             gx.set_tev_alpha_in(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_A0);
             gx.set_tev_color(GX_TEVREG0, color(c));
             gx.begin(GX_QUADS, GX_VTXFMT0, 4);
@@ -104,7 +116,9 @@ impl Ctx<'_> {
         let font = game.sis.font_tables[usize::from(text.font)]
             .and_then(|t| self.data.ptr(t))
             .map(|images| self.space.addr(self.data, images));
-        for g in &d.glyphs {
+        let from_rects = blended.as_ref().and_then(|x| x.from_rects);
+        let blend_t = blended.as_ref().map_or(1.0, |x| x.t);
+        for (idx, g) in d.glyphs.iter().enumerate() {
             let image = if g.code < 0x4000 {
                 FONT_ATLAS + u32::from(g.code.wrapping_sub(0x2000)) * GLYPH_SIZE
             } else if let Some(base) = font {
@@ -118,13 +132,17 @@ impl Ctx<'_> {
             gx.init_tex_obj(&mut tex, image, 32, 32, GX_TF_I4, GX_CLAMP, GX_CLAMP, 0);
             gx.load_tex_obj(&tex, GX_TEXMAP0);
             gx.set_tev_color(GX_TEVREG0, color(g.color));
+            let rect = match from_rects {
+                Some(a_rects) => crate::blend::lerp_rect(a_rects[idx], g.rect, blend_t),
+                None => g.rect,
+            };
             let [l, t, r, b] = match &shifts {
                 Some(s) => {
-                    let [dx, dy] = crate::cosmetic::name_shift(s, g.rect);
-                    let [l, t, r, b] = g.rect;
+                    let [dx, dy] = crate::cosmetic::name_shift(s, rect);
+                    let [l, t, r, b] = rect;
                     [l + dx, t + dy, r + dx, b + dy]
                 }
-                None => g.rect,
+                None => rect,
             };
             let [ul, ut, ur, ub] = g.uv;
             gx.begin(GX_QUADS, GX_VTXFMT0, 4);

@@ -173,11 +173,12 @@ pub struct Motion {
     pub camera_blends: bool,
     /// The joints being drawn blend: A drew the shape too.
     pub joints: bool,
-    /// How many times each camera has drawn this frame, and each app-SRT's view been named,
-    /// and each shape drawn.
+    /// How many times each camera has drawn this frame, each app-SRT's view been named,
+    /// each shape drawn, and each SisText drawn.
     cameras: Vec<(melee_sim::hsd::cobj::CObjId, u16)>,
     app_srts: Vec<(melee_sim::hsd::appsrt::AppSrtId, u16)>,
     shapes: rustc_hash::FxHashMap<crate::blend::ShapeKey, u16>,
+    sis_texts: Vec<(melee_sim::hsd::sis::TextId, u16)>,
 }
 
 impl Motion {
@@ -189,6 +190,7 @@ impl Motion {
         self.cameras.clear();
         self.app_srts.clear();
         self.shapes.clear();
+        self.sis_texts.clear();
     }
 
     /// How many times shape `key` was drawn before this time in the frame.
@@ -206,6 +208,11 @@ impl Motion {
     /// How many times app-SRT `s`'s view was named before this time in the frame.
     pub fn next_app_srt(&mut self, s: melee_sim::hsd::appsrt::AppSrtId) -> u16 {
         next(&mut self.app_srts, s)
+    }
+
+    /// How many times text `t` drew before this time in the frame.
+    pub fn next_sis_text(&mut self, t: melee_sim::hsd::sis::TextId) -> u16 {
+        next(&mut self.sis_texts, t)
     }
 }
 

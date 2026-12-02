@@ -315,7 +315,12 @@ impl Ctx<'_> {
         if coord == tobj::COORD_TOON {
             return;
         }
-        let m = o.mtx;
+        let m = match self.blend {
+            Some(b) if self.hsd.motion.camera_blends && coord != tobj::COORD_SHADOW => {
+                b.tobj(objs, t)
+            }
+            _ => o.mtx,
+        };
         let mtxid = self.hsd.assigned.get(objs, t).mtxid;
         match coord {
             tobj::COORD_REFLECTION => {

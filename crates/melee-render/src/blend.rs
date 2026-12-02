@@ -6,15 +6,21 @@
 //! left (drawn live, as every frame is), and t, how far between them the frame shows. Only
 //! transforms blend, and only for what both passes drew: joints' world matrices (keyed by the
 //! joint's handle and the descriptor it was loaded from), cameras (by handle and the how-manyth
-//! time this frame the camera draws), instance joints' view matrices, particles' app-SRT views
-//! and particles' positions. Every camera blends except full-screen wipes and full-screen
-//! post-process copies ([`camera_blends`]: `bgflash` and clear-screen `Draw::Blur`), so gameplay,
-//! the in-match HUD, results screens, menus, trophies and single-player scenes all animate above
-//! 60 fps. Everything else is B's as it is: colors, materials, lights, quads, afterimages, point
-//! particles, and what only one pass drew (spawned, freed or shown in one), which is drawn where
-//! B has it, seen through the blended camera. Discontinuities snap to B too: a joint or particle
-//! that moved more than [`JUMP`] in a tick, a joint whose handedness flipped, and a camera that
-//! cut ([`CUT_DISTANCE`], [`CUT_ANGLE`]) or changed its projection's kind.
+//! time this frame the camera draws), instance joints' view matrices, particles' app-SRT views,
+//! particles' positions, texture objects' UV transforms (`TObj` matrices when the image or
+//! animation-table identity is unchanged, unwrapping periodic `GX_REPEAT`/`GX_MIRROR` loop
+//! seams), 2D sprites (`SObj` position, rotation and scale when the image identity is unchanged), and laid-out game text
+//! (`Draw::SisText` 3D views and 2D glyph/background positions when the glyph content is
+//! unchanged). Every camera blends except full-screen wipes and full-screen post-process copies
+//! ([`camera_blends`]: `bgflash` and clear-screen `Draw::Blur`), so gameplay, the in-match HUD,
+//! results screens, menus, trophies and single-player scenes all animate above 60 fps. Everything
+//! else is B's as it is: colors, materials, lights, quads, afterimages, point particles, and what
+//! only one pass drew (spawned, freed or shown in one), which is drawn where B has it, seen
+//! through the blended camera. Discontinuities snap to B too: a joint or particle that moved more
+//! than [`JUMP`] in a tick, a joint whose handedness flipped, a camera that cut ([`CUT_DISTANCE`],
+//! [`CUT_ANGLE`]) or changed its projection's kind, a texture UV that swapped images or jumped
+//! past [`TOBJ_UV_JUMP`], a sprite that swapped images or jumped past [`SOBJ_JUMP`] /
+//! [`SOBJ_ANGLE_JUMP`], and text whose glyphs changed or jumped past [`TEXT_JUMP`].
 //!
 //! **Blend method.** A joint's world matrix is decomposed as `Q U + T`: `Q` a rotation, `U`
 //! upper triangular (scale and shear, from Gram-Schmidt on its columns, the third column's sign
@@ -32,6 +38,7 @@
 //! frame Off draws, command for command.
 
 use crate::cosmetic::Unshake;
+use crate::gx::enums::{GX_MIRROR, GX_REPEAT};
 use melee_data::archive::DataRef;
 use melee_sim::game::state::{Game, Obj};
 use melee_sim::hsd::Objects;
@@ -42,7 +49,9 @@ use melee_sim::hsd::dobj::DObjId;
 use melee_sim::hsd::jobj::{self, JObjId};
 use melee_sim::hsd::particle::ParticleId;
 use melee_sim::hsd::pobj::{Binding, PObjId};
-use melee_sim::hsd::tobj::TObjId;
+use melee_sim::hsd::sis::{Glyph, TextDraw, TextId};
+use melee_sim::hsd::sobj::{self, SObj, SObjId};
+use melee_sim::hsd::tobj::{self, ImageRef, TObjId};
 use melee_sim::mtx::Mtx34;
 use melee_sim::vec::Vec3;
 use rustc_hash::FxHashMap;
@@ -58,6 +67,21 @@ pub const CUT_DISTANCE: f32 = 60.0;
 
 /// How far (in radians) a camera may turn in one tick and still blend; further is a cut.
 pub const CUT_ANGLE: f32 = std::f32::consts::FRAC_PI_4;
+
+/// How far (in texture UV units) a `TObj` UV offset may move in one tick and still blend.
+/// Continuous menu background and stage scrolls move 0.001 to 0.05 a tick; discrete spritesheet
+/// cell flips and menu resets jump 0.5 to 1.0+.
+pub const TOBJ_UV_JUMP: f32 = 0.25;
+
+/// How far (in 640x480 screen pixels) an `SObj` 2D sprite may move in one tick and still blend.
+pub const SOBJ_JUMP: f32 = 80.0;
+
+/// How far (in radians) an `SObj` 2D sprite may turn in one tick and still blend.
+pub const SOBJ_ANGLE_JUMP: f32 = std::f32::consts::FRAC_PI_2;
+
+/// How far (in 640x480 screen pixels) a `Draw::SisText` glyph or background corner may move in
+/// one tick and still blend.
+pub const TEXT_JUMP: f32 = 80.0;
 
 /// A shape as the display pass names it: its joint, display object and shape.
 pub type ShapeKey = (JObjId, DObjId, PObjId);
@@ -116,6 +140,54 @@ impl ParticleMotion {
     }
 }
 
+/// A texture object's UV transform and identity as A had it.
+#[derive(Clone, Copy, Default)]
+struct TexObj {
+    stamp: u32,
+    imagedesc: Option<ImageRef>,
+    imagetbl: Option<DataRef>,
+    wrap_s: u32,
+    wrap_t: u32,
+    mtx: Mtx34,
+}
+
+/// A 2D sprite's transform and identity as A had it.
+#[derive(Clone, Copy, Default)]
+struct Sprite {
+    stamp: u32,
+    image: sobj::Image,
+    width: u16,
+    height: u16,
+    center_origin: bool,
+    x: f32,
+    y: f32,
+    rotation: f32,
+    scale_x: f32,
+    scale_y: f32,
+}
+
+/// A laid-out `SisText`'s transform and glyph span as A had it.
+#[derive(Clone, Copy)]
+struct SisText {
+    view: Option<Mtx34>,
+    camera: u16,
+    background: Option<[f32; 4]>,
+    z: f32,
+    codes_hash: u64,
+    rect_start: u32,
+    rect_len: u32,
+}
+
+/// Blended transform and glyph source for a [`TextDraw`] (borrows A's glyph rects with zero
+/// allocation).
+pub struct BlendedSisText<'a> {
+    pub view: Option<Mtx34>,
+    pub background: Option<[f32; 4]>,
+    pub z: f32,
+    pub from_rects: Option<&'a [[f32; 4]]>,
+    pub t: f32,
+}
+
 /// What a frame between two ticks takes from the earlier one (A): its transforms, keyed by the
 /// display pass's handles. Filling it allocates nothing once warmed up.
 #[derive(Default)]
@@ -123,6 +195,8 @@ pub struct Capture {
     stamp: u32,
     joints: Vec<Joint>,
     particles: Vec<Particle>,
+    tobjs: Vec<TexObj>,
+    sobjs: Vec<Sprite>,
     /// The shapes the pass drew, by the how-manyth time this frame each was drawn (a fighter
     /// draws into its shadow's texture and then onto the screen), with the view each drew in:
     /// the one the pass named (inside an instance joint), or the current camera's.
@@ -137,6 +211,11 @@ pub struct Capture {
     app_srts: Vec<(AppSrtId, u16, Mtx34, [f32; 2], u16)>,
     /// The shadow textures' matrices (each shadow camera's projection onto the stage).
     shadow_tobjs: Vec<(TObjId, Mtx34)>,
+    /// Laid-out texts drawn in A, keyed by text handle and occurrence count, with their glyph
+    /// rectangles packed into `sis_rects`.
+    sis_texts: FxHashMap<(TextId, u16), SisText>,
+    sis_drawn: FxHashMap<TextId, u16>,
+    sis_rects: Vec<[f32; 4]>,
     /// Whether it holds a tick.
     filled: bool,
 }
@@ -149,6 +228,8 @@ impl Capture {
             // Wrapped: forget every entry rather than mistake an old one for new.
             self.joints.iter_mut().for_each(|j| j.stamp = 0);
             self.particles.iter_mut().for_each(|p| p.stamp = 0);
+            self.tobjs.iter_mut().for_each(|t| t.stamp = 0);
+            self.sobjs.iter_mut().for_each(|s| s.stamp = 0);
             self.stamp = 1;
         }
         self.shapes.clear();
@@ -156,6 +237,9 @@ impl Capture {
         self.cameras.clear();
         self.app_srts.clear();
         self.shadow_tobjs.clear();
+        self.sis_texts.clear();
+        self.sis_drawn.clear();
+        self.sis_rects.clear();
         let objs = &game.objs;
         let mut current = Mtx34::IDENTITY;
         let mut camera = NO_CAMERA;
@@ -188,6 +272,13 @@ impl Capture {
                         continue;
                     }
                     self.joint(objs, *jobj);
+                    if let Some(m) = objs.dobjs.pool.get(dobj.0).and_then(|d| d.mobj)
+                        && let Some(mo) = objs.mobjs.pool.get(m.0)
+                    {
+                        for t in objs.tobjs.chain(mo.tobj) {
+                            self.tobj(objs, t);
+                        }
+                    }
                     match &objs.pobjs[*pobj].u {
                         Binding::Envelopes(envs) => {
                             for j in envs.iter().flatten().filter_map(|e| e.jobj) {
@@ -245,6 +336,47 @@ impl Capture {
                         }
                     }
                 }
+                Draw::SObj(s) => {
+                    let o = &objs.sobjs[s.0];
+                    // Hidden sprites and movie/still planes do not blend.
+                    if o.flags & 1 == 0 && o.flags & 0x10 == 0 {
+                        let slot = s.0 as usize;
+                        if self.sobjs.len() <= slot {
+                            self.sobjs.resize(slot + 1, Sprite::default());
+                        }
+                        self.sobjs[slot] = Sprite {
+                            stamp: self.stamp,
+                            image: o.image,
+                            width: o.width,
+                            height: o.height,
+                            center_origin: o.flags & 2 != 0,
+                            x: o.x,
+                            y: o.y,
+                            rotation: o.rotation,
+                            scale_x: o.scale_x,
+                            scale_y: o.scale_y,
+                        };
+                    }
+                }
+                Draw::SisText(td) => {
+                    let n = self.sis_drawn.entry(td.text).or_default();
+                    let occ = *n;
+                    *n += 1;
+                    let rect_start = self.sis_rects.len() as u32;
+                    self.sis_rects.extend(td.glyphs.iter().map(|g| g.rect));
+                    self.sis_texts.insert(
+                        (td.text, occ),
+                        SisText {
+                            view: td.view,
+                            camera,
+                            background: td.background.map(|(r, _)| r),
+                            z: td.z,
+                            codes_hash: glyph_codes_hash(&td.glyphs),
+                            rect_start,
+                            rect_len: td.glyphs.len() as u32,
+                        },
+                    );
+                }
                 _ => {}
             }
         }
@@ -255,9 +387,18 @@ impl Capture {
     /// seen through the blended cameras, as it draws what A didn't (for checks).
     pub fn keep_only_cameras(&mut self) {
         self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.joints.iter_mut().for_each(|j| j.stamp = 0);
+            self.particles.iter_mut().for_each(|p| p.stamp = 0);
+            self.tobjs.iter_mut().for_each(|t| t.stamp = 0);
+            self.sobjs.iter_mut().for_each(|s| s.stamp = 0);
+            self.stamp = 1;
+        }
         self.shapes.clear();
         self.app_srts.clear();
         self.shadow_tobjs.clear();
+        self.sis_texts.clear();
+        self.sis_rects.clear();
     }
 
     /// Forgets the tick it holds: the next frames draw B as it is until it's filled again.
@@ -297,6 +438,41 @@ impl Capture {
             .get(j.0 as usize)
             .filter(|x| x.stamp == self.stamp)
     }
+
+    fn tobj(&mut self, objs: &Objects, t: TObjId) {
+        let o = &objs.tobjs[t];
+        let coord = o.flags & tobj::COORD_MASK;
+        if coord == tobj::COORD_TOON || coord == tobj::COORD_SHADOW {
+            return;
+        }
+        let slot = t.0 as usize;
+        if self.tobjs.len() <= slot {
+            self.tobjs.resize(slot + 1, TexObj::default());
+        }
+        if self.tobjs[slot].stamp == self.stamp {
+            return;
+        }
+        self.tobjs[slot] = TexObj {
+            stamp: self.stamp,
+            imagedesc: o.imagedesc,
+            imagetbl: o.imagetbl,
+            wrap_s: o.wrap_s,
+            wrap_t: o.wrap_t,
+            mtx: o.mtx,
+        };
+    }
+
+    fn tobj_of(&self, t: TObjId) -> Option<&TexObj> {
+        self.tobjs
+            .get(t.0 as usize)
+            .filter(|x| x.stamp == self.stamp)
+    }
+
+    fn sobj_of(&self, s: SObjId) -> Option<&Sprite> {
+        self.sobjs
+            .get(s.0 as usize)
+            .filter(|x| x.stamp == self.stamp)
+    }
 }
 
 /// A frame between two ticks: A's capture and how far toward B (the state drawn) it shows.
@@ -307,7 +483,7 @@ pub struct Blend<'a> {
     pub t: f32,
 }
 
-impl Blend<'_> {
+impl<'a> Blend<'a> {
     /// Whether a shape B draws for the `n`th time this frame (from 0) blends: A drew it that
     /// many times too.
     pub fn has_shape(&self, key: ShapeKey, n: u16) -> bool {
@@ -459,6 +635,228 @@ impl Blend<'_> {
             None => *b,
         }
     }
+
+    /// A texture object's UV matrix at t: blended when A drew the same `TObj` with the same image
+    /// (or shared flipbook `imagetbl`) and wrap modes and its UV motion is continuous (unwrapping
+    /// periodic `GX_REPEAT` and `GX_MIRROR` loop seams), else B's.
+    pub fn tobj(&self, objs: &Objects, t: TObjId) -> Mtx34 {
+        let b = &objs.tobjs[t];
+        if self.t >= 1.0 {
+            return b.mtx;
+        }
+        let Some(a) = self.from.tobj_of(t) else {
+            return b.mtx;
+        };
+        let same_tex =
+            a.imagedesc == b.imagedesc || (a.imagetbl.is_some() && a.imagetbl == b.imagetbl);
+        if !same_tex || a.wrap_s != b.wrap_s || a.wrap_t != b.wrap_t {
+            return b.mtx;
+        }
+        if a.mtx == b.mtx {
+            return b.mtx;
+        }
+        blend_tobj_mtx(&a.mtx, &b.mtx, b.wrap_s, b.wrap_t, self.t)
+    }
+
+    /// A 2D sprite's `(x, y, rotation, scale_x, scale_y)` at t: blended when A drew the same
+    /// `SObj` with the same image, size, and origin mode and its motion is continuous, else B's.
+    pub fn sobj(&self, s: SObjId, b: &SObj) -> (f32, f32, f32, f32, f32) {
+        let own = (b.x, b.y, b.rotation, b.scale_x, b.scale_y);
+        if self.t >= 1.0 || b.flags & 0x10 != 0 {
+            return own;
+        }
+        let Some(a) = self.from.sobj_of(s) else {
+            return own;
+        };
+        if a.image != b.image
+            || a.width != b.width
+            || a.height != b.height
+            || a.center_origin != (b.flags & 2 != 0)
+        {
+            return own;
+        }
+        if exceeds((b.x - a.x).hypot(b.y - a.y), SOBJ_JUMP) {
+            return own;
+        }
+        let drot = shortest_angle(a.rotation, b.rotation);
+        if exceeds(drot.abs(), SOBJ_ANGLE_JUMP) {
+            return own;
+        }
+        if a.scale_x * b.scale_x < 0.0 || a.scale_y * b.scale_y < 0.0 {
+            return own;
+        }
+        if self.t <= 0.0 {
+            return (a.x, a.y, a.rotation, a.scale_x, a.scale_y);
+        }
+        (
+            lerp(a.x, b.x, self.t),
+            lerp(a.y, b.y, self.t),
+            a.rotation + drot * self.t,
+            lerp(a.scale_x, b.scale_x, self.t),
+            lerp(a.scale_y, b.scale_y, self.t),
+        )
+    }
+
+    /// A laid-out `SisText`'s blended 3D view, background, depth, and glyph source for its `n`th
+    /// drawing this frame: none when t >= 1 or A did not draw it.
+    pub fn sis_text(&self, d: &TextDraw, n: u16, unshake: bool) -> Option<BlendedSisText<'a>> {
+        if self.t >= 1.0 {
+            return None;
+        }
+        let a = self.from.sis_texts.get(&(d.text, n))?;
+        let view = match (a.view, d.view) {
+            (Some(av), Some(bv)) => {
+                let from = self.unshaken(av, a.camera, unshake);
+                Some(moving_mtx(&from, &bv, self.t))
+            }
+            _ => d.view,
+        };
+        let same_content = a.rect_len as usize == d.glyphs.len()
+            && a.codes_hash == glyph_codes_hash(&d.glyphs)
+            && (d.z - a.z).abs() <= JUMP;
+        let a_rects =
+            &self.from.sis_rects[a.rect_start as usize..(a.rect_start + a.rect_len) as usize];
+        let continuous_glyphs = same_content
+            && a_rects
+                .iter()
+                .zip(&d.glyphs)
+                .all(|(&ar, bg)| rect_distance(ar, bg.rect) <= TEXT_JUMP);
+        let continuous_bg = match (a.background, d.background) {
+            (Some(abg), Some((bbg, _))) => rect_distance(abg, bbg) <= TEXT_JUMP,
+            (None, None) => true,
+            _ => false,
+        };
+        if continuous_glyphs && continuous_bg {
+            let background = match (a.background, d.background) {
+                (Some(abg), Some((bbg, _))) => Some(lerp_rect(abg, bbg, self.t)),
+                (_, Some((bbg, _))) => Some(bbg),
+                _ => None,
+            };
+            Some(BlendedSisText {
+                view,
+                background,
+                z: lerp(a.z, d.z, self.t),
+                from_rects: Some(a_rects),
+                t: self.t,
+            })
+        } else {
+            Some(BlendedSisText {
+                view,
+                background: d.background.map(|(r, _)| r),
+                z: d.z,
+                from_rects: None,
+                t: self.t,
+            })
+        }
+    }
+}
+
+/// Blends a `TObj` UV matrix from `a` to `b` at `t`, unwrapping periodic `GX_REPEAT` (period 1)
+/// and `GX_MIRROR` (period 2) translation loops and snapping on discrete UV jumps or flips.
+pub fn blend_tobj_mtx(a: &Mtx34, b: &Mtx34, wrap_s: u32, wrap_t: u32, t: f32) -> Mtx34 {
+    if t >= 1.0 {
+        return *b;
+    }
+    let linear_same = (0..3).all(|r| (0..3).all(|c| a.m[r][c] == b.m[r][c]));
+    if linear_same {
+        let mut a_eff = [a.m[0][3], a.m[1][3], a.m[2][3]];
+        for (axis, wrap) in [(0usize, wrap_s), (1usize, wrap_t)] {
+            let raw_d = b.m[axis][3] - a.m[axis][3];
+            if exceeds(raw_d.abs(), TOBJ_UV_JUMP) {
+                let period = match wrap {
+                    GX_REPEAT => Some(1.0_f32),
+                    GX_MIRROR => Some(2.0_f32),
+                    _ => None,
+                };
+                if let Some(p) = period {
+                    let unwrapped_d = raw_d - (raw_d / p).round() * p;
+                    if !exceeds(unwrapped_d.abs(), TOBJ_UV_JUMP) {
+                        a_eff[axis] = b.m[axis][3] - unwrapped_d;
+                    } else {
+                        return *b;
+                    }
+                } else {
+                    return *b;
+                }
+            }
+        }
+        if exceeds((b.m[2][3] - a.m[2][3]).abs(), TOBJ_UV_JUMP) {
+            return *b;
+        }
+        if t <= 0.0 {
+            return *a;
+        }
+        let mut m = *b;
+        for (axis, a_val) in a_eff.into_iter().enumerate() {
+            m.m[axis][3] = lerp(a_val, b.m[axis][3], t);
+        }
+        return m;
+    }
+    // Animated scale or rotation in the UV matrix: snap on large jumps or UV mirror flips.
+    if (0..3).any(|r| exceeds((b.m[r][3] - a.m[r][3]).abs(), TOBJ_UV_JUMP)) {
+        return *b;
+    }
+    let det2 = |m: &Mtx34| m.m[0][0] * m.m[1][1] - m.m[0][1] * m.m[1][0];
+    if det2(a) * det2(b) < 0.0 {
+        return *b;
+    }
+    for r in 0..3 {
+        for c in 0..3 {
+            let lim = 0.5 * a.m[r][c].abs().max(b.m[r][c].abs()).max(1.0);
+            if exceeds((b.m[r][c] - a.m[r][c]).abs(), lim) {
+                return *b;
+            }
+        }
+    }
+    blend_mtx(a, b, t)
+}
+
+/// Whether `v` is non-finite (NaN/infinity) or strictly greater than `lim`.
+fn exceeds(v: f32, lim: f32) -> bool {
+    !v.is_finite() || v > lim
+}
+
+/// Component-wise lerp of a 2D quad `[left, top, right, bottom]`.
+pub fn lerp_rect(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    if t <= 0.0 {
+        a
+    } else if t >= 1.0 {
+        b
+    } else {
+        [
+            lerp(a[0], b[0], t),
+            lerp(a[1], b[1], t),
+            lerp(a[2], b[2], t),
+            lerp(a[3], b[3], t),
+        ]
+    }
+}
+
+fn rect_distance(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let tl = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let br = (b[2] - a[2]).hypot(b[3] - a[3]);
+    tl.max(br)
+}
+
+fn shortest_angle(a: f32, b: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let d = (b - a) % tau;
+    if d > std::f32::consts::PI {
+        d - tau
+    } else if d < -std::f32::consts::PI {
+        d + tau
+    } else {
+        d
+    }
+}
+
+fn glyph_codes_hash(glyphs: &[Glyph]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (glyphs.len() as u64);
+    for g in glyphs {
+        h ^= u64::from(g.code);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 /// Whether camera `c` (whose remaining draws start at `after`) draws something made to cover
@@ -1168,5 +1566,334 @@ mod tests {
             .expect("the test's thread")
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn tobj_uv_blends_scrolls_unwraps_loops_and_snaps_jumps_or_swaps() {
+        use crate::gx::enums::GX_CLAMP;
+        use melee_data::archive::ArchiveId;
+        use melee_sim::hsd::dobj::DObj;
+        use melee_sim::hsd::jobj::JObj;
+        use melee_sim::hsd::mobj::MObj;
+        use melee_sim::hsd::pobj::PObj;
+        use melee_sim::hsd::tobj::TObj;
+
+        let uv_mtx = |u: f32, v: f32| Mtx34::translation(u, v, 0.0);
+        // 1. Continuous scroll: exact ends and exact midpoint.
+        let a = uv_mtx(0.10, 0.20);
+        let b = uv_mtx(0.14, 0.24);
+        assert_eq!(blend_tobj_mtx(&a, &b, GX_REPEAT, GX_REPEAT, 0.0), a);
+        assert_eq!(blend_tobj_mtx(&a, &b, GX_REPEAT, GX_REPEAT, 1.0), b);
+        let mid = blend_tobj_mtx(&a, &b, GX_REPEAT, GX_REPEAT, 0.5);
+        assert!(close(&mid, &uv_mtx(0.12, 0.22), 1e-6));
+
+        // 2. Periodic loop wrap on GX_REPEAT (Main Menu scroll: 5.985 -> 0.000, unwrapped +0.015).
+        let loop_a = uv_mtx(0.0, 5.985);
+        let loop_b = uv_mtx(0.0, 0.0);
+        assert_eq!(
+            blend_tobj_mtx(&loop_a, &loop_b, GX_REPEAT, GX_REPEAT, 0.0),
+            loop_a
+        );
+        assert_eq!(
+            blend_tobj_mtx(&loop_a, &loop_b, GX_REPEAT, GX_REPEAT, 1.0),
+            loop_b
+        );
+        let mid_rep = blend_tobj_mtx(&loop_a, &loop_b, GX_REPEAT, GX_REPEAT, 0.5);
+        assert!((mid_rep.m[1][3] - (-0.0075)).abs() < 1e-5, "{mid_rep:?}");
+
+        // 3. Periodic loop wrap on GX_MIRROR (FD background: 8.983 -> -1.000, period 2 -> +0.017).
+        let mir_a = uv_mtx(0.0, 8.983);
+        let mir_b = uv_mtx(0.0, -1.0);
+        let mid_mir = blend_tobj_mtx(&mir_a, &mir_b, GX_MIRROR, GX_MIRROR, 0.5);
+        assert!((mid_mir.m[1][3] - (-1.0085)).abs() < 1e-4, "{mid_mir:?}");
+
+        // 4. Clamped spritesheet cell jump (-1.0) or half-texture repeat jump (0.5) snaps to B.
+        let sheet_a = uv_mtx(0.0, -8.0);
+        let sheet_b = uv_mtx(0.0, -9.0);
+        assert_eq!(
+            blend_tobj_mtx(&sheet_a, &sheet_b, GX_CLAMP, GX_CLAMP, 0.5),
+            sheet_b
+        );
+        let half_b = uv_mtx(0.0, 0.5);
+        assert_eq!(
+            blend_tobj_mtx(&uv_mtx(0.0, 0.0), &half_b, GX_REPEAT, GX_REPEAT, 0.5),
+            half_b
+        );
+
+        // 5. Capture + Blend::tobj: blends when imagedesc unchanged, snaps on imagedesc swap.
+        let mut game = Game::default();
+        let img1 = Some(ImageRef::Data(DataRef {
+            archive: ArchiveId(0),
+            offset: 0x100,
+        }));
+        let img2 = Some(ImageRef::Data(DataRef {
+            archive: ArchiveId(0),
+            offset: 0x200,
+        }));
+        let tobj = TObjId(game.objs.tobjs.pool.alloc(TObj {
+            imagedesc: img1,
+            wrap_s: GX_REPEAT,
+            wrap_t: GX_REPEAT,
+            mtx: uv_mtx(0.0, 0.10),
+            ..TObj::default()
+        }));
+        let mobj = melee_sim::hsd::mobj::MObjId(game.objs.mobjs.pool.alloc(MObj {
+            tobj: Some(tobj),
+            ..MObj::default()
+        }));
+        let dobj = DObjId(game.objs.dobjs.pool.alloc(DObj {
+            mobj: Some(mobj),
+            ..DObj::default()
+        }));
+        let jobj = JObjId(game.objs.jobjs.pool.alloc(JObj::default()));
+        let pobj = PObjId(game.objs.pobjs.pool.alloc(PObj {
+            next: None,
+            verts: None,
+            flags: 0,
+            n_display: 0,
+            display: None,
+            u: Binding::Skin(None),
+            class: Default::default(),
+        }));
+        let draw = Draw::Shape {
+            jobj,
+            dobj,
+            pobj,
+            trsp: 1,
+            rendermode: 0,
+            vmtx: None,
+        };
+        let draws = [draw];
+        let mut capture = Capture::default();
+        capture.fill(&game, &draws);
+
+        // Same image, continuous scroll -> blends midway.
+        game.objs.tobjs[tobj].mtx = uv_mtx(0.0, 0.14);
+        let blend = Blend {
+            from: &capture,
+            t: 0.5,
+        };
+        assert!(close(
+            &blend.tobj(&game.objs, tobj),
+            &uv_mtx(0.0, 0.12),
+            1e-6
+        ));
+
+        // Swapped image without a shared imagetbl -> snaps to B.
+        game.objs.tobjs[tobj].imagedesc = img2;
+        assert_eq!(blend.tobj(&game.objs, tobj), uv_mtx(0.0, 0.14));
+
+        // Animated flipbook texture (shared imagetbl) advancing image while scrolling -> blends.
+        let tbl1 = Some(DataRef {
+            archive: ArchiveId(0),
+            offset: 0x100,
+        });
+        let tbl2 = Some(DataRef {
+            archive: ArchiveId(0),
+            offset: 0x200,
+        });
+        game.objs.tobjs[tobj].imagedesc = img1;
+        game.objs.tobjs[tobj].imagetbl = tbl1;
+        game.objs.tobjs[tobj].mtx = uv_mtx(0.0, 0.10);
+        capture.fill(&game, &draws);
+        game.objs.tobjs[tobj].imagedesc = img2;
+        game.objs.tobjs[tobj].mtx = uv_mtx(0.0, 0.14);
+        let blend = Blend {
+            from: &capture,
+            t: 0.5,
+        };
+        assert!(close(
+            &blend.tobj(&game.objs, tobj),
+            &uv_mtx(0.0, 0.12),
+            1e-6
+        ));
+        // Different imagetbl (slot reuse) -> snaps to B.
+        game.objs.tobjs[tobj].imagetbl = tbl2;
+        assert_eq!(blend.tobj(&game.objs, tobj), uv_mtx(0.0, 0.14));
+    }
+
+    #[test]
+    fn sobj_blends_motion_wraps_angles_and_snaps_on_swap_jump_or_movie() {
+        use melee_data::archive::ArchiveId;
+        let img1 = sobj::Image::Data(DataRef {
+            archive: ArchiveId(0),
+            offset: 0x10,
+        });
+        let img2 = sobj::Image::Data(DataRef {
+            archive: ArchiveId(0),
+            offset: 0x20,
+        });
+        let mut game = Game::default();
+        let s = SObjId(game.objs.sobjs.alloc(SObj {
+            x: 100.0,
+            y: 200.0,
+            rotation: 3.10,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            width: 64,
+            height: 64,
+            image: img1,
+            ..SObj::default()
+        }));
+        let mut capture = Capture::default();
+        capture.fill(&game, &[Draw::SObj(s)]);
+
+        // Continuous motion + angle wrapping across +PI/-PI.
+        let mut b = game.objs.sobjs[s.0].clone();
+        b.x = 120.0;
+        b.y = 210.0;
+        b.rotation = -3.10;
+        b.scale_x = 1.5;
+        b.scale_y = 0.5;
+        let at = |t| Blend { from: &capture, t }.sobj(s, &b);
+        assert_eq!(at(0.0), (100.0, 200.0, 3.10, 1.0, 1.0));
+        assert_eq!(at(1.0), (120.0, 210.0, -3.10, 1.5, 0.5));
+        let (mx, my, mrot, msx, msy) = at(0.5);
+        assert!((mx - 110.0).abs() < 1e-5);
+        assert!((my - 205.0).abs() < 1e-5);
+        // Halfway across the +PI/-PI seam is ~PI.
+        assert!((mrot - std::f32::consts::PI).abs() < 1e-3, "mrot={mrot}");
+        assert!((msx - 1.25).abs() < 1e-5 && (msy - 0.75).abs() < 1e-5);
+
+        // Image swap -> snaps to B.
+        let mut swapped = b.clone();
+        swapped.image = img2;
+        assert_eq!(
+            Blend {
+                from: &capture,
+                t: 0.5
+            }
+            .sobj(s, &swapped),
+            (120.0, 210.0, -3.10, 1.5, 0.5)
+        );
+
+        // Large jump (> SOBJ_JUMP) -> snaps to B.
+        let mut jumped = b.clone();
+        jumped.x = 100.0 + SOBJ_JUMP + 10.0;
+        assert_eq!(
+            Blend {
+                from: &capture,
+                t: 0.5
+            }
+            .sobj(s, &jumped),
+            (
+                jumped.x,
+                jumped.y,
+                jumped.rotation,
+                jumped.scale_x,
+                jumped.scale_y
+            )
+        );
+
+        // Movie sprite flag (0x10) -> snaps to B.
+        let mut movie = b.clone();
+        movie.flags |= 0x10;
+        assert_eq!(
+            Blend {
+                from: &capture,
+                t: 0.5
+            }
+            .sobj(s, &movie),
+            (
+                movie.x,
+                movie.y,
+                movie.rotation,
+                movie.scale_x,
+                movie.scale_y
+            )
+        );
+    }
+
+    #[test]
+    fn sis_text_blends_3d_view_and_2d_glyphs_and_snaps_on_change_or_jump() {
+        let glyph = |code: u16, x: f32, y: f32| Glyph {
+            code,
+            rect: [x, y, x + 16.0, y + 16.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [0xFF; 4],
+        };
+        let a_td = TextDraw {
+            text: TextId(0x100),
+            background: Some(([10.0, 20.0, 110.0, 50.0], [0, 0, 0, 128])),
+            glyphs: vec![glyph(0x2010, 12.0, 24.0), glyph(0x2011, 28.0, 24.0)],
+            z: -1.0,
+            view: Some(Mtx34::translation(0.0, 0.0, -10.0)),
+        };
+        let game = Game::default();
+        let mut capture = Capture::default();
+        capture.fill(&game, &[Draw::SisText(Box::new(a_td.clone()))]);
+
+        // Continuous 3D view + 2D glyph scroll + background scroll.
+        let b_td = TextDraw {
+            text: TextId(0x100),
+            background: Some(([10.0, 16.0, 110.0, 46.0], [0, 0, 0, 128])),
+            glyphs: vec![glyph(0x2010, 12.0, 20.0), glyph(0x2011, 28.0, 20.0)],
+            z: -3.0,
+            view: Some(Mtx34::translation(0.0, 4.0, -10.0)),
+        };
+        // At t = 1.0: returns None (fast exact B path).
+        assert!(
+            Blend {
+                from: &capture,
+                t: 1.0
+            }
+            .sis_text(&b_td, 0, false)
+            .is_none()
+        );
+        // At t = 0.0: exact A.
+        let at0 = Blend {
+            from: &capture,
+            t: 0.0,
+        }
+        .sis_text(&b_td, 0, false)
+        .expect("blended");
+        assert_eq!(at0.view, a_td.view);
+        assert_eq!(at0.background, Some([10.0, 20.0, 110.0, 50.0]));
+        assert_eq!(at0.z, -1.0);
+        assert_eq!(
+            lerp_rect(at0.from_rects.unwrap()[0], b_td.glyphs[0].rect, at0.t),
+            a_td.glyphs[0].rect
+        );
+        // At t = 0.5: midway for view, bg, z, and glyphs.
+        let at5 = Blend {
+            from: &capture,
+            t: 0.5,
+        }
+        .sis_text(&b_td, 0, false)
+        .expect("blended");
+        assert!(close(
+            &at5.view.unwrap(),
+            &Mtx34::translation(0.0, 2.0, -10.0),
+            1e-5
+        ));
+        assert_eq!(at5.background, Some([10.0, 18.0, 110.0, 48.0]));
+        assert_eq!(at5.z, -2.0);
+        assert_eq!(
+            lerp_rect(at5.from_rects.unwrap()[0], b_td.glyphs[0].rect, at5.t),
+            [12.0, 22.0, 28.0, 38.0]
+        );
+
+        // Glyph code change -> glyphs snap to B (from_rects = None), 3D view still blends.
+        let mut changed = b_td.clone();
+        changed.glyphs[1].code = 0x2012;
+        let ch5 = Blend {
+            from: &capture,
+            t: 0.5,
+        }
+        .sis_text(&changed, 0, false)
+        .expect("blended");
+        assert!(ch5.from_rects.is_none());
+        assert_eq!(ch5.background, Some([10.0, 16.0, 110.0, 46.0]));
+
+        // Large 2D jump (> TEXT_JUMP) -> glyphs snap to B.
+        let mut jumped = b_td.clone();
+        jumped.glyphs[0].rect = [12.0, 24.0 + TEXT_JUMP + 20.0, 28.0, 40.0 + TEXT_JUMP + 20.0];
+        let jp5 = Blend {
+            from: &capture,
+            t: 0.5,
+        }
+        .sis_text(&jumped, 0, false)
+        .expect("blended");
+        assert!(jp5.from_rects.is_none());
     }
 }
