@@ -17,7 +17,6 @@
 //! made, so nothing changes meanwhile.
 
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -57,12 +56,6 @@ const REGS: [usize; N_REGS] = {
     assert!(n == N_REGS);
     r
 };
-
-/// Registers that hold data beside configuration (reference values, fog's constant, lod bias):
-/// a specialized shader reads those bits from the uniforms. The others it answers whole.
-fn mixed(reg: usize) -> bool {
-    matches!(reg, 0x42 | 0x80..=0x83 | 0xA0..=0xA3 | 0xE8 | 0xF1 | 0xF3)
-}
 
 /// The words a uid has: each of `REGS`' configuration bits, then the draw's mode.
 pub(crate) const UID_WORDS: usize = N_REGS + 1;
@@ -168,64 +161,24 @@ impl Uid {
         (mode && Uid::of(&bp, w[N_REGS]) == uid).then_some(uid)
     }
 
-    /// The specialized shader's source: gx.wgsl with `bp` answering the configuration's bits,
-    /// the stage loop written out, and the mode a constant.
-    pub(crate) fn source(&self, early_z: bool) -> String {
+    /// Whether any regular TEV stage in this uid samples a texture with linear minification
+    /// filtering (so anisotropic filtering changes the shader).
+    pub(crate) fn has_min_linear(&self) -> bool {
         let mut bp = [0; 256];
         for (&v, &r) in self.0.iter().zip(&REGS) {
             bp[r] = v;
         }
-        let m = masks(&bp);
-        let mut f = String::from("fn bp(i: u32) -> u32 {\n    switch i {\n");
-        for &r in &REGS {
-            let (mask, v) = (m[r], bp[r]);
-            if mask == 0 {
-                continue;
-            }
-            if mixed(r) {
-                let _ = writeln!(
-                    f,
-                    "        case {r:#x}u: {{ return (st.bp[{}u][{}u] & {:#x}u) | {v:#x}u; }}",
-                    r >> 2,
-                    r & 3,
-                    !mask
-                );
-            } else {
-                let _ = writeln!(f, "        case {r:#x}u: {{ return {v:#x}u; }}");
-            }
-        }
-        f.push_str("        default: { return st.bp[i >> 2u][i & 3u]; }\n    }\n}\n");
+        crate::tev_gen::has_min_linear(&bp, self.0[N_REGS])
+    }
 
-        let uber = include_str!("gx.wgsl").replace("\r\n", "\n");
-        let bp_fn = "fn bp(i: u32) -> u32 {\n    return st.bp[i >> 2u][i & 3u];\n}\n";
-        let start = "    for (var n = 0u; n < nstages; n++) {\n";
-        let end = "\n    }\n\n    let last = nstages - 1u;";
-        assert_eq!(uber.matches(bp_fn).count(), 1);
-        let (Some(a), Some(b)) = (uber.find(start), uber.find(end)) else {
-            panic!("gx.wgsl's stage loop");
-        };
-        let body = &uber[a + start.len()..b];
-        let nstages = bits(bp[0x00], 10, 4) + 1;
-        let mut stages = String::new();
-        for n in 0..nstages {
-            let _ = write!(stages, "    {{\n        const n = {n}u;\n{body}\n    }}\n");
+    /// The specialized shader's source: WGSL emitted for this configuration's active stages,
+    /// texture maps, sampling modes, indirect stages, alpha test, z texture, fog and epilogue.
+    pub(crate) fn source(&self, early_z: bool, aniso: bool) -> String {
+        let mut bp = [0; 256];
+        for (&v, &r) in self.0.iter().zip(&REGS) {
+            bp[r] = v;
         }
-        let mut s = String::with_capacity(uber.len() + body.len() * nstages as usize);
-        s.push_str(&uber[..a]);
-        s.push_str(&stages);
-        s.push_str(&uber[b + "\n    }\n".len()..]);
-        let s = s
-            .replace(bp_fn, &f)
-            .replace("st.mode.x", &format!("{}u", self.0[N_REGS]));
-        if early_z {
-            assert_eq!(s.matches("\nfn fs_main(").count(), 1);
-            s.replace(
-                "\nfn fs_main(",
-                "\n@early_depth_test(greater_equal)\nfn fs_main(",
-            )
-        } else {
-            s
-        }
+        crate::tev_gen::generate(&bp, self.0[N_REGS], early_z, aniso)
     }
 }
 
@@ -294,17 +247,21 @@ pub(crate) struct Maker {
     /// where the device has `SHADER_EARLY_DEPTH_TEST` (Vulkan), the EFB has one sample a pixel
     /// and `MELEE_EARLY_Z` isn't 0.
     pub uber_early: Option<wgpu::ShaderModule>,
+    /// Serialize the first pipeline build per shader module (DX12): wgpu-hal's DX12 shader cache
+    /// unlocks before calling FXC, so concurrent builds sharing a module (such as uber pipelines
+    /// or multiple keys sharing a uid) would otherwise each run FXC from scratch.
+    pub dedup_shader_compile: bool,
 }
 
 impl Maker {
-    fn module(&self, uid: &Uid, early_z: bool) -> wgpu::ShaderModule {
+    fn module(&self, uid: &Uid, early_z: bool, aniso: bool) -> wgpu::ShaderModule {
         // SAFETY: as gx.wgsl's own module (`Renderer::with_device_efb`): the specialized source
         // has no loops of its own.
         unsafe {
             self.device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {
                     label: Some("gx specialized"),
-                    source: wgpu::ShaderSource::Wgsl(uid.source(early_z).into()),
+                    source: wgpu::ShaderSource::Wgsl(uid.source(early_z, aniso).into()),
                 },
                 self.checks,
             )
@@ -312,12 +269,13 @@ impl Maker {
     }
 }
 
-/// A pipeline to make: a specialized one (`id` its uid's), or the uber shader's (`id` is
-/// `UBER`, `uid` unread).
+/// A pipeline to make: a specialized one (`id` its `(uid, aniso)`'s), or the uber shader's (`id`
+/// is `UBER`, `uid`/`aniso` unread).
 struct Job {
     key: PipelineKey,
     id: u32,
     uid: Uid,
+    aniso: bool,
 }
 
 struct Made {
@@ -485,24 +443,31 @@ impl Drop for Workers {
 #[derive(Clone, Default)]
 pub struct SharedSpecialized(Arc<Mutex<SharedPipelines>>);
 
-/// The shared pipelines: the specialized ones by what each is made for, its TEV configuration and
-/// its samples a pixel; the uber shader's by what each is made for and its samples.
+/// The shared pipelines: the specialized ones by what each is made for, its TEV configuration,
+/// its samples a pixel and whether anisotropic filtering is enabled; the uber shader's by what
+/// each is made for and its samples.
 #[derive(Default)]
 struct SharedPipelines {
-    specialized: FxHashMap<(PipelineKey, Uid, u32), wgpu::RenderPipeline>,
+    specialized: FxHashMap<(PipelineKey, Uid, u32, bool), wgpu::RenderPipeline>,
     uber: FxHashMap<(PipelineKey, u32), wgpu::RenderPipeline>,
 }
 
 impl SharedSpecialized {
-    fn get(&self, key: PipelineKey, uid: Uid, samples: u32) -> Option<wgpu::RenderPipeline> {
+    fn get(
+        &self,
+        key: PipelineKey,
+        uid: Uid,
+        samples: u32,
+        aniso: bool,
+    ) -> Option<wgpu::RenderPipeline> {
         let s = self.0.lock().unwrap();
-        s.specialized.get(&(key, uid, samples)).cloned()
+        s.specialized.get(&(key, uid, samples, aniso)).cloned()
     }
 
-    fn put(&self, key: PipelineKey, uid: Uid, samples: u32, p: &wgpu::RenderPipeline) {
+    fn put(&self, key: PipelineKey, uid: Uid, samples: u32, aniso: bool, p: &wgpu::RenderPipeline) {
         let mut s = self.0.lock().unwrap();
         s.specialized
-            .entry((key, uid, samples))
+            .entry((key, uid, samples, aniso))
             .or_insert_with(|| p.clone());
     }
 
@@ -525,54 +490,95 @@ impl SharedSpecialized {
     }
 }
 
-/// Modules made so far, by uid and early z, shared by the threads.
-type Modules = Arc<Mutex<FxHashMap<(Uid, bool), wgpu::ShaderModule>>>;
+/// Key identifying a compiled shader module (`None` = uber, `Some(uid)` = specialized), its
+/// early-z flag and anisotropy flag.
+type ModuleKey = (Option<Uid>, bool, bool);
+
+/// A shader module shared across threads, with a per-module gate so DX12 primes wgpu-hal's
+/// in-memory shader cache once rather than running FXC concurrently on identical HLSL.
+struct SharedModule {
+    module: wgpu::ShaderModule,
+    primed: Mutex<bool>,
+}
+
+/// Modules made so far, shared by the threads.
+type Modules = Arc<Mutex<FxHashMap<ModuleKey, Arc<SharedModule>>>>;
 
 fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
     let start = Instant::now();
-    if job.id == UBER {
-        let module = match &maker.uber_early {
-            Some(m) if job.key.early_z => m,
-            _ => &maker.uber,
+    let (mkey, entry) = if job.id == UBER {
+        let early = maker.uber_early.is_some() && job.key.early_z;
+        let mkey = (None, early, false);
+        let entry = {
+            let mut map = modules.lock().unwrap();
+            map.entry(mkey)
+                .or_insert_with(|| {
+                    let module = match &maker.uber_early {
+                        Some(m) if early => m.clone(),
+                        _ => maker.uber.clone(),
+                    };
+                    Arc::new(SharedModule {
+                        module,
+                        primed: Mutex::new(false),
+                    })
+                })
+                .clone()
         };
-        let pipeline = crate::make_pipeline(
+        (mkey, entry)
+    } else {
+        let mkey = (Some(job.uid), job.key.early_z, job.aniso);
+        let entry = {
+            let found = modules.lock().unwrap().get(&mkey).cloned();
+            found.unwrap_or_else(|| {
+                let m = Arc::new(SharedModule {
+                    module: maker.module(&job.uid, job.key.early_z, job.aniso),
+                    primed: Mutex::new(false),
+                });
+                modules
+                    .lock()
+                    .unwrap()
+                    .entry(mkey)
+                    .or_insert_with(|| m.clone())
+                    .clone()
+            })
+        };
+        (mkey, entry)
+    };
+    let _ = mkey;
+    let pipeline = if maker.dedup_shader_compile {
+        let mut primed = entry.primed.lock().unwrap();
+        if !*primed {
+            let p = crate::make_pipeline(
+                &maker.device,
+                &maker.layout,
+                maker.cache.as_ref(),
+                maker.samples,
+                job.key,
+                &entry.module,
+            );
+            *primed = true;
+            p
+        } else {
+            drop(primed);
+            crate::make_pipeline(
+                &maker.device,
+                &maker.layout,
+                maker.cache.as_ref(),
+                maker.samples,
+                job.key,
+                &entry.module,
+            )
+        }
+    } else {
+        crate::make_pipeline(
             &maker.device,
             &maker.layout,
             maker.cache.as_ref(),
             maker.samples,
             job.key,
-            module,
-        );
-        return Made {
-            key: job.key,
-            id: UBER,
-            pipeline,
-            time: start.elapsed(),
-        };
-    }
-    let module = {
-        let found = modules
-            .lock()
-            .unwrap()
-            .get(&(job.uid, job.key.early_z))
-            .cloned();
-        found.unwrap_or_else(|| {
-            let m = maker.module(&job.uid, job.key.early_z);
-            modules
-                .lock()
-                .unwrap()
-                .insert((job.uid, job.key.early_z), m.clone());
-            m
-        })
+            &entry.module,
+        )
     };
-    let pipeline = crate::make_pipeline(
-        &maker.device,
-        &maker.layout,
-        maker.cache.as_ref(),
-        maker.samples,
-        job.key,
-        &module,
-    );
     Made {
         key: job.key,
         id: job.id,
@@ -581,12 +587,12 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
     }
 }
 
-/// The specialized pipelines: by uid, interned, and by what each pipeline is made for.
+/// The specialized pipelines: by `(uid, aniso)`, interned, and by what each pipeline is made for.
 pub(crate) struct Specializer {
     pub mode: TevMode,
     pub maker: Maker,
-    ids: FxHashMap<Uid, u32>,
-    uids: Vec<Uid>,
+    ids: FxHashMap<(Uid, bool), u32>,
+    uids: Vec<(Uid, bool)>,
     /// Each pipeline asked for, once made.
     pipelines: FxHashMap<(PipelineKey, u32), Option<wgpu::RenderPipeline>>,
     /// The pipelines in the order they were first asked for: a saved list keeps it, so the
@@ -810,9 +816,9 @@ impl Specializer {
         })
     }
 
-    fn intern(&mut self, uid: Uid) -> u32 {
-        *self.ids.entry(uid).or_insert_with(|| {
-            self.uids.push(uid);
+    fn intern(&mut self, uid: Uid, aniso: bool) -> u32 {
+        *self.ids.entry((uid, aniso)).or_insert_with(|| {
+            self.uids.push((uid, aniso));
             self.uids.len() as u32 - 1
         })
     }
@@ -842,12 +848,8 @@ impl Specializer {
         self.stats.compile += made.time;
         self.stats.longest = self.stats.longest.max(made.time);
         if let Some(s) = &self.shared {
-            s.put(
-                made.key,
-                self.uids[made.id as usize],
-                self.maker.samples,
-                &made.pipeline,
-            );
+            let (uid, aniso) = self.uids[made.id as usize];
+            s.put(made.key, uid, self.maker.samples, aniso, &made.pipeline);
         }
         self.pipelines
             .insert((made.key, made.id), Some(made.pipeline));
@@ -855,21 +857,22 @@ impl Specializer {
 
     /// The draw's specialized shader's id, its pipeline asked for if it hasn't been: made now
     /// with `Sync`, else on the threads, first among those waiting when `needed`.
-    pub(crate) fn request(&mut self, key: PipelineKey, uid: Uid, needed: bool) -> u32 {
-        self.ask(key, uid, if needed { Ask::Draw } else { Ask::Saved })
+    pub(crate) fn request(&mut self, key: PipelineKey, uid: Uid, aniso: bool, needed: bool) -> u32 {
+        self.ask(key, uid, aniso, if needed { Ask::Draw } else { Ask::Saved })
     }
 
     /// [`Specializer::request`] for a pipeline of the shipped list: made on the threads after
     /// the saved list's, and kept out of the saved list until a draw asks for it.
-    pub(crate) fn request_shipped(&mut self, key: PipelineKey, uid: Uid) {
-        self.ask(key, uid, Ask::Shipped);
+    pub(crate) fn request_shipped(&mut self, key: PipelineKey, uid: Uid, aniso: bool) {
+        self.ask(key, uid, aniso, Ask::Shipped);
     }
 
-    fn ask(&mut self, key: PipelineKey, uid: Uid, ask: Ask) -> u32 {
+    fn ask(&mut self, key: PipelineKey, uid: Uid, aniso: bool, ask: Ask) -> u32 {
         if !self.mode.specializes() {
             return UBER;
         }
-        let id = self.intern(uid);
+        let aniso = aniso && uid.has_min_linear();
+        let id = self.intern(uid, aniso);
         if self.pipelines.contains_key(&(key, id)) {
             if ask != Ask::Shipped && !self.unlisted.is_empty() && self.unlisted.remove(&(key, id))
             {
@@ -885,14 +888,19 @@ impl Specializer {
         if let Some(p) = self
             .shared
             .as_ref()
-            .and_then(|s| s.get(key, uid, self.maker.samples))
+            .and_then(|s| s.get(key, uid, self.maker.samples, aniso))
         {
             self.stats.shared += 1;
             self.pipelines.insert((key, id), Some(p));
             return id;
         }
         self.pipelines.insert((key, id), None);
-        let job = Job { key, id, uid };
+        let job = Job {
+            key,
+            id,
+            uid,
+            aniso,
+        };
         if self.mode == TevMode::Sync {
             let made = make(&self.maker, &self.modules, &job);
             self.note(made);
@@ -976,6 +984,7 @@ impl Specializer {
             key,
             id: UBER,
             uid: Uid([0; UID_WORDS]),
+            aniso: false,
         };
         let w = self.workers();
         let mut jobs = w.queue.jobs.lock().unwrap();
@@ -1008,6 +1017,7 @@ impl Specializer {
             key,
             id: UBER,
             uid: Uid([0; UID_WORDS]),
+            aniso: false,
         };
         let made = make(&self.maker, &self.modules, &job);
         self.note(made);
@@ -1047,7 +1057,8 @@ impl Specializer {
         let taken: Vec<_> = want
             .iter()
             .filter_map(|&(key, id)| {
-                let p = s.get(key, self.uids[id as usize], samples)?;
+                let (uid, aniso) = self.uids[id as usize];
+                let p = s.get(key, uid, samples, aniso)?;
                 Some(((key, id), p))
             })
             .collect();
@@ -1164,10 +1175,12 @@ impl Specializer {
                         if !matches!(self.pipelines.get(&(key, id)), Some(None)) {
                             continue;
                         }
+                        let (uid, aniso) = self.uids[id as usize];
                         let job = Job {
                             key,
                             id,
-                            uid: self.uids[id as usize],
+                            uid,
+                            aniso,
                         };
                         let m = make(&self.maker, &self.modules, &job);
                         self.note(m);
@@ -1337,12 +1350,17 @@ impl Specializer {
     /// Every pipeline asked for, in the order first asked for: what it's made for
     /// (`PipelineKey::pack`), then its uid.
     pub(crate) fn keys(&self) -> Vec<Vec<u32>> {
+        let mut seen = rustc_hash::FxHashSet::default();
         self.order
             .iter()
-            .map(|(k, id)| {
+            .filter_map(|&(k, id)| {
+                let uid = self.uids[id as usize].0;
+                if !seen.insert((k, uid)) {
+                    return None;
+                }
                 let mut v = k.pack().to_vec();
-                v.extend_from_slice(&self.uids[*id as usize].0);
-                v
+                v.extend_from_slice(&uid.0);
+                Some(v)
             })
             .collect()
     }
@@ -1374,6 +1392,7 @@ mod tests {
             },
             id,
             uid: Uid([0; UID_WORDS]),
+            aniso: false,
         }
     }
 
