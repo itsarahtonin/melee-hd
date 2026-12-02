@@ -1903,8 +1903,9 @@ fn emergency_saver_saves_in_progress_live_match_replay() {
         assert_eq!(live_ticks, 60, "did not reach 60 ticks of a live match");
         // No replay on disk yet: the match is still running.
         assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
-        // Watchdog triggers while `s` is still live (main thread wedged).
-        crate::present::saver().save_all();
+        // Watchdog triggers while `s` is still live (main thread wedged), using a session-local
+        // saver so parallel tests never save each other's in-progress matches.
+        s.emergency_saver().save_all();
         let saved: Vec<_> = std::fs::read_dir(&dir)
             .expect("the replays folder")
             .map(|e| e.expect("an entry").path())

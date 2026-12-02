@@ -1048,6 +1048,20 @@ impl Session {
         self.run.recycle(f);
     }
 
+    /// A local [`present::EmergencySaver`] wired only to this session's recording and in-progress
+    /// replay, so parallel tests never flush or save another test's session.
+    #[cfg(test)]
+    fn emergency_saver(&self) -> present::EmergencySaver {
+        let saver = present::EmergencySaver::default();
+        if let Some(p) = &self.console {
+            if let Some(f) = p.rec.as_ref().and_then(session_rec::Writer::flusher) {
+                saver.register_session(f);
+            }
+            saver.register_replay(p.live_replay.saver());
+        }
+        saver
+    }
+
     /// The console from power-on, on `args`' disc: the card from the saves folder (none with
     /// `saves` none: a blank card's), the session recorded into `rec` when given, the reads
     /// played from `feed` when given.
@@ -6281,7 +6295,12 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         present::saver().save_all();
     }
     {
-        let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+        // Only guard teardown as `GpuDrop` when the device is already lost; on a normal quit,
+        // `drop_renderer` and `ahead` legitimately wait for in-flight shader/pipeline compiles to
+        // finish, while any wedged worker GPU call is still caught by its own guard.
+        let _teardown = app
+            .gpu_lost
+            .then(|| melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop));
         // A restore still running stops, its part deleted; so does drawing a match's first frames
         // ahead.
         app.restoring = None;
