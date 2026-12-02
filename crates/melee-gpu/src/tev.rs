@@ -17,7 +17,6 @@
 //! made, so nothing changes meanwhile.
 
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -57,12 +56,6 @@ const REGS: [usize; N_REGS] = {
     assert!(n == N_REGS);
     r
 };
-
-/// Registers that hold data beside configuration (reference values, fog's constant, lod bias):
-/// a specialized shader reads those bits from the uniforms. The others it answers whole.
-fn mixed(reg: usize) -> bool {
-    matches!(reg, 0x42 | 0x80..=0x83 | 0xA0..=0xA3 | 0xE8 | 0xF1 | 0xF3)
-}
 
 /// The words a uid has: each of `REGS`' configuration bits, then the draw's mode.
 pub(crate) const UID_WORDS: usize = N_REGS + 1;
@@ -168,91 +161,26 @@ impl Uid {
         (mode && Uid::of(&bp, w[N_REGS]) == uid).then_some(uid)
     }
 
-    /// The specialized shader's source: gx.wgsl with `bp` answering the configuration's bits,
-    /// the stage loop written out, and the mode a constant.
-    pub(crate) fn source(&self, early_z: bool) -> String {
+    /// Whether any regular TEV stage in this uid samples a texture with linear minification
+    /// filtering (so anisotropic filtering changes the shader).
+    pub(crate) fn has_min_linear(&self) -> bool {
         let mut bp = [0; 256];
         for (&v, &r) in self.0.iter().zip(&REGS) {
             bp[r] = v;
         }
-        let m = masks(&bp);
-        let mut f = String::from("fn bp(i: u32) -> u32 {\n    switch i {\n");
-        for &r in &REGS {
-            let (mask, v) = (m[r], bp[r]);
-            if mask == 0 {
-                continue;
-            }
-            if mixed(r) {
-                let _ = writeln!(
-                    f,
-                    "        case {r:#x}u: {{ return (st.bp[{}u][{}u] & {:#x}u) | {v:#x}u; }}",
-                    r >> 2,
-                    r & 3,
-                    !mask
-                );
-            } else {
-                let _ = writeln!(f, "        case {r:#x}u: {{ return {v:#x}u; }}");
-            }
-        }
-        f.push_str("        default: { return st.bp[i >> 2u][i & 3u]; }\n    }\n}\n");
-
-        let uber = fragment_base();
-        let bp_fn = "fn bp(i: u32) -> u32 {\n    return st.bp[i >> 2u][i & 3u];\n}\n";
-        let start = "    for (var n = 0u; n < nstages; n++) {\n";
-        let end = "\n    }\n\n    let last = nstages - 1u;";
-        assert_eq!(uber.matches(bp_fn).count(), 1);
-        let (Some(a), Some(b)) = (uber.find(start), uber.find(end)) else {
-            panic!("gx.wgsl's stage loop");
-        };
-        let body = &uber[a + start.len()..b];
-        let nstages = bits(bp[0x00], 10, 4) + 1;
-        let mut stages = String::new();
-        for n in 0..nstages {
-            let _ = write!(stages, "    {{\n        const n = {n}u;\n{body}\n    }}\n");
-        }
-        let mut s = String::with_capacity(uber.len() + body.len() * nstages as usize);
-        s.push_str(&uber[..a]);
-        s.push_str(&stages);
-        s.push_str(&uber[b + "\n    }\n".len()..]);
-        let s = s
-            .replace(bp_fn, &f)
-            .replace("st.mode.x", &format!("{}u", self.0[N_REGS]));
-        if early_z {
-            assert_eq!(s.matches("\nfn fs_main(").count(), 1);
-            s.replace(
-                "\nfn fs_main(",
-                "\n@early_depth_test(greater_equal)\nfn fs_main(",
-            )
-        } else {
-            s
-        }
+        crate::tev_gen::has_min_linear(&bp, self.0[N_REGS])
     }
-}
 
-/// gx.wgsl with its vertex-only items (`vdata`, `vs_main`, `vs_mesh`) stripped, normalized to
-/// LF once: specialized pipelines take their vertex stage from the shared uber module and compile
-/// only `fs_main`.
-fn fragment_base() -> &'static str {
-    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    BASE.get_or_init(|| {
-        let uber = include_str!("gx.wgsl").replace("\r\n", "\n");
-        let vdata = uber
-            .find("// The draws' vertices,")
-            .expect("gx.wgsl's vdata");
-        let varyings = uber
-            .find("struct Varyings {\n")
-            .expect("gx.wgsl's Varyings");
-        let vs = uber
-            .find("@vertex\nfn vs_main(")
-            .expect("gx.wgsl's vs_main");
-        let out = uber.find("struct Out {\n").expect("gx.wgsl's Out");
-        assert!(vdata < varyings && varyings < vs && vs < out);
-        let mut s = String::with_capacity(uber.len());
-        s.push_str(&uber[..vdata]);
-        s.push_str(&uber[varyings..vs]);
-        s.push_str(&uber[out..]);
-        s
-    })
+    /// The specialized shader's source: minimal fragment-only WGSL emitted for this
+    /// configuration's active stages, texture maps, sampling modes, indirect stages, alpha test,
+    /// z texture, fog and epilogue.
+    pub(crate) fn source(&self, early_z: bool, aniso: bool) -> String {
+        let mut bp = [0; 256];
+        for (&v, &r) in self.0.iter().zip(&REGS) {
+            bp[r] = v;
+        }
+        crate::tev_gen::generate(&bp, self.0[N_REGS], early_z, aniso)
+    }
 }
 
 /// Compiles a specialized fragment shader's WGSL (`fs_main` only) to SPIR-V so Vulkan's
@@ -395,11 +323,15 @@ pub(crate) struct Maker {
     /// where the device has `SHADER_EARLY_DEPTH_TEST` (Vulkan), the EFB has one sample a pixel
     /// and `MELEE_EARLY_Z` isn't 0.
     pub uber_early: Option<wgpu::ShaderModule>,
+    /// Serialize the first pipeline build per shader module (DX12): wgpu-hal's DX12 shader cache
+    /// unlocks before calling FXC, so concurrent builds sharing a module (such as uber pipelines
+    /// or multiple keys sharing a uid) would otherwise each run FXC from scratch.
+    pub dedup_shader_compile: bool,
 }
 
 impl Maker {
-    fn module(&self, uid: &Uid, early_z: bool) -> wgpu::ShaderModule {
-        let source = uid.source(early_z);
+    fn module(&self, uid: &Uid, early_z: bool, aniso: bool) -> wgpu::ShaderModule {
+        let source = uid.source(early_z, aniso);
         if self.passthrough
             && let Ok(spv) = compile_fragment_spirv(&source, self.checks)
         {
@@ -435,12 +367,13 @@ impl Maker {
     }
 }
 
-/// A pipeline to make: a specialized one (`id` its uid's), or the uber shader's (`id` is
-/// `UBER`, `uid` unread).
+/// A pipeline to make: a specialized one (`id` its `(uid, aniso)`'s), or the uber shader's (`id`
+/// is `UBER`, `uid`/`aniso` unread).
 struct Job {
     key: PipelineKey,
     id: u32,
     uid: Uid,
+    aniso: bool,
 }
 
 struct Made {
@@ -475,6 +408,9 @@ struct Jobs {
     /// The lists' jobs wait ([`ListsHeld`]): the renderer's own setup pipelines are being made,
     /// which the driver makes slowly beside them.
     held: usize,
+    /// The lists' specialized pipelines taken while they're held all the same, first first
+    /// ([`ListsHeld::after`]): a power-on's first frames', made during its boot.
+    through: usize,
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
@@ -528,7 +464,12 @@ impl Jobs {
             return Some(j);
         }
         if self.held > 0 {
-            return None;
+            if self.through == 0 {
+                return None;
+            }
+            let j = self.warming.pop_front()?;
+            self.through -= 1;
+            return Some(j);
         }
         self.warming.pop_front()
     }
@@ -538,7 +479,8 @@ impl Jobs {
         self.active == 0
             && self.needed.is_empty()
             && self.uber.is_empty()
-            && (self.held > 0 || (self.warming.is_empty() && self.later.is_empty()))
+            && ((self.held > 0 && (self.through == 0 || self.warming.is_empty()))
+                || (self.warming.is_empty() && self.later.is_empty()))
     }
 }
 
@@ -577,6 +519,20 @@ pub struct ListsHeld(Arc<Queue>);
 impl ListsHeld {
     fn new(queue: Arc<Queue>) -> ListsHeld {
         queue.jobs.lock().unwrap().held += 1;
+        ListsHeld(queue)
+    }
+
+    /// A hold that lets the lists' first `n` specialized pipelines through, whatever holds them
+    /// meanwhile (the transforms' too).
+    fn after(queue: Arc<Queue>, n: usize) -> ListsHeld {
+        {
+            let mut jobs = queue.jobs.lock().unwrap();
+            jobs.through = jobs.through.max(n);
+            jobs.held += 1;
+        }
+        if n > 0 {
+            queue.cond.notify_all();
+        }
         ListsHeld(queue)
     }
 }
@@ -619,24 +575,31 @@ impl Drop for Workers {
 #[derive(Clone, Default)]
 pub struct SharedSpecialized(Arc<Mutex<SharedPipelines>>);
 
-/// The shared pipelines: the specialized ones by what each is made for, its TEV configuration and
-/// its samples a pixel; the uber shader's by what each is made for and its samples.
+/// The shared pipelines: the specialized ones by what each is made for, its TEV configuration,
+/// its samples a pixel and whether anisotropic filtering is enabled; the uber shader's by what
+/// each is made for and its samples.
 #[derive(Default)]
 struct SharedPipelines {
-    specialized: FxHashMap<(PipelineKey, Uid, u32), wgpu::RenderPipeline>,
+    specialized: FxHashMap<(PipelineKey, Uid, u32, bool), wgpu::RenderPipeline>,
     uber: FxHashMap<(PipelineKey, u32), wgpu::RenderPipeline>,
 }
 
 impl SharedSpecialized {
-    fn get(&self, key: PipelineKey, uid: Uid, samples: u32) -> Option<wgpu::RenderPipeline> {
+    fn get(
+        &self,
+        key: PipelineKey,
+        uid: Uid,
+        samples: u32,
+        aniso: bool,
+    ) -> Option<wgpu::RenderPipeline> {
         let s = self.0.lock().unwrap();
-        s.specialized.get(&(key, uid, samples)).cloned()
+        s.specialized.get(&(key, uid, samples, aniso)).cloned()
     }
 
-    fn put(&self, key: PipelineKey, uid: Uid, samples: u32, p: &wgpu::RenderPipeline) {
+    fn put(&self, key: PipelineKey, uid: Uid, samples: u32, aniso: bool, p: &wgpu::RenderPipeline) {
         let mut s = self.0.lock().unwrap();
         s.specialized
-            .entry((key, uid, samples))
+            .entry((key, uid, samples, aniso))
             .or_insert_with(|| p.clone());
     }
 
@@ -659,21 +622,35 @@ impl SharedSpecialized {
     }
 }
 
-/// Shader modules cached only while other queued jobs still need the same `(Uid, early_z)`.
-/// Once the last pending job for a key takes its module, the entry is evicted so idle renderers
-/// retain zero cached modules.
+/// Key identifying a compiled specialized shader module: `(uid, early_z, aniso)`.
+type ModuleKey = (Uid, bool, bool);
+
+/// A shader module shared across threads while queued jobs still need it, with a per-module gate
+/// so DX12 primes wgpu-hal's in-memory shader cache once rather than running FXC concurrently on
+/// identical HLSL.
+struct SharedModule {
+    module: wgpu::ShaderModule,
+    primed: Mutex<bool>,
+}
+
+/// Specialized shader modules cached only while other queued jobs still need the same
+/// `(Uid, early_z, aniso)`. Once the last pending job for a key takes its module, the entry is
+/// evicted so idle renderers retain zero cached modules.
 #[derive(Default)]
 struct ModuleCache {
-    cached: FxHashMap<(Uid, bool), wgpu::ShaderModule>,
-    uses: FxHashMap<(Uid, bool), usize>,
+    cached: FxHashMap<ModuleKey, Arc<SharedModule>>,
+    uses: FxHashMap<ModuleKey, usize>,
+    /// Per-uber-variant DX12 compile-dedup gates (`[standard, early_z]`), kept out of `cached` so
+    /// idle renderers retain zero cached modules.
+    uber_primed: [Arc<Mutex<bool>>; 2],
 }
 
 impl ModuleCache {
-    fn note_queued(&mut self, key: (Uid, bool)) {
+    fn note_queued(&mut self, key: ModuleKey) {
         *self.uses.entry(key).or_insert(0) += 1;
     }
 
-    fn cancel_queued(&mut self, key: (Uid, bool)) {
+    fn cancel_queued(&mut self, key: ModuleKey) {
         if let Some(n) = self.uses.get_mut(&key) {
             *n = n.saturating_sub(1);
             if *n == 0 {
@@ -686,21 +663,24 @@ impl ModuleCache {
     /// Takes a cached module if present, else returns `None` (caller builds it and passes it to
     /// [`ModuleCache::finish`]). Decrements the pending use count and evicts once no more queued
     /// jobs need `key`.
-    fn take_cached(&mut self, key: (Uid, bool)) -> Option<wgpu::ShaderModule> {
+    fn take_cached(&mut self, key: ModuleKey) -> Option<Arc<SharedModule>> {
         let m = self.cached.get(&key)?.clone();
         self.consume_use(key);
         Some(m)
     }
 
-    /// Records a freshly built module `m` for `key` only if another queued job still needs `key`.
-    fn finish(&mut self, key: (Uid, bool), m: &wgpu::ShaderModule) {
+    /// Records a freshly built module `m` for `key` only if another queued job still needs `key`,
+    /// returning the shared entry so concurrent builders on DX12 serialize on the same gate.
+    fn finish(&mut self, key: ModuleKey, m: Arc<SharedModule>) -> Arc<SharedModule> {
         if self.consume_use(key) {
-            self.cached.entry(key).or_insert_with(|| m.clone());
+            self.cached.entry(key).or_insert(m).clone()
+        } else {
+            m
         }
     }
 
     /// Decrements `key`'s pending use count; returns whether more queued jobs still need `key`.
-    fn consume_use(&mut self, key: (Uid, bool)) -> bool {
+    fn consume_use(&mut self, key: ModuleKey) -> bool {
         let left = match self.uses.get_mut(&key) {
             Some(n) => {
                 *n = n.saturating_sub(1);
@@ -726,47 +706,76 @@ impl ModuleCache {
 /// Modules shared across the shader threads while queued jobs still need them.
 type Modules = Arc<Mutex<ModuleCache>>;
 
-fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
-    let start = Instant::now();
-    if job.id == UBER {
-        let fragment = match &maker.uber_early {
-            Some(m) if job.key.early_z => m,
-            _ => &maker.uber,
-        };
-        let pipeline = crate::make_pipeline(
-            &maker.device,
-            &maker.layout,
-            maker.cache.as_ref(),
-            maker.samples,
-            job.key,
-            &maker.uber,
-            fragment,
-        );
-        return Made {
-            key: job.key,
-            id: UBER,
-            pipeline,
-            time: start.elapsed(),
-        };
+fn make_pipeline_dedup(
+    maker: &Maker,
+    key: PipelineKey,
+    fragment: &wgpu::ShaderModule,
+    primed: &Mutex<bool>,
+) -> wgpu::RenderPipeline {
+    if maker.dedup_shader_compile {
+        let mut done = primed.lock().unwrap();
+        if !*done {
+            let p = crate::make_pipeline(
+                &maker.device,
+                &maker.layout,
+                maker.cache.as_ref(),
+                maker.samples,
+                key,
+                &maker.uber,
+                fragment,
+            );
+            *done = true;
+            return p;
+        }
+        drop(done);
     }
-    let mkey = (job.uid, job.key.early_z);
-    let module = {
-        let found = modules.lock().unwrap().take_cached(mkey);
-        found.unwrap_or_else(|| {
-            let m = maker.module(&job.uid, job.key.early_z);
-            modules.lock().unwrap().finish(mkey, &m);
-            m
-        })
-    };
-    let pipeline = crate::make_pipeline(
+    crate::make_pipeline(
         &maker.device,
         &maker.layout,
         maker.cache.as_ref(),
         maker.samples,
-        job.key,
+        key,
         &maker.uber,
-        &module,
-    );
+        fragment,
+    )
+}
+
+fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
+    let start = Instant::now();
+    let pipeline = if job.id == UBER {
+        let early = maker.uber_early.is_some() && job.key.early_z;
+        let fragment = match &maker.uber_early {
+            Some(m) if early => m,
+            _ => &maker.uber,
+        };
+        if maker.dedup_shader_compile {
+            let primed = modules.lock().unwrap().uber_primed[usize::from(early)].clone();
+            make_pipeline_dedup(maker, job.key, fragment, &primed)
+        } else {
+            crate::make_pipeline(
+                &maker.device,
+                &maker.layout,
+                maker.cache.as_ref(),
+                maker.samples,
+                job.key,
+                &maker.uber,
+                fragment,
+            )
+        }
+    } else {
+        let mkey = (job.uid, job.key.early_z, job.aniso);
+        let entry = {
+            let found = modules.lock().unwrap().take_cached(mkey);
+            found.unwrap_or_else(|| {
+                let m = Arc::new(SharedModule {
+                    module: maker.module(&job.uid, job.key.early_z, job.aniso),
+                    primed: Mutex::new(false),
+                });
+                modules.lock().unwrap().finish(mkey, m)
+            })
+        };
+        make_pipeline_dedup(maker, job.key, &entry.module, &entry.primed)
+    };
     Made {
         key: job.key,
         id: job.id,
@@ -775,12 +784,12 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
     }
 }
 
-/// The specialized pipelines: by uid, interned, and by what each pipeline is made for.
+/// The specialized pipelines: by `(uid, aniso)`, interned, and by what each pipeline is made for.
 pub(crate) struct Specializer {
     pub mode: TevMode,
     pub maker: Maker,
-    ids: FxHashMap<Uid, u32>,
-    uids: Vec<Uid>,
+    ids: FxHashMap<(Uid, bool), u32>,
+    uids: Vec<(Uid, bool)>,
     /// Each pipeline asked for, once made.
     pipelines: FxHashMap<(PipelineKey, u32), Option<wgpu::RenderPipeline>>,
     /// The pipelines in the order they were first asked for: a saved list keeps it, so the
@@ -874,9 +883,14 @@ impl std::fmt::Display for TevStats {
     }
 }
 
+/// Whether `MELEE_TEV_STATS` asks for pipeline and startup timing logs.
+pub(crate) fn stats_wanted() -> bool {
+    std::env::var_os("MELEE_TEV_STATS").is_some()
+}
+
 impl Drop for Specializer {
     fn drop(&mut self) {
-        if std::env::var_os("MELEE_TEV_STATS").is_some() {
+        if stats_wanted() {
             eprintln!("specialized shaders: {}", self.stats());
         }
         // Stop shader threads before dropping pipelines/modules and returning freed pages.
@@ -1022,9 +1036,9 @@ impl Specializer {
         })
     }
 
-    fn intern(&mut self, uid: Uid) -> u32 {
-        *self.ids.entry(uid).or_insert_with(|| {
-            self.uids.push(uid);
+    fn intern(&mut self, uid: Uid, aniso: bool) -> u32 {
+        *self.ids.entry((uid, aniso)).or_insert_with(|| {
+            self.uids.push((uid, aniso));
             self.uids.len() as u32 - 1
         })
     }
@@ -1054,12 +1068,8 @@ impl Specializer {
         self.stats.compile += made.time;
         self.stats.longest = self.stats.longest.max(made.time);
         if let Some(s) = &self.shared {
-            s.put(
-                made.key,
-                self.uids[made.id as usize],
-                self.maker.samples,
-                &made.pipeline,
-            );
+            let (uid, aniso) = self.uids[made.id as usize];
+            s.put(made.key, uid, self.maker.samples, aniso, &made.pipeline);
         }
         self.pipelines
             .insert((made.key, made.id), Some(made.pipeline));
@@ -1067,21 +1077,22 @@ impl Specializer {
 
     /// The draw's specialized shader's id, its pipeline asked for if it hasn't been: made now
     /// with `Sync`, else on the threads, first among those waiting when `needed`.
-    pub(crate) fn request(&mut self, key: PipelineKey, uid: Uid, needed: bool) -> u32 {
-        self.ask(key, uid, if needed { Ask::Draw } else { Ask::Saved })
+    pub(crate) fn request(&mut self, key: PipelineKey, uid: Uid, aniso: bool, needed: bool) -> u32 {
+        self.ask(key, uid, aniso, if needed { Ask::Draw } else { Ask::Saved })
     }
 
     /// [`Specializer::request`] for a pipeline of the shipped list: made on the threads after
     /// the saved list's, and kept out of the saved list until a draw asks for it.
-    pub(crate) fn request_shipped(&mut self, key: PipelineKey, uid: Uid) {
-        self.ask(key, uid, Ask::Shipped);
+    pub(crate) fn request_shipped(&mut self, key: PipelineKey, uid: Uid, aniso: bool) {
+        self.ask(key, uid, aniso, Ask::Shipped);
     }
 
-    fn ask(&mut self, key: PipelineKey, uid: Uid, ask: Ask) -> u32 {
+    fn ask(&mut self, key: PipelineKey, uid: Uid, aniso: bool, ask: Ask) -> u32 {
         if !self.mode.specializes() {
             return UBER;
         }
-        let id = self.intern(uid);
+        let aniso = aniso && uid.has_min_linear();
+        let id = self.intern(uid, aniso);
         if self.pipelines.contains_key(&(key, id)) {
             if ask != Ask::Shipped && !self.unlisted.is_empty() && self.unlisted.remove(&(key, id))
             {
@@ -1097,20 +1108,28 @@ impl Specializer {
         if let Some(p) = self
             .shared
             .as_ref()
-            .and_then(|s| s.get(key, uid, self.maker.samples))
+            .and_then(|s| s.get(key, uid, self.maker.samples, aniso))
         {
             self.stats.shared += 1;
             self.pipelines.insert((key, id), Some(p));
             return id;
         }
         self.pipelines.insert((key, id), None);
-        let job = Job { key, id, uid };
+        let job = Job {
+            key,
+            id,
+            uid,
+            aniso,
+        };
         if self.mode == TevMode::Sync {
             let made = make(&self.maker, &self.modules, &job);
             self.note(made);
             return id;
         }
-        self.modules.lock().unwrap().note_queued((uid, key.early_z));
+        self.modules
+            .lock()
+            .unwrap()
+            .note_queued((uid, key.early_z, aniso));
         let w = self.workers();
         let mut jobs = w.queue.jobs.lock().unwrap();
         match ask {
@@ -1189,6 +1208,7 @@ impl Specializer {
             key,
             id: UBER,
             uid: Uid([0; UID_WORDS]),
+            aniso: false,
         };
         let w = self.workers();
         let mut jobs = w.queue.jobs.lock().unwrap();
@@ -1221,6 +1241,7 @@ impl Specializer {
             key,
             id: UBER,
             uid: Uid([0; UID_WORDS]),
+            aniso: false,
         };
         let made = make(&self.maker, &self.modules, &job);
         self.note(made);
@@ -1260,7 +1281,8 @@ impl Specializer {
         let taken: Vec<_> = want
             .iter()
             .filter_map(|&(key, id)| {
-                let p = s.get(key, self.uids[id as usize], samples)?;
+                let (uid, aniso) = self.uids[id as usize];
+                let p = s.get(key, uid, samples, aniso)?;
                 Some(((key, id), p))
             })
             .collect();
@@ -1302,7 +1324,7 @@ impl Specializer {
                 for list in [&mut jobs.needed, &mut jobs.warming] {
                     list.retain(|j| {
                         if j.id != UBER && taken.contains(&(j.key, j.id)) {
-                            dropped.push((j.uid, j.key.early_z));
+                            dropped.push((j.uid, j.key.early_z, j.aniso));
                             false
                         } else {
                             true
@@ -1334,7 +1356,7 @@ impl Specializer {
                         ours.push(list.remove(i).expect("a job"));
                     } else if j.id != UBER && taken.contains(&(j.key, j.id)) {
                         let removed = list.remove(i).expect("a job");
-                        dropped.push((removed.uid, removed.key.early_z));
+                        dropped.push((removed.uid, removed.key.early_z, removed.aniso));
                     } else {
                         i += 1;
                     }
@@ -1399,10 +1421,12 @@ impl Specializer {
                         if !matches!(self.pipelines.get(&(key, id)), Some(None)) {
                             continue;
                         }
+                        let (uid, aniso) = self.uids[id as usize];
                         let job = Job {
                             key,
                             id,
-                            uid: self.uids[id as usize],
+                            uid,
+                            aniso,
                         };
                         let m = make(&self.maker, &self.modules, &job);
                         self.note(m);
@@ -1440,8 +1464,12 @@ impl Specializer {
         ListsHeld::new(self.workers().queue.clone())
     }
 
-    /// Whether the lists' pipelines are held back (tests).
-    #[cfg(test)]
+    /// [`Specializer::hold_lists`], their first `n` specialized pipelines let through.
+    pub(crate) fn hold_lists_after(&mut self, n: usize) -> ListsHeld {
+        ListsHeld::after(self.workers().queue.clone(), n)
+    }
+
+    /// Whether the lists' pipelines are held back.
     pub(crate) fn lists_held(&self) -> bool {
         (self.workers.as_ref()).is_some_and(|w| w.queue.jobs.lock().unwrap().held > 0)
     }
@@ -1579,12 +1607,17 @@ impl Specializer {
     /// Every pipeline asked for, in the order first asked for: what it's made for
     /// (`PipelineKey::pack`), then its uid.
     pub(crate) fn keys(&self) -> Vec<Vec<u32>> {
+        let mut seen = rustc_hash::FxHashSet::default();
         self.order
             .iter()
-            .map(|(k, id)| {
+            .filter_map(|&(k, id)| {
+                let uid = self.uids[id as usize].0;
+                if !seen.insert((k, uid)) {
+                    return None;
+                }
                 let mut v = k.pack().to_vec();
-                v.extend_from_slice(&self.uids[*id as usize].0);
-                v
+                v.extend_from_slice(&uid.0);
+                Some(v)
             })
             .collect()
     }
@@ -1616,6 +1649,7 @@ mod tests {
             },
             id,
             uid: Uid([0; UID_WORDS]),
+            aniso: false,
         }
     }
 
@@ -1661,6 +1695,69 @@ mod tests {
         assert_eq!(left, [5, 3, 4][cap.min(3)..], "the uber pipelines left");
     }
 
+    /// A power-on's hold ([`ListsHeld::after`]) lets the lists' first specialized pipelines
+    /// through, the transforms' hold too, and no more; their uber pipelines wait.
+    #[test]
+    fn a_hold_after_lets_the_lists_first_through() {
+        let queue = Arc::new(Queue::default());
+        let transforms = ListsHeld::new(queue.clone());
+        let boot = ListsHeld::after(queue.clone(), 2);
+        {
+            let mut jobs = queue.jobs.lock().unwrap();
+            for n in 1..=4 {
+                jobs.warming.push_back(job(n, n));
+            }
+            jobs.later.push_back(job(9, UBER));
+        }
+        let take = || {
+            let mut jobs = queue.jobs.lock().unwrap();
+            let mut taken = Vec::new();
+            while let Some(j) = jobs.next() {
+                taken.push(j.key.depth_compare.unwrap());
+                jobs.making_uber = 0;
+            }
+            taken
+        };
+        assert_eq!(
+            take(),
+            [1, 2],
+            "the lists' first two, and only those, while held"
+        );
+        drop(transforms);
+        assert_eq!(
+            take(),
+            Vec::<u32>::new(),
+            "a list's taken while the boot holds them"
+        );
+        drop(boot);
+        assert_eq!(take(), [9, 3, 4]);
+    }
+
+    /// Calling [`ListsHeld::after`] after warming jobs are already queued while held still
+    /// unlocks the first `n` specialized jobs and wakes waiters.
+    #[test]
+    fn a_hold_after_unlocks_already_queued_warming_jobs() {
+        let queue = Arc::new(Queue::default());
+        let first = ListsHeld::new(queue.clone());
+        {
+            let mut jobs = queue.jobs.lock().unwrap();
+            for n in 1..=3 {
+                jobs.warming.push_back(job(n, n));
+            }
+            assert!(jobs.next().is_none());
+        }
+        let boot = ListsHeld::after(queue.clone(), 2);
+        let taken: Vec<u32> = {
+            let mut jobs = queue.jobs.lock().unwrap();
+            std::iter::from_fn(|| jobs.next())
+                .map(|j| j.key.depth_compare.unwrap())
+                .collect()
+        };
+        assert_eq!(taken, [1, 2]);
+        drop(boot);
+        drop(first);
+    }
+
     /// Two holds at once (the transforms' and a replay drawn ahead): the lists go on when the
     /// last goes, not the first.
     #[test]
@@ -1704,32 +1801,45 @@ mod tests {
     }
 
     /// Specialized fragment WGSL omits the vertex entry points and compiles cleanly to SPIR-V
-    /// both with and without `@early_depth_test(greater_equal)`.
+    /// both with and without `@early_depth_test(greater_equal)` and anisotropy, omitting runtime
+    /// bounds/div checks when `ShaderRuntimeChecks::unchecked()` is passed.
     #[test]
     fn specialized_fragment_compiles_to_spirv() {
-        let uid = clear_uid();
-        for early_z in [false, true] {
-            let src = uid.source(early_z);
-            assert!(
-                !src.contains("fn vs_main"),
-                "vertex entry left in fragment WGSL"
-            );
-            assert!(
-                !src.contains("fn vs_mesh"),
-                "mesh vertex entry left in fragment WGSL"
-            );
-            let unchecked = compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::unchecked())
-                .unwrap_or_else(|e| panic!("early_z={early_z}: {e}"));
-            let checked = compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::checked())
-                .unwrap_or_else(|e| panic!("early_z={early_z} checked: {e}"));
-            assert_eq!(unchecked.first(), Some(&0x0723_0203), "SPIR-V magic");
-            assert_eq!(checked.first(), Some(&0x0723_0203), "SPIR-V magic");
-            assert!(
-                unchecked.len() < checked.len(),
-                "unchecked SPIR-V ({}) should omit bounds/div checks compared to checked ({})",
-                unchecked.len(),
-                checked.len()
-            );
+        let mut textured_bp = [0u32; 256];
+        textured_bp[0x28] = 0x40; // stage 0 enables texture map 0
+        let textured = Uid::of(&textured_bp, crate::MODE_DRAW);
+        for (uid, strict_shrink) in [(clear_uid(), false), (textured, true)] {
+            for early_z in [false, true] {
+                for aniso in [false, true] {
+                    let src = uid.source(early_z, aniso);
+                    assert!(
+                        !src.contains("fn vs_main"),
+                        "vertex entry left in fragment WGSL"
+                    );
+                    assert!(
+                        !src.contains("fn vs_mesh"),
+                        "mesh vertex entry left in fragment WGSL"
+                    );
+                    let unchecked =
+                        compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::unchecked())
+                            .unwrap_or_else(|e| panic!("early_z={early_z} aniso={aniso}: {e}"));
+                    let checked =
+                        compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::checked())
+                            .unwrap_or_else(|e| {
+                                panic!("early_z={early_z} aniso={aniso} checked: {e}")
+                            });
+                    assert_eq!(unchecked.first(), Some(&0x0723_0203), "SPIR-V magic");
+                    assert_eq!(checked.first(), Some(&0x0723_0203), "SPIR-V magic");
+                    if strict_shrink {
+                        assert!(
+                            unchecked.len() < checked.len(),
+                            "unchecked SPIR-V ({}) should omit bounds/div checks compared to checked ({})",
+                            unchecked.len(),
+                            checked.len()
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -42,6 +42,25 @@ pub fn fatal(text: &str) {
     }
 }
 
+/// Flushes standard output and error before an immediate process exit.
+pub fn flush_std() {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+}
+
+/// Reports a fatal GPU hang from the watchdog thread: prints and flushes to the console or log,
+/// and shows a message box where safe from a background thread (macOS AppKit dialogs require the
+/// main thread, which may be wedged inside the driver).
+pub fn fatal_from_watchdog(text: &str) {
+    eprintln!("{text}");
+    flush_std();
+    #[cfg(not(target_os = "macos"))]
+    if QUIET.load(Relaxed) {
+        crate::settings::error_box(text);
+    }
+}
+
 #[cfg(all(windows, not(debug_assertions)))]
 mod windows {
     use std::os::windows::io::IntoRawHandle;

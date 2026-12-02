@@ -316,7 +316,7 @@ fn check(seed: u64, configs: u32) {
                 p / EFB_WIDTH as usize,
                 &uber.0[p * 4..p * 4 + 4],
                 &special.0[p * 4..p * 4 + 4],
-                tev::Uid::of(&s.bp, mode).source(false)
+                tev::Uid::of(&s.bp, mode).source(false, false)
             );
         }
         if let Some(at) = (0..uber.1.len()).find(|&j| uber.1[j] != special.1[j]) {
@@ -350,6 +350,138 @@ fn specialized_shaders_draw_as_the_uber_shader() {
 #[ignore]
 fn specialized_shaders_draw_as_the_uber_shader_many() {
     check(0xD1B5_4A32_D192_ED03, 1000);
+}
+
+/// Fog range adjustment configurations (130 and 242 of the 1,000-config seed) that caught FXC's
+/// float reassociation and FMA differences on DirectX 12 when fog's branches were folded away.
+#[test]
+fn fog_range_configs_draw_as_the_uber_shader() {
+    let Some(mut r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    if crate::needs::serial(&r.device) {
+        eprintln!("skipped: GL draws no specialized shader");
+        return;
+    }
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let (ids, levels) = textures(&mut r, &mut rng);
+    let mut checked = 0;
+    for i in 0..=242 {
+        let s = state(&mut rng);
+        let vs = quad(&mut rng);
+        let mode = if rng.below(6) == 0 {
+            MODE_DEPTH_ONLY
+        } else {
+            MODE_DRAW
+        };
+        if i == 130 || i == 242 {
+            let uber = draw(&mut r, &s, &vs, ids, levels, mode, TevMode::Off);
+            let special = draw(&mut r, &s, &vs, ids, levels, mode, TevMode::Sync);
+            assert!(
+                uber == special,
+                "fog range config {i}: specialized shader differed from uber"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2);
+}
+
+/// Specialized WGSL emits only the configuration's active stages, maps and modes — never the
+/// full uber `bp` switch or dead helpers (which made FXC take tens of seconds per shader on
+/// DX12) — and omits anisotropic sampling when anisotropic filtering is off or the texture
+/// shrinks nearest.
+#[test]
+fn specialized_source_emits_only_active_stages_and_modes() {
+    // Clear draws skip the entire TEV.
+    let clear = tev::clear_uid();
+    assert!(!clear.has_min_linear());
+    let clear_src = clear.source(false, false);
+    assert!(
+        clear_src.len() < 7000,
+        "clear shader too large: {} B",
+        clear_src.len()
+    );
+    assert!(!clear_src.contains("texel_"));
+
+    // One-stage textured draw on map 0 with linear minification and no fog/ztex/indirect.
+    let mut s = State::new();
+    s.bp[0x00] = 1;
+    s.bp[0x28] = 1 << 6 | 7 << 7;
+    s.bp[0xC0] = 15 << 12 | 15 << 8 | 15 << 4 | 8 | 1 << 19;
+    s.bp[0xC1] = 7 << 13 | 7 << 10 | 7 << 7 | 4 << 4 | 1 << 19;
+    s.bp[0xF3] = 7 << 16 | 7 << 19;
+    s.bp[0x80] = 1 << 4 | 1 << 7;
+    let uid = tev::Uid::of(&s.bp, MODE_DRAW);
+    assert!(uid.has_min_linear());
+
+    let no_aniso = uid.source(false, false);
+    assert!(
+        no_aniso.len() < 10_000,
+        "1-stage shader too large: {} B",
+        no_aniso.len()
+    );
+    assert!(!no_aniso.contains("switch i {"), "emitted uber bp switch");
+    assert!(no_aniso.contains("texel_0(") && !no_aniso.contains("texel_1("));
+    assert!(
+        !no_aniso.contains("sample_aniso_"),
+        "aniso emitted while off"
+    );
+    assert!(!no_aniso.contains("fog_k("));
+    assert!(
+        !no_aniso.contains("discard;"),
+        "always-pass alpha test emitted discard"
+    );
+
+    let with_aniso = uid.source(false, true);
+    assert!(
+        with_aniso.contains("sample_aniso_0("),
+        "aniso missing when on"
+    );
+
+    // Nearest minification: anisotropy doesn't apply even when requested.
+    s.bp[0x80] = 1 << 4;
+    let nearest = tev::Uid::of(&s.bp, MODE_DRAW);
+    assert!(!nearest.has_min_linear());
+    assert!(!nearest.source(false, true).contains("sample_aniso_"));
+}
+
+/// Concurrent pipeline builds sharing one shader module (multiple keys for one uid, and uber
+/// pipelines) all complete and draw identically with DX12's per-module compile dedup enabled.
+#[test]
+fn concurrent_builds_sharing_a_module_complete_cleanly() {
+    let Some(mut r) = threads_renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    r.tev.maker.dedup_shader_compile = true;
+    let mut rng = Rng(0xA5A5_1234_5678_9ABC);
+    let s = state(&mut rng);
+    let uid = tev::Uid::of(&s.bp, MODE_DRAW);
+    let base = PipelineKey {
+        early_z: false,
+        ..Renderer::pipeline_key(&s)
+    };
+    let mut ids = Vec::new();
+    for i in 0..6u32 {
+        let key = PipelineKey {
+            depth_compare: Some(i),
+            write_alpha: i % 2 == 0,
+            ..base
+        };
+        r.tev.ask_uber(key, false);
+        let id = r.tev.request(key, uid, false, true);
+        ids.push((key, id));
+    }
+    r.finish_specialized();
+    for (key, id) in ids {
+        assert!(
+            r.tev.pipeline(key, id).is_some(),
+            "specialized {key:?} missing"
+        );
+        assert!(r.tev.uber(key).is_some(), "uber {key:?} missing");
+    }
 }
 
 /// A uid's words round trip, and two draws with the same configuration and other data share
@@ -421,7 +553,8 @@ fn the_saved_list_keeps_the_order_first_asked_for() {
     for _ in 0..8 {
         let s = state(&mut rng);
         let key = Renderer::pipeline_key(&s);
-        a.tev.request(key, tev::Uid::of(&s.bp, MODE_DRAW), false);
+        a.tev
+            .request(key, tev::Uid::of(&s.bp, MODE_DRAW), false, false);
         let mut words = key.pack().to_vec();
         words.extend_from_slice(&tev::Uid::of(&s.bp, MODE_DRAW).0);
         if !asked.contains(&words) {
@@ -725,7 +858,7 @@ fn a_list_s_entries_are_taken_where_this_build_reads_them() {
         2,
         "a shipped one listed before a draw asked"
     );
-    r.tev.request(c, uc, true);
+    r.tev.request(c, uc, false, true);
     assert_eq!(
         r.specialized_keys(),
         vec![entry(a, &ua), entry(b, &ub), entry(c, &uc)]
@@ -770,6 +903,10 @@ fn a_match_s_first_frame_finds_its_renderer_s_own_pipelines_made() {
         r.gpu_xfb.is_some(),
         "the copy to the XFB's pipelines not made before the match"
     );
+    assert!(
+        r.depth_reader.is_some(),
+        "the depth readback's pipeline not made ahead"
+    );
     assert!(r.making_xfb.0.is_none(), "those made ahead not taken");
 }
 
@@ -807,7 +944,7 @@ fn a_replay_s_wait_is_for_the_player_s_own_pipelines() {
         ..c
     };
     r.warm(&[own_uber.pack()]);
-    let id = r.tev.request(a, ua, false);
+    let id = r.tev.request(a, ua, false, false);
     r.tev.make_now(&[(a, id)]);
     // Nothing of the player's own is left: a wait with no time at all finds everything made.
     assert!(
@@ -859,9 +996,9 @@ fn a_pipeline_another_renderer_made_since_is_taken_at_the_draw() {
     assert_eq!(a.warm_shipped(&[entry]), 1);
     assert_eq!(a.tev.queued().0, 1);
     b.tev.mode = TevMode::Sync;
-    b.tev.request(key, uid, true);
+    b.tev.request(key, uid, false, true);
     assert_eq!(shared.len(), 1);
-    let id = a.tev.request(key, uid, true);
+    let id = a.tev.request(key, uid, false, true);
     a.tev.make_now(&[(key, id)]);
     let st = a.tev.stats;
     assert_eq!(

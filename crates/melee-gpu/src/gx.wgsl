@@ -764,25 +764,25 @@ fn fs_main(in: Varyings) -> Out {
         var ze: f32;
         if bits(fog3, 20u, 1u) == 0u {
             let denom = i32(bits(bp(0xEFu), 0u, 24u)) - (z >> bits(bp(0xF0u), 0u, 5u));
-            ze = (st.fog.x * 16777215.0) / f32(denom);
+            ze = opaque(st.fog.x * 16777215.0) / f32(denom);
         } else {
-            ze = st.fog.x * (f32(z) / 16777215.0);
+            ze = st.fog.x * opaque(f32(z) / 16777215.0);
         }
         let range = bp(0xE8u);
         if bits(range, 10u, 1u) != 0u {
-            let offset = (f32(ex) - f32(i32(bits(range, 0u, 10u)) - 342)) / st.fog.z;
-            let index = clamp(9.0 - abs(offset) * 9.0, 0.0, 9.0);
+            let offset = opaque(f32(ex) - f32(i32(bits(range, 0u, 10u)) - 342)) / st.fog.z;
+            let index = clamp(9.0 - opaque(abs(offset) * 9.0), 0.0, 9.0);
             let lower = i32(index);
             let upper = lower + 1;
             let kl = fog_k(lower) * 4.0;
             let ku = fog_k(upper) * 4.0;
-            let factor = f32(upper) - index;
-            let kk = kl * factor + ku * (1.0 - factor);
-            ze *= sqrt(offset * offset + kk * kk) / kk;
+            let factor = opaque(f32(upper) - index);
+            let kk = opaque(kl * factor) + opaque(ku * (1.0 - factor));
+            ze = opaque(ze) * opaque(sqrt(opaque(offset * offset) + opaque(kk * kk)) / kk);
         }
         // Not fused with the multiply or divide before (see `opaque`).
         ze = opaque(ze) - st.fog.y;
-        var fog = clamp(ze, 0.0, 1.0);
+        var fog = opaque(clamp(ze, 0.0, 1.0));
         switch fsel {
             case 4u: { fog = 1.0 - exp2(-8.0 * fog); }
             case 5u: { fog = 1.0 - exp2(-8.0 * fog * fog); }

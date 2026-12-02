@@ -288,7 +288,10 @@ impl Post {
             filters,
             timer,
         );
-        queue.submit([encoder.finish()]);
+        {
+            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+            queue.submit([encoder.finish()]);
+        }
         if let Some(e) = scope.and_then(|s| pollster::block_on(s.pop())) {
             self.preset.failed(e.to_string());
         }
@@ -466,7 +469,10 @@ impl Post {
             sharpness,
             CONSOLE_LINES,
         ];
-        queue.write_buffer(&self.params[i], 0, bytemuck::cast_slice(&params));
+        {
+            let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
+            queue.write_buffer(&self.params[i], 0, bytemuck::cast_slice(&params));
+        }
     }
 
     fn bind_group(
@@ -633,7 +639,10 @@ pub fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Te
         },
         texture.size(),
     );
-    queue.submit([encoder.finish()]);
+    {
+        let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+        queue.submit([encoder.finish()]);
+    }
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     // A lost device reads zeros (`crate::lost`).

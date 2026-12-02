@@ -15,6 +15,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use melee_sim::game::state::Ruleset;
+
 use crate::channel::Channel;
 use crate::present::{Aspect, Gpu};
 
@@ -138,10 +140,83 @@ const SHIPPED_PIPELINES: &[u8] = include_bytes!("../../../data/pipelines/pipelin
 const SHIPPED_SPECIALIZED: &[u8] =
     include_bytes!("../../../data/pipelines/specialized-pipelines.bin");
 
+/// Shipped list indices for each ruleset's idle power-on (`data/pipelines/first-run.txt`).
+const SHIPPED_FIRST_RUN: &str = include_str!("../../../data/pipelines/first-run.txt");
+
+/// At most how many of a ruleset's startup specialized pipelines a power-on's renderer makes
+/// during the boot ([`booting`]): Slippi needs 4 in its first 6.7 s and 6 in its first 15 s (8
+/// covers those without slowing the boot), and Vanilla needs all 7 of its first 60 s.
+const BOOT_HEAD: usize = 8;
+
+/// Shipped list indices for `ruleset`'s idle power-on (`data/pipelines/first-run.txt`):
+/// specialized indices first, then uber indices.
+fn first_run_indices(text: &str, ruleset: Ruleset) -> (Vec<usize>, Vec<usize>) {
+    let (spec_key, uber_key) = match ruleset {
+        Ruleset::Slippi => ("slippi", "slippi_uber"),
+        Ruleset::Vanilla => ("vanilla", "vanilla_uber"),
+    };
+    let parse = |label: &str| -> Vec<usize> {
+        text.lines()
+            .find_map(|line| {
+                let mut parts = line.split_whitespace();
+                (parts.next() == Some(label))
+                    .then(|| parts.filter_map(|p| p.parse().ok()).collect())
+            })
+            .unwrap_or_default()
+    };
+    (parse(spec_key), parse(uber_key))
+}
+
+/// Entries of `shipped` at `indices`, in order (skipping out-of-range indices).
+fn pick_indices<T: Clone>(shipped: &[T], indices: &[usize]) -> Vec<T> {
+    indices
+        .iter()
+        .filter_map(|&i| shipped.get(i).cloned())
+        .collect()
+}
+
+/// How many of the lists' first specialized pipelines a power-on's renderer makes during the
+/// boot ([`booting`]): at most [`BOOT_HEAD`], and no more than `ruleset`'s own startup head when
+/// the shipped list is on.
+fn boot_head(ruleset: Ruleset) -> usize {
+    boot_head_with(ruleset, use_shipped())
+}
+
+fn boot_head_with(ruleset: Ruleset, shipped: bool) -> usize {
+    if !shipped {
+        return BOOT_HEAD;
+    }
+    let (spec, _) = first_run_indices(SHIPPED_FIRST_RUN, ruleset);
+    if spec.is_empty() {
+        BOOT_HEAD
+    } else {
+        BOOT_HEAD.min(spec.len())
+    }
+}
+
 /// A renderer at `scale`, `samples` samples a pixel and an EFB as wide as `aspect` shows it,
 /// with the cached pipelines made.
 pub fn renderer(gpu: &Gpu, scale: u32, samples: u32, aspect: Aspect) -> melee_gpu::Renderer {
     warmed(gpu.renderer(scale, samples, aspect))
+}
+
+/// [`renderer`] for a console powering on under `ruleset`, its lists held until what it returns
+/// goes (when the console is taken up) but for `ruleset`'s first [`boot_head`] specialized
+/// pipelines: the boot shares the processor with the shader threads, and making the full lists
+/// beside a warm boot slowed it 0.7 to 1.0 s on the worker. Nothing is held on GL, where the
+/// threads make none.
+pub fn booting(
+    gpu: &Gpu,
+    scale: u32,
+    samples: u32,
+    aspect: Aspect,
+    ruleset: Ruleset,
+) -> (melee_gpu::Renderer, Option<melee_gpu::ListsHeld>) {
+    let mut r = prepared(gpu.renderer(scale, samples, aspect));
+    let held = (melee_gpu::TevMode::for_device(r.device()) == melee_gpu::TevMode::Async)
+        .then(|| r.hold_lists_after(boot_head(ruleset)));
+    warm_for(&mut r, Some(ruleset));
+    (r, held)
 }
 
 /// `r` with the cached pipelines made ([`renderer`], whose renderer can be made on a thread of
@@ -172,39 +247,66 @@ pub fn saved() -> bool {
 }
 
 /// Asks `r` for the saved lists' pipelines, then the shipped list's, made on its threads from
-/// now.
-pub fn warm(r: &mut melee_gpu::Renderer) {
+/// now. When `ruleset` is given (a console powering on), `ruleset`'s startup pipelines from the
+/// shipped list are queued first so a held boot makes them even when another ruleset wrote the
+/// saved list.
+pub fn warm_for(r: &mut melee_gpu::Renderer, ruleset: Option<Ruleset>) {
     let keys: Vec<[u32; 8]> = keys_path()
         .and_then(|p| std::fs::read(p).ok())
         .map(|b| pipeline_list(&b))
         .unwrap_or_default();
-    let shipped = use_shipped();
-    let more: Vec<[u32; 8]> = pipeline_list(if shipped { SHIPPED_PIPELINES } else { &[] })
+    let specialized = specialized_keys();
+    warm_with_lists(r, ruleset, &keys, &specialized, use_shipped());
+}
+
+fn warm_with_lists(
+    r: &mut melee_gpu::Renderer,
+    ruleset: Option<Ruleset>,
+    keys: &[[u32; 8]],
+    specialized: &[Vec<u32>],
+    shipped: bool,
+) {
+    let shipped_uber = pipeline_list(if shipped { SHIPPED_PIPELINES } else { &[] });
+    let (spec_idx, uber_idx) = ruleset
+        .filter(|_| shipped)
+        .map(|rs| first_run_indices(SHIPPED_FIRST_RUN, rs))
+        .unwrap_or_default();
+    let uber_head = pick_indices(&shipped_uber, &uber_idx);
+    let more: Vec<[u32; 8]> = shipped_uber
         .into_iter()
-        .filter(|k| !keys.contains(k))
+        .filter(|k| !keys.contains(k) && !uber_head.contains(k))
         .collect();
     let start = std::time::Instant::now();
-    r.warm(&keys);
+    r.warm_shipped_pipelines(&uber_head);
+    r.warm(keys);
     r.warm_shipped_pipelines(&more);
-    if !keys.is_empty() || !more.is_empty() {
+    let extra_uber = more.len() + uber_head.iter().filter(|k| !keys.contains(k)).count();
+    if !keys.is_empty() || extra_uber > 0 {
         eprintln!(
             "pipelines: {} queued ({} saved) in {:.0} ms",
-            keys.len() + more.len(),
+            keys.len() + extra_uber,
             keys.len(),
             start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    let specialized = specialized_keys();
-    let shipped = specialized_list(if shipped { SHIPPED_SPECIALIZED } else { &[] });
+    let shipped_spec = specialized_list(if shipped { SHIPPED_SPECIALIZED } else { &[] });
+    let spec_head = pick_indices(&shipped_spec, &spec_idx);
     let start = std::time::Instant::now();
-    let saved = r.warm_specialized(&specialized);
-    let added = r.warm_shipped(&shipped);
-    if saved + added > 0 {
+    let head = r.warm_shipped(&spec_head);
+    let saved = r.warm_specialized(specialized);
+    let added = r.warm_shipped(&shipped_spec);
+    if head + saved + added > 0 {
         eprintln!(
-            "specialized pipelines: {saved} saved and {added} more shipped queued in {:.0} ms",
+            "specialized pipelines: {head} startup, {saved} saved and {added} more shipped queued in {:.0} ms",
             start.elapsed().as_secs_f64() * 1000.0
         );
     }
+}
+
+/// Asks `r` for the saved lists' pipelines, then the shipped list's, made on its threads from
+/// now.
+pub fn warm(r: &mut melee_gpu::Renderer) {
+    warm_for(r, None);
 }
 
 /// The saved list `on_disk` with `ours` added: each entry once, those on disk first in their
@@ -298,6 +400,131 @@ mod tests {
         assert!(keys.iter().all(melee_gpu::Renderer::reads_pipeline_key));
         let bytes = SHIPPED_SPECIALIZED.len() + SHIPPED_PIPELINES.len();
         assert!(bytes < 2 << 20, "{bytes} bytes");
+        for ruleset in [Ruleset::Slippi, Ruleset::Vanilla] {
+            let (spec, uber) = first_run_indices(SHIPPED_FIRST_RUN, ruleset);
+            assert!(
+                !spec.is_empty(),
+                "{ruleset:?} has no startup specialized indices"
+            );
+            assert!(!uber.is_empty(), "{ruleset:?} has no startup uber indices");
+            let spec_set: std::collections::HashSet<usize> = spec.iter().copied().collect();
+            assert_eq!(
+                spec_set.len(),
+                spec.len(),
+                "{ruleset:?} duplicate startup index"
+            );
+            assert!(
+                spec.iter().all(|&i| i < entries.len()),
+                "{ruleset:?} startup index out of range"
+            );
+            let uber_set: std::collections::HashSet<usize> = uber.iter().copied().collect();
+            assert_eq!(
+                uber_set.len(),
+                uber.len(),
+                "{ruleset:?} duplicate uber index"
+            );
+            assert!(
+                uber.iter().all(|&i| i < keys.len()),
+                "{ruleset:?} uber index out of range"
+            );
+        }
+    }
+
+    /// Parsing `first-run.txt` and picking per-ruleset startup entries puts each ruleset's own
+    /// pipelines first and caps `boot_head` to at most [`BOOT_HEAD`] and the ruleset's list.
+    #[test]
+    fn first_run_indices_parse_and_pick_per_ruleset() {
+        let sample = "# comment\nslippi 0 1 2 3\nvanilla 10 11\nslippi_uber 0 2\nvanilla_uber 1\n";
+        assert_eq!(
+            first_run_indices(sample, Ruleset::Slippi),
+            (vec![0, 1, 2, 3], vec![0, 2])
+        );
+        assert_eq!(
+            first_run_indices(sample, Ruleset::Vanilla),
+            (vec![10, 11], vec![1])
+        );
+        assert_eq!(pick_indices(&[10, 20, 30], &[2, 0, 99]), vec![30, 10]);
+        assert_eq!(boot_head_with(Ruleset::Slippi, true), BOOT_HEAD);
+        assert_eq!(boot_head_with(Ruleset::Vanilla, true), 7);
+        assert_eq!(boot_head_with(Ruleset::Vanilla, false), BOOT_HEAD);
+    }
+
+    /// A power-on's renderer (`booting`) holds its lists back while the console boots, letting
+    /// only that ruleset's first `boot_head` specialized pipelines through (even while the
+    /// transforms hold the lists too), and releases the rest when the hold drops. Skips without
+    /// a hardware GPU or on GL.
+    #[test]
+    fn a_power_on_s_renderer_holds_its_lists_while_the_console_boots() {
+        let Some(gpu) = crate::present::Gpu::for_tests() else {
+            eprintln!("skipped: no hardware GPU");
+            return;
+        };
+        if melee_gpu::TevMode::for_device(&gpu.device) != melee_gpu::TevMode::Async {
+            eprintln!("skipped: shader threads don't run here");
+            return;
+        }
+        for ruleset in [Ruleset::Slippi, Ruleset::Vanilla] {
+            let head = boot_head_with(ruleset, true);
+            let mut r = gpu.renderer(1, 1, crate::present::Aspect::GAME);
+            let release_transforms = r.hold_transforms(std::time::Duration::from_secs(600));
+            r.make_ahead();
+            let held = r.hold_lists_after(head);
+            warm_with_lists(&mut r, Some(ruleset), &[], &[], true);
+            assert!(r.lists_held(), "{ruleset:?}: lists should be held");
+            let start = std::time::Instant::now();
+            while (r.specialized_stats().made as usize) < head {
+                r.collect_specialized();
+                assert!(
+                    start.elapsed().as_secs() < 120,
+                    "{ruleset:?}: only {} of {head} startup pipelines made while held",
+                    r.specialized_stats().made
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Even once transforms finish, the boot hold keeps the rest back.
+            drop(release_transforms);
+            while !r.made_ahead() {
+                assert!(start.elapsed().as_secs() < 120, "transforms never finished");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                r.lists_held(),
+                "{ruleset:?}: boot hold should remain after transforms finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            r.collect_specialized();
+            assert_eq!(
+                r.specialized_stats().made as usize,
+                head,
+                "{ruleset:?}: made more than boot_head ({head}) pipelines while held"
+            );
+            drop(held);
+            assert!(
+                !r.lists_held(),
+                "{ruleset:?}: lists should release when boot hold drops"
+            );
+        }
+        // Switching rulesets (saved list from Slippi, booting Vanilla) keeps the saved list
+        // intact without polluting it with Vanilla's unlisted startup entries.
+        let shipped = specialized_list(SHIPPED_SPECIALIZED);
+        let (slippi_idx, _) = first_run_indices(SHIPPED_FIRST_RUN, Ruleset::Slippi);
+        let slippi_saved = pick_indices(&shipped, &slippi_idx);
+        let mut r = gpu.renderer(1, 1, crate::present::Aspect::GAME);
+        let vanilla_head = boot_head_with(Ruleset::Vanilla, true);
+        let held = r.hold_lists_after(vanilla_head);
+        warm_with_lists(&mut r, Some(Ruleset::Vanilla), &[], &slippi_saved, true);
+        let start = std::time::Instant::now();
+        while (r.specialized_stats().made as usize) < vanilla_head {
+            r.collect_specialized();
+            assert!(start.elapsed().as_secs() < 120);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            r.specialized_keys().len(),
+            slippi_saved.len(),
+            "Vanilla's unlisted startup head should not pollute Slippi's saved list"
+        );
+        drop(held);
     }
 
     /// The shipped list starts with what a player's first run draws first: the specialized and
@@ -384,8 +611,40 @@ mod tests {
             }
             let r = r.into_renderer();
             assert_eq!(r.made_ahead(), transforms_made, "{case}");
-            asked.extend(r.specialized_keys());
-            asked_uber.extend(r.pipeline_keys());
+            let rs_asked = r.specialized_keys();
+            let rs_uber = r.pipeline_keys();
+            let (rs_spec_idx, rs_uber_idx) = first_run_indices(SHIPPED_FIRST_RUN, ruleset);
+            let rs_places: Vec<Option<usize>> = rs_asked
+                .iter()
+                .map(|e| shipped.iter().position(|s| s == e))
+                .collect();
+            assert!(
+                rs_places
+                    .iter()
+                    .all(|p| p.is_some_and(|p| rs_spec_idx.contains(&p))),
+                "{case} ({ruleset:?}): idle power-on pipelines aren't all in first-run.txt ({rs_spec_idx:?}): at {rs_places:?}"
+            );
+            if ruleset == Ruleset::Vanilla {
+                let vanilla_head = boot_head_with(Ruleset::Vanilla, true);
+                assert!(
+                    rs_asked.len() <= vanilla_head,
+                    "{case} (Vanilla): {} asked exceeds boot_head {}",
+                    rs_asked.len(),
+                    vanilla_head
+                );
+            }
+            let rs_uber_places: Vec<Option<usize>> = rs_uber
+                .iter()
+                .map(|k| shipped_uber.iter().position(|s| s == k))
+                .collect();
+            assert!(
+                rs_uber_places
+                    .iter()
+                    .all(|p| p.is_some_and(|p| rs_uber_idx.contains(&p))),
+                "{case} ({ruleset:?}): idle power-on uber pipelines aren't all in first-run.txt ({rs_uber_idx:?}): at {rs_uber_places:?}"
+            );
+            asked.extend(rs_asked);
+            asked_uber.extend(rs_uber);
             // Made now, before the renderer waits for them as it goes.
             drop(release);
         }

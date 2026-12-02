@@ -547,12 +547,15 @@ impl Ctx<'_> {
                     v.scissor[1] = v.scissor[0] + width;
                     widen(&mut v, k);
                 }
-                // Cameras that draw the whole screen (not a shadow's or a magnifier
-                // bubble's, which draw into textures); the render pass can't tell, since
-                // the frame stays in the shadows' offscreen pass, as the original's does.
+                // Cameras that draw to the screen (not a shadow's, a magnifier bubble's, or
+                // a full-viewport copy camera's like results portraits, Classic's horde intro
+                // or the trophy fall's falling fighter, which copy out and clear the EFB);
+                // the render pass can't tell, since the frame stays in the shadows' offscreen
+                // pass, as the original's does.
                 else if v.viewport == [0.0, 640.0, 0.0, 480.0]
                     && let Some(aspect) = self.hsd.widescreen
-                    && !fills_screen(self.game, *c)
+                    && !fills_screen(self.game, *c, &draws[i + 1..])
+                    && !renders_to_copy(&draws[i + 1..])
                 {
                     widen(&mut v, aspect / GAME_ASPECT);
                 }
@@ -938,16 +941,47 @@ fn widen(v: &mut melee_sim::hsd::display::CameraView, k: f32) {
     }
 }
 
-/// Whether camera `c` draws something made to cover the whole 640 by 480 screen, which
-/// widescreen stretches to the picture's edges rather than widening: the background flash's
-/// (`lbbgflash.c`), whose color and wipes are 640 by 480 quads seen by a camera framing
-/// exactly that. Widened, it would see more than the quads and leave the added sides
-/// uncovered. Known by the camera's owner, as the flash records its camera GObj.
-fn fills_screen(game: &Game, c: melee_sim::hsd::cobj::CObjId) -> bool {
+/// Whether camera `c` (whose remaining draws start at `after`) draws something made to cover
+/// the whole 640 by 480 screen, which widescreen stretches to the picture's edges rather than
+/// widening: the background flash's (`lbbgflash.c`), whose color and wipes are 640 by 480 quads
+/// seen by a camera framing exactly that, and the single-player clear screen's blur
+/// (`lbspdisplay.c`), which draws back a 640 by 480 copy of the widened frame. Widened, either
+/// would leave the added sides uncovered (and squash the clear screen's frozen match).
+fn fills_screen(game: &Game, c: melee_sim::hsd::cobj::CObjId, after: &[Draw]) -> bool {
     use melee_sim::game::state::Obj;
-    game.bgflash.data.camera.is_some_and(|g| {
+    if game.bgflash.data.camera.is_some_and(|g| {
         !game.world.gobjs.is_free(g.0) && game.world.gobj(g).obj == Some(Obj::CObj(c))
-    })
+    }) {
+        return true;
+    }
+    for d in after {
+        match d {
+            Draw::Camera(..) | Draw::EndCamera => return false,
+            Draw::Blur { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a camera whose remaining draws start at `after` renders into an EFB-to-texture copy
+/// and clears its region before ending, rather than leaving its picture on screen: results
+/// portraits (`ResultsCopy`), Classic's horde intro splashes (`IntroCopy`), the trophy fall's
+/// falling fighter (`ToyFallCopy` with `clear`), and magnifier bubbles (`MagnifierCopy`).
+/// Widening such a camera compresses its render horizontally inside the fixed console rectangle
+/// the copy takes, so the texture draws squashed when placed back on the widened screen.
+fn renders_to_copy(after: &[Draw]) -> bool {
+    for d in after {
+        match d {
+            Draw::Camera(..) | Draw::EndCamera => return false,
+            Draw::ResultsCopy { clear: true, .. }
+            | Draw::IntroCopy { clear: true, .. }
+            | Draw::ToyFallCopy { clear: true, .. }
+            | Draw::MagnifierCopy(_) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The render mode's vertical filter (`GXNtsc480IntDf`, and progressive scan's with the
@@ -955,3 +989,262 @@ fn fills_screen(game: &Game, c: melee_sim::hsd::cobj::CObjId) -> bool {
 const VFILTER: [u8; 7] = [8, 8, 10, 12, 10, 8, 8];
 /// Without the deflicker filter (`GXNtsc480Int`, `GXNtsc480Prog`).
 const VFILTER_NONE: [u8; 7] = [0, 0, 21, 22, 21, 0, 0];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use melee_sim::hsd::cobj::{self, CObjId};
+    use melee_sim::hsd::display::CameraView;
+    use melee_sim::mtx::Mtx34;
+
+    fn full_persp() -> CameraView {
+        CameraView {
+            viewport: [0.0, 640.0, 0.0, 480.0],
+            scissor: [0, 640, 0, 480],
+            projection_type: cobj::PERSPECTIVE,
+            projection: [20.0, 1.216_667, 0.0, 0.0],
+            near: 1.0,
+            far: 5000.0,
+            view_mtx: Mtx34::IDENTITY,
+        }
+    }
+
+    fn full_ortho() -> CameraView {
+        CameraView {
+            viewport: [0.0, 640.0, 0.0, 480.0],
+            scissor: [0, 640, 0, 480],
+            projection_type: cobj::ORTHO,
+            projection: [0.0, -480.0, 0.0, 640.0],
+            near: 0.0,
+            far: 2.0,
+            view_mtx: Mtx34::IDENTITY,
+        }
+    }
+
+    fn run_camera_projection(
+        view: CameraView,
+        draws: &[Draw],
+        widescreen: Option<f32>,
+    ) -> [f32; 4] {
+        let mut game = Game::default();
+        game.objs.display.cameras = vec![view];
+        let data = Archives::default();
+        let mut frames = Frames::new();
+        frames.hsd.widescreen = widescreen;
+        let _ = frames.frame(&game, &data, draws);
+        frames.hsd.camera.expect("camera set").projection
+    }
+
+    #[test]
+    fn renders_to_copy_identifies_offscreen_clearing_cameras() {
+        // Results portrait camera: copies into portrait then clears via SHARED_IMAGE.
+        assert!(renders_to_copy(&[
+            Draw::Erase,
+            Draw::ResultsCopy {
+                image: 5,
+                x: 294,
+                y: 132,
+                clear: false,
+            },
+            Draw::ResultsCopy {
+                image: 8,
+                x: 270,
+                y: 124,
+                clear: true,
+            },
+            Draw::EndCamera,
+        ]));
+        // Classic horde intro copy camera.
+        assert!(renders_to_copy(&[
+            Draw::IntroCopy {
+                image: 0,
+                x: 0x82,
+                y: 0,
+                clear: false,
+            },
+            Draw::IntroCopy {
+                image: 3,
+                x: 0x82,
+                y: 0,
+                clear: true,
+            },
+            Draw::EndCamera,
+        ]));
+        // Trophy fall fighter camera (clears) vs frame sprite camera (does not clear).
+        assert!(renders_to_copy(&[
+            Draw::ToyFallCopy {
+                image: 0,
+                x: 60,
+                y: 0,
+                clear: false,
+            },
+            Draw::ToyFallCopy {
+                image: 1,
+                x: 60,
+                y: 0,
+                clear: true,
+            },
+            Draw::EndCamera,
+        ]));
+        assert!(!renders_to_copy(&[
+            Draw::ToyFallCopy {
+                image: 4,
+                x: 60,
+                y: 0,
+                clear: false,
+            },
+            Draw::EndCamera,
+        ]));
+        // Magnifier bubble camera.
+        assert!(renders_to_copy(&[Draw::MagnifierCopy(0), Draw::EndCamera]));
+        // Onscreen cameras must not match: winner camera, refraction copy, or a clear copy
+        // belonging to a later camera past EndCamera / next Camera.
+        assert!(!renders_to_copy(&[Draw::EndCamera]));
+        assert!(!renders_to_copy(&[Draw::RefractCopy, Draw::EndCamera]));
+        assert!(!renders_to_copy(&[
+            Draw::EndCamera,
+            Draw::BlurCopy,
+            Draw::Camera(CObjId(1), 0),
+        ]));
+        assert!(!renders_to_copy(&[
+            Draw::EndCamera,
+            Draw::ResultsCopy {
+                image: 8,
+                x: 270,
+                y: 124,
+                clear: true,
+            },
+        ]));
+    }
+
+    #[test]
+    fn widescreen_leaves_offscreen_copy_and_blur_cameras_unwidened() {
+        let base = full_persp();
+        let ortho = full_ortho();
+        let wide_16_9 = Some(16.0 / 9.0);
+        let wide_21_9 = Some(21.0 / 9.0);
+
+        for aspect in [wide_16_9, wide_21_9] {
+            let k = aspect.unwrap() / GAME_ASPECT;
+
+            // Regular onscreen perspective camera (e.g. winner's big pose) widens by k.
+            let onscreen =
+                run_camera_projection(base, &[Draw::Camera(CObjId(0), 0), Draw::EndCamera], aspect);
+            assert!(
+                (onscreen[1] - base.projection[1] * k).abs() < 1e-5,
+                "onscreen camera should widen: {onscreen:?}"
+            );
+
+            // Results portrait camera stays unwidened.
+            let results = run_camera_projection(
+                base,
+                &[
+                    Draw::Camera(CObjId(0), 0),
+                    Draw::ResultsCopy {
+                        image: 5,
+                        x: 294,
+                        y: 132,
+                        clear: false,
+                    },
+                    Draw::ResultsCopy {
+                        image: 8,
+                        x: 270,
+                        y: 124,
+                        clear: true,
+                    },
+                    Draw::EndCamera,
+                ],
+                aspect,
+            );
+            assert_eq!(results, base.projection);
+
+            // Classic horde intro copy camera stays unwidened.
+            let intro = run_camera_projection(
+                base,
+                &[
+                    Draw::Camera(CObjId(0), 0),
+                    Draw::IntroCopy {
+                        image: 0,
+                        x: 0x82,
+                        y: 0,
+                        clear: false,
+                    },
+                    Draw::IntroCopy {
+                        image: 3,
+                        x: 0x82,
+                        y: 0,
+                        clear: true,
+                    },
+                    Draw::EndCamera,
+                ],
+                aspect,
+            );
+            assert_eq!(intro, base.projection);
+
+            // Trophy fall fighter camera stays unwidened, while frame sprite camera widens.
+            let tf_fighter = run_camera_projection(
+                base,
+                &[
+                    Draw::Camera(CObjId(0), 0),
+                    Draw::ToyFallCopy {
+                        image: 0,
+                        x: 60,
+                        y: 0,
+                        clear: false,
+                    },
+                    Draw::ToyFallCopy {
+                        image: 1,
+                        x: 60,
+                        y: 0,
+                        clear: true,
+                    },
+                    Draw::EndCamera,
+                ],
+                aspect,
+            );
+            assert_eq!(tf_fighter, base.projection);
+
+            let tf_frame = run_camera_projection(
+                ortho,
+                &[
+                    Draw::Camera(CObjId(0), 0),
+                    Draw::ToyFallCopy {
+                        image: 4,
+                        x: 60,
+                        y: 0,
+                        clear: false,
+                    },
+                    Draw::EndCamera,
+                ],
+                aspect,
+            );
+            assert!(
+                ((tf_frame[3] - tf_frame[2]) - 640.0 * k).abs() < 1e-3,
+                "trophy fall frame sprite camera should widen: {tf_frame:?}"
+            );
+
+            // Clear-screen blur camera fills the screen and stays unwidened.
+            let blur = run_camera_projection(
+                ortho,
+                &[
+                    Draw::Camera(CObjId(0), 0),
+                    Draw::Blur {
+                        pos: [0.0, 0.0],
+                        scale: [1.0, 1.0],
+                        alpha: 0x32,
+                        size: Some(1),
+                        tint: 0.5,
+                    },
+                ],
+                aspect,
+            );
+            assert_eq!(blur, ortho.projection);
+        }
+
+        // At 73:60 / 4:3 (widescreen = None), every camera keeps its exact projection.
+        assert_eq!(
+            run_camera_projection(base, &[Draw::Camera(CObjId(0), 0), Draw::EndCamera], None),
+            base.projection
+        );
+    }
+}

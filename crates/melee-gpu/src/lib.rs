@@ -44,6 +44,7 @@ mod scaled_copy_tests;
 mod submit;
 pub mod testing;
 mod tev;
+mod tev_gen;
 #[cfg(test)]
 mod tev_tests;
 #[cfg(test)]
@@ -640,11 +641,13 @@ impl Digest {
 pub type Unsupported = HashMap<&'static str, u64>;
 
 pub struct Renderer {
-    /// The transforms and the copy to the XFB's pipelines being made ahead on threads
-    /// ([`Renderer::make_ahead`]): first, so a renderer let go joins those threads before
-    /// anything else of it drops.
+    /// The transforms, and the copy to the XFB's and the depth readback's pipelines, being made
+    /// ahead on threads ([`Renderer::make_ahead`]): first, so a renderer let go joins those
+    /// threads before anything else of it drops.
     making: Making<gpu_mesh::GpuMeshes>,
-    making_xfb: Making<xfb::Pipelines>,
+    making_xfb: Making<(xfb::Pipelines, copy::DepthReader)>,
+    /// The copy to the XFB's pipelines made ahead, until its first copy takes them.
+    xfb_ahead: Option<xfb::Pipelines>,
     /// The frame whose draws were last settled on, and whether they're built on the CPU
     /// ([`Renderer::cpu_frame`]).
     transforms_frame: Option<(u64, bool)>,
@@ -1255,6 +1258,7 @@ impl Renderer {
                 .features()
                 .contains(wgpu::Features::PASSTHROUGH_SHADERS)
             && std::env::var("MELEE_TEV_PASSTHROUGH").map_or(true, |v| v != "0" && v != "off");
+        let dedup_shader_compile = device.adapter_info().backend == wgpu::Backend::Dx12;
         let tev = tev::Specializer::new(
             tev::TevMode::for_device(&device),
             tev::Maker {
@@ -1266,6 +1270,7 @@ impl Renderer {
                 passthrough,
                 uber: module,
                 uber_early: early_module,
+                dedup_shader_compile,
             },
         );
         let mut r = Renderer {
@@ -1340,6 +1345,7 @@ impl Renderer {
             gpu_meshes: None,
             making: Making(None),
             making_xfb: Making(None),
+            xfb_ahead: None,
             transforms_frame: None,
             transforms_held: None,
             mesh_runs: Vec::new(),
@@ -1468,6 +1474,7 @@ impl Renderer {
 
     fn warm_list(&mut self, keys: &[Vec<u32>], shipped: bool) -> usize {
         let early_z = self.early_z();
+        let aniso = self.aniso_enabled();
         let before = self.tev.asked();
         for k in keys {
             let Some((mut key, uid)) = Self::specialized_entry(k) else {
@@ -1475,9 +1482,9 @@ impl Renderer {
             };
             key.early_z &= early_z;
             if shipped {
-                self.tev.request_shipped(key, uid);
+                self.tev.request_shipped(key, uid, aniso);
             } else {
-                self.tev.request(key, uid, false);
+                self.tev.request(key, uid, aniso, false);
             }
         }
         self.tev.asked() - before
@@ -1633,25 +1640,28 @@ impl Renderer {
                 let start = (row * ow * 4) as usize;
                 data.extend_from_slice(&rgba[start..start + (w * 4) as usize]);
             }
-            self.queue.raw().write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
+            {
+                let _g = lost::guard(lost::Op::QueueWrite);
+                self.queue.raw().write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: level as u32,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
         self.insert_texture(texture, mip_count, decoded)
     }
@@ -2162,12 +2172,22 @@ impl Renderer {
         self.tev.ask_uber(key, true);
     }
 
+    /// Whether anisotropic filtering is currently on.
+    pub(crate) fn aniso_enabled(&self) -> bool {
+        !self.anisotropy().is_off()
+    }
+
     /// The draw's specialized shader (`tev::UBER` for none), asked for if it hasn't been.
     fn specialized(&mut self, state: &State, key: PipelineKey, mode: u32) -> u32 {
         if !self.tev.mode.specializes() {
             return tev::UBER;
         }
-        self.tev.request(key, tev::Uid::of(&state.bp, mode), true)
+        self.tev.request(
+            key,
+            tev::Uid::of(&state.bp, mode),
+            self.aniso_enabled(),
+            true,
+        )
     }
 
     /// Clears `rect` of the EFB as a copy with the clear bit does: color, alpha and depth as
@@ -2281,7 +2301,7 @@ impl Renderer {
             self.tev.collect();
         }
         let tev = if self.tev.uber(key).is_none() && mode[0] == MODE_CLEAR {
-            self.tev.request(key, tev::clear_uid(), true)
+            self.tev.request(key, tev::clear_uid(), false, true)
         } else {
             tev::UBER
         };
@@ -2626,9 +2646,12 @@ impl Renderer {
     /// pixel its 24-bit z as (z >> 16, z >> 8 & 0xFF, z & 0xFF, 255), from the scaled block's
     /// middle sample as `read_efb` takes color (the first sample of a multisampled EFB).
     fn read_efb_depth(&mut self) -> Vec<u8> {
-        let reader = self
-            .depth_reader
-            .get_or_insert_with(|| copy::DepthReader::new(&self.device, self.samples));
+        if self.depth_reader.is_none() {
+            self.take_copies_ahead();
+        }
+        let reader = self.depth_reader.get_or_insert_with(|| {
+            copy::DepthReader::new(&self.device, self.samples, self.cache.as_ref())
+        });
         let texture = reader.read(
             &self.device,
             &self.queue,
@@ -3322,11 +3345,28 @@ impl Renderer {
         // On GL a thread compiling holds the context's lock that the drawing thread waits on
         // (`needs::serial`): the first frame makes them.
         let serial = needs::serial(&self.device);
-        if !serial && self.gpu_xfb.is_none() && self.making_xfb.0.is_none() {
-            let (device, cache) = (self.device.clone(), self.cache.clone());
+        if !serial
+            && self.gpu_xfb.is_none()
+            && self.xfb_ahead.is_none()
+            && self.making_xfb.0.is_none()
+        {
+            let (device, cache, samples) = (self.device.clone(), self.cache.clone(), self.samples);
             self.making_xfb.0 = std::thread::Builder::new()
-                .name("the XFB copy's pipelines".to_owned())
-                .spawn(move || xfb::Pipelines::new(&device, cache.as_ref()))
+                .name("the copies' pipelines".to_owned())
+                .spawn(move || {
+                    let start = std::time::Instant::now();
+                    let xfb = xfb::Pipelines::new(&device, cache.as_ref());
+                    let made = start.elapsed();
+                    let depth = copy::DepthReader::new(&device, samples, cache.as_ref());
+                    if tev::stats_wanted() {
+                        eprintln!(
+                            "made ahead: the copy to the XFB's pipelines in {:.0} ms, the depth readback's in {:.0} ms",
+                            made.as_secs_f64() * 1000.0,
+                            (start.elapsed() - made).as_secs_f64() * 1000.0
+                        );
+                    }
+                    (xfb, depth)
+                })
                 .ok();
         }
         if self.gpu_meshes.is_some() || self.making.0.is_some() || serial {
@@ -3342,7 +3382,14 @@ impl Renderer {
                 if let Some((until, most)) = hold {
                     let _ = until.recv_timeout(most);
                 }
+                let start = std::time::Instant::now();
                 let made = gpu_mesh::GpuMeshes::new(&device, checks, cache.as_ref());
+                if tev::stats_wanted() {
+                    eprintln!(
+                        "made ahead: the transforms in {:.0} ms",
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
                 drop(held);
                 made
             })
@@ -3365,9 +3412,27 @@ impl Renderer {
         self.tev.hold_lists()
     }
 
-    /// Whether what [`Renderer::make_ahead`] makes is made (or wasn't asked for): the player holds
-    /// a console's first frame until it is, its meter showing, rather than freeze at the first
-    /// mesh (on the worker's driver, cold, the transforms took 7 s, past the boot's 5 to 7).
+    /// [`Renderer::hold_lists`], the lists' first `n` specialized pipelines made meanwhile all
+    /// the same, the transforms' hold or not: a power-on's first frames' (the lists are in the
+    /// order first asked for, the shipped list in a first run's), made during its boot.
+    pub fn hold_lists_after(&mut self, n: usize) -> ListsHeld {
+        self.tev.hold_lists_after(n)
+    }
+
+    /// Whether the lists' pipelines are held back ([`Renderer::hold_lists`], [`Renderer::make_ahead`]).
+    pub fn lists_held(&self) -> bool {
+        self.tev.lists_held()
+    }
+
+    /// Takes what the shader threads have finished so far without waiting for the rest (tests).
+    #[doc(hidden)]
+    pub fn collect_specialized(&mut self) {
+        self.tev.collect();
+    }
+
+    /// Whether what [`Renderer::make_ahead`] makes is made (or wasn't asked for). Until it is, a
+    /// frame is built on the CPU ([`Renderer::cpu_frame`]) rather than wait (on the worker's
+    /// driver, cold, the transforms took 7 s, past the boot's 4 to 7).
     pub fn made_ahead(&self) -> bool {
         self.making.done() && self.making_xfb.done()
     }
@@ -3395,16 +3460,28 @@ impl Renderer {
         }
     }
 
+    /// Takes the copy to the XFB's and the depth readback's pipelines made ahead, waiting for
+    /// them if they're still being made.
+    fn take_copies_ahead(&mut self) {
+        if let Some(Ok((xfb, depth))) = self.making_xfb.0.take().map(std::thread::JoinHandle::join)
+        {
+            self.xfb_ahead = Some(xfb);
+            if self.depth_reader.is_none() {
+                self.depth_reader = Some(depth);
+            }
+        }
+    }
+
     /// The copy to the XFB's pipelines: those made ahead ([`Renderer::make_ahead`]), waiting
     /// for them if they're still being made, else made now.
     fn xfb_pipelines(&mut self) -> xfb::Pipelines {
         if let Some(x) = &self.gpu_xfb {
             return x.pipelines.clone();
         }
-        match self.making_xfb.0.take().map(std::thread::JoinHandle::join) {
-            Some(Ok(p)) => p,
-            _ => xfb::Pipelines::new(&self.device, self.cache.as_ref()),
-        }
+        self.take_copies_ahead();
+        self.xfb_ahead
+            .take()
+            .unwrap_or_else(|| xfb::Pipelines::new(&self.device, self.cache.as_ref()))
     }
 
     /// Whether this frame's draws are built on the CPU, as the exact renderer builds them (F2),

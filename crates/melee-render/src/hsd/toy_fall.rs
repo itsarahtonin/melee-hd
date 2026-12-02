@@ -8,6 +8,19 @@ use super::draw::{Ctx, Image};
 use crate::mem::Dynamic;
 
 impl Ctx<'_> {
+    /// In widescreen, how many times as wide the screen is, for the trophy fall's copies of the
+    /// widened frame (`images[4..6]`, `fn_801A6A48`), not its fighter's own offscreen copies
+    /// (`images[0..4]`, whose camera isn't widened); None otherwise.
+    ///
+    /// As with Pokémon Stadium's feeds (`Ctx::screen_widening`), the frame copy takes a 490 by
+    /// 480 rectangle from the widened frame and draws it back through a widened sprite camera;
+    /// copying the narrowed columns that hold the 73:60 slice keeps it aligned with the 3D
+    /// trophy and prevents recursive squashing across feedback frames.
+    pub fn toy_fall_frame_widening(&self, n: u8) -> Option<f32> {
+        let aspect = self.hsd.widescreen?;
+        matches!(n, 4 | 5).then_some(aspect / crate::frame::GAME_ASPECT)
+    }
+
     /// Image `n` of the trophy fall (`toy_fall::IMAGES`' index), in the images' space, once
     /// the scene has made it.
     fn toy_fall_image(&mut self, n: u8) -> Option<Image> {
@@ -15,10 +28,14 @@ impl Ctx<'_> {
         if f.width == 0 {
             return None;
         }
-        let size = crate::gx::get_tex_buffer_size(f.width, f.height, f.format, 0, 0);
+        let width = match self.toy_fall_frame_widening(n) {
+            Some(k) => super::magnify::narrowed(f.width, k),
+            None => f.width,
+        };
+        let size = crate::gx::get_tex_buffer_size(width, f.height, f.format, 0, 0);
         Some(Image {
             ptr: self.space.dynamic(Dynamic::ToyFall(n), size),
-            width: f.width,
+            width,
             height: f.height,
             format: f.format,
             mipmap: false,
@@ -33,12 +50,17 @@ impl Ctx<'_> {
             self.hsd.note_once("a trophy fall copy without an image");
             return;
         };
+        let x = match self.toy_fall_frame_widening(n) {
+            Some(k) => super::magnify::widened_x(x, k),
+            None => x,
+        };
         self.copy_from_efb(&img, x, y, clear);
     }
 
-    /// Where a sprite of the trophy fall's image `n` finds its pixels.
-    pub fn toy_fall_buffer(&mut self, n: u8) -> Option<u32> {
-        self.toy_fall_image(n).map(|i| i.ptr)
+    /// Where a sprite of the trophy fall's image `n` finds its pixels and its texture's width
+    /// (narrowed for frame copies in widescreen).
+    pub fn toy_fall_sprite_image(&mut self, n: u8) -> Option<(u32, u16)> {
+        self.toy_fall_image(n).map(|i| (i.ptr, i.width))
     }
 
     /// Image `n` of Classic's horde intro (`intro_horde`'s index: color 0 to 2, depth 3 to
@@ -120,5 +142,24 @@ impl Ctx<'_> {
         gx.end();
         gx.set_color_update(GX_ENABLE);
         self.invalidate(super::state::STATE_ALL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::magnify::{narrowed, widened_x};
+    use crate::frame::GAME_ASPECT;
+
+    /// The trophy fall's frame copy (490 columns from x 60, `images[4..6]`) copies the 73:60
+    /// columns from the widened frame, while its fighter's own offscreen copies (`images[0..4]`)
+    /// stay 490 wide.
+    #[test]
+    fn toy_fall_frame_copy_columns_in_widescreen() {
+        for (aspect, want_x, want_w) in [(16.0 / 9.0, 142, 335), (21.0 / 9.0, 184, 256)] {
+            let k = aspect / GAME_ASPECT;
+            assert_eq!(widened_x(60, k), want_x);
+            assert_eq!(narrowed(490, k), want_w);
+            assert_eq!(widened_x(60, k) + narrowed(490, k), widened_x(550, k));
+        }
     }
 }
