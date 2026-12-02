@@ -15,6 +15,9 @@ use crate::gx::enums::*;
 use crate::gx::{Color, mem, reg};
 use crate::mem::Dynamic;
 
+/// Pokémon Stadium's text camera render callback (`fn_801D2ED0`).
+const STADIUM_TEXT_RENDER: u32 = 0x801D_2ED0;
+
 /// `ifMagnify`'s address and its image descriptors' place in it (`image_descs`).
 const MAGNIFY: u32 = 0x804A_1DE0;
 const IMAGE_DESCS: u32 = 0x74;
@@ -228,21 +231,24 @@ impl Ctx<'_> {
 
     /// Fountain of Dreams' reflection image, when `d` is the stage archive's descriptor its
     /// water shows: the stage rewrites that descriptor for an 80x60 image the reflection
-    /// camera's render is copied into (`grIzumi_801CCD98`), which the presentation keeps. In
-    /// widescreen it's wider ([`Ctx::reflection_widening`]).
+    /// camera's render is copied into (`grIzumi_801CCD98`), which the presentation keeps. When
+    /// `fod_reflection_ratio` or `widescreen` is set, it enlarges and widens
+    /// ([`Ctx::reflection_rect`]).
     pub fn reflection_image(&self, d: DataRef) -> Option<Image> {
         let r = self.game.gr.izumi_reflection()?;
         if r.image != Some(d) {
             return None;
         }
         let desc = &r.desc;
-        let width = self.reflection_widening().map_or(desc.width, |(w, _)| w);
+        let (width, height, _) = self
+            .reflection_rect()
+            .unwrap_or((desc.width, desc.height, 1.0));
         let format = desc.format as u32;
-        let size = crate::gx::get_tex_buffer_size(width, desc.height, format, 0, 0);
+        let size = crate::gx::get_tex_buffer_size(width, height, format, 0, 0);
         Some(Image {
             ptr: self.space.dynamic(Dynamic::Reflection, size),
             width,
-            height: desc.height,
+            height,
             format,
             mipmap: desc.mipmap != 0,
             min_lod: desc.minLOD,
@@ -250,25 +256,28 @@ impl Ctx<'_> {
         })
     }
 
-    /// In widescreen, how Fountain of Dreams' reflection is drawn: its image's width and how
-    /// many times as wide its camera sees, `(width, k)`; None at 73:60 or off the stage.
+    /// How Fountain of Dreams' reflection is drawn: its image's `(width, height)` in console
+    /// EFB pixels and how many times as wide its camera sees (`k`, 1.0 at 73:60); None off the
+    /// stage.
     ///
-    /// The water shows the reflection through a texture matrix the stage makes from the
-    /// reflection camera's projection (`grIzumi_801CCEA0`), which takes the game camera's
-    /// aspect, so the 80 by 60 image covers the game's 73:60 view and no more. Widescreen's
-    /// view reaches past it, where the matrix's coordinates leave the image and the clamped
-    /// edge texels streak across the water. So in widescreen the reflection camera sees as
-    /// much wider as its copy grows (whole texels each side, so the middle texels are the
-    /// 73:60 image's), and the matrix takes the same widening ([`widen_projection`]): the
-    /// image covers the widened view at the 73:60 image's texel size. With the reflection size
-    /// code's 640 by 480 image, which can't grow, the camera and matrix widen as the screen's
-    /// cameras do, its texels wider.
-    pub fn reflection_widening(&self) -> Option<(u16, f32)> {
-        let aspect = self.hsd.widescreen?;
+    /// With `fod_reflection_ratio: None` and 73:60 this is the stage's own
+    /// `(desc.width, desc.height, 1.0)` so native frames stay bit-for-bit identical. With
+    /// `Some(ratio)`, the corner enlarges inside the 640 by 480 EFB targeting `ratio` of full
+    /// EFB width, snapped to the nearest aspect-preserving even step.
+    ///
+    /// In widescreen, the water shows the reflection through a texture matrix the stage makes
+    /// from the reflection camera's projection (`grIzumi_801CCEA0`), which takes the game
+    /// camera's aspect, so an unwidened image covers only the game's 73:60 view and streaks
+    /// clamped edge texels across the added sides. Widening both the reflection camera and the
+    /// water's projective texture matrix ([`widen_projection`]) by `k` keeps the reflection
+    /// aligned across the widened water.
+    pub fn reflection_rect(&self) -> Option<(u16, u16, f32)> {
         let r = self.game.gr.izumi_reflection()?;
-        Some(widened_copy(
+        Some(enlarged_reflection(
             r.desc.width,
-            aspect / crate::frame::GAME_ASPECT,
+            r.desc.height,
+            self.hsd.fod_reflection_ratio,
+            self.hsd.widescreen,
         ))
     }
 
@@ -289,6 +298,39 @@ impl Ctx<'_> {
         false
     }
 
+    /// Whether camera `c` is Pokémon Stadium's text screen camera (its GObj's render
+    /// callback is `fn_801D2ED0`).
+    pub fn is_stadium_text_camera(&self, c: melee_sim::hsd::cobj::CObjId) -> bool {
+        use melee_sim::game::handles::CodeRef;
+        use melee_sim::game::state::Obj;
+        let world = &self.game.world;
+        let mut g = world.first_in(0x13);
+        while let Some(id) = g {
+            let o = world.gobj(id);
+            if o.obj == Some(Obj::CObj(c)) {
+                return o.render == Some(CodeRef(STADIUM_TEXT_RENDER));
+            }
+            g = o.next;
+        }
+        false
+    }
+
+    /// Enlarged `(width, height)` in console EFB pixels for Pokémon Stadium's text screen
+    /// (`SCREEN_TEXT`, natively 250 by 160), or None when inactive. With `stadium_screen_ratio:
+    /// None` returns the game's own size unchanged.
+    pub fn stadium_text_size(&self) -> Option<(u16, u16)> {
+        use melee_sim::game::gr::pokemon_stadium;
+        let s = self
+            .game
+            .gr
+            .stadium_screen(usize::from(pokemon_stadium::SCREEN_TEXT))?;
+        Some(enlarged_corner(
+            s.desc.width,
+            s.desc.height,
+            self.hsd.stadium_screen_ratio,
+        ))
+    }
+
     /// `grIzumi_801CCEA0`'s `lb_800122C8(refl->image, 0, 0, true)`: the reflection camera's
     /// render, in the EFB's top left corner, copied into the reflection image, and that corner
     /// cleared for the screen's pass.
@@ -303,20 +345,27 @@ impl Ctx<'_> {
 
     /// Pokémon Stadium's screen `n`'s image (`lb_800121FC`'s descriptor in the screen's user
     /// data), which the presentation keeps; in widescreen, a screen copied from the frame is
-    /// narrower ([`Ctx::screen_widening`]).
+    /// narrower ([`Ctx::screen_widening`]), and with `stadium_screen_ratio` set the text screen
+    /// enlarges inside the EFB ([`Ctx::stadium_text_size`]).
     pub fn screen_image(&self, n: u8) -> Option<Image> {
+        use melee_sim::game::gr::pokemon_stadium;
         let s = self.game.gr.stadium_screen(usize::from(n))?;
         let desc = &s.desc;
-        let width = match self.screen_widening(n) {
-            Some(k) => narrowed(desc.width, k),
-            None => desc.width,
+        let (width, height) = if n == pokemon_stadium::SCREEN_TEXT {
+            enlarged_corner(desc.width, desc.height, self.hsd.stadium_screen_ratio)
+        } else {
+            let w = match self.screen_widening(n) {
+                Some(k) => narrowed(desc.width, k),
+                None => desc.width,
+            };
+            (w, desc.height)
         };
         let format = desc.format as u32;
-        let size = crate::gx::get_tex_buffer_size(width, desc.height, format, 0, 0);
+        let size = crate::gx::get_tex_buffer_size(width, height, format, 0, 0);
         Some(Image {
             ptr: self.space.dynamic(Dynamic::Screen(n), size),
             width,
-            height: desc.height,
+            height,
             format,
             mipmap: desc.mipmap != 0,
             min_lod: desc.minLOD,
@@ -421,6 +470,76 @@ impl Ctx<'_> {
     }
 }
 
+fn gcd(mut a: u16, mut b: u16) -> u16 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// Aspect-preserving even step `(sw, sh)` for enlarging a `w` by `h` corner rectangle.
+fn corner_step(w: u16, h: u16) -> (u16, u16) {
+    let g = gcd(w, h).max(1);
+    let (mut sw, mut sh) = (w / g, h / g);
+    if !sw.is_multiple_of(2) || !sh.is_multiple_of(2) {
+        sw = sw.saturating_mul(2);
+        sh = sh.saturating_mul(2);
+    }
+    (sw, sh)
+}
+
+/// `(width, height)` inside the 640 by 480 EFB targeting `ratio` of full EFB width (`640 * ratio`),
+/// snapped to the nearest aspect-preserving even step ([`corner_step`]) and clamped to
+/// `[native, max_fitting_in_640x480]`. Returns `(w, h)` unchanged when `ratio` is `None`.
+pub fn enlarged_corner(w: u16, h: u16, ratio: Option<f32>) -> (u16, u16) {
+    let Some(ratio) = ratio else {
+        return (w, h);
+    };
+    if !ratio.is_finite() || w == 0 || h == 0 {
+        return (w, h);
+    }
+    let (sw, sh) = corner_step(w, h);
+    let n_max = (640 / sw).min(480 / sh);
+    if sw.saturating_mul(n_max) <= w || sh.saturating_mul(n_max) <= h {
+        return (w, h);
+    }
+    let target_w = 640.0 * ratio.clamp(0.0, 1.0);
+    let n = ((target_w / f32::from(sw)).round() as u16).min(n_max);
+    let (ew, eh) = (sw.saturating_mul(n), sh.saturating_mul(n));
+    if ew > w && eh > h { (ew, eh) } else { (w, h) }
+}
+
+/// Enlarged `(width, height, k)` for Fountain of Dreams' reflection copy and camera.
+///
+/// With `ratio: None`, keeps the game's height `h` and widens `w` with [`widened_copy`] when
+/// `widescreen` is set (bit-identical to native). With `Some(ratio)`, enlarges inside the 640 by
+/// 480 EFB targeting `ratio` of full EFB width, and in widescreen widens the copy via
+/// [`widened_copy`] (or fills all 640 columns at height `eh` when widening would exceed 640).
+pub fn enlarged_reflection(
+    w: u16,
+    h: u16,
+    ratio: Option<f32>,
+    widescreen: Option<f32>,
+) -> (u16, u16, f32) {
+    let Some(aspect) = widescreen else {
+        let (ew, eh) = enlarged_corner(w, h, ratio);
+        return (ew, eh, 1.0);
+    };
+    let k_want = (aspect / crate::frame::GAME_ASPECT).max(1.0);
+    let (base_w, base_k) = widened_copy(w, k_want);
+    let (ew, eh) = enlarged_corner(w, h, ratio);
+    if ew <= w && eh <= h {
+        return (base_w, h, base_k);
+    }
+    let side = (f32::from(ew) * (k_want - 1.0) / 2.0).ceil().max(0.0) as u16;
+    let wide = ew.saturating_add(2 * side);
+    if wide <= 640 {
+        (wide, eh, f32::from(wide) / f32::from(ew))
+    } else {
+        (640, eh, k_want)
+    }
+}
+
 /// A copy `w` console pixels wide of a camera's render, for that camera seeing `k` times as
 /// wide: its width, with the same whole number of texels added each side (so the middle `w`
 /// are the unwidened copy's), and how many times as wide the camera sees for it, at least `k`.
@@ -511,5 +630,111 @@ mod tests {
         assert_eq!(widened_x(640, k), 539);
         assert_eq!(widened_x(320, k), 320);
         assert_eq!(narrowed(124, k), 85);
+    }
+
+    /// Corner-copy enlargement leaves `None` untouched, preserves exact aspect ratio, snaps to
+    /// even steps inside the 640 by 480 EFB, and never shrinks below native.
+    #[test]
+    fn enlarged_corner_follows_ratio_and_clamps() {
+        // None and non-finite/low ratios stay exact native.
+        assert_eq!(enlarged_corner(80, 60, None), (80, 60));
+        assert_eq!(enlarged_corner(80, 60, Some(f32::NAN)), (80, 60));
+        assert_eq!(enlarged_corner(80, 60, Some(0.0)), (80, 60));
+        assert_eq!(enlarged_corner(80, 60, Some(0.125)), (80, 60));
+        assert_eq!(enlarged_corner(250, 160, None), (250, 160));
+        assert_eq!(enlarged_corner(250, 160, Some(0.39)), (250, 160));
+
+        // Fountain of Dreams (80x60): exact milestones and every 2.5% step from 12.5% to 100%.
+        assert_eq!(enlarged_corner(80, 60, Some(0.25)), (160, 120));
+        assert_eq!(enlarged_corner(80, 60, Some(0.50)), (320, 240));
+        assert_eq!(enlarged_corner(80, 60, Some(0.75)), (480, 360));
+        assert_eq!(enlarged_corner(80, 60, Some(1.0)), (640, 480));
+        assert_eq!(enlarged_corner(80, 60, Some(1.5)), (640, 480));
+        for step in 5..=40 {
+            let pct = step as f32 * 2.5;
+            let (w, h) = enlarged_corner(80, 60, Some(pct / 100.0));
+            assert!(
+                w >= 80 && h >= 60 && w <= 640 && h <= 480,
+                "pct {pct}: ({w}, {h})"
+            );
+            assert!(
+                w.is_multiple_of(2) && h.is_multiple_of(2),
+                "pct {pct}: odd ({w}, {h})"
+            );
+            assert_eq!(u32::from(w) * 60, u32::from(h) * 80, "pct {pct}: aspect");
+        }
+
+        // Pokémon Stadium text screen (250x160): exact 25:16 even steps from 39% to 94%.
+        assert_eq!(enlarged_corner(250, 160, Some(0.60)), (400, 256));
+        assert_eq!(enlarged_corner(250, 160, Some(0.94)), (600, 384));
+        assert_eq!(enlarged_corner(250, 160, Some(1.0)), (600, 384));
+        for pct in 39..=94 {
+            let (w, h) = enlarged_corner(250, 160, Some(pct as f32 / 100.0));
+            assert!(
+                w >= 250 && h >= 160 && w <= 600 && h <= 384,
+                "pct {pct}: ({w}, {h})"
+            );
+            assert!(
+                w.is_multiple_of(2) && h.is_multiple_of(2),
+                "pct {pct}: odd ({w}, {h})"
+            );
+            assert_eq!(u32::from(w) * 160, u32::from(h) * 250, "pct {pct}: aspect");
+        }
+
+        // Reflection size code (640x480) stays 640x480 at every ratio.
+        for ratio in [None, Some(0.125), Some(0.50), Some(1.0)] {
+            assert_eq!(enlarged_corner(640, 480, ratio), (640, 480));
+        }
+    }
+
+    /// Fountain of Dreams' reflection in widescreen: `None` and native 12.5% match `widened_copy`
+    /// exactly, while larger ratios enlarge in both axes within the 640 by 480 EFB and widen at
+    /// least `k`.
+    #[test]
+    fn enlarged_reflection_widescreen() {
+        let a16 = 16.0 / 9.0;
+        let a21 = 21.0 / 9.0;
+        assert_eq!(
+            enlarged_reflection(80, 60, None, Some(a16)),
+            (118, 60, 1.475)
+        );
+        assert_eq!(
+            enlarged_reflection(80, 60, Some(0.125), Some(a16)),
+            (118, 60, 1.475)
+        );
+        assert_eq!(
+            enlarged_reflection(80, 60, None, Some(a21)),
+            (154, 60, 154.0 / 80.0)
+        );
+        for aspect in [a16, a21] {
+            let k_want = aspect / crate::frame::GAME_ASPECT;
+            let (w1, h1, _) = enlarged_reflection(80, 60, None, Some(aspect));
+            for ratio in [0.25, 0.50, 0.75, 1.0] {
+                let (w, h, k) = enlarged_reflection(80, 60, Some(ratio), Some(aspect));
+                assert!(
+                    w > w1 && h > h1,
+                    "aspect {aspect:.2} ratio {ratio}: ({w}, {h}) <= ({w1}, {h1})"
+                );
+                assert!(w <= 640 && h <= 480, "exceeds EFB: ({w}, {h})");
+                assert!(w.is_multiple_of(2) && h.is_multiple_of(2), "odd ({w}, {h})");
+                assert!(
+                    k >= k_want - 1e-4,
+                    "aspect {aspect:.2} ratio {ratio}: k {k} < {k_want}"
+                );
+            }
+            // 50% in 16:9: 320x240 widened to 468x240.
+            let (w50, h50, _) = enlarged_reflection(80, 60, Some(0.50), Some(a16));
+            assert_eq!((w50, h50), (468, 240));
+            // 100% fills all 640x480 with k_want.
+            let (w100, h100, k100) = enlarged_reflection(80, 60, Some(1.0), Some(aspect));
+            assert_eq!((w100, h100), (640, 480));
+            assert!((k100 - k_want).abs() < 1e-5);
+            // Reflection size code (640x480) keeps 640x480 and k_want at every ratio.
+            for ratio in [None, Some(0.50), Some(1.0)] {
+                let (w, h, k) = enlarged_reflection(640, 480, ratio, Some(aspect));
+                assert_eq!((w, h), (640, 480));
+                assert!((k - k_want).abs() < 1e-5);
+            }
+        }
     }
 }

@@ -273,6 +273,10 @@ struct Args {
     /// version's stock icons (`melee_render::cosmetic`).
     no_screen_shake: bool,
     pal_stock_icons: bool,
+    /// Target share of the 640 by 480 EFB width for Fountain of Dreams' reflection and Pokémon
+    /// Stadium's text screen, or None for native console sizes.
+    fod_reflection_ratio: Option<f32>,
+    stadium_screen_ratio: Option<f32>,
     /// Keeps the renderer on the game's thread instead of threads of its own.
     one_thread: bool,
     /// Samples a pixel: 4 for MSAA, 1 as the console draws.
@@ -431,6 +435,8 @@ fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         aspect: present::Aspect::GAME,
         no_screen_shake: false,
         pal_stock_icons: false,
+        fod_reflection_ratio: None,
+        stadium_screen_ratio: None,
         one_thread: false,
         msaa: 1,
         anisotropy: melee_gpu::Anisotropy::OFF,
@@ -3262,6 +3268,10 @@ impl App {
                 self.frames.hsd.no_screen_shake,
                 self.frames.hsd.pal_stock_icons,
             ),
+            corner_copies: (
+                self.frames.hsd.fod_reflection_ratio,
+                self.frames.hsd.stadium_screen_ratio,
+            ),
             notes: format!("{:?}", self.frames.hsd.notes),
         };
         let live = capture::Live {
@@ -3915,6 +3925,8 @@ impl App {
         if change.cosmetic {
             self.args.no_screen_shake = new.no_screen_shake;
             self.args.pal_stock_icons = new.pal_stock_icons;
+            self.args.fod_reflection_ratio = new.fod_reflection_ratio;
+            self.args.stadium_screen_ratio = new.stadium_screen_ratio;
             cosmetic_frames(&mut self.frames, &self.args);
         }
         self.args.scale = new.scale;
@@ -6512,11 +6524,13 @@ fn settings_of(args: &Args) -> front::Settings {
     s
 }
 
-/// Slippi's cosmetic codes the command line or the settings turned on, to the frames, which
-/// do them (`melee_render::cosmetic`).
+/// Presentation frame settings the command line or the settings turned on, to the frames, which
+/// do them (`melee_render::cosmetic`, corner-copy resolutions).
 fn cosmetic_frames(frames: &mut Frames, args: &Args) {
     frames.hsd.no_screen_shake = args.no_screen_shake;
     frames.hsd.pal_stock_icons = args.pal_stock_icons;
+    frames.hsd.fod_reflection_ratio = args.fod_reflection_ratio;
+    frames.hsd.stadium_screen_ratio = args.stadium_screen_ratio;
 }
 
 /// The command line with the settings in it.
@@ -6524,6 +6538,8 @@ fn with_settings(mut a: Args, s: &front::Settings) -> Args {
     a.aspect = s.aspect;
     a.no_screen_shake = s.no_screen_shake;
     a.pal_stock_icons = s.pal_stock_icons;
+    a.fod_reflection_ratio = s.fod_reflection_ratio();
+    a.stadium_screen_ratio = s.stadium_screen_ratio();
     a.fullscreen = s.fullscreen;
     a.scale = s.scale;
     a.msaa = if s.msaa { 4 } else { 1 };

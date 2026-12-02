@@ -42,6 +42,18 @@ pub const MAX_MARGIN_MS: f32 = 8.0;
 /// Sharpening's strength until the player picks one, in percent.
 pub const DEFAULT_SHARPNESS: u32 = 50;
 
+/// Fountain of Dreams' reflection resolution (% of full 640 by 480 EFB width): native is 12.5%
+/// (80 by 60 at 1x), full EFB is 100% (640 by 480 at 1x), default 50% (320 by 240 at 1x).
+pub const MIN_FOD_REFLECTION_RES: f32 = 12.5;
+pub const MAX_FOD_REFLECTION_RES: f32 = 100.0;
+pub const DEFAULT_FOD_REFLECTION_RES: f32 = 50.0;
+
+/// Pokémon Stadium's text screen resolution (% of full 640 by 480 EFB width): native is 39%
+/// (250 by 160 at 1x), full aspect-preserving EFB is 94% (600 by 384 at 1x), default 60%.
+pub const MIN_STADIUM_SCREEN_RES: u32 = 39;
+pub const MAX_STADIUM_SCREEN_RES: u32 = 94;
+pub const DEFAULT_STADIUM_SCREEN_RES: u32 = 60;
+
 /// The panel's Display section's warning when the player draws with the software rasterizer
 /// `adapter` (`melee_gpu::needs::software`).
 pub fn software_warning(adapter: &str) -> String {
@@ -243,6 +255,14 @@ pub struct Settings {
     pub screen_filter: ScreenFilter,
     pub preset_folder: String,
     pub preset: String,
+    /// Fountain of Dreams' water reflection above native 80 by 60, and its target share of full
+    /// EFB width in percent (`12.5..=100.0`, default on at 50%).
+    pub fod_reflection: bool,
+    pub fod_reflection_res: f32,
+    /// Pokémon Stadium's jumbotron text screen above native 250 by 160, and its target share of
+    /// full EFB width in percent (`39..=94`, default on at 60%).
+    pub stadium_screen: bool,
+    pub stadium_screen_res: u32,
     /// Draws with the fast renderer (docs/fast-renderer.md) rather than the exact one.
     pub fast_renderer: bool,
     /// High refresh: on is Extrapolate (the panel's toggle); the command line can give
@@ -310,7 +330,7 @@ pub struct LowSpec {
 /// strength stays), the fast renderer and High refresh off (no prediction, a frame a tick); the
 /// latency settings, the audio and the game are untouched. Task 18's screen filter joins the
 /// list, off: an entry here is all that's needed, the help line included.
-pub const LOW_SPEC: [LowSpec; 8] = [
+pub const LOW_SPEC: [LowSpec; 10] = [
     LowSpec {
         key: "scale",
         low: "1",
@@ -401,6 +421,32 @@ pub const LOW_SPEC: [LowSpec; 8] = [
                 true
             }
             None => false,
+        },
+    },
+    LowSpec {
+        key: "fod-reflection",
+        low: "off",
+        what: Text::LowSpecFodReflection,
+        get: |s| if s.fod_reflection { "on" } else { "off" }.to_owned(),
+        set: |s, v| match v {
+            "on" | "off" => {
+                s.fod_reflection = v == "on";
+                true
+            }
+            _ => false,
+        },
+    },
+    LowSpec {
+        key: "stadium-screen",
+        low: "off",
+        what: Text::LowSpecStadiumScreen,
+        get: |s| if s.stadium_screen { "on" } else { "off" }.to_owned(),
+        set: |s, v| match v {
+            "on" | "off" => {
+                s.stadium_screen = v == "on";
+                true
+            }
+            _ => false,
         },
     },
     LowSpec {
@@ -545,6 +591,10 @@ impl Default for Settings {
             screen_filter: ScreenFilter::None,
             preset_folder: String::new(),
             preset: String::new(),
+            fod_reflection: true,
+            fod_reflection_res: DEFAULT_FOD_REFLECTION_RES,
+            stadium_screen: true,
+            stadium_screen_res: DEFAULT_STADIUM_SCREEN_RES,
             // The fast renderer by default since 2026-11-20 (Sarah).
             fast_renderer: true,
             // Both on by default since 2026-11-14 (Sarah).
@@ -630,6 +680,12 @@ impl Settings {
             self.preset_folder,
             self.preset,
         ) + &*format!(
+            "fod-reflection = {}\nfod-reflection-resolution = {}\nstadium-screen = {}\nstadium-screen-resolution = {}\n",
+            on(self.fod_reflection),
+            self.fod_reflection_res,
+            on(self.stadium_screen),
+            self.stadium_screen_res,
+        ) + &*format!(
             "update-check = {}\nlanguage = {}\n",
             on(self.update_check),
             self.language.key()
@@ -684,6 +740,18 @@ impl Settings {
                 (l.set)(self, &was);
             }
         }
+    }
+
+    /// Target EFB width ratio for Fountain of Dreams' reflection, or None for native 80 by 60.
+    pub fn fod_reflection_ratio(&self) -> Option<f32> {
+        self.fod_reflection
+            .then_some(self.fod_reflection_res / 100.0)
+    }
+
+    /// Target EFB width ratio for Pokémon Stadium's text screen, or None for native 250 by 160.
+    pub fn stadium_screen_ratio(&self) -> Option<f32> {
+        self.stadium_screen
+            .then_some(self.stadium_screen_res as f32 / 100.0)
     }
 
     /// The present's filters these settings ask for.
@@ -807,6 +875,33 @@ impl Settings {
                     v.clone_into(&mut self.preset_folder)
                 }
                 "screen-preset" if !given.screen_filter => v.clone_into(&mut self.preset),
+                "fod-reflection" => {
+                    if let Some(b) = on(v) {
+                        self.fod_reflection = b;
+                    }
+                }
+                "fod-reflection-resolution" => {
+                    if let Some(p) = v.parse::<f32>().ok().filter(|p| {
+                        p.is_finite()
+                            && (MIN_FOD_REFLECTION_RES..=MAX_FOD_REFLECTION_RES).contains(p)
+                    }) {
+                        self.fod_reflection_res = p;
+                    }
+                }
+                "stadium-screen" => {
+                    if let Some(b) = on(v) {
+                        self.stadium_screen = b;
+                    }
+                }
+                "stadium-screen-resolution" => {
+                    if let Some(p) = v
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|p| (MIN_STADIUM_SCREEN_RES..=MAX_STADIUM_SCREEN_RES).contains(p))
+                    {
+                        self.stadium_screen_res = p;
+                    }
+                }
                 "renderer" if !given.renderer => match v {
                     "fast" => self.fast_renderer = true,
                     "exact" => self.fast_renderer = false,
@@ -1532,6 +1627,38 @@ impl Panel {
                     }
                 }
                 help(ui, Text::ScreenFilterHelp.get());
+                ui.label("");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.fod_reflection, Text::FodReflection.get());
+                    ui.add_enabled(
+                        s.fod_reflection,
+                        egui::Slider::new(
+                            &mut s.fod_reflection_res,
+                            MIN_FOD_REFLECTION_RES..=MAX_FOD_REFLECTION_RES,
+                        )
+                        .step_by(2.5)
+                        .max_decimals(1)
+                        .suffix("%")
+                        .text(Text::FodReflectionNative.get()),
+                    );
+                });
+                ui.end_row();
+                help(ui, Text::FodReflectionHelp.get());
+                ui.label("");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.stadium_screen, Text::StadiumScreen.get());
+                    ui.add_enabled(
+                        s.stadium_screen,
+                        egui::Slider::new(
+                            &mut s.stadium_screen_res,
+                            MIN_STADIUM_SCREEN_RES..=MAX_STADIUM_SCREEN_RES,
+                        )
+                        .suffix("%")
+                        .text(Text::StadiumScreenNative.get()),
+                    );
+                });
+                ui.end_row();
+                help(ui, Text::StadiumScreenHelp.get());
                 ui.label(Text::Renderer.get());
                 let fast = &mut s.fast_renderer;
                 let shown = *fast && !opengl;
@@ -2012,6 +2139,10 @@ mod tests {
             screen_filter: ScreenFilter::Preset,
             preset_folder: "D:/slang-shaders".to_owned(),
             preset: "crt/crt-geom.slangp".to_owned(),
+            fod_reflection: false,
+            fod_reflection_res: 75.0,
+            stadium_screen: false,
+            stadium_screen_res: 85,
             fast_renderer: false,
             high_refresh: Mode::Off,
             present: Present::Immediate,
@@ -2069,6 +2200,11 @@ mod tests {
             sharpening: rng.yes(),
             sharpness: rng.below(101) as u32,
             screen_filter: rng.pick(&ScreenFilter::CHOICES.map(|(f, _)| f)),
+            fod_reflection: rng.yes(),
+            fod_reflection_res: (5 + rng.below(36)) as f32 * 2.5,
+            stadium_screen: rng.yes(),
+            stadium_screen_res: MIN_STADIUM_SCREEN_RES
+                + rng.below((MAX_STADIUM_SCREEN_RES - MIN_STADIUM_SCREEN_RES + 1) as u64) as u32,
             fast_renderer: rng.yes(),
             high_refresh: rng.pick(&[Mode::Off, Mode::Interpolate, Mode::Extrapolate]),
             present: rng.pick(&Present::CHOICES.map(|(p, _)| p)),
@@ -2110,6 +2246,8 @@ mod tests {
                 supersampling: 1,
                 sharpening: false,
                 screen_filter: ScreenFilter::None,
+                fod_reflection: false,
+                stadium_screen: false,
                 fast_renderer: true,
                 high_refresh: Mode::Off,
                 low_spec: s.low_spec.clone(),
@@ -2217,7 +2355,7 @@ mod tests {
         let file = s.save();
         assert!(
             file.contains(
-                "low-spec = on\nlow-spec-saved = scale = auto\nlow-spec-saved = msaa = 4\nlow-spec-saved = high-refresh = interpolate\n"
+                "low-spec = on\nlow-spec-saved = scale = auto\nlow-spec-saved = msaa = 4\nlow-spec-saved = fod-reflection = on\nlow-spec-saved = stadium-screen = on\nlow-spec-saved = high-refresh = interpolate\n"
             ),
             "{file}"
         );
@@ -2274,12 +2412,93 @@ mod tests {
         assert!(legacy.hide_cursor);
     }
 
+    /// Fountain of Dreams reflection and Pokémon Stadium screen default on at 50% / 60%,
+    /// round-trip through `settings.txt` (including fractional 12.5% and boundary percentages),
+    /// keep defaults when absent from legacy files, reject out-of-range values, and toggle off
+    /// and back cleanly under Low-spec mode while keeping the chosen slider percentages.
+    #[test]
+    fn corner_copy_settings_default_round_trip_and_low_spec() {
+        let s = Settings::default();
+        assert!(s.fod_reflection);
+        assert_eq!(s.fod_reflection_res, DEFAULT_FOD_REFLECTION_RES);
+        assert_eq!(s.fod_reflection_ratio(), Some(0.50));
+        assert!(s.stadium_screen);
+        assert_eq!(s.stadium_screen_res, DEFAULT_STADIUM_SCREEN_RES);
+        assert_eq!(s.stadium_screen_ratio(), Some(0.60));
+        let saved = s.save();
+        assert!(saved.contains("fod-reflection = on\n"));
+        assert!(saved.contains("fod-reflection-resolution = 50\n"));
+        assert!(saved.contains("stadium-screen = on\n"));
+        assert!(saved.contains("stadium-screen-resolution = 60\n"));
+
+        for (fod_on, fod_res, ps_on, ps_res) in [
+            (true, 12.5_f32, true, 39u32),
+            (true, 25.0, true, 60),
+            (true, 75.0, true, 80),
+            (true, 100.0, true, 94),
+            (false, 50.0, false, 60),
+            (false, 12.5, true, 94),
+        ] {
+            let was = Settings {
+                fod_reflection: fod_on,
+                fod_reflection_res: fod_res,
+                stadium_screen: ps_on,
+                stadium_screen_res: ps_res,
+                ..Settings::default()
+            };
+            let back = kept(&was);
+            assert_eq!(back, was, "{}", was.save());
+            assert_eq!(
+                back.fod_reflection_ratio(),
+                fod_on.then_some(fod_res / 100.0)
+            );
+            assert_eq!(
+                back.stadium_screen_ratio(),
+                ps_on.then_some(ps_res as f32 / 100.0)
+            );
+        }
+
+        // Absent keys in an older settings.txt preserve defaults (On at 50% / 60%).
+        let mut legacy = Settings::default();
+        legacy.restore(
+            "fullscreen = true\nsettings-version = 2\n",
+            &Given::default(),
+        );
+        assert!(legacy.fod_reflection && legacy.fod_reflection_res == 50.0);
+        assert!(legacy.stadium_screen && legacy.stadium_screen_res == 60);
+
+        // Out-of-range or malformed values leave the settings untouched.
+        legacy.restore(
+            "fod-reflection = maybe\nfod-reflection-resolution = 10\nfod-reflection-resolution = 101\nfod-reflection-resolution = NaN\nstadium-screen = maybe\nstadium-screen-resolution = 38\nstadium-screen-resolution = 95\n",
+            &Given::default(),
+        );
+        assert!(legacy.fod_reflection && legacy.fod_reflection_res == 50.0);
+        assert!(legacy.stadium_screen && legacy.stadium_screen_res == 60);
+
+        // Low-spec turns both off while keeping slider percentages, and restores both cleanly.
+        let mut ls = Settings {
+            fod_reflection: true,
+            fod_reflection_res: 75.0,
+            stadium_screen: true,
+            stadium_screen_res: 85,
+            ..Settings::default()
+        };
+        ls.low_spec_on();
+        assert!(!ls.fod_reflection && ls.fod_reflection_ratio().is_none());
+        assert!(!ls.stadium_screen && ls.stadium_screen_ratio().is_none());
+        assert_eq!(ls.fod_reflection_res, 75.0);
+        assert_eq!(ls.stadium_screen_res, 85);
+        ls.low_spec_off();
+        assert!(ls.fod_reflection && ls.fod_reflection_res == 75.0);
+        assert!(ls.stadium_screen && ls.stadium_screen_res == 85);
+    }
+
     /// The switch's help line, its list from [`LOW_SPEC`].
     #[test]
     fn low_spec_help_lists_what_it_turns_off() {
         assert_eq!(
             low_spec_help(),
-            "Turns off what costs the most to draw: resolutions above the console's, antialiasing, texture filtering, supersampling, sharpening, the screen filter, the exact renderer and high refresh. Turning it off puts your settings back."
+            "Turns off what costs the most to draw: resolutions above the console's, antialiasing, texture filtering, supersampling, sharpening, the screen filter, high-res Fountain of Dreams reflection, high-res Pokémon Stadium screen, the exact renderer and high refresh. Turning it off puts your settings back."
         );
     }
 

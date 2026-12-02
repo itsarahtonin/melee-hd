@@ -971,8 +971,19 @@ mod tests {
     fn left_and_right_step_sliders_and_numbers() {
         let mut h = Harness::new(Tab::Settings);
         h.press(&[Nav::Down]);
+        // The first enabled slider is Fountain of Dreams reflection.
+        h.down_to_role(accesskit::Role::Slider);
+        let fod = h.panel.settings.fod_reflection_res;
+        h.press(&[Nav::Right]);
+        assert!(h.panel.settings.fod_reflection_res > fod);
+        h.press(&[Nav::Left]);
+        assert_eq!(h.panel.settings.fod_reflection_res, fod);
+        // Added delay sits right after Present in Latency.
+        h.down_to(
+            accesskit::Role::ComboBox,
+            crate::present::Present::Mailbox.name(),
+        );
         h.down_to_role(accesskit::Role::SpinButton);
-        // The first number is Added delay.
         let delay = h.panel.settings.added_delay;
         let boxed = h.focused();
         h.press(&[Nav::Right]);

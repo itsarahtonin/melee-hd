@@ -122,6 +122,8 @@ texts! {
     LowSpecSupersampling = "supersampling";
     LowSpecSharpening = "sharpening";
     LowSpecScreenFilter = "the screen filter";
+    LowSpecFodReflection = "high-res Fountain of Dreams reflection";
+    LowSpecStadiumScreen = "high-res Pokémon Stadium screen";
     LowSpecRenderer = "the exact renderer";
     LowSpecHighRefresh = "high refresh";
     /// A list's separator, and its last two items joined.
@@ -170,6 +172,13 @@ texts! {
     /// The notice over the picture when a preset fails (`crate::present::PresetNotice`): its
     /// file's name and why, on one line.
     PresetNotice = "The preset {name} couldn't be loaded: {why}";
+    /// Fountain of Dreams reflection and Pokémon Stadium text screen corner-copy settings.
+    FodReflection = "Fountain of Dreams reflection";
+    FodReflectionNative = "Native: 12.5% (80x60 at 1x)";
+    FodReflectionHelp = "Draws Fountain of Dreams' water reflection at this share of the frame. Console native is 12.5% (80x60 at 1x).";
+    StadiumScreen = "Pokémon Stadium screen";
+    StadiumScreenNative = "Native: 39% (250x160 at 1x)";
+    StadiumScreenHelp = "Draws Pokémon Stadium's scoreboard screen at this share of the frame width. Console native is 39% (250x160 at 1x).";
     Renderer = "Renderer";
     /// The Renderer setting's choices and help lines (Sarah, 2026-11-20: signed off, Fast's line
     /// with "giving high performance" for "for low-end PCs").

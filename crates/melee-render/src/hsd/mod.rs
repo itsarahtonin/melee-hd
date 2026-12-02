@@ -106,6 +106,14 @@ pub struct Hsd {
     /// The aspect ratio the frame is shown at, when wider than the game's 73:60
     /// (`frame::GAME_ASPECT`; see `frame::widen`).
     pub widescreen: Option<f32>,
+    /// Target share of the 640 by 480 EFB width for Fountain of Dreams' water reflection
+    /// (`hsd::magnify::enlarged_reflection`, native 80 by 60 is 0.125), or None for the console's
+    /// native size.
+    pub fod_reflection_ratio: Option<f32>,
+    /// Target share of the 640 by 480 EFB width for Pokémon Stadium's jumbotron text screen
+    /// (`hsd::magnify::enlarged_corner`, native 250 by 160 is ~0.39), or None for the console's
+    /// native size.
+    pub stadium_screen_ratio: Option<f32>,
     /// Slippi's cosmetic codes, done in the presentation (`crate::cosmetic`): the game camera
     /// drawn without the quake's displacement, and the stock icons as the PAL version draws
     /// them.

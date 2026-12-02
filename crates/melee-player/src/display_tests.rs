@@ -91,6 +91,8 @@ impl Viewer {
         args.aspect = shown.aspect;
         args.no_screen_shake = shown.no_screen_shake;
         args.pal_stock_icons = shown.pal_stock_icons;
+        args.fod_reflection_ratio = shown.fod_reflection_ratio;
+        args.stadium_screen_ratio = shown.stadium_screen_ratio;
         frames.hsd.widescreen = shown.aspect.widescreen();
         crate::cosmetic_frames(&mut frames, &args);
         s.set_aspect(shown.aspect);
@@ -121,6 +123,8 @@ impl Viewer {
         if change.cosmetic {
             self.args.no_screen_shake = new.no_screen_shake;
             self.args.pal_stock_icons = new.pal_stock_icons;
+            self.args.fod_reflection_ratio = new.fod_reflection_ratio;
+            self.args.stadium_screen_ratio = new.stadium_screen_ratio;
             crate::cosmetic_frames(&mut self.frames, &self.args);
         }
         if change.efb {

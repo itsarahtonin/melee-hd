@@ -37,6 +37,8 @@ pub struct Display {
     pub aspect: Aspect,
     pub no_screen_shake: bool,
     pub pal_stock_icons: bool,
+    pub fod_reflection_ratio: Option<f32>,
+    pub stadium_screen_ratio: Option<f32>,
     pub present: Present,
     pub fullscreen: bool,
 }
@@ -52,6 +54,8 @@ impl Display {
             aspect: s.aspect,
             no_screen_shake: s.no_screen_shake,
             pal_stock_icons: s.pal_stock_icons,
+            fod_reflection_ratio: s.fod_reflection_ratio(),
+            stadium_screen_ratio: s.stadium_screen_ratio(),
             present: s.present,
             fullscreen: s.fullscreen,
         }
@@ -98,7 +102,8 @@ pub struct Change {
     /// The aspect ratio: the frames' widening, the session's fighters drawn in the added
     /// sides, the present's ratio.
     pub aspect: bool,
-    /// Slippi's cosmetic codes, which the frames do.
+    /// Presentation frame settings (`cosmetic_frames`: Slippi's cosmetic codes and corner-copy
+    /// resolution ratios), which the frames do.
     pub cosmetic: bool,
     /// The internal resolution: the scale asked for, Supersampling's factor or the aspect,
     /// which the EFB's size follows.
@@ -130,8 +135,17 @@ impl Change {
             texture_filtering: old.anisotropy != new.anisotropy,
             filters,
             aspect,
-            cosmetic: (old.no_screen_shake, old.pal_stock_icons)
-                != (new.no_screen_shake, new.pal_stock_icons),
+            cosmetic: (
+                old.no_screen_shake,
+                old.pal_stock_icons,
+                old.fod_reflection_ratio,
+                old.stadium_screen_ratio,
+            ) != (
+                new.no_screen_shake,
+                new.pal_stock_icons,
+                new.fod_reflection_ratio,
+                new.stadium_screen_ratio,
+            ),
             efb: old.scale != new.scale
                 || old.filters.supersampling != new.filters.supersampling
                 || aspect,
@@ -330,6 +344,38 @@ mod tests {
                 },
             ),
             (
+                "Fountain of Dreams reflection",
+                change(|s| s.fod_reflection = !s.fod_reflection),
+                Change {
+                    cosmetic: true,
+                    ..none
+                },
+            ),
+            (
+                "Fountain of Dreams reflection resolution",
+                change(|s| s.fod_reflection_res = 75.0),
+                Change {
+                    cosmetic: true,
+                    ..none
+                },
+            ),
+            (
+                "Pokémon Stadium screen",
+                change(|s| s.stadium_screen = !s.stadium_screen),
+                Change {
+                    cosmetic: true,
+                    ..none
+                },
+            ),
+            (
+                "Pokémon Stadium screen resolution",
+                change(|s| s.stadium_screen_res = 80),
+                Change {
+                    cosmetic: true,
+                    ..none
+                },
+            ),
+            (
                 "present",
                 change(|s| s.present = Present::Immediate),
                 Change {
@@ -416,6 +462,23 @@ mod tests {
         for (what, edit) in edits {
             assert!(!change(edit).any(), "{what}");
         }
+        // Corner-copy resolution sliders change nothing while their checkboxes are off.
+        let off = Settings {
+            fod_reflection: false,
+            stadium_screen: false,
+            ..base()
+        };
+        let mut off_moved = off.clone();
+        off_moved.fod_reflection_res = 100.0;
+        off_moved.stadium_screen_res = 94;
+        assert!(
+            !Change::between(
+                Some(&Display::of(&off, false)),
+                &Display::of(&off_moved, false)
+            )
+            .any(),
+            "corner-copy sliders while off"
+        );
     }
 
     /// Low-spec mode's switch applies everything it turns off at once, and turned off again,
@@ -436,7 +499,7 @@ mod tests {
         low.low_spec_on();
         let on = Change::between(Some(&Display::of(&old, false)), &Display::of(&low, false));
         assert!(
-            on.efb && on.kind && on.texture_filtering && on.filters && on.redraws(),
+            on.efb && on.kind && on.texture_filtering && on.filters && on.cosmetic && on.redraws(),
             "{on:?}"
         );
         let mut back = low.clone();

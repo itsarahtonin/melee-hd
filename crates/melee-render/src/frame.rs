@@ -543,14 +543,29 @@ impl Ctx<'_> {
                         v = x;
                     }
                 }
-                // Fountain of Dreams' reflection, which the water shows across the widened
-                // view: its camera and copy widen with it (`Ctx::reflection_widening`).
-                if let Some((width, k)) = self.reflection_widening()
-                    && self.is_reflection_camera(*c)
+                // Fountain of Dreams' reflection: widens in widescreen and enlarges inside the
+                // EFB when `fod_reflection_ratio` is set (`Ctx::reflection_rect`).
+                if (self.is_reflection_camera(*c) || camera_copies_reflection(&draws[i + 1..]))
+                    && let Some((width, height, k)) = self.reflection_rect()
                 {
                     v.viewport[1] = v.viewport[0] + f32::from(width);
+                    v.viewport[3] = v.viewport[2] + f32::from(height);
                     v.scissor[1] = v.scissor[0] + width;
-                    widen(&mut v, k);
+                    v.scissor[3] = v.scissor[2] + height;
+                    if k != 1.0 {
+                        widen(&mut v, k);
+                    }
+                }
+                // Pokémon Stadium's text screen: enlarges inside the EFB when
+                // `stadium_screen_ratio` is set (`Ctx::stadium_text_size`).
+                else if (self.is_stadium_text_camera(*c)
+                    || camera_copies_stadium_text(&draws[i + 1..]))
+                    && let Some((width, height)) = self.stadium_text_size()
+                {
+                    v.viewport[1] = v.viewport[0] + f32::from(width);
+                    v.viewport[3] = v.viewport[2] + f32::from(height);
+                    v.scissor[1] = v.scissor[0] + width;
+                    v.scissor[3] = v.scissor[2] + height;
                 }
                 // Cameras that draw to the screen (not a shadow's, a magnifier bubble's, or
                 // a full-viewport copy camera's like results portraits, Classic's horde intro
@@ -946,6 +961,40 @@ fn widen(v: &mut melee_sim::hsd::display::CameraView, k: f32) {
     }
 }
 
+/// The draw immediately following the current camera's `Draw::EndCamera`, if no nested
+/// `Draw::Camera` precedes it.
+fn draw_after_camera(after: &[Draw]) -> Option<&Draw> {
+    let mut iter = after.iter();
+    for d in &mut iter {
+        match d {
+            Draw::EndCamera => return iter.next(),
+            Draw::Camera(..) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the camera whose remaining draws start at `after` is immediately followed by
+/// `Draw::ReflectionCopy` (covers synthetic tests without a reflection camera GObj).
+fn camera_copies_reflection(after: &[Draw]) -> bool {
+    matches!(draw_after_camera(after), Some(Draw::ReflectionCopy))
+}
+
+/// Whether the camera whose remaining draws start at `after` is immediately followed by a
+/// clearing copy of Pokémon Stadium's text screen at `(0, 0)`.
+fn camera_copies_stadium_text(after: &[Draw]) -> bool {
+    matches!(
+        draw_after_camera(after),
+        Some(Draw::ScreenCopy {
+            screen: melee_sim::game::gr::pokemon_stadium::SCREEN_TEXT,
+            x: 0,
+            y: 0,
+            clear: true,
+        })
+    )
+}
+
 /// Whether a camera whose remaining draws start at `after` renders into an EFB-to-texture copy
 /// and clears its region before ending, rather than leaving its picture on screen: results
 /// portraits (`ResultsCopy`), Classic's horde intro splashes (`IntroCopy`), the trophy fall's
@@ -1228,5 +1277,130 @@ mod tests {
             run_camera_projection(base, &[Draw::Camera(CObjId(0), 0), Draw::EndCamera], None),
             base.projection
         );
+    }
+
+    #[test]
+    fn corner_cameras_follow_ratios_and_stay_exact_by_default() {
+        use melee_data::archive::{ArchiveId, DataRef};
+        use melee_sim::game::gr::{fountain_of_dreams, pokemon_stadium};
+
+        let mut game = Game::default();
+        game.gr.raw_parts_mut().izumi.reflection = Some(fountain_of_dreams::Reflection {
+            image: Some(DataRef {
+                archive: ArchiveId(0),
+                offset: 0,
+            }),
+            desc: pokemon_stadium::screen_image(80, 60, 4),
+            ..Default::default()
+        });
+        game.gr.raw_parts_mut().stadium.screens[pokemon_stadium::SCREEN_TEXT as usize] =
+            Some(pokemon_stadium::Screen {
+                desc: pokemon_stadium::screen_image(250, 160, 4),
+                ..Default::default()
+            });
+
+        let refl_view = CameraView {
+            viewport: [0.0, 80.0, 0.0, 60.0],
+            scissor: [0, 80, 0, 60],
+            projection_type: cobj::PERSPECTIVE,
+            projection: [30.0, 1.217_333_3, 0.0, 0.0],
+            near: 0.1,
+            far: 32768.0,
+            view_mtx: Mtx34::IDENTITY,
+        };
+        let text_view = CameraView {
+            viewport: [0.0, 250.0, 0.0, 160.0],
+            scissor: [0, 250, 0, 160],
+            projection_type: cobj::ORTHO,
+            projection: [0.0, -160.0, 0.0, 250.0],
+            near: 0.1,
+            far: 32768.0,
+            view_mtx: Mtx34::IDENTITY,
+        };
+        game.objs.display.cameras = vec![refl_view, text_view];
+        let data = Archives::default();
+
+        let refl_draws = [
+            Draw::Camera(CObjId(0), 0),
+            Draw::EndCamera,
+            Draw::ReflectionCopy,
+        ];
+        let text_draws = [
+            Draw::Camera(CObjId(1), 1),
+            Draw::EndCamera,
+            Draw::ScreenCopy {
+                screen: pokemon_stadium::SCREEN_TEXT,
+                x: 0,
+                y: 0,
+                clear: true,
+            },
+        ];
+
+        // By default (`None`), both corner cameras keep their exact viewport, scissor, and
+        // projection.
+        let mut f1 = Frames::new();
+        let _ = f1.frame(&game, &data, &refl_draws);
+        let c1 = f1.hsd.camera.expect("reflection camera");
+        assert_eq!(c1.viewport, refl_view.viewport);
+        assert_eq!(c1.scissor, refl_view.scissor);
+        assert_eq!(c1.projection, refl_view.projection);
+
+        let _ = f1.frame(&game, &data, &text_draws);
+        let t1 = f1.hsd.camera.expect("text camera");
+        assert_eq!(t1.viewport, text_view.viewport);
+        assert_eq!(t1.scissor, text_view.scissor);
+        assert_eq!(t1.projection, text_view.projection);
+
+        // With explicit ratios (50%/60% defaults, and 100%/94% full EFB), both enlarge inside the
+        // 640x480 EFB.
+        for (fod_ratio, (rw, rh), ps_ratio, (tw, th)) in [
+            (0.50f32, (320u16, 240u16), 0.60f32, (400u16, 256u16)),
+            (1.0, (640, 480), 0.94, (600, 384)),
+        ] {
+            let mut fs = Frames::new();
+            fs.hsd.fod_reflection_ratio = Some(fod_ratio);
+            fs.hsd.stadium_screen_ratio = Some(ps_ratio);
+            let _ = fs.frame(&game, &data, &refl_draws);
+            let cr = fs.hsd.camera.expect("reflection camera");
+            assert_eq!(cr.viewport, [0.0, f32::from(rw), 0.0, f32::from(rh)]);
+            assert_eq!(cr.scissor, [0, rw, 0, rh]);
+            assert_eq!(cr.projection, refl_view.projection);
+
+            let _ = fs.frame(&game, &data, &text_draws);
+            let ct = fs.hsd.camera.expect("text camera");
+            assert_eq!(ct.viewport, [0.0, f32::from(tw), 0.0, f32::from(th)]);
+            assert_eq!(ct.scissor, [0, tw, 0, th]);
+            assert_eq!(ct.projection, text_view.projection);
+        }
+
+        // In 16:9 widescreen at 50% FoD / 60% PS, reflection enlarges to 468x240 and widens
+        // projection, while PS text enlarges to 400x256 and keeps its ortho projection unwidened.
+        let mut fw = Frames::new();
+        fw.hsd.fod_reflection_ratio = Some(0.50);
+        fw.hsd.stadium_screen_ratio = Some(0.60);
+        fw.hsd.widescreen = Some(16.0 / 9.0);
+        let _ = fw.frame(&game, &data, &refl_draws);
+        let cr = fw.hsd.camera.expect("reflection camera");
+        assert_eq!(cr.viewport, [0.0, 468.0, 0.0, 240.0]);
+        assert_eq!(cr.scissor, [0, 468, 0, 240]);
+        let k = 468.0 / 320.0;
+        assert!((cr.projection[1] - refl_view.projection[1] * k).abs() < 1e-4);
+
+        let _ = fw.frame(&game, &data, &text_draws);
+        let ct = fw.hsd.camera.expect("text camera");
+        assert_eq!(ct.viewport, [0.0, 400.0, 0.0, 256.0]);
+        assert_eq!(ct.scissor, [0, 400, 0, 256]);
+        assert_eq!(ct.projection, text_view.projection);
+
+        // A non-clearing ScreenCopy does not trigger camera enlargement.
+        assert!(!camera_copies_stadium_text(&[
+            Draw::EndCamera,
+            Draw::ScreenCopy {
+                screen: pokemon_stadium::SCREEN_TEXT,
+                x: 0,
+                y: 0,
+                clear: false,
+            },
+        ]));
     }
 }

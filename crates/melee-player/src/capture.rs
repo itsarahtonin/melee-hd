@@ -114,6 +114,9 @@ pub struct About<'a> {
     pub widescreen: Option<f32>,
     /// No screen shake and PAL stock icons, as the frames had them.
     pub cosmetic: (bool, bool),
+    /// Fountain of Dreams reflection and Pokémon Stadium text screen ratios, as the frames had
+    /// them.
+    pub corner_copies: (Option<f32>, Option<f32>),
     pub notes: String,
 }
 
@@ -143,6 +146,10 @@ pub fn save(
     frames.space.load_dol(dol);
     frames.hsd.widescreen = about.widescreen;
     (frames.hsd.no_screen_shake, frames.hsd.pal_stock_icons) = about.cosmetic;
+    (
+        frames.hsd.fod_reflection_ratio,
+        frames.hsd.stadium_screen_ratio,
+    ) = about.corner_copies;
     let mut r = pipelines::renderer(gpu, about.scale, about.msaa, about.aspect);
     r.xfb_readback = true;
     let mut fresh = Gpu::new(r);

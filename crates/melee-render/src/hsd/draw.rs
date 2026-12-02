@@ -369,7 +369,8 @@ impl Ctx<'_> {
                 };
                 // Fountain of Dreams' reflection, its camera widened in widescreen.
                 if let Some(ImageRef::Data(d)) = o.imagedesc
-                    && let Some((_, k)) = self.reflection_widening()
+                    && let Some((_, _, k)) = self.reflection_rect()
+                    && k != 1.0
                     && self.reflection_image(d).is_some()
                 {
                     m = super::magnify::widen_projection(&m, k);
