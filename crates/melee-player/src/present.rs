@@ -559,6 +559,19 @@ impl Gpu {
         self.maker().renderer(scale, samples, aspect)
     }
 
+    /// The device's shared driver pipeline cache, initialized lazily on first use.
+    pub(crate) fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> {
+        self.maker().pipeline_cache()
+    }
+
+    /// Serialized bytes of the device's driver pipeline cache, if one was created and initialized.
+    pub(crate) fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        self.pipeline_cache
+            .get()
+            .and_then(|c| c.as_ref())
+            .and_then(wgpu::PipelineCache::get_data)
+    }
+
     /// What makes renderers on this GPU, to make one on a thread of its own
     /// (`crate::display::Rebuild`).
     pub fn maker(&self) -> Maker {
@@ -711,7 +724,7 @@ pub fn draw_notice(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
-) {
+) -> wgpu::SubmissionIndex {
     let zoom = painter.ctx.zoom_factor();
     let size = egui::vec2(w as f32, h as f32) / zoom;
     let input = egui::RawInput {
@@ -743,7 +756,82 @@ pub fn draw_notice(
         p.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(210));
         p.galley(rect.min + margin, galley, egui::Color32::WHITE);
     });
-    painter.paint(gpu, out, view, w, h);
+    painter.paint(gpu, out, view, w, h)
+}
+
+/// Maximum cached `(Texture -> (TextureView, BindGroup))` entries on [`Blit`]: enough for every
+/// XFB ring slot while bounding retained GPU handles.
+const BLIT_CACHE_CAP: usize = 4;
+
+struct BlitCacheEntry {
+    texture: wgpu::Texture,
+    _view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+
+#[derive(Default)]
+struct BlitBindCache {
+    entries: Vec<BlitCacheEntry>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl BlitBindCache {
+    fn get_or_insert(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        frame: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let size = frame.size();
+        let format = frame.format();
+        // Drop old-resolution or old-format XFB textures immediately on resize/format change.
+        self.entries
+            .retain(|e| e.texture.size() == size && e.texture.format() == format);
+        if let Some(pos) = self.entries.iter().position(|e| e.texture == *frame) {
+            if pos > 0 {
+                let entry = self.entries.remove(pos);
+                self.entries.insert(0, entry);
+            }
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return self.entries[0].group.clone();
+        }
+        let fview = frame.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&fview),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        self.entries.insert(
+            0,
+            BlitCacheEntry {
+                texture: frame.clone(),
+                _view: fview,
+                group: group.clone(),
+            },
+        );
+        self.entries.truncate(BLIT_CACHE_CAP);
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        group
+    }
 }
 
 /// The blit's pipeline and sampler for one target format.
@@ -752,6 +840,9 @@ pub struct Blit {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
+    /// Small LRU cache of per-XFB-slot `(TextureView, BindGroup)` pairs so steady-state blits
+    /// don't allocate new GPU descriptors every frame at 144–240 Hz.
+    bind_cache: Mutex<BlitBindCache>,
     /// The present's filters' passes, made the first time one is on ([`set_filters`]).
     post: Mutex<Option<melee_gpu::post::Post>>,
     /// The notice of a preset that failed, which the window draws over the picture.
@@ -796,6 +887,7 @@ impl Blit {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let cache = gpu.pipeline_cache();
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit"),
             layout: Some(&pipeline_layout),
@@ -819,13 +911,14 @@ impl Blit {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: cache.as_ref(),
         });
         Blit {
             pipeline,
             layout,
             sampler,
             format,
+            bind_cache: Mutex::new(BlitBindCache::default()),
             post: Mutex::new(None),
             notice: Mutex::new(PresetNotice::default()),
         }
@@ -838,7 +931,8 @@ impl Blit {
 
     /// Draws `frame` into `view` (`w` by `h`), letterboxed to the aspect ratio shown; with no
     /// frame, only the black around it. With Supersampling or Sharpening on, through their
-    /// passes ([`melee_gpu::post`]); else the plain blit.
+    /// passes ([`melee_gpu::post`]); else the plain blit. Returns the queue submission index when
+    /// the plain blit submitted directly.
     pub fn draw(
         &self,
         gpu: &Gpu,
@@ -846,9 +940,9 @@ impl Blit {
         view: &wgpu::TextureView,
         w: u32,
         h: u32,
-    ) {
+    ) -> Option<wgpu::SubmissionIndex> {
         let filters = FILTERS.lock().unwrap().clone();
-        self.draw_filtered(gpu, frame, view, w, h, filters);
+        self.draw_filtered(gpu, frame, view, w, h, filters)
     }
 
     /// [`Blit::draw`] through `filters`.
@@ -860,7 +954,7 @@ impl Blit {
         w: u32,
         h: u32,
         filters: melee_gpu::post::Filters,
-    ) {
+    ) -> Option<wgpu::SubmissionIndex> {
         let device = &gpu.device;
         if let Some(frame) = frame
             && !filters.is_off()
@@ -880,7 +974,7 @@ impl Blit {
             *PRESET_LOADING.lock().unwrap() = post.preset_loading_since();
             (self.notice.lock().unwrap()).found(&filters.screen, &state, Instant::now());
             *PRESET.lock().unwrap() = Some((filters, state));
-            return;
+            return None;
         }
         if let Some(post) = self.post.lock().unwrap().as_mut() {
             // A preset no longer asked for is dropped.
@@ -893,21 +987,12 @@ impl Blit {
             );
         }
         let group = frame.map(|frame| {
-            let fview = frame.create_view(&Default::default());
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&fview),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            })
+            self.bind_cache.lock().unwrap().get_or_insert(
+                device,
+                &self.layout,
+                &self.sampler,
+                frame,
+            )
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         let time = gpu
@@ -937,10 +1022,11 @@ impl Blit {
                 pass.draw(0..3, 0..1);
             }
         }
-        {
+        let submission = {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-            gpu.queue.submit([encoder.finish()]);
-        }
+            gpu.queue.submit([encoder.finish()])
+        };
+        Some(submission)
     }
 }
 
@@ -1208,7 +1294,7 @@ impl Shown {
         gpu: &Gpu,
         frame: &melee_gpu::Frame,
         scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
-        over: impl FnOnce(&wgpu::TextureView, u32, u32),
+        over: impl FnOnce(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>,
     ) -> Option<Presented> {
         let texture = frame.texture.as_ref()?;
         // The statistics name only the latest frame shown: read them each frame.
@@ -1221,12 +1307,15 @@ impl Shown {
         let (w, h) = (self.config.width, self.config.height);
         let blank = scan.as_ref().is_some_and(|(s, _)| s.blank_next());
         let shown = (!blank).then_some(texture);
-        self.blit.draw(gpu, shown, &view, w, h);
+        let mut submission = self.blit.draw(gpu, shown, &view, w, h);
         if let Some((scan, meta)) = scan {
             let [x, y, vw, vh] = picture(w, h).map(|v| v.round() as u32);
             let blit = &self.blit;
-            let fill = |ring: &wgpu::TextureView| blit.draw(gpu, shown, ring, w, h);
+            let fill = |ring: &wgpu::TextureView| {
+                blit.draw(gpu, shown, ring, w, h);
+            };
             scan.record(gpu, &out.texture, self.copyable, fill, [x, y, vw, vh], meta);
+            submission = None;
         }
         let now = Instant::now();
         let notice = (self.blit.notice(now)).or_else(|| start_notice(now).map(str::to_owned));
@@ -1238,17 +1327,20 @@ impl Shown {
                     p.clear = false;
                     p
                 });
-                draw_notice(painter, gpu, &line, &view, w, h);
+                submission = Some(draw_notice(painter, gpu, &line, &view, w, h));
             }
             None => self.notice = None,
         }
-        over(&view, w, h);
+        if let Some(sub) = over(&view, w, h) {
+            submission = Some(sub);
+        }
         gpu.end_frame();
-        // Done when the GPU has finished everything the frame submitted.
-        let submission = {
+        // Done when the GPU has finished everything the frame submitted (avoiding an empty submit
+        // on the hot path when blit/notice/over already returned their SubmissionIndex).
+        let submission = submission.unwrap_or_else(|| {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
             gpu.queue.submit(std::iter::empty())
-        };
+        });
         let number = self.queue_present(gpu, out);
         Some(Presented {
             acquire,
@@ -1408,7 +1500,8 @@ impl Drop for GpuDone {
 
 /// An offscreen target of a display's size, for timing the presentation without a window.
 pub struct Offscreen {
-    texture: wgpu::Texture,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
     width: u32,
     height: u32,
     blit: Blit,
@@ -1431,8 +1524,10 @@ impl Offscreen {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
+        let view = texture.create_view(&Default::default());
         Offscreen {
-            texture,
+            _texture: texture,
+            view,
             width,
             height,
             blit: Blit::new(gpu, format),
@@ -1456,12 +1551,14 @@ impl Offscreen {
         frame: &melee_gpu::Frame,
     ) -> Option<wgpu::SubmissionIndex> {
         let texture = frame.texture.as_ref()?;
-        let view = self.texture.create_view(&Default::default());
-        self.blit
-            .draw(gpu, Some(texture), &view, self.width, self.height);
+        let sub = self
+            .blit
+            .draw(gpu, Some(texture), &self.view, self.width, self.height);
         gpu.end_frame();
-        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-        Some(gpu.queue.submit(std::iter::empty()))
+        Some(sub.unwrap_or_else(|| {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            gpu.queue.submit(std::iter::empty())
+        }))
     }
 }
 
@@ -2007,5 +2104,85 @@ mod tests {
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [`Blit`] reuses cached `(TextureView, BindGroup)` entries across repeated draws of the same
+    /// XFB textures, returns a [`wgpu::SubmissionIndex`] directly on the plain blit path, bounds
+    /// its cache to [`BLIT_CACHE_CAP`] with LRU eviction, and drops stale-size entries on resize.
+    #[test]
+    fn blit_caches_bind_groups_and_returns_submission_index() {
+        let Some(gpu) = Gpu::for_tests() else {
+            eprintln!("skipped: no hardware GPU");
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let blit = Blit::new(&gpu, format);
+        let make_tex = |w: u32, h: u32| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blit-cache-test"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let target = make_tex(64, 48);
+        let target_view = target.create_view(&Default::default());
+        let off = melee_gpu::post::Filters::OFF;
+        let frames: Vec<_> = (0..5).map(|_| make_tex(32, 24)).collect();
+
+        // First draw of frames 0 and 1: 2 misses, 0 hits, each returning a SubmissionIndex.
+        assert!(
+            blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, off.clone())
+                .is_some()
+        );
+        assert!(
+            blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, off.clone())
+                .is_some()
+        );
+        // Second draw of frames 0 and 1: both hit the cache.
+        assert!(
+            blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, off.clone())
+                .is_some()
+        );
+        assert!(
+            blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, off.clone())
+                .is_some()
+        );
+        {
+            let c = blit.bind_cache.lock().unwrap();
+            assert_eq!((c.misses, c.hits, c.entries.len()), (2, 2, 2));
+        }
+        // Fill past BLIT_CACHE_CAP (4): frames[0] is LRU and gets evicted by frames[4].
+        for f in &frames[2..5] {
+            blit.draw_filtered(&gpu, Some(f), &target_view, 64, 48, off.clone());
+        }
+        {
+            let c = blit.bind_cache.lock().unwrap();
+            assert_eq!(c.entries.len(), BLIT_CACHE_CAP);
+            assert_eq!((c.misses, c.hits), (5, 2));
+        }
+        // Drawing frames[1] still hits, while evicted frames[0] misses.
+        blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, off.clone());
+        blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, off.clone());
+        {
+            let c = blit.bind_cache.lock().unwrap();
+            assert_eq!((c.misses, c.hits, c.entries.len()), (6, 3, BLIT_CACHE_CAP));
+        }
+        // A resized frame evicts all old-resolution entries immediately.
+        let resized = make_tex(64, 48);
+        blit.draw_filtered(&gpu, Some(&resized), &target_view, 64, 48, off);
+        {
+            let c = blit.bind_cache.lock().unwrap();
+            assert_eq!((c.misses, c.hits, c.entries.len()), (7, 3, 1));
+        }
     }
 }

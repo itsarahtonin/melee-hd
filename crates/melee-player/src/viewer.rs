@@ -1189,7 +1189,7 @@ pub fn bar(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
-) -> crate::cursor::Rect {
+) -> (crate::cursor::Rect, wgpu::SubmissionIndex) {
     let zoom = painter.ctx.zoom_factor();
     let size = egui::vec2(w as f32, h as f32) / zoom;
     let input = egui::RawInput {
@@ -1252,13 +1252,16 @@ pub fn bar(
             });
         area_rect = resp.response.rect;
     });
-    painter.paint(gpu, out, view, w, h);
-    crate::cursor::Rect {
-        min_x: area_rect.min.x * zoom,
-        min_y: area_rect.min.y * zoom,
-        max_x: area_rect.max.x * zoom,
-        max_y: area_rect.max.y * zoom,
-    }
+    let sub = painter.paint(gpu, out, view, w, h);
+    (
+        crate::cursor::Rect {
+            min_x: area_rect.min.x * zoom,
+            min_y: area_rect.min.y * zoom,
+            max_x: area_rect.max.x * zoom,
+            max_y: area_rect.max.y * zoom,
+        },
+        sub,
+    )
 }
 
 #[cfg(test)]

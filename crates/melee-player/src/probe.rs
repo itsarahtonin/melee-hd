@@ -143,12 +143,12 @@ impl Flash {
         format: wgpu::TextureFormat,
         w: u32,
         h: u32,
-    ) {
+    ) -> wgpu::SubmissionIndex {
         let square = match &mut self.square {
             Some(s) if s.format == format => s,
             s => s.insert(Square::new(device, format)),
         };
-        square.draw(device, queue, view, w, h, self.on);
+        square.draw(device, queue, view, w, h, self.on)
     }
 
     /// The events and their frames as CSV.
@@ -300,7 +300,7 @@ impl Square {
         w: u32,
         h: u32,
         white: bool,
-    ) {
+    ) -> wgpu::SubmissionIndex {
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -327,10 +327,8 @@ impl Square {
             pass.set_scissor_rect(0, 0, SIZE.min(w), SIZE.min(h));
             pass.draw(0..3, 0..1);
         }
-        {
-            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-            queue.submit([encoder.finish()]);
-        }
+        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+        queue.submit([encoder.finish()])
     }
 }
 

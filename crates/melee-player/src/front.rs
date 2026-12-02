@@ -2043,7 +2043,7 @@ pub fn note(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
-) {
+) -> wgpu::SubmissionIndex {
     let zoom = painter.ctx.zoom_factor();
     let size = egui::vec2(w as f32, h as f32) / zoom;
     let input = egui::RawInput {
@@ -2064,7 +2064,7 @@ pub fn note(
                     });
             });
     });
-    painter.paint(gpu, out, view, w, h);
+    painter.paint(gpu, out, view, w, h)
 }
 
 /// Where the Options list's line goes, as fractions of the game's 73:60 picture (its left edge
@@ -2081,7 +2081,7 @@ pub fn options_line(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
-) {
+) -> wgpu::SubmissionIndex {
     let zoom = painter.ctx.zoom_factor();
     let [left, top, pw, ph] = crate::present::picture(w, h);
     let game_w = if aspect.widen {
@@ -2115,7 +2115,7 @@ pub fn options_line(
                     });
             });
     });
-    painter.paint(gpu, out, view, w, h);
+    painter.paint(gpu, out, view, w, h)
 }
 
 #[cfg(test)]

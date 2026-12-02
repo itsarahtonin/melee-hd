@@ -198,10 +198,13 @@ pub fn start(
             // On GL (Serial) nothing is made beside the drawing thread: the player draws nothing
             // ahead there.
             let draws = n > 0 && mode == melee_gpu::TevMode::Async;
-            let saved = lists && crate::pipelines::saved();
+            let saved_lists = lists.then(crate::pipelines::load_saved);
+            let saved = saved_lists
+                .as_ref()
+                .is_some_and(|l| !l.specialized.is_empty());
             if saved || !draws {
-                if lists {
-                    crate::pipelines::warm(&mut own);
+                if let Some(loaded) = &saved_lists {
+                    crate::pipelines::warm_with(&mut own, None, loaded);
                 }
                 let start = Instant::now();
                 let (made, of) = own.finish_specialized_within(crate::pipelines::SAVED_LIST_WAIT);
@@ -253,8 +256,10 @@ pub fn start(
             // they'd have kept the processor from those (a cold first run has no saved list).
             // They wait while a replay is drawn ahead.
             let held = (drawer.is_some() && lookahead > n).then(|| own.hold_lists());
-            if lists && !saved {
-                crate::pipelines::warm(&mut own);
+            if !saved
+                && let Some(loaded) = &saved_lists
+            {
+                crate::pipelines::warm_with(&mut own, None, loaded);
             }
             let _ = give.send(own);
             // A replay goes on, ahead of the window's.

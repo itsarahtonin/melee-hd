@@ -917,7 +917,7 @@ impl App {
     /// while the screen holds it through a scene's load.
     fn show_again(&mut self) {
         if let (Some(shown), Some(image)) = (&mut self.shown, &self.last_image) {
-            let _ = shown.present(&self.gpu, image, None, |_, _, _| {});
+            let _ = shown.present(&self.gpu, image, None, |_, _, _| None);
         }
     }
 
@@ -1917,21 +1917,27 @@ impl App {
         }
         let mut drawn_bar = None;
         let presented = shown.present(gpu, &frame, scan, |view, w, h| {
+            let mut sub = None;
             if let (Some(p), Some(text)) = (overlay, text) {
-                latency::overlay(p, gpu, &text, view, w, h);
+                sub = Some(latency::overlay(p, gpu, &text, view, w, h));
             }
             if let (Some(p), Some(b)) = (bar_painter, &bar) {
-                drawn_bar = Some(viewer::bar(p, gpu, b, view, w, h));
+                let (rect, s) = viewer::bar(p, gpu, b, view, w, h);
+                drawn_bar = Some(rect);
+                sub = Some(s);
             }
             match (note_painter, note) {
-                (Some(p), Some(text)) => front::note(p, gpu, &text, view, w, h),
-                (Some(p), None) if options => front::options_line(p, gpu, aspect, view, w, h),
+                (Some(p), Some(text)) => sub = Some(front::note(p, gpu, &text, view, w, h)),
+                (Some(p), None) if options => {
+                    sub = Some(front::options_line(p, gpu, aspect, view, w, h));
+                }
                 _ => {}
             }
             // Last, over everything.
             if let Some((p, format)) = probe {
-                p.draw(&gpu.device, &gpu.queue, view, format, w, h);
+                sub = Some(p.draw(&gpu.device, &gpu.queue, view, format, w, h));
             }
+            sub
         });
         self.cursor.set_bar_rect(drawn_bar);
         if self.last_image.is_none()
@@ -2008,8 +2014,7 @@ impl App {
             self.specialized = changed.specialized;
         }
         if changed.needs_renew {
-            let r = pipelines::renderer(&self.gpu, self.scale, self.msaa, self.aspect);
-            self.renew(r, self.fast);
+            self.renew_fresh(self.scale, self.msaa, self.aspect, self.fast);
         }
         self.paced.clear();
         if let Some(p) = self.pending.take() {
@@ -2094,10 +2099,10 @@ impl App {
         )
     }
 
-    /// Saves the renderer's pipelines and lets it go, with the match.
+    /// Saves the renderer's pipeline lists and lets it go, with the match.
     fn drop_renderer(&mut self) {
         if let Some(g) = self.renderer.take() {
-            self.specialized = pipelines::save(&g.into_renderer());
+            self.specialized = pipelines::save_lists(&g.into_renderer());
         }
     }
 
@@ -2196,7 +2201,15 @@ impl App {
             Some((r, made, _)) if made == wanted => r,
             _ => {
                 let step = Instant::now();
-                let r = pipelines::renderer(&self.gpu, self.scale, self.msaa, aspect);
+                let mut r = self.gpu.renderer(self.scale, self.msaa, aspect);
+                if self.fast
+                    && let Some(aside) = self.aside.as_ref()
+                    && let Some(g) = aside.renderer.as_ref()
+                    && let Some(mut donor) = g.renderer()
+                {
+                    r.share_transforms(&mut donor);
+                }
+                let r = pipelines::warmed(r);
                 progress::took("the renderer made", step);
                 r
             }
@@ -2410,7 +2423,7 @@ impl App {
                 self.redraw = true;
             } else {
                 // The session went meanwhile: the next renderer is made as the settings say.
-                self.specialized = pipelines::save(&r);
+                self.specialized = pipelines::save_lists(&r);
             }
             (self.msaa, self.fast) = (kind.msaa, kind.fast);
         }
@@ -2428,8 +2441,7 @@ impl App {
         }
         let (scale, aspect) = (self.scale, self.aspect);
         if finish {
-            let r = pipelines::renderer(&self.gpu, scale, want.msaa, aspect);
-            self.renew(r, want.fast);
+            self.renew_fresh(scale, want.msaa, aspect, want.fast);
             (self.msaa, self.fast) = (want.msaa, want.fast);
             return;
         }
@@ -2446,6 +2458,33 @@ impl App {
     /// ([`renew`]).
     fn renew(&mut self, r: melee_gpu::Renderer, fast: bool) {
         let (g, said) = renew(self.renderer.take(), r, self.one_thread, fast);
+        self.renderer = Some(g);
+        if said.is_some() {
+            self.specialized = said;
+        }
+    }
+
+    /// Builds and warms a fresh renderer synchronously in place of the current one, sharing
+    /// transforms from the old renderer before warming so `xform`/`xfb`/`depth_copy` aren't
+    /// recompiled from scratch.
+    fn renew_fresh(&mut self, scale: u32, msaa: u32, aspect: present::Aspect, fast: bool) {
+        let mut r = self.gpu.renderer(scale, msaa, aspect);
+        let mut old_state = None;
+        let said = self.renderer.take().and_then(|o| {
+            let mut s = melee_gx::State::new();
+            s.registers_from(&o.state);
+            old_state = Some(s);
+            let mut old_r = o.into_renderer();
+            if fast {
+                r.share_transforms(&mut old_r);
+            }
+            pipelines::save_lists(&old_r)
+        });
+        let r = pipelines::warmed(r);
+        let mut g = gpu_for(r, self.one_thread, fast);
+        if let Some(s) = &old_state {
+            g.state.registers_from(s);
+        }
         self.renderer = Some(g);
         if said.is_some() {
             self.specialized = said;
@@ -2823,7 +2862,7 @@ impl App {
             } = *a;
             drop(session);
             if let Some(g) = renderer {
-                self.specialized = pipelines::save(&g.into_renderer());
+                self.specialized = pipelines::save_lists(&g.into_renderer());
             }
             save_menus(handoff);
         }
@@ -3018,7 +3057,11 @@ impl App {
         let mut drawn_bar = None;
         let _ = shown.present(gpu, image, None, |view, w, h| {
             if let (Some(p), Some(b)) = (painter, &bar) {
-                drawn_bar = Some(viewer::bar(p, gpu, b, view, w, h));
+                let (rect, sub) = viewer::bar(p, gpu, b, view, w, h);
+                drawn_bar = Some(rect);
+                Some(sub)
+            } else {
+                None
             }
         });
         self.cursor.set_bar_rect(drawn_bar);
@@ -4123,26 +4166,36 @@ fn start_gpu() -> GpuStart {
 /// lets it go: quitting during a Slippi live match saves the menus' pipelines as the match's.
 fn save_menus(handoff: handoff::Handoff<Option<Gpu>>) {
     if let Some(Some(g)) = handoff.into_menus() {
-        pipelines::save(&g.into_renderer());
+        pipelines::save_lists(&g.into_renderer());
     }
 }
 
 /// A renderer made anew (`r`, the fast one when `fast`) in place of `old` mid-session, for a
 /// change of Antialiasing or the renderer: it goes on from the GX registers the frames before
 /// set, which a frame's stream sets only as they change (`melee_gx::State::registers_from`;
-/// without them the frames after drew black). The old one's pipelines are kept, and what its
-/// specialized shaders did is returned.
+/// without them the frames after drew black). Shares `old`'s transforms when `r` has not yet
+/// started building its own, warms `r`, and saves `old`'s pipeline lists.
 fn renew(
     old: Option<Gpu>,
-    r: melee_gpu::Renderer,
+    mut r: melee_gpu::Renderer,
     one_thread: bool,
     fast: bool,
 ) -> (Gpu, Option<String>) {
-    let mut g = gpu_for(r, one_thread, fast);
+    let mut old_state = None;
     let said = old.and_then(|o| {
-        g.state.registers_from(&o.state);
-        pipelines::save(&o.into_renderer())
+        let mut s = melee_gx::State::new();
+        s.registers_from(&o.state);
+        old_state = Some(s);
+        let mut old_r = o.into_renderer();
+        if fast {
+            r.share_transforms(&mut old_r);
+        }
+        pipelines::save_lists(&old_r)
     });
+    let mut g = gpu_for(r, one_thread, fast);
+    if let Some(state) = &old_state {
+        g.state.registers_from(state);
+    }
     (g, said)
 }
 
@@ -4634,12 +4687,13 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         app.drop_handoff();
         if let Some((renderer, console_view, last_image, handoff)) = aside_gpu {
             if let Some(g) = renderer {
-                app.specialized = pipelines::save(&g.into_renderer());
+                app.specialized = pipelines::save_lists(&g.into_renderer());
             }
             save_menus(handoff);
             drop(console_view);
             drop(last_image);
         }
+        pipelines::save_driver_cache(&app.gpu);
         app.console_view = None;
         app.last_image = None;
         app.scan = None;

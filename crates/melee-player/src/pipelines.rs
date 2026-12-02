@@ -14,11 +14,16 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use melee_sim::game::state::Ruleset;
 
 use crate::channel::Channel;
 use crate::present::{Aspect, Gpu};
+
+/// Whether any renderer in this process compiled new pipelines, so `driver-pipelines.bin` should
+/// be written on process exit.
+static DRIVER_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// The longest a replay or a match started from the command line waits for the saved specialized
 /// pipelines before its first frame: the 1080 Ti makes the 700 of a few matches' list in about a
@@ -253,9 +258,26 @@ fn prepared(mut r: melee_gpu::Renderer) -> melee_gpu::Renderer {
     r
 }
 
-/// Whether there's a saved list of specialized pipelines: not on a first run.
-pub fn saved() -> bool {
-    !specialized_keys().is_empty()
+/// Saved uber and specialized pipeline lists read once from disk.
+pub struct SavedLists {
+    pub keys: Vec<[u32; 8]>,
+    pub specialized: Vec<Vec<u32>>,
+}
+
+/// Reads the player's saved pipeline lists from disk once.
+pub fn load_saved() -> SavedLists {
+    let keys = keys_path()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|b| pipeline_list(&b))
+        .unwrap_or_default();
+    let specialized = specialized_keys();
+    SavedLists { keys, specialized }
+}
+
+/// Asks `r` for the saved lists' pipelines, then the shipped list's, made on its threads from
+/// now, using already-loaded `saved` lists without re-reading disk.
+pub fn warm_with(r: &mut melee_gpu::Renderer, ruleset: Option<Ruleset>, saved: &SavedLists) {
+    warm_with_lists(r, ruleset, &saved.keys, &saved.specialized, use_shipped());
 }
 
 /// Asks `r` for the saved lists' pipelines, then the shipped list's, made on its threads from
@@ -263,12 +285,8 @@ pub fn saved() -> bool {
 /// shipped list are queued first so a held boot makes them even when another ruleset wrote the
 /// saved list.
 pub fn warm_for(r: &mut melee_gpu::Renderer, ruleset: Option<Ruleset>) {
-    let keys: Vec<[u32; 8]> = keys_path()
-        .and_then(|p| std::fs::read(p).ok())
-        .map(|b| pipeline_list(&b))
-        .unwrap_or_default();
-    let specialized = specialized_keys();
-    warm_with_lists(r, ruleset, &keys, &specialized, use_shipped());
+    let saved = load_saved();
+    warm_with(r, ruleset, &saved);
 }
 
 fn warm_with_lists(
@@ -332,10 +350,15 @@ fn merged<T: Clone + Eq + std::hash::Hash>(on_disk: Vec<T>, ours: Vec<T>) -> Vec
     list
 }
 
-/// Keeps the pipelines the run needed, with any it had from before, for the next. Returns
-/// what the specialized shaders did, if they did anything.
-pub fn save(r: &melee_gpu::Renderer) -> Option<String> {
+/// Keeps the tiny pipeline key lists (`pipelines.bin`, `specialized-pipelines.bin`) without
+/// synchronously serializing the 20–100 MB driver cache (`driver-pipelines.bin`), marking the
+/// driver cache dirty whenever new pipelines were compiled so [`save_driver_cache`] writes it
+/// once at process exit.
+pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
     let stats = r.specialized_stats();
+    if stats.made > 0 || stats.uber_made > 0 {
+        DRIVER_CACHE_DIRTY.store(true, Ordering::Relaxed);
+    }
     let summary = (stats.pipelines > 0).then(|| stats.to_string());
     if let Some(s) = &summary {
         eprintln!("specialized shaders: {s}");
@@ -349,31 +372,50 @@ pub fn save(r: &melee_gpu::Renderer) -> Option<String> {
     let on_disk = keys_path()
         .and_then(|p| std::fs::read(p).ok())
         .map_or_else(Vec::new, |b| pipeline_list(&b));
-    let bytes: Vec<u8> = merged(on_disk, r.pipeline_keys())
-        .iter()
-        .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
-        .collect();
-    if let Some(p) = keys_path() {
+    let on_disk_len = on_disk.len();
+    let merged_keys = merged(on_disk, r.pipeline_keys());
+    if merged_keys.len() > on_disk_len
+        && let Some(p) = keys_path()
+    {
+        let bytes: Vec<u8> = merged_keys
+            .iter()
+            .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
+            .collect();
         let _ = std::fs::write(p, bytes);
     }
     let (_, mark) = melee_gpu::Renderer::specialized_key_format();
-    let specialized: Vec<u8> = std::iter::once(mark)
-        .chain(
-            merged(specialized_keys(), r.specialized_keys())
-                .into_iter()
-                .flatten(),
-        )
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    if let Some(p) = specialized_path() {
+    let on_disk_spec = specialized_keys();
+    let on_disk_spec_len = on_disk_spec.len();
+    let merged_spec = merged(on_disk_spec, r.specialized_keys());
+    if merged_spec.len() > on_disk_spec_len
+        && let Some(p) = specialized_path()
+    {
+        let specialized: Vec<u8> = std::iter::once(mark)
+            .chain(merged_spec.into_iter().flatten())
+            .flat_map(u32::to_le_bytes)
+            .collect();
         let _ = std::fs::write(p, specialized);
     }
-    if let (Some(p), Some(data)) = (driver_path(), r.pipeline_cache_data()) {
+    summary
+}
+
+/// Writes `driver-pipelines.bin` once at process exit if any renderer compiled new pipelines
+/// during the run (or no driver cache exists on disk yet).
+pub fn save_driver_cache(gpu: &Gpu) {
+    let Some(d) = lists_dir() else { return };
+    let Some(p) = driver_path() else { return };
+    let dirty = DRIVER_CACHE_DIRTY.swap(false, Ordering::AcqRel);
+    if !dirty && p.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(&d).is_err() {
+        return;
+    }
+    if let Some(data) = gpu.pipeline_cache_data() {
         let _ = std::fs::write(p, &data);
         drop(data);
         trim_heap();
     }
-    summary
 }
 
 #[cfg(test)]

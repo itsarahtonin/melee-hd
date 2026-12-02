@@ -1115,11 +1115,24 @@ pub(crate) fn follow_live(
         return None;
     }
     let dol = &session.dol;
-    let moved = handoff.follow(live, frames, renderer, shape, || {
+    let fresh_pair = if live && !handoff.live() {
         let frames = make_match_frames(dol, aspect, args);
-        let mut r = pipelines::renderer(gpu, shape.scale, shape.msaa, aspect);
+        let mut r = gpu.renderer(shape.scale, shape.msaa, aspect);
+        if shape.fast
+            && let Some(g) = renderer.as_ref()
+            && let Some(mut donor) = g.renderer()
+        {
+            r.share_transforms(&mut donor);
+        }
+        let mut r = pipelines::warmed(r);
         r.xfb_readback = xfb_readback;
-        (frames, Some(gpu_for(r, one_thread, shape.fast)))
+        Some((frames, Some(gpu_for(r, one_thread, shape.fast))))
+    } else {
+        None
+    };
+    let mut fresh_pair = fresh_pair;
+    let moved = handoff.follow(live, frames, renderer, shape, || {
+        fresh_pair.take().expect("fresh match renderer")
     });
     if live
         && matches!(moved, handoff::Moved::Off | handoff::Moved::Stayed)
@@ -1135,7 +1148,7 @@ pub(crate) fn follow_live(
     } = moved
     {
         if let Some(g) = old {
-            specialized = pipelines::save(&g.into_renderer());
+            specialized = pipelines::save_lists(&g.into_renderer());
         }
         frames.hsd.widescreen = aspect.widescreen();
         cosmetic_frames(frames, args);
@@ -1169,13 +1182,23 @@ pub(crate) fn bench_follow(
     if live == handoff.live() {
         return;
     }
-    let fresh = || {
+    let mut fresh_pair = if live && !handoff.live() {
         let f = make_match_frames(&session.dol, args.aspect, args);
-        let mut r = pipelines::renderer(gpu, shape.scale, shape.msaa, args.aspect);
+        let mut r = gpu.renderer(shape.scale, shape.msaa, args.aspect);
+        if shape.fast
+            && let Some(mut donor) = renderer.renderer()
+        {
+            r.share_transforms(&mut donor);
+        }
+        let mut r = pipelines::warmed(r);
         r.xfb_readback = args.shot.is_some();
-        (f, gpu_for(r, args.one_thread, shape.fast))
+        Some((f, gpu_for(r, args.one_thread, shape.fast)))
+    } else {
+        None
     };
-    let moved = handoff.follow(live, frames, renderer, shape, fresh);
+    let moved = handoff.follow(live, frames, renderer, shape, || {
+        fresh_pair.take().expect("fresh match renderer")
+    });
     if live && matches!(moved, handoff::Moved::Off | handoff::Moved::Stayed) {
         prepare_match(renderer, frames, session);
     }
@@ -1184,7 +1207,7 @@ pub(crate) fn bench_follow(
         renderer: r,
     } = moved
     {
-        pipelines::save(&r.into_renderer());
+        pipelines::save_lists(&r.into_renderer());
         if (was.scale, was.efb_width) != (shape.scale, shape.efb_width) {
             renderer.resize_efb(shape.scale, shape.efb_width);
         }

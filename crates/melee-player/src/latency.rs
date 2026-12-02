@@ -490,7 +490,7 @@ pub fn overlay(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
-) {
+) -> wgpu::SubmissionIndex {
     let zoom = painter.ctx.zoom_factor();
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -518,7 +518,7 @@ pub fn overlay(
                     });
             });
     });
-    painter.paint(gpu, out, view, w, h);
+    painter.paint(gpu, out, view, w, h)
 }
 
 /// A measure's median, 99th percentile and worst.

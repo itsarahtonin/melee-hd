@@ -111,16 +111,21 @@ impl Kept {
     /// erase or format (docs/player.md, "The menus the player offers").
     pub fn open(dir: &Path) -> (Vec<u8>, Kept) {
         let mut files = read_dir(dir);
-        if files.contains_key(SAVE_FILE)
-            && let Err(why) = judge(&files)
-        {
-            eprintln!("the save {why}: it's moved to the backups, and Melee offers a new one");
-            if let Err(e) = back_up(dir, SAVE_FILE) {
-                eprintln!("couldn't move the save to the backups: {e}");
+        let (card, notes) = if files.contains_key(SAVE_FILE) {
+            let (mut card, notes) = card_of(&files);
+            if let Err(why) = judge_card(&mut card) {
+                eprintln!("the save {why}: it's moved to the backups, and Melee offers a new one");
+                if let Err(e) = back_up(dir, SAVE_FILE) {
+                    eprintln!("couldn't move the save to the backups: {e}");
+                }
+                files.remove(SAVE_FILE);
+                card_of(&files)
+            } else {
+                (card, notes)
             }
-            files.remove(SAVE_FILE);
-        }
-        let (card, notes) = card_of(&files);
+        } else {
+            card_of(&files)
+        };
         for n in notes {
             eprintln!("the save folder's {n}: left off the card");
         }
@@ -221,7 +226,12 @@ pub fn import(bytes: &[u8]) -> Result<Import, String> {
 /// judges it; else why not.
 fn judge(files: &BTreeMap<String, Vec<u8>>) -> Result<(), &'static str> {
     let (mut card, _) = card_of(files);
-    let l = melee::load(Some(&mut card), &console(), &mut Clock::at(0));
+    judge_card(&mut card)
+}
+
+/// Whether the save already inserted into `card` loads whole as the game's load judges it.
+fn judge_card(card: &mut Card) -> Result<(), &'static str> {
+    let l = melee::load(Some(card), &console(), &mut Clock::at(0));
     match l.verdict {
         Verdict::Loaded { open: 0 } => Ok(()),
         v => Err(verdict_words(&v)),
@@ -330,6 +340,7 @@ mod tests {
             write_keeping(&dir, n, b).unwrap();
         }
         let (image, mut kept) = Kept::open(&dir);
+        assert_eq!(image, made.image(), "reused judged card matches fresh card");
         assert!(kept.update(&image).is_empty());
         assert_eq!(read_dir(&dir), files);
         // An import of the card's image brings the same files.

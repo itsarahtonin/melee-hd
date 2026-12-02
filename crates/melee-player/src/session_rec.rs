@@ -186,23 +186,25 @@ impl Writer {
     /// One read the game took, its bytes appended to `sink` too when given.
     pub fn read(&mut self, pads: &PadData, sink: Option<&mut Vec<u8>>) {
         let bytes = encode(pads);
-        let mut rec = Vec::with_capacity(1 + bytes.len());
-        if self.last == Some(bytes) {
-            rec.push(0);
+        let mut buf = [0u8; 1 + 4 * PAD_BYTES];
+        let rec: &[u8] = if self.last == Some(bytes) {
+            buf[0] = 0;
+            &buf[..1]
         } else {
             self.last = Some(bytes);
-            rec.push(1);
-            rec.extend_from_slice(&bytes);
-        }
+            buf[0] = 1;
+            buf[1..].copy_from_slice(&bytes);
+            &buf[..]
+        };
         if let Some(s) = sink {
-            s.extend_from_slice(&rec);
+            s.extend_from_slice(rec);
         }
         self.reads += 1;
         let mut failed = false;
         if let Some(out) = &self.out {
             let mut guard = out.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(writer) = guard.as_mut() {
-                if let Err(e) = writer.write_all(&rec) {
+                if let Err(e) = writer.write_all(rec) {
                     eprintln!("the session's recording stopped: {e}");
                     *guard = None;
                     failed = true;

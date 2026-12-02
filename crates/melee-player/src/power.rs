@@ -102,7 +102,11 @@ impl Ahead for Run {
                 c.game.clone_from(&r.game);
                 // The archives are shared: each a reference counted.
                 c.data.clone_from(&r.data);
-                c.setup.clone_from(&r.setup);
+                // `setup` (including the initial 512 KiB memory card image) is immutable after
+                // `Session::new`, so a copy of the same console session already holds it.
+                if c.setup.power_on != r.setup.power_on || c.setup.ruleset != r.setup.ruleset {
+                    c.setup.clone_from(&r.setup);
+                }
                 c.card.clone_from(&r.card);
                 c.joiner_files.clone_from(&r.joiner_files);
                 // A live match's tick and display pass are the match's own

@@ -216,7 +216,7 @@ impl Painter {
         view: &wgpu::TextureView,
         w: u32,
         h: u32,
-    ) {
+    ) -> wgpu::SubmissionIndex {
         let (device, queue) = (&gpu.device, &gpu.queue);
         // Fonts wanted since (a language chosen, the Language list opened) from the next frame.
         if self.system_fonts {
@@ -268,13 +268,14 @@ impl Painter {
             self.renderer.render(&mut pass, &jobs, &screen);
         }
         buffers.push(encoder.finish());
-        {
+        let submission = {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-            queue.submit(buffers);
-        }
+            queue.submit(buffers)
+        };
         for id in &out.textures_delta.free {
             self.renderer.free_texture(id);
         }
+        submission
     }
 }
 
@@ -468,7 +469,9 @@ impl Window {
         self.state.handle_platform_output(&shown.window, platform);
         let painter = &mut self.painter;
         painter.clear = true;
-        shown.paint(gpu, |view, w, h| painter.paint(gpu, out, view, w, h));
+        shown.paint(gpu, |view, w, h| {
+            painter.paint(gpu, out, view, w, h);
+        });
         painter.clear = false;
     }
 
@@ -506,12 +509,14 @@ impl Window {
         match under {
             Some(frame) => {
                 let _ = shown.present(gpu, frame, None, |view, w, h| {
-                    painter.paint(gpu, out, view, w, h)
+                    Some(painter.paint(gpu, out, view, w, h))
                 });
             }
             None => {
                 painter.clear = true;
-                shown.paint(gpu, |view, w, h| painter.paint(gpu, out, view, w, h));
+                shown.paint(gpu, |view, w, h| {
+                    painter.paint(gpu, out, view, w, h);
+                });
                 painter.clear = false;
             }
         }

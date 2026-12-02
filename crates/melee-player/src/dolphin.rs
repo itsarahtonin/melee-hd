@@ -177,6 +177,9 @@ pub fn play(
     let mut played = 0u32;
     // The ticks dumped, over all the replays.
     let mut dumped = 0u64;
+    // Previous replay's renderer kept briefly across queued replays so transforms aren't
+    // recompiled from scratch on every queue entry.
+    let mut prev_renderer: Option<melee_gpu::Renderer> = None;
     loop {
         // Before the first replay, wait as long as it takes; after one, a replay's end with
         // nothing new (two looks: a queue moves on at the first) ends the run.
@@ -186,6 +189,10 @@ pub fn play(
             played == 0 || looks < 2
         });
         let Some(loaded) = loaded else {
+            drop(prev_renderer);
+            if let Some((g, _)) = gpu {
+                pipelines::save_driver_cache(g);
+            }
             return Ok(played);
         };
         let watch = loaded.watch.clone();
@@ -194,7 +201,14 @@ pub fn play(
         played += 1;
         let mut frames = crate::session::make_match_frames(&session.dol, args.aspect, &args);
         let mut renderer = gpu.map(|(g, scale)| {
-            let mut r = pipelines::renderer(g, scale, args.msaa, args.aspect);
+            let mut r = g.renderer(scale, args.msaa, args.aspect);
+            if args.fast
+                && let Some(donor) = prev_renderer.as_mut()
+            {
+                r.share_transforms(donor);
+            }
+            prev_renderer = None;
+            let mut r = pipelines::warmed(r);
             r.xfb_readback = true;
             gpu_for(r, args.one_thread, args.fast)
         });
@@ -257,7 +271,11 @@ pub fn play(
             d.flush()?;
         }
         if let Some(r) = renderer {
-            pipelines::save(&r.into_renderer());
+            let raw = r.into_renderer();
+            pipelines::save_lists(&raw);
+            if args.fast {
+                prev_renderer = Some(raw);
+            }
         }
         player = *session.cli.take().expect("the player");
     }
