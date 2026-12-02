@@ -143,8 +143,11 @@ pub struct Inputs {
     ports: Ports,
     /// The gamepads connected, in gilrs's order.
     pads: Vec<Pad>,
-    /// Gamepad buttons pressed since the last read.
-    taps: Vec<(gilrs::GamepadId, gilrs::Button)>,
+    /// Gamepad buttons pressed since the last game read.
+    taps: Vec<(usize, gilrs::Button)>,
+    /// Gamepad buttons pressed during the current Controllers tab frame (for [`Inputs::active`],
+    /// never leaked to gameplay [`Inputs::read`]).
+    ui_taps: Vec<(usize, gilrs::Button)>,
     /// The devices present at the last read and the ports they played.
     playing: Vec<(DeviceId, Option<u8>)>,
     /// The name of every device seen, for while it's away.
@@ -183,6 +186,7 @@ impl Inputs {
             ports: Ports::default(),
             pads: Vec::new(),
             taps: Vec::new(),
+            ui_taps: Vec::new(),
             playing: Vec::new(),
             names: Vec::new(),
             defaults: [
@@ -222,7 +226,7 @@ impl Inputs {
     /// event goes through gilrs's default filters (its D-pad axes as buttons, the jitter filter,
     /// the deadzone, as `Gilrs::next_event` applies them) unless its gamepad reads exact (a
     /// box, or "No deadzone, exact"), then into gilrs's state. The newest event's time, if any.
-    fn pump(&mut self) -> Option<SystemTime> {
+    fn pump(&mut self, ui: bool) -> Option<SystemTime> {
         use gilrs::Filter;
         use gilrs::ev::filter::{Jitter, axis_dpad_to_button, deadzone};
         let mut g = self.gilrs.take()?;
@@ -246,7 +250,12 @@ impl Inputs {
             };
             g.update(&ev);
             if let gilrs::EventType::ButtonPressed(b, _) = ev.event {
-                self.taps.push((ev.id, b));
+                let id = usize::from(ev.id);
+                if ui {
+                    self.ui_taps.push((id, b));
+                } else {
+                    self.taps.push((id, b));
+                }
             }
             newest = newest.max(Some(ev.time));
         }
@@ -313,7 +322,10 @@ impl Inputs {
         // gilrs's order.
         self.pads
             .sort_by_key(|p| connected.iter().position(|&c| c == p.id));
-        self.taps.retain(|t| connected.contains(&t.0));
+        self.taps
+            .retain(|t| connected.iter().any(|&c| usize::from(c) == t.0));
+        self.ui_taps
+            .retain(|t| connected.iter().any(|&c| usize::from(c) == t.0));
     }
 
     /// The devices present, in [`Ports::assign`]'s order: the adapter's controllers, the
@@ -405,8 +417,9 @@ impl Inputs {
                 let How::Pad { exact } = how else {
                     return Some(report(self.box_report(d)?));
                 };
+                let pad_id = usize::from(pad.id);
                 let taps: Vec<_> = (self.taps.iter())
-                    .filter(|t| t.0 == pad.id)
+                    .filter(|t| t.0 == pad_id)
                     .map(|t| t.1)
                     .collect();
                 Some(b.pad(&bindings::GamepadReader {
@@ -455,7 +468,7 @@ impl Inputs {
             gamepad: None,
         };
         let gc = self.adapter.as_ref().map_or([None; 4], |a| a.ports());
-        let newest = self.pump();
+        let newest = self.pump(false);
         self.ages.gamepad = newest.map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
         let present = self.present(&gc);
         let ports = if self.settled() {
@@ -476,6 +489,7 @@ impl Inputs {
         }
         self.keyboard.tapped.clear();
         self.taps.clear();
+        self.ui_taps.clear();
         self.playing = present.into_iter().zip(ports).collect();
         out
     }
@@ -484,7 +498,9 @@ impl Inputs {
     /// present, then those away that hold a port or that the player placed.
     pub fn look(&mut self, config: &Config) -> Vec<DeviceInfo> {
         let gc = self.adapter.as_ref().map_or([None; 4], |a| a.ports());
-        self.pump();
+        self.taps.clear();
+        self.ui_taps.clear();
+        self.pump(true);
         let present = self.present(&gc);
         let ports = self.ports.clone().assign(&present, config);
         let name = |names: &[(DeviceId, String)], d: &DeviceId| {
@@ -548,7 +564,7 @@ impl Inputs {
                 }
             }
             DeviceId::Box { .. } | DeviceId::Gamepad { .. } => {
-                self.pump();
+                self.pump(true);
                 let (Some(g), Some((pad, how))) = (self.gilrs.as_ref(), self.pad(device)) else {
                     return out;
                 };
@@ -559,8 +575,9 @@ impl Inputs {
                     return out;
                 }
                 let gp = g.gamepad(pad.id);
+                let id = usize::from(pad.id);
                 for b in bindings::BUTTONS {
-                    if gp.is_pressed(b) || self.taps.contains(&(pad.id, b)) {
+                    if gp.is_pressed(b) || self.ui_taps.contains(&(id, b)) {
                         out.push(Source::Button(b));
                     }
                 }
@@ -570,8 +587,7 @@ impl Inputs {
                         out.push(Source::Axis(a, v > 0.0));
                     }
                 }
-                let id = pad.id;
-                self.taps.retain(|t| t.0 != id);
+                self.ui_taps.retain(|t| t.0 != id);
             }
             DeviceId::Keyboard => {
                 out.extend(self.keyboard.held.iter().map(|k| Source::Key(k.clone())));
@@ -852,6 +868,7 @@ mod tests {
             ports: Ports::default(),
             pads: Vec::new(),
             taps: Vec::new(),
+            ui_taps: Vec::new(),
             playing: Vec::new(),
             names: Vec::new(),
             defaults: [
@@ -1050,6 +1067,20 @@ mod tests {
         assert_eq!(
             motors(&own, [true, false, true, false]),
             [true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn look_clears_and_does_not_accumulate_game_taps() {
+        let mut inputs = keyboard_only();
+        // Simulate stale gameplay taps buffered before entering the Controllers tab.
+        inputs.taps.push((0, gilrs::Button::South));
+        inputs.ui_taps.push((0, gilrs::Button::East));
+        let _ = inputs.look(&Config::default());
+        assert!(inputs.taps.is_empty(), "look() must clear gameplay taps");
+        assert!(
+            inputs.ui_taps.is_empty(),
+            "look() must clear prior frame ui_taps instead of accumulating"
         );
     }
 }

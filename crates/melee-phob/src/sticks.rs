@@ -56,10 +56,14 @@ impl Default for Sticks {
 /// One output byte: hysteresis of 0.3 around the rounding, so a value on the edge doesn't
 /// flicker.
 fn hysteresis(out: &mut u8, v: f32) {
+    if !v.is_finite() {
+        *out = INT_ORIGIN;
+        return;
+    }
     let hyst: f32 = 0.3_f64 as f32;
     let diff = (v + FLOAT_ORIGIN) - *out as f32;
     if diff as f64 > 1.0 + hyst as f64 || diff < -hyst {
-        *out = (v + FLOAT_ORIGIN) as u8;
+        *out = (v + FLOAT_ORIGIN).clamp(0.0, 255.0) as u8;
     }
 }
 
@@ -167,5 +171,18 @@ mod tests {
         // Falling: 127.5 - 0.1 = 127.4, 0.6 below 128: past 0.3, so it takes 127.
         hysteresis(&mut out, -0.1);
         assert_eq!(out, 127);
+    }
+
+    #[test]
+    fn hysteresis_recovers_to_neutral_on_non_finite_input() {
+        let mut out = 200;
+        hysteresis(&mut out, f32::NAN);
+        assert_eq!(out, INT_ORIGIN);
+        out = 50;
+        hysteresis(&mut out, f32::INFINITY);
+        assert_eq!(out, INT_ORIGIN);
+        out = 50;
+        hysteresis(&mut out, f32::NEG_INFINITY);
+        assert_eq!(out, INT_ORIGIN);
     }
 }

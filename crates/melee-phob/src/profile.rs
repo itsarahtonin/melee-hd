@@ -61,7 +61,11 @@ fn parse_floats<const N: usize>(v: &str) -> Option<[f32; N]> {
     let mut out = [0f32; N];
     let mut it = v.split_whitespace();
     for o in &mut out {
-        *o = it.next()?.parse().ok()?;
+        let f: f32 = it.next()?.parse().ok()?;
+        if !f.is_finite() {
+            return None;
+        }
+        *o = f;
     }
     it.next().is_none().then_some(out)
 }
@@ -155,5 +159,31 @@ mod tests {
         // A stick missing one of its lines is uncalibrated.
         let text = p.to_text().replace("a-notch-angles", "a-notch-angels");
         assert_eq!(Profile::from_text(&text).a, None);
+    }
+
+    #[test]
+    fn rejects_non_finite_calibration_floats() {
+        let mut cal = StickCal::default();
+        cal.points_x[0] = f32::NAN;
+        let p = Profile {
+            a: Some(cal),
+            ..Profile::default()
+        };
+        assert_eq!(Profile::from_text(&p.to_text()).a, None);
+
+        cal.points_x[0] = f32::INFINITY;
+        let p = Profile {
+            a: Some(cal),
+            ..Profile::default()
+        };
+        assert_eq!(Profile::from_text(&p.to_text()).a, None);
+
+        cal.points_x[0] = 0.5;
+        cal.notch_angles[0] = f32::NEG_INFINITY;
+        let p = Profile {
+            a: Some(cal),
+            ..Profile::default()
+        };
+        assert_eq!(Profile::from_text(&p.to_text()).a, None);
     }
 }

@@ -299,11 +299,10 @@ impl Source {
                 .find(|b| format!("{b:?}") == name)
                 .map(Source::Button),
             "axis" => {
-                let (axis, sign) = name.split_at(name.len().checked_sub(1)?);
-                let pos = match sign {
-                    "+" => true,
-                    "-" => false,
-                    _ => return None,
+                let (axis, pos) = if let Some(axis) = name.strip_suffix('+') {
+                    (axis, true)
+                } else {
+                    (name.strip_suffix('-')?, false)
                 };
                 AXES.into_iter()
                     .find(|a| format!("{a:?}") == axis)
@@ -1060,5 +1059,21 @@ mod tests {
         assert_eq!(pick(Target::LClick, &both), Some(click));
         assert_eq!(pick(Target::A, std::slice::from_ref(&travel)), Some(travel));
         assert_eq!(pick(Target::A, &[]), None);
+    }
+
+    #[test]
+    fn parse_handles_non_ascii_axis_without_panicking() {
+        assert_eq!(Source::parse("axis:é"), None);
+        assert_eq!(Source::parse("axis:🎮"), None);
+        assert_eq!(Source::parse("axis:é+"), None);
+        assert_eq!(Source::parse("axis:"), None);
+        assert_eq!(
+            Source::parse("axis:LeftStickX+"),
+            Some(Source::Axis(gilrs::Axis::LeftStickX, true))
+        );
+        assert_eq!(
+            Source::parse("axis:LeftStickX-"),
+            Some(Source::Axis(gilrs::Axis::LeftStickX, false))
+        );
     }
 }

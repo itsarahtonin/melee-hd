@@ -40,11 +40,31 @@ struct State {
     removed: bool,
 }
 
+/// An opened `IOHIDManager`, closed on drop.
+struct OpenManager(CFRetained<IOHIDManager>);
+
+impl Drop for OpenManager {
+    fn drop(&mut self) {
+        self.0.close(kIOHIDOptionsTypeNone);
+    }
+}
+
+/// An opened `IOHIDDevice`, closed on drop unless disarmed (handed to [`Hid`]).
+struct OpenDevice(Option<CFRetained<IOHIDDevice>>);
+
+impl Drop for OpenDevice {
+    fn drop(&mut self) {
+        if let Some(device) = self.0.take() {
+            device.close(kIOHIDOptionsTypeNone);
+        }
+    }
+}
+
 /// The adapter opened through the HID driver.
 pub struct Hid {
     device: CFRetained<IOHIDDevice>,
-    /// Kept while the device is used: it found the device.
-    _manager: CFRetained<IOHIDManager>,
+    /// Kept open while the device is used: it found the device, and closes after `device`.
+    _manager: OpenManager,
     run_loop: CFRetained<CFRunLoop>,
     mode: &'static CFRunLoopMode,
     /// Owned (from `Box::into_raw`), freed in `drop` once IOKit no longer calls into it.
@@ -64,7 +84,12 @@ impl Hid {
         let matching = CFDictionary::from_slices(&[&*vendor, &*product], &[&*ids[0], &*ids[1]]);
         // SAFETY: a dictionary of the matching keys IOKit documents, with numbers for values.
         unsafe { manager.set_device_matching(Some(matching.as_opaque())) };
-        let devices = manager.devices().ok_or("it has no such device")?;
+        let r = manager.open(kIOHIDOptionsTypeNone);
+        if r != kIOReturnSuccess {
+            return Err(format!("it wouldn't open the HID manager ({})", code(r)));
+        }
+        let manager = OpenManager(manager);
+        let devices = manager.0.devices().ok_or("it has no such device")?;
         let count = devices.count();
         if count < 1 {
             return Err("it has no such device".into());
@@ -79,9 +104,11 @@ impl Hid {
         if r != kIOReturnSuccess {
             return Err(format!("it wouldn't open the adapter ({})", code(r)));
         }
+        let mut open_device = OpenDevice(Some(device));
         let run_loop = CFRunLoop::current().ok_or("the thread has no run loop")?;
         // SAFETY: CoreFoundation's constant, set before any program code runs.
         let mode = unsafe { kCFRunLoopDefaultMode }.ok_or("no default run loop mode")?;
+        let device = open_device.0.take().unwrap();
         let state = NonNull::from(Box::leak(Box::new(State {
             buffer: [0; MAX_REPORT],
             reports: VecDeque::with_capacity(KEPT),
@@ -176,6 +203,8 @@ fn code(r: IOReturn) -> String {
 }
 
 /// IOKit's input report call: the report is kept for [`Hid::next`].
+/// `objc2-io-kit`'s `IOHIDReportCallback` uses `extern "C-unwind"`; `catch_unwind` keeps any
+/// panic from unwinding through Apple's C frames.
 unsafe extern "C-unwind" fn report(
     context: *mut c_void,
     result: IOReturn,
@@ -185,27 +214,34 @@ unsafe extern "C-unwind" fn report(
     report: NonNull<u8>,
     len: CFIndex,
 ) {
-    let state = context.cast::<State>();
-    if result != kIOReturnSuccess || len < 1 {
-        return;
-    }
-    // SAFETY: IOKit passes the buffer registered in `open`, `len` bytes of it filled, and
-    // the context `open` gave, on the thread running the run loop.
-    unsafe {
-        let len = (len as usize).min(MAX_REPORT);
-        let bytes = std::slice::from_raw_parts(report.as_ptr(), len);
-        let mut r = [0; MAX_REPORT];
-        let n = as_sent(id, bytes, &mut r);
-        let reports = &mut (*state).reports;
-        if reports.len() == KEPT {
-            reports.pop_front();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = context.cast::<State>();
+        if state.is_null() || result != kIOReturnSuccess || len < 1 {
+            return;
         }
-        reports.push_back((r, n, Instant::now()));
-    }
+        // SAFETY: IOKit passes the buffer registered in `open`, `len` bytes of it filled, and
+        // the context `open` gave, on the thread running the run loop.
+        unsafe {
+            let len = (len as usize).min(MAX_REPORT);
+            let bytes = std::slice::from_raw_parts(report.as_ptr(), len);
+            let mut r = [0; MAX_REPORT];
+            let n = as_sent(id, bytes, &mut r);
+            let reports = &mut (*state).reports;
+            if reports.len() == KEPT {
+                reports.pop_front();
+            }
+            reports.push_back((r, n, Instant::now()));
+        }
+    }));
 }
 
 /// IOKit's removal call: the adapter was unplugged.
 unsafe extern "C-unwind" fn removed(context: *mut c_void, _result: IOReturn, _sender: *mut c_void) {
-    // SAFETY: the context `open` gave, on the thread running the run loop.
-    unsafe { (*context.cast::<State>()).removed = true };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if context.is_null() {
+            return;
+        }
+        // SAFETY: the context `open` gave, on the thread running the run loop.
+        unsafe { (*context.cast::<State>()).removed = true };
+    }));
 }

@@ -480,17 +480,36 @@ pub fn linearize_cal(
     let output = [27.5, 53.2537879754, 127.5, 201.7462120246, 227.5];
     let mut cx = [0f64; FIT_ORDER + 1];
     let mut cy = [0f64; FIT_ORDER + 1];
-    // Five points for a cubic: these never fail.
-    let _ = fit_curve(FIT_ORDER, &fit_x, &output, FIT_ORDER + 1, &mut cx);
-    let _ = fit_curve(FIT_ORDER, &fit_y, &output, FIT_ORDER + 1, &mut cy);
-    for i in 0..FIT_ORDER + 1 {
-        p.fit_coeffs_x[i] = cx[i] as f32;
-        p.fit_coeffs_y[i] = cy[i] as f32;
+    if fit_curve(FIT_ORDER, &fit_x, &output, FIT_ORDER + 1, &mut cx).is_ok()
+        && cx.iter().all(|v| (*v as f32).is_finite())
+    {
+        for i in 0..FIT_ORDER + 1 {
+            p.fit_coeffs_x[i] = cx[i] as f32;
+        }
+        let x_zero = linearize(fit_x[2] as f32, &p.fit_coeffs_x);
+        if x_zero.is_finite() {
+            p.fit_coeffs_x[3] -= x_zero;
+        } else {
+            p.fit_coeffs_x = [0.0; FIT_ORDER + 1];
+        }
+    } else {
+        p.fit_coeffs_x = [0.0; FIT_ORDER + 1];
     }
-    let x_zero = linearize(fit_x[2] as f32, &p.fit_coeffs_x);
-    let y_zero = linearize(fit_y[2] as f32, &p.fit_coeffs_y);
-    p.fit_coeffs_x[3] -= x_zero;
-    p.fit_coeffs_y[3] -= y_zero;
+    if fit_curve(FIT_ORDER, &fit_y, &output, FIT_ORDER + 1, &mut cy).is_ok()
+        && cy.iter().all(|v| (*v as f32).is_finite())
+    {
+        for i in 0..FIT_ORDER + 1 {
+            p.fit_coeffs_y[i] = cy[i] as f32;
+        }
+        let y_zero = linearize(fit_y[2] as f32, &p.fit_coeffs_y);
+        if y_zero.is_finite() {
+            p.fit_coeffs_y[3] -= y_zero;
+        } else {
+            p.fit_coeffs_y = [0.0; FIT_ORDER + 1];
+        }
+    } else {
+        p.fit_coeffs_y = [0.0; FIT_ORDER + 1];
+    }
     for i in 0..=NOTCHES {
         out_x[i] = linearize(in_x[i], &p.fit_coeffs_x);
         out_y[i] = linearize(in_y[i], &p.fit_coeffs_y);
@@ -500,13 +519,19 @@ pub fn linearize_cal(
 
 type M3 = [[f32; 3]; 3];
 
-/// `inverse`.
-fn inverse(m: &M3) -> M3 {
+/// `inverse`: returns `None` when the matrix is singular or non-finite.
+fn inverse(m: &M3) -> Option<M3> {
     let det = m[0][0] * (m[1][1] * m[2][2] - m[2][1] * m[1][2])
         - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if !det.is_finite() || det == 0.0 {
+        return None;
+    }
     let invdet = 1.0 / det;
-    [
+    if !invdet.is_finite() {
+        return None;
+    }
+    let out = [
         [
             (m[1][1] * m[2][2] - m[2][1] * m[1][2]) * invdet,
             (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * invdet,
@@ -522,7 +547,8 @@ fn inverse(m: &M3) -> M3 {
             (m[2][0] * m[0][1] - m[0][0] * m[2][1]) * invdet,
             (m[0][0] * m[1][1] - m[1][0] * m[0][1]) * invdet,
         ],
-    ]
+    ];
+    out.iter().flatten().all(|v| v.is_finite()).then_some(out)
 }
 
 /// `matrixMatrixMult`.
@@ -560,7 +586,10 @@ pub fn notch_calibrate(
             [y_out[0], y_out[i], y_out[j]],
             [1.0, 1.0, 1.0],
         ];
-        let a = mul(&points_out, &inverse(&points_in));
+        let a = inverse(&points_in)
+            .map(|inv| mul(&points_out, &inv))
+            .filter(|m| m.iter().flatten().all(|v| v.is_finite()))
+            .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
         for r in 0..2 {
             for k in 0..2 {
                 p.affine_coeffs[i - 1][r * 2 + k] = a[r][k];
@@ -661,5 +690,19 @@ pub(crate) mod tests {
         assert_eq!(r(2.9, -2.9), (0.0, 0.0));
         // During calibration nothing snaps.
         assert_eq!(notch_remap(2.0, 2.0, &p, 3, &s, WhichStick::A), (2.0, 2.0));
+    }
+
+    #[test]
+    fn unmoved_stick_calibration_produces_finite_params() {
+        let px = [0.5f32; CAL_POINTS];
+        let py = [0.5f32; CAL_POINTS];
+        let mut p = StickParams::default();
+        let _ = params_from(&px, &py, &NOTCH_ANGLE_DEFAULTS, &mut p);
+        assert!(p.fit_coeffs_x.iter().all(|v| v.is_finite()));
+        assert!(p.fit_coeffs_y.iter().all(|v| v.is_finite()));
+        assert!(p.affine_coeffs.iter().flatten().all(|v| v.is_finite()));
+        assert!(p.boundary_angles.iter().all(|v| v.is_finite()));
+        let (ox, oy) = notch_remap(0.0, 0.0, &p, -1, &Settings::default(), WhichStick::A);
+        assert!(ox.is_finite() && oy.is_finite());
     }
 }

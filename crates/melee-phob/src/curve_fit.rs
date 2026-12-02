@@ -16,6 +16,7 @@ pub enum FitError {
     OrderAndNCoeffsDoNotMatch = -1,
     OrderIncorrect = -2,
     NPointsIncorrect = -3,
+    Singular = -4,
 }
 
 /// `trianglize`: Gaussian elimination over the rows `m` points at, swapping the pointers.
@@ -117,13 +118,20 @@ pub fn fit_curve(
     }
     let mut mat = master;
     let denom = det(&mut mat[..n * n], n);
+    if !denom.is_finite() || denom == 0.0 {
+        return Err(FitError::Singular);
+    }
     mat = master;
     for i in 0..n {
         // `subCol`: column i becomes the right-hand side.
         for (r, &tr) in t.iter().enumerate().take(n) {
             mat[r * n + i] = tr;
         }
-        coeffs[n - i - 1] = det(&mut mat[..n * n], n) / denom;
+        let c = det(&mut mat[..n * n], n) / denom;
+        if !c.is_finite() {
+            return Err(FitError::Singular);
+        }
+        coeffs[n - i - 1] = c;
         mat = master;
     }
     Ok(())
@@ -146,5 +154,14 @@ mod tests {
             fit_curve(3, &px, &py, 3, &mut c),
             Err(FitError::OrderAndNCoeffsDoNotMatch)
         );
+    }
+
+    #[test]
+    fn singular_fit_returns_error_instead_of_nan() {
+        let px = [0.5, 0.5, 0.5, 0.5, 0.5];
+        let py = [27.5, 53.25, 127.5, 201.75, 227.5];
+        let mut c = [0.0; 4];
+        assert_eq!(fit_curve(3, &px, &py, 4, &mut c), Err(FitError::Singular));
+        assert!(c.iter().all(|v| v.is_finite()));
     }
 }

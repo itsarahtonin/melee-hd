@@ -14,7 +14,8 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use melee_sim::input::pad::{ERR_NONE, PadStatus};
@@ -52,10 +53,33 @@ const X: u16 = 0x0400;
 const Y: u16 = 0x0800;
 const START_BUTTON: u16 = 0x1000;
 
-/// The adapter, while the thread reading it runs.
-pub struct Adapter {
+/// State shared between [`Adapter`] and its background reader thread.
+struct Inner {
     shared: Mutex<Shared>,
     stop: AtomicBool,
+    wake_lock: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Inner {
+    fn new() -> Inner {
+        Inner {
+            shared: Mutex::default(),
+            stop: AtomicBool::new(false),
+            wake_lock: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The adapter, while the thread reading it runs. Dropping it stops and joins the reader thread.
+pub struct Adapter {
+    inner: Arc<Inner>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[derive(Default)]
@@ -96,6 +120,16 @@ impl Phob {
         }
     }
 
+    fn reset(&mut self) {
+        if self.out.is_some() || self.last.is_some() || self.processor.calibration().is_some() {
+            let profile = self.processor.profile().clone();
+            self.processor = melee_phob::Processor::new(profile);
+            self.last = None;
+            self.interval = None;
+            self.out = None;
+        }
+    }
+
     /// The time step the filters run with: the reports' average interval in whole
     /// milliseconds (USB polls in 1 ms frames), so a late or bunched report doesn't jolt them.
     fn step(&mut self, now: Instant) -> f32 {
@@ -132,27 +166,41 @@ impl Shared {
         {
             self.arrivals.pop_front();
         }
-        for (i, phob) in self.phob.iter_mut().enumerate() {
-            let Some(phob) = phob else { continue };
-            let Some((_, button, raw)) = decode(&data[1 + 9 * i..][..9]) else {
-                phob.out = None;
-                phob.last = None;
+        for i in 0..4 {
+            let Some((kind, button, raw)) = decode(&data[1 + 9 * i..][..9]) else {
+                self.ports[i].connected = false;
+                self.ports[i].combo = None;
+                if let Some(phob) = &mut self.phob[i] {
+                    phob.reset();
+                }
                 continue;
             };
-            let port = &self.ports[i];
-            // The origin `ports` took, once it has seen the controller.
-            let origin = if port.connected { port.origin } else { raw };
-            let input = melee_phob::Input {
-                buttons: button,
-                sticks: [raw[0], raw[1], raw[2], raw[3]],
-                sliders: [
-                    raw[4].saturating_sub(origin[4]),
-                    raw[5].saturating_sub(origin[5]),
-                ],
-                origin: [origin[0], origin[1], origin[2], origin[3]],
-            };
-            let step = phob.step(now);
-            phob.out = Some(phob.processor.process(&input, step));
+            let port = &mut self.ports[i];
+            if !port.connected {
+                *port = Port {
+                    connected: true,
+                    wireless: kind == 2,
+                    origin: raw,
+                    combo: None,
+                };
+                if let Some(phob) = &mut self.phob[i] {
+                    phob.reset();
+                }
+            }
+            let origin = port.origin;
+            if let Some(phob) = &mut self.phob[i] {
+                let input = melee_phob::Input {
+                    buttons: button,
+                    sticks: [raw[0], raw[1], raw[2], raw[3]],
+                    sliders: [
+                        raw[4].saturating_sub(origin[4]),
+                        raw[5].saturating_sub(origin[5]),
+                    ],
+                    origin: [origin[0], origin[1], origin[2], origin[3]],
+                };
+                let step = phob.step(now);
+                phob.out = Some(phob.processor.process(&input, step));
+            }
         }
     }
 
@@ -184,25 +232,10 @@ struct Port {
     combo: Option<Instant>,
 }
 
-impl Adapter {
-    /// Starts reading the adapter, now and whenever it's plugged in later. The thread holds
-    /// the adapter's interface only while it reads it; [`Adapter::close`] lets it go.
-    pub fn start() -> Arc<Adapter> {
-        let adapter = Arc::new(Adapter {
-            shared: Mutex::default(),
-            stop: AtomicBool::new(false),
-        });
-        let a = adapter.clone();
-        std::thread::Builder::new()
-            .name("gc-adapter".into())
-            .spawn(move || a.run())
-            .expect("the adapter thread");
-        adapter
-    }
-
+impl Inner {
     fn run(&self) {
         let mut said = String::new();
-        while !self.stop.load(Ordering::Relaxed) {
+        while !self.stop.load(Ordering::Acquire) {
             let found = nusb::list_devices()
                 .wait()
                 .ok()
@@ -210,12 +243,16 @@ impl Adapter {
             if let Some(info) = found {
                 let Err(e) = self.read(&info);
                 let was_open = {
-                    let mut s = self.shared.lock().unwrap();
+                    let mut s = self.lock();
                     s.sent = [false; 4];
                     s.arrivals.clear();
+                    s.ports = Default::default();
+                    for p in s.phob.iter_mut().flatten() {
+                        p.reset();
+                    }
                     s.report.take().is_some()
                 };
-                if self.stop.load(Ordering::Relaxed) {
+                if self.stop.load(Ordering::Acquire) {
                     return;
                 }
                 if was_open {
@@ -232,7 +269,10 @@ impl Adapter {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_secs(1));
+            let guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self
+                .wake
+                .wait_timeout_while(guard, Duration::from_secs(1), |stopped| !*stopped);
         }
     }
 
@@ -252,7 +292,7 @@ impl Adapter {
         let mut first = true;
         let mut data = [0; MAX_REPORT];
         loop {
-            if self.stop.load(Ordering::Relaxed) {
+            if self.stop.load(Ordering::Acquire) {
                 let _ = link.send(&[RUMBLE, 0, 0, 0, 0]);
                 return Err("closed".into());
             }
@@ -261,7 +301,7 @@ impl Adapter {
             };
             let data = &data[..len];
             let rumble = {
-                let mut s = self.shared.lock().unwrap();
+                let mut s = self.lock();
                 if data.len() == REPORT_LEN && data[0] == REPORT {
                     s.take(data.try_into().unwrap(), at);
                     if first {
@@ -284,10 +324,28 @@ impl Adapter {
             }
         }
     }
+}
+
+impl Adapter {
+    /// Starts reading the adapter, now and whenever it's plugged in later. The thread holds
+    /// the adapter's interface only while it reads it; [`Adapter::close`] (or dropping the
+    /// adapter) lets it go and joins the thread.
+    pub fn start() -> Arc<Adapter> {
+        let inner = Arc::new(Inner::new());
+        let bg = inner.clone();
+        let thread = std::thread::Builder::new()
+            .name("gc-adapter".into())
+            .spawn(move || bg.run())
+            .expect("the adapter thread");
+        Arc::new(Adapter {
+            inner,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
 
     /// The four ports as `PADRead` would report them; `None` where no controller is plugged in.
     pub fn ports(&self) -> [Option<PadStatus>; 4] {
-        let mut s = self.shared.lock().unwrap();
+        let mut s = self.inner.lock();
         let Some((report, _)) = s.report else {
             s.ports = Default::default();
             return [None; 4];
@@ -340,8 +398,11 @@ impl Adapter {
     /// On a port it's already on for, the new profile replaces the old (a calibration in
     /// progress is cancelled) and the filters keep their history.
     pub fn set_phob(&self, port: usize, profile: Option<melee_phob::Profile>) {
-        let mut s = self.shared.lock().unwrap();
-        match (&mut s.phob[port], profile) {
+        let mut s = self.inner.lock();
+        let Some(slot) = s.phob.get_mut(port) else {
+            return;
+        };
+        match (slot, profile) {
             (slot, None) => *slot = None,
             (Some(p), Some(profile)) => p.processor.set_profile(profile),
             (slot, Some(profile)) => *slot = Some(Phob::new(profile)),
@@ -355,50 +416,64 @@ impl Adapter {
         port: usize,
         f: impl FnOnce(&mut melee_phob::Processor) -> R,
     ) -> Option<R> {
-        let mut s = self.shared.lock().unwrap();
-        s.phob[port].as_mut().map(|p| f(&mut p.processor))
+        let mut s = self.inner.lock();
+        s.phob.get_mut(port)?.as_mut().map(|p| f(&mut p.processor))
     }
 
     /// Whether a controller is plugged into an adapter port, by the latest report.
     pub fn plugged(&self, port: usize) -> bool {
-        let s = self.shared.lock().unwrap();
+        if port >= 4 {
+            return false;
+        }
+        let s = self.inner.lock();
         s.report
             .is_some_and(|(r, _)| decode(&r[1 + 9 * port..][..9]).is_some())
     }
 
     /// Reports read so far, for measuring the polling rate.
     pub fn reports(&self) -> u64 {
-        self.shared.lock().unwrap().reports
+        self.inner.lock().reports
     }
 
     /// The adapter's polling rate, in reports a second, measured over the last second (125 on a
     /// stock adapter, about 1000 overclocked); none while it's closed or until it has reported
     /// for half a second.
     pub fn rate(&self) -> Option<f64> {
-        self.shared.lock().unwrap().rate(Instant::now())
+        self.inner.lock().rate(Instant::now())
     }
 
     /// When the latest report arrived, while the adapter is open: [`Adapter::ports`] reads it.
     pub fn report_time(&self) -> Option<Instant> {
-        self.shared.lock().unwrap().report.map(|(_, t)| t)
+        self.inner.lock().report.map(|(_, t)| t)
     }
 
     /// Turns the motors on or off, for ports with a controller that has one.
     pub fn rumble(&self, on: [bool; 4]) {
-        self.shared.lock().unwrap().rumble = on;
+        self.inner.lock().rumble = on;
     }
 
-    /// Stops the motors and lets the adapter go, waiting briefly for the thread to hear it.
+    /// Stops the motors and lets the adapter go, waking and joining the reader thread.
     pub fn close(&self) {
         self.rumble([false; 4]);
-        self.stop.store(true, Ordering::Relaxed);
-        let until = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < until {
-            if self.shared.lock().unwrap().report.is_none() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(2));
+        self.inner.stop.store(true, Ordering::Release);
+        {
+            let mut stopped = self
+                .inner
+                .wake_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            self.inner.wake.notify_all();
         }
+        if let Some(t) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -606,8 +681,8 @@ mod tests {
 
     fn adapter() -> Adapter {
         Adapter {
-            shared: Mutex::default(),
-            stop: AtomicBool::new(false),
+            inner: Arc::new(Inner::new()),
+            thread: Mutex::new(None),
         }
     }
 
@@ -678,14 +753,14 @@ mod tests {
         let a = adapter();
         let mut before: [Port; 4] = Default::default();
         for r in reports(20_000) {
-            a.shared.lock().unwrap().take(r, Instant::now());
+            a.inner.lock().take(r, Instant::now());
             assert_eq!(a.ports(), ports_before(&r, &mut before));
         }
         // Turned on and off again, a port is as before too.
         a.set_phob(1, Some(melee_phob::Profile::default()));
         a.set_phob(1, None);
         for r in reports(1_000) {
-            a.shared.lock().unwrap().take(r, Instant::now());
+            a.inner.lock().take(r, Instant::now());
             assert_eq!(a.ports(), ports_before(&r, &mut before));
         }
     }
@@ -716,14 +791,14 @@ mod tests {
         a.set_phob(0, Some(profile));
         let origin = [128, 126, 129, 127, 30, 25];
         let t = Instant::now();
-        let mut s = a.shared.lock().unwrap();
+        let mut s = a.inner.lock();
         s.take(one(0, origin), t);
         drop(s);
         a.ports();
         // Uncalibrated, the sticks pass through about the controller's origin; the triggers are
         // PhobGCC's: L digital only, R's slider less its origin.
         for k in 1..=40u32 {
-            a.shared.lock().unwrap().take(
+            a.inner.lock().take(
                 one(0x0040, [200, 60, 129, 127, 130, 25]),
                 t + Duration::from_millis(8 * k as u64),
             );
@@ -785,5 +860,46 @@ mod tests {
         assert_eq!(s.rate(now), Some(250.0));
         s.report = None;
         assert_eq!(s.rate(now), None, "closed again");
+    }
+
+    #[test]
+    fn disconnect_reconnect_between_ticks_retakes_origin_and_resets_phob() {
+        let a = adapter();
+        a.set_phob(0, Some(melee_phob::Profile::default()));
+        let t = Instant::now();
+        // First controller plugged in with origin (120, 120).
+        a.inner.lock().take(one(0, [120, 120, 128, 128, 20, 20]), t);
+        a.ports();
+        // Unplugged and replugged with a different resting origin (136, 136) before the next tick.
+        let mut empty = [0u8; REPORT_LEN];
+        empty[0] = REPORT;
+        a.inner.lock().take(empty, t + Duration::from_millis(2));
+        a.inner.lock().take(
+            one(0, [136, 136, 128, 128, 30, 30]),
+            t + Duration::from_millis(4),
+        );
+        let p = a.ports()[0].unwrap();
+        assert_eq!(
+            (p.stick_x, p.stick_y),
+            (0, 0),
+            "new controller origin taken"
+        );
+        // Diagnostics reset on reconnect, so only the post-reconnect sample is present.
+        assert_eq!(a.phob(0, |p| p.diag().samples().len()), Some(1));
+        // Out-of-range port indexes do not panic.
+        assert!(!a.plugged(4));
+        assert!(a.phob(4, |_| ()).is_none());
+        a.set_phob(4, None);
+    }
+
+    #[test]
+    fn dropping_adapter_wakes_and_joins_thread_promptly() {
+        let a = Adapter::start();
+        let start = Instant::now();
+        drop(a);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "Adapter::drop waited for the 1s sleep"
+        );
     }
 }
