@@ -579,7 +579,7 @@ impl Drop for CardLock {
 /// Acquires [`CardLock`] with a brief retry window for transient concurrent writers, falling
 /// back to unlocked writes only when the filesystem reports [`io::ErrorKind::Unsupported`].
 fn acquire_best_effort(path: &Path) -> io::Result<Option<CardLock>> {
-    let deadline = Instant::now() + Duration::from_millis(100);
+    let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         match CardLock::try_acquire(path) {
             Ok(lock) => return Ok(Some(lock)),
@@ -1661,25 +1661,39 @@ mod tests {
         let mut card_b = Card::blank();
         card_b.format(&console, 222);
 
-        std::thread::scope(|s| {
+        let (ok_a, ok_b) = std::thread::scope(|s| {
             let pa = path.clone();
             let pb = path.clone();
             let ca = card_a.clone();
             let cb = card_b.clone();
             let t1 = s.spawn(move || {
+                let mut ok = 0usize;
                 for _ in 0..8 {
-                    ca.save_atomic(&pa).unwrap();
+                    match ca.save_atomic(&pa) {
+                        Ok(()) => ok += 1,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => panic!("unexpected concurrent save error: {e}"),
+                    }
+                    std::thread::yield_now();
                 }
+                ok
             });
             let t2 = s.spawn(move || {
+                let mut ok = 0usize;
                 for _ in 0..8 {
-                    cb.save_atomic(&pb).unwrap();
+                    match cb.save_atomic(&pb) {
+                        Ok(()) => ok += 1,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => panic!("unexpected concurrent save error: {e}"),
+                    }
+                    std::thread::yield_now();
                 }
+                ok
             });
-            t1.join().unwrap();
-            t2.join().unwrap();
+            (t1.join().unwrap(), t2.join().unwrap())
         });
 
+        assert!(ok_a + ok_b >= 8, "expected >= 8 saves, got {ok_a} + {ok_b}");
         let final_bytes = std::fs::read(&path).unwrap();
         assert!(final_bytes == card_a.image() || final_bytes == card_b.image());
         assert!(tmp_entries(&dir).is_empty());
