@@ -8,7 +8,6 @@ use melee_sim::game::state::UserData;
 use melee_sim::game::structs::{_GXColor, ColorOverlay, Fighter, Item};
 use melee_sim::hsd::display::FighterFlags;
 use melee_sim::hsd::mobj::{MObjId, PeDesc};
-use melee_sim::hsd::tobj::TObjId;
 
 use super::draw::Ctx;
 use super::tev::{HsdTevDesc, TevConf, setup_tev_stage};
@@ -206,7 +205,7 @@ impl Ctx<'_> {
         alpha: Option<u8>,
         clamp: u8,
     ) {
-        let reg1 = free_color_register(0, desc, &light_reg.into_iter().collect::<Vec<_>>());
+        let reg1 = free_color_register(0, desc, light_reg.as_slice());
         assert!(reg1 != -1, "can't find free color register!");
         set_reg_values(
             self.gx,
@@ -214,16 +213,27 @@ impl Ctx<'_> {
             &[(CnstValue::Color(tint), TE_RGB, reg1 as u8, 0xFF)],
         );
         let start = if reg1 < 4 { 4 } else { 0 };
-        let mut extra = vec![reg1 as u8];
-        extra.extend(light_reg);
-        let reg2 = free_color_register(start, desc, &extra);
+        let mut extra = [reg1 as u8, 0];
+        let n_extra = if let Some(r) = light_reg {
+            extra[1] = r;
+            2
+        } else {
+            1
+        };
+        let reg2 = free_color_register(start, desc, &extra[..n_extra]);
         assert!(reg2 != -1, "can't find free color ratio register!");
         let ratio = Color::new(tint.a, tint.a, tint.a, 0);
-        let mut cnsts = vec![(CnstValue::Color(ratio), TE_RGB, reg2 as u8, 0xFF)];
-        if let Some(a) = alpha {
-            cnsts.push((CnstValue::U8(a), COMP_A, reg2 as u8, 3));
-        }
-        set_reg_values(self.gx, &mut self.hsd.tev, &cnsts);
+        let mut cnsts = [
+            (CnstValue::Color(ratio), TE_RGB, reg2 as u8, 0xFF),
+            (CnstValue::U8(0), COMP_A, reg2 as u8, 3),
+        ];
+        let n_cnsts = if let Some(a) = alpha {
+            cnsts[1] = (CnstValue::U8(a), COMP_A, reg2 as u8, 3);
+            2
+        } else {
+            1
+        };
+        set_reg_values(self.gx, &mut self.hsd.tev, &cnsts[..n_cnsts]);
         let mut d = tevdesc_tmpl(clamp);
         d.stage = self.hsd.tev.assign_tev();
         d.conf.clr_b = color_arg(reg1);
@@ -616,9 +626,11 @@ impl Ctx<'_> {
             self.hsd.note("refraction without its texture chain".into());
             return;
         };
-        let chain: Vec<TObjId> = self.game.objs.tobjs.chain(Some(top)).collect();
-        self.hsd.tobj_chain = chain.clone();
+        let mut chain = std::mem::take(&mut self.hsd.tobj_chain);
+        chain.clear();
+        chain.extend(self.game.objs.tobjs.chain(Some(top)));
         self.tobj_setup(&chain);
+        self.hsd.tobj_chain = chain;
         let screen_mtx = self.refract_texture_mtx().m;
         let gx = &mut *self.gx;
         gx.set_num_tex_gens(2);

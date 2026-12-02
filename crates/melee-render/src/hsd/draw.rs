@@ -194,6 +194,30 @@ pub fn position_mtx_of(flags: u32, mtx: &Mtx34, rotate_z: f32, vmtx: &Mtx34) -> 
     dst
 }
 
+/// Fills `out` with the texture chain a material draws with: the toon texture first for a
+/// toon material while it has an image (`toon`, as the display pass had it at the draw), the
+/// shadow textures (`shadows`, likewise) after its own for a shadowed one (`HSD_MObjSetup`).
+pub fn fill_material_chain(
+    out: &mut Vec<TObjId>,
+    objs: &Objects,
+    m: MObjId,
+    rendermode: u32,
+    shadows: &[TObjId],
+    toon: Option<ImageRef>,
+) {
+    out.clear();
+    if rendermode & RENDER_TOON != 0
+        && toon.is_some()
+        && let Some(toon) = objs.mobjs.toon
+    {
+        out.push(toon);
+    }
+    out.extend(objs.tobjs.chain(objs.mobjs[m].tobj));
+    if rendermode & RENDER_SHADOW != 0 {
+        out.extend_from_slice(shadows);
+    }
+}
+
 /// The texture chain a material draws with: the toon texture first for a toon material while
 /// it has an image (`toon`, as the display pass had it at the draw), the shadow textures
 /// (`shadows`, likewise) after its own for a shadowed one (`HSD_MObjSetup`).
@@ -204,16 +228,8 @@ pub fn material_chain(
     shadows: &[TObjId],
     toon: Option<ImageRef>,
 ) -> Vec<TObjId> {
-    let mut chain: Vec<TObjId> = objs.tobjs.chain(objs.mobjs[m].tobj).collect();
-    if rendermode & RENDER_SHADOW != 0 {
-        chain.extend_from_slice(shadows);
-    }
-    if rendermode & RENDER_TOON != 0
-        && toon.is_some()
-        && let Some(toon) = objs.mobjs.toon
-    {
-        chain.insert(0, toon);
-    }
+    let mut chain = Vec::new();
+    fill_material_chain(&mut chain, objs, m, rendermode, shadows, toon);
     chain
 }
 
@@ -230,7 +246,7 @@ pub struct Image {
     pub max_lod: f32,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     fn objs(&self) -> &Objects {
         &self.game.objs
     }
@@ -402,7 +418,8 @@ impl Ctx<'_> {
                 .tev
                 .register_tex_gen(tobj::index_to_texcoord(num - 1));
         }
-        let mut tluts: Vec<(u16, u32)> = Vec::new();
+        let mut tluts = [(0u16, 0u32); 8];
+        let mut n_tluts = 0usize;
         let (mut tlut_name, mut big_tlut_name) = (GX_TLUT0, GX_BIGTLUT0);
         for &t in chain {
             let id = self.hsd.assigned.get(&self.game.objs, t).id;
@@ -442,9 +459,11 @@ impl Ctx<'_> {
                         continue;
                     };
                     let n_entries = data.u16(tlut.at(0xC));
-                    let name = if let Some(&(_, name)) = tluts.iter().find(|x| x.0 == n_entries) {
+                    let name = if let Some(&(_, name)) =
+                        tluts[..n_tluts].iter().find(|x| x.0 == n_entries)
+                    {
                         name
-                    } else if tluts.len() < 8 {
+                    } else if n_tluts < 8 {
                         let name = if n_entries >= 256 {
                             big_tlut_name += 1;
                             big_tlut_name - 1
@@ -457,7 +476,8 @@ impl Ctx<'_> {
                         self.gx
                             .init_tlut_obj(&mut tlutobj, lut, data.u32(tlut.at(4)), n_entries);
                         self.gx.load_tlut(&tlutobj, name);
-                        tluts.push((n_entries, name));
+                        tluts[n_tluts] = (n_entries, name);
+                        n_tluts += 1;
                         name
                     } else {
                         GX_TLUT0
@@ -592,7 +612,10 @@ impl Ctx<'_> {
     /// shares: the material's colors, its textures and their coordinates, then its compiled
     /// and volatile stages. Returns the compiled stages (`mobj->tevdesc`, `mobj->texp`) and
     /// the material's render mode.
-    pub fn mobj_setup_tev_part(&mut self, m: MObjId) -> (super::texp::TevDesc, u32) {
+    pub fn mobj_setup_tev_part(
+        &mut self,
+        m: MObjId,
+    ) -> (std::borrow::Cow<'a, super::texp::TevDesc>, u32) {
         self.hsd.tev.init_tev();
         let o = &self.game.objs.mobjs[m];
         let rendermode = o.rendermode;
@@ -607,7 +630,15 @@ impl Ctx<'_> {
         if rendermode & RENDER_SPECULAR != 0 {
             self.hsd.state.set_material_shininess(mat.shininess);
         }
-        let chain = material_chain(self.objs(), m, rendermode, &self.hsd.shadows, self.hsd.toon);
+        let mut chain = std::mem::take(&mut self.hsd.tobj_chain);
+        fill_material_chain(
+            &mut chain,
+            &self.game.objs,
+            m,
+            rendermode,
+            &self.hsd.shadows,
+            self.hsd.toon,
+        );
         self.tobj_setup(&chain);
         self.tobj_setup_coord_gen(&chain);
         let desc = self.setup_tev(m, &chain, rendermode);
@@ -634,13 +665,18 @@ impl Ctx<'_> {
 
     /// `MObjSetupTev`: the material's compiled stages (`mobj->tevdesc`, as its last compile
     /// made them from its textures then), then the volatile ones from its textures now.
-    fn setup_tev(&mut self, m: MObjId, chain: &[TObjId], rendermode: u32) -> super::texp::TevDesc {
+    fn setup_tev(
+        &mut self,
+        m: MObjId,
+        chain: &[TObjId],
+        rendermode: u32,
+    ) -> std::borrow::Cow<'a, super::texp::TevDesc> {
         let objs = &self.game.objs;
         let desc = match &objs.mobjs[m].tev {
-            Some(d) => d.clone(),
+            Some(d) => std::borrow::Cow::Borrowed(d),
             None => {
                 self.hsd.note_once("a material never compiled");
-                super::texp_make::compile_material(objs, m, chain)
+                std::borrow::Cow::Owned(super::texp_make::compile_material(objs, m, chain))
             }
         };
         super::texp_make::mobj_setup_tev(
@@ -1300,10 +1336,11 @@ impl Ctx<'_> {
         if rendermode & RENDER_SHADOW == 0
             && let Some(m) = m
         {
-            self.hsd.tobj_chain = material_chain(
-                self.objs(),
+            fill_material_chain(
+                &mut self.hsd.tobj_chain,
+                &self.game.objs,
                 m,
-                self.objs().mobjs[m].rendermode,
+                self.game.objs.mobjs[m].rendermode,
                 &self.hsd.shadows,
                 self.hsd.toon,
             );
