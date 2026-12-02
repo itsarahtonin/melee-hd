@@ -5,7 +5,7 @@
 //! by default, where the display has it, else FIFO.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use melee_render::frame::GAME_ASPECT;
@@ -354,6 +354,9 @@ pub struct Gpu {
     /// the saved list's during the boot and the menus, and each match's renderer, made at its
     /// start, takes them instead of drawing with the uber shader while making them again.
     pub specialized: melee_gpu::SharedSpecialized,
+    /// The driver's pipeline cache, loaded once from `driver-pipelines.bin` and shared across
+    /// every renderer made on this device instead of loading a copy per renderer.
+    pipeline_cache: Arc<OnceLock<Option<wgpu::PipelineCache>>>,
     /// Whether the device was lost (a driver reset): the player then stops
     /// ([`melee_gpu::lost`]).
     pub lost: melee_gpu::lost::Watch,
@@ -416,11 +419,9 @@ impl Gpu {
         } else {
             wgpu::Features::empty()
         };
-        wgpu::Features::DUAL_SOURCE_BLENDING
+        melee_gpu::needs::REQUIRED
             | (adapter.features()
-                & (wgpu::Features::PIPELINE_CACHE
-                    | wgpu::Features::SHADER_EARLY_DEPTH_TEST
-                    | timestamps))
+                & (melee_gpu::needs::OPTIONAL | wgpu::Features::PIPELINE_CACHE | timestamps))
     }
 
     /// The player's GPU for tests, on `melee_gpu::testing`'s device with the player's features
@@ -457,6 +458,7 @@ impl Gpu {
             queue,
             timer,
             specialized: melee_gpu::SharedSpecialized::default(),
+            pipeline_cache: Arc::new(OnceLock::new()),
             lost,
         }
     }
@@ -476,6 +478,7 @@ impl Gpu {
             queue: self.queue.clone(),
             timer: self.timer.clone(),
             specialized: self.specialized.clone(),
+            pipeline_cache: self.pipeline_cache.clone(),
         }
     }
 }
@@ -487,9 +490,19 @@ pub struct Maker {
     queue: wgpu::Queue,
     timer: Option<melee_gpu::GpuTimer>,
     specialized: melee_gpu::SharedSpecialized,
+    pipeline_cache: Arc<OnceLock<Option<wgpu::PipelineCache>>>,
 }
 
 impl Maker {
+    fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> {
+        self.pipeline_cache
+            .get_or_init(|| {
+                let data = crate::pipelines::driver_data();
+                melee_gpu::Renderer::create_pipeline_cache(&self.device, data.as_deref())
+            })
+            .clone()
+    }
+
     /// [`Gpu::renderer`].
     pub fn renderer(&self, scale: u32, samples: u32, aspect: Aspect) -> melee_gpu::Renderer {
         let mut r = melee_gpu::Renderer::with_device_efb(
@@ -503,6 +516,7 @@ impl Maker {
         r.xfb_readback = false;
         r.set_timer(self.timer.clone());
         r.share_specialized(Some(self.specialized.clone()));
+        r.share_pipeline_cache(self.pipeline_cache());
         r.share_anisotropy(ANISOTROPY.clone());
         r
     }

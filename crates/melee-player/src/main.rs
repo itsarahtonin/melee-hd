@@ -196,9 +196,12 @@ pub static NvOptimusEnablement: u32 = 1;
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 /// Runs a test's body on the game's stack ([`GAME_STACK`]), as every test that starts a
-/// [`Session`] does: a test thread's is the standard library's 2 MiB.
+/// [`Session`] does: a test thread's is the standard library's 2 MiB. The tests' sessions share
+/// the bytes of the disc's files (`melee_data::archive::share_data`): a console's are about
+/// 1 GB, and tests run several at once.
 #[cfg(test)]
 fn on_game_stack(body: impl FnOnce() + Send + 'static) {
+    melee_data::archive::share_data();
     std::thread::Builder::new()
         .stack_size(GAME_STACK)
         .spawn(body)
@@ -1051,6 +1054,7 @@ impl Session {
         feed: Option<melee_sim::game::inputs::Recording>,
         rec: Option<&std::path::Path>,
     ) -> Result<Session, String> {
+        melee_data::archive::share_data();
         let step = Instant::now();
         let disc = Disc::open(restore::playable(&args.disc))
             .map_err(|e| format!("{}: {}", args.disc, settings::why(&e)))?;
@@ -1212,6 +1216,7 @@ impl Session {
     }
 
     fn start(a: &Args) -> Result<Session, String> {
+        melee_data::archive::share_data();
         let replay = match &a.replay {
             Some(path) => {
                 let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;

@@ -56,16 +56,38 @@ fn dir_of(channel: Channel, mac: bool, var: impl Fn(&str) -> Option<OsString>) -
     Some(base.join(channel.folder()))
 }
 
+/// The saved lists' and the driver's cache's folder: none in the player's tests, whose renderers
+/// make only the pipelines their draws ask for and leave the developer's own lists and cache as
+/// they were.
+fn lists_dir() -> Option<PathBuf> {
+    dir().filter(|_| !cfg!(test))
+}
+
 fn keys_path() -> Option<PathBuf> {
-    dir().map(|d| d.join("pipelines.bin"))
+    lists_dir().map(|d| d.join("pipelines.bin"))
 }
 
 fn driver_path() -> Option<PathBuf> {
-    dir().map(|d| d.join("driver-pipelines.bin"))
+    lists_dir().map(|d| d.join("driver-pipelines.bin"))
 }
 
 fn specialized_path() -> Option<PathBuf> {
-    dir().map(|d| d.join("specialized-pipelines.bin"))
+    lists_dir().map(|d| d.join("specialized-pipelines.bin"))
+}
+
+/// The saved driver pipeline cache's bytes (`driver-pipelines.bin`), read once per GPU device by
+/// [`crate::present::Maker`] (none in tests).
+pub(crate) fn driver_data() -> Option<Vec<u8>> {
+    driver_path().and_then(|p| std::fs::read(p).ok())
+}
+
+/// Returns freed glibc heap pages to the OS after large transient allocations drop (saving
+/// `driver-pipelines.bin`, finishing drawing ahead, etc.).
+pub(crate) fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
 }
 
 /// The words of a saved list.
@@ -102,9 +124,9 @@ fn specialized_keys() -> Vec<Vec<u32>> {
 }
 
 /// Whether the shipped list is made: `MELEE_SHIPPED_PIPELINES=0` leaves it out (its collection,
-/// and measuring without it).
+/// and measuring without it); the player's tests leave it out unless it's `1` ([`lists_dir`]).
 fn use_shipped() -> bool {
-    std::env::var("MELEE_SHIPPED_PIPELINES").map_or(true, |v| v != "0")
+    std::env::var("MELEE_SHIPPED_PIPELINES").map_or(!cfg!(test), |v| v != "0")
 }
 
 /// The shipped list's uber pipelines (`data/pipelines/pipelines.bin`), as the saved
@@ -136,10 +158,9 @@ pub fn bare(gpu: &Gpu, scale: u32, samples: u32, aspect: Aspect) -> melee_gpu::R
     prepared(gpu.renderer(scale, samples, aspect))
 }
 
-/// `r` with the driver's pipeline cache and its transforms being made ([`bare`], [`warmed`]).
+/// `r` with its transforms being made ([`bare`], [`warmed`]; the GPU's shared driver pipeline
+/// cache is already installed by [`crate::present::Maker::renderer`]).
 fn prepared(mut r: melee_gpu::Renderer) -> melee_gpu::Renderer {
-    let driver = driver_path().and_then(|p| std::fs::read(p).ok());
-    r.use_pipeline_cache(driver.as_deref());
     // The fast renderer's transforms, made beside the lists from here.
     r.make_ahead();
     r
@@ -205,7 +226,9 @@ pub fn save(r: &melee_gpu::Renderer) -> Option<String> {
     if let Some(s) = &summary {
         eprintln!("specialized shaders: {s}");
     }
-    let Some(d) = dir() else { return summary };
+    let Some(d) = lists_dir() else {
+        return summary;
+    };
     if std::fs::create_dir_all(&d).is_err() {
         return summary;
     }
@@ -232,7 +255,9 @@ pub fn save(r: &melee_gpu::Renderer) -> Option<String> {
         let _ = std::fs::write(p, specialized);
     }
     if let (Some(p), Some(data)) = (driver_path(), r.pipeline_cache_data()) {
-        let _ = std::fs::write(p, data);
+        let _ = std::fs::write(p, &data);
+        drop(data);
+        trim_heap();
     }
     summary
 }
@@ -474,5 +499,18 @@ mod tests {
         assert_eq!(dir_of(Channel::Stable, true, &xdg), caches("melee-hd"));
         assert_eq!(dir_of(Channel::Dev, true, &xdg), caches("melee-hd-dev"));
         assert_eq!(dir_of(Channel::Dev, true, env(&[])), None);
+    }
+
+    /// Tests never read or write the developer's saved pipeline lists or driver cache, and leave
+    /// the shipped list out unless `MELEE_SHIPPED_PIPELINES` opts in.
+    #[test]
+    fn tests_skip_developer_lists_and_shipped_list_by_default() {
+        assert!(lists_dir().is_none());
+        assert!(keys_path().is_none());
+        assert!(driver_path().is_none());
+        assert!(specialized_path().is_none());
+        if std::env::var_os("MELEE_SHIPPED_PIPELINES").is_none() {
+            assert!(!use_shipped());
+        }
     }
 }

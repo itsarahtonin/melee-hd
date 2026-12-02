@@ -279,12 +279,14 @@ pub fn start(
                 }
             }));
             drop(held);
-            if d.tick > from {
+            let ticks_drawn = d.tick;
+            let made_at = d.made_at();
+            drop(d);
+            crate::pipelines::trim_heap();
+            if ticks_drawn > from {
                 eprintln!(
-                    "drawn ahead while the replay played: ticks {from} to {} in {:.0} ms ({caught} played without drawing to keep ahead), pipelines made at ticks {}",
-                    d.tick,
+                    "drawn ahead while the replay played: ticks {from} to {ticks_drawn} in {:.0} ms ({caught} played without drawing to keep ahead), pipelines made at ticks {made_at}",
                     start.elapsed().as_secs_f64() * 1000.0,
-                    d.made_at()
                 );
             }
         })
