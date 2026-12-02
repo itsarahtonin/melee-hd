@@ -41,13 +41,16 @@ run() { # CACHE NAME ARGS...
 }
 
 # The console from power-on first, idle under both rulesets (the default, Slippi's, first),
-# then the menu sessions: the list is made in the order it's listed, so a player's first run
-# makes the boot's, the title's and the menus' pipelines during the boot (docs/player.md, "Waits
-# at startup"); then the matches'.
+# each also collected alone so first-run.txt records each ruleset's own indices in the merged
+# list; then the menu sessions and the matches.
+first_args=()
 for ruleset in slippi vanilla; do
-    run "$work/cache" "power-on, $ruleset" --bench "${POWER_ON_TICKS:-3600}" --power-on \
+    mkdir -p "$work/first-$ruleset"
+    run "$work/first-$ruleset" "power-on, $ruleset" --bench "${POWER_ON_TICKS:-3600}" --power-on \
         --ruleset "$ruleset" --saves "$work/saves"
+    first_args+=(--first-run "$ruleset:$work/first-$ruleset")
 done
+"${PYTHON:-python3}" -I "$here/merge-pipelines.py" "$work/cache" "$work/first-slippi" "$work/first-vanilla" || exit 1
 for ruleset in slippi vanilla; do
     for f in "$@"; do
         case $f in
@@ -81,4 +84,4 @@ wait
 # Each player's lists in turn: each entry once, where first listed.
 lists=()
 for ((j = 0; j < jobs; j++)); do lists+=("$work/cache-$j"); done
-"${PYTHON:-python3}" -I "$here/merge-pipelines.py" "$root/data/pipelines" "${lists[@]}" || exit 1
+"${PYTHON:-python3}" -I "$here/merge-pipelines.py" "$root/data/pipelines" "${first_args[@]}" "${lists[@]}" || exit 1

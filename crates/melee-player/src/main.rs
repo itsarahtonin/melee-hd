@@ -1491,10 +1491,39 @@ struct Stats {
     predicting: Duration,
     beside: u64,
     since: Option<Instant>,
+    /// What melee-gpu had made at the last frame, with `MELEE_TEV_STATS`: a long frame logs
+    /// what it made.
+    made: Option<melee_gpu::made::Made>,
+    /// When the last frame ended, with `MELEE_TEV_STATS`: a wait between frames is no frame's
+    /// work, so the worst frame doesn't count it.
+    ended: Option<Instant>,
 }
 
 impl Stats {
     fn frame(&mut self, work: Duration) {
+        if std::env::var_os("MELEE_TEV_STATS").is_some() {
+            let now = melee_gpu::made::Made::now();
+            let gap = self.ended.map_or(Duration::ZERO, |e| e.elapsed());
+            if gap > Duration::from_millis(100) {
+                eprintln!(
+                    "frame gap: {:.1} ms since the last frame ended, {:.1} ms of it this frame's work, at frame {}",
+                    gap.as_secs_f64() * 1000.0,
+                    work.as_secs_f64() * 1000.0,
+                    self.frames
+                );
+            }
+            self.ended = Some(Instant::now());
+            if work > Duration::from_millis(100) {
+                let since = self.made.map_or(now, |m| m.since());
+                eprintln!(
+                    "long frame: {:.1} ms at frame {} ({})",
+                    work.as_secs_f64() * 1000.0,
+                    self.frames,
+                    since.summary()
+                );
+            }
+            self.made = Some(now);
+        }
         self.frames += 1;
         self.work += work;
         self.worst = self.worst.max(work);
@@ -1524,6 +1553,8 @@ impl Stats {
             );
             *self = Stats {
                 since: Some(Instant::now()),
+                made: self.made,
+                ended: self.ended,
                 ..Stats::default()
             };
         }
@@ -1614,6 +1645,14 @@ struct First {
     session: Session,
 }
 
+/// A power-on's renderer made as it starts, with its scale, samples and aspect and the hold on
+/// its lists ([`App::make_next_renderer`]).
+type NextRenderer = (
+    melee_gpu::Renderer,
+    (u32, u32, present::Aspect),
+    Option<melee_gpu::ListsHeld>,
+);
+
 struct App {
     /// The console (or a command line's match) playing; none while it powers on.
     session: Option<Session>,
@@ -1625,8 +1664,10 @@ struct App {
     /// When that power-on started, for its meter.
     boot_started: Instant,
     /// The renderer for the console that power-on makes, made as it starts so its pipelines are
-    /// made during the boot rather than at the first frames, with its scale, samples and aspect.
-    next_renderer: Option<(melee_gpu::Renderer, (u32, u32, present::Aspect))>,
+    /// made during the boot rather than at the first frames, with its scale, samples and aspect,
+    /// and its lists held until it's taken up but for the ruleset's first few
+    /// ([`pipelines::booting`]).
+    next_renderer: Option<NextRenderer>,
     /// A command line's match waiting for its first frames' pipelines ([`First`]).
     first: Option<First>,
     /// A replay drawn ahead while it plays, for its pipelines ([`ahead`]).
@@ -1787,6 +1828,8 @@ struct App {
     lose_at: Option<u64>,
     /// The GPU device was lost: the player stopped ([`App::gpu_lost`]).
     gpu_lost: bool,
+    /// A command-line power-on failed: exit unsuccessfully once the event loop ends.
+    failed: bool,
 }
 
 /// [`App::give_snapshot`], with the console's view in `view` and the GPU `gpu`: the snapshot's
@@ -3266,19 +3309,22 @@ impl App {
     /// window black meanwhile, as a console's is, with a meter when that's slow.
     fn power_on(&mut self) {
         let args = power_on_args(&self.args, self.front.as_ref().map(|f| &f.panel.settings));
+        let ruleset = args.ruleset;
         // The session's recording is known once the power-on made it.
         self.session_rec = None;
         self.boot_started = Instant::now();
         self.booting = Some(boot(args));
-        self.make_next_renderer();
+        self.make_next_renderer(ruleset);
     }
 
-    /// The renderer for the console powering on, made now: on a first run its pipelines take
-    /// seconds to make, and the boot takes a few.
-    fn make_next_renderer(&mut self) {
+    /// The renderer for the console powering on under `ruleset`, made now: on a first run its
+    /// own pipelines take seconds to make, and the boot takes a few. Its lists, but for
+    /// `ruleset`'s first frames', wait for the console.
+    fn make_next_renderer(&mut self, ruleset: Ruleset) {
         let step = Instant::now();
         let made = (self.scale, self.msaa, self.aspect);
-        self.next_renderer = Some((pipelines::renderer(&self.gpu, made.0, made.1, made.2), made));
+        let (r, held) = pipelines::booting(&self.gpu, made.0, made.1, made.2, ruleset);
+        self.next_renderer = Some((r, made, held));
         progress::took("the renderer made", step);
     }
 
@@ -3294,12 +3340,14 @@ impl App {
         cosmetic_frames(&mut self.frames, &self.args);
         self.drop_handoff();
         self.still = None;
+        self.meter = None;
         self.session = Some(session);
         let aspect = self.aspect;
         self.set_aspect(aspect);
         let wanted = (self.scale, self.msaa, aspect);
+        // Its lists go on from here (the hold is dropped with the tuple).
         let renderer = match self.next_renderer.take() {
-            Some((r, made)) if made == wanted => r,
+            Some((r, made, _)) if made == wanted => r,
             _ => {
                 let step = Instant::now();
                 let r = pipelines::renderer(&self.gpu, self.scale, self.msaa, aspect);
@@ -3316,7 +3364,12 @@ impl App {
         self.ticks = 0;
         self.stats = Stats::default();
         self.start_clock();
-        self.start_pacing(self.mode);
+        let mode = if self.front.is_some() {
+            self.mode
+        } else {
+            self.args.high_refresh
+        };
+        self.start_pacing(mode);
     }
 
     /// Powers the console off: the session ends (its recordings saved), its renderer goes.
@@ -4484,7 +4537,7 @@ impl ApplicationHandler for App {
             };
             if let Some(f) = &mut self.front {
                 f.window = Some(ui::Window::new(&self.gpu, &shown));
-            } else if self.first.is_some() {
+            } else if self.first.is_some() || self.booting.is_some() {
                 self.meter = Some(ui::Window::new(&self.gpu, &shown));
             }
             progress::mark("the window shown");
@@ -4739,15 +4792,13 @@ impl ApplicationHandler for App {
                 return;
             }
         }
-        // The power-on's console, once its boot ran and its renderer's own pipelines are made
-        // (on a cold first run they can take longer than the boot: the meter shows meanwhile,
-        // where the first frames froze; [`melee_gpu::Renderer::made_ahead`]).
-        let made = (self.next_renderer.as_ref()).is_none_or(|(r, _)| r.made_ahead());
-        if made
-            && self
-                .booting
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished)
+        // The power-on's console, once its boot ran. Its renderer's transforms may still be
+        // being made (on a cold first run they take longer than the boot): its first frames are
+        // built on the CPU meanwhile rather than wait (`melee_gpu::Renderer::cpu_frame`).
+        if self
+            .booting
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
         {
             let r = (self.booting.take().expect("the power-on").join())
                 .unwrap_or_else(|p| Err((format!("Melee stopped: {}", panic_text(&p)), None)));
@@ -4766,6 +4817,7 @@ impl ApplicationHandler for App {
                 }
                 Err((e, _)) => {
                     console::fatal(&e);
+                    self.failed = true;
                     self.quit = true;
                     event_loop.exit();
                     return;
@@ -5985,6 +6037,20 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         sound::set_early(f.panel.settings.early_sfx);
         present::set_filters(f.panel.settings.anisotropy, f.panel.settings.filters());
     }
+    // A command-line console (`--power-on` or `--inputs`) boots on a thread of its own too,
+    // using the same renderer hold and per-ruleset startup order as the player's own power-on.
+    let cli_console = !args.front && (args.power_on || args.inputs.is_some());
+    let cli_ruleset = if cli_console && let Some(path) = &args.inputs {
+        match melee_sim::game::inputs::Recording::read(std::path::Path::new(path)) {
+            Ok(r) => r.ruleset,
+            Err(e) => {
+                console::fatal(&e);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        args.ruleset
+    };
     // Melee powers on from now, while the GPU starts and the window opens (an NKit image to
     // restore first powers on once it's restored).
     let early_boot = match (&front, &restore) {
@@ -5992,9 +6058,10 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
             boot(power_on_args(&args, Some(&f.panel.settings))),
             Instant::now(),
         )),
+        (None, None) if cli_console => Some((boot(args.clone()), Instant::now())),
         _ => None,
     };
-    let session = if args.front {
+    let session = if args.front || cli_console {
         None
     } else {
         match dolphin::open(&args).unwrap_or_else(|| Session::open(&args)) {
@@ -6180,6 +6247,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
             .ok()
             .and_then(|v| v.parse().ok()),
         gpu_lost: false,
+        failed: false,
         args,
     };
     progress::mark("the controllers opened");
@@ -6211,10 +6279,13 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
             (Some(r), _) => app.restore(r, Restored::PowerOn),
             (None, Some((booting, started))) => {
                 (app.booting, app.boot_started) = (Some(booting), started);
-                app.make_next_renderer();
+                app.make_next_renderer(app.args.ruleset);
             }
             (None, None) => app.power_on(),
         }
+    } else if let Some((booting, started)) = early_boot {
+        (app.booting, app.boot_started) = (Some(booting), started);
+        app.make_next_renderer(cli_ruleset);
     }
     // The pipelines the last runs needed, made before the first tick. A replay or a match from
     // the command line has no menus to make the saved specialized pipelines during, so it waits
@@ -6319,6 +6390,9 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         app.meter = None;
         app.shown = None;
         console::fatal(text::Text::GpuLost.get());
+        return ExitCode::FAILURE;
+    }
+    if app.failed {
         return ExitCode::FAILURE;
     }
     if let Err(e) = r {
