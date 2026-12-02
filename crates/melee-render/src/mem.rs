@@ -20,7 +20,8 @@ use melee_data::archive::{ArchiveId, Archives, DataRef};
 const ARCHIVE_BASE: u32 = 0x0180_0000;
 /// The end of the archives' ranges, where images the presentation makes start.
 const DYNAMIC_BASE: u32 = 0x0380_0000;
-const DYNAMIC_END: u32 = 0x0400_0000;
+/// The end of the address space the presentation manages (archives and dynamic images).
+pub const DYNAMIC_END: u32 = 0x0400_0000;
 
 /// An image the presentation makes, by what it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -186,6 +187,44 @@ impl Ranges {
             .unwrap_or(ARCHIVE_BASE);
     }
 
+    /// Last-resort reclaim when the 32 MB archive space is filled with stale pinned archives from
+    /// earlier stages/scenes: evicts pinned archives not used this frame (oldest first) until a
+    /// gap of `len` bytes opens, returning their reclaimed `(start, end)` spans so any overlay
+    /// bytes at those addresses can be purged too.
+    fn reclaim_stale_pinned(&mut self, len: u32) -> Vec<(u32, u32)> {
+        let frame = self.frame;
+        let mut stale: Vec<(u32, ArchiveId)> = self
+            .archives
+            .iter()
+            .filter_map(|&(_, _, archive)| {
+                let slot = self.slots[usize::from(archive.0)]?;
+                (slot.pinned && slot.used != frame).then_some((slot.used, archive))
+            })
+            .collect();
+        stale.sort_by_key(|&(used, _)| used);
+        let mut evicted = Vec::new();
+        for (_, archive) in stale {
+            if let Some(pos) = self.archives.iter().position(|a| a.2 == archive) {
+                let (start, end, _) = self.archives.remove(pos);
+                self.slots[usize::from(archive.0)] = None;
+                self.log_reclaimed(start, end);
+                evicted.push((start, end));
+                if self.first_fit(len).is_some() {
+                    break;
+                }
+            }
+        }
+        if !evicted.is_empty() {
+            self.next = self
+                .archives
+                .iter()
+                .map(|a| (a.1 + 0x3F) & !0x1F)
+                .max()
+                .unwrap_or(ARCHIVE_BASE);
+        }
+        evicted
+    }
+
     /// The lowest start of a gap between the ranges that holds `len` bytes, spaced from the
     /// range below as a new range is.
     fn first_fit(&self, len: u32) -> Option<u32> {
@@ -306,13 +345,30 @@ impl Space {
             Some(end) if end <= DYNAMIC_BASE => ranges.next,
             _ => {
                 ranges.reclaim();
-                ranges.first_fit(len).unwrap_or_else(|| {
-                    panic!(
-                        "the archives' address space is full: the frame draws more archives \
-                         than its {} MB hold",
-                        (DYNAMIC_BASE - ARCHIVE_BASE) >> 20
-                    )
-                })
+                if let Some(at) = ranges.first_fit(len) {
+                    at
+                } else {
+                    let evicted = ranges.reclaim_stale_pinned(len);
+                    if !evicted.is_empty() && self.overlaid.load(Ordering::Acquire) {
+                        let mut o = self.overlay.lock().unwrap();
+                        o.retain(|(a, b)| {
+                            !evicted.iter().any(|&(s, e)| {
+                                u64::from(*a) < u64::from(e)
+                                    && u64::from(*a) + b.len() as u64 > u64::from(s)
+                            })
+                        });
+                        if o.is_empty() {
+                            self.overlaid.store(false, Ordering::Release);
+                        }
+                    }
+                    ranges.first_fit(len).unwrap_or_else(|| {
+                        panic!(
+                            "the archives' address space is full: the frame draws more archives \
+                             than its {} MB hold",
+                            (DYNAMIC_BASE - ARCHIVE_BASE) >> 20
+                        )
+                    })
+                }
             }
         };
         let end = start + len;
@@ -857,5 +913,36 @@ mod tests {
         assert_eq!(gone.len(), 6);
         assert!(gone.contains(&(old[0], old[0] + mb)));
         assert!(!gone.iter().any(|g| g.0 == kept));
+    }
+
+    /// When stale pinned archives from earlier scenes fill the 32 MB archive space, `Space::addr`
+    /// reclaims the oldest pinned archives unused in the current frame and purges their overlay
+    /// bytes instead of panicking.
+    #[test]
+    fn stale_pinned_archives_reclaim_when_space_fills() {
+        let data = archives(35, 1);
+        let space = Space::default();
+        let mut addrs = Vec::new();
+        for a in 0..31 {
+            space.begin_frame(&[]);
+            let start = space.addr(&data, at(a, 0));
+            space.write(start + 0x100, &[a as u8; 4]);
+            addrs.push(start);
+        }
+        assert!(space.overlaid());
+        // A new frame draws a 32nd archive that cannot fit without reclaiming a stale pinned one.
+        space.begin_frame(&[]);
+        let seen = space.reclaims();
+        let fresh = space.addr(&data, at(31, 0));
+        assert!(ARCHIVES.contains(&fresh));
+        let gone = space.reclaimed_since(seen).expect("reclaimed pinned range");
+        assert!(
+            gone.contains(&(addrs[0], addrs[0] + (1 << 20))),
+            "oldest stale pinned archive should be reclaimed first"
+        );
+        // The reclaimed archive's overlay bytes must be purged so the new archive reads cleanly.
+        let mut b = [0; 4];
+        space.read(&data, fresh + 0x100, &mut b);
+        assert_eq!(b, [31; 4]);
     }
 }

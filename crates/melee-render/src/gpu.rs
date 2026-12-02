@@ -553,7 +553,7 @@ impl Gpu {
         }
         let gone = space
             .reclaimed_since(self.reclaims)
-            .unwrap_or_else(|| vec![(crate::mem::ARCHIVES.start, crate::mem::ARCHIVES.end)]);
+            .unwrap_or_else(|| vec![(crate::mem::ARCHIVES.start, crate::mem::DYNAMIC_END)]);
         let sink = self.renderer.get_mut().sink();
         for (start, end) in gone {
             sink.forget_memory(start, end);
