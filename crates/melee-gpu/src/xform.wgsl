@@ -496,16 +496,22 @@ fn transform(v: u32) -> Output {
     out.color[1] = channel(1u, i.color[1], out.mv, out.normal[0]);
     let count = min(reg(0x103Fu) & 0xFu, 8u);
     var t: array<vec3<f32>, 8>;
-    if count > 0u { t[0] = texgen(0u, t, i, out); }
-    if count > 1u { t[1] = texgen(1u, t, i, out); }
-    if count > 2u { t[2] = texgen(2u, t, i, out); }
-    if count > 3u { t[3] = texgen(3u, t, i, out); }
-    if count > 4u { t[4] = texgen(4u, t, i, out); }
-    if count > 5u { t[5] = texgen(5u, t, i, out); }
-    if count > 6u { t[6] = texgen(6u, t, i, out); }
-    if count > 7u { t[7] = texgen(7u, t, i, out); }
-    // Scaled to texels, by the BP's sizes. Written out rather than looped: arrays written by a
-    // variable index need FXC (D3D12) to unroll the loop (see gx.wgsl).
+    // Written by constant index in a loop: FXC can't write arrays by a variable index in a loop
+    // it can't unroll, and writing all 8 calls out inlined `texgen` 16 times into `cs_main`.
+    for (var n = 0u; n < count; n++) {
+        let g = texgen(n, t, i, out);
+        switch n {
+            case 0u: { t[0] = g; }
+            case 1u: { t[1] = g; }
+            case 2u: { t[2] = g; }
+            case 3u: { t[3] = g; }
+            case 4u: { t[4] = g; }
+            case 5u: { t[5] = g; }
+            case 6u: { t[6] = g; }
+            default: { t[7] = g; }
+        }
+    }
+    // Scaled to texels, by the BP's sizes.
     out.tex = array<vec3<f32>, 8>(
         scaled(0u, count, t[0]), scaled(1u, count, t[1]), scaled(2u, count, t[2]), scaled(3u, count, t[3]),
         scaled(4u, count, t[4]), scaled(5u, count, t[5]), scaled(6u, count, t[6]), scaled(7u, count, t[7]),
@@ -635,9 +641,19 @@ fn cs_main(
     if item >= tri + r(R_LP_COUNT) {
         return;
     }
+    let is_clips = bits(r(R_FORMAT), 7u, 1u) != 0u;
+    let is_tri = item < tri;
+    var v_idx = item;
+    var lp_b = 0xFFFFFFFFu;
+    if !is_clips && !is_tri {
+        let e = item - tri;
+        v_idx = arena[r(R_LP) + 2u * e];
+        lp_b = arena[r(R_LP) + 2u * e + 1u];
+    }
+    let va = transform(v_idx);
     // The harness's geometry: each vertex's clip-space position (`Renderer::mesh_clips`).
-    if bits(r(R_FORMAT), 7u, 1u) != 0u {
-        let c = transform(item).clip;
+    if is_clips {
+        let c = va.clip;
         let at = (r(R_OUT) + item) * 4u;
         out[at] = bitcast<u32>(c.x);
         out[at + 1u] = bitcast<u32>(c.y);
@@ -646,47 +662,53 @@ fn cs_main(
         return;
     }
     let vp = viewport();
-    if item < tri {
-        let v = transform(item);
-        write(item, gpu_position(vp, v.clip, screen(vp, v.clip)), v);
+    let sa = screen(vp, va.clip);
+    if is_tri {
+        write(item, gpu_position(vp, va.clip, sa), va);
         return;
     }
     // A line's or point's quad, after the triangles' vertices.
     let e = item - tri;
-    let a = arena[r(R_LP) + 2u * e];
-    let b = arena[r(R_LP) + 2u * e + 1u];
     let sizes = r(R_SIZES);
     let base = tri + 4u * e;
-    let va = transform(a);
-    let sa = screen(vp, va.clip);
-    if b == 0xFFFFFFFFu {
+    if lp_b == 0xFFFFFFFFu {
         // Corners (ll, ul, lr, ur), as `point` makes them.
         let rad = f32(bits(sizes, 8u, 8u)) / 12.0;
-        write(base, gpu_position(vp, va.clip, vec3<f32>(sa.x - rad, sa.y - rad, sa.z)), va);
-        write(base + 1u, gpu_position(vp, va.clip, vec3<f32>(sa.x - rad, sa.y + rad, sa.z)), va);
-        write(base + 2u, gpu_position(vp, va.clip, vec3<f32>(sa.x + rad, sa.y - rad, sa.z)), va);
-        write(base + 3u, gpu_position(vp, va.clip, vec3<f32>(sa.x + rad, sa.y + rad, sa.z)), va);
+        let dx = array<f32, 4>(-rad, -rad, rad, rad);
+        let dy = array<f32, 4>(-rad, rad, -rad, rad);
+        for (var k = 0u; k < 4u; k++) {
+            write(base + k, gpu_position(vp, va.clip, vec3<f32>(sa.x + dx[k], sa.y + dy[k], sa.z)), va);
+        }
         return;
     }
     // (b1, b0, a0, a1), as `line` makes them: its caps vertical or horizontal by its slope.
-    let vb = transform(b);
+    let vb = transform(lp_b);
     let sb = screen(vp, vb.clip);
     let half = f32(bits(sizes, 0u, 8u)) / 12.0;
-    let dx = sb.x - sa.x;
-    let dy = sb.y - sa.y;
+    let ldx = sb.x - sa.x;
+    let ldy = sb.y - sa.y;
     var px = 0.0;
     var py = 0.0;
-    if abs(dx) > abs(dy) {
-        py = select(1.0, -1.0, dx > 0.0);
+    if abs(ldx) > abs(ldy) {
+        py = select(1.0, -1.0, ldx > 0.0);
     } else {
-        px = select(-1.0, 1.0, dy > 0.0);
+        px = select(-1.0, 1.0, ldy > 0.0);
     }
     let ox = px * half;
     let oy = py * half;
-    write(base, gpu_position(vp, vb.clip, vec3<f32>(sb.x - ox, sb.y - oy, sb.z)), vb);
-    write(base + 1u, gpu_position(vp, vb.clip, vec3<f32>(sb.x + ox, sb.y + oy, sb.z)), vb);
-    write(base + 2u, gpu_position(vp, va.clip, vec3<f32>(sa.x + ox, sa.y + oy, sa.z)), va);
-    write(base + 3u, gpu_position(vp, va.clip, vec3<f32>(sa.x - ox, sa.y - oy, sa.z)), va);
+    let sx = array<f32, 4>(sb.x - ox, sb.x + ox, sa.x + ox, sa.x - ox);
+    let sy = array<f32, 4>(sb.y - oy, sb.y + oy, sa.y + oy, sa.y - oy);
+    let sz = array<f32, 4>(sb.z, sb.z, sa.z, sa.z);
+    for (var k = 0u; k < 4u; k++) {
+        let is_a = k >= 2u;
+        let clip = select(vb.clip, va.clip, is_a);
+        let pos = gpu_position(vp, clip, vec3<f32>(sx[k], sy[k], sz[k]));
+        if is_a {
+            write(base + k, pos, va);
+        } else {
+            write(base + k, pos, vb);
+        }
+    }
 }
 
 /// Copies the flush's draws' indices from the meshes' kept on the GPU, each plus its draw's first

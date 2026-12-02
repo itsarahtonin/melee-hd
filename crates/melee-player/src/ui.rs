@@ -246,7 +246,10 @@ impl Painter {
             self.renderer.render(&mut pass, &jobs, &screen);
         }
         buffers.push(encoder.finish());
-        queue.submit(buffers);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            queue.submit(buffers);
+        }
         for id in &out.textures_delta.free {
             self.renderer.free_texture(id);
         }
@@ -581,7 +584,10 @@ pub fn shot(
             depth_or_array_layers: 1,
         },
     );
-    gpu.queue.submit([encoder.finish()]);
+    {
+        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+        gpu.queue.submit([encoder.finish()]);
+    }
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     let _ = melee_gpu::lost::wait(&gpu.device);
     let bytes = buffer

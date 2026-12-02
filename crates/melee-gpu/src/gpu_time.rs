@@ -216,7 +216,10 @@ impl GpuTimer {
                 });
                 encoder.resolve_query_set(&slot.set, 0..n, &slot.resolve, 0);
                 encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, bytes);
-                queue.submit([encoder.finish()]);
+                {
+                    let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+                    queue.submit([encoder.finish()]);
+                }
                 let state = slot.state.clone();
                 state.store(MAPPING, Ordering::Release);
                 slot.readback

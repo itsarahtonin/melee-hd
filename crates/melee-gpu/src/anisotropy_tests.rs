@@ -196,3 +196,105 @@ fn specialized_shaders_filter_as_the_uber_shader() {
         );
     }
 }
+
+/// Toggling anisotropic filtering live on a renderer using material records (the fast renderer's
+/// path) switches its specialized shaders between the aniso-off and aniso-on variants without
+/// leaving duplicate entries in the saved specialized list.
+#[test]
+fn toggling_anisotropy_live_updates_material_records_and_keeps_saved_keys_unique() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    if crate::needs::serial(&r.device) {
+        eprintln!("skipped: GL draws no specialized shader (`TevMode::for_device`)");
+        return;
+    }
+    r.material_records = true;
+    r.tev.mode = TevMode::Sync;
+
+    // 64x64 RGBA8 texture in guest memory with 7 mip levels, each a distinct LEVEL_COLORS color.
+    let addr = 0x0010_0000u32;
+    let mut mem_bytes = Vec::new();
+    for (l, c) in LEVEL_COLORS.iter().enumerate() {
+        let side = 64usize >> l;
+        // RGBA8 tiles are 4x4 (64 bytes per tile: 32 bytes AR, 32 bytes GB).
+        let tx = side.div_ceil(4);
+        let ty = side.div_ceil(4);
+        for _ in 0..tx * ty {
+            for _ in 0..16 {
+                mem_bytes.push(c[3]);
+                mem_bytes.push(c[0]);
+            }
+            for _ in 0..16 {
+                mem_bytes.push(c[1]);
+                mem_bytes.push(c[2]);
+            }
+        }
+    }
+    struct Mem(u32, Vec<u8>);
+    impl melee_gx::Memory for Mem {
+        fn read(&self, a: u32, dst: &mut [u8]) {
+            dst.fill(0);
+            if let Some(off) = a.checked_sub(self.0) {
+                let off = off as usize;
+                if off < self.1.len() {
+                    let n = dst.len().min(self.1.len() - off);
+                    dst[..n].copy_from_slice(&self.1[off..off + n]);
+                }
+            }
+        }
+    }
+    let mem = Mem(addr, mem_bytes);
+
+    let mut s = level_state(true);
+    // RGBA8 format (6), 64x64, address `addr`, 7 levels.
+    s.bp[0x88] = 63 | 63 << 10 | 6 << 20;
+    s.bp[0x94] = addr >> 5;
+    // Viewport and scissor covering the EFB.
+    s.bp[0x20] = 0;
+    s.bp[0x21] = (crate::EFB_WIDTH - 1) << 12 | (crate::EFB_HEIGHT - 1);
+    s.bp[0x40] = 0x17;
+    s.bp[0x41] = 1 << 3 | 1 << 4;
+    s.bp[0x43] = 0;
+    let vs = level_quad(1.0, 8.0);
+    let draw_mat = |r: &mut Renderer, a: Anisotropy| -> [u8; 4] {
+        r.set_anisotropy(a);
+        r.pending_clear = crate::PendingClear {
+            color: Some([0; 4]),
+            depth: Some(0xFF_FFFF),
+        };
+        let first = r.indices.len() as u32;
+        r.push_in_order(&vs, 1);
+        let g = crate::Geometry {
+            first,
+            count: vs.len() as u32,
+            vertices: Default::default(),
+        };
+        r.push_material_draw(
+            &s,
+            1,
+            [0, 0, crate::EFB_WIDTH, crate::EFB_HEIGHT],
+            &[g],
+            &mem,
+        );
+        r.flush();
+        let efb = r.read_efb();
+        let at = (264 * EFB_WIDTH as usize + 320) * 4;
+        [efb[at], efb[at + 1], efb[at + 2], efb[at + 3]]
+    };
+
+    assert_eq!(draw_mat(&mut r, Anisotropy::OFF)[..3], LEVEL_COLORS[3][..3]);
+    assert_eq!(
+        draw_mat(&mut r, Anisotropy::new(16))[..3],
+        LEVEL_COLORS[0][..3]
+    );
+    assert_eq!(draw_mat(&mut r, Anisotropy::OFF)[..3], LEVEL_COLORS[3][..3]);
+
+    let keys = r.specialized_keys();
+    let unique: std::collections::HashSet<&Vec<u32>> = keys.iter().collect();
+    assert_eq!(
+        keys.len(),
+        unique.len(),
+        "saved specialized keys duplicated after toggling anisotropy"
+    );
+}

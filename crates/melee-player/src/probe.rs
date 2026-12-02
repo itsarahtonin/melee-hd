@@ -327,7 +327,10 @@ impl Square {
             pass.set_scissor_rect(0, 0, SIZE.min(w), SIZE.min(h));
             pass.draw(0..3, 0..1);
         }
-        queue.submit([encoder.finish()]);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            queue.submit([encoder.finish()]);
+        }
     }
 }
 
@@ -519,7 +522,10 @@ mod tests {
             },
             texture.size(),
         );
-        queue.submit([encoder.finish()]);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            queue.submit([encoder.finish()]);
+        }
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         device
             .poll(wgpu::PollType::wait_indefinitely())

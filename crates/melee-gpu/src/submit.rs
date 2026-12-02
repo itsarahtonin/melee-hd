@@ -99,7 +99,10 @@ impl Ordered {
                     let t = std::time::Instant::now();
                     match op {
                         Op::Write(buffer, offset, data) => {
-                            queue.write_buffer(&buffer, offset, data.bytes());
+                            {
+                                let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
+                                queue.write_buffer(&buffer, offset, data.bytes());
+                            }
                             add(0, t);
                             spent[3].fetch_add(1, Ordering::Relaxed);
                             spent[4].fetch_add(data.bytes().len() as u64, Ordering::Relaxed);
@@ -109,6 +112,7 @@ impl Ordered {
                             };
                         }
                         Op::Submit(encoder) => {
+                            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
                             let commands = encoder.finish();
                             add(1, t);
                             let t = std::time::Instant::now();
@@ -167,7 +171,10 @@ impl Ordered {
                 bytes.extend_from_slice(data);
                 let _ = self.send(Op::Write(buffer.clone(), offset, Data::Bytes(bytes)));
             }
-            None => self.queue.write_buffer(buffer, offset, data),
+            None => {
+                let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
+                self.queue.write_buffer(buffer, offset, data);
+            }
         }
     }
 
@@ -182,6 +189,7 @@ impl Ordered {
                 let _ = self.send(Op::Write(buffer.clone(), offset, data));
             }
             None => {
+                let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
                 self.queue.write_buffer(buffer, offset, bytes);
                 bytes.clear();
             }
@@ -198,6 +206,7 @@ impl Ordered {
                 let _ = self.send(Op::Write(buffer.clone(), offset, data));
             }
             None => {
+                let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
                 self.queue
                     .write_buffer(buffer, offset, bytemuck::cast_slice(words));
                 words.clear();
@@ -208,6 +217,7 @@ impl Ordered {
     /// Finishes and submits `encoder`, in its turn.
     pub(crate) fn submit(&self, encoder: wgpu::CommandEncoder) {
         if let Err(Op::Submit(encoder)) = self.send(Op::Submit(encoder)) {
+            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
             self.queue.submit([encoder.finish()]);
         }
     }

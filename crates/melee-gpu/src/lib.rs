@@ -44,6 +44,7 @@ mod scaled_copy_tests;
 mod submit;
 pub mod testing;
 mod tev;
+mod tev_gen;
 #[cfg(test)]
 mod tev_tests;
 #[cfg(test)]
@@ -1250,6 +1251,7 @@ impl Renderer {
             immediate_size: 0,
         });
         let copier = copy::Copier::new(&device, &targets.efb_view);
+        let dedup_shader_compile = device.adapter_info().backend == wgpu::Backend::Dx12;
         let tev = tev::Specializer::new(
             tev::TevMode::for_device(&device),
             tev::Maker {
@@ -1260,6 +1262,7 @@ impl Renderer {
                 checks,
                 uber: module,
                 uber_early: early_module,
+                dedup_shader_compile,
             },
         );
         let mut r = Renderer {
@@ -1445,6 +1448,7 @@ impl Renderer {
 
     fn warm_list(&mut self, keys: &[Vec<u32>], shipped: bool) -> usize {
         let early_z = self.early_z();
+        let aniso = self.aniso_enabled();
         let before = self.tev.asked();
         for k in keys {
             let Some((mut key, uid)) = Self::specialized_entry(k) else {
@@ -1452,9 +1456,9 @@ impl Renderer {
             };
             key.early_z &= early_z;
             if shipped {
-                self.tev.request_shipped(key, uid);
+                self.tev.request_shipped(key, uid, aniso);
             } else {
-                self.tev.request(key, uid, false);
+                self.tev.request(key, uid, aniso, false);
             }
         }
         self.tev.asked() - before
@@ -1610,25 +1614,28 @@ impl Renderer {
                 let start = (row * ow * 4) as usize;
                 data.extend_from_slice(&rgba[start..start + (w * 4) as usize]);
             }
-            self.queue.raw().write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
+            {
+                let _g = lost::guard(lost::Op::QueueWrite);
+                self.queue.raw().write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: level as u32,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
         self.insert_texture(texture, mip_count, decoded)
     }
@@ -2139,12 +2146,22 @@ impl Renderer {
         self.tev.ask_uber(key, true);
     }
 
+    /// Whether anisotropic filtering is currently on.
+    pub(crate) fn aniso_enabled(&self) -> bool {
+        !self.anisotropy().is_off()
+    }
+
     /// The draw's specialized shader (`tev::UBER` for none), asked for if it hasn't been.
     fn specialized(&mut self, state: &State, key: PipelineKey, mode: u32) -> u32 {
         if !self.tev.mode.specializes() {
             return tev::UBER;
         }
-        self.tev.request(key, tev::Uid::of(&state.bp, mode), true)
+        self.tev.request(
+            key,
+            tev::Uid::of(&state.bp, mode),
+            self.aniso_enabled(),
+            true,
+        )
     }
 
     /// Clears `rect` of the EFB as a copy with the clear bit does: color, alpha and depth as
@@ -2258,7 +2275,7 @@ impl Renderer {
             self.tev.collect();
         }
         let tev = if self.tev.uber(key).is_none() && mode[0] == MODE_CLEAR {
-            self.tev.request(key, tev::clear_uid(), true)
+            self.tev.request(key, tev::clear_uid(), false, true)
         } else {
             tev::UBER
         };

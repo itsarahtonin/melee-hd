@@ -192,6 +192,8 @@ pub(crate) struct Materials {
     /// The flush's uniforms made from records, by what they're made of, and the last draw's.
     uniforms: FxHashMap<Made, u32>,
     last_uniforms: Option<(u32, Data, [u32; 8], [u32; 2])>,
+    /// Whether anisotropic filtering was enabled when records last requested pipelines.
+    aniso: bool,
     pub(crate) stats: Stats,
 }
 
@@ -299,6 +301,15 @@ impl Renderer {
             self.bind_group(ids);
             self.materials.last_ids = Some(ids);
         }
+        let aniso = self.aniso_enabled();
+        if self.materials.aniso != aniso {
+            self.materials.aniso = aniso;
+            for r in self.materials.records.iter_mut().flatten() {
+                for p in &mut r.passes {
+                    p.asked = 0;
+                }
+            }
+        }
         let uniforms = self.material_uniforms(at, Data::of(state), levels);
         for g in geometry {
             let bit = vertices_bit(g.vertices);
@@ -315,7 +326,7 @@ impl Renderer {
                     p.asked |= bit;
                     self.pipeline(key);
                     if let Some(uid) = uid {
-                        p.tev = self.tev.request(key, *uid, true);
+                        p.tev = self.tev.request(key, *uid, aniso, true);
                     }
                     self.materials.records[at as usize]
                         .as_mut()

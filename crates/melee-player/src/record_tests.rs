@@ -1868,3 +1868,55 @@ fn play_live_on(
     assert!(r.ended(), "the live match didn't end");
     melee_slippi::write::recording(r, std::time::UNIX_EPOCH)
 }
+
+/// While a live Slippi match is mid-game (session not dropped, as when the main thread wedges in
+/// a GPU driver call), the emergency saver writes a valid `.slp` containing the frames played so
+/// far. Skips without `SSBM_DISC` and `SSBM_RS_LOCAL`.
+#[test]
+fn emergency_saver_saves_in_progress_live_match_replay() {
+    crate::on_game_stack(|| {
+        let Some((disc, path)) = crate::live_tests::ruleset_session("m6s-match/matches-a.inputs")
+        else {
+            melee_local_data::skip!("skipped: no disc or no ruleset sessions");
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-emergency-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
+        args.disc = disc;
+        args.mute = true;
+        args.bench = Some(0);
+        args.replays = Some(dir.display().to_string());
+        args.given.replays = true;
+        let rec = melee_sim::game::inputs::Recording::read(&path).unwrap();
+        let mut s = Session::power_on(&args, None, Some(rec), None).expect("the power-on");
+        let none = [PadStatus::default(); 4];
+        let mut live_ticks = 0u32;
+        while !s.ended && live_ticks < 60 {
+            let f = s.tick(none);
+            s.recycle(f);
+            if s.in_live_match() {
+                live_ticks += 1;
+            }
+        }
+        assert_eq!(live_ticks, 60, "did not reach 60 ticks of a live match");
+        // No replay on disk yet: the match is still running.
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
+        // Watchdog triggers while `s` is still live (main thread wedged), using a session-local
+        // saver so parallel tests never save each other's in-progress matches.
+        s.emergency_saver().save_all();
+        let saved: Vec<_> = std::fs::read_dir(&dir)
+            .expect("the replays folder")
+            .map(|e| e.expect("an entry").path())
+            .collect();
+        assert_eq!(saved.len(), 1, "expected 1 emergency replay, got {saved:?}");
+        let parsed =
+            Replay::parse(&std::fs::read(&saved[0]).unwrap()).expect("emergency .slp parses");
+        assert!(!parsed.events.is_empty(), "empty emergency replay");
+        assert!(!parsed.game_ended, "match should still be in progress");
+        drop(s);
+        melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

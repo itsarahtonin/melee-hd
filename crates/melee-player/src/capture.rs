@@ -244,7 +244,10 @@ fn read_back(gpu: &present::Gpu, texture: &wgpu::Texture) -> melee_gpu::Frame {
         },
         texture.size(),
     );
-    gpu.queue.submit([encoder.finish()]);
+    {
+        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+        gpu.queue.submit([encoder.finish()]);
+    }
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     let _ = melee_gpu::lost::wait(&gpu.device);
