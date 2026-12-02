@@ -6,10 +6,9 @@
 //! what the texture decoder would make of what the copy encoder writes, so frames come out as
 //! from a copy read back and encoded into memory, without waiting on the GPU for it.
 
-use std::collections::{HashMap, HashSet};
-
 use bytemuck::{Pod, Zeroable};
 use melee_gx::{Memory, State};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{bits, hash_bytes};
 
@@ -192,15 +191,45 @@ pub(crate) fn encode_texels(c: &Copied, texels: &[u8]) -> Vec<(u32, Vec<u8>)> {
 /// writes (the renderer keeps it), so memory that later hashes differently was written over by
 /// the game, and on hardware the copy would be gone.
 #[derive(Default)]
-pub(crate) struct Footprints(HashMap<u32, (Footprint, u64, u64)>, HashSet<u32>);
+pub(crate) struct Footprints {
+    entries: FxHashMap<u32, (Footprint, u64, u64)>,
+    checked: FxHashSet<u32>,
+    scratch: Vec<u8>,
+}
 
-fn hash_footprint(f: &Footprint, mem: &dyn Memory) -> u64 {
-    let mut h = 0;
-    let mut bytes = Vec::new();
+fn hash_footprint(f: &Footprint, mem: &dyn Memory, scratch: &mut Vec<u8>) -> u64 {
+    if f.rows == 0 || f.row_bytes == 0 {
+        return 0;
+    }
+    if f.rows == 1 || f.stride == f.row_bytes {
+        let start = f.address & crate::PHYS_MASK;
+        if let Some(total) = f.rows.checked_mul(f.row_bytes)
+            && start
+                .checked_add(total)
+                .is_some_and(|end| end <= crate::PHYS_MASK + 1)
+        {
+            let len = total as usize;
+            if let Some(bytes) = mem.view(start, len) {
+                return hash_bytes(bytes);
+            }
+            scratch.resize(len, 0);
+            mem.read(start, scratch);
+            return hash_bytes(scratch);
+        }
+    }
+    let mut h = 0u64;
     for (at, len) in f.rows() {
-        bytes.resize(len as usize, 0);
-        mem.read(at & crate::PHYS_MASK, &mut bytes);
-        h = (h ^ hash_bytes(&bytes)).rotate_left(7);
+        let phys = at & crate::PHYS_MASK;
+        let len = len as usize;
+        let row_hash = match mem.view(phys, len) {
+            Some(bytes) => hash_bytes(bytes),
+            None => {
+                scratch.resize(len, 0);
+                mem.read(phys, scratch);
+                hash_bytes(scratch)
+            }
+        };
+        h = (h ^ row_hash).rotate_left(7);
     }
     h
 }
@@ -208,41 +237,41 @@ fn hash_footprint(f: &Footprint, mem: &dyn Memory) -> u64 {
 impl Footprints {
     /// Notes copy number `copy` to `f`, with the memory under it as it stands.
     pub fn record(&mut self, f: Footprint, copy: u64, mem: &dyn Memory) {
-        let hash = hash_footprint(&f, mem);
-        self.1.remove(&f.address);
-        self.0.insert(f.address, (f, copy, hash));
+        let hash = hash_footprint(&f, mem, &mut self.scratch);
+        self.checked.remove(&f.address);
+        self.entries.insert(f.address, (f, copy, hash));
     }
 
     /// Forgets the copies that reach into `start..end`.
     pub fn forget(&mut self, start: u32, end: u32) {
-        self.0.retain(|_, (f, _, _)| {
+        self.entries.retain(|_, (f, _, _)| {
             let (s, e) = f.span();
             let (s, e) = (s & crate::PHYS_MASK, e & crate::PHYS_MASK);
             !melee_gx::overlaps(s, e.saturating_sub(s), start, end)
         });
-        self.1
+        self.checked
             .retain(|a| !(start..end).contains(&(a & crate::PHYS_MASK)));
     }
 
     /// Forgets which copies were found unchanged: the game's memory may have changed since
     /// (between frames; within one, only copies write it).
     pub fn new_frame(&mut self) {
-        self.1.clear();
+        self.checked.clear();
     }
 
     /// Forgets the copy at `address` if the game has written its memory since, returning its
     /// span and number.
     pub fn take_if_overwritten(&mut self, address: u32, mem: &dyn Memory) -> Option<Gone> {
-        let (f, copy, hash) = self.0.get(&address)?;
-        if self.1.contains(&address) {
+        let (f, copy, hash) = *self.entries.get(&address)?;
+        if self.checked.contains(&address) {
             return None;
         }
-        if hash_footprint(f, mem) == *hash {
-            self.1.insert(address);
+        if hash_footprint(&f, mem, &mut self.scratch) == hash {
+            self.checked.insert(address);
             return None;
         }
-        let gone = Gone::of(f, *copy);
-        self.0.remove(&address);
+        let gone = Gone::of(&f, copy);
+        self.entries.remove(&address);
         Some(gone)
     }
 
@@ -250,8 +279,13 @@ impl Footprints {
     /// numbers.
     pub fn take_overwritten(&mut self, mem: &dyn Memory) -> Vec<Gone> {
         let mut gone = Vec::new();
-        self.0.retain(|_, (f, copy, hash)| {
-            let same = hash_footprint(f, mem) == *hash;
+        let checked = &self.checked;
+        let scratch = &mut self.scratch;
+        self.entries.retain(|addr, (f, copy, hash)| {
+            if checked.contains(addr) {
+                return true;
+            }
+            let same = hash_footprint(f, mem, scratch) == *hash;
             if !same {
                 gone.push(Gone::of(f, *copy));
             }
@@ -294,7 +328,10 @@ impl Gone {
 
 /// A texture a copy made, by the address it copied to.
 pub(crate) struct Copied {
-    pub id: u32,
+    /// The copy's texture at the game's size (1x), created when unscaled or when
+    /// `copies_to_memory` needs it; omitted at `scale > 1` otherwise (downsampled from `scaled`
+    /// on the rare `materialize` fallback).
+    pub id: Option<u32>,
     /// The number of the copy that last wrote it.
     pub copy: u64,
     pub format: u32,
@@ -302,8 +339,7 @@ pub(crate) struct Copied {
     pub height: u32,
     pub footprint: Footprint,
     /// At a render scale above 1, the same copy at that scale, which draws sample
-    /// ([`Copier::copy`]): its texture and the scale. `id`'s texture at the game's size is
-    /// what reads back to memory.
+    /// ([`Copier::copy`]): its texture and the scale.
     pub scaled: Option<(u32, u32)>,
 }
 
@@ -312,6 +348,7 @@ pub(crate) struct Copier {
     layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
     params: wgpu::Buffer,
+    stride: u32,
 }
 
 fn copier_group(
@@ -330,14 +367,22 @@ fn copier_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: params.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: params,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
+                }),
             },
         ],
     })
 }
 
 impl Copier {
-    pub fn new(device: &wgpu::Device, efb: &wgpu::TextureView) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        efb: &wgpu::TextureView,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("efb copy"),
             source: wgpu::ShaderSource::Wgsl(include_str!("copy.wgsl").into()),
@@ -360,16 +405,20 @@ impl Copier {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<Params>() as u64
+                        ),
                     },
                     count: None,
                 },
             ],
         });
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
+        let stride = (std::mem::size_of::<Params>() as u32).next_multiple_of(align);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("efb copy"),
-            size: std::mem::size_of::<Params>() as u64,
+            size: u64::from(stride) * 2,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -402,13 +451,14 @@ impl Copier {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         Self {
             pipeline,
             layout,
             group,
             params,
+            stride,
         }
     }
 
@@ -417,30 +467,34 @@ impl Copier {
         self.group = copier_group(device, &self.layout, efb, &self.params);
     }
 
-    /// Makes the copy into `target`, `factor` texels for each of the copy's in each direction,
-    /// after everything already submitted. At a factor of 1 each texel is the block of scaled
-    /// pixels at a console pixel, averaged, as the game's copy is; at the EFB's scale each is
-    /// one scaled pixel (a part of one where the EFB is narrower than the scale's 640 columns),
-    /// put through the same format's quantization.
-    #[allow(clippy::too_many_arguments)]
+    /// Makes up to two copies (e.g. 1x and scaled) in a single command encoder and submission,
+    /// each `factor` texels per copy texel, after everything already submitted.
     pub fn copy(
         &self,
         device: &wgpu::Device,
         queue: &crate::submit::Ordered,
-        target: &wgpu::TextureView,
+        targets: &[(&wgpu::TextureView, u32, Option<crate::gpu_time::PassTime>)],
         request: &Request,
         (scale, width): (u32, u32),
-        factor: u32,
-        time: Option<crate::gpu_time::PassTime>,
     ) {
-        let mut params = request.params;
-        // The EFB's scale and its width for the console's 640: each texel reads the block of
-        // scaled pixels at it.
-        params.pad = [scale, width];
-        params.factor = factor;
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        debug_assert!(targets.len() <= 2);
+        if targets.is_empty() {
+            return;
+        }
+        for (i, &(_, factor, _)) in targets.iter().enumerate() {
+            let mut params = request.params;
+            // The EFB's scale and its width for the console's 640: each texel reads the block of
+            // scaled pixels at it.
+            params.pad = [scale, width];
+            params.factor = factor;
+            queue.write_buffer(
+                &self.params,
+                u64::from(i as u32 * self.stride),
+                bytemuck::bytes_of(&params),
+            );
+        }
         let mut encoder = device.create_command_encoder(&Default::default());
-        {
+        for (i, (target, _, time)) in targets.iter().enumerate() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("efb copy"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -452,11 +506,11 @@ impl Copier {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                timestamp_writes: crate::gpu_time::writes(&time),
+                timestamp_writes: crate::gpu_time::writes(time),
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.group, &[]);
+            pass.set_bind_group(0, &self.group, &[i as u32 * self.stride]);
             pass.draw(0..3, 0..1);
         }
         queue.submit(encoder);

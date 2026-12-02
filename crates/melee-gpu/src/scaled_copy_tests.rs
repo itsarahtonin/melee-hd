@@ -115,8 +115,9 @@ fn read(r: &Renderer, addr: u32) -> Read {
             .expect("its texture")
             ._texture
     };
+    let native_id = c.id.expect("native 1x copy texture");
     let native = (
-        r.read_texture(tex(c.id), c.width, c.height),
+        r.read_texture(tex(native_id), c.width, c.height),
         c.width,
         c.height,
     );
@@ -147,6 +148,8 @@ fn copies_follow_the_render_scale() {
     let Some(mut r) = crate::testing::renderer() else {
         return;
     };
+    // Request 1x writeback alongside scaled copies so this test compares both textures directly.
+    r.copies_to_memory = vec![0, 4, 5];
     let mut rng = Rng(0x005C_A1ED_00C0_B1E5);
     let mut cases = 0;
     let mut worst = [0u32; 6];
@@ -241,4 +244,126 @@ fn copies_follow_the_render_scale() {
             "format {format}: averaged back {d} levels from the game's copy"
         );
     }
+}
+
+/// At `scale > 1` without `copies_to_memory`, `gpu_copy` skips creating the 1x texture and
+/// running the `factor = 1` pass; if `materialize` is later hit, it downsamples `c.scaled` into
+/// encoded rows matching the EFB.
+#[test]
+fn scale_above_one_skips_native_copy_and_materializes_from_scaled() {
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    r.resize_efb(2, EFB_WIDTH * 2);
+    let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+    fill(&r, &mut rng, 1);
+    let addr = 0x0040_0000;
+    let (state, value) = copy(4, 0, false, [0, 0, 16, 16], addr);
+    r.copy(&state, value, &NoMemory);
+
+    let c = r.gpu_copies.get(&addr).expect("copy kept on GPU");
+    assert_eq!(c.id, None, "1x texture must be omitted at scale > 1");
+    assert!(c.scaled.is_some(), "scaled texture must exist at scale > 1");
+
+    // Sampling in another format triggers `materialize`, which must downsample `c.scaled` into
+    // `r.copies` and demote `addr` to `on_cpu`.
+    let mut sample = State::new();
+    sample.bp[melee_gx::texture::reg(melee_gx::texture::SETIMAGE0, 0)] =
+        15 | (15 << 10) | (5 << 20); // format 5 != copied format 4
+    sample.bp[melee_gx::texture::reg(melee_gx::texture::SETIMAGE3, 0)] = addr >> 5;
+    let _ = r.texture_resolved(&sample, 0, &NoMemory);
+    assert!(!r.gpu_copies.contains_key(&addr));
+    assert!(r.on_cpu.contains(&addr));
+    assert!(
+        r.copies.iter().any(|(at, _, _)| *at == addr),
+        "materialize on scaled-only copy must populate r.copies"
+    );
+}
+
+/// A frozen scaled copy (both with and without a paired 1x `c.id`) sampled across more than
+/// `COPY_KEPT_FOR` frames must never be evicted while actively sampled, whereas an unsampled copy
+/// is evicted.
+#[test]
+fn frozen_scaled_copy_survives_eviction_while_sampled() {
+    use melee_gx::texture::{SETIMAGE0, SETIMAGE3, reg};
+    for copies_to_memory in [vec![], vec![4]] {
+        let Some(mut r) = crate::testing::renderer() else {
+            return;
+        };
+        r.resize_efb(2, EFB_WIDTH * 2);
+        r.copies_to_memory = copies_to_memory.clone();
+        let mut rng = Rng(0xCAFE_BABE_0001);
+        fill(&r, &mut rng, 1);
+
+        let kept_addr = 0x0040_0000;
+        let stale_addr = 0x0050_0000;
+        let (s1, v1) = copy(4, 0, false, [0, 0, 16, 16], kept_addr);
+        let (s2, v2) = copy(4, 0, false, [16, 0, 16, 16], stale_addr);
+        r.copy(&s1, v1, &NoMemory);
+        r.copy(&s2, v2, &NoMemory);
+
+        let mut sample = State::new();
+        sample.bp[reg(SETIMAGE0, 0)] = 15 | (15 << 10) | (4 << 20);
+        sample.bp[reg(SETIMAGE3, 0)] = kept_addr >> 5;
+
+        // Advance well past COPY_KEPT_FOR while sampling `kept_addr` every frame.
+        for _ in 0..(crate::COPY_KEPT_FOR * 2 + 60) {
+            r.frame += 1;
+            let (id, levels, _) = r.texture_resolved(&sample, 0, &NoMemory);
+            assert_eq!(levels, 1 | (2 << 8), "must sample scaled copy");
+            assert!(r.textures[id as usize].is_some());
+            r.evict();
+        }
+        assert!(
+            r.gpu_copies.contains_key(&kept_addr),
+            "sampled frozen copy evicted (copies_to_memory={copies_to_memory:?})"
+        );
+        if let Some(native_id) = r.gpu_copies[&kept_addr].id {
+            assert!(
+                r.textures[native_id as usize].is_some(),
+                "paired native 1x texture evicted while scaled copy was sampled"
+            );
+        }
+        assert!(
+            !r.gpu_copies.contains_key(&stale_addr),
+            "unsampled copy should have been evicted"
+        );
+    }
+}
+
+/// Reusing an existing GPU copy at the same address and footprint must not invalidate
+/// `Renderer::materials` texture cache.
+#[test]
+fn gpu_copy_reuse_keeps_material_texture_cache() {
+    use melee_gx::texture::{SETIMAGE0, SETIMAGE3, reg};
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    r.resize_efb(2, EFB_WIDTH * 2);
+    r.material_records = true;
+    let addr = 0x0040_0000;
+    let (cs, cv) = copy(4, 0, false, [0, 0, 16, 16], addr);
+    // First copy creates the texture; resolve it via `material_textures`.
+    r.copy(&cs, cv, &NoMemory);
+    let mut draw_s = State::new();
+    draw_s.bp[reg(SETIMAGE0, 0)] = 15 | (15 << 10) | (4 << 20);
+    draw_s.bp[reg(SETIMAGE3, 0)] = addr >> 5;
+    let (ids1, _) = r.material_textures(&draw_s, 1, &NoMemory);
+    let resolved_after_first = r.materials.stats.textures_resolved;
+    let kept_after_first = r.materials.stats.textures_kept;
+    assert_eq!(resolved_after_first, 1);
+
+    // Repeat identical copy: texture is reused in place, so material texture cache stays warm.
+    r.copy(&cs, cv, &NoMemory);
+    let (ids2, _) = r.material_textures(&draw_s, 1, &NoMemory);
+    assert_eq!(ids1, ids2);
+    assert_eq!(
+        r.materials.stats.textures_resolved, resolved_after_first,
+        "reused gpu_copy should not force material texture re-resolution"
+    );
+    assert_eq!(
+        r.materials.stats.textures_kept,
+        kept_after_first + 1,
+        "reused gpu_copy should hit material texture cache"
+    );
 }

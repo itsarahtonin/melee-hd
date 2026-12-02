@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use melee_gx::texture::{self, Image};
 use melee_gx::{Memory, State};
+use rustc_hash::FxHashSet;
 
 use crate::{PHYS_MASK, Renderer, bits, copy, gpu_time, hash_bytes, lost, made};
 
@@ -159,11 +160,18 @@ impl Renderer {
             let (ow, oh) = (((width - 1) >> level) + 1, ((height - 1) >> level) + 1);
             let (gw, gh) = ((width >> level).max(1), (height >> level).max(1));
             let (w, h) = (ow.min(gw), oh.min(gh));
-            let mut data = Vec::with_capacity((w * h * 4) as usize);
-            for row in 0..h {
-                let start = (row * ow * 4) as usize;
-                data.extend_from_slice(&rgba[start..start + (w * 4) as usize]);
-            }
+            let packed;
+            let data: &[u8] = if ow == w {
+                &rgba[..(w * h * 4) as usize]
+            } else {
+                let mut buf = Vec::with_capacity((w * h * 4) as usize);
+                for row in 0..h {
+                    let start = (row * ow * 4) as usize;
+                    buf.extend_from_slice(&rgba[start..start + (w * 4) as usize]);
+                }
+                packed = buf;
+                &packed
+            };
             {
                 let _g = lost::guard(lost::Op::QueueWrite);
                 self.queue.raw().write_texture(
@@ -173,7 +181,7 @@ impl Renderer {
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    &data,
+                    data,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(w * 4),
@@ -197,11 +205,12 @@ impl Renderer {
         if self.xfb_on_gpu {
             self.make_xfb();
         }
+        let mut seen = FxHashSet::default();
         let mut todo: Vec<(&TexturePrep, Content)> = Vec::new();
         for p in preps {
             if let Some((c, _)) = p.content()
                 && !self.by_content.contains_key(&c)
-                && !todo.iter().any(|t| t.1 == c)
+                && seen.insert(c)
             {
                 todo.push((p, c));
             }
@@ -238,6 +247,7 @@ impl Renderer {
 
     /// Gives `texture` an id, reusing a free one.
     fn insert_texture(&mut self, texture: wgpu::Texture, levels: u32, decoded: u64) -> u32 {
+        self.decoded_bytes += decoded;
         let entry = TexEntry {
             view: texture.create_view(&Default::default()),
             _texture: texture,
@@ -343,10 +353,17 @@ impl Renderer {
                 // (gx.wgsl's `copy_scale`).
                 let (id, levels) = match c.scaled {
                     Some((s, k)) => (s, 1 | k << 8),
-                    None => (c.id, 1),
+                    None => (c.id.expect("unscaled copy texture"), 1),
                 };
+                let native_id = c.id;
                 if let Some(Some(entry)) = self.textures.get_mut(id as usize) {
                     entry.last_used = self.frame;
+                    if let Some(native_id) = native_id
+                        && native_id != id
+                        && let Some(Some(native)) = self.textures.get_mut(native_id as usize)
+                    {
+                        native.last_used = self.frame;
+                    }
                     return (id, levels, false);
                 }
             }
@@ -495,28 +512,39 @@ impl Renderer {
         id
     }
 
-    /// Makes a copy from the EFB into a texture of its own, on the GPU: at the game's size,
-    /// which reads back to memory as the encoder would write it, and at a render scale above
-    /// 1 also at that scale, which draws sample (`copy::Copied::scaled`), as Dolphin's scaled
-    /// EFB copies are.
+    /// Makes a copy from the EFB into a texture of its own, on the GPU: at the game's size when
+    /// unscaled or when `copies_to_memory` needs it, and at `scale > 1` at the render's scale,
+    /// which draws sample (`copy::Copied::scaled`), as Dolphin's scaled EFB copies are.
     pub(crate) fn gpu_copy(&mut self, r: &copy::Request) {
         let address = r.footprint.address;
         let live = |id: u32| matches!(self.textures.get(id as usize), Some(Some(_)));
-        let reuse = self.gpu_copies.get(&address).and_then(|c| {
-            ((c.format, c.width, c.height) == (r.format, r.width, r.height) && live(c.id))
-                .then_some((c.id, c.scaled.filter(|&(s, k)| k == self.scale && live(s))))
-        });
-        let (id, scaled) = match reuse {
-            Some(ids) => ids,
-            None => (self.copy_texture(r.width, r.height), None),
+        let need_native = self.scale == 1 || self.copies_to_memory.contains(&r.format);
+        let need_scaled = self.scale > 1;
+        let (old_id, old_scaled, same_meta) = self
+            .gpu_copies
+            .get(&address)
+            .filter(|c| (c.format, c.width, c.height) == (r.format, r.width, r.height))
+            .map_or((None, None, false), |c| {
+                (
+                    c.id.filter(|&id| live(id)),
+                    c.scaled.filter(|&(s, k)| k == self.scale && live(s)),
+                    c.footprint == r.footprint,
+                )
+            });
+        let id = if need_native {
+            Some(old_id.unwrap_or_else(|| self.copy_texture(r.width, r.height)))
+        } else {
+            None
         };
-        let scaled = match scaled {
-            Some((s, _)) => Some(s),
-            None if self.scale > 1 => {
-                Some(self.copy_texture(r.width * self.scale, r.height * self.scale))
-            }
-            None => None,
-        };
+        let scaled =
+            if need_scaled {
+                Some(old_scaled.map(|(s, _)| s).unwrap_or_else(|| {
+                    self.copy_texture(r.width * self.scale, r.height * self.scale)
+                }))
+            } else {
+                None
+            };
+        let same_reuse = same_meta && id == old_id && scaled == old_scaled.map(|(s, _)| s);
         self.gpu_copies.insert(
             address,
             copy::Copied {
@@ -529,36 +557,95 @@ impl Renderer {
                 scaled: scaled.map(|s| (s, self.scale)),
             },
         );
-        for (target, factor) in std::iter::once((id, 1)).chain(scaled.map(|s| (s, self.scale))) {
+        let mut plan: Vec<(u32, u32, Option<gpu_time::PassTime>)> = Vec::with_capacity(2);
+        for (target, factor) in id
+            .map(|id| (id, 1))
+            .into_iter()
+            .chain(scaled.map(|s| (s, self.scale)))
+        {
             let time = self.pass_time(gpu_time::Stage::EfbCopy);
-            let entry = self.textures[target as usize]
+            self.textures[target as usize]
                 .as_mut()
-                .expect("copy texture");
-            entry.last_used = self.frame;
-            self.copier.copy(
-                &self.device,
-                &self.queue,
-                &entry.view,
-                r,
-                (self.scale, self.width),
-                factor,
-                time,
-            );
+                .expect("copy texture")
+                .last_used = self.frame;
+            plan.push((target, factor, time));
         }
+        let copier = self.copier.get_or_insert_with(|| {
+            copy::Copier::new(&self.device, &self.efb_view, self.cache.as_ref())
+        });
+        let passes: Vec<(&wgpu::TextureView, u32, Option<gpu_time::PassTime>)> = plan
+            .into_iter()
+            .map(|(target, factor, time)| {
+                let view = &self.textures[target as usize]
+                    .as_ref()
+                    .expect("copy texture")
+                    .view;
+                (view, factor, time)
+            })
+            .collect();
+        copier.copy(
+            &self.device,
+            &self.queue,
+            &passes,
+            r,
+            (self.scale, self.width),
+        );
         // What earlier copies read back left in memory there is gone.
         let f = r.footprint;
-        let (start, end) = f.span();
-        self.materials.forget(start & PHYS_MASK, end & PHYS_MASK);
         let before = self.copies.len();
-        for row in 0..f.rows {
-            let at = (f.address + row * f.stride) & PHYS_MASK;
-            let end = u64::from(at) + u64::from(f.row_bytes);
-            self.copies
-                .retain(|(a, b, _)| !(*a >= at && *a as u64 + b.len() as u64 <= end));
+        if !self.copies.is_empty() {
+            for row in 0..f.rows {
+                let at = (f.address + row * f.stride) & PHYS_MASK;
+                let end = u64::from(at) + u64::from(f.row_bytes);
+                self.copies
+                    .retain(|(a, b, _)| !(*a >= at && *a as u64 + b.len() as u64 <= end));
+            }
         }
-        if self.copies.len() != before {
+        let removed = self.copies.len() != before;
+        if !same_reuse || removed {
+            let (start, end) = f.span();
+            self.materials.forget(start & PHYS_MASK, end & PHYS_MASK);
+        }
+        if removed {
             self.hashes.clear();
         }
+    }
+
+    /// Reads a GPU copy's texels at the game's size (`c.width` by `c.height`): directly from
+    /// `c.id` when present, or by downsampling `c.scaled` when the 1x copy was omitted.
+    fn read_copy_texels(&self, c: &copy::Copied) -> Option<Vec<u8>> {
+        if let Some(id) = c.id {
+            let entry = self.textures.get(id as usize)?.as_ref()?;
+            return Some(self.read_texture(&entry._texture, c.width, c.height));
+        }
+        let (s, k) = c.scaled?;
+        let entry = self.textures.get(s as usize)?.as_ref()?;
+        let (sw, sh) = (c.width * k, c.height * k);
+        let hi = self.read_texture(&entry._texture, sw, sh);
+        let count = k * k;
+        let mut out = vec![0u8; (c.width * c.height * 4) as usize];
+        for y in 0..c.height {
+            for x in 0..c.width {
+                let mut sum = [0u32; 4];
+                for dy in 0..k {
+                    let row = ((y * k + dy) * sw + x * k) as usize * 4;
+                    for dx in 0..k {
+                        let p = &hi[row + dx as usize * 4..][..4];
+                        for ch in 0..4 {
+                            sum[ch] += u32::from(p[ch]);
+                        }
+                    }
+                }
+                let dst = ((y * c.width + x) * 4) as usize;
+                for ch in 0..4 {
+                    out[dst + ch] = ((2 * sum[ch] + count) / (2 * count)) as u8;
+                }
+                if c.format == 5 && (out[dst + 3] >> 5) == 7 {
+                    out[dst + 3] = 255;
+                }
+            }
+        }
+        Some(out)
     }
 
     /// Reads a copy kept on the GPU back and hands its bytes, as the encoder would have
@@ -567,10 +654,9 @@ impl Renderer {
         let Some(c) = self.gpu_copies.get(&address) else {
             return;
         };
-        let Some(Some(entry)) = self.textures.get(c.id as usize) else {
+        let Some(texels) = self.read_copy_texels(c) else {
             return;
         };
-        let texels = self.read_texture(&entry._texture, c.width, c.height);
         self.written.extend(copy::encode_texels(c, &texels));
     }
 
@@ -584,10 +670,9 @@ impl Renderer {
         self.on_cpu.insert(address);
         let (start, end) = c.footprint.span();
         self.materials.forget(start & PHYS_MASK, end & PHYS_MASK);
-        let Some(Some(entry)) = self.textures.get(c.id as usize) else {
+        let Some(texels) = self.read_copy_texels(&c) else {
             return;
         };
-        let texels = self.read_texture(&entry._texture, c.width, c.height);
         for (at, row) in copy::encode_texels(&c, &texels) {
             let end = u64::from(at) + row.len() as u64;
             self.copies
@@ -624,30 +709,48 @@ impl Renderer {
 
     /// Drops textures unused for a while ([`to_evict`]).
     pub(crate) fn evict(&mut self) {
-        let entries: Vec<(usize, u64, u64)> = self
-            .textures
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter_map(|(i, e)| e.as_ref().map(|e| (i, e.last_used, e.decoded)))
-            .collect();
-        let gone = to_evict(&entries, self.frame, TEXTURE_BUDGET);
-        for &slot in &gone {
-            self.textures[slot] = None;
-        }
-        if !gone.is_empty() {
-            let textures = &self.textures;
-            self.gpu_copies.retain(|_, c| {
-                textures[c.id as usize].is_some()
-                    && c.scaled.is_none_or(|(s, _)| textures[s as usize].is_some())
-            });
-            self.texture_ids
-                .retain(|_, id| textures[*id as usize].is_some());
-            self.by_content
-                .retain(|_, id| textures[*id as usize].is_some());
-            self.bind_groups
-                .retain(|ids, _| ids.iter().all(|&id| textures[id as usize].is_some()));
-            self.materials_forget_dropped();
+        if self.decoded_bytes > TEXTURE_BUDGET || self.frame.is_multiple_of(60) {
+            // Keep paired native/scaled copy slots' `last_used` in lockstep (e.g. when the fast
+            // material cache touches only `c.scaled`) so a live copy is never evicted.
+            for c in self.gpu_copies.values() {
+                if let (Some(id), Some((s, _))) = (c.id, c.scaled)
+                    && let (Some(a), Some(b)) = (
+                        self.textures.get(id as usize).and_then(Option::as_ref),
+                        self.textures.get(s as usize).and_then(Option::as_ref),
+                    )
+                {
+                    let used = a.last_used.max(b.last_used);
+                    self.textures[id as usize].as_mut().unwrap().last_used = used;
+                    self.textures[s as usize].as_mut().unwrap().last_used = used;
+                }
+            }
+            let entries: Vec<(usize, u64, u64)> = self
+                .textures
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter_map(|(i, e)| e.as_ref().map(|e| (i, e.last_used, e.decoded)))
+                .collect();
+            let gone = to_evict(&entries, self.frame, TEXTURE_BUDGET);
+            for &slot in &gone {
+                if let Some(entry) = self.textures[slot].take() {
+                    self.decoded_bytes -= entry.decoded;
+                }
+            }
+            if !gone.is_empty() {
+                let textures = &self.textures;
+                self.gpu_copies.retain(|_, c| {
+                    c.id.is_none_or(|id| textures[id as usize].is_some())
+                        && c.scaled.is_none_or(|(s, _)| textures[s as usize].is_some())
+                });
+                self.texture_ids
+                    .retain(|_, id| textures[*id as usize].is_some());
+                self.by_content
+                    .retain(|_, id| textures[*id as usize].is_some());
+                self.bind_groups
+                    .retain(|ids, _| ids.iter().all(|&id| textures[id as usize].is_some()));
+                self.materials_forget_dropped();
+            }
         }
         // Prune stale texture bind groups even while decoded textures stay under budget.
         let frame = self.frame;

@@ -468,7 +468,9 @@ impl Renderer {
         }
         self.flush();
         let t = EfbTargets::new(&self.device, scale, width, self.samples);
-        self.copier.set_efb(&self.device, &t.efb_view);
+        if let Some(c) = &mut self.copier {
+            c.set_efb(&self.device, &t.efb_view);
+        }
         if let Some(x) = &mut self.gpu_xfb {
             x.set_efb(&self.device, &t.efb_view);
         }
@@ -477,9 +479,15 @@ impl Renderer {
         self.known = Known::new();
         (self.scale, self.width) = (scale, width);
         for (_, c) in self.gpu_copies.drain() {
-            self.textures[c.id as usize] = None;
-            if let Some((s, _)) = c.scaled {
-                self.textures[s as usize] = None;
+            if let Some(id) = c.id
+                && let Some(e) = self.textures[id as usize].take()
+            {
+                self.decoded_bytes -= e.decoded;
+            }
+            if let Some((s, _)) = c.scaled
+                && let Some(e) = self.textures[s as usize].take()
+            {
+                self.decoded_bytes -= e.decoded;
             }
         }
         let textures = &self.textures;

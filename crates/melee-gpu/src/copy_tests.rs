@@ -142,7 +142,7 @@ fn check_case(
     );
     let c = Copied {
         copy: 0,
-        id: 0,
+        id: Some(0),
         format: r.format,
         width: r.width,
         height: r.height,
@@ -521,4 +521,74 @@ fn a_depth_copy_writes_z24x8() {
     assert!(encode::encode(&st, copy_value(6, 1, false), &efb).is_none());
     assert!(encode::encode(&st, copy_value(1, 0, false), &efb).is_none());
     assert!(copy::footprint(&st, copy_value(5, 0, false)).is_none());
+}
+
+/// Contiguous footprints read memory in a single call, and `take_overwritten` skips entries
+/// already verified unchanged by `take_if_overwritten` in the same frame while still checking
+/// unchecked ones.
+#[test]
+fn footprints_contiguous_read_and_skip_already_checked_in_same_frame() {
+    use std::cell::{Cell, RefCell};
+    struct CountingRam {
+        bytes: RefCell<Vec<u8>>,
+        reads: Cell<usize>,
+    }
+    impl melee_gx::Memory for CountingRam {
+        fn read(&self, phys: u32, out: &mut [u8]) {
+            self.reads.set(self.reads.get() + 1);
+            let at = phys as usize;
+            out.copy_from_slice(&self.bytes.borrow()[at..at + out.len()]);
+        }
+    }
+    let ram = CountingRam {
+        bytes: RefCell::new(vec![0x11; 0x8000]),
+        reads: Cell::new(0),
+    };
+    let mut fp = copy::Footprints::default();
+    let f1 = copy::Footprint {
+        address: 0x1000,
+        stride: 128,
+        row_bytes: 128,
+        rows: 16,
+    };
+    let f2 = copy::Footprint {
+        address: 0x3000,
+        stride: 128,
+        row_bytes: 128,
+        rows: 8,
+    };
+    fp.record(f1, 0, &ram);
+    assert_eq!(ram.reads.get(), 1, "contiguous footprint should do 1 read");
+    fp.record(f2, 1, &ram);
+    assert_eq!(
+        ram.reads.get(),
+        2,
+        "second contiguous footprint should do 1 read"
+    );
+
+    // Check f1 mid-frame: 1 read, marks f1 checked.
+    assert_eq!(fp.take_if_overwritten(0x1000, &ram), None);
+    assert_eq!(ram.reads.get(), 3);
+    // Repeated mid-frame check of f1: 0 reads.
+    assert_eq!(fp.take_if_overwritten(0x1000, &ram), None);
+    assert_eq!(ram.reads.get(), 3);
+
+    // Mutate f2 (unchecked) before frame end; `take_overwritten` must skip f1 (0 reads) and
+    // hash f2 (1 read), catching f2's overwrite.
+    ram.bytes.borrow_mut()[0x3080] = 0x99;
+    let gone = fp.take_overwritten(&ram);
+    assert_eq!(
+        ram.reads.get(),
+        4,
+        "take_overwritten must skip already-checked f1"
+    );
+    assert_eq!(gone.len(), 1);
+    assert!(gone[0].takes(0x3000, 1));
+
+    // After new_frame, f1 is checked again and detects writes.
+    fp.new_frame();
+    ram.bytes.borrow_mut()[0x1040] = 0x77;
+    let gone2 = fp.take_overwritten(&ram);
+    assert_eq!(gone2.len(), 1);
+    assert!(gone2[0].takes(0x1000, 0));
 }

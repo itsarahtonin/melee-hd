@@ -458,7 +458,7 @@ impl Renderer {
 
     /// The textures (and their levels) of the maps `maps` names, each found where it was
     /// resolved before and still holds, else resolved.
-    fn material_textures(
+    pub(crate) fn material_textures(
         &mut self,
         state: &State,
         maps: u8,

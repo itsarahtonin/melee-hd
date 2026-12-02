@@ -381,8 +381,10 @@ pub struct Renderer {
     /// What copies wrote since the host last took it (`Sink::take_written`).
     written: Vec<(u32, Vec<u8>)>,
     /// Copies from the EFB kept on the GPU instead, by the address they copied to.
-    copier: copy::Copier,
+    copier: Option<copy::Copier>,
     gpu_copies: FxHashMap<u32, copy::Copied>,
+    /// Total decoded texel bytes currently held in `self.textures` (excluding EFB copies).
+    decoded_bytes: u64,
     /// Reads the EFB's depth back for a depth copy, made at the first.
     depth_reader: Option<copy::DepthReader>,
     /// Where copies went, to forget those the game writes over (copy::Footprints), when this
@@ -621,7 +623,6 @@ impl Renderer {
             ],
             immediate_size: 0,
         });
-        let copier = copy::Copier::new(&device, &targets.efb_view);
         let passthrough = device.adapter_info().backend == wgpu::Backend::Vulkan
             && device
                 .features()
@@ -676,8 +677,9 @@ impl Renderer {
             copies: Vec::new(),
             copies_made: 0,
             written: Vec::new(),
-            copier,
+            copier: None,
             gpu_copies: FxHashMap::default(),
+            decoded_bytes: 0,
             depth_reader: None,
             footprints: copy::Footprints::default(),
             track_copies: true,
