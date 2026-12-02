@@ -190,12 +190,17 @@ impl Ctx<'_> {
         let tx = o.tex;
         // The image's texture object and palette as `HSD_SObjLib_803A477C` made them.
         let data = self.data;
-        let image = match o.image {
-            Image::Data(d) => data.ptr(d).map_or(0, |p| self.space.addr(data, p)),
-            Image::Buffer { addr, .. } => self.decoded_image(addr).unwrap_or(0),
-            Image::Copy { image, .. } => self.toy_fall_buffer(image).unwrap_or(0),
-            Image::IntroCopy { image, .. } => self.intro_horde_buffer(image).unwrap_or(0),
-            _ => 0,
+        let (image, tex_w) = match o.image {
+            Image::Data(d) => (
+                data.ptr(d).map_or(0, |p| self.space.addr(data, p)),
+                tx.width,
+            ),
+            Image::Buffer { addr, .. } => (self.decoded_image(addr).unwrap_or(0), tx.width),
+            Image::Copy { image, .. } => self.toy_fall_sprite_image(image).unwrap_or((0, tx.width)),
+            Image::IntroCopy { image, .. } => {
+                (self.intro_horde_buffer(image).unwrap_or(0), tx.width)
+            }
+            _ => (0, tx.width),
         };
         // The depth image's texture object (`x7C_texobj`): only the horde intro's copies.
         let depth_tex = match o.image2_copy {
@@ -249,7 +254,7 @@ impl Ctx<'_> {
             None => self.gx.init_tex_obj(
                 &mut texobj,
                 image,
-                tx.width,
+                tex_w,
                 tx.height,
                 tx.format,
                 tx.wrap_s,

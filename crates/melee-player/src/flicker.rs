@@ -487,7 +487,10 @@ impl Scan {
             height.clamp(1, size.height - top),
         ];
         let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
-        gpu.queue.write_buffer(&self.params, 0, &bytes);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueWrite);
+            gpu.queue.write_buffer(&self.params, 0, &bytes);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("flicker scan"),
@@ -519,7 +522,10 @@ impl Scan {
             },
             self.grid.size(),
         );
-        gpu.queue.submit([encoder.finish()]);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            gpu.queue.submit([encoder.finish()]);
+        }
         readback.map();
         *at = frame;
         *about = meta;
@@ -702,7 +708,10 @@ impl Scan {
             );
             images.push((*name, m, w, h));
         }
-        gpu.queue.submit([encoder.finish()]);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            gpu.queue.submit([encoder.finish()]);
+        }
         for (_, m, ..) in &images {
             m.map();
         }

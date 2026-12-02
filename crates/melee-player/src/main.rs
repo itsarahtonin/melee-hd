@@ -882,6 +882,8 @@ impl Platform {
                     let r = g.recorder.take().expect("the recorder");
                     self.save_replay(&r);
                     g.recorder = Some(Box::new(Recorder::new(Setup::slippi())));
+                } else if let Some((to, true)) = &self.slp {
+                    self.live_replay.sync(to, r);
                 }
             }
         }
@@ -889,6 +891,7 @@ impl Platform {
 
     /// Saves the match's replay, if one started and is kept.
     fn save_replay(&mut self, r: &melee_sim::game::record::Recorder) {
+        self.live_replay.clear();
         if let Some(note) = r.playback_note() {
             eprintln!("the match's replay {note}");
         }
@@ -999,6 +1002,9 @@ struct Platform {
     /// The replay of the match playing, once it started, and whether it's kept (the title's
     /// attract match isn't).
     slp: Option<(recording::Recording, bool)>,
+    /// Mirror of the in-progress Slippi replay so the GPU hang watchdog can save it if the main
+    /// thread wedges inside a driver call.
+    live_replay: recording::LiveSlot,
     gates: gates::Gates,
     /// The controllers' routes into the settings.
     hooks: hooks::Hooks,
@@ -1040,6 +1046,20 @@ impl Session {
 
     fn recycle(&mut self, f: melee_sim::game::vs_match::Frame) {
         self.run.recycle(f);
+    }
+
+    /// A local [`present::EmergencySaver`] wired only to this session's recording and in-progress
+    /// replay, so parallel tests never flush or save another test's session.
+    #[cfg(test)]
+    fn emergency_saver(&self) -> present::EmergencySaver {
+        let saver = present::EmergencySaver::default();
+        if let Some(p) = &self.console {
+            if let Some(f) = p.rec.as_ref().and_then(session_rec::Writer::flusher) {
+                saver.register_session(f);
+            }
+            saver.register_replay(p.live_replay.saver());
+        }
+        saver
     }
 
     /// The console from power-on, on `args`' disc: the card from the saves folder (none with
@@ -1108,6 +1128,9 @@ impl Session {
             Some(p) => match session_rec::Writer::create(p, &setup) {
                 Ok(w) => {
                     eprintln!("recording the session in {}", p.display());
+                    if let Some(f) = w.flusher() {
+                        present::saver().register_session(f);
+                    }
                     Some(w)
                 }
                 Err(e) => {
@@ -1117,6 +1140,8 @@ impl Session {
             },
             None => None,
         };
+        let live_replay = recording::LiveSlot::default();
+        present::saver().register_replay(live_replay.saver());
         let play = args.bench.is_none() && !args.mute;
         let step = Instant::now();
         let (s, sound) = sound::power_on(setup, play)?;
@@ -1142,6 +1167,7 @@ impl Session {
             .then(|| args.replays.clone()),
             compress_replays: args.compress_replays,
             slp: None,
+            live_replay,
             gates: gates::Gates::default(),
             hooks: hooks::Hooks::default(),
         });
@@ -1785,6 +1811,9 @@ struct App {
     /// `MELEE_LOSE_GPU_AT=TICK` (tests): the GPU device is lost on purpose once the match has
     /// run this many ticks ([`melee_gpu::lost::Watch::lose`]).
     lose_at: Option<u64>,
+    /// `MELEE_HANG_GPU_AT=OP:TICK` (tests): parks the next thread entering `OP` once the match
+    /// has run `TICK` ticks ([`melee_gpu::lost::hang_next`]).
+    hang_at: Option<(melee_gpu::lost::Op, u64)>,
     /// The GPU device was lost: the player stopped ([`App::gpu_lost`]).
     gpu_lost: bool,
 }
@@ -4726,6 +4755,13 @@ impl ApplicationHandler for App {
             eprintln!("the GPU lost on purpose at tick {}", self.ticks);
             self.gpu.lost.lose(&self.gpu.device);
         }
+        if let Some((op, t)) = self.hang_at
+            && self.ticks >= t
+        {
+            self.hang_at = None;
+            eprintln!("arming GPU hang in {} at tick {}", op.name(), self.ticks);
+            melee_gpu::lost::hang_next(op);
+        }
         if self.gpu.lost.lost() {
             self.gpu_lost(event_loop);
             return;
@@ -5164,6 +5200,7 @@ fn bench(args: &Args, ticks: u32) -> ExitCode {
         }
     };
     let gpu = present::Gpu::new();
+    let _watchdog = present::start_watchdog(&gpu, present::saver().clone());
     let mut target = present::Offscreen::new(&gpu, args.size.0, args.size.1);
     let mut size = args.size;
     let mut scale = scale_for(args.scale, size, args.aspect);
@@ -5349,6 +5386,7 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
         }
     };
     let gpu = present::Gpu::new();
+    let _watchdog = present::start_watchdog(&gpu, present::saver().clone());
     let mut target = present::Offscreen::new(&gpu, args.size.0, args.size.1);
     let scale = scale_for(args.scale, args.size, args.aspect);
     let mut r = pipelines::renderer(&gpu, scale, args.msaa, args.aspect);
@@ -5523,10 +5561,13 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
                             let now = target.present_queued(&gpu, &frame);
                             submitted = Instant::now();
                             if let Some(before) = std::mem::replace(&mut flying, now) {
-                                let _ = gpu.device.poll(wgpu::PollType::Wait {
-                                    submission_index: Some(before),
-                                    timeout: None,
-                                });
+                                let _ = melee_gpu::lost::poll(
+                                    &gpu.device,
+                                    wgpu::PollType::Wait {
+                                        submission_index: Some(before),
+                                        timeout: None,
+                                    },
+                                );
                             }
                         } else {
                             submitted = target.present(&gpu, &frame);
@@ -6179,6 +6220,10 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         lose_at: std::env::var("MELEE_LOSE_GPU_AT")
             .ok()
             .and_then(|v| v.parse().ok()),
+        hang_at: std::env::var("MELEE_HANG_GPU_AT").ok().and_then(|v| {
+            let (op, tick) = v.split_once(':')?;
+            Some((melee_gpu::lost::Op::parse(op)?, tick.parse().ok()?))
+        }),
         gpu_lost: false,
         args,
     };
@@ -6241,29 +6286,44 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         let ahead = ahead::start(r, other, &app.args, how, (n, ahead::LOOKAHEAD, true));
         app.first = Some(First { ahead, session });
     }
+    let watchdog = present::start_watchdog(&app.gpu, present::saver().clone());
     let r = event_loop.run_app(&mut app);
-    // A restore still running stops, its part deleted; so does drawing a match's first frames
-    // ahead.
-    app.restoring = None;
-    app.first = None;
-    app.ahead = None;
-    // `exiting` ended the presentation feedback while winit's display connection lived; if the
-    // loop returned without calling it, the connection is gone now and dropping the feedback's
-    // objects would touch freed memory, so it's leaked instead (the process is ending).
-    if let Some(s) = &mut app.shown {
-        s.forget_feedback();
-    }
-    app.inputs.close();
-    // A power-on still running ends, its session's recordings saved as it goes.
-    if let Some(h) = app.booting.take() {
-        let _ = h.join();
-    }
+    // Drop the active session first so its recording and in-progress replay save cleanly before
+    // joining any GPU threads that may be wedged after a driver fault.
     app.session = None;
-    app.drop_renderer();
-    app.drop_handoff();
-    app.drop_aside();
-    // The rows still waiting for their frames' GPU times.
-    app.collect_done();
+    if app.gpu_lost {
+        present::saver().save_all();
+    }
+    {
+        // Only guard teardown as `GpuDrop` when the device is already lost; on a normal quit,
+        // `drop_renderer` and `ahead` legitimately wait for in-flight shader/pipeline compiles to
+        // finish, while any wedged worker GPU call is still caught by its own guard.
+        let _teardown = app
+            .gpu_lost
+            .then(|| melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop));
+        // A restore still running stops, its part deleted; so does drawing a match's first frames
+        // ahead.
+        app.restoring = None;
+        app.first = None;
+        app.ahead = None;
+        // `exiting` ended the presentation feedback while winit's display connection lived; if the
+        // loop returned without calling it, the connection is gone now and dropping the feedback's
+        // objects would touch freed memory, so it's leaked instead (the process is ending).
+        if let Some(s) = &mut app.shown {
+            s.forget_feedback();
+        }
+        app.inputs.close();
+        // A power-on still running ends, its session's recordings saved as it goes.
+        if let Some(h) = app.booting.take() {
+            let _ = h.join();
+        }
+        app.drop_renderer();
+        app.drop_handoff();
+        app.drop_aside();
+        // The rows still waiting for their frames' GPU times.
+        app.collect_done();
+        app.gpu_done = None;
+    }
     for r in std::mem::take(&mut app.rows) {
         app.log_tick(r.tick);
     }
@@ -6315,12 +6375,17 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     }
     if app.gpu_lost {
         // Said with the window gone, which a fullscreen window's message box could be under.
-        app.front = None;
-        app.meter = None;
-        app.shown = None;
+        {
+            let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+            app.front = None;
+            app.meter = None;
+            app.shown = None;
+        }
+        drop(watchdog);
         console::fatal(text::Text::GpuLost.get());
         return ExitCode::FAILURE;
     }
+    drop(watchdog);
     if let Err(e) = r {
         console::fatal(&format!("the window failed: {e}"));
         return ExitCode::FAILURE;
