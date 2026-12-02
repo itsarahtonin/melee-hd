@@ -20,12 +20,13 @@
 
 mod index;
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use melee_sim::game::{roster, vs_match};
 
@@ -233,9 +234,20 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
         if start > SLPZ_START {
             return Err("not a Slippi replay".to_owned());
         }
-        let raw = read_at(&mut f, s.payload_sizes.start as u64, start as u64).map_err(e)?;
-        let meta = (s.metadata.len() as u64).min(TAIL);
-        let tail = read_at(&mut f, s.metadata.start as u64, meta).map_err(e)?;
+        let meta_len = s.metadata.len().min(TAIL as usize);
+        let meta_end = s.metadata.start.saturating_add(meta_len);
+        if meta_end <= head.len() {
+            return summarize(
+                &head[s.payload_sizes.start..s.metadata.start],
+                &head[s.metadata.start..meta_end],
+            );
+        }
+        let raw = if s.metadata.start <= head.len() {
+            Cow::Borrowed(&head[s.payload_sizes.start..s.metadata.start])
+        } else {
+            Cow::Owned(read_at(&mut f, s.payload_sizes.start as u64, start as u64).map_err(e)?)
+        };
+        let tail = read_at(&mut f, s.metadata.start as u64, meta_len as u64).map_err(e)?;
         return summarize(&raw, &tail);
     }
     let mut tail = Vec::new();
@@ -362,14 +374,83 @@ struct Entry {
     /// Its path in the folder, for the row's hover text and the search.
     shown: String,
     date: String,
+    /// Lowercased `"{date} {shown}"`, computed once on listing.
+    base_search: String,
     /// Its size and time, which the index knows it by.
     key: Option<Key>,
     /// A placeholder whose data is in the cloud ([`in_cloud`]).
     cloud: bool,
     summary: State,
+    /// Lowercased sort and search keys derived from `summary` once when it arrives.
+    players_lower: String,
+    stage_lower: String,
+    search_hay: String,
 }
 
 impl Entry {
+    fn new(path: PathBuf, shown: String, date: String, key: Option<Key>, cloud: bool) -> Entry {
+        let base_search = format!("{date} {shown}").to_lowercase();
+        Entry {
+            path,
+            shown,
+            date,
+            base_search,
+            key,
+            cloud,
+            summary: State::Unread,
+            players_lower: String::new(),
+            stage_lower: String::new(),
+            search_hay: String::new(),
+        }
+    }
+
+    /// Updates `summary` and precomputes its lowercased sort/search keys once.
+    fn set_summary(&mut self, state: State) {
+        match &state {
+            State::Read(Ok(s)) => {
+                self.players_lower = s.players.to_lowercase();
+                self.stage_lower = s.stage.to_lowercase();
+                let extra: usize = s.names.iter().map(|n| n.len() + 1).sum();
+                let mut hay = String::with_capacity(
+                    self.base_search.len()
+                        + 1
+                        + self.players_lower.len()
+                        + 1
+                        + self.stage_lower.len()
+                        + extra,
+                );
+                hay.push_str(&self.base_search);
+                hay.push(' ');
+                hay.push_str(&self.players_lower);
+                hay.push(' ');
+                hay.push_str(&self.stage_lower);
+                for name in &s.names {
+                    hay.push(' ');
+                    for c in name.chars() {
+                        for lc in c.to_lowercase() {
+                            hay.push(lc);
+                        }
+                    }
+                }
+                self.search_hay = hay;
+            }
+            _ => {
+                self.players_lower.clear();
+                self.stage_lower.clear();
+                self.search_hay.clear();
+            }
+        }
+        self.summary = state;
+    }
+
+    fn search_hay(&self) -> &str {
+        if self.summary().is_some() {
+            &self.search_hay
+        } else {
+            &self.base_search
+        }
+    }
+
     fn summary(&self) -> Option<&Summary> {
         match &self.summary {
             State::Read(Ok(s)) => Some(s),
@@ -447,17 +528,15 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Entry>) -> std::io:
             .unwrap_or(&path)
             .display()
             .to_string();
-        out.push(Entry {
+        out.push(Entry::new(
             path,
             shown,
             date,
-            key: meta
-                .as_ref()
+            meta.as_ref()
                 .zip(written)
                 .and_then(|(m, w)| Key::new(m.len(), w)),
-            cloud: meta.as_ref().is_some_and(in_cloud),
-            summary: State::Unread,
-        });
+            meta.as_ref().is_some_and(in_cloud),
+        ));
     }
     Ok(())
 }
@@ -494,11 +573,7 @@ impl Sort {
 /// Whether a row holds every word of a search (lowercased): in its date, its file's name, its
 /// characters, its stage or its players' names and connect codes, in any case.
 fn matches(e: &Entry, words: &[String]) -> bool {
-    let mut hay = format!("{} {}", e.date, e.shown);
-    if let Some(s) = e.summary() {
-        hay = format!("{hay} {} {} {}", s.players, s.stage, s.names.join(" "));
-    }
-    let hay = hay.to_lowercase();
+    let hay = e.search_hay();
     words.iter().all(|w| hay.contains(w.as_str()))
 }
 
@@ -508,22 +583,33 @@ fn compare(a: &Entry, b: &Entry, sort: Sort, descending: bool) -> Ordering {
     let newest = (&b.date, &b.shown).cmp(&(&a.date, &a.shown));
     let by = match sort {
         Sort::Date => newest.reverse(),
-        _ => {
-            let field = |e: &Entry| -> Option<(String, i64)> {
-                let s = e.summary()?;
-                match sort {
-                    Sort::Players => Some((s.players.to_lowercase(), 0)),
-                    Sort::Stage => Some((s.stage.to_lowercase(), 0)),
-                    _ => s.last_frame.map(|f| (String::new(), f)),
-                }
-            };
-            match (field(a), field(b)) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                (Some(_), None) => return Ordering::Less,
-                (None, Some(_)) => return Ordering::Greater,
-                (None, None) => return newest,
-            }
-        }
+        Sort::Players => match (
+            a.summary().map(|_| a.players_lower.as_str()),
+            b.summary().map(|_| b.players_lower.as_str()),
+        ) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => return newest,
+        },
+        Sort::Stage => match (
+            a.summary().map(|_| a.stage_lower.as_str()),
+            b.summary().map(|_| b.stage_lower.as_str()),
+        ) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => return newest,
+        },
+        Sort::Length => match (
+            a.summary().and_then(|s| s.last_frame),
+            b.summary().and_then(|s| s.last_frame),
+        ) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => return newest,
+        },
     };
     let by = if descending { by.reverse() } else { by };
     by.then(newest)
@@ -590,6 +676,9 @@ impl Reader {
     }
 }
 
+/// Minimum interval between `view()` re-sorts/re-filters while background indexing is active.
+const VIEW_THROTTLE: Duration = Duration::from_millis(250);
+
 /// The Recordings tab: the folder's replays as last listed, and the one chosen.
 pub struct Recordings {
     /// The folder the rows are from, once listed.
@@ -607,6 +696,11 @@ pub struct Recordings {
     /// The rows shown, in order, by their place in `entries`, unless `view_stale`.
     view: Vec<usize>,
     view_stale: bool,
+    /// Rebuild `view` immediately (user search/sort/list change or indexing finished), bypassing
+    /// [`VIEW_THROTTLE`].
+    view_urgent: bool,
+    /// When `view` was last rebuilt, for throttling while [`Recordings::reading`].
+    view_built: Option<Instant>,
     store: Store,
     /// How many rows the background read was asked for, while it runs.
     queued: Option<usize>,
@@ -626,9 +720,61 @@ impl Default for Recordings {
             descending: true,
             view: Vec::new(),
             view_stale: true,
+            view_urgent: true,
+            view_built: None,
             store: Store::default(),
             queued: None,
         }
+    }
+}
+
+/// Background worker that writes `recordings-index.txt` off the UI thread and joins cleanly on
+/// drop.
+#[derive(Default)]
+struct IndexSaver {
+    tx: Option<mpsc::Sender<(PathBuf, String)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IndexSaver {
+    fn write(&mut self, file: PathBuf, text: String) {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
+            match std::thread::Builder::new()
+                .name("recordings index".into())
+                .spawn(move || {
+                    while let Ok((file, text)) = rx.recv() {
+                        Index::write_file(&file, &text);
+                    }
+                }) {
+                Ok(handle) => {
+                    self.tx = Some(tx);
+                    self.thread = Some(handle);
+                }
+                Err(_) => {
+                    Index::write_file(&file, &text);
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = &self.tx
+            && let Err(mpsc::SendError((file, text))) = tx.send((file, text))
+        {
+            Index::write_file(&file, &text);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for IndexSaver {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -638,6 +784,7 @@ impl Default for Recordings {
 struct Store {
     index: Option<Index>,
     file: Option<Option<PathBuf>>,
+    saver: IndexSaver,
 }
 
 impl Store {
@@ -647,6 +794,7 @@ impl Store {
         Store {
             index: None,
             file: Some(file),
+            saver: IndexSaver::default(),
         }
     }
 }
@@ -656,8 +804,10 @@ impl Drop for Store {
         if let (Some(index), Some(Some(file))) = (&mut self.index, &self.file)
             && index.dirty
         {
-            index.save(file, Path::new(""), |_| true);
+            let text = index.prepare_save(Path::new(""), |_| true);
+            self.saver.write(file.clone(), text);
         }
+        self.saver.finish();
     }
 }
 
@@ -714,7 +864,8 @@ impl Recordings {
         };
         if index.dirty {
             let found: HashSet<&Path> = self.entries.iter().map(|e| e.path.as_path()).collect();
-            index.save(file, listed, |p| found.contains(p));
+            let text = index.prepare_save(listed, |p| found.contains(p));
+            self.store.saver.write(file.clone(), text);
         }
     }
 
@@ -728,13 +879,14 @@ impl Recordings {
         self.reader = None;
         self.queued = None;
         self.view_stale = true;
+        self.view_urgent = true;
         match list(folder) {
             Ok(mut entries) => {
                 // What the index knows of each file as it is: read already.
                 let index = self.index();
                 for e in &mut entries {
                     if let Some(s) = e.key.and_then(|k| index.get(&e.path, k)) {
-                        e.summary = State::Read(Ok(s.clone()));
+                        e.set_summary(State::Read(Ok(s.clone())));
                     }
                 }
                 self.entries = entries;
@@ -823,22 +975,34 @@ impl Recordings {
                 let path = e.path.clone();
                 self.index().put(&path, key, s);
             }
-            self.entries[i].summary = State::Read(s);
+            self.entries[i].set_summary(State::Read(s));
         }
         if self.wants_all() {
             self.view_stale = true;
         }
-        if self.queued.is_some() && !self.reading() {
-            self.queued = None;
-            self.save_index();
+        if !self.reading() {
+            if self.view_stale {
+                self.view_urgent = true;
+            }
+            if self.queued.is_some() {
+                self.queued = None;
+                self.save_index();
+            }
         }
     }
 
-    /// The rows shown, in order.
+    /// The rows shown, in order. While background indexing is active, re-sorts/re-filters are
+    /// throttled to at most once per [`VIEW_THROTTLE`]; user query/sort changes and completion
+    /// rebuild immediately.
     fn view(&mut self) -> &[usize] {
-        if self.view_stale {
+        let due = self.view_urgent
+            || !self.reading()
+            || self.view_built.is_none_or(|t| t.elapsed() >= VIEW_THROTTLE);
+        if self.view_stale && due {
             self.view = view(&self.entries, &self.search, self.sort, self.descending);
             self.view_stale = false;
+            self.view_urgent = false;
+            self.view_built = Some(Instant::now());
         }
         &self.view
     }
@@ -853,6 +1017,7 @@ impl Recordings {
             self.descending = sort == Sort::Date;
         }
         self.view_stale = true;
+        self.view_urgent = true;
     }
 
     /// Lays the tab out for the replays in `folder` (`custom`: picked rather than the replays
@@ -920,6 +1085,7 @@ impl Recordings {
             let r = ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(200.0));
             if r.changed() {
                 self.view_stale = true;
+                self.view_urgent = true;
             }
             ui.add_space(12.0);
             ui.label(crate::text::Text::SortBy.get());
@@ -943,6 +1109,7 @@ impl Recordings {
             if ui.button(crate::text::Text::Reverse.get()).clicked() {
                 self.descending = !self.descending;
                 self.view_stale = true;
+                self.view_urgent = true;
             }
         });
         if let Some((done, total)) = self.progress() {
@@ -973,7 +1140,7 @@ impl Recordings {
             }
             ui.weak(crate::text::Text::PlayHelp.get());
         });
-        if self.reading() {
+        if self.reading() || self.view_stale {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         action
@@ -1243,13 +1410,10 @@ mod tests {
             Some("recorded on a modified Melee: its stage (kind 305) isn't one of the game's")
         );
         // Chosen in the tab: refused, so nothing plays; the retail one plays.
-        let entry = |name: &str, summary: Summary| Entry {
-            path: PathBuf::from(name),
-            shown: name.into(),
-            date: String::new(),
-            key: None,
-            cloud: false,
-            summary: State::Read(Ok(summary)),
+        let entry = |name: &str, summary: Summary| {
+            let mut e = Entry::new(PathBuf::from(name), name.into(), String::new(), None, false);
+            e.set_summary(State::Read(Ok(summary)));
+            e
         };
         let mut tab = Recordings {
             entries: vec![
@@ -1344,40 +1508,51 @@ mod tests {
 
     /// A made-up listing: a row a replay, read or not, in the cloud or not.
     fn listing() -> Vec<Entry> {
-        let read = |date: &str, name: &str, players: &str, stage: &str, last: Option<i64>| Entry {
-            path: PathBuf::from(format!("D:/Slippi/{name}")),
-            shown: name.into(),
-            date: date.into(),
-            key: None,
-            cloud: false,
-            summary: State::Read(Ok(Summary {
+        let read = |date: &str, name: &str, players: &str, stage: &str, last: Option<i64>| {
+            let mut e = Entry::new(
+                PathBuf::from(format!("D:/Slippi/{name}")),
+                name.into(),
+                date.into(),
+                None,
+                false,
+            );
+            e.set_summary(State::Read(Ok(Summary {
                 players: players.into(),
                 stage: stage.into(),
                 last_frame: last,
                 names: vec!["aitch".into(), "AITCH#1".into()],
                 refused: None,
-            })),
+            })));
+            e
         };
-        let mut unread = read("2026-11-02 10:00", "Game_20261102T100000.slp", "", "", None);
-        unread.summary = State::Unread;
-        let mut cloud = read(
-            "2026-11-04 10:00",
-            "2026-11/Game_20261104T100000.slpz",
-            "",
-            "",
+        let unread = Entry::new(
+            PathBuf::from("D:/Slippi/Game_20261102T100000.slp"),
+            "Game_20261102T100000.slp".into(),
+            "2026-11-02 10:00".into(),
             None,
+            false,
         );
-        (cloud.cloud, cloud.summary) = (true, State::Unread);
-        let mut named = read(
-            "2026-11-05 10:00",
-            "Game_20261105T100000.slp",
-            "Peach vs Sheik",
-            "Battlefield",
-            Some(9000),
+        let cloud = Entry::new(
+            PathBuf::from("D:/Slippi/2026-11/Game_20261104T100000.slpz"),
+            "2026-11/Game_20261104T100000.slpz".into(),
+            "2026-11-04 10:00".into(),
+            None,
+            true,
         );
-        if let State::Read(Ok(s)) = &mut named.summary {
-            s.names = vec!["zain".into(), "ZAIN#0".into()];
-        }
+        let mut named = Entry::new(
+            PathBuf::from("D:/Slippi/Game_20261105T100000.slp"),
+            "Game_20261105T100000.slp".into(),
+            "2026-11-05 10:00".into(),
+            None,
+            false,
+        );
+        named.set_summary(State::Read(Ok(Summary {
+            players: "Peach vs Sheik".into(),
+            stage: "Battlefield".into(),
+            last_frame: Some(9000),
+            names: vec!["zain".into(), "ZAIN#0".into()],
+            refused: None,
+        })));
         vec![
             read(
                 "2026-11-01 10:00",
@@ -1573,13 +1748,93 @@ mod tests {
             .find(|e| e.shown == "fox-fox-fd.slpz")
             .unwrap();
         assert!(matches!(changed.summary, State::Unread));
-        // Forgotten at the next save (the index changed).
+        // Forgotten at the next save (the index changed); dropping joins the background writer.
         tab.index().dirty = true;
         tab.save_index();
+        drop(tab);
         let kept = std::fs::read_to_string(&file).unwrap();
         assert!(!kept.contains("ics-peach-ps"), "{kept}");
-        drop(tab);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A `.slpz` whose uncompressed sections fit inside the initial [`HEAD`] read is summarized
+    /// with a single seek and no extra reads.
+    #[test]
+    fn slpz_summary_reads_in_one_slice_when_within_head() {
+        struct CountingCursor<'a> {
+            inner: std::io::Cursor<&'a [u8]>,
+            seeks: usize,
+        }
+        impl Read for CountingCursor<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for CountingCursor<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seeks += 1;
+                self.inner.seek(pos)
+            }
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench/fox-fox-fd.slp");
+        let slp = std::fs::read(&path).unwrap();
+        let slpz = melee_slippi::slpz::compress(&slp).unwrap();
+        let sections = melee_slippi::slpz::sections(&slpz).unwrap();
+        assert!(sections.metadata.end <= HEAD);
+        let mut cursor = CountingCursor {
+            inner: std::io::Cursor::new(&slpz),
+            seeks: 0,
+        };
+        let got = read_from(&mut cursor).unwrap();
+        assert_eq!(got, read(&path).unwrap());
+        assert_eq!(cursor.seeks, 1, "expected single head seek for .slpz");
+    }
+
+    /// While background indexing is active, `view()` throttles re-sorts/re-filters to
+    /// [`VIEW_THROTTLE`], while user sort/search changes and indexing completion rebuild
+    /// immediately using precomputed lowercased keys.
+    #[test]
+    fn view_throttles_while_reading_and_rebuilds_immediately_on_user_change_or_finish() {
+        let mut tab = Recordings {
+            entries: listing(),
+            store: Store::at(None),
+            search: "fox".into(),
+            ..Default::default()
+        };
+        // Mark row 1 as actively reading so `tab.reading()` stays true during the batch.
+        tab.entries[1].summary = State::Queued;
+        assert_eq!(tab.view(), &[5, 2, 0]);
+        // A new summary arrives while still reading: marked stale, but throttled within 250 ms.
+        let new_summary = Summary {
+            players: "Fox vs Falco".into(),
+            stage: "Yoshi's Story".into(),
+            last_frame: Some(2000),
+            names: vec!["mango".into()],
+            refused: None,
+        };
+        tab.entries[3].summary = State::Queued;
+        tab.took(vec![(1, Ok(new_summary))]);
+        assert!(tab.reading());
+        assert!(tab.view_stale);
+        assert_eq!(tab.view(), &[5, 2, 0], "throttled mid-read");
+        assert!(tab.view_stale);
+        // A user sort change bypasses the throttle immediately and includes the new row.
+        tab.sort_by(Sort::Stage);
+        assert_eq!(tab.view(), &[5, 0, 2, 1]);
+        assert!(!tab.view_stale);
+        // When the last queued row finishes, `view()` rebuilds immediately without waiting.
+        tab.took(vec![(
+            3,
+            Ok(Summary {
+                players: "Fox vs Sheik".into(),
+                stage: "Battlefield".into(),
+                last_frame: Some(1500),
+                names: vec![],
+                refused: None,
+            }),
+        )]);
+        assert!(!tab.reading());
+        assert_eq!(tab.view(), &[3, 5, 0, 2, 1]);
     }
 
     #[test]

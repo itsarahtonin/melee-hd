@@ -87,7 +87,7 @@ fn candidates(s: Script) -> Vec<(PathBuf, u32)> {
 }
 
 /// Noto Sans CJK where the distributions put it (its collection's faces: Japanese 0, Korean 1,
-/// Simplified Chinese 2), then what fontconfig lists for the language.
+/// Simplified Chinese 2). Checked before invoking `fc-list` ([`fallback_candidates`]).
 #[cfg(not(any(windows, target_os = "macos")))]
 fn candidates(s: Script) -> Vec<(PathBuf, u32)> {
     let face = match s {
@@ -95,7 +95,7 @@ fn candidates(s: Script) -> Vec<(PathBuf, u32)> {
         Script::Korean => 1,
         Script::Chinese => 2,
     };
-    let mut out: Vec<(PathBuf, u32)> = [
+    [
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
@@ -103,8 +103,13 @@ fn candidates(s: Script) -> Vec<(PathBuf, u32)> {
     ]
     .iter()
     .map(|f| (PathBuf::from(f), face))
-    .collect();
-    if let Ok(o) = std::process::Command::new("fc-list")
+    .collect()
+}
+
+/// Fallback candidates queried only when none of [`candidates`] exist on disk.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fallback_candidates(s: Script) -> Vec<(PathBuf, u32)> {
+    match std::process::Command::new("fc-list")
         .args([
             &format!(":lang={}", s.fontconfig_lang()),
             "-f",
@@ -112,9 +117,14 @@ fn candidates(s: Script) -> Vec<(PathBuf, u32)> {
         ])
         .output()
     {
-        out.extend(fontconfig_list(&String::from_utf8_lossy(&o.stdout)));
+        Ok(o) => fontconfig_list(&String::from_utf8_lossy(&o.stdout)),
+        Err(_) => Vec::new(),
     }
-    out
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn fallback_candidates(_s: Script) -> Vec<(PathBuf, u32)> {
+    Vec::new()
 }
 
 /// `fc-list -f '%{file}\t%{index}\n'`'s lines as files and faces, TrueType and OpenType only.
@@ -146,22 +156,33 @@ fn font(s: Script) -> Option<&'static Font> {
     FONTS[s.index()]
         .get_or_init(|| {
             let since = std::time::Instant::now();
-            let tried = s.candidates();
-            for (path, index) in &tried {
-                if let Ok(bytes) = std::fs::read(path) {
-                    eprintln!(
-                        "fonts: {} from {} ({} MB) in {:.0} ms",
-                        s.name(),
-                        path.display(),
-                        bytes.len() >> 20,
-                        since.elapsed().as_secs_f64() * 1000.0
-                    );
-                    return Some(Font {
-                        bytes: Box::leak(bytes.into_boxed_slice()),
-                        index: *index,
-                    });
+            let mut tried = s.candidates();
+            let try_read = |list: &[(PathBuf, u32)]| -> Option<Font> {
+                for (path, index) in list {
+                    if let Ok(bytes) = std::fs::read(path) {
+                        eprintln!(
+                            "fonts: {} from {} ({} MB) in {:.0} ms",
+                            s.name(),
+                            path.display(),
+                            bytes.len() >> 20,
+                            since.elapsed().as_secs_f64() * 1000.0
+                        );
+                        return Some(Font {
+                            bytes: Box::leak(bytes.into_boxed_slice()),
+                            index: *index,
+                        });
+                    }
                 }
+                None
+            };
+            if let Some(found) = try_read(&tried) {
+                return Some(found);
             }
+            let fallback = fallback_candidates(s);
+            if let Some(found) = try_read(&fallback) {
+                return Some(found);
+            }
+            tried.extend(fallback);
             eprintln!(
                 "fonts: no {} font found (looked for {})",
                 s.name(),
@@ -176,23 +197,54 @@ fn font(s: Script) -> Option<&'static Font> {
         .as_ref()
 }
 
-/// Which scripts' fonts the contexts get, and a count that changes when that does.
+/// Which scripts' fonts the contexts get, whether an async load has started, how many async
+/// loads are currently in flight, and a count that changes when the wanted set changes.
 static WANTED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static STARTED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 static CHANGES: AtomicU32 = AtomicU32::new(1);
 
 /// The script's font from now on, in every context ([`sync`]): whether the system has one.
 pub fn want(s: Script) -> bool {
+    STARTED[s.index()].store(true, Ordering::Relaxed);
     let found = font(s).is_some();
-    if found && !WANTED[s.index()].swap(true, Ordering::Relaxed) {
-        CHANGES.fetch_add(1, Ordering::Relaxed);
+    if found && !WANTED[s.index()].swap(true, Ordering::Release) {
+        CHANGES.fetch_add(1, Ordering::Release);
     }
     found
+}
+
+/// Loads the script's font asynchronously on a background thread (at most once per script),
+/// bumping [`CHANGES`] once ready so [`sync`] picks it up on the next frame without blocking
+/// startup or UI interaction.
+pub fn want_async(s: Script) {
+    if WANTED[s.index()].load(Ordering::Acquire) || STARTED[s.index()].swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    if std::thread::Builder::new()
+        .name(format!("font {}", s.name()))
+        .spawn(move || {
+            let _ = want(s);
+            IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        })
+        .is_err()
+    {
+        let _ = want(s);
+        IN_FLIGHT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Whether any asynchronous system font load is still in flight.
+pub fn loading() -> bool {
+    IN_FLIGHT.load(Ordering::Acquire) > 0
 }
 
 /// Gives `ctx` the fonts wanted when they changed since `seen` (0 for a new context): egui's
 /// own first, then the scripts', the language shown's script before the others.
 pub fn sync(ctx: &egui::Context, seen: &mut u32) {
-    let now = CHANGES.load(Ordering::Relaxed);
+    let now = CHANGES.load(Ordering::Acquire);
     if *seen == now {
         return;
     }
@@ -203,8 +255,8 @@ pub fn sync(ctx: &egui::Context, seen: &mut u32) {
         .into_iter()
         .chain(Script::ALL.into_iter().filter(|s| Some(*s) != first));
     for s in order {
-        // Only what's wanted is read.
-        if !WANTED[s.index()].load(Ordering::Relaxed) {
+        // Only what's wanted (and therefore already loaded into `FONTS`) is attached.
+        if !WANTED[s.index()].load(Ordering::Acquire) {
             continue;
         }
         let Some(f) = font(s) else { continue };

@@ -2122,7 +2122,7 @@ impl App {
     fn toggle_overlay(&mut self) {
         self.overlay = match (self.overlay.take(), &self.shown) {
             (None, Some(s)) => {
-                let mut p = ui::Painter::new(&self.gpu, s.format());
+                let mut p = ui::Painter::new_ascii(&self.gpu, s.format());
                 p.clear = false;
                 Some(p)
             }

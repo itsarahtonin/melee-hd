@@ -31,6 +31,8 @@ pub struct Painter {
     pub cancel: bool,
     /// The system fonts it has ([`crate::fonts::sync`]).
     fonts: u32,
+    /// Whether this painter registers system CJK fallback fonts (false for ASCII-only overlays).
+    system_fonts: bool,
 }
 
 /// egui's temporary data key for whether the focus is kept in view ([`keep_focus_shown`]).
@@ -132,13 +134,24 @@ pub const FOCUS_RING: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xD0, 0x40);
 
 impl Painter {
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Painter {
+        Self::with_fonts(gpu, format, true)
+    }
+
+    /// An ASCII-only painter (e.g. the latency overlay) that skips registering CJK fallback fonts.
+    pub fn new_ascii(gpu: &Gpu, format: wgpu::TextureFormat) -> Painter {
+        Self::with_fonts(gpu, format, false)
+    }
+
+    fn with_fonts(gpu: &Gpu, format: wgpu::TextureFormat, system_fonts: bool) -> Painter {
         let ctx = egui::Context::default();
         ctx.set_zoom_factor(ZOOM);
-        // A Japanese font for the player names and folders a Japanese player's replays have,
-        // whatever the language shown.
-        crate::fonts::want(crate::fonts::Script::Japanese);
         let mut fonts = 0;
-        crate::fonts::sync(&ctx, &mut fonts);
+        if system_fonts {
+            // Load a Japanese font asynchronously for player names and folders in replays without
+            // stalling startup.
+            crate::fonts::want_async(crate::fonts::Script::Japanese);
+            crate::fonts::sync(&ctx, &mut fonts);
+        }
         let renderer = egui_wgpu::Renderer::new(
             &gpu.device,
             format,
@@ -157,6 +170,7 @@ impl Painter {
             wait: None,
             cancel: false,
             fonts,
+            system_fonts,
         }
     }
 
@@ -168,6 +182,9 @@ impl Painter {
         panel: &mut Panel,
         input: egui::RawInput,
     ) -> (Option<Action>, egui::FullOutput) {
+        if self.system_fonts {
+            crate::fonts::sync(&self.ctx, &mut self.fonts);
+        }
         let wait = self.wait.as_ref();
         let (action, cancel, out) =
             run_panel(&self.ctx, panel, input, self.clear, self.focus_ring, wait);
@@ -178,6 +195,9 @@ impl Painter {
     /// Runs the wait's meter alone over a frame's input ([`Painter::wait`], whose Cancel sets
     /// [`Painter::cancel`]): what to paint.
     pub fn run_wait(&mut self, input: egui::RawInput) -> egui::FullOutput {
+        if self.system_fonts {
+            crate::fonts::sync(&self.ctx, &mut self.fonts);
+        }
         match &self.wait {
             Some(w) => {
                 let (cancel, out) = run_wait(&self.ctx, input, w);
@@ -199,7 +219,9 @@ impl Painter {
     ) {
         let (device, queue) = (&gpu.device, &gpu.queue);
         // Fonts wanted since (a language chosen, the Language list opened) from the next frame.
-        crate::fonts::sync(&self.ctx, &mut self.fonts);
+        if self.system_fonts {
+            crate::fonts::sync(&self.ctx, &mut self.fonts);
+        }
         let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas {
@@ -525,6 +547,8 @@ pub fn shot(
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
+    // Ensure the Japanese font is loaded before taking a panel screenshot.
+    crate::fonts::want(crate::fonts::Script::Japanese);
     let mut painter = Painter::new(gpu, format);
     painter.wait = wait;
     let under = under.and_then(|f| f.texture.as_ref());

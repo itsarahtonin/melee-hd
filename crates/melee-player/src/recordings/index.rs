@@ -8,6 +8,7 @@
 //! replaced by spaces). Only summaries are kept, never a file that couldn't be read.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,9 +48,20 @@ pub struct Index {
     pub dirty: bool,
 }
 
-/// A field as kept: on one line, with no tab or separator in it.
-fn field(s: &str) -> String {
-    s.replace(['\t', '\n', '\r', NAMES], " ")
+/// Appends a field directly to `out`, replacing tabs, line breaks, and separators with spaces
+/// without allocating a temporary `String`.
+fn write_field(out: &mut String, s: &str) {
+    if !s.contains(['\t', '\n', '\r', NAMES]) {
+        out.push_str(s);
+        return;
+    }
+    for c in s.chars() {
+        out.push(if matches!(c, '\t' | '\n' | '\r' | NAMES) {
+            ' '
+        } else {
+            c
+        });
+    }
 }
 
 impl Index {
@@ -97,23 +109,32 @@ impl Index {
     pub fn text(&self) -> String {
         let mut rows: Vec<(&PathBuf, &(Key, Summary))> = self.kept.iter().collect();
         rows.sort_by_key(|(p, _)| *p);
-        let mut out = header() + "\n";
+        let mut out = String::with_capacity(64 + rows.len() * 140);
+        out.push_str(&header());
+        out.push('\n');
         for (path, (key, s)) in rows {
             // A path that isn't Unicode can't be kept as text: it's read each time.
             let Some(path) = path.to_str().filter(|p| !p.contains(['\t', '\n', '\r'])) else {
                 continue;
             };
-            let names: Vec<String> = s.names.iter().map(|n| field(n)).collect();
-            out += &format!(
-                "{path}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                key.size,
-                key.written,
-                field(&s.players),
-                field(&s.stage),
-                s.last_frame.map_or_else(String::new, |f| f.to_string()),
-                field(s.refused.as_deref().unwrap_or("")),
-                names.join(&NAMES.to_string()),
-            );
+            let _ = write!(out, "{path}\t{}\t{}\t", key.size, key.written);
+            write_field(&mut out, &s.players);
+            out.push('\t');
+            write_field(&mut out, &s.stage);
+            out.push('\t');
+            if let Some(last) = s.last_frame {
+                let _ = write!(out, "{last}");
+            }
+            out.push('\t');
+            write_field(&mut out, s.refused.as_deref().unwrap_or(""));
+            out.push('\t');
+            for (i, n) in s.names.iter().enumerate() {
+                if i > 0 {
+                    out.push(NAMES);
+                }
+                write_field(&mut out, n);
+            }
+            out.push('\n');
         }
         out
     }
@@ -123,23 +144,28 @@ impl Index {
         std::fs::read_to_string(file).map_or_else(|_| Index::default(), |t| Index::parse(&t))
     }
 
-    /// Keeps the index in `file` (written beside it, then moved over it), forgetting the
-    /// replays in `listed` that its last listing didn't find (`found`). A failure is only
-    /// logged: the index is a cache.
-    pub fn save(&mut self, file: &Path, listed: &Path, found: impl Fn(&Path) -> bool) {
+    /// Prunes entries under `listed` missing from `found`, marks the index clean, and serializes
+    /// its text ready to write asynchronously.
+    pub fn prepare_save(&mut self, listed: &Path, found: impl Fn(&Path) -> bool) -> String {
         self.kept.retain(|p, _| !p.starts_with(listed) || found(p));
+        self.dirty = false;
+        self.text()
+    }
+
+    /// Writes serialized index `text` atomically into `file` (beside it, then renamed over it).
+    /// A failure is only logged: the index is a cache.
+    pub fn write_file(file: &Path, text: &str) {
         let tmp = file.with_extension("txt.new");
         let written = file
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, self.text()))
+            .and_then(|()| std::fs::write(&tmp, text))
             .and_then(|()| std::fs::rename(&tmp, file));
-        match written {
-            Ok(()) => self.dirty = false,
-            Err(e) => eprintln!(
+        if let Err(e) = written {
+            eprintln!(
                 "couldn't keep the recordings' index in {}: {e}",
                 file.display()
-            ),
+            );
         }
     }
 

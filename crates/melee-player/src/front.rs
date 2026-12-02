@@ -1933,9 +1933,13 @@ impl Panel {
                     .selected_text(language.name())
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        // Each language's name in its own script.
+                        // Each language's name in its own script, loaded asynchronously.
                         for s in crate::fonts::Script::ALL {
-                            crate::fonts::want(s);
+                            crate::fonts::want_async(s);
+                        }
+                        if crate::fonts::loading() {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(50));
                         }
                         for c in crate::text::Choice::all() {
                             ui.selectable_value(language, c, c.name());
