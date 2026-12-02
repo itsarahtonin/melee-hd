@@ -375,3 +375,77 @@ fn the_built_in_crt_royale_draws_a_crt() {
     assert!(spread > 2.0, "the line's rows {line:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Dropping `Post` while preset loads are in flight joins every loader thread, and calling
+/// `Post::draw` while a preset is loading does not race validation error scopes with `preset::load`.
+#[cfg(feature = "presets")]
+#[test]
+fn preset_drop_joins_in_flight_loaders_and_draw_avoids_scope_race() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("melee-gpu-preset-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let invert = crate::testing::write_preset(&dir, "invert", crate::testing::INVERT_PRESET);
+    let (w, h) = (16, 8);
+    let rgba = vec![128u8; (w * h * 4) as usize];
+    let frame = texture(&device, &queue, w, h, &rgba);
+    let out = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = out.create_view(&Default::default());
+    let mut post = Post::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let f1 = Filters {
+        screen: Screen::Royale(dir.join("royale")),
+        ..Filters::OFF
+    };
+    let f2 = Filters {
+        screen: Screen::Preset(invert),
+        ..Filters::OFF
+    };
+    // Kick off Royale load and immediately draw several frames while it compiles, then switch to
+    // another preset (abandoning the Royale load) and drop `Post` without waiting.
+    for _ in 0..4 {
+        post.draw(
+            &device,
+            &queue,
+            &frame,
+            &view,
+            [0.0, 0.0, w as f32, h as f32],
+            &f1,
+            None,
+        );
+    }
+    post.draw(
+        &device,
+        &queue,
+        &frame,
+        &view,
+        [0.0, 0.0, w as f32, h as f32],
+        &f2,
+        None,
+    );
+    // `Drop` must join both the active and abandoned `"preset"` threads cleanly.
+    drop(post);
+    assert_eq!(
+        crate::preset::active_loaders(),
+        0,
+        "a preset loader thread outlived Post::drop"
+    );
+    assert!(
+        crate::preset::try_lock_error_scope().is_some(),
+        "validation error scope lock remained held after Post::drop"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

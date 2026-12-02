@@ -176,6 +176,8 @@ pub struct Threaded {
     /// The memory under each copy the renderer encodes into memory, as the copy found it, by
     /// which copy it is: its first byte's physical address and the bytes to its last.
     before: VecDeque<(u64, u32, Vec<u8>)>,
+    /// Copy formats also written back to memory (`Renderer::copies_to_memory`).
+    copies_to_memory: Vec<u32>,
     /// Whether meshes are drawn with their vertices transformed on the GPU
     /// (`Renderer::gpu_transforms`).
     gpu_transforms: bool,
@@ -209,6 +211,7 @@ impl Threaded {
     fn spawn_ahead(mut renderer: Renderer, ahead: u64) -> Self {
         renderer.track_copies = false;
         let gpu_transforms = renderer.gpu_transforms;
+        let copies_to_memory = renderer.copies_to_memory.clone();
         // Both threads number the copies to textures as the renderer does (copy::Gone).
         let copies = renderer.copies_made;
         renderer.flush_at = std::env::var("MELEE_GPU_FLUSH_AT")
@@ -272,6 +275,7 @@ impl Threaded {
             footprints: copy::Footprints::default(),
             copies,
             before: VecDeque::new(),
+            copies_to_memory,
             gpu_transforms,
             waited: std::time::Duration::ZERO,
         }
@@ -358,6 +362,7 @@ impl Threaded {
     /// Has the copies in `formats` also handed back to the host from the next copy on
     /// (`Renderer::copies_to_memory`), on the render thread in its turn.
     pub fn set_copies_to_memory(&mut self, formats: Vec<u32>) {
+        self.copies_to_memory.clone_from(&formats);
         self.batch.packets.push(Packet::CopiesToMemory(formats));
     }
 
@@ -472,18 +477,16 @@ impl Sink for Threaded {
             while self.before.front().is_some_and(|b| b.0 < copy) {
                 self.before.pop_front();
             }
-            let Some((_, start, before)) = self.before.pop_front_if(|b| b.0 == copy) else {
-                continue;
-            };
+            let entry = self.before.pop_front_if(|b| b.0 == copy);
             for (at, bytes) in rows {
-                let from = (at & crate::PHYS_MASK).wrapping_sub(start) as usize;
-                let Some(old) = before.get(from..from + bytes.len()) else {
-                    continue;
-                };
+                let before = entry.as_ref().and_then(|(_, start, before)| {
+                    let from = (at & crate::PHYS_MASK).wrapping_sub(*start) as usize;
+                    before.get(from..from + bytes.len()).map(Vec::from)
+                });
                 out.push(melee_gx::Written {
                     address: at,
                     bytes,
-                    before: Some(old.to_vec()),
+                    before,
                 });
             }
         }
@@ -499,7 +502,8 @@ impl Sink for Threaded {
             }
             self.footprints.new_frame();
         } else if let Some(f) = copy::footprint(state, value) {
-            if copy::request(state, value).is_none() {
+            if copy::request(state, value).is_none_or(|r| self.copies_to_memory.contains(&r.format))
+            {
                 let (start, end) = f.span();
                 let start = start & crate::PHYS_MASK;
                 let mut bytes = vec![0; end.saturating_sub(f.address) as usize];
@@ -713,6 +717,12 @@ fn work(
                 Packet::Array(base, bytes) => {
                     arrays.0.insert(*base, bytes.clone());
                 }
+                Packet::ForgetMemory(start, end) => {
+                    let (start, end) = (*start, *end);
+                    arrays
+                        .0
+                        .retain(|&a, bytes| !melee_gx::overlaps(a, bytes.len() as u32, start, end));
+                }
                 Packet::Draw {
                     primitive,
                     vat,
@@ -891,4 +901,57 @@ fn run(
         }
     }
     renderer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Transform workers release overlapping vertex arrays on `Packet::ForgetMemory` and retain
+    /// disjoint ones.
+    #[test]
+    fn worker_releases_vertex_arrays_on_forget_memory() {
+        let (batch_tx, batch_rx) = mpsc::channel();
+        let (built_tx, built_rx) = mpsc::channel();
+        let (_spare_tx, spare_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || work(0, &batch_rx, &built_tx, &spare_rx));
+
+        let evict_bytes: Arc<[u8]> = vec![0xAA; 256].into();
+        let keep_bytes: Arc<[u8]> = vec![0xBB; 256].into();
+        let evict_weak = Arc::downgrade(&evict_bytes);
+        let keep_weak = Arc::downgrade(&keep_bytes);
+
+        let batch1 = Arc::new(Packets {
+            packets: vec![
+                Packet::Array(0x0180_0000, evict_bytes),
+                Packet::Array(0x0190_0000, keep_bytes),
+            ],
+            ..Packets::default()
+        });
+        batch_tx.send(batch1).unwrap();
+        let _ = built_rx.recv().unwrap();
+        assert!(
+            evict_weak.upgrade().is_some() && keep_weak.upgrade().is_some(),
+            "worker should hold both vertex arrays before forget_memory"
+        );
+
+        let batch2 = Arc::new(Packets {
+            packets: vec![Packet::ForgetMemory(0x0180_0080, 0x0180_1000)],
+            ..Packets::default()
+        });
+        batch_tx.send(batch2).unwrap();
+        let _ = built_rx.recv().unwrap();
+        assert!(
+            evict_weak.upgrade().is_none(),
+            "worker leaked overlapping vertex array after ForgetMemory"
+        );
+        assert!(
+            keep_weak.upgrade().is_some(),
+            "worker evicted non-overlapping vertex array"
+        );
+
+        drop(batch_tx);
+        worker.join().unwrap();
+        assert!(keep_weak.upgrade().is_none());
+    }
 }

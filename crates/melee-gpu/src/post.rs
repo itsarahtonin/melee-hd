@@ -275,10 +275,18 @@ impl Post {
         filters: &Filters,
         timer: Option<&GpuTimer>,
     ) {
-        let preset = matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_));
-        let scope = preset.then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
+        self.want(device, queue, filters);
+        self.preset.poll_now();
+        let preset_ready = matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_))
+            && self.preset.is_ready();
+        // Only open a device-wide validation error scope when the preset is actually ready to draw
+        // and no loader thread holds a scope on the same device.
+        let scope_guard = preset_ready.then(preset::try_lock_error_scope).flatten();
+        let scope = scope_guard
+            .as_ref()
+            .map(|_| device.push_error_scope(wgpu::ErrorFilter::Validation));
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.encode(
+        self.encode_inner(
             device,
             queue,
             &mut encoder,
@@ -287,6 +295,7 @@ impl Post {
             rect,
             filters,
             timer,
+            false,
         );
         {
             let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
@@ -295,6 +304,7 @@ impl Post {
         if let Some(e) = scope.and_then(|s| pollster::block_on(s.pop())) {
             self.preset.failed(e.to_string());
         }
+        drop(scope_guard);
     }
 
     /// Encodes `frame` drawn into `view` (`w` by `h`, cleared to black around it) at `rect`
@@ -312,9 +322,39 @@ impl Post {
         filters: &Filters,
         timer: Option<&GpuTimer>,
     ) {
-        self.want(device, queue, filters);
+        self.encode_inner(
+            device, queue, encoder, frame, view, rect, filters, timer, true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Texture,
+        view: &wgpu::TextureView,
+        rect: [f32; 4],
+        filters: &Filters,
+        timer: Option<&GpuTimer>,
+        poll_preset: bool,
+    ) {
+        if poll_preset {
+            self.want(device, queue, filters);
+        }
         if filters.screen != Screen::None
-            && self.encode_screen(device, queue, encoder, frame, view, rect, filters, timer)
+            && self.encode_screen(
+                device,
+                queue,
+                encoder,
+                frame,
+                view,
+                rect,
+                filters,
+                timer,
+                poll_preset,
+            )
         {
             return;
         }
@@ -377,10 +417,18 @@ impl Post {
         rect: [f32; 4],
         filters: &Filters,
         timer: Option<&GpuTimer>,
+        poll_preset: bool,
     ) -> bool {
         let preset = matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_));
-        if preset && self.preset.state() != preset::State::Ready {
-            return false;
+        if preset {
+            let ready = if poll_preset {
+                self.preset.state() == preset::State::Ready
+            } else {
+                self.preset.is_ready()
+            };
+            if !ready {
+                return false;
+            }
         }
         let pass_time = || timer.and_then(|t| t.pass(Stage::Present));
         let ss = filters.supersampling.max(1);

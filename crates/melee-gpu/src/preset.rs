@@ -12,7 +12,21 @@
 //! to load, saying so.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
+
+/// Serializes `wgpu::Device::push_error_scope(Validation)` across preset loads and `Post::draw`
+/// so two threads never push overlapping validation scopes on the same device.
+static ERROR_SCOPE: Mutex<()> = Mutex::new(());
+
+/// Acquires the validation error-scope lock without blocking the presenting thread.
+pub(crate) fn try_lock_error_scope() -> Option<MutexGuard<'static, ()>> {
+    match ERROR_SCOPE.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
 
 /// A preset to draw through.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +61,14 @@ pub enum State {
     Failed(String),
 }
 
+#[cfg(all(test, feature = "presets"))]
+static ACTIVE_LOADERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, feature = "presets"))]
+pub(crate) fn active_loaders() -> usize {
+    ACTIVE_LOADERS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[cfg(feature = "presets")]
 mod chain {
     use super::*;
@@ -62,10 +84,25 @@ mod chain {
         /// Since when it's been loading.
         since: Option<Instant>,
         loading: Option<std::thread::JoinHandle<Loaded>>,
+        /// Abandoned loader threads retained until finished or `Drop` so none outlives `Device`.
+        abandoned: Vec<std::thread::JoinHandle<Loaded>>,
         chain: Option<FilterChainWgpu>,
         failed: Option<String>,
         /// The frames it has drawn (a preset's `FrameCount`).
         frames: usize,
+    }
+
+    impl Drop for Preset {
+        /// Joins every preset loader thread so none drops the last `wgpu::Device` reference during
+        /// process exit.
+        fn drop(&mut self) {
+            if let Some(handle) = self.loading.take() {
+                let _ = handle.join();
+            }
+            for handle in self.abandoned.drain(..) {
+                let _ = handle.join();
+            }
+        }
     }
 
     /// `e`'s message and its causes, on one line.
@@ -92,6 +129,7 @@ mod chain {
                 .map_err(|e| format!("its files couldn't be written in {}: {e}", dir.display()))?,
         };
         let path = path.as_path();
+        let _scope_guard = ERROR_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let options = options::FilterChainOptionsWgpu {
             force_no_mipmaps: false,
@@ -109,6 +147,7 @@ mod chain {
             .map_err(|e| message(&e))
         }));
         let error = pollster::block_on(scope.pop());
+        drop(_scope_guard);
         match (chain, error) {
             (_, Some(e)) => Err(message(&e)),
             (Ok(Ok(chain)), None) => Ok(chain),
@@ -118,6 +157,18 @@ mod chain {
     }
 
     impl Preset {
+        /// Joins and removes any abandoned loader threads that have finished.
+        fn prune_abandoned(&mut self) {
+            let mut i = 0;
+            while i < self.abandoned.len() {
+                if self.abandoned[i].is_finished() {
+                    let _ = self.abandoned.swap_remove(i).join();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
         /// Asks for the preset `source` (none: off). A preset not asked for before starts
         /// loading.
         pub fn want(
@@ -126,6 +177,7 @@ mod chain {
             device: &wgpu::Device,
             queue: &wgpu::Queue,
         ) {
+            self.prune_abandoned();
             if self.source.as_ref() == source {
                 return;
             }
@@ -134,13 +186,33 @@ mod chain {
             self.chain = None;
             self.failed = None;
             self.frames = 0;
-            // A load still running for the preset before finishes on its own, unread.
+            if let Some(old) = self.loading.take() {
+                if old.is_finished() {
+                    let _ = old.join();
+                } else {
+                    self.abandoned.push(old);
+                }
+            }
             self.loading = source.map(|source| {
                 let (source, device, queue) = (source.clone(), device.clone(), queue.clone());
+                #[cfg(test)]
+                ACTIVE_LOADERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 std::thread::Builder::new()
                     .name("preset".into())
                     .stack_size(16 << 20)
-                    .spawn(move || load(&source, &device, &queue))
+                    .spawn(move || {
+                        #[cfg(test)]
+                        struct ActiveGuard;
+                        #[cfg(test)]
+                        impl Drop for ActiveGuard {
+                            fn drop(&mut self) {
+                                ACTIVE_LOADERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            }
+                        }
+                        #[cfg(test)]
+                        let _active = ActiveGuard;
+                        load(&source, &device, &queue)
+                    })
                     .expect("a thread to load the preset")
             });
             // On GL the drawing thread waits for it here: a compile holds GL's one context lock,
@@ -153,6 +225,7 @@ mod chain {
 
         /// Takes a finished load's chain or failure.
         fn poll(&mut self, wait: bool) {
+            self.prune_abandoned();
             if let Some(handle) = self.loading.take_if(|h| wait || h.is_finished()) {
                 match handle.join() {
                     Ok(Ok(chain)) => self.chain = Some(chain),
@@ -178,6 +251,16 @@ mod chain {
         /// Waits for the preset to load, if it's loading.
         pub fn wait(&mut self) {
             self.poll(true);
+        }
+
+        /// Polls a finished load without blocking.
+        pub(crate) fn poll_now(&mut self) {
+            self.poll(false);
+        }
+
+        /// Whether a compiled filter chain is currently loaded and ready to draw.
+        pub(crate) fn is_ready(&self) -> bool {
+            self.chain.is_some()
         }
 
         pub fn state(&mut self) -> State {
@@ -265,6 +348,12 @@ mod chain {
 
         pub fn loading_since(&mut self) -> Option<Instant> {
             None
+        }
+
+        pub(crate) fn poll_now(&mut self) {}
+
+        pub(crate) fn is_ready(&self) -> bool {
+            false
         }
 
         pub fn state(&mut self) -> State {

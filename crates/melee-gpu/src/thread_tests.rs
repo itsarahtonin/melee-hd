@@ -5,9 +5,11 @@
 //! player exited on Linux, where NVIDIA's driver crashed in `vkDestroyDevice` (`free(): invalid
 //! size`). Skips without a GPU adapter, or on a software one.
 
-use melee_gx::State;
+use std::cell::RefCell;
 
-use crate::Threaded;
+use melee_gx::{Memory, Sink, State};
+
+use crate::{PendingClear, Threaded};
 
 #[test]
 fn a_threaded_renderer_let_go_waits_for_its_render_thread() {
@@ -29,4 +31,84 @@ fn a_threaded_renderer_let_go_waits_for_its_render_thread() {
         share.upgrade().is_none(),
         "the render thread still runs after its renderer was let go"
     );
+}
+
+struct Ram(RefCell<Vec<u8>>);
+
+impl Memory for Ram {
+    fn read(&self, phys: u32, out: &mut [u8]) {
+        let at = phys as usize;
+        out.copy_from_slice(&self.0.borrow()[at..at + out.len()]);
+    }
+}
+
+fn copy_state(format: u32, w: u32, h: u32, addr: u32, stride: u32) -> (State, u32) {
+    let mut s = State::new();
+    s.bp[0x43] = 0; // RGB8_Z24
+    s.bp[0x4A] = (w - 1) | (h - 1) << 10;
+    s.bp[0x4B] = addr >> 5;
+    s.bp[0x4D] = stride >> 5;
+    s.track_changes();
+    (s, (format * 2) << 3 | 0x52 << 24)
+}
+
+/// `Threaded::take_written` preserves GPU-format copies requested via `set_copies_to_memory`,
+/// attaching the pre-copy memory snapshot (`before`).
+#[test]
+fn copies_to_memory_returns_written_rows_with_before_snapshot() {
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    r.pending_clear = PendingClear {
+        color: Some([0x10, 0x80, 0xE0, 0xFF]),
+        depth: Some(0x80_0000),
+    };
+    let mut t = Threaded::spawn_synced(r);
+    let ram = Ram(RefCell::new(vec![0x5A; 0x20_0000]));
+    let addr = 0x0004_0000;
+    // Format 4 (RGB565) is kept on the GPU unless also written back via `copies_to_memory`.
+    t.set_copies_to_memory(vec![4]);
+    let (s, v) = copy_state(4, 16, 16, addr, 4 * 32);
+    t.copy(&s, v, &ram);
+    let (end_s, _) = copy_state(4, 16, 16, 0, 4 * 32);
+    t.copy(&end_s, 1 << 14 | 0x52 << 24, &ram);
+    let written = t.take_written();
+    assert!(
+        !written.is_empty(),
+        "Threaded::take_written dropped copies_to_memory writeback"
+    );
+    assert!(written.iter().any(|w| w.address == addr));
+    for w in &written {
+        assert_eq!(
+            w.before.as_deref(),
+            Some(vec![0x5A; w.bytes.len()].as_slice()),
+            "missing pre-copy snapshot on copies_to_memory writeback"
+        );
+    }
+}
+
+/// `Threaded::take_written` still hands back rows when the render thread fell back to CPU
+/// encoding (`Renderer::on_cpu`) even though the game thread did not snapshot `before`.
+#[test]
+fn on_cpu_fallback_returns_written_rows_instead_of_dropping() {
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    let addr = 0x0004_0000;
+    // Simulate a prior `materialize` having demoted this address to CPU encoding on the render
+    // thread.
+    r.on_cpu.insert(addr);
+    let mut t = Threaded::spawn_synced(r);
+    let ram = Ram(RefCell::new(vec![0x3C; 0x20_0000]));
+    let (s, v) = copy_state(5, 16, 16, addr, 4 * 32);
+    t.copy(&s, v, &ram);
+    let (end_s, _) = copy_state(5, 16, 16, 0, 4 * 32);
+    t.copy(&end_s, 1 << 14 | 0x52 << 24, &ram);
+    let written = t.take_written();
+    assert!(
+        !written.is_empty(),
+        "Threaded::take_written dropped on_cpu fallback writeback"
+    );
+    assert!(written.iter().any(|w| w.address == addr));
+    assert!(written.iter().all(|w| w.before.is_none()));
 }
