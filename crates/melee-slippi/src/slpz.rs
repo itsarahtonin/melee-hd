@@ -194,7 +194,11 @@ pub fn decompress(slpz: &[u8]) -> Result<Vec<u8>, Error> {
     let (sizes, _) = payload_sizes(sizes_bytes).ok_or(Error::InvalidSlpz)?;
     let decoder =
         zstd::stream::read::Decoder::new(&slpz[s.events..]).map_err(|_| Error::Decompression)?;
-    let mut reordered = Vec::new();
+    let initial = s
+        .events_size
+        .min(slpz.len().saturating_mul(16))
+        .min(MAX_EVENTS_SIZE);
+    let mut reordered = Vec::with_capacity(initial);
     decoder
         .take(s.events_size as u64 + 1)
         .read_to_end(&mut reordered)

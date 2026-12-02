@@ -41,10 +41,11 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use melee_slippi::Replay;
-use melee_slippi::replay::{GAME_FIRST_FRAME, event};
+use melee_slippi::replay::GAME_FIRST_FRAME;
 
 /// A JSON value, as the comm file holds them.
 #[derive(Clone, Debug, PartialEq)]
@@ -623,24 +624,18 @@ impl Comm {
 /// A replay file, `.slp` or `.slpz`.
 pub fn read_replay(path: &Path) -> Result<Replay, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Replay::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    Replay::parse_playback(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The last frame the replay holds, as the playback Dolphin counts it (`GetLatestIndex`): the
 /// frame of the last frame start or pre-frame update read.
 pub fn latest_index(r: &Replay) -> i32 {
-    (r.events.iter().rev())
-        .find(|e| matches!(e.command, event::FRAME_START | event::PRE_FRAME))
-        .and_then(|e| e.payload.get(..4))
-        .map_or(0, |b| i32::from_be_bytes(b.try_into().expect("four bytes")))
+    r.latest_index
 }
 
 /// How the game ended (`GetGameEndMethod`): the game end's first byte, 0 without one.
 pub fn game_end_method(r: &Replay) -> u8 {
-    (r.events.iter().rev())
-        .find(|e| e.command == event::GAME_END)
-        .and_then(|e| e.payload.first().copied())
-        .unwrap_or(0)
+    r.game_end_method.unwrap_or(0)
 }
 
 /// A line of `--cout`, flushed at once as `std::endl` flushes.
@@ -768,7 +763,7 @@ impl Player {
     /// stop waiting: then the replay is played as it stands (it ends at its last frame).
     pub fn wait_for(
         &mut self,
-        replay: &mut Replay,
+        replay: &mut Arc<Replay>,
         index: i32,
         mut give_up: impl FnMut(&Replay) -> bool,
     ) {
@@ -779,7 +774,7 @@ impl Player {
             if now != size {
                 size = now;
                 if let Ok(r) = read_replay(&path) {
-                    *replay = r;
+                    *replay = Arc::new(r);
                     self.latest = latest_index(replay);
                     continue;
                 }
@@ -801,7 +796,7 @@ pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 /// a new replay, and the frame it read with whether it's fast-forwarded.
 pub fn step(
     m: &mut melee_sim::game::vs_match::Match,
-    replay: &mut Replay,
+    replay: &mut Arc<Replay>,
     player: &mut Player,
 ) -> (melee_sim::game::vs_match::Frame, Option<(i32, bool)>) {
     use melee_sim::game::playback::Playback;

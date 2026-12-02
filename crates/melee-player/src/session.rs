@@ -40,7 +40,7 @@ pub(crate) struct Session {
     /// The game's executable, whose static data the renderer reads (the default font): shared
     /// with the paced frames, which draw beside a tick ([`SceneRest`]).
     pub(crate) dol: std::sync::Arc<[u8]>,
-    pub(crate) replay: Option<Replay>,
+    pub(crate) replay: Option<std::sync::Arc<Replay>>,
     pub(crate) ended: bool,
     pub(crate) sound: Option<sound::Sound>,
     /// How much of Melee's time the last tick ran (its timeline's, when it has one): a tick
@@ -86,6 +86,8 @@ pub(crate) struct Platform {
     /// Mirror of the in-progress Slippi replay so the GPU hang watchdog can save it if the main
     /// thread wedges inside a driver call.
     pub(crate) live_replay: recording::LiveSlot,
+    /// Offloads match-end `.slp`/`.slpz` compression and write off the simulation tick thread.
+    pub(crate) replay_saver: recording::BackgroundSaver,
     pub(crate) gates: gates::Gates,
     /// The controllers' routes into the settings.
     pub(crate) hooks: hooks::Hooks,
@@ -129,7 +131,7 @@ impl Platform {
         let g = &mut s.game;
         let Some(dir) = self.replays.as_ref().filter(|_| saves) else {
             if let Some(r) = g.recorder.take() {
-                self.save_replay(&r);
+                self.save_replay(r);
             } else {
                 self.slp = None;
                 self.live_replay.clear();
@@ -175,7 +177,7 @@ impl Platform {
                 }
                 if r.ended() {
                     let r = g.recorder.take().expect("the recorder");
-                    self.save_replay(&r);
+                    self.save_replay(r);
                     g.recorder = Some(Box::new(Recorder::new(Setup::slippi())));
                 } else if let Some((to, true)) = &self.slp {
                     self.live_replay.sync(to, r);
@@ -184,18 +186,14 @@ impl Platform {
         }
     }
 
-    /// Saves the match's replay, if one started and is kept.
-    fn save_replay(&mut self, r: &melee_sim::game::record::Recorder) {
+    /// Saves the match's replay asynchronously, if one started and is kept.
+    fn save_replay(&mut self, r: Box<melee_sim::game::record::Recorder>) {
         self.live_replay.clear();
         if let Some(note) = r.playback_note() {
             eprintln!("the match's replay {note}");
         }
         if let Some((to, true)) = self.slp.take() {
-            match to.save(r) {
-                Ok(Some(path)) => eprintln!("saved the replay {}", path.display()),
-                Ok(None) => {}
-                Err(e) => eprintln!("the replay couldn't be saved: {e}"),
-            }
+            self.replay_saver.save_recorder(to, r);
         }
     }
 
@@ -229,7 +227,7 @@ impl Platform {
         if s.game.scene.ending != 0 {
             if was_live {
                 if let Some(r) = s.game.recorder.take() {
-                    self.save_replay(&r);
+                    self.save_replay(r);
                 }
             } else if s.game.recorder.as_deref().is_some_and(Self::recorder_dirty) {
                 self.reset_waiting_recorder(s);
@@ -306,13 +304,16 @@ impl Platform {
 }
 
 impl Drop for Session {
-    /// Saves the match's recording, however it ended, and with `--card-after` the console's
-    /// card (atomically).
+    /// Saves the match's recording, however it ended, joins any background replay saves so none
+    /// are lost on quit, and with `--card-after` saves the console's card (atomically).
     fn drop(&mut self) {
         if let (Some(p), power::Run::Console(s)) = (&mut self.console, &mut self.run)
             && let Some(r) = s.game.recorder.take()
         {
-            p.save_replay(&r);
+            p.save_replay(r);
+        }
+        if let Some(p) = &mut self.console {
+            p.replay_saver.finish();
         }
         if let (Some(p), power::Run::Console(s)) = (&self.console, &self.run)
             && let Some(path) = &p.card_after
@@ -464,6 +465,7 @@ impl Session {
             compress_replays: args.compress_replays,
             slp: None,
             live_replay,
+            replay_saver: recording::BackgroundSaver::default(),
             gates: gates::Gates::default(),
             hooks: hooks::Hooks::default(),
         });
@@ -539,7 +541,7 @@ impl Session {
             Some(path) => {
                 let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
                 Some((
-                    Replay::parse(&bytes).map_err(|e| format!("{path}: {e}"))?,
+                    Replay::parse_playback(&bytes).map_err(|e| format!("{path}: {e}"))?,
                     path.clone(),
                 ))
             }
@@ -635,13 +637,36 @@ impl Session {
         Ok(Session {
             run: power::Run::Match(Box::new(m)),
             dol: disc.dol().map_err(|e| format!("main.dol: {e}"))?.into(),
-            replay,
+            replay: replay.map(std::sync::Arc::new),
             ended: false,
             sound,
             length: None,
             console: None,
             // The mode the match started in.
             fp: melee_sim::gekko_fp::fp_mode(),
+            cli: None,
+            cli_read: None,
+        })
+    }
+
+    /// A muted, recording-free clone of a match session (never a console session), sharing the
+    /// already-loaded executable, replay, and DAT archives so draw-ahead doesn't re-open the disc
+    /// or re-parse the replay.
+    pub(crate) fn clone_match_muted(&self) -> Option<Session> {
+        let power::Run::Match(_) = &self.run else {
+            return None;
+        };
+        let mut run = self.run.clone();
+        run.game_mut().audio.mix = None;
+        Some(Session {
+            run,
+            dol: self.dol.clone(),
+            replay: self.replay.clone(),
+            ended: self.ended,
+            sound: None,
+            length: None,
+            console: None,
+            fp: self.fp,
             cli: None,
             cli_read: None,
         })

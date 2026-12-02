@@ -70,13 +70,28 @@ pub(crate) fn key(o: &mut Vec<u8>, k: &str) {
 
 /// The unlocks a `.slp` file's metadata carries, if it has them, whole.
 pub fn unlocks(file: &[u8]) -> Option<Unlocks> {
+    unlocks_and_played_on(file).0
+}
+
+/// What played the match, as the metadata's `playedOn` says (`dolphin` for Slippi Dolphin,
+/// `nintendont` for a console's Slippi, `ssbm-rs`, `melee-hd`), if it says.
+pub fn played_on(file: &[u8]) -> Option<String> {
+    unlocks_and_played_on(file).1
+}
+
+/// Both `unlocks` and `playedOn` from a `.slp` file's metadata in a single UBJSON pass.
+pub fn unlocks_and_played_on(file: &[u8]) -> (Option<Unlocks>, Option<String>) {
     let mut r = Ubjson::new(file);
-    let Value::Object(top) = r.value()? else {
-        return None;
+    let Some(Value::Object(top)) = r.value() else {
+        return (None, None);
     };
-    let Value::Object(meta) = field(&top, "metadata")? else {
-        return None;
+    let Some(Value::Object(meta)) = field(&top, "metadata") else {
+        return (None, None);
     };
+    (unlocks_from(meta), played_on_from(meta))
+}
+
+fn unlocks_from(meta: &[(String, Value)]) -> Option<Unlocks> {
     let Value::Object(u) = field(meta, UNLOCKS)? else {
         return None;
     };
@@ -101,16 +116,7 @@ pub fn unlocks(file: &[u8]) -> Option<Unlocks> {
     })
 }
 
-/// What played the match, as the metadata's `playedOn` says (`dolphin` for Slippi Dolphin,
-/// `nintendont` for a console's Slippi, `ssbm-rs`, `melee-hd`), if it says.
-pub fn played_on(file: &[u8]) -> Option<String> {
-    let mut r = Ubjson::new(file);
-    let Value::Object(top) = r.value()? else {
-        return None;
-    };
-    let Value::Object(meta) = field(&top, "metadata")? else {
-        return None;
-    };
+fn played_on_from(meta: &[(String, Value)]) -> Option<String> {
     match field(meta, "playedOn")? {
         Value::Str(s) => Some(s.clone()),
         _ => None,

@@ -6,7 +6,7 @@
 //! `.slp`).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::{Arc, Mutex, TryLockError, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use melee_sim::game::record::Recorder;
@@ -77,6 +77,117 @@ impl Recording {
         melee_slippi::write::write_atomic(&path, &file)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Some(path))
+    }
+}
+
+enum SaveJob {
+    Recorder {
+        recording: Recording,
+        recorder: Box<Recorder>,
+    },
+    #[cfg_attr(not(test), allow(dead_code))]
+    Raw {
+        recording: Recording,
+        raw: Vec<u8>,
+        meta: Metadata,
+    },
+}
+
+impl SaveJob {
+    fn run(self) {
+        let result = match self {
+            SaveJob::Recorder {
+                recording,
+                recorder,
+            } => recording.save(&recorder),
+            SaveJob::Raw {
+                recording,
+                raw,
+                meta,
+            } => recording.save_raw(&raw, &meta),
+        };
+        match result {
+            Ok(Some(path)) => eprintln!("saved the replay {}", path.display()),
+            Ok(None) => {}
+            Err(e) => eprintln!("the replay couldn't be saved: {e}"),
+        }
+    }
+}
+
+/// Offloads match-end `.slp`/`.slpz` compression and atomic writes onto a single FIFO background
+/// thread (preserving filename deduplication ordering) and joins cleanly on drop so queued replays
+/// are never lost on quit.
+#[derive(Default)]
+pub struct BackgroundSaver {
+    tx: Option<mpsc::Sender<SaveJob>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundSaver {
+    /// Queues `recorder`'s completed replay for background compression and atomic write. Falls
+    /// back synchronously if the worker thread cannot be spawned.
+    pub fn save_recorder(&mut self, recording: Recording, recorder: Box<Recorder>) {
+        if recorder.last_frame().is_none() {
+            return;
+        }
+        self.enqueue(SaveJob::Recorder {
+            recording,
+            recorder,
+        });
+    }
+
+    /// Queues an already-captured raw event stream and metadata for background saving.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn save_raw(&mut self, recording: Recording, raw: Vec<u8>, meta: Metadata) {
+        if raw.is_empty() {
+            return;
+        }
+        self.enqueue(SaveJob::Raw {
+            recording,
+            raw,
+            meta,
+        });
+    }
+
+    fn enqueue(&mut self, job: SaveJob) {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<SaveJob>();
+            match std::thread::Builder::new()
+                .name("replay saver".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        job.run();
+                    }
+                }) {
+                Ok(handle) => {
+                    self.tx = Some(tx);
+                    self.thread = Some(handle);
+                }
+                Err(_) => {
+                    job.run();
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = &self.tx
+            && let Err(mpsc::SendError(job)) = tx.send(job)
+        {
+            job.run();
+        }
+    }
+
+    /// Drains all queued replay saves and waits for the background thread to finish.
+    pub fn finish(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BackgroundSaver {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -202,5 +313,76 @@ pub fn local_now() -> [u32; 6] {
     #[cfg(not(windows))]
     {
         melee_slippi::write::civil(SystemTime::now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dropping [`BackgroundSaver`] drains and joins its worker thread so queued `.slp` and
+    /// `.slpz` replays are always written atomically in FIFO order (with collision-free names)
+    /// before drop returns.
+    #[test]
+    fn background_saver_joins_on_drop_and_saves_slp_and_slpz() {
+        let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench/fox-fox-fd.slp");
+        let slp_bytes = std::fs::read(&bench).expect("bench replay");
+        let raw = melee_slippi::replay::raw_events(&slp_bytes)
+            .expect("raw events")
+            .to_vec();
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-bg-saver-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_str = dir.to_string_lossy().into_owned();
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let local = [2026, 12, 2, 12, 34, 56];
+        let rec_slp = Recording {
+            dir: PathBuf::from(&dir_str),
+            compress: false,
+            started,
+            local,
+        };
+        let rec_slpz = Recording {
+            dir: PathBuf::from(&dir_str),
+            compress: true,
+            started,
+            local,
+        };
+        let meta = Metadata {
+            start_at: started,
+            last_frame: 100,
+            characters: [const { Vec::new() }; 4],
+            played_on: "melee-hd".into(),
+            unlocks: None,
+            playback_note: None,
+        };
+        {
+            let mut saver = BackgroundSaver::default();
+            saver.save_raw(rec_slp, raw.clone(), meta.clone());
+            saver.save_raw(rec_slpz, raw, meta);
+            // Drop must join before returning.
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("replays dir")
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 2, "expected both queued replays: {files:?}");
+        assert!(files.iter().any(|p| {
+            p.file_name()
+                .is_some_and(|n| n == "Game_20261202T123456.slp")
+        }));
+        assert!(files.iter().any(|p| {
+            p.file_name()
+                .is_some_and(|n| n == "Game_20261202T123456-1.slpz")
+        }));
+        let expected = melee_slippi::Replay::parse_playback(&slp_bytes).unwrap();
+        for f in &files {
+            let parsed = melee_slippi::Replay::parse_playback(&std::fs::read(f).unwrap()).unwrap();
+            assert_eq!(parsed.frames, expected.frames, "{}", f.display());
+            assert!(parsed.events.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

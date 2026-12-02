@@ -33,10 +33,19 @@ fn the_first_frames_drawn_ahead_find_their_pipelines_made() {
         let ticks = 20;
         // `gpu`'s shared pipelines are its own: none another test made.
         assert!(gpu.specialized.is_empty());
+        let mut s = Session::start(&args).expect("the replay's match");
+        let seeded = s.clone_match_muted().expect("muted match clone");
+        assert!(std::sync::Arc::ptr_eq(&s.dol, &seeded.dol));
+        assert!(std::sync::Arc::ptr_eq(
+            s.replay.as_ref().expect("replay"),
+            seeded.replay.as_ref().expect("seeded replay"),
+        ));
+        assert!(seeded.sound.is_none() && seeded.game().audio.mix.is_none());
         let ahead = crate::ahead::start(
             renderer(&gpu),
             gpu.renderer(1, 1, crate::present::Aspect::GAME),
             &args,
+            Some(seeded),
             (false, true),
             (ticks, ticks, false),
         );
@@ -58,7 +67,6 @@ fn the_first_frames_drawn_ahead_find_their_pipelines_made() {
             false,
             true,
         );
-        let mut s = Session::start(&args).expect("the replay's match");
         let new = || {
             let mut f = melee_render::frame::Frames::new();
             f.space.load_dol(&s.dol);

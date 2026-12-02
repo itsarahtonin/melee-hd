@@ -178,6 +178,7 @@ pub fn start(
     mut own: melee_gpu::Renderer,
     mut ahead: melee_gpu::Renderer,
     args: &Args,
+    seeded: Option<crate::Session>,
     (one_thread, fast): (bool, bool),
     (n, lookahead, lists): (u32, u32, bool),
 ) -> Ahead {
@@ -221,7 +222,7 @@ pub fn start(
             // own pipelines: the renderer is given back whatever happens.
             let opened = second.and_then(|a| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Drawer::new(&a, &mut own, ahead, (one_thread, fast))
+                    Drawer::new(&a, seeded, &mut own, ahead, (one_thread, fast))
                 }))
                 .unwrap_or_else(|p| Err(crate::panic_text(&p)))
             });
@@ -316,16 +317,20 @@ struct Drawer {
 }
 
 impl Drawer {
-    /// The match `args` opens ([`second_match`]'s), drawn by `renderer` (`own`'s transforms
-    /// taken, not made again).
+    /// The match `args` opens ([`second_match`]'s), or `seeded` (a muted clone of the already-loaded
+    /// match session), drawn by `renderer` (`own`'s transforms taken, not made again).
     fn new(
         args: &Args,
+        seeded: Option<crate::Session>,
         own: &mut melee_gpu::Renderer,
         mut renderer: melee_gpu::Renderer,
         (one_thread, fast): (bool, bool),
     ) -> Result<Drawer, String> {
         // A match's own session: never a power-on, which would record a session of its own.
-        let session = crate::Session::start(args)?;
+        let session = match seeded {
+            Some(s) if s.is_match() => s,
+            _ => crate::Session::start(args)?,
+        };
         if fast {
             renderer.share_transforms(own);
         }

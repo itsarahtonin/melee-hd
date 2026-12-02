@@ -4572,7 +4572,15 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         } else {
             0
         };
-        let ahead = ahead::start(r, other, &ahead_args, how, (n, ahead::LOOKAHEAD, true));
+        let seeded = (n > 0).then(|| session.clone_match_muted()).flatten();
+        let ahead = ahead::start(
+            r,
+            other,
+            &ahead_args,
+            seeded,
+            how,
+            (n, ahead::LOOKAHEAD, true),
+        );
         app.first = Some(First { ahead, session });
     }
     let watchdog = present::start_watchdog(&app.gpu, present::saver().clone());

@@ -90,6 +90,11 @@ pub struct Replay {
     pub unlocks: Option<melee_sim::game::gm::Unlocks>,
     /// What played the match (the metadata's `playedOn`), if the file says.
     pub played_on: Option<String>,
+    /// The frame of the last `FRAME_START` or `PRE_FRAME` event (0 when none), matching Slippi
+    /// Dolphin's `GetLatestIndex`.
+    pub latest_index: i32,
+    /// The first byte of the last `GAME_END` event, if one was present.
+    pub game_end_method: Option<u8>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -152,8 +157,9 @@ pub fn raw_events(file: &[u8]) -> Result<&[u8], ReplayError> {
     Ok(&file[15..end])
 }
 
-/// Splits a raw event stream into events, joining split messages.
-pub fn parse_events(raw: &[u8]) -> Result<Vec<Event>, ReplayError> {
+/// Walks a raw event stream in order, joining split messages in a single scratch buffer without
+/// allocating per event.
+fn visit_events(raw: &[u8], mut f: impl FnMut(u8, &[u8])) -> Result<(), ReplayError> {
     if raw.first() != Some(&event::PAYLOAD_SIZES) || raw.len() < 2 {
         return Err(ReplayError::NotSlippi);
     }
@@ -164,7 +170,6 @@ pub fn parse_events(raw: &[u8]) -> Result<Vec<Event>, ReplayError> {
     for entry in table.as_chunks::<3>().0 {
         sizes[usize::from(entry[0])] = Some(usize::from(u16::from_be_bytes([entry[1], entry[2]])));
     }
-    let mut events = Vec::new();
     let mut split = Vec::new();
     let mut at = 0;
     while at < raw.len() {
@@ -189,72 +194,109 @@ pub fn parse_events(raw: &[u8]) -> Result<Vec<Event>, ReplayError> {
             }
             split.extend_from_slice(&payload[..block]);
             if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
-                events.push(Event {
-                    command: payload[SPLIT_MESSAGE_DATA_LEN + 2],
-                    payload: std::mem::take(&mut split),
-                });
+                f(payload[SPLIT_MESSAGE_DATA_LEN + 2], &split);
+                split.clear();
             }
             continue;
         }
+        f(command, payload);
+    }
+    Ok(())
+}
+
+/// Splits a raw event stream into events, joining split messages.
+pub fn parse_events(raw: &[u8]) -> Result<Vec<Event>, ReplayError> {
+    let mut events = Vec::new();
+    visit_events(raw, |command, payload| {
         events.push(Event {
             command,
             payload: payload.to_vec(),
         });
-    }
+    })?;
     Ok(events)
 }
 
 impl Replay {
-    /// A replay from its file, a `.slp` or a `.slpz` (decompressed first, [`crate::slpz`]).
+    /// A replay from its file, a `.slp` or a `.slpz` (decompressed first, [`crate::slpz`]),
+    /// keeping the raw event list for callers that inspect it (such as `melee-oracle`).
     pub fn parse(file: &[u8]) -> Result<Self, ReplayError> {
+        Self::parse_inner(file, true)
+    }
+
+    /// Like [`Replay::parse`], but skips retaining [`Replay::events`] (leaving it empty) so
+    /// playback doesn't allocate a `Vec<u8>` for each of the 100k+ raw events.
+    pub fn parse_playback(file: &[u8]) -> Result<Self, ReplayError> {
+        Self::parse_inner(file, false)
+    }
+
+    fn parse_inner(file: &[u8], keep_events: bool) -> Result<Self, ReplayError> {
         let file = &*crate::slpz::slp(file)?;
-        let events = parse_events(raw_events(file)?)?;
+        let raw = raw_events(file)?;
         let mut replay = Replay {
             header: vec![0; GAME_INFO_HEADER_WORDS],
             ..Replay::default()
         };
-        for e in &events {
-            let mut r = Reader {
-                data: &e.payload,
-                at: 0,
-            };
-            match e.command {
-                event::GAME_START => replay.game_start(&mut r),
-                event::GECKO_LIST => replay.gecko_codes = e.payload.clone(),
-                event::FRAME_START => {
-                    let frame = r.u32() as i32;
-                    let seed = r.u32();
-                    replay.frames.entry(frame).or_default().random_seed = Some(seed);
-                }
-                event::PRE_FRAME => {
-                    let frame = r.u32() as i32;
-                    let port = usize::from(r.u8() & 3);
-                    let follower = r.u8() != 0;
-                    let p = pre_frame(&mut r);
-                    let f = replay.frames.entry(frame).or_default();
-                    if follower {
-                        f.followers[port] = Some(p);
-                    } else {
-                        f.players[port] = Some(p);
-                    }
-                }
-                event::POST_FRAME => {
-                    let frame = r.u32() as i32;
-                    let port = usize::from(r.u8() & 3);
-                    let _follower = r.u8();
-                    if frame == GAME_FIRST_FRAME && r.u8() == GAME_SHEIK_INTERNAL {
-                        replay.sheik_start[port] = true;
-                    }
-                    replay.frames.entry(frame).or_default().complete = true;
-                }
-                event::GAME_END => replay.game_ended = true,
-                _ => {}
+        visit_events(raw, |command, payload| {
+            replay.apply_event(command, payload);
+            if keep_events {
+                replay.events.push(Event {
+                    command,
+                    payload: payload.to_vec(),
+                });
             }
-        }
-        replay.events = events;
-        replay.unlocks = crate::metadata::unlocks(file);
-        replay.played_on = crate::metadata::played_on(file);
+        })?;
+        let (unlocks, played_on) = crate::metadata::unlocks_and_played_on(file);
+        replay.unlocks = unlocks;
+        replay.played_on = played_on;
         Ok(replay)
+    }
+
+    fn apply_event(&mut self, command: u8, payload: &[u8]) {
+        let mut r = Reader {
+            data: payload,
+            at: 0,
+        };
+        match command {
+            event::GAME_START => self.game_start(&mut r),
+            event::GECKO_LIST => self.gecko_codes = payload.to_vec(),
+            event::FRAME_START => {
+                self.latest_index = payload
+                    .get(..4)
+                    .map_or(0, |b| i32::from_be_bytes(b.try_into().expect("four bytes")));
+                let frame = r.u32() as i32;
+                let seed = r.u32();
+                self.frames.entry(frame).or_default().random_seed = Some(seed);
+            }
+            event::PRE_FRAME => {
+                self.latest_index = payload
+                    .get(..4)
+                    .map_or(0, |b| i32::from_be_bytes(b.try_into().expect("four bytes")));
+                let frame = r.u32() as i32;
+                let port = usize::from(r.u8() & 3);
+                let follower = r.u8() != 0;
+                let p = pre_frame(&mut r);
+                let f = self.frames.entry(frame).or_default();
+                if follower {
+                    f.followers[port] = Some(p);
+                } else {
+                    f.players[port] = Some(p);
+                }
+            }
+            event::POST_FRAME => {
+                let frame = r.u32() as i32;
+                let port = usize::from(r.u8() & 3);
+                let _follower = r.u8();
+                if frame == GAME_FIRST_FRAME && r.u8() == GAME_SHEIK_INTERNAL {
+                    self.sheik_start[port] = true;
+                }
+                self.frames.entry(frame).or_default().complete = true;
+            }
+            event::GAME_END => {
+                self.game_ended = true;
+                self.game_end_method = payload.first().copied();
+            }
+            _ => {}
+        }
     }
 
     fn game_start(&mut self, r: &mut Reader) {
@@ -386,5 +428,103 @@ mod tests {
             parse_events(&bad_block),
             Err(ReplayError::Truncated)
         ));
+    }
+
+    #[test]
+    fn parse_playback_matches_parse_without_retaining_events() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).expect("bench dir") {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|x| x != "slp") {
+                continue;
+            }
+            let slp = std::fs::read(&path).unwrap();
+            let slpz = crate::slpz::compress(&slp).unwrap();
+            for (kind, bytes) in [("slp", slp.as_slice()), ("slpz", slpz.as_slice())] {
+                let full = Replay::parse(bytes).unwrap();
+                let play = Replay::parse_playback(bytes).unwrap();
+                assert!(!full.events.is_empty(), "{}: {kind}", path.display());
+                assert!(play.events.is_empty(), "{}: {kind}", path.display());
+                assert_eq!(play.version, full.version);
+                assert_eq!(play.header, full.header);
+                assert_eq!(play.random_seed, full.random_seed);
+                assert_eq!(play.ucf_toggles, full.ucf_toggles);
+                assert_eq!(play.nametags, full.nametags);
+                assert_eq!(play.is_pal, full.is_pal);
+                assert_eq!(play.is_frozen_ps, full.is_frozen_ps);
+                assert_eq!(play.display_names, full.display_names);
+                assert_eq!(play.gecko_codes, full.gecko_codes);
+                assert_eq!(play.frames, full.frames);
+                assert_eq!(play.game_ended, full.game_ended);
+                assert_eq!(play.sheik_start, full.sheik_start);
+                assert_eq!(play.unlocks, full.unlocks);
+                assert_eq!(play.played_on, full.played_on);
+                let expected_latest = full
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| matches!(e.command, event::FRAME_START | event::PRE_FRAME))
+                    .and_then(|e| e.payload.get(..4))
+                    .map_or(0, |b| i32::from_be_bytes(b.try_into().unwrap()));
+                let expected_end = full
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| e.command == event::GAME_END)
+                    .and_then(|e| e.payload.first().copied());
+                assert_eq!(play.latest_index, expected_latest);
+                assert_eq!(full.latest_index, expected_latest);
+                assert_eq!(play.game_end_method, expected_end);
+                assert_eq!(full.game_end_method, expected_end);
+            }
+            checked += 1;
+        }
+        assert!(checked >= 6);
+
+        // Verify metadata single-pass extracts both unlocks and playedOn, and LRAS game_end_method.
+        let mut raw = vec![
+            event::PAYLOAD_SIZES,
+            10,
+            event::GAME_START,
+            0,
+            4,
+            event::FRAME_START,
+            0,
+            8,
+            event::GAME_END,
+            0,
+            2,
+        ];
+        raw.extend_from_slice(&[event::GAME_START, 3, 14, 0, 0]);
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&42i32.to_be_bytes());
+        raw.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        raw.extend_from_slice(&[event::GAME_END, 7, 0]);
+        let unlocks = melee_sim::game::gm::Unlocks {
+            characters: 0x3FF,
+            stages: 0x1FF,
+            language: 1,
+            records: 99,
+            trophy_11a: 3,
+            codes: 5,
+        };
+        let mut slp = b"{U\x03raw[$U#l".to_vec();
+        slp.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        slp.extend_from_slice(&raw);
+        slp.extend_from_slice(b"U\x08metadata{U\x08playedOnSU\x08melee-hd");
+        crate::metadata::write_unlocks(&mut slp, &unlocks);
+        slp.extend_from_slice(b"}}");
+        let full = Replay::parse(&slp).unwrap();
+        let play = Replay::parse_playback(&slp).unwrap();
+        assert!(play.events.is_empty());
+        assert_eq!(play.latest_index, 42);
+        assert_eq!(play.game_end_method, Some(7));
+        assert_eq!(play.unlocks, Some(unlocks));
+        assert_eq!(play.played_on.as_deref(), Some("melee-hd"));
+        assert_eq!(full.latest_index, 42);
+        assert_eq!(full.game_end_method, Some(7));
+        assert_eq!(full.unlocks, Some(unlocks));
+        assert_eq!(full.played_on.as_deref(), Some("melee-hd"));
     }
 }
