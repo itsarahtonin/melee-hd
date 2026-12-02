@@ -3,6 +3,11 @@
 //! Writing a match's recording (`melee_sim::game::record`) as a `.slp` file: the UBJSON object
 //! Slippi Dolphin writes, the raw event stream and then the metadata.
 
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use melee_sim::game::record::{Recorder, Setup};
@@ -96,6 +101,78 @@ pub fn slp(raw: &[u8], meta: &Metadata) -> Vec<u8> {
 /// A recorder's `.slp` file, its match started at `start_at`.
 pub fn recording(r: &Recorder, start_at: SystemTime) -> Vec<u8> {
     slp(r.raw(), &Metadata::of(r, start_at))
+}
+
+/// Removes the temp file on drop unless disarmed after a successful rename.
+struct TempGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Writes `bytes` (a `.slp` or `.slpz` replay) to `path` crash-safely: creates a unique sibling
+/// temp file in the destination directory, writes all bytes, calls `sync_all`, closes the handle,
+/// and atomically replaces `path`. On any error the temp file is removed and any pre-existing
+/// `path` is left intact.
+pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = path.as_ref();
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+
+    let (tmp_path, file) = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(file_name);
+        name.push(format!(".{pid}.{seq}.tmp"));
+        let candidate = dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    // Guard declared before the write block so `file` is always closed before cleanup.
+    let mut guard = TempGuard {
+        path: tmp_path,
+        active: true,
+    };
+    {
+        let mut file = file;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&guard.path, path)?;
+    guard.disarm();
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 fn string(o: &mut Vec<u8>, s: &str) {
@@ -281,5 +358,79 @@ mod tests {
             crate::metadata::played_on(&file).as_deref(),
             Some(long_played_on.as_str())
         );
+    }
+
+    #[test]
+    fn write_atomic_round_trips_slp_and_cleans_up_on_error() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "melee-slippi-atomic-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp_count = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .count()
+        };
+
+        let raw = [event::PAYLOAD_SIZES, 4, event::GAME_END, 0, 6];
+        let meta1 = Metadata {
+            start_at: UNIX_EPOCH,
+            last_frame: 10,
+            characters: [vec![], vec![], vec![], vec![]],
+            played_on: "melee-hd".into(),
+            unlocks: None,
+            playback_note: None,
+        };
+        let meta2 = Metadata {
+            last_frame: 25,
+            played_on: "melee-hd-v2".into(),
+            ..meta1.clone()
+        };
+        let bytes1 = slp(&raw, &meta1);
+        let bytes2 = slp(&raw, &meta2);
+        let path = dir.join("Game_20260101T000000.slp");
+
+        write_atomic(&path, &bytes1).unwrap();
+        assert_eq!(
+            Replay::parse(&std::fs::read(&path).unwrap())
+                .unwrap()
+                .played_on
+                .as_deref(),
+            Some("melee-hd")
+        );
+        write_atomic(&path, &bytes2).unwrap();
+        let parsed = Replay::parse(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed.played_on.as_deref(), Some("melee-hd-v2"));
+        assert_eq!(tmp_count(), 0);
+
+        // Missing parent directory fails without modifying existing target.
+        let missing = dir.join("missing").join("replay.slp");
+        assert_eq!(
+            write_atomic(&missing, &bytes1).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes2);
+        assert_eq!(tmp_count(), 0);
+
+        // Target is an existing directory: rename fails and cleans up temp file.
+        let target_dir = dir.join("as-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        assert!(write_atomic(&target_dir, &bytes1).is_err());
+        assert!(target_dir.is_dir());
+        assert_eq!(tmp_count(), 0);
+
+        // Empty path fails with InvalidInput.
+        assert_eq!(
+            write_atomic(Path::new(""), &bytes1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

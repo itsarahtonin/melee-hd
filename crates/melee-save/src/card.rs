@@ -10,6 +10,12 @@
 //! ([`CardError`]); nothing here panics on a card's contents.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub use crate::state::SECTOR as SECTOR_SIZE;
 const SECTOR: usize = SECTOR_SIZE as usize;
@@ -513,6 +519,155 @@ impl Card {
         let work = system_areas(console, ticks);
         self.image[..5 * SECTOR].copy_from_slice(&work);
     }
+
+    /// Writes the card image to `path` crash-safely (sibling temp file, `sync_all`, atomic
+    /// rename) under a best-effort exclusive advisory lock on [`lock_path`], so concurrent
+    /// saves or crashes never leave a half-written card image.
+    pub fn save_atomic(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        let _lock = acquire_best_effort(path)?;
+        write_atomic(path, &self.image)
+    }
+}
+
+/// The sibling advisory lock file used by [`CardLock`] and [`Card::save_atomic`].
+pub fn lock_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    let path = path.as_ref();
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let mut lock_name = OsString::from(name);
+    lock_name.push(".lock");
+    Ok(parent_dir(path).join(lock_name))
+}
+
+/// An exclusive advisory lock on a memory card's sibling `.lock` file, released on drop.
+#[derive(Debug)]
+pub struct CardLock {
+    file: File,
+}
+
+impl CardLock {
+    /// Tries to acquire an exclusive advisory lock for `path` without blocking.
+    ///
+    /// Returns [`io::ErrorKind::WouldBlock`] if another writer holds the lock.
+    pub fn try_acquire(path: impl AsRef<Path>) -> io::Result<Self> {
+        let lock = lock_path(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "memory card file is locked by another writer",
+            )),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+impl Drop for CardLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Acquires [`CardLock`] with a brief retry window for transient concurrent writers, falling
+/// back to unlocked writes only when the filesystem reports [`io::ErrorKind::Unsupported`].
+fn acquire_best_effort(path: &Path) -> io::Result<Option<CardLock>> {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        match CardLock::try_acquire(path) {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Removes the temp file on drop unless disarmed after a successful rename.
+struct TempGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Writes `bytes` to `path` crash-safely: creates a unique sibling temp file in the target's
+/// directory, writes all bytes, calls `sync_all`, closes the handle, and atomically replaces
+/// `path`. On any error the temp file is removed and any existing `path` is left untouched.
+pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = path.as_ref();
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let dir = parent_dir(path);
+    let pid = std::process::id();
+
+    let (tmp_path, file) = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(file_name);
+        name.push(format!(".{pid}.{seq}.tmp"));
+        let candidate = dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    // Guard declared before the inner write block so `file` is always closed before cleanup.
+    let mut guard = TempGuard {
+        path: tmp_path,
+        active: true,
+    };
+    {
+        let mut file = file;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&guard.path, path)?;
+    guard.disarm();
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// The five system sectors `__CARDFormatRegionAsync` writes: the ID (its serial from the
@@ -1308,6 +1463,11 @@ impl Mounted<'_> {
     pub fn console(&self) -> &Console {
         self.console
     }
+
+    /// Writes the mounted card's image to `path` crash-safely under [`CardLock`].
+    pub fn save_atomic(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.card.save_atomic(path)
+    }
 }
 
 #[cfg(test)]
@@ -1370,5 +1530,152 @@ mod tests {
             Err(CardError::FatalError)
         );
         assert_eq!(m.free_blocks().unwrap().0, free_before);
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "melee-save-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_atomic_replaces_existing_and_cleans_up_on_error() {
+        let dir = test_dir("atomic");
+        let path = dir.join("slot-a.card");
+
+        // Fresh write and atomic overwrite of an existing file.
+        write_atomic(&path, b"first version").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first version");
+        write_atomic(&path, b"second version!").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second version!");
+        assert!(tmp_entries(&dir).is_empty());
+
+        // Missing parent directory fails without touching existing files or leaving temps.
+        let missing = dir.join("no-such-parent").join("slot-a.card");
+        let err = write_atomic(&missing, b"data").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&path).unwrap(), b"second version!");
+        assert!(tmp_entries(&dir).is_empty());
+
+        // Empty path fails with InvalidInput.
+        let err = write_atomic(Path::new(""), b"data").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Rename onto an existing directory fails and removes the sibling temp file.
+        let target_dir = dir.join("existing-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        assert!(write_atomic(&target_dir, b"cannot replace dir").is_err());
+        assert!(target_dir.is_dir());
+        assert!(tmp_entries(&dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_and_mounted_save_atomic_round_trip_and_advisory_lock() {
+        let dir = test_dir("card-save");
+        let path = dir.join("slot-a.card");
+
+        let console = Console::ssbm_rs();
+        let mut card = Card::blank();
+        card.format(&console, 12345);
+        card.save_atomic(&path).unwrap();
+        let loaded = Card::from_image(std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded, card);
+
+        // Mutate through Mounted and save atomically over the existing file.
+        let mut clock = Clock::at(99);
+        let (mut m, r) = card.mount(&console, &mut clock);
+        assert_eq!(r, 0);
+        let fno = m.create(b"SaveSlot", SECTOR as u32).unwrap();
+        let payload = vec![0x5Au8; SECTOR];
+        m.write(fno, 0, &payload).unwrap();
+        m.save_atomic(&path).unwrap();
+        drop(m);
+
+        let mut reloaded = Card::from_image(std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reloaded, card);
+        let mut c2 = Clock::at(0);
+        let (m2, r2) = reloaded.mount(&console, &mut c2);
+        assert_eq!(r2, 0);
+        assert_eq!(
+            m2.file_data(m2.open(b"SaveSlot").unwrap()).unwrap(),
+            payload
+        );
+        drop(m2);
+        assert!(tmp_entries(&dir).is_empty());
+
+        // Holding CardLock blocks another CardLock and save_atomic while keeping the file intact.
+        let before = std::fs::read(&path).unwrap();
+        let guard = CardLock::try_acquire(&path).unwrap();
+        assert_eq!(
+            CardLock::try_acquire(&path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut other = Card::blank();
+        other.format(&console, 999);
+        assert_eq!(
+            other.save_atomic(&path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(guard);
+
+        // Once released, save_atomic succeeds.
+        other.save_atomic(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), other.image());
+        assert!(tmp_entries(&dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_card_saves_never_corrupt_image() {
+        let dir = test_dir("card-race");
+        let path = dir.join("shared.card");
+        let console = Console::ssbm_rs();
+        let mut card_a = Card::blank();
+        card_a.format(&console, 111);
+        let mut card_b = Card::blank();
+        card_b.format(&console, 222);
+
+        std::thread::scope(|s| {
+            let pa = path.clone();
+            let pb = path.clone();
+            let ca = card_a.clone();
+            let cb = card_b.clone();
+            let t1 = s.spawn(move || {
+                for _ in 0..8 {
+                    ca.save_atomic(&pa).unwrap();
+                }
+            });
+            let t2 = s.spawn(move || {
+                for _ in 0..8 {
+                    cb.save_atomic(&pb).unwrap();
+                }
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+
+        let final_bytes = std::fs::read(&path).unwrap();
+        assert!(final_bytes == card_a.image() || final_bytes == card_b.image());
+        assert!(tmp_entries(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

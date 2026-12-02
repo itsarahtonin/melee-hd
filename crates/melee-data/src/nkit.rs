@@ -50,10 +50,13 @@
 //! mastering tool didn't fill (NKit's `DataNullsCount`); NKit's rules for how many of them a gap
 //! starts with are kept exactly.
 
+use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nod::common::{Compression, Format};
 use nod::read::{DiscOptions, DiscReader, DiscStream};
@@ -715,6 +718,27 @@ impl Restored {
         mut progress: impl FnMut(Step) -> ControlFlow<()>,
         between: impl FnOnce(&Path),
     ) -> Result<(), NKitError> {
+        static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+        struct PartGuard {
+            path: PathBuf,
+            active: bool,
+        }
+        impl Drop for PartGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+
+        let file_name = out
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+        let dir = match out.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+
         let recorded = self.header().crc32;
         let disc = self.into_disc()?;
         let options = FormatOptions {
@@ -723,12 +747,29 @@ impl Restored {
             block_size: Format::Rvz.default_block_size(),
         };
         let writer = DiscWriter::new(disc, &options)?;
-        let part = out.with_extension(match out.extension() {
-            Some(e) => format!("{}.part", e.to_string_lossy()),
-            None => "part".to_owned(),
-        });
-        let result = (|| {
-            let mut file = std::fs::File::create(&part)?;
+        let pid = std::process::id();
+        let (part, file) = loop {
+            let seq = NEXT_PART.fetch_add(1, Ordering::Relaxed);
+            let mut name = OsString::from(".");
+            name.push(file_name);
+            name.push(format!(".{pid}.{seq}.part"));
+            let candidate = dir.join(name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let mut guard = PartGuard {
+            path: part,
+            active: true,
+        };
+        {
+            let mut file = file;
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
             let mut cancelled = false;
             let of = writer.progress_bound();
@@ -768,16 +809,16 @@ impl Restored {
                 file.write_all(&done.header)?;
             }
             file.sync_all()?;
-            drop(file);
-            between(&part);
-            verify_file_with(&part, recorded, &mut progress)?;
-            std::fs::rename(&part, out)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&part);
         }
-        result
+        between(&guard.path);
+        verify_file_with(&guard.path, recorded, &mut progress)?;
+        std::fs::rename(&guard.path, out)?;
+        guard.active = false;
+        #[cfg(unix)]
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
     }
 }
 
@@ -1172,5 +1213,49 @@ mod tests {
         let (_, mut bad) = pair();
         bad[0x428..0x42C].copy_from_slice(&0xF000_0000u32.to_be_bytes());
         assert!(matches!(restored(bad), Err(NKitError::Damaged(_))));
+    }
+
+    #[test]
+    fn write_rvz_replaces_existing_and_preserves_target_on_failure() {
+        let (retail, nkit) = pair();
+        let dir =
+            std::env::temp_dir().join(format!("melee-data-rvz-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("disc.rvz");
+
+        // Pre-existing file stays intact when restore is cancelled or fails verification.
+        std::fs::write(&out, b"previous valid rvz").unwrap();
+        let cancelled = restored(nkit.clone())
+            .unwrap()
+            .write_rvz(&out, |_| ControlFlow::Break(()));
+        assert!(matches!(cancelled, Err(NKitError::Cancelled)));
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous valid rvz");
+        let parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(parts.is_empty(), "leftover part files: {parts:?}");
+
+        // A valid restore atomically replaces the existing file.
+        restored(nkit)
+            .unwrap()
+            .write_rvz(&out, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let mut got = Vec::new();
+        DiscReader::new(&out, &DiscOptions::default())
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, retail);
+        let parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(parts.is_empty(), "leftover part files: {parts:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

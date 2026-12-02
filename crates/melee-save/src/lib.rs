@@ -27,6 +27,6 @@ pub mod state;
 pub mod tasks;
 pub mod unlock;
 
-pub use card::{Card, CardError, Clock, Console};
+pub use card::{Card, CardError, CardLock, Clock, Console};
 pub use gci::Gci;
 pub use melee::{Header, Load, SaveData, Verdict};
