@@ -16,7 +16,7 @@
 
 use std::fmt::Write as _;
 
-use crate::bits;
+use crate::{bits, ind_coord, ind_map, ind_stages, tev_order, tev_stages};
 
 /// Shared fragment-only header from `gx.wgsl`: `State`, bind group declarations, `Varyings`,
 /// `Out`, `efb_depth`, `bp`, `opaque` and `bits`. Vertex-only items (`vdata`, `vertex_color`,
@@ -549,9 +549,9 @@ pub(crate) fn has_min_linear(bp: &[u32; 256], mode: u32) -> bool {
     if ntex == 0 {
         return false;
     }
-    let nstages = (bits(genmode, 10, 4) + 1) as usize;
+    let nstages = tev_stages(bp);
     for n in 0..nstages {
-        let order = bp[0x28 + (n >> 1)] >> ((n & 1) * 12);
+        let order = tev_order(bp, n);
         if bits(order, 6, 1) != 0 {
             let map = bits(order, 0, 3);
             if bits(bp[tex_reg(0x80, map)], 7, 1) != 0 {
@@ -586,9 +586,8 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
 
     let genmode = bp[0x00];
     let ntex = bits(genmode, 0, 4);
-    let nstages = (bits(genmode, 10, 4) + 1) as usize;
-    let nind = bits(genmode, 16, 3).min(4) as usize;
-    let iref = bp[0x27];
+    let nstages = tev_stages(bp);
+    let nind = ind_stages(bp);
 
     // Stage metadata & liveness.
     let mut enabled = [false; 16];
@@ -600,7 +599,7 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
     let mut st_cenv = [0u32; 16];
     let mut st_aenv = [0u32; 16];
     for n in 0..nstages {
-        let order = bp[0x28 + (n >> 1)] >> ((n & 1) * 12);
+        let order = tev_order(bp, n);
         st_map[n] = bits(order, 0, 3);
         st_coord_raw[n] = bits(order, 3, 3);
         st_coord[n] = if st_coord_raw[n] >= ntex {
@@ -635,7 +634,7 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
         }
     }
     for i in 0..nind {
-        let m = bits(iref, 6 * i as u32, 3) as usize;
+        let m = ind_map(bp, i);
         map_used[m] = true;
     }
 
@@ -653,8 +652,8 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
     let mut need_fuv = [false; 8];
     let mut need_deriv = [false; 8];
     for i in 0..nind {
-        let m = bits(iref, 6 * i as u32, 3) as usize;
-        let coord_raw = bits(iref, 6 * i as u32 + 3, 3);
+        let m = ind_map(bp, i);
+        let coord_raw = ind_coord(bp, i);
         let coord = if coord_raw >= ntex { 0 } else { coord_raw };
         need_fuv[coord as usize] = true;
         if map_cfgs[m].unwrap().needs_deriv(false) {
@@ -784,8 +783,8 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
 
     // Indirect lookups.
     for i in 0..nind {
-        let m = bits(iref, 6 * i as u32, 3);
-        let coord_raw = bits(iref, 6 * i as u32 + 3, 3);
+        let m = ind_map(bp, i);
+        let coord_raw = ind_coord(bp, i);
         let coord = if coord_raw >= ntex { 0 } else { coord_raw };
         let scale = bp[0x25 + (i >> 1)];
         let odd = (i as u32 & 1) * 8;
@@ -801,7 +800,7 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
         } else {
             format!("(fuv{coord}.y >> {tsc}u)")
         };
-        let cfg = map_cfgs[m as usize].unwrap();
+        let cfg = map_cfgs[m].unwrap();
         let dx = format!("dx{coord_raw}");
         let dy = format!("dy{coord_raw}");
         if cfg.needs_lod() && cfg.has_mips() && cfg.dynamic_linear() {

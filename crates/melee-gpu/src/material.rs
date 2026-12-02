@@ -30,9 +30,9 @@ use rustc_hash::FxHashMap;
 use melee_gx::texture::{self, SETIMAGE0, SETIMAGE3, SETMODE0, SETMODE1, SETTLUT};
 use melee_gx::{Memory, State, xform};
 
+use crate::pipeline::{DrawPlan, pack_levels, tev_color_reg};
 use crate::{
-    Command, Geometry, MODE_DEPTH_ONLY, MODE_DRAW, PipelineKey, Renderer, Uniforms, Vertices,
-    alpha_passes, bits, sampled_image, tev, texture_maps,
+    Command, Geometry, PipelineKey, Renderer, Uniforms, Vertices, sampled_image, tev, texture_maps,
 };
 
 /// The BP registers a draw's pixels read: every register gx.wgsl's fragment shader reads (its
@@ -144,13 +144,6 @@ fn vertices_bit(v: Vertices) -> u16 {
     1 << (u16::from(v.mesh) | u16::from(v.cull) << 1 | u16::from(v.front_cw) << 3)
 }
 
-/// Unsupported-feature notes tracked per material record by bit index.
-const NOTES: [&str; 3] = [
-    "indirect texturing",
-    "logic op",
-    "EFB format other than RGB8 and RGBA6",
-];
-
 /// A material made once: everything a draw of it sends but its geometry, data and textures.
 pub(crate) struct Record {
     key: Key,
@@ -159,7 +152,7 @@ pub(crate) struct Record {
     two_passes: bool,
     /// The texture maps its stages sample, a bit each.
     maps: u8,
-    /// Bitmask into [`NOTES`] of what it uses that the renderer doesn't draw (or draws
+    /// Bitmask into [`DrawPlan::NOTES`] of what it uses that the renderer doesn't draw (or draws
     /// approximately).
     notes: u8,
     /// Its uniforms, but the draw's data, the textures' levels and the mode.
@@ -309,10 +302,8 @@ impl Renderer {
             (r.maps, r.notes, if r.two_passes { 2 } else { 1 }, r.uid)
         };
         if notes != 0 {
-            for (bit, &note) in NOTES.iter().enumerate() {
-                if notes & (1 << bit) != 0 {
-                    self.note(note);
-                }
+            for note in DrawPlan::unsupported_notes(notes) {
+                self.note(note);
             }
         }
         let (ids, levels) = self.material_textures(state, maps, mem);
@@ -374,54 +365,16 @@ impl Renderer {
         }
         self.materials.stats.made += 1;
         let made = std::time::Instant::now();
-        let mut base = Self::pipeline_key(state);
-        base.early_z = self.early_z() && Self::depth_follows_raster(state);
-        let mut notes = 0u8;
-        if bits(state.bp[0x00], 16, 3) != 0 {
-            notes |= 1 << 0;
-        }
-        let blend = state.bp[0x41];
-        if bits(blend, 0, 1) == 0 && bits(blend, 1, 1) != 0 && bits(blend, 12, 4) != 3 {
-            notes |= 1 << 1;
-        }
-        if bits(state.bp[0x43], 0, 3) > 1 {
-            notes |= 1 << 2;
-        }
-        // As `push_draw`: a z test before texturing still updates depth where the alpha test
-        // then fails: a depth pass, then color where depth now matches.
-        let early = bits(state.bp[0x43], 6, 1) != 0;
-        let alpha = state.bp[0xF3];
-        let alpha_can_fail = !(0..=255).all(|a| alpha_passes(alpha, a));
-        let two_passes = early && base.depth_write && alpha_can_fail;
-        let pass = |key: PipelineKey, mode: u32| Pass {
-            key,
-            mode,
+        let allow_early_z = self.early_z();
+        let plan = DrawPlan::of(state, allow_early_z, false, |at| self.alpha_can_fail(at));
+        let passes = plan.passes.map(|p| Pass {
+            key: p.key,
+            mode: p.mode,
             tev: tev::UBER,
             asked: 0,
-        };
-        let passes = if two_passes {
-            [
-                pass(
-                    PipelineKey {
-                        blend: None,
-                        write_color: false,
-                        write_alpha: false,
-                        ..base
-                    },
-                    MODE_DEPTH_ONLY,
-                ),
-                pass(
-                    PipelineKey {
-                        depth_compare: Some(2),
-                        depth_write: false,
-                        ..base
-                    },
-                    MODE_DRAW,
-                ),
-            ]
-        } else {
-            [pass(base, MODE_DRAW); 2]
-        };
+        });
+        let two_passes = plan.two_passes;
+        let notes = plan.notes;
         let on = self.tev.mode.specializes();
         let uid = |mode| on.then(|| tev::Uid::of(&state.bp, mode));
         let uid = [uid(passes[0].mode), uid(passes[1].mode)];
@@ -481,29 +434,17 @@ impl Renderer {
                 .as_ref()
                 .expect("a record");
             let mut u = *r.uniforms;
-            let color = |ra: u32, bg: u32| {
-                [
-                    crate::sext(ra & 0x7FF, 11),
-                    crate::sext(bg >> 12 & 0x7FF, 11),
-                    crate::sext(bg & 0x7FF, 11),
-                    crate::sext(ra >> 12 & 0x7FF, 11),
-                ]
-            };
             let w = &data.0;
             for i in 0..4 {
-                u.colors[i] = color(w[i], w[4 + i]);
-                u.konsts[i] = color(w[8 + i], w[12 + i]);
+                u.colors[i] = tev_color_reg(w[i], w[4 + i]);
+                u.konsts[i] = tev_color_reg(w[8 + i], w[12 + i]);
             }
             u.fog[2] = f32::from_bits(w[16]);
             u.bp[SETIMAGE0..SETIMAGE0 + 4].copy_from_slice(&w[17..21]);
             u.bp[SETIMAGE0 + 0x20..SETIMAGE0 + 0x24].copy_from_slice(&w[21..25]);
-            u.levels = [
-                [levels[0], levels[1], levels[2], levels[3]],
-                [levels[4], levels[5], levels[6], levels[7]],
-            ];
-            // The shader's pixel coordinates are in scaled pixels (as `push_uniforms` sets them).
-            u.mode = [r.passes[k].mode, 0, 0, self.scale | (self.width << 4)];
-            u.filtering[0] = aniso;
+            u.levels = pack_levels(levels);
+            u.mode = [r.passes[k].mode, 0, 0, 0];
+            u.set_render_params(self.scale, self.width, aniso);
             // New in the flush: `made` holds what any of its uniforms are made of.
             let at = self.uniforms.len();
             self.uniforms.extend_from_slice(bytemuck::bytes_of(&u));

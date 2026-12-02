@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 
-use crate::{PipelineKey, bits};
+use crate::{PipelineKey, bits, ind_map, ind_stages, tev_order, tev_stages};
 
 /// The registers whose configuration bits a uid holds.
 const RANGES: [(usize, usize); 11] = [
@@ -73,15 +73,15 @@ fn masks(bp: &[u32; 256]) -> [u32; 256] {
     // Texture coordinates, stages, indirect stages.
     m[0x00] = 0x0007_3C0F;
     let ntex = bits(genmode, 0, 4);
-    let nstages = bits(genmode, 10, 4) as usize + 1;
-    let nind = bits(genmode, 16, 3).min(4) as usize;
+    let nstages = tev_stages(bp);
+    let nind = ind_stages(bp);
     let mut maps = 0u32;
     let mut swaps = 0u32;
     for n in 0..nstages {
         let shift = (n & 1) * 12;
         let tref = 0x28 + (n >> 1);
         m[tref] |= 0x3FF << shift;
-        let order = bp[tref] >> shift;
+        let order = tev_order(bp, n);
         let aenv = bp[0xC1 + 2 * n];
         m[0x10 + n] = 0x1F_FFFF;
         m[0xC0 + 2 * n] = 0xFF_FFFF;
@@ -100,7 +100,7 @@ fn masks(bp: &[u32; 256]) -> [u32; 256] {
     for i in 0..nind {
         m[0x27] |= 0x3F << (6 * i);
         m[0x25 + (i >> 1)] |= 0xFF << ((i & 1) * 8);
-        maps |= 1 << bits(bp[0x27], 6 * i as u32, 3);
+        maps |= 1 << ind_map(bp, i);
     }
     for t in 0..4 {
         if swaps & 1 << t != 0 {
