@@ -102,10 +102,7 @@ impl Source for Device<'_> {
                 });
                 Frame::new(f.random_seed, chars)
             }
-            None if r.game_ended || r.frames.keys().next_back() < Some(&index) => {
-                Frame::terminate()
-            }
-            None => panic!("the replay has no complete frame {index}: one still being recorded"),
+            None => Frame::terminate(),
         }
     }
 
@@ -162,5 +159,25 @@ mod tests {
         ]);
         let expected = list(&[(0x0400_1000, 1), (0x0400_2000, 2), (0xFF00_0000, 0)]);
         assert_eq!(playback_codes(&source), expected);
+    }
+
+    #[test]
+    fn incomplete_or_missing_frame_terminates_cleanly() {
+        let mut replay = Replay {
+            game_ended: false,
+            ..Default::default()
+        };
+        // Frame 0 exists but is incomplete (`complete: false`), and frame 10 is later.
+        replay.frames.insert(0, crate::replay::Frame::default());
+        replay.frames.insert(
+            10,
+            crate::replay::Frame {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        let mut dev = Device(&replay);
+        assert_eq!(dev.frame(0), Frame::terminate());
+        assert_eq!(dev.frame(5), Frame::terminate());
     }
 }

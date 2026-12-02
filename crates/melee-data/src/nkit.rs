@@ -216,9 +216,13 @@ fn files(fst: &[u8]) -> Result<Vec<File>, NKitError> {
     if count == 0 || count.checked_mul(12).is_none_or(|n| n > fst.len()) {
         return Err(DAMAGED);
     }
-    // A directory's entry holds the index past its last child.
-    fn walk(fst: &[u8], dir: usize, end: usize, out: &mut Vec<File>) -> Result<(), NKitError> {
-        let mut subdirs = Vec::new();
+    // A directory's entry holds the index past its last child. Walk iteratively so deeply nested
+    // malformed FSTs cannot overflow the call stack.
+    let mut out = Vec::new();
+    let mut stack = vec![(0usize, count)];
+    let mut subdirs = Vec::new();
+    while let Some((dir, end)) = stack.pop() {
+        subdirs.clear();
         let mut i = dir + 1;
         while i < end {
             let e = i * 12;
@@ -242,13 +246,10 @@ fn files(fst: &[u8]) -> Result<Vec<File>, NKitError> {
                 i += 1;
             }
         }
-        for (d, end) in subdirs {
-            walk(fst, d, end, out)?;
+        for sub in subdirs.drain(..).rev() {
+            stack.push(sub);
         }
-        Ok(())
     }
-    let mut out = Vec::new();
-    walk(fst, 0, count, &mut out)?;
     if out.is_empty() {
         return Err(DAMAGED);
     }
@@ -264,7 +265,10 @@ struct Image<'a> {
 
 impl Image<'_> {
     fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<(), NKitError> {
-        if at + buf.len() as u64 > self.len {
+        if at
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.len)
+        {
             return Err(NKitError::Truncated);
         }
         self.disc.seek(SeekFrom::Start(at))?;
@@ -410,11 +414,19 @@ impl Layout {
         let dol = u64::from(be32(&boot, 0x420));
         let fst_at = be32(&boot, 0x424) as usize;
         let fst_size = align4(u64::from(be32(&boot, 0x428))) as usize;
-        if fst_at < BOOT || dol >= fst_at as u64 || fst_size == 0 {
+        let head_len = fst_at
+            .checked_add(fst_size)
+            .ok_or(NKitError::Damaged("disc header"))?;
+        if fst_at < BOOT
+            || dol >= fst_at as u64
+            || fst_size == 0
+            || head_len as u64 > len
+            || head_len > 64 * 1024 * 1024
+        {
             // Melee's executable is before its file system table, as NKit leaves it.
             return Err(NKitError::Damaged("disc header"));
         }
-        let mut head = vec![0u8; fst_at + fst_size];
+        let mut head = vec![0u8; head_len];
         image.read(0, &mut head)?;
         head[FIELDS].fill(0);
         let files = files(&head[fst_at..])?;
@@ -1135,5 +1147,30 @@ mod tests {
         t.extend_from_slice(b"x\0d\0y\0z\0");
         let order: Vec<usize> = files(&t).unwrap().iter().map(|f| f.entry / 12).collect();
         assert_eq!(order, [3, 4, 1]);
+    }
+
+    #[test]
+    fn deeply_nested_fst_and_huge_head_do_not_crash_or_oom() {
+        // 50,000 nested directories ending in one file: iterative walk handles it without stack
+        // overflow.
+        let depth = 50_000usize;
+        let count = depth + 1;
+        let mut fst = Vec::with_capacity(count * 12);
+        for i in 0..depth {
+            fst.push(1);
+            fst.extend_from_slice(&[0; 7]);
+            fst.extend_from_slice(&(count as u32).to_be_bytes());
+            let _ = i;
+        }
+        // Leaf file at index `depth`.
+        fst.extend_from_slice(&[0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 8]);
+        let found = files(&fst).expect("deeply nested FST walks iteratively");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].entry, depth * 12);
+
+        // Crafted boot header claiming a 4 GiB FST is rejected before allocating `head`.
+        let (_, mut bad) = pair();
+        bad[0x428..0x42C].copy_from_slice(&0xF000_0000u32.to_be_bytes());
+        assert!(matches!(restored(bad), Err(NKitError::Damaged(_))));
     }
 }

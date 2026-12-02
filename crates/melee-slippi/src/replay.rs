@@ -177,10 +177,16 @@ pub fn parse_events(raw: &[u8]) -> Result<Vec<Event>, ReplayError> {
         };
         at += 1 + size;
         if command == event::SPLIT_MESSAGE {
+            if payload.len() < SPLIT_MESSAGE_DATA_LEN + 4 {
+                return Err(ReplayError::Truncated);
+            }
             let block = usize::from(u16::from_be_bytes([
                 payload[SPLIT_MESSAGE_DATA_LEN],
                 payload[SPLIT_MESSAGE_DATA_LEN + 1],
             ]));
+            if block > SPLIT_MESSAGE_DATA_LEN {
+                return Err(ReplayError::Truncated);
+            }
             split.extend_from_slice(&payload[..block]);
             if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
                 events.push(Event {
@@ -338,5 +344,43 @@ mod tests {
         let last = *r.frames.keys().next_back().unwrap();
         assert!(last > 5000 && last < *done.frames.keys().next_back().unwrap());
         assert!(r.frames.range(..last).all(|(i, f)| done.frames[i] == *f));
+    }
+
+    #[test]
+    fn malformed_split_message_returns_error_instead_of_panicking() {
+        // SPLIT_MESSAGE declared with payload size smaller than 516 bytes.
+        let short_split = [
+            event::PAYLOAD_SIZES,
+            4,
+            event::SPLIT_MESSAGE,
+            0,
+            4,
+            event::SPLIT_MESSAGE,
+            1,
+            2,
+            3,
+            4,
+        ];
+        assert!(matches!(
+            parse_events(&short_split),
+            Err(ReplayError::Truncated)
+        ));
+
+        // SPLIT_MESSAGE with valid 516-byte payload but block length > 512.
+        let mut bad_block = vec![
+            event::PAYLOAD_SIZES,
+            4,
+            event::SPLIT_MESSAGE,
+            (516u16 >> 8) as u8,
+            (516u16 & 0xFF) as u8,
+            event::SPLIT_MESSAGE,
+        ];
+        let mut payload = vec![0u8; 516];
+        payload[512..514].copy_from_slice(&600u16.to_be_bytes());
+        bad_block.extend_from_slice(&payload);
+        assert!(matches!(
+            parse_events(&bad_block),
+            Err(ReplayError::Truncated)
+        ));
     }
 }

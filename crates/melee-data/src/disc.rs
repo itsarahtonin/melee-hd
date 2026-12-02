@@ -82,7 +82,7 @@ impl Disc {
             .find(path)
             .filter(|(_, node)| node.is_file())
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))?;
-        let mut data = Vec::with_capacity(node.length() as usize);
+        let mut data = Vec::with_capacity((node.length() as usize).min(64 * 1024 * 1024));
         partition.open_file(node)?.read_to_end(&mut data)?;
         Ok(data)
     }
@@ -101,7 +101,8 @@ impl Disc {
             .filter(|(_, node)| node.is_file())
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))?;
         let len = node.length();
-        let n = (len.next_multiple_of(32) - len) as usize;
+        let rem = (len % 32) as usize;
+        let n = if rem == 0 { 0 } else { 32 - rem };
         let end = node.offset(partition.is_wii()) + u64::from(len);
         partition.seek(SeekFrom::Start(end))?;
         let mut out = vec![0; n];

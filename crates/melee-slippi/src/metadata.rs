@@ -48,16 +48,29 @@ pub fn write_unlocks(o: &mut Vec<u8>, u: &Unlocks) {
     o.push(b'}');
 }
 
-/// An object key: its length as a `uint8` and its bytes.
+/// An object key (or string length + bytes): its length in the smallest UBJSON integer type
+/// that fits (`U` for <= 255, `I` for <= 32767, `l` for <= i32::MAX, else `L`) and its bytes.
 pub(crate) fn key(o: &mut Vec<u8>, k: &str) {
-    o.push(b'U');
-    o.push(k.len() as u8);
+    let len = k.len();
+    if let Ok(n) = u8::try_from(len) {
+        o.push(b'U');
+        o.push(n);
+    } else if let Ok(n) = i16::try_from(len) {
+        o.push(b'I');
+        o.extend_from_slice(&n.to_be_bytes());
+    } else if let Ok(n) = i32::try_from(len) {
+        o.push(b'l');
+        o.extend_from_slice(&n.to_be_bytes());
+    } else {
+        o.push(b'L');
+        o.extend_from_slice(&(len as i64).to_be_bytes());
+    }
     o.extend_from_slice(k.as_bytes());
 }
 
 /// The unlocks a `.slp` file's metadata carries, if it has them, whole.
 pub fn unlocks(file: &[u8]) -> Option<Unlocks> {
-    let mut r = Ubjson { data: file, at: 0 };
+    let mut r = Ubjson::new(file);
     let Value::Object(top) = r.value()? else {
         return None;
     };
@@ -91,7 +104,7 @@ pub fn unlocks(file: &[u8]) -> Option<Unlocks> {
 /// What played the match, as the metadata's `playedOn` says (`dolphin` for Slippi Dolphin,
 /// `nintendont` for a console's Slippi, `ssbm-rs`, `melee-hd`), if it says.
 pub fn played_on(file: &[u8]) -> Option<String> {
-    let mut r = Ubjson { data: file, at: 0 };
+    let mut r = Ubjson::new(file);
     let Value::Object(top) = r.value()? else {
         return None;
     };
@@ -118,15 +131,27 @@ enum Value {
     Other,
 }
 
+const MAX_UBJSON_DEPTH: usize = 64;
+
 struct Ubjson<'a> {
     data: &'a [u8],
     at: usize,
+    depth: usize,
 }
 
-impl Ubjson<'_> {
+impl<'a> Ubjson<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Ubjson {
+            data,
+            at: 0,
+            depth: 0,
+        }
+    }
+
     fn take(&mut self, n: usize) -> Option<&[u8]> {
-        let b = self.data.get(self.at..self.at + n)?;
-        self.at += n;
+        let end = self.at.checked_add(n)?;
+        let b = self.data.get(self.at..end)?;
+        self.at = end;
         Some(b)
     }
 
@@ -182,6 +207,10 @@ impl Ubjson<'_> {
             }
             b'S' | b'H' => Value::Str(self.string()?),
             b'{' => {
+                if self.depth >= MAX_UBJSON_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
                 let mut o = Vec::new();
                 loop {
                     if self.data.get(self.at) == Some(&b'}') {
@@ -192,9 +221,14 @@ impl Ubjson<'_> {
                     let v = self.value()?;
                     o.push((k, v));
                 }
+                self.depth -= 1;
                 Value::Object(o)
             }
             b'[' => {
+                if self.depth >= MAX_UBJSON_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
                 // A typed array (`$` type `#` count), or values up to `]`.
                 if self.data.get(self.at) == Some(&b'$') {
                     self.at += 1;
@@ -204,6 +238,11 @@ impl Ubjson<'_> {
                     }
                     let n = self.len()?;
                     let size = match t {
+                        // Zero-byte element types carry no payload regardless of count.
+                        b'Z' | b'T' | b'F' | b'N' => {
+                            self.depth -= 1;
+                            return Some(Value::Other);
+                        }
                         b'U' | b'i' | b'C' => 1,
                         b'I' => 2,
                         b'l' | b'd' => 4,
@@ -213,6 +252,9 @@ impl Ubjson<'_> {
                     if size > 0 {
                         self.take(n.checked_mul(size)?)?;
                     } else {
+                        if n > self.data.len() - self.at {
+                            return None;
+                        }
                         for _ in 0..n {
                             self.value_of(t)?;
                         }
@@ -223,6 +265,7 @@ impl Ubjson<'_> {
                     }
                     self.at += 1;
                 }
+                self.depth -= 1;
                 Value::Other
             }
             _ => return None,
@@ -255,5 +298,44 @@ mod tests {
         let u = unlocks(&o).expect("the old unlocks");
         assert_eq!(u.codes, code::ALL_CHARACTERS | code::ALL_STAGES);
         assert_eq!((u.characters, u.trophy_11a), (1, 1));
+    }
+
+    #[test]
+    fn long_strings_zero_byte_arrays_and_deep_nesting() {
+        // String > 255 bytes round-trips via `key` + `Ubjson::string` (no u8 truncation).
+        let long = "x".repeat(400);
+        let mut o = vec![b'{'];
+        key(&mut o, "metadata");
+        o.push(b'{');
+        key(&mut o, "playedOn");
+        o.push(b'S');
+        key(&mut o, &long);
+        o.extend_from_slice(b"}}");
+        assert_eq!(played_on(&o).as_deref(), Some(long.as_str()));
+
+        // Zero-byte typed arrays with huge count finish in O(1) instead of infinite-looping.
+        for ty in *b"ZTFN" {
+            let mut crafted = vec![b'{'];
+            key(&mut crafted, "skip");
+            crafted.extend_from_slice(&[b'[', b'$', ty, b'#', b'L']);
+            crafted.extend_from_slice(&i64::MAX.to_be_bytes());
+            key(&mut crafted, "metadata");
+            crafted.push(b'{');
+            key(&mut crafted, "playedOn");
+            crafted.push(b'S');
+            key(&mut crafted, "ok");
+            crafted.extend_from_slice(b"}}");
+            assert_eq!(played_on(&crafted).as_deref(), Some("ok"));
+        }
+
+        // Deeply nested containers are rejected before overflowing the stack.
+        let mut deep = vec![b'['; 1024];
+        deep.extend(std::iter::repeat_n(b']', 1024));
+        assert_eq!(played_on(&deep), None);
+
+        // Huge string length doesn't overflow `self.at + n`.
+        let mut overflow = vec![b'{', b'U', 1, b'a', b'S', b'L'];
+        overflow.extend_from_slice(&i64::MAX.to_be_bytes());
+        assert_eq!(played_on(&overflow), None);
     }
 }

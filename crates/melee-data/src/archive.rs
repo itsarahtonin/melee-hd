@@ -243,15 +243,27 @@ impl Archive {
             be32(file, 0xC)?,
             be32(file, 0x10)?,
         );
-        let data_end = HEADER + data_size as usize;
+        let data_end = HEADER
+            .checked_add(data_size as usize)
+            .ok_or(ArchiveError::Truncated)?;
         let data = file.get(HEADER..data_end).ok_or(ArchiveError::Truncated)?;
         let mut at = data_end;
+        let reloc_bytes = (nb_reloc as usize)
+            .checked_mul(4)
+            .ok_or(ArchiveError::Truncated)?;
+        if reloc_bytes > file.len() - at {
+            return Err(ArchiveError::Truncated);
+        }
         let mut relocs = Vec::with_capacity(nb_reloc as usize);
         for _ in 0..nb_reloc {
             relocs.push(be32(file, at)?);
             at += 4;
         }
         let mut table = |n: u32| -> Result<Vec<(u32, u32)>, ArchiveError> {
+            let bytes = (n as usize).checked_mul(8).ok_or(ArchiveError::Truncated)?;
+            if bytes > file.len() - at {
+                return Err(ArchiveError::Truncated);
+            }
             let mut v = Vec::with_capacity(n as usize);
             for _ in 0..n {
                 v.push((be32(file, at)?, be32(file, at + 4)?));
@@ -387,8 +399,14 @@ impl Archive {
             return Vec::new();
         };
         let mut slots = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut offset = first;
-        while offset != u32::MAX && (offset as usize) < self.data.len() {
+        while offset != u32::MAX
+            && (offset as usize)
+                .checked_add(4)
+                .is_some_and(|end| end <= self.data.len())
+            && seen.insert(offset)
+        {
             slots.push(offset);
             offset = self.u32(offset);
         }
@@ -451,5 +469,43 @@ mod tests {
                 "{offset}"
             );
         }
+    }
+
+    #[test]
+    fn malformed_header_counts_are_rejected_without_oom() {
+        let mut header = [0u8; HEADER];
+        header[0..4].copy_from_slice(&(HEADER as u32).to_be_bytes());
+        // Huge nb_reloc claiming 4 GiB of relocs in a 32-byte file.
+        header[8..12].copy_from_slice(&0x3FFF_FFFFu32.to_be_bytes());
+        assert!(matches!(
+            Archive::parse(&header),
+            Err(ArchiveError::Truncated)
+        ));
+
+        // Huge nb_public.
+        header[8..12].fill(0);
+        header[0xC..0x10].copy_from_slice(&0x1FFF_FFFFu32.to_be_bytes());
+        assert!(matches!(
+            Archive::parse(&header),
+            Err(ArchiveError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn extern_slots_stops_on_tail_bounds_and_cycles() {
+        // 6-byte data block: offset 0 -> 4 (4 + 4 > 6, must stop without panicking).
+        let mut data = vec![0u8; 6];
+        data[0..4].copy_from_slice(&4u32.to_be_bytes());
+        let mut a = Archive::raw(&data);
+        a.externs = Box::new([("tail".into(), 0), ("cycle".into(), 0)]);
+        assert_eq!(a.extern_slots("tail"), vec![0]);
+
+        // Self-cycle at offset 0 -> 0 must terminate in one step.
+        let mut cyc = vec![0u8; 8];
+        cyc[0..4].copy_from_slice(&4u32.to_be_bytes());
+        cyc[4..8].copy_from_slice(&0u32.to_be_bytes());
+        let mut b = Archive::raw(&cyc);
+        b.externs = Box::new([("cycle".into(), 0)]);
+        assert_eq!(b.extern_slots("cycle"), vec![0, 4]);
     }
 }

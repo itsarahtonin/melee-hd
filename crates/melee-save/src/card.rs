@@ -800,8 +800,11 @@ impl Mounted<'_> {
         self.work[at..at + DIR_ENTRY].copy_from_slice(&ent.0);
     }
 
-    /// The current directory's entry `file`. None while the card is broken.
+    /// The current directory's entry `file`. None while the card is broken or `file >= MAX_FILES`.
     pub fn entry(&self, file: usize) -> Option<DirEntry> {
+        if file >= MAX_FILES {
+            return None;
+        }
         Some(self.entry_in(self.cur_dir?, file))
     }
 
@@ -962,7 +965,8 @@ impl Mounted<'_> {
         let (d, f) = self.ready()?;
         let ent = self.entry_in(d, file_no as usize);
         let size = u32::from(ent.length()) * SECTOR as u32;
-        if size <= offset || size < offset + length {
+        let end = offset.checked_add(length).ok_or(CardError::Limit)?;
+        if size <= offset || size < end {
             return Err(CardError::Limit);
         }
         let mut block = ent.start_block();
@@ -978,19 +982,27 @@ impl Mounted<'_> {
         Ok(block)
     }
 
-    /// `CARDRead` of whole sectors from an open file.
+    /// `CARDRead` from an open file starting at `offset` (honoring intra-sector offsets).
     pub fn read(&self, file_no: i32, offset: u32, buf: &mut [u8]) -> Result<(), CardError> {
         self.fast_open(file_no)?;
         let (_, f) = self.ready()?;
-        let mut block = self.seek(file_no, offset, buf.len() as u32)?;
-        for (i, chunk) in buf.chunks_mut(SECTOR).enumerate() {
-            if i > 0 {
+        let len = u32::try_from(buf.len()).map_err(|_| CardError::Limit)?;
+        let mut block = self.seek(file_no, offset, len)?;
+        let mut in_sector = (offset as usize) % SECTOR;
+        let mut done = 0;
+        while done < buf.len() {
+            if done > 0 {
                 block = self.fat(f, block);
                 if !Self::valid_block(block) {
                     return Err(CardError::Broken);
                 }
             }
-            chunk.copy_from_slice(&self.card.sector(usize::from(block))[..chunk.len()]);
+            let take = (SECTOR - in_sector).min(buf.len() - done);
+            buf[done..done + take].copy_from_slice(
+                &self.card.sector(usize::from(block))[in_sector..in_sector + take],
+            );
+            done += take;
+            in_sector = 0;
         }
         Ok(())
     }
@@ -1232,7 +1244,7 @@ impl Mounted<'_> {
     /// same game, maker and name already there, no free entry or not enough free blocks.
     pub fn insert(&mut self, ent: &DirEntry, data: &[u8]) -> Result<i32, CardError> {
         let (d, f) = self.ready()?;
-        if data.len() != usize::from(ent.length()) * SECTOR || data.is_empty() {
+        if ent.is_free() || data.len() != usize::from(ent.length()) * SECTOR || data.is_empty() {
             return Err(CardError::FatalError);
         }
         let mut free_no = None;
@@ -1318,5 +1330,45 @@ mod tests {
             &Console::ssbm_rs_slot_b(&Card::blank()).flash_id,
             b"DOLPHINSLOTB"
         );
+    }
+
+    #[test]
+    fn read_applies_intra_sector_offset_and_bounds_checks() {
+        let console = Console::ssbm_rs();
+        let mut card = Card::blank();
+        card.format(&console, 0);
+        let mut clock = Clock::at(0);
+        let (mut m, r) = card.mount(&console, &mut clock);
+        assert_eq!(r, 0);
+        let file_no = m.create(b"TestFile", (SECTOR * 2) as u32).unwrap();
+        let mut payload = vec![0u8; SECTOR * 2];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37) ^ (i >> 8)) as u8;
+        }
+        m.write(file_no, 0, &payload).unwrap();
+
+        // Read starting mid-sector and spanning across the sector boundary.
+        let mut got = vec![0u8; 1024];
+        m.read(file_no, (SECTOR - 512) as u32, &mut got).unwrap();
+        assert_eq!(got, &payload[SECTOR - 512..SECTOR + 512]);
+
+        // Overflowing offset + length returns Limit instead of wrapping.
+        assert_eq!(
+            m.read(file_no, u32::MAX - 4, &mut got[..8]),
+            Err(CardError::Limit)
+        );
+
+        // Out-of-bounds entry index returns None instead of panicking.
+        assert!(m.entry(MAX_FILES).is_none());
+
+        // Inserting a free DirEntry is refused without consuming FAT blocks.
+        let (free_before, _) = m.free_blocks().unwrap();
+        let mut free_ent = DirEntry([0xFF; DIR_ENTRY]);
+        free_ent.0[0x38..0x3A].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(
+            m.insert(&free_ent, &vec![0u8; SECTOR]),
+            Err(CardError::FatalError)
+        );
+        assert_eq!(m.free_blocks().unwrap().0, free_before);
     }
 }

@@ -38,6 +38,10 @@ pub const LEVEL: i32 = 3;
 /// The header's size.
 pub const HEADER: usize = 24;
 
+/// Upper bound on uncompressed reordered events in a `.slpz` file (256 MiB): far beyond any real
+/// match while preventing 4 GiB OOM bombs from crafted headers.
+const MAX_EVENTS_SIZE: usize = 256 * 1024 * 1024;
+
 const EVENT_PAYLOADS: u8 = 0x35;
 const GAME_START: u8 = 0x36;
 /// A `.slp`'s start: `{U\x03raw[$U#l`, the raw element's length following.
@@ -127,7 +131,7 @@ pub fn compress(slp: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::InvalidSlp);
     }
     let raw_len = u32::from_be_bytes(slp[11..15].try_into().expect("four bytes")) as usize;
-    let meta_at = 15 + raw_len;
+    let meta_at = 15usize.checked_add(raw_len).ok_or(Error::InvalidSlp)?;
     let metadata = slp.get(meta_at..).ok_or(Error::InvalidSlp)?;
     if slp[15] != EVENT_PAYLOADS {
         return Err(Error::InvalidSlp);
@@ -137,19 +141,21 @@ pub fn compress(slp: &[u8]) -> Result<Vec<u8>, Error> {
     let sizes_payload = slp.get(15..15 + sizes_len).ok_or(Error::InvalidSlp)?;
     let start_at = 15 + sizes_len;
     let start_len = usize::from(sizes[usize::from(GAME_START)]) + 1;
-    let start_payload = slp
-        .get(start_at..start_at + start_len)
-        .ok_or(Error::InvalidSlp)?;
+    let start_end = start_at.checked_add(start_len).ok_or(Error::InvalidSlp)?;
+    let start_payload = slp.get(start_at..start_end).ok_or(Error::InvalidSlp)?;
     if start_payload[0] != GAME_START {
         return Err(Error::InvalidSlp);
     }
-    let others_at = start_at + start_len;
+    let others_at = start_end;
     if meta_at < others_at {
         return Err(Error::InvalidSlp);
     }
 
-    // The tool's buffer, the `.slp`'s size, which zstd compresses into after the sections.
-    let mut out = Vec::with_capacity(slp.len());
+    let reordered = reorder(&slp[others_at..meta_at], &sizes)?;
+    let bound = zstd::zstd_safe::compress_bound(reordered.len());
+    let mut out = Vec::with_capacity(
+        HEADER + sizes_payload.len() + start_payload.len() + metadata.len() + bound,
+    );
     out.extend_from_slice(&VERSION.to_be_bytes());
     out.extend_from_slice(&[0; 20]);
     let section = |out: &mut Vec<u8>, word: usize, bytes: &[u8]| {
@@ -163,8 +169,8 @@ pub fn compress(slp: &[u8]) -> Result<Vec<u8>, Error> {
     section(&mut out, 4, &[]);
     let events_at = out.len();
 
-    let reordered = reorder(&slp[others_at..meta_at], &sizes)?;
     out[20..24].copy_from_slice(&(reordered.len() as u32).to_be_bytes());
+    out.reserve(bound);
     let mut cursor = std::io::Cursor::new(out);
     cursor.set_position(events_at as u64);
     zstd::bulk::Compressor::new(LEVEL)
@@ -175,20 +181,37 @@ pub fn compress(slp: &[u8]) -> Result<Vec<u8>, Error> {
 
 /// Decompresses a `.slpz` to the `.slp` it was made from.
 pub fn decompress(slpz: &[u8]) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+
     let s = sections(slpz).ok_or(Error::InvalidSlpz)?;
     if slpz.len() < s.events {
         return Err(Error::InvalidSlpz);
     }
+    if s.events_size > MAX_EVENTS_SIZE {
+        return Err(Error::Decompression);
+    }
     let sizes_bytes = &slpz[s.payload_sizes.clone()];
     let (sizes, _) = payload_sizes(sizes_bytes).ok_or(Error::InvalidSlpz)?;
-    let mut slp = Vec::with_capacity(slpz.len() * 32);
+    let decoder =
+        zstd::stream::read::Decoder::new(&slpz[s.events..]).map_err(|_| Error::Decompression)?;
+    let mut reordered = Vec::new();
+    decoder
+        .take(s.events_size as u64 + 1)
+        .read_to_end(&mut reordered)
+        .map_err(|_| Error::Decompression)?;
+    if reordered.len() > s.events_size {
+        return Err(Error::Decompression);
+    }
+    let mut slp = Vec::with_capacity(
+        15 + sizes_bytes.len()
+            + s.game_start.len()
+            + reordered.len().saturating_sub(4)
+            + s.metadata.len(),
+    );
     slp.extend_from_slice(&RAW_HEADER);
     slp.extend_from_slice(&[0; 4]);
     slp.extend_from_slice(sizes_bytes);
     slp.extend_from_slice(&slpz[s.game_start.clone()]);
-    let reordered = zstd::bulk::Decompressor::new()
-        .and_then(|mut z| z.decompress(&slpz[s.events..], s.events_size))
-        .map_err(|_| Error::Decompression)?;
     unorder(&reordered, &sizes, &mut slp)?;
     let raw_len = slp.len() - 15;
     slp.extend_from_slice(&slpz[s.metadata.clone()]);
@@ -259,8 +282,9 @@ fn unorder(b: &[u8], sizes: &[u16; 256], out: &mut Vec<u8>) -> Result<(), Error>
             .try_into()
             .expect("four bytes"),
     ) as usize;
-    let order = b.get(4..4 + total).ok_or(Error::Decompression)?;
-    let columns_bytes = &b[4 + total..];
+    let order_end = 4usize.checked_add(total).ok_or(Error::Decompression)?;
+    let order = b.get(4..order_end).ok_or(Error::Decompression)?;
+    let columns_bytes = &b[order_end..];
     let mut counts = [0u32; 256];
     for &e in order {
         counts[usize::from(e)] += 1;
@@ -451,5 +475,42 @@ mod tests {
             unorder(&[0, 0], &sizes, &mut Vec::new()),
             Err(Error::Decompression)
         );
+    }
+
+    #[test]
+    fn short_replay_round_trips_through_slpz() {
+        // Test short replays across a range of extra-event counts (including 0..32 bytes of
+        // incompressible events) where `out.len()` lands just under `slp.len()` so
+        // `Vec::with_capacity(slp.len())` alone lacks `zstd::compress_bound` spare capacity.
+        for extra in 0..=8u8 {
+            let mut raw = vec![EVENT_PAYLOADS, 7, GAME_START, 0, 4, 0x39, 0, 2];
+            raw.extend_from_slice(&[GAME_START, 3, 14, 0, 0]);
+            for k in 0..extra {
+                raw.extend_from_slice(&[0x39, k.wrapping_mul(73) ^ 0x5A, k.wrapping_mul(137)]);
+            }
+            let mut slp = Vec::new();
+            slp.extend_from_slice(&RAW_HEADER);
+            slp.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+            slp.extend_from_slice(&raw);
+            slp.extend_from_slice(b"U\x08metadata{}}");
+            let compressed = compress(&slp).expect("short replay compresses");
+            assert_eq!(decompress(&compressed).expect("decompresses"), slp);
+        }
+    }
+
+    #[test]
+    fn huge_events_size_is_rejected_without_oom() {
+        let mut crafted = vec![0u8; HEADER + 8];
+        // version = 0, sizes = 24, start = 29, meta = 29, events = 29, events_size = u32::MAX
+        crafted[4..8].copy_from_slice(&24u32.to_be_bytes());
+        crafted[8..12].copy_from_slice(&29u32.to_be_bytes());
+        crafted[12..16].copy_from_slice(&29u32.to_be_bytes());
+        crafted[16..20].copy_from_slice(&29u32.to_be_bytes());
+        crafted[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
+        crafted[24..29].copy_from_slice(&[EVENT_PAYLOADS, 4, GAME_START, 0, 1]);
+        assert_eq!(decompress(&crafted), Err(Error::Decompression));
+        // Even below MAX_EVENTS_SIZE, a garbage payload fails without allocating events_size.
+        crafted[20..24].copy_from_slice(&(200_000_000u32).to_be_bytes());
+        assert_eq!(decompress(&crafted), Err(Error::Decompression));
     }
 }

@@ -262,4 +262,24 @@ mod tests {
         assert_eq!(crate::metadata::unlocks(&file), Some(u));
         assert!(file.ends_with(b"U\x05codesl\x00\x00\x10\x00}}}"));
     }
+
+    #[test]
+    fn long_metadata_strings_round_trip() {
+        let raw = [event::PAYLOAD_SIZES, 4, event::GAME_END, 0, 6];
+        let long_note = "note ".repeat(80);
+        let long_played_on = "p".repeat(300);
+        let meta = Metadata {
+            start_at: UNIX_EPOCH,
+            last_frame: 10,
+            characters: [vec![], vec![], vec![], vec![]],
+            played_on: long_played_on.clone(),
+            unlocks: None,
+            playback_note: Some(long_note),
+        };
+        let file = slp(&raw, &meta);
+        assert_eq!(
+            crate::metadata::played_on(&file).as_deref(),
+            Some(long_played_on.as_str())
+        );
+    }
 }
