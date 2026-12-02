@@ -22,6 +22,101 @@ static SCANNED: AtomicBool = AtomicBool::new(false);
 /// The player's GPU draws with OpenGL (the panel says what that turns off).
 static OPENGL: AtomicBool = AtomicBool::new(false);
 
+/// Process-wide registry of live session recordings and in-progress Slippi replays that the GPU
+/// hang watchdog flushes and saves before terminating the process if the driver wedges.
+#[derive(Default)]
+pub struct EmergencySaver {
+    sessions: Mutex<Vec<crate::session_rec::Flusher>>,
+    replays: Mutex<Vec<crate::recording::ReplaySaver>>,
+}
+
+impl EmergencySaver {
+    /// Registers a live session recording flusher, pruning dropped ones.
+    pub fn register_session(&self, flusher: crate::session_rec::Flusher) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.retain(crate::session_rec::Flusher::alive);
+        sessions.push(flusher);
+    }
+
+    /// Registers an in-progress Slippi replay saver, pruning dropped ones.
+    pub fn register_replay(&self, saver: crate::recording::ReplaySaver) {
+        let mut replays = self.replays.lock().unwrap_or_else(|p| p.into_inner());
+        replays.retain(crate::recording::ReplaySaver::alive);
+        replays.push(saver);
+    }
+
+    /// Flushes every live session recording and saves every in-progress Slippi replay.
+    pub fn save_all(&self) {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for s in sessions {
+            s.flush();
+        }
+        let replays = self
+            .replays
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for r in replays {
+            r.save();
+        }
+    }
+}
+
+static SAVER: LazyLock<Arc<EmergencySaver>> = LazyLock::new(|| Arc::new(EmergencySaver::default()));
+
+/// The player's shared [`EmergencySaver`].
+pub fn saver() -> &'static Arc<EmergencySaver> {
+    &SAVER
+}
+
+/// Starts the GPU hang watchdog for `gpu`, flushing recordings via `saver`, reporting
+/// [`crate::text::Text::GpuLost`], and terminating with status 1 if any watched GPU/driver call
+/// stays wedged past [`melee_gpu::lost::hang_timeout`].
+pub fn start_watchdog(gpu: &Gpu, saver: Arc<EmergencySaver>) -> Option<melee_gpu::lost::Watchdog> {
+    let timeout = melee_gpu::lost::hang_timeout()?;
+    let desc = describe(&gpu.adapter);
+    Some(melee_gpu::lost::Watchdog::start(timeout, move |hang| {
+        eprintln!(
+            "the GPU ({desc}) stopped responding in {} ({:.1} s)",
+            hang.op.name(),
+            hang.waited.as_secs_f64()
+        );
+        saver.save_all();
+        crate::console::fatal_from_watchdog(crate::text::Text::GpuLost.get());
+        terminate_after_hang();
+    }))
+}
+
+/// Exits with code 1 without running C++ / GPU driver `atexit` or `DllMain` teardown handlers,
+/// which can deadlock or crash against a thread wedged inside the graphics driver.
+fn terminate_after_hang() -> ! {
+    crate::console::flush_std();
+    #[cfg(unix)]
+    {
+        // SAFETY: immediate process exit after explicitly flushing all Rust files and stdio.
+        unsafe { libc::_exit(1) };
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: immediate process termination with exit code 1 after flushing files and stdio.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                1,
+            );
+        }
+        std::process::abort();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::process::exit(1);
+    }
+}
+
 /// Whether the player's GPU draws with OpenGL.
 pub fn opengl() -> bool {
     OPENGL.load(Ordering::Relaxed)
@@ -834,7 +929,10 @@ impl Blit {
                 pass.draw(0..3, 0..1);
             }
         }
-        gpu.queue.submit([encoder.finish()]);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            gpu.queue.submit([encoder.finish()]);
+        }
     }
 }
 
@@ -933,7 +1031,10 @@ impl Shown {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        surface.configure(&gpu.device, &config);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
+            surface.configure(&gpu.device, &config);
+        }
         let blit = Blit::new(gpu, format);
         eprintln!(
             "window: {}x{}, {present_mode:?}, {}",
@@ -992,12 +1093,46 @@ impl Shown {
         self.displayed.extend(got);
     }
 
+    /// Reconfigures the swap chain under the GPU watchdog, skipped once the device is lost.
+    fn configure(&self, gpu: &Gpu) {
+        if gpu.lost.lost() {
+            return;
+        }
+        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
+        self.surface.configure(&gpu.device, &self.config);
+    }
+
+    /// Acquires the swap chain's next image under the GPU watchdog. Reconfigures only when the
+    /// surface is outdated or lost; `Timeout`, `Occluded`, and `Validation` skip the frame
+    /// without calling `surface.configure` (which invokes an unbounded `vkDeviceWaitIdle` on
+    /// Vulkan and would wedge immediately after a driver fault or on a hidden Wayland window).
+    fn acquire(&self, gpu: &Gpu) -> Option<wgpu::SurfaceTexture> {
+        let tex = {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceAcquire);
+            self.surface.get_current_texture()
+        };
+        match tex {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.configure(gpu);
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => None,
+        }
+    }
+
     /// Presents `out`, telling the feedback: the present's number.
     fn queue_present(&mut self, gpu: &Gpu, out: wgpu::SurfaceTexture) -> u64 {
         self.presents += 1;
         self.feedback.presenting(self.presents);
         self.window.pre_present_notify();
-        gpu.queue.present(out);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::Present);
+            gpu.queue.present(out);
+        }
         self.feedback.presented(&self.surface, self.presents);
         self.presents
     }
@@ -1008,7 +1143,7 @@ impl Shown {
         if mode != self.config.present_mode {
             eprintln!("present mode: {mode:?}");
             self.config.present_mode = mode;
-            self.surface.configure(&gpu.device, &self.config);
+            self.configure(gpu);
         }
     }
 
@@ -1018,7 +1153,7 @@ impl Shown {
         }
         self.config.width = w;
         self.config.height = h;
-        self.surface.configure(&gpu.device, &self.config);
+        self.configure(gpu);
     }
 
     /// The swap chain's format.
@@ -1044,13 +1179,8 @@ impl Shown {
     /// Draws into the window's next image with `draw` (given its view, width and height) and
     /// shows it.
     pub fn paint(&mut self, gpu: &Gpu, draw: impl FnOnce(&wgpu::TextureView, u32, u32)) {
-        let out = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            _ => {
-                self.surface.configure(&gpu.device, &self.config);
-                return;
-            }
+        let Some(out) = self.acquire(gpu) else {
+            return;
         };
         let view = out.texture.create_view(&Default::default());
         draw(&view, self.config.width, self.config.height);
@@ -1076,14 +1206,7 @@ impl Shown {
         // The statistics name only the latest frame shown: read them each frame.
         self.poll_displayed();
         let asked = Instant::now();
-        let out = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            _ => {
-                self.surface.configure(&gpu.device, &self.config);
-                return None;
-            }
-        };
+        let out = self.acquire(gpu)?;
         let acquired = Instant::now();
         let acquire = acquired - asked;
         let view = out.texture.create_view(&Default::default());
@@ -1114,7 +1237,10 @@ impl Shown {
         over(&view, w, h);
         gpu.end_frame();
         // Done when the GPU has finished everything the frame submitted.
-        let submission = gpu.queue.submit(std::iter::empty());
+        let submission = {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            gpu.queue.submit(std::iter::empty())
+        };
         let number = self.queue_present(gpu, out);
         Some(Presented {
             acquire,
@@ -1148,6 +1274,7 @@ pub struct GpuDone {
     send: Option<mpsc::Sender<(u64, wgpu::SubmissionIndex)>>,
     done: mpsc::Receiver<(u64, Instant)>,
     next: u64,
+    stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// On GL: the device, and the frames watched not yet found done, oldest first.
     asked: Option<(wgpu::Device, Mutex<Watched>)>,
@@ -1160,33 +1287,52 @@ impl GpuDone {
     pub fn new(device: &wgpu::Device) -> GpuDone {
         let (send, frames) = mpsc::channel::<(u64, wgpu::SubmissionIndex)>();
         let (tell, done) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
         if melee_gpu::needs::serial(device) {
             return GpuDone {
                 send: None,
                 done,
                 next: 0,
+                stop,
                 thread: None,
                 asked: Some((device.clone(), Mutex::default())),
             };
         }
         let device = device.clone();
+        let stopping = stop.clone();
         let thread = std::thread::Builder::new()
             .name("gpu-done".into())
             .spawn(move || {
                 for (id, index) in frames {
-                    let waited = melee_gpu::lost::poll(
-                        &device,
-                        wgpu::PollType::Wait {
-                            submission_index: Some(index),
-                            timeout: Some(Duration::from_secs(1)),
-                        },
-                    );
-                    // A lost device ends the thread: no frame finishes on it.
-                    if matches!(waited, Err(melee_gpu::lost::Failed::Lost)) {
-                        break;
-                    }
-                    if waited.is_ok() && tell.send((id, Instant::now())).is_err() {
-                        break;
+                    // Hold one outer watchdog guard across 1 s poll timeout retries so a GPU
+                    // that stops completing submissions trips the watchdog even when
+                    // `vkWaitForFences` honors its timeout without reporting device loss.
+                    let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::DevicePoll);
+                    loop {
+                        if stopping.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let waited = melee_gpu::lost::poll(
+                            &device,
+                            wgpu::PollType::Wait {
+                                submission_index: Some(index.clone()),
+                                timeout: Some(Duration::from_secs(1)),
+                            },
+                        );
+                        match waited {
+                            Ok(_) => {
+                                if tell.send((id, Instant::now())).is_err() {
+                                    return;
+                                }
+                                break;
+                            }
+                            // A lost device ends the thread: no frame finishes on it.
+                            Err(melee_gpu::lost::Failed::Lost) => return,
+                            Err(melee_gpu::lost::Failed::Poll(wgpu::PollError::Timeout)) => {
+                                continue;
+                            }
+                            Err(melee_gpu::lost::Failed::Poll(_)) => break,
+                        }
                     }
                 }
             })
@@ -1195,6 +1341,7 @@ impl GpuDone {
             send: Some(send),
             done,
             next: 0,
+            stop,
             thread: Some(thread),
             asked: None,
         }
@@ -1243,6 +1390,7 @@ impl Drop for GpuDone {
         // The thread ends with its channel. It's waited for (a second at most, its wait's
         // timeout) because it holds the device, whose last reference mustn't drop while the
         // process exits: on Linux NVIDIA's driver crashes there.
+        self.stop.store(true, Ordering::Release);
         self.send = None;
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -1304,6 +1452,7 @@ impl Offscreen {
         self.blit
             .draw(gpu, Some(texture), &view, self.width, self.height);
         gpu.end_frame();
+        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
         Some(gpu.queue.submit(std::iter::empty()))
     }
 }
@@ -1631,7 +1780,10 @@ mod tests {
             },
             out.size(),
         );
-        gpu.queue.submit([encoder.finish()]);
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            gpu.queue.submit([encoder.finish()]);
+        }
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let _ = melee_gpu::lost::wait(&gpu.device);
         let bytes = buffer.slice(..).get_mapped_range().unwrap();
@@ -1747,5 +1899,105 @@ mod tests {
         assert_eq!(opengl_line(Chosen::FromEnv, Backend::Vulkan), None);
         assert_eq!(opengl_line(Chosen::Primary, Backend::Vulkan), None);
         assert_eq!(opengl_line(Chosen::Primary, Backend::Dx12), None);
+    }
+
+    /// The emergency saver flushes an open session recording before its 120-read auto-flush
+    /// without dropping the `Writer`, and saves an incrementally synced in-progress Slippi
+    /// replay without dropping its owner (saving once and never double-saving after `clear`).
+    #[test]
+    fn emergency_saver_flushes_session_and_saves_live_replay() {
+        use melee_sim::audio::clock::DiscSpeed;
+        use melee_sim::audio::dsp::DspModel;
+        use melee_sim::game::inputs::Recording as SessionRecording;
+        use melee_sim::game::session::Setup;
+        use melee_sim::game::state::Ruleset;
+        use melee_sim::input::pad::PadStatus;
+
+        let dir = std::env::temp_dir().join(format!("melee-hd-emergency-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("s.inputs");
+        let setup = Setup {
+            disc: DiscSpeed::Drive,
+            dsp: DspModel::Samples,
+            card: None,
+            power_on: 1234,
+            dtv: false,
+            sram_flags: 0,
+            card_pull: None,
+            card_b: None,
+            card_b_pull: None,
+            develop: None,
+            ruleset: Ruleset::Vanilla,
+        };
+        let mut writer = crate::session_rec::Writer::create(&session_path, &setup).unwrap();
+        let saver = EmergencySaver::default();
+        saver.register_session(writer.flusher().expect("flusher"));
+        let pad = [PadStatus {
+            button: 0x0100,
+            ..PadStatus::default()
+        }; 4];
+        for _ in 0..40 {
+            writer.read(&pad, None);
+        }
+        // Fewer than 120 reads: still buffered in memory, not yet flushed to disk.
+        assert_eq!(
+            std::fs::metadata(&session_path).unwrap().len(),
+            0,
+            "writer unexpectedly flushed before 120 reads"
+        );
+
+        // Mirror an in-progress Slippi replay in two incremental syncs (simulating live ticks).
+        let replay_dir = dir.join("replays");
+        let bench_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench/fox-fox-fd.slp");
+        let bench = melee_slippi::Replay::parse(&std::fs::read(&bench_path).unwrap()).unwrap();
+        let mut raw = Vec::new();
+        for ev in &bench.events {
+            raw.push(ev.command);
+            raw.extend_from_slice(&ev.payload);
+        }
+        let rec = crate::recording::Recording::new(Some(&replay_dir.display().to_string()), false);
+        let slot = crate::recording::LiveSlot::default();
+        saver.register_replay(slot.saver());
+        let meta = melee_slippi::write::Metadata {
+            start_at: std::time::SystemTime::UNIX_EPOCH,
+            last_frame: 100,
+            characters: Default::default(),
+            played_on: "melee-hd".into(),
+            unlocks: None,
+            playback_note: None,
+        };
+        let half = raw.len() / 2;
+        slot.sync_raw(&rec, &raw[..half], meta.clone());
+        slot.sync_raw(&rec, &raw, meta.clone());
+
+        // Trigger emergency save while both `writer` and `slot` are still alive (main thread
+        // wedged).
+        saver.save_all();
+        let parsed = SessionRecording::read(&session_path).expect("flushed session reads back");
+        assert_eq!(parsed.reads.len(), 40);
+        let saved: Vec<_> = std::fs::read_dir(&replay_dir)
+            .expect("replays dir")
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(saved.len(), 1, "expected 1 saved replay, got {saved:?}");
+        let parsed_slp = melee_slippi::Replay::parse(&std::fs::read(&saved[0]).unwrap())
+            .expect("emergency-saved .slp parses");
+        assert_eq!(parsed_slp.events.len(), bench.events.len());
+
+        // Calling save_all again (or after clear) does not write a duplicate replay.
+        saver.save_all();
+        slot.sync_raw(&rec, &raw, meta);
+        slot.clear();
+        saver.save_all();
+        let saved_after: Vec<_> = std::fs::read_dir(&replay_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(saved_after.len(), 1, "duplicate replay written");
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

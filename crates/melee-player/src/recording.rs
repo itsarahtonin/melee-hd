@@ -6,11 +6,14 @@
 //! `.slp`).
 
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use melee_sim::game::record::Recorder;
+use melee_slippi::write::Metadata;
 
 /// Where a match's recording goes, and when it started.
+#[derive(Clone)]
 pub struct Recording {
     dir: PathBuf,
     /// Saved compressed, as `.slpz` (`melee_slippi::slpz`).
@@ -38,7 +41,15 @@ impl Recording {
         if r.last_frame().is_none() {
             return Ok(None);
         }
-        let mut file = melee_slippi::write::recording(r, self.started);
+        self.save_raw(r.raw(), &Metadata::of(r, self.started))
+    }
+
+    /// Writes an already-captured raw event stream and metadata as a `.slp` or `.slpz` file.
+    pub fn save_raw(&self, raw: &[u8], meta: &Metadata) -> Result<Option<PathBuf>, String> {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let mut file = melee_slippi::write::slp(raw, meta);
         let mut ext = "slp";
         if self.compress {
             match melee_slippi::slpz::compress(&file) {
@@ -65,6 +76,98 @@ impl Recording {
         let path = self.dir.join(format!("{base}.{ext}"));
         std::fs::write(&path, file).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Some(path))
+    }
+}
+
+/// Mirror of an in-progress Slippi replay so the GPU hang watchdog can save it even if the main
+/// thread is wedged inside a driver call.
+pub struct LiveReplay {
+    recording: Recording,
+    raw: Vec<u8>,
+    meta: Metadata,
+}
+
+/// Shared slot holding a session's in-progress [`LiveReplay`], updated incrementally each tick
+/// and cleared once the match saves normally.
+#[derive(Clone, Default)]
+pub struct LiveSlot(Arc<Mutex<Option<LiveReplay>>>);
+
+impl LiveSlot {
+    /// Copies any newly recorded raw bytes and updated metadata from `r`.
+    pub fn sync(&self, recording: &Recording, r: &Recorder) {
+        if r.last_frame().is_none() {
+            return;
+        }
+        self.sync_raw(recording, r.raw(), Metadata::of(r, recording.started));
+    }
+
+    /// Mirrors `raw` and `meta` into the slot, appending only new bytes when growing.
+    pub fn sync_raw(&self, recording: &Recording, raw: &[u8], meta: Metadata) {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_mut() {
+            Some(live) if live.raw.len() <= raw.len() => {
+                live.raw.extend_from_slice(&raw[live.raw.len()..]);
+                live.meta = meta;
+            }
+            _ => {
+                *guard = Some(LiveReplay {
+                    recording: recording.clone(),
+                    raw: raw.to_vec(),
+                    meta,
+                });
+            }
+        }
+    }
+
+    /// Clears the mirrored replay once the match saves normally or ends.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Weak saver handle for the GPU hang watchdog.
+    pub fn saver(&self) -> ReplaySaver {
+        ReplaySaver(Arc::downgrade(&self.0))
+    }
+}
+
+/// Weak handle that saves an in-progress [`LiveReplay`] on GPU hang.
+#[derive(Clone)]
+pub struct ReplaySaver(Weak<Mutex<Option<LiveReplay>>>);
+
+impl ReplaySaver {
+    /// Whether the owning session is still alive.
+    pub fn alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Saves the mirrored replay if one is in progress (taking it so it is saved at most once).
+    pub fn save(&self) {
+        let Some(slot) = self.0.upgrade() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let live = loop {
+            match slot.try_lock() {
+                Ok(mut guard) => break guard.take(),
+                Err(TryLockError::Poisoned(p)) => break p.into_inner().take(),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        if let Some(live) = live {
+            if let Some(note) = &live.meta.playback_note {
+                eprintln!("the match's replay {note}");
+            }
+            match live.recording.save_raw(&live.raw, &live.meta) {
+                Ok(Some(path)) => eprintln!("saved the replay {}", path.display()),
+                Ok(None) => {}
+                Err(e) => eprintln!("the replay couldn't be saved: {e}"),
+            }
+        }
     }
 }
 

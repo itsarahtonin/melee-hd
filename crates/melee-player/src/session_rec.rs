@@ -13,6 +13,8 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 use melee_sim::audio::clock::{DRIVE_RATE, DiscSpeed};
 use melee_sim::audio::dsp::DspModel;
@@ -100,9 +102,52 @@ pub fn header(setup: &Setup, card: bool) -> Vec<u8> {
 
 /// A session's recording as it's written.
 pub struct Writer {
-    out: Option<BufWriter<File>>,
+    out: Option<Arc<Mutex<Option<BufWriter<File>>>>>,
     last: Option<[u8; 4 * PAD_BYTES]>,
     reads: u64,
+}
+
+/// Shared handle that flushes a live [`Writer`] from the GPU hang watchdog thread if the main
+/// thread is wedged inside a driver call.
+#[derive(Clone)]
+pub struct Flusher(Weak<Mutex<Option<BufWriter<File>>>>);
+
+impl Flusher {
+    /// Whether the underlying writer is still alive.
+    pub fn alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Flushes any buffered reads to disk, waiting briefly if the game thread is mid-write so the
+    /// watchdog can never deadlock here.
+    pub fn flush(&self) {
+        let Some(out) = self.0.upgrade() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match out.try_lock() {
+                Ok(mut guard) => {
+                    if let Some(writer) = guard.as_mut() {
+                        let _ = writer.flush();
+                    }
+                    return;
+                }
+                Err(TryLockError::Poisoned(p)) => {
+                    if let Some(writer) = p.into_inner().as_mut() {
+                        let _ = writer.flush();
+                    }
+                    return;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
 }
 
 impl Writer {
@@ -117,10 +162,15 @@ impl Writer {
         let mut out = BufWriter::new(File::create(path)?);
         out.write_all(&header(setup, setup.card.is_some()))?;
         Ok(Writer {
-            out: Some(out),
+            out: Some(Arc::new(Mutex::new(Some(out)))),
             last: None,
             reads: 0,
         })
+    }
+
+    /// Handle for the GPU hang watchdog to flush this recording if the main thread wedges.
+    pub fn flusher(&self) -> Option<Flusher> {
+        self.out.as_ref().map(|a| Flusher(Arc::downgrade(a)))
     }
 
     /// A recording kept in memory only, for tests.
@@ -148,17 +198,23 @@ impl Writer {
             s.extend_from_slice(&rec);
         }
         self.reads += 1;
-        if let Some(out) = &mut self.out
-            && let Err(e) = out.write_all(&rec)
-        {
-            eprintln!("the session's recording stopped: {e}");
-            self.out = None;
+        let mut failed = false;
+        if let Some(out) = &self.out {
+            let mut guard = out.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(writer) = guard.as_mut() {
+                if let Err(e) = writer.write_all(&rec) {
+                    eprintln!("the session's recording stopped: {e}");
+                    *guard = None;
+                    failed = true;
+                } else if self.reads.is_multiple_of(120) {
+                    // About two seconds' worth at a time, so a session cut short keeps nearly all
+                    // of it.
+                    let _ = writer.flush();
+                }
+            }
         }
-        // About two seconds' worth at a time, so a session cut short keeps nearly all of it.
-        if self.reads.is_multiple_of(120)
-            && let Some(out) = &mut self.out
-        {
-            let _ = out.flush();
+        if failed {
+            self.out = None;
         }
     }
 }
@@ -166,16 +222,20 @@ impl Writer {
 impl Writer {
     /// Writes out what's buffered, so the file holds every read so far.
     pub fn flush(&mut self) {
-        if let Some(out) = &mut self.out {
-            let _ = out.flush();
+        if let Some(out) = &self.out
+            && let Some(writer) = out.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
+        {
+            let _ = writer.flush();
         }
     }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        if let Some(out) = &mut self.out {
-            let _ = out.flush();
+        if let Some(out) = self.out.take()
+            && let Some(mut writer) = out.lock().unwrap_or_else(|p| p.into_inner()).take()
+        {
+            let _ = writer.flush();
         }
     }
 }
