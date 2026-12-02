@@ -953,14 +953,16 @@ impl<T> Drop for Making<T> {
     }
 }
 
-/// A pipeline drawing with `module`'s `vs_main` and `fs_main` for what `key` says.
+/// A pipeline drawing with `vertex`'s `vs_main` or `vs_mesh` and `fragment`'s `fs_main` for what
+/// `key` says.
 fn make_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     cache: Option<&wgpu::PipelineCache>,
     samples: u32,
     key: PipelineKey,
-    module: &wgpu::ShaderModule,
+    vertex: &wgpu::ShaderModule,
+    fragment: &wgpu::ShaderModule,
 ) -> wgpu::RenderPipeline {
     let blend = key.blend.map(|(src, dst, subtract)| {
         let component = |is_alpha: bool| {
@@ -996,7 +998,7 @@ fn make_pipeline(
         label: None,
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module,
+            module: vertex,
             entry_point: Some(if key.vertices.mesh {
                 "vs_mesh"
             } else {
@@ -1033,7 +1035,7 @@ fn make_pipeline(
             ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
-            module,
+            module: fragment,
             entry_point: Some("fs_main"),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
@@ -1248,6 +1250,11 @@ impl Renderer {
             immediate_size: 0,
         });
         let copier = copy::Copier::new(&device, &targets.efb_view);
+        let passthrough = device.adapter_info().backend == wgpu::Backend::Vulkan
+            && device
+                .features()
+                .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+            && std::env::var("MELEE_TEV_PASSTHROUGH").map_or(true, |v| v != "0" && v != "off");
         let tev = tev::Specializer::new(
             tev::TevMode::for_device(&device),
             tev::Maker {
@@ -1256,6 +1263,7 @@ impl Renderer {
                 cache: None,
                 samples,
                 checks,
+                passthrough,
                 uber: module,
                 uber_early: early_module,
             },
@@ -1347,28 +1355,46 @@ impl Renderer {
         r
     }
 
+    /// Makes a driver pipeline cache on `device` from an earlier run's `data` (from
+    /// [`Renderer::pipeline_cache_data`]), where the device has `Features::PIPELINE_CACHE`.
+    /// Several renderers on one device can share the cache via [`Renderer::share_pipeline_cache`].
+    pub fn create_pipeline_cache(
+        device: &wgpu::Device,
+        data: Option<&[u8]>,
+    ) -> Option<wgpu::PipelineCache> {
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return None;
+        }
+        // Safety: the data comes from `get_data` of a cache made on this kind of device;
+        // `fallback` has wgpu start afresh when it doesn't match the adapter.
+        Some(unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("melee-gpu"),
+                data,
+                fallback: true,
+            })
+        })
+    }
+
     /// Uses the driver's pipeline cache from an earlier run (`data`, from
     /// [`Renderer::pipeline_cache_data`]), where the device keeps one: pipelines it holds
     /// compile without the driver's work. Call before drawing.
     pub fn use_pipeline_cache(&mut self, data: Option<&[u8]>) {
-        if !self
-            .device
-            .features()
-            .contains(wgpu::Features::PIPELINE_CACHE)
-        {
-            return;
-        }
-        // Safety: the data comes from `get_data` of a cache made on this kind of device;
-        // `fallback` has wgpu start afresh when it doesn't match the adapter.
-        self.cache = Some(unsafe {
-            self.device
-                .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                    label: Some("melee-gpu"),
-                    data,
-                    fallback: true,
-                })
-        });
+        let cache = Self::create_pipeline_cache(&self.device, data);
+        self.share_pipeline_cache(cache);
+    }
+
+    /// Uses `cache` as the driver's pipeline cache: several renderers on one device share one
+    /// cache so `driver-pipelines.bin` is loaded once instead of once per renderer.
+    pub fn share_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
+        self.cache = cache;
         self.tev.maker.cache = self.cache.clone();
+    }
+
+    /// Whether specialized fragment shaders on this renderer hand SPIR-V directly to Vulkan
+    /// (`PASSTHROUGH_SHADERS`) instead of keeping naga IR alive inside each pipeline.
+    pub fn uses_passthrough_shaders(&self) -> bool {
+        self.tev.maker.passthrough
     }
 
     /// The driver's pipeline cache's contents, to keep for the next run.

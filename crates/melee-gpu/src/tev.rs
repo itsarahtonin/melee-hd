@@ -196,7 +196,7 @@ impl Uid {
         }
         f.push_str("        default: { return st.bp[i >> 2u][i & 3u]; }\n    }\n}\n");
 
-        let uber = include_str!("gx.wgsl").replace("\r\n", "\n");
+        let uber = fragment_base();
         let bp_fn = "fn bp(i: u32) -> u32 {\n    return st.bp[i >> 2u][i & 3u];\n}\n";
         let start = "    for (var n = 0u; n < nstages; n++) {\n";
         let end = "\n    }\n\n    let last = nstages - 1u;";
@@ -226,6 +226,103 @@ impl Uid {
         } else {
             s
         }
+    }
+}
+
+/// gx.wgsl with its vertex-only items (`vdata`, `vs_main`, `vs_mesh`) stripped, normalized to
+/// LF once: specialized pipelines take their vertex stage from the shared uber module and compile
+/// only `fs_main`.
+fn fragment_base() -> &'static str {
+    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let uber = include_str!("gx.wgsl").replace("\r\n", "\n");
+        let vdata = uber
+            .find("// The draws' vertices,")
+            .expect("gx.wgsl's vdata");
+        let varyings = uber
+            .find("struct Varyings {\n")
+            .expect("gx.wgsl's Varyings");
+        let vs = uber
+            .find("@vertex\nfn vs_main(")
+            .expect("gx.wgsl's vs_main");
+        let out = uber.find("struct Out {\n").expect("gx.wgsl's Out");
+        assert!(vdata < varyings && varyings < vs && vs < out);
+        let mut s = String::with_capacity(uber.len());
+        s.push_str(&uber[..vdata]);
+        s.push_str(&uber[varyings..vs]);
+        s.push_str(&uber[out..]);
+        s
+    })
+}
+
+/// Compiles a specialized fragment shader's WGSL (`fs_main` only) to SPIR-V so Vulkan's
+/// `create_shader_module_passthrough` creates a raw `VkShaderModule` without wgpu keeping naga's
+/// IR and validation tables alive inside every `RenderPipeline`.
+fn compile_fragment_spirv(
+    source: &str,
+    checks: wgpu::ShaderRuntimeChecks,
+) -> Result<Vec<u32>, String> {
+    use wgpu::naga::{
+        ShaderStage,
+        back::spv,
+        front::wgsl,
+        proc::{BoundsCheckPolicies, BoundsCheckPolicy},
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+    let module = wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
+    let info = Validator::new(
+        ValidationFlags::all(),
+        Capabilities::DUAL_SOURCE_BLENDING | Capabilities::EARLY_DEPTH_TEST,
+    )
+    .validate(&module)
+    .map_err(|e| e.emit_to_string(source))?;
+    let capabilities = [
+        spv::Capability::Shader,
+        spv::Capability::Matrix,
+        spv::Capability::Sampled1D,
+        spv::Capability::Image1D,
+        spv::Capability::ImageQuery,
+        spv::Capability::DerivativeControl,
+        spv::Capability::StorageImageExtendedFormats,
+    ]
+    .into_iter()
+    .collect();
+    let policy = if checks.bounds_checks {
+        BoundsCheckPolicy::Restrict
+    } else {
+        BoundsCheckPolicy::Unchecked
+    };
+    let options = spv::Options {
+        lang_version: (1, 0),
+        flags: spv::WriterFlags::empty(),
+        capabilities: Some(capabilities),
+        bounds_check_policies: BoundsCheckPolicies {
+            index: policy,
+            buffer: policy,
+            image_load: policy,
+            binding_array: BoundsCheckPolicy::Unchecked,
+        },
+        zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::None,
+        force_loop_bounding: checks.force_loop_bounding,
+        emit_int_div_checks: checks.int_div_checks,
+        ..spv::Options::default()
+    };
+    let pipeline_options = spv::PipelineOptions {
+        shader_stage: ShaderStage::Fragment,
+        entry_point: "fs_main".to_owned(),
+    };
+    spv::write_vec(&module, &info, &options, Some(&pipeline_options)).map_err(|e| format!("{e}"))
+}
+
+/// Returns freed glibc heap pages to the OS after transient shader-compile bursts finish on
+/// background threads (never called on the frame-drawing thread).
+pub(crate) fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let _ = malloc_trim(0);
     }
 }
 
@@ -288,7 +385,11 @@ pub(crate) struct Maker {
     pub cache: Option<wgpu::PipelineCache>,
     pub samples: u32,
     pub checks: wgpu::ShaderRuntimeChecks,
-    /// gx.wgsl's module, the uber shader's pipelines' (`UBER` jobs).
+    /// Hand compiled SPIR-V directly to Vulkan via `PASSTHROUGH_SHADERS`, avoiding wgpu's
+    /// retention of each specialized shader's naga IR inside its `RenderPipeline`.
+    pub passthrough: bool,
+    /// gx.wgsl's module, the uber shader's pipelines' (`UBER` jobs) and every specialized
+    /// pipeline's vertex stage.
     pub uber: wgpu::ShaderModule,
     /// gx.wgsl with its fragment shader promising depth_greater, for the early z pipelines:
     /// where the device has `SHADER_EARLY_DEPTH_TEST` (Vulkan), the EFB has one sample a pixel
@@ -298,13 +399,35 @@ pub(crate) struct Maker {
 
 impl Maker {
     fn module(&self, uid: &Uid, early_z: bool) -> wgpu::ShaderModule {
+        let source = uid.source(early_z);
+        if self.passthrough
+            && let Ok(spv) = compile_fragment_spirv(&source, self.checks)
+        {
+            // SAFETY: `spv` was just parsed and validated with `ValidationFlags::all()` for
+            // `gx.wgsl`'s single fragment entry point `fs_main`.
+            return unsafe {
+                self.device.create_shader_module_passthrough(
+                    wgpu::ShaderModuleDescriptorPassthrough {
+                        entry_points: std::borrow::Cow::Borrowed(&[
+                            wgpu::PassthroughShaderEntryPoint {
+                                name: std::borrow::Cow::Borrowed("fs_main"),
+                                workgroup_size: (0, 0, 0),
+                            },
+                        ]),
+                        label: Some("gx specialized"),
+                        spirv: Some(std::borrow::Cow::Borrowed(&spv)),
+                        ..Default::default()
+                    },
+                )
+            };
+        }
         // SAFETY: as gx.wgsl's own module (`Renderer::with_device_efb`): the specialized source
         // has no loops of its own.
         unsafe {
             self.device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {
                     label: Some("gx specialized"),
-                    source: wgpu::ShaderSource::Wgsl(uid.source(early_z).into()),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
                 },
                 self.checks,
             )
@@ -346,6 +469,9 @@ struct Jobs {
     /// specialized pipelines made on the spot find threads free (on the worker's NVIDIA driver
     /// an uber pipeline holds its thread 2 to 3 s with nothing cached).
     making_uber: usize,
+    /// Jobs currently being made on the shader threads (used to trim transient compiler heaps
+    /// once a batch drains).
+    active: usize,
     /// The lists' jobs wait ([`ListsHeld`]): the renderer's own setup pipelines are being made,
     /// which the driver makes slowly beside them.
     held: usize,
@@ -405,6 +531,14 @@ impl Jobs {
             return None;
         }
         self.warming.pop_front()
+    }
+
+    /// Whether no queued job can run right now and no shader thread is still making one.
+    fn drained(&self) -> bool {
+        self.active == 0
+            && self.needed.is_empty()
+            && self.uber.is_empty()
+            && (self.held > 0 || (self.warming.is_empty() && self.later.is_empty()))
     }
 }
 
@@ -525,13 +659,77 @@ impl SharedSpecialized {
     }
 }
 
-/// Modules made so far, by uid and early z, shared by the threads.
-type Modules = Arc<Mutex<FxHashMap<(Uid, bool), wgpu::ShaderModule>>>;
+/// Shader modules cached only while other queued jobs still need the same `(Uid, early_z)`.
+/// Once the last pending job for a key takes its module, the entry is evicted so idle renderers
+/// retain zero cached modules.
+#[derive(Default)]
+struct ModuleCache {
+    cached: FxHashMap<(Uid, bool), wgpu::ShaderModule>,
+    uses: FxHashMap<(Uid, bool), usize>,
+}
+
+impl ModuleCache {
+    fn note_queued(&mut self, key: (Uid, bool)) {
+        *self.uses.entry(key).or_insert(0) += 1;
+    }
+
+    fn cancel_queued(&mut self, key: (Uid, bool)) {
+        if let Some(n) = self.uses.get_mut(&key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.uses.remove(&key);
+                self.cached.remove(&key);
+            }
+        }
+    }
+
+    /// Takes a cached module if present, else returns `None` (caller builds it and passes it to
+    /// [`ModuleCache::finish`]). Decrements the pending use count and evicts once no more queued
+    /// jobs need `key`.
+    fn take_cached(&mut self, key: (Uid, bool)) -> Option<wgpu::ShaderModule> {
+        let m = self.cached.get(&key)?.clone();
+        self.consume_use(key);
+        Some(m)
+    }
+
+    /// Records a freshly built module `m` for `key` only if another queued job still needs `key`.
+    fn finish(&mut self, key: (Uid, bool), m: &wgpu::ShaderModule) {
+        if self.consume_use(key) {
+            self.cached.entry(key).or_insert_with(|| m.clone());
+        }
+    }
+
+    /// Decrements `key`'s pending use count; returns whether more queued jobs still need `key`.
+    fn consume_use(&mut self, key: (Uid, bool)) -> bool {
+        let left = match self.uses.get_mut(&key) {
+            Some(n) => {
+                *n = n.saturating_sub(1);
+                *n
+            }
+            None => 0,
+        };
+        if left == 0 {
+            self.uses.remove(&key);
+            self.cached.remove(&key);
+            false
+        } else {
+            true
+        }
+    }
+
+    #[cfg(test)]
+    fn cached_len(&self) -> usize {
+        self.cached.len()
+    }
+}
+
+/// Modules shared across the shader threads while queued jobs still need them.
+type Modules = Arc<Mutex<ModuleCache>>;
 
 fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
     let start = Instant::now();
     if job.id == UBER {
-        let module = match &maker.uber_early {
+        let fragment = match &maker.uber_early {
             Some(m) if job.key.early_z => m,
             _ => &maker.uber,
         };
@@ -541,7 +739,8 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
             maker.cache.as_ref(),
             maker.samples,
             job.key,
-            module,
+            &maker.uber,
+            fragment,
         );
         return Made {
             key: job.key,
@@ -550,18 +749,12 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
             time: start.elapsed(),
         };
     }
+    let mkey = (job.uid, job.key.early_z);
     let module = {
-        let found = modules
-            .lock()
-            .unwrap()
-            .get(&(job.uid, job.key.early_z))
-            .cloned();
+        let found = modules.lock().unwrap().take_cached(mkey);
         found.unwrap_or_else(|| {
             let m = maker.module(&job.uid, job.key.early_z);
-            modules
-                .lock()
-                .unwrap()
-                .insert((job.uid, job.key.early_z), m.clone());
+            modules.lock().unwrap().finish(mkey, &m);
             m
         })
     };
@@ -571,6 +764,7 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
         maker.cache.as_ref(),
         maker.samples,
         job.key,
+        &maker.uber,
         &module,
     );
     Made {
@@ -685,6 +879,15 @@ impl Drop for Specializer {
         if std::env::var_os("MELEE_TEV_STATS").is_some() {
             eprintln!("specialized shaders: {}", self.stats());
         }
+        // Stop shader threads before dropping pipelines/modules and returning freed pages.
+        self.workers.take();
+        self.pipelines.clear();
+        self.uber.clear();
+        if let Ok(mut m) = self.modules.lock() {
+            m.cached.clear();
+            m.uses.clear();
+        }
+        trim_heap();
     }
 }
 
@@ -782,6 +985,7 @@ impl Specializer {
                                     if !jobs.paused
                                         && let Some(j) = jobs.next()
                                     {
+                                        jobs.active += 1;
                                         break j;
                                     }
                                     jobs = queue.cond.wait(jobs).unwrap();
@@ -790,12 +994,20 @@ impl Specializer {
                             #[cfg(test)]
                             queue.hold(&job);
                             let made = make(&maker, &modules, &job);
-                            if job.id == UBER {
-                                queue.jobs.lock().unwrap().making_uber -= 1;
-                                queue.cond.notify_all();
-                            }
+                            let drained = {
+                                let mut jobs = queue.jobs.lock().unwrap();
+                                jobs.active -= 1;
+                                if job.id == UBER {
+                                    jobs.making_uber -= 1;
+                                    queue.cond.notify_all();
+                                }
+                                jobs.drained()
+                            };
                             if tx.send(made).is_err() {
                                 return;
+                            }
+                            if drained {
+                                trim_heap();
                             }
                         }
                     })
@@ -898,6 +1110,7 @@ impl Specializer {
             self.note(made);
             return id;
         }
+        self.modules.lock().unwrap().note_queued((uid, key.early_z));
         let w = self.workers();
         let mut jobs = w.queue.jobs.lock().unwrap();
         match ask {
@@ -1082,11 +1295,25 @@ impl Specializer {
         let queue = self.workers.as_ref().map(|w| w.queue.clone());
         if want.is_empty() {
             // Their jobs go: made already.
+            let mut dropped = Vec::new();
             if let Some(q) = &queue {
                 let mut guard = q.jobs.lock().unwrap();
                 let jobs = &mut *guard;
                 for list in [&mut jobs.needed, &mut jobs.warming] {
-                    list.retain(|j| j.id == UBER || !taken.contains(&(j.key, j.id)));
+                    list.retain(|j| {
+                        if j.id != UBER && taken.contains(&(j.key, j.id)) {
+                            dropped.push((j.uid, j.key.early_z));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            if !dropped.is_empty() {
+                let mut m = self.modules.lock().unwrap();
+                for k in dropped {
+                    m.cancel_queued(k);
                 }
             }
             return;
@@ -1095,6 +1322,7 @@ impl Specializer {
         let n = want.len();
         self.stats.on_the_spot += n as u32;
         if let Some(q) = &queue {
+            let mut dropped = Vec::new();
             let mut guard = q.jobs.lock().unwrap();
             let jobs = &mut *guard;
             let mut ours = Vec::new();
@@ -1105,7 +1333,8 @@ impl Specializer {
                     if j.id != UBER && want.contains(&(j.key, j.id)) {
                         ours.push(list.remove(i).expect("a job"));
                     } else if j.id != UBER && taken.contains(&(j.key, j.id)) {
-                        list.remove(i);
+                        let removed = list.remove(i).expect("a job");
+                        dropped.push((removed.uid, removed.key.early_z));
                     } else {
                         i += 1;
                     }
@@ -1115,6 +1344,12 @@ impl Specializer {
                 jobs.needed.push_front(j);
             }
             drop(guard);
+            if !dropped.is_empty() {
+                let mut m = self.modules.lock().unwrap();
+                for k in dropped {
+                    m.cancel_queued(k);
+                }
+            }
             q.cond.notify_all();
         }
         // Until when the draw waits for those the threads are making (set when it first does);
@@ -1183,6 +1418,13 @@ impl Specializer {
     #[cfg(test)]
     pub(crate) fn threads_started(&self) -> bool {
         self.workers.is_some()
+    }
+
+    /// How many shader modules and pending module uses remain in the cache (tests).
+    #[cfg(test)]
+    pub(crate) fn module_cache_counts(&self) -> (usize, usize) {
+        let m = self.modules.lock().unwrap();
+        (m.cached_len(), m.uses.len())
     }
 
     /// How many uber pipelines the threads are making (tests).
@@ -1459,5 +1701,35 @@ mod tests {
             jobs.making_uber = 0;
         }
         assert_eq!(taken, [4, 3, 2, 1]);
+    }
+
+    /// Specialized fragment WGSL omits the vertex entry points and compiles cleanly to SPIR-V
+    /// both with and without `@early_depth_test(greater_equal)`.
+    #[test]
+    fn specialized_fragment_compiles_to_spirv() {
+        let uid = clear_uid();
+        for early_z in [false, true] {
+            let src = uid.source(early_z);
+            assert!(
+                !src.contains("fn vs_main"),
+                "vertex entry left in fragment WGSL"
+            );
+            assert!(
+                !src.contains("fn vs_mesh"),
+                "mesh vertex entry left in fragment WGSL"
+            );
+            let unchecked = compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::unchecked())
+                .unwrap_or_else(|e| panic!("early_z={early_z}: {e}"));
+            let checked = compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::checked())
+                .unwrap_or_else(|e| panic!("early_z={early_z} checked: {e}"));
+            assert_eq!(unchecked.first(), Some(&0x0723_0203), "SPIR-V magic");
+            assert_eq!(checked.first(), Some(&0x0723_0203), "SPIR-V magic");
+            assert!(
+                unchecked.len() < checked.len(),
+                "unchecked SPIR-V ({}) should omit bounds/div checks compared to checked ({})",
+                unchecked.len(),
+                checked.len()
+            );
+        }
     }
 }

@@ -17,8 +17,11 @@
 pub const REQUIRED: wgpu::Features = wgpu::Features::DUAL_SOURCE_BLENDING;
 
 /// The features taken where the adapter has them: the depth test before the fragment shader where
-/// the shader promises a depth no nearer (melee-gpu's `early_z`).
-pub const OPTIONAL: wgpu::Features = wgpu::Features::SHADER_EARLY_DEPTH_TEST;
+/// the shader promises a depth no nearer (melee-gpu's `early_z`), and passthrough shaders on
+/// Vulkan so specialized fragment shaders hand SPIR-V directly to the driver without wgpu keeping
+/// each shader's naga IR alive inside its pipeline.
+pub const OPTIONAL: wgpu::Features =
+    wgpu::Features::SHADER_EARLY_DEPTH_TEST.union(wgpu::Features::PASSTHROUGH_SHADERS);
 
 /// The limits the renderers use: wgpu's downlevel defaults (what every backend wgpu runs on has),
 /// raised where they use more.

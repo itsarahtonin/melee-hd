@@ -1259,3 +1259,103 @@ fn a_draw_and_a_frame_beside_held_makes_are_quick() {
         );
     }
 }
+
+/// On Vulkan, specialized fragment shaders go through `PASSTHROUGH_SHADERS` (SPIR-V) and leave
+/// the EFB's color and depth bit for bit identical to the uber shader, both with and without
+/// early depth testing; and once queued pipelines finish, no shader modules stay cached.
+#[test]
+fn passthrough_specialized_shaders_match_uber_and_evict_modules() {
+    let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Renderer) else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    if crate::needs::serial(&device) {
+        eprintln!("skipped: GL draws no specialized shader");
+        return;
+    }
+    let mut r = Renderer::with_device(device.clone(), queue.clone());
+    if device.adapter_info().backend == wgpu::Backend::Vulkan
+        && device
+            .features()
+            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    {
+        assert!(
+            r.uses_passthrough_shaders(),
+            "Vulkan renderer should hand specialized SPIR-V through PASSTHROUGH_SHADERS"
+        );
+    }
+    let mut rng = Rng(0x243F_6A88_85A3_08D3);
+    let (ids, levels) = textures(&mut r, &mut rng);
+    let mut drawn = 0;
+    for i in 0..48 {
+        let s = state(&mut rng);
+        let vs = quad(&mut rng);
+        let mode = if rng.below(6) == 0 {
+            MODE_DEPTH_ONLY
+        } else {
+            MODE_DRAW
+        };
+        let uber = draw(&mut r, &s, &vs, ids, levels, mode, TevMode::Off);
+        let special = draw(&mut r, &s, &vs, ids, levels, mode, TevMode::Sync);
+        assert_eq!(uber.0, special.0, "config {i}: color differs");
+        assert_eq!(uber.1, special.1, "config {i}: depth differs");
+        if uber.0.chunks(4).any(|c| c != [10, 200, 30, 140]) {
+            drawn += 1;
+        }
+    }
+    assert!(drawn > 12, "only {drawn} of 48 drew");
+    assert_eq!(
+        r.tev.module_cache_counts(),
+        (0, 0),
+        "sync specialized builds must not retain shader modules"
+    );
+
+    // Async warming with two keys sharing one uid: reused while queued, evicted once finished.
+    let mut r2 = Renderer::with_device(device, queue);
+    let mut s = State::default();
+    s.bp[0x00] = 0;
+    let uid = tev::Uid::of(&s.bp, MODE_DRAW);
+    let ka = PipelineKey {
+        blend: None,
+        const_alpha: false,
+        write_color: true,
+        write_alpha: true,
+        depth_compare: Some(3),
+        depth_write: true,
+        early_z: false,
+        vertices: Default::default(),
+    };
+    let mut kb = ka;
+    kb.write_alpha = !ka.write_alpha;
+    let entry = |k: PipelineKey| -> Vec<u32> {
+        let mut v = k.pack().to_vec();
+        v.extend_from_slice(&uid.0);
+        v
+    };
+    assert_eq!(r2.warm_specialized(&[entry(ka), entry(kb)]), 2);
+    r2.finish_specialized();
+    assert_eq!(
+        r2.tev.module_cache_counts(),
+        (0, 0),
+        "finished warming must retain zero cached shader modules"
+    );
+}
+
+/// Two renderers sharing one driver pipeline cache via [`Renderer::share_pipeline_cache`] both
+/// build pipelines through it without loading `driver-pipelines.bin` twice.
+#[test]
+fn share_pipeline_cache_installs_shared_cache() {
+    let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Player) else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    let cache = Renderer::create_pipeline_cache(&device, None);
+    let mut a = Renderer::with_device(device.clone(), queue.clone());
+    let mut b = Renderer::with_device(device, queue);
+    a.share_pipeline_cache(cache.clone());
+    b.share_pipeline_cache(cache.clone());
+    assert_eq!(a.cache.is_some(), cache.is_some());
+    assert_eq!(b.cache.is_some(), cache.is_some());
+    assert_eq!(a.tev.maker.cache.is_some(), cache.is_some());
+    assert_eq!(b.tev.maker.cache.is_some(), cache.is_some());
+}

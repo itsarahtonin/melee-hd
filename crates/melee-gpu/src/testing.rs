@@ -50,10 +50,10 @@ impl FeatureSet {
             FeatureSet::Plain => wgpu::Features::DUAL_SOURCE_BLENDING,
             FeatureSet::Renderer => Renderer::features(adapter),
             FeatureSet::Player => {
-                wgpu::Features::DUAL_SOURCE_BLENDING
+                crate::needs::REQUIRED
                     | (adapter.features()
-                        & (wgpu::Features::PIPELINE_CACHE
-                            | wgpu::Features::SHADER_EARLY_DEPTH_TEST
+                        & (crate::needs::OPTIONAL
+                            | wgpu::Features::PIPELINE_CACHE
                             | wgpu::Features::TIMESTAMP_QUERY))
             }
         }
