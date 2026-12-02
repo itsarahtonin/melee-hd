@@ -874,10 +874,9 @@ impl GpuMeshes {
         queue.drain();
         let slice = read.slice(..size);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("GPU readback");
-        let data = slice.get_mapped_range().expect("mapped readback");
+        let Some(Ok(data)) = crate::lost::wait(device).then(|| slice.get_mapped_range()) else {
+            return vec![[0.0; 4]; mesh.len()];
+        };
         let words: &[u32] = bytemuck::cast_slice(&data);
         let clips = words
             .as_chunks::<4>()

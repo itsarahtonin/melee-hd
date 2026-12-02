@@ -228,6 +228,141 @@ fn draws_from_records_filter_textures_as_from_their_registers() {
     assert!(changed > 0, "texture filtering changed no draw");
 }
 
+/// Changing anisotropy mid-flush (between two draws of the same material and data before `flush`)
+/// emits distinct uniforms so material records draw identically to `push_draw`.
+#[test]
+fn mid_flush_anisotropy_change_matches_registers() {
+    let Some(mut r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    let mut rng = Rng(0x7A4B_219E_5512_C301);
+    let mem = memory(&mut rng);
+    let mut s = material_state(&mut rng);
+    s.bp[0x00] = 1; // 1 texcoord, 1 stage
+    s.bp[0x28] = 1 << 6; // stage 0 samples map 0
+    s.bp[0x40] = 0x17;
+    s.bp[0x41] = 0b11_000;
+    s.bp[0x43] = 0;
+    s.bp[0x80] = 1 | 1 << 2 | 1 << 4 | 1 << 7; // linear min/mag, wrap repeat
+    s.bp[0x88] = 63 | 63 << 10;
+    s.bp[0xC0] = 8 << 12; // c = tex color
+    s.bp[0xC1] = 4 << 12; // a = tex alpha
+    s.bp[0xF3] = 0xFF_0000;
+
+    let left = crate::anisotropy_tests::level_quad(1.0, 8.0);
+    let mut right = left;
+    for v in &mut right {
+        v.pos[0] += 0.5;
+    }
+
+    let run = |r: &mut Renderer, records: bool, second: crate::Anisotropy| -> (Vec<u8>, Vec<u8>) {
+        r.tev.mode = TevMode::Off;
+        r.material_records = records;
+        r.pending_clear = PendingClear {
+            color: Some([10, 200, 30, 140]),
+            depth: Some(0x80_0000),
+        };
+        let tg = 1u32;
+        r.set_anisotropy(crate::Anisotropy::new(16));
+        let first0 = r.indices.len() as u32;
+        r.push_in_order(&left, tg as usize);
+        let g0 = Geometry {
+            first: first0,
+            count: left.len() as u32,
+            vertices: Default::default(),
+        };
+        r.push_state(&s, tg, [0, 0, EFB_WIDTH / 2, EFB_HEIGHT], &[g0], &mem);
+
+        // Change anisotropy mid-flush for the exact same material and data.
+        r.set_anisotropy(second);
+        let first1 = r.indices.len() as u32;
+        r.push_in_order(&right, tg as usize);
+        let g1 = Geometry {
+            first: first1,
+            count: right.len() as u32,
+            vertices: Default::default(),
+        };
+        r.push_state(
+            &s,
+            tg,
+            [EFB_WIDTH / 2, 0, EFB_WIDTH / 2, EFB_HEIGHT],
+            &[g1],
+            &mem,
+        );
+        r.flush();
+        (r.read_efb(), read_depth(r))
+    };
+
+    let from_registers = run(&mut r, false, crate::Anisotropy::OFF);
+    let from_records = run(&mut r, true, crate::Anisotropy::OFF);
+    let both_on = run(&mut r, true, crate::Anisotropy::new(16));
+    assert!(
+        from_registers != both_on,
+        "test setup must distinguish anisotropy on vs off"
+    );
+    same(
+        &from_registers,
+        &from_records,
+        "mid-flush anisotropy change",
+    );
+}
+
+/// Switching `TevMode` via `Renderer::set_tev_mode` invalidates cached material records so
+/// previously cached materials start (or stop) specializing immediately.
+#[test]
+fn set_tev_mode_invalidates_cached_material_records() {
+    let Some(mut r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    if crate::needs::serial(&r.device) {
+        eprintln!("skipped: GL draws no specialized shader");
+        return;
+    }
+    let mut rng = Rng(0x4123_9876_ABCD_0001);
+    let mem = memory(&mut rng);
+    let s = material_state(&mut rng);
+    let vs = quad(&mut rng);
+    r.material_records = true;
+
+    let push_and_flush = |r: &mut Renderer| {
+        r.pending_clear = PendingClear {
+            color: Some([10, 200, 30, 140]),
+            depth: Some(0x80_0000),
+        };
+        let tg = (s.bp[0x00] & 0xF).min(8);
+        let first = r.indices.len() as u32;
+        r.push_in_order(&vs, tg as usize);
+        let g = Geometry {
+            first,
+            count: vs.len() as u32,
+            vertices: Default::default(),
+        };
+        r.push_state(&s, tg, [0, 0, EFB_WIDTH, EFB_HEIGHT], &[g], &mem);
+        r.flush();
+    };
+
+    r.set_tev_mode(TevMode::Off);
+    push_and_flush(&mut r);
+    assert_eq!(r.tev.stats.specialized_calls, 0);
+
+    r.set_tev_mode(TevMode::Sync);
+    push_and_flush(&mut r);
+    assert!(
+        r.tev.stats.specialized_calls > 0,
+        "set_tev_mode(Sync) left cached material records unspecialized"
+    );
+
+    let before = r.tev.stats.specialized_calls;
+    r.set_tev_mode(TevMode::Off);
+    push_and_flush(&mut r);
+    assert_eq!(
+        r.tev.stats.specialized_calls, before,
+        "set_tev_mode(Off) kept using specialized pipelines from cached records"
+    );
+}
+
 trait CloneState {
     fn clone_state(&self) -> State;
 }

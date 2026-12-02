@@ -693,7 +693,7 @@ pub struct Renderer {
     /// Each texture by what it's decoded from, wherever it is ([`Content`]): a texture prepared
     /// before it's drawn ([`Renderer::prepare_textures`]), or one at another address.
     by_content: FxHashMap<Content, u32>,
-    bind_groups: FxHashMap<[u32; 8], wgpu::BindGroup>,
+    bind_groups: FxHashMap<[u32; 8], (wgpu::BindGroup, u64)>,
     /// Hashes of memory ranges this frame, so a texture's bytes hash once a frame.
     hashes: FxHashMap<(u32, u32), u64>,
     /// Hashes of ranges whose bytes never change (the host's own, in one piece, with no copy
@@ -766,6 +766,8 @@ pub struct Renderer {
     cache: Option<wgpu::PipelineCache>,
     /// Times each render pass on the GPU, when set ([`Renderer::set_timer`]).
     timer: Option<GpuTimer>,
+    /// This renderer's exclusive in-flight frame query slot until `queue.drain()`.
+    render_slot: Option<gpu_time::RenderSlot>,
     /// The fast renderer's meshes drawn with their vertices transformed on the GPU (F3), and the
     /// other draws drawn as theirs are (from the same buffers, culled by the GPU). Off by
     /// default: the exact renderer's, and F2's, whose meshes are transformed on the CPU as the
@@ -866,7 +868,8 @@ fn texture_maps(state: &State) -> impl Iterator<Item = usize> + '_ {
         let shift = (n & 1) * 12;
         (bits(order, shift + 6, 1) != 0).then(|| bits(order, shift, 3) as usize)
     });
-    let indirect = (0..bits(genmode, 16, 3)).map(move |i| bits(state.bp[0x27], 6 * i, 3) as usize);
+    let indirect =
+        (0..bits(genmode, 16, 3).min(4)).map(move |i| bits(state.bp[0x27], 6 * i, 3) as usize);
     tev.chain(indirect)
 }
 
@@ -1341,6 +1344,7 @@ impl Renderer {
             width,
             cache: None,
             timer: None,
+            render_slot: None,
             gpu_transforms: false,
             gpu_meshes: None,
             making: Making(None),
@@ -1575,6 +1579,7 @@ impl Renderer {
     /// How draws get their specialized shaders from now on.
     pub fn set_tev_mode(&mut self, mode: TevMode) {
         self.tev.mode = mode;
+        self.materials.clear();
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -1584,15 +1589,20 @@ impl Renderer {
     /// Times the renderer's passes on the GPU by stage with `timer` (made on this device), or
     /// stops timing them.
     pub fn set_timer(&mut self, timer: Option<GpuTimer>) {
-        if let Some(x) = &mut self.gpu_xfb {
-            x.timer = timer.clone();
+        if let Some(slot) = self.render_slot.take() {
+            self.queue.drain();
+            drop(slot);
         }
         self.timer = timer;
     }
 
     /// Queries for a pass of `stage`, while the passes are timed.
-    fn pass_time(&self, stage: gpu_time::Stage) -> Option<gpu_time::PassTime> {
-        self.timer.as_ref().and_then(|t| t.pass(stage))
+    fn pass_time(&mut self, stage: gpu_time::Stage) -> Option<gpu_time::PassTime> {
+        let timer = self.timer.as_ref()?;
+        let slot = self
+            .render_slot
+            .get_or_insert_with(|| timer.begin_render_slot());
+        slot.pass(stage)
     }
 
     pub fn queue(&self) -> &wgpu::Queue {
@@ -1676,8 +1686,7 @@ impl Renderer {
         if self.gpu_xfb.is_none() {
             let start = std::time::Instant::now();
             let pipelines = self.xfb_pipelines();
-            let mut x = xfb::GpuXfb::new(&self.device, &self.queue, &self.efb_view, pipelines);
-            x.timer = self.timer.clone();
+            let x = xfb::GpuXfb::new(&self.device, &self.queue, &self.efb_view, pipelines);
             self.gpu_xfb = Some(x);
             made::add(made::What::Setup, start);
         }
@@ -1933,7 +1942,8 @@ impl Renderer {
     }
 
     fn bind_group(&mut self, ids: [u32; 8]) {
-        if self.bind_groups.contains_key(&ids) {
+        if let Some(entry) = self.bind_groups.get_mut(&ids) {
+            entry.1 = self.frame;
             return;
         }
         let made = std::time::Instant::now();
@@ -1959,7 +1969,7 @@ impl Renderer {
             layout: &self.texture_layout,
             entries: &entries,
         });
-        self.bind_groups.insert(ids, group);
+        self.bind_groups.insert(ids, (group, self.frame));
         made::add(made::What::BindGroup, made);
     }
 
@@ -2322,6 +2332,7 @@ impl Renderer {
         &self,
         encoder: &'e mut wgpu::CommandEncoder,
         clear: PendingClear,
+        time: &Option<gpu_time::PassTime>,
     ) -> wgpu::RenderPass<'e> {
         let color = clear.color.map_or(wgpu::LoadOp::Load, |c| {
             let unorm = |v: u8| f64::from(v) / 255.0;
@@ -2336,7 +2347,6 @@ impl Renderer {
         let depth = clear
             .depth
             .map_or(wgpu::LoadOp::Load, |z| wgpu::LoadOp::Clear(efb_depth(z)));
-        let time = self.pass_time(gpu_time::Stage::Scene);
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("efb"),
             // With samples, every sample is cleared and the pass resolves them into `efb`.
@@ -2357,7 +2367,7 @@ impl Renderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: gpu_time::writes(&time),
+            timestamp_writes: gpu_time::writes(time),
             ..Default::default()
         })
     }
@@ -2385,7 +2395,8 @@ impl Renderer {
             }
             if clear.color.is_some() || clear.depth.is_some() {
                 let mut encoder = self.device.create_command_encoder(&Default::default());
-                drop(self.efb_pass(&mut encoder, clear));
+                let time = self.pass_time(gpu_time::Stage::Scene);
+                drop(self.efb_pass(&mut encoder, clear, &time));
                 self.queue.submit(encoder);
             }
             return;
@@ -2408,6 +2419,13 @@ impl Renderer {
                 &mut self.indices,
             )
         });
+        let time = self.pass_time(gpu_time::Stage::Scene);
+        let frame = self.frame;
+        for c in &self.commands {
+            if let Some(entry) = self.bind_groups.get_mut(&c.textures) {
+                entry.1 = frame;
+            }
+        }
         let vbytes: &[u8] = bytemuck::cast_slice(&self.vertices);
         if place.is_none()
             && self
@@ -2498,7 +2516,7 @@ impl Renderer {
         let mut changes = [0u64; 4];
         let (mut specialized_calls, mut uber_calls) = (0, 0);
         {
-            let mut pass = self.efb_pass(&mut encoder, clear);
+            let mut pass = self.efb_pass(&mut encoder, clear, &time);
             pass.set_bind_group(2, vgroup, &[]);
             pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
             // Each state set only when it changes.
@@ -2534,7 +2552,7 @@ impl Renderer {
                     changes[1] += 1;
                 }
                 if textures != Some(c.textures) {
-                    pass.set_bind_group(1, &self.bind_groups[&c.textures], &[]);
+                    pass.set_bind_group(1, &self.bind_groups[&c.textures].0, &[]);
                     textures = Some(c.textures);
                     changes[2] += 1;
                 }
@@ -2720,14 +2738,11 @@ impl Renderer {
             },
         );
         for (target, factor) in std::iter::once((id, 1)).chain(scaled.map(|s| (s, self.scale))) {
+            let time = self.pass_time(gpu_time::Stage::EfbCopy);
             let entry = self.textures[target as usize]
                 .as_mut()
                 .expect("copy texture");
             entry.last_used = self.frame;
-            let time = self
-                .timer
-                .as_ref()
-                .and_then(|t| t.pass(gpu_time::Stage::EfbCopy));
             self.copier.copy(
                 &self.device,
                 &self.queue,
@@ -2930,6 +2945,32 @@ impl Renderer {
             self.bind_groups
                 .retain(|ids, _| ids.iter().all(|&id| textures[id as usize].is_some()));
             self.materials_forget_dropped();
+        }
+        // Prune stale texture bind groups even while decoded textures stay under budget.
+        let frame = self.frame;
+        let before = self.bind_groups.len();
+        if before > BIND_GROUP_CAP {
+            self.bind_groups.retain(|_, &mut (_, used)| used >= frame);
+        } else if frame.is_multiple_of(60) {
+            self.bind_groups
+                .retain(|_, &mut (_, used)| frame.saturating_sub(used) < BIND_GROUP_KEPT_FOR);
+        }
+        if self.bind_groups.len() != before {
+            self.materials.forget_bind_groups();
+        }
+    }
+}
+
+/// Frames an unused texture bind group is kept before periodic pruning.
+const BIND_GROUP_KEPT_FOR: u64 = 600;
+/// Cap above which bind groups unused in the last frame are pruned immediately.
+const BIND_GROUP_CAP: usize = 2048;
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if let Some(slot) = self.render_slot.take() {
+            self.queue.drain();
+            drop(slot);
         }
     }
 }
@@ -3454,8 +3495,7 @@ impl Renderer {
                 .expect("the XFB copy")
                 .pipelines
                 .clone();
-            let mut x = xfb::GpuXfb::new(&self.device, &self.queue, &self.efb_view, p);
-            x.timer = self.timer.clone();
+            let x = xfb::GpuXfb::new(&self.device, &self.queue, &self.efb_view, p);
             self.gpu_xfb = Some(x);
         }
     }
@@ -3660,11 +3700,10 @@ impl Renderer {
         self.vertices
             .extend_from_slice(&built.words[d.words.clone()]);
         let base = at as u32;
-        let front_cw = vp.wd < 0.0;
         let mut geometry = std::mem::take(&mut self.mesh_geometry);
         geometry.clear();
         let mut from = d.indices.start;
-        for &(triangles, end) in &self.scratch.runs {
+        for &(_, end) in &self.scratch.runs {
             let first = self.indices.len() as u32;
             self.indices.extend(
                 built.indices[from..end]
@@ -3679,11 +3718,11 @@ impl Renderer {
             geometry.push(Geometry {
                 first,
                 count,
+                // `mesh::build` already culled back faces on the CPU; don't double-cull on the GPU.
                 vertices: Vertices {
                     mesh: true,
-                    // Lines' and points' quads aren't culled.
-                    cull: if triangles { cull as u8 } else { 0 },
-                    front_cw,
+                    cull: 0,
+                    front_cw: false,
                 },
             });
         }
@@ -3761,18 +3800,15 @@ impl Renderer {
             } else {
                 self.gpu_meshes().draw_cpu(first..first + count, stride)
             };
-            let vp_mirrored = vp.wd < 0.0;
+            // `build` already culled back faces on the CPU; leave GPU culling off so Exact and
+            // Fast agree even on eye-plane or snapped sliver triangles.
             Geometry {
                 first: run.start,
                 count,
                 vertices: Vertices {
                     mesh: true,
-                    cull: if primitive < 0xA8 {
-                        gpu_mesh::cull_mode(state) as u8
-                    } else {
-                        0
-                    },
-                    front_cw: vp_mirrored,
+                    cull: 0,
+                    front_cw: false,
                 },
             }
         } else {
@@ -3954,6 +3990,10 @@ impl Renderer {
             let rect = [left, top, right, bottom];
             let (frame, t2) = if self.xfb_on_gpu {
                 self.make_xfb();
+                let xfb_times = [
+                    self.pass_time(gpu_time::Stage::Xfb),
+                    self.pass_time(gpu_time::Stage::Xfb),
+                ];
                 let gpu = self.gpu_xfb.as_mut().expect("the XFB copy");
                 let (texture, width, height) = gpu.copy(
                     &self.device,
@@ -3962,6 +4002,7 @@ impl Renderer {
                     value,
                     rect,
                     (self.scale, self.width),
+                    xfb_times,
                 );
                 let t2 = std::time::Instant::now();
                 let rgba = if self.xfb_readback {
@@ -3984,6 +4025,9 @@ impl Renderer {
             // The frame goes on once everything that draws it is submitted.
             let t3 = std::time::Instant::now();
             self.queue.drain();
+            if let Some(slot) = self.render_slot.take() {
+                slot.finish();
+            }
             if let Some(p) = &mut self.profile {
                 p.drain += t3.elapsed();
                 if let Some(times) = self.queue.take_times() {

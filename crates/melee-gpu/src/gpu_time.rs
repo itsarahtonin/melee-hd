@@ -67,13 +67,25 @@ impl FrameGpu {
 
 /// Queries a frame can have: two a pass.
 const QUERIES: u32 = 1024;
-/// Frames whose queries can be in flight at once; a frame that finds none free isn't timed.
-const SLOTS: usize = 8;
+/// Query slots available across in-flight pending frames, active render/present frames, and
+/// queued finished render frames.
+const SLOTS: usize = 20;
+/// Finished render frames queued for `end_frame` before older unpresented ones are dropped
+/// (e.g. headless runs that never present).
+const MAX_READY_RENDER: usize = 4;
 
 const FREE: u8 = 0;
 const MAPPING: u8 = 1;
 const MAPPED: u8 = 2;
 const FAILED: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UseState {
+    Free,
+    Recording,
+    Ready,
+    Pending,
+}
 
 /// One frame's queries and the buffers they're read back through.
 struct Slot {
@@ -86,18 +98,118 @@ struct Slot {
     overflow: bool,
     /// Where its readback is: free (or recording), mapping, mapped or failed.
     state: Arc<AtomicU8>,
+    /// Ownership lifecycle across render, ready queue, present, and pending readback.
+    use_state: UseState,
+}
+
+impl Slot {
+    fn reset(&mut self) {
+        self.passes.clear();
+        self.overflow = false;
+        self.state.store(FREE, Ordering::Release);
+        self.use_state = UseState::Free;
+    }
+
+    fn alloc_pass(&mut self, stage: Stage) -> Option<PassTime> {
+        let n = self.passes.len() as u32;
+        if 2 * n + 2 > QUERIES {
+            self.overflow = true;
+            return None;
+        }
+        self.passes.push(stage);
+        Some(PassTime {
+            set: self.set.clone(),
+            index: 2 * n,
+        })
+    }
+}
+
+enum ReadyRender {
+    Slot(usize),
+    Untimed,
+}
+
+struct PendingFrame {
+    render: Option<usize>,
+    present: Option<usize>,
 }
 
 struct Inner {
     slots: Vec<Slot>,
-    /// The slot this frame's passes write, if one was free when it started.
-    current: Option<usize>,
-    /// The slots being read back, oldest first.
-    pending: VecDeque<usize>,
+    /// The slot the presenting thread's passes (`GpuTimer::pass`) write, if one was free.
+    present_current: Option<usize>,
+    /// Finished render-thread frame slots (all encoders already submitted via `Ordered::drain`),
+    /// oldest first, waiting to pair with `end_frame`.
+    ready_render: VecDeque<ReadyRender>,
+    /// Frames being read back, oldest first.
+    pending: VecDeque<PendingFrame>,
     /// Nanoseconds a timestamp tick.
     period: f64,
     /// Frames not timed: none free, or a pass left out.
     untimed: u64,
+}
+
+impl Inner {
+    fn take_free(&mut self) -> Option<usize> {
+        let i = self
+            .slots
+            .iter()
+            .position(|s| s.use_state == UseState::Free)?;
+        self.slots[i].use_state = UseState::Recording;
+        Some(i)
+    }
+}
+
+/// Exclusive ownership of a render frame's query slot until its encoders are drained and handed
+/// off (`finish`), or abandoned on drop.
+pub(crate) struct RenderSlot {
+    timer: GpuTimer,
+    slot: Option<usize>,
+    finished: bool,
+}
+
+impl RenderSlot {
+    /// Allocates timestamp queries for a pass in this render frame.
+    pub(crate) fn pass(&mut self, stage: Stage) -> Option<PassTime> {
+        let i = self.slot?;
+        let mut inner = self.timer.0.lock().unwrap();
+        inner.slots[i].alloc_pass(stage)
+    }
+
+    /// Hands this frame's slot to `end_frame` after all encoders referencing it have been
+    /// submitted (`Ordered::drain`).
+    pub(crate) fn finish(mut self) {
+        self.finished = true;
+        let mut inner = self.timer.0.lock().unwrap();
+        let entry = match self.slot.take() {
+            Some(i) if inner.slots[i].passes.is_empty() => {
+                inner.slots[i].reset();
+                return;
+            }
+            Some(i) => {
+                inner.slots[i].use_state = UseState::Ready;
+                ReadyRender::Slot(i)
+            }
+            None => ReadyRender::Untimed,
+        };
+        while inner.ready_render.len() >= MAX_READY_RENDER {
+            if let Some(ReadyRender::Slot(old)) = inner.ready_render.pop_front() {
+                inner.slots[old].reset();
+            }
+        }
+        inner.ready_render.push_back(entry);
+    }
+}
+
+impl Drop for RenderSlot {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Some(i) = self.slot.take()
+        {
+            let mut inner = self.timer.0.lock().unwrap();
+            inner.slots[i].reset();
+        }
+    }
 }
 
 /// Times each render pass on the GPU, by stage. Cloned handles share one timer: the renderer's
@@ -152,7 +264,7 @@ impl GpuTimer {
             return None;
         }
         let bytes = u64::from(QUERIES) * u64::from(wgpu::QUERY_SIZE);
-        let slots = (0..SLOTS)
+        let mut slots: Vec<Slot> = (0..SLOTS)
             .map(|_| Slot {
                 set: device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("gpu time"),
@@ -174,65 +286,108 @@ impl GpuTimer {
                 passes: Vec::with_capacity(QUERIES as usize / 2),
                 overflow: false,
                 state: Arc::new(AtomicU8::new(FREE)),
+                use_state: UseState::Free,
             })
             .collect();
+        slots[0].use_state = UseState::Recording;
         Some(GpuTimer(Arc::new(Mutex::new(Inner {
             slots,
-            current: Some(0),
+            present_current: Some(0),
+            ready_render: VecDeque::new(),
             pending: VecDeque::new(),
             period: f64::from(queue.get_timestamp_period()),
             untimed: 0,
         }))))
     }
 
-    /// Queries for a pass of `stage` in the frame being drawn; none if the frame isn't timed.
-    pub fn pass(&self, stage: Stage) -> Option<PassTime> {
-        let mut inner = self.0.lock().unwrap();
-        let i = inner.current?;
-        let slot = &mut inner.slots[i];
-        let n = slot.passes.len() as u32;
-        if 2 * n + 2 > QUERIES {
-            slot.overflow = true;
-            return None;
+    /// Claims an isolated query slot for a renderer's in-progress frame so concurrent `end_frame`
+    /// calls on the presenting thread cannot resolve unwritten queries.
+    pub(crate) fn begin_render_slot(&self) -> RenderSlot {
+        let slot = self.0.lock().unwrap().take_free();
+        RenderSlot {
+            timer: self.clone(),
+            slot,
+            finished: false,
         }
-        slot.passes.push(stage);
-        Some(PassTime {
-            set: slot.set.clone(),
-            index: 2 * n,
-        })
     }
 
-    /// Ends the frame: its queries are resolved after everything submitted so far and read back
-    /// when the GPU gets there, and the next frame's passes take a free slot, if there is one.
+    /// Queries for a pass of `stage` in the presenting frame; none if the frame isn't timed.
+    pub fn pass(&self, stage: Stage) -> Option<PassTime> {
+        let mut inner = self.0.lock().unwrap();
+        let i = inner.present_current?;
+        inner.slots[i].alloc_pass(stage)
+    }
+
+    /// Ends the frame: its submitted queries (the oldest finished render frame, if any, plus the
+    /// presenting thread's passes) are resolved and read back when the GPU gets there, and the
+    /// next frame takes a free slot, if there is one.
     pub fn end_frame(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let mut inner = self.0.lock().unwrap();
-        match inner.current {
-            Some(i) if !inner.slots[i].passes.is_empty() => {
+        let render = inner.ready_render.pop_front();
+        let present_has_passes = inner
+            .present_current
+            .is_some_and(|i| !inner.slots[i].passes.is_empty());
+        if render.is_none() && inner.present_current.is_some() && !present_has_passes {
+            return;
+        }
+        let render_untimed = matches!(render, Some(ReadyRender::Untimed));
+        let present_untimed = inner.present_current.is_none();
+        if render_untimed || present_untimed {
+            if let Some(ReadyRender::Slot(r)) = render {
+                inner.slots[r].reset();
+            }
+            if let Some(p) = inner.present_current.take() {
+                inner.slots[p].reset();
+            }
+            inner.untimed += 1;
+            inner.present_current = inner.take_free();
+            return;
+        }
+        let r_idx = match render {
+            Some(ReadyRender::Slot(r)) => Some(r),
+            _ => None,
+        };
+        let p_idx = if present_has_passes {
+            inner.present_current.take()
+        } else {
+            None
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu time"),
+        });
+        let mut to_map = [None; 2];
+        for (slot_pos, idx) in [r_idx, p_idx].into_iter().enumerate() {
+            if let Some(i) = idx {
                 let slot = &inner.slots[i];
                 let n = 2 * slot.passes.len() as u32;
                 let bytes = u64::from(n) * u64::from(wgpu::QUERY_SIZE);
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("gpu time"),
-                });
                 encoder.resolve_query_set(&slot.set, 0..n, &slot.resolve, 0);
                 encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, bytes);
-                {
-                    let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
-                    queue.submit([encoder.finish()]);
-                }
-                let state = slot.state.clone();
-                state.store(MAPPING, Ordering::Release);
-                slot.readback
-                    .map_async(wgpu::MapMode::Read, ..bytes, move |r| {
-                        state.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
-                    });
-                inner.pending.push_back(i);
+                to_map[slot_pos] = Some((i, bytes));
             }
-            Some(_) => return,
-            None => inner.untimed += 1,
         }
-        // A frame that starts without a free slot isn't timed, even if one frees partway.
-        inner.current = (0..SLOTS).find(|s| !inner.pending.contains(s));
+        {
+            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+            queue.submit([encoder.finish()]);
+        }
+        for (i, bytes) in to_map.into_iter().flatten() {
+            let slot = &mut inner.slots[i];
+            slot.use_state = UseState::Pending;
+            let state = slot.state.clone();
+            state.store(MAPPING, Ordering::Release);
+            slot.readback
+                .map_async(wgpu::MapMode::Read, ..bytes, move |r| {
+                    state.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
+                });
+        }
+        inner.pending.push_back(PendingFrame {
+            render: r_idx,
+            present: p_idx,
+        });
+        if inner.present_current.is_none() {
+            // A frame that starts without a free slot isn't timed, even if one frees partway.
+            inner.present_current = inner.take_free();
+        }
     }
 
     /// The frames read back since the last call, oldest first. Doesn't wait: the readbacks
@@ -240,32 +395,47 @@ impl GpuTimer {
     pub fn collect(&self) -> Vec<FrameGpu> {
         let mut inner = self.0.lock().unwrap();
         let mut out = Vec::new();
-        while let Some(&i) = inner.pending.front() {
-            let state = inner.slots[i].state.load(Ordering::Acquire);
-            if state == MAPPING {
+        while let Some(front) = inner.pending.front() {
+            let ready = [front.render, front.present]
+                .into_iter()
+                .flatten()
+                .all(|i| inner.slots[i].state.load(Ordering::Acquire) != MAPPING);
+            if !ready {
                 break;
             }
-            inner.pending.pop_front();
+            let frame_slots = inner.pending.pop_front().unwrap();
             let period = inner.period;
-            let slot = &mut inner.slots[i];
-            let mut frame = None;
-            if state == MAPPED {
-                let n = 2 * slot.passes.len() as u64 * u64::from(wgpu::QUERY_SIZE);
-                if let Ok(data) = slot.readback.get_mapped_range(..n) {
-                    let ticks: Vec<u64> = data
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|b| u64::from_le_bytes(*b))
-                        .collect();
-                    frame = (!slot.overflow).then(|| frame_of(&slot.passes, &ticks, period));
+            let mut passes = Vec::new();
+            let mut ticks = Vec::new();
+            let mut valid = true;
+            for i in [frame_slots.render, frame_slots.present]
+                .into_iter()
+                .flatten()
+            {
+                let slot = &mut inner.slots[i];
+                let state = slot.state.load(Ordering::Acquire);
+                if state == MAPPED {
+                    let n = 2 * slot.passes.len() as u64 * u64::from(wgpu::QUERY_SIZE);
+                    if !slot.overflow
+                        && let Ok(data) = slot.readback.get_mapped_range(..n)
+                    {
+                        passes.extend_from_slice(&slot.passes);
+                        ticks.extend(
+                            data.as_chunks::<8>()
+                                .0
+                                .iter()
+                                .map(|b| u64::from_le_bytes(*b)),
+                        );
+                    } else {
+                        valid = false;
+                    }
+                    slot.readback.unmap();
+                } else {
+                    valid = false;
                 }
-                slot.readback.unmap();
+                slot.reset();
             }
-            slot.passes.clear();
-            slot.overflow = false;
-            slot.state.store(FREE, Ordering::Release);
-            match frame.flatten() {
+            match valid.then(|| frame_of(&passes, &ticks, period)).flatten() {
                 Some(f) => out.push(f),
                 None => inner.untimed += 1,
             }
@@ -318,5 +488,82 @@ mod tests {
         // A missing or backwards timestamp: no frame.
         assert!(frame_of(&passes[..1], &[0, 10], 1.0).is_none());
         assert!(frame_of(&passes[..1], &[20, 10], 1.0).is_none());
+    }
+
+    /// An in-flight `RenderSlot` is isolated from concurrent `end_frame` calls on the presenting
+    /// thread until `RenderSlot::finish` hands it off, and then pairs cleanly with `end_frame`.
+    #[test]
+    fn end_frame_does_not_resolve_in_flight_render_slot() {
+        let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Player)
+        else {
+            return;
+        };
+        let Some(timer) = GpuTimer::new(&device, &queue) else {
+            return;
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu time test"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let run_pass = |time: &Option<PassTime>| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("test"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    timestamp_writes: writes(time),
+                    ..Default::default()
+                });
+            }
+            queue.submit([encoder.finish()]);
+        };
+
+        // Start a render frame (pass allocated, NOT yet submitted/finished).
+        let mut render_slot = timer.begin_render_slot();
+        let scene_time = render_slot.pass(Stage::Scene);
+        assert!(scene_time.is_some());
+
+        // Presenting thread calls `end_frame` with its own Present pass while the render frame is
+        // still recording: must NOT resolve the unwritten `scene_time` slot!
+        let present0 = timer.pass(Stage::Present);
+        run_pass(&present0);
+        timer.end_frame(&device, &queue);
+
+        // Now the render thread submits its Scene pass and finishes the slot.
+        run_pass(&scene_time);
+        render_slot.finish();
+
+        // Next presented frame pairs with the finished render slot.
+        let present1 = timer.pass(Stage::Present);
+        run_pass(&present1);
+        timer.end_frame(&device, &queue);
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let frames = timer.collect();
+        assert_eq!(timer.untimed(), 0, "unexpected untimed frames");
+        assert_eq!(frames.len(), 2, "expected two timed frames");
+        assert_eq!(frames[0].passes[Stage::Scene as usize], 0);
+        assert_eq!(frames[0].passes[Stage::Present as usize], 1);
+        assert_eq!(frames[1].passes[Stage::Scene as usize], 1);
+        assert_eq!(frames[1].passes[Stage::Present as usize], 1);
     }
 }

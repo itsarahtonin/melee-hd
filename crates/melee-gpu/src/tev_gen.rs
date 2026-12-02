@@ -587,7 +587,7 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
     let genmode = bp[0x00];
     let ntex = bits(genmode, 0, 4);
     let nstages = (bits(genmode, 10, 4) + 1) as usize;
-    let nind = bits(genmode, 16, 3) as usize;
+    let nind = bits(genmode, 16, 3).min(4) as usize;
     let iref = bp[0x27];
 
     // Stage metadata & liveness.
@@ -762,16 +762,23 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
             let _ = writeln!(s, "    let dx{k} = dpdxCoarse(uv{k});");
             let _ = writeln!(s, "    let dy{k} = dpdyCoarse(uv{k});");
             if need_fuv[k] {
-                let _ = writeln!(s, "    let fuv{k} = fixed(uv{k} - back * (dx{k} + dy{k}));");
+                let _ = writeln!(
+                    s,
+                    "    let fuv{k} = fixed(uv{k} - opaque2(back * (dx{k} + dy{k})));"
+                );
             }
         }
     }
     if need_ras0 {
-        s.push_str("    let c0 = in.c0 - back * (dpdxCoarse(in.c0) + dpdyCoarse(in.c0));\n");
+        s.push_str(
+            "    let c0 = in.c0 - opaque4(back * (dpdxCoarse(in.c0) + dpdyCoarse(in.c0)));\n",
+        );
         s.push_str("    let ras0 = vec4<i32>(clamp(c0, vec4<f32>(0.0), vec4<f32>(255.0)));\n");
     }
     if need_ras1 {
-        s.push_str("    let c1 = in.c1 - back * (dpdxCoarse(in.c1) + dpdyCoarse(in.c1));\n");
+        s.push_str(
+            "    let c1 = in.c1 - opaque4(back * (dpdxCoarse(in.c1) + dpdyCoarse(in.c1)));\n",
+        );
         s.push_str("    let ras1 = vec4<i32>(clamp(c1, vec4<f32>(0.0), vec4<f32>(255.0)));\n");
     }
 
@@ -1322,10 +1329,12 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
         s.push_str("    ze = opaque(ze) - st.fog.y;\n");
         s.push_str("    var fog = opaque(clamp(ze, 0.0, 1.0));\n");
         match fsel {
-            4 => s.push_str("    fog = 1.0 - exp2(-8.0 * fog);\n"),
-            5 => s.push_str("    fog = 1.0 - exp2(-8.0 * fog * fog);\n"),
-            6 => s.push_str("    fog = exp2(-8.0 * (1.0 - fog));\n"),
-            7 => s.push_str("    let f_ = 1.0 - fog; fog = exp2(-8.0 * f_ * f_);\n"),
+            4 => s.push_str("    fog = 1.0 - opaque(exp2(-8.0 * fog));\n"),
+            5 => s.push_str("    fog = 1.0 - opaque(exp2(opaque(-8.0 * fog) * fog));\n"),
+            6 => s.push_str("    fog = exp2(-8.0 * opaque(1.0 - fog));\n"),
+            7 => {
+                s.push_str("    let f_ = opaque(1.0 - fog); fog = exp2(opaque(-8.0 * f_) * f_);\n")
+            }
             _ => {}
         }
         s.push_str("    let fi = i32(fog * 256.0);\n");

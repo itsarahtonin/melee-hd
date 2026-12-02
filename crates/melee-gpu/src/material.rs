@@ -144,6 +144,13 @@ fn vertices_bit(v: Vertices) -> u16 {
     1 << (u16::from(v.mesh) | u16::from(v.cull) << 1 | u16::from(v.front_cw) << 3)
 }
 
+/// Unsupported-feature notes tracked per material record by bit index.
+const NOTES: [&str; 3] = [
+    "indirect texturing",
+    "logic op",
+    "EFB format other than RGB8 and RGBA6",
+];
+
 /// A material made once: everything a draw of it sends but its geometry, data and textures.
 pub(crate) struct Record {
     key: Key,
@@ -152,8 +159,9 @@ pub(crate) struct Record {
     two_passes: bool,
     /// The texture maps its stages sample, a bit each.
     maps: u8,
-    /// What it uses that the renderer doesn't draw (or draws approximately).
-    notes: &'static [&'static str],
+    /// Bitmask into [`NOTES`] of what it uses that the renderer doesn't draw (or draws
+    /// approximately).
+    notes: u8,
     /// Its uniforms, but the draw's data, the textures' levels and the mode.
     uniforms: Box<Uniforms>,
     used: u64,
@@ -171,9 +179,11 @@ struct Resolved {
     tlut: Option<(usize, Box<[u8]>)>,
 }
 
-/// What a flush's uniforms are made of: a record, a pass, the draw's data and the textures'
-/// levels.
-type Made = (u32, u8, Data, [u32; 8]);
+/// What a flush's uniforms are made of: a record, a pass, the draw's data, the textures'
+/// levels, and the anisotropy word.
+type Made = (u32, u8, Data, [u32; 8], u32);
+/// Cached uniforms from the last draw in the flush.
+type LastUniforms = (u32, Data, [u32; 8], u32, [u32; 2]);
 
 /// Frames a material no draw used is kept.
 const KEPT_FOR: u64 = 600;
@@ -191,7 +201,7 @@ pub(crate) struct Materials {
     last_ids: Option<[u32; 8]>,
     /// The flush's uniforms made from records, by what they're made of, and the last draw's.
     uniforms: FxHashMap<Made, u32>,
-    last_uniforms: Option<(u32, Data, [u32; 8], [u32; 2])>,
+    last_uniforms: Option<LastUniforms>,
     /// Whether anisotropic filtering was enabled when records last requested pipelines.
     aniso: bool,
     pub(crate) stats: Stats,
@@ -232,6 +242,11 @@ impl Materials {
     /// Forgets the textures resolved to textures that are gone.
     fn forget_dropped(&mut self, live: impl Fn(u32) -> bool) {
         self.textures.retain(|_, r| live(r.id));
+        self.last_ids = None;
+    }
+
+    /// Invalidates the cached last texture bind group after bind-group pruning.
+    pub(crate) fn forget_bind_groups(&mut self) {
         self.last_ids = None;
     }
 
@@ -293,8 +308,12 @@ impl Renderer {
             r.used = frame;
             (r.maps, r.notes, if r.two_passes { 2 } else { 1 }, r.uid)
         };
-        for &note in notes {
-            self.note(note);
+        if notes != 0 {
+            for (bit, &note) in NOTES.iter().enumerate() {
+                if notes & (1 << bit) != 0 {
+                    self.note(note);
+                }
+            }
         }
         let (ids, levels) = self.material_textures(state, maps, mem);
         if self.materials.last_ids != Some(ids) {
@@ -357,16 +376,16 @@ impl Renderer {
         let made = std::time::Instant::now();
         let mut base = Self::pipeline_key(state);
         base.early_z = self.early_z() && Self::depth_follows_raster(state);
-        let mut notes: Vec<&'static str> = Vec::new();
+        let mut notes = 0u8;
         if bits(state.bp[0x00], 16, 3) != 0 {
-            notes.push("indirect texturing");
+            notes |= 1 << 0;
         }
         let blend = state.bp[0x41];
         if bits(blend, 0, 1) == 0 && bits(blend, 1, 1) != 0 && bits(blend, 12, 4) != 3 {
-            notes.push("logic op");
+            notes |= 1 << 1;
         }
         if bits(state.bp[0x43], 0, 3) > 1 {
-            notes.push("EFB format other than RGB8 and RGBA6");
+            notes |= 1 << 2;
         }
         // As `push_draw`: a z test before texturing still updates depth where the alpha test
         // then fails: a depth pass, then color where depth now matches.
@@ -418,12 +437,7 @@ impl Renderer {
             passes,
             two_passes,
             maps,
-            notes: if notes.is_empty() {
-                &[]
-            } else {
-                // A handful at most, ever: each combination of the three.
-                Box::leak(notes.into_boxed_slice())
-            },
+            notes,
             uniforms,
             used: self.frame,
         };
@@ -446,8 +460,9 @@ impl Renderer {
     /// The flush's uniforms of record `at` with the draw's `data` and the textures' `levels`,
     /// a pass each: the last draw's, made earlier in the flush, or made.
     fn material_uniforms(&mut self, at: u32, data: Data, levels: [u32; 8]) -> [u32; 2] {
-        if let Some((a, d, l, u)) = self.materials.last_uniforms
-            && (a, d, l) == (at, data, levels)
+        let aniso = self.anisotropy().word();
+        if let Some((a, d, l, f, u)) = self.materials.last_uniforms
+            && (a, d, l, f) == (at, data, levels, aniso)
         {
             return u;
         }
@@ -457,7 +472,7 @@ impl Renderer {
         let n = if r.two_passes { 2 } else { 1 };
         let mut out = [0; 2];
         for (k, slot) in out.iter_mut().enumerate().take(n) {
-            let made = (at, k as u8, data, levels);
+            let made = (at, k as u8, data, levels, aniso);
             if let Some(&u) = self.materials.uniforms.get(&made) {
                 *slot = u;
                 continue;
@@ -488,7 +503,7 @@ impl Renderer {
             ];
             // The shader's pixel coordinates are in scaled pixels (as `push_uniforms` sets them).
             u.mode = [r.passes[k].mode, 0, 0, self.scale | (self.width << 4)];
-            u.filtering[0] = self.anisotropy().word();
+            u.filtering[0] = aniso;
             // New in the flush: `made` holds what any of its uniforms are made of.
             let at = self.uniforms.len();
             self.uniforms.extend_from_slice(bytemuck::bytes_of(&u));
@@ -496,7 +511,7 @@ impl Renderer {
             *slot = at as u32;
             self.materials.uniforms.insert(made, *slot);
         }
-        self.materials.last_uniforms = Some((at, data, levels, out));
+        self.materials.last_uniforms = Some((at, data, levels, aniso, out));
         out
     }
 

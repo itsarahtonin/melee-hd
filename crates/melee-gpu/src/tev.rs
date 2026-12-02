@@ -74,7 +74,7 @@ fn masks(bp: &[u32; 256]) -> [u32; 256] {
     m[0x00] = 0x0007_3C0F;
     let ntex = bits(genmode, 0, 4);
     let nstages = bits(genmode, 10, 4) as usize + 1;
-    let nind = bits(genmode, 16, 3) as usize;
+    let nind = bits(genmode, 16, 3).min(4) as usize;
     let mut maps = 0u32;
     let mut swaps = 0u32;
     for n in 0..nstages {
@@ -332,26 +332,35 @@ pub(crate) struct Maker {
 impl Maker {
     fn module(&self, uid: &Uid, early_z: bool, aniso: bool) -> wgpu::ShaderModule {
         let source = uid.source(early_z, aniso);
-        if self.passthrough
-            && let Ok(spv) = compile_fragment_spirv(&source, self.checks)
-        {
-            // SAFETY: `spv` was just parsed and validated with `ValidationFlags::all()` for
-            // `gx.wgsl`'s single fragment entry point `fs_main`.
-            return unsafe {
-                self.device.create_shader_module_passthrough(
-                    wgpu::ShaderModuleDescriptorPassthrough {
-                        entry_points: std::borrow::Cow::Borrowed(&[
-                            wgpu::PassthroughShaderEntryPoint {
-                                name: std::borrow::Cow::Borrowed("fs_main"),
-                                workgroup_size: (0, 0, 0),
+        if self.passthrough {
+            match compile_fragment_spirv(&source, self.checks) {
+                Ok(spv) => {
+                    // SAFETY: `spv` was just parsed and validated with `ValidationFlags::all()` for
+                    // `gx.wgsl`'s single fragment entry point `fs_main`.
+                    return unsafe {
+                        self.device.create_shader_module_passthrough(
+                            wgpu::ShaderModuleDescriptorPassthrough {
+                                entry_points: std::borrow::Cow::Borrowed(&[
+                                    wgpu::PassthroughShaderEntryPoint {
+                                        name: std::borrow::Cow::Borrowed("fs_main"),
+                                        workgroup_size: (0, 0, 0),
+                                    },
+                                ]),
+                                label: Some("gx specialized"),
+                                spirv: Some(std::borrow::Cow::Borrowed(&spv)),
+                                ..Default::default()
                             },
-                        ]),
-                        label: Some("gx specialized"),
-                        spirv: Some(std::borrow::Cow::Borrowed(&spv)),
-                        ..Default::default()
-                    },
-                )
-            };
+                        )
+                    };
+                }
+                Err(e) => {
+                    static LOGGED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("specialized SPIR-V compile failed, falling back to WGSL: {e}");
+                    }
+                }
+            }
         }
         // SAFETY: as gx.wgsl's own module (`Renderer::with_device_efb`): the specialized source
         // has no loops of its own.
@@ -575,13 +584,34 @@ impl Drop for Workers {
 #[derive(Clone, Default)]
 pub struct SharedSpecialized(Arc<Mutex<SharedPipelines>>);
 
+/// How many `(samples, aniso)` buckets `SharedSpecialized` keeps at once: toggling MSAA or
+/// anisotropic filtering back and forth keeps the previous setting warm while evicting older
+/// combinations instead of growing across all four.
+const SHARED_BUCKETS: usize = 2;
+
 /// The shared pipelines: the specialized ones by what each is made for, its TEV configuration,
 /// its samples a pixel and whether anisotropic filtering is enabled; the uber shader's by what
 /// each is made for and its samples.
 #[derive(Default)]
 struct SharedPipelines {
     specialized: FxHashMap<(PipelineKey, Uid, u32, bool), wgpu::RenderPipeline>,
+    /// Most-recently-used `(samples, aniso)` buckets present in `specialized` (newest at back).
+    buckets: Vec<(u32, bool)>,
     uber: FxHashMap<(PipelineKey, u32), wgpu::RenderPipeline>,
+}
+
+impl SharedPipelines {
+    fn touch(&mut self, bucket: (u32, bool)) {
+        if self.buckets.last() == Some(&bucket) {
+            return;
+        }
+        self.buckets.retain(|&b| b != bucket);
+        self.buckets.push(bucket);
+        while self.buckets.len() > SHARED_BUCKETS {
+            let gone = self.buckets.remove(0);
+            self.specialized.retain(|&(_, _, s, a), _| (s, a) != gone);
+        }
+    }
 }
 
 impl SharedSpecialized {
@@ -592,12 +622,15 @@ impl SharedSpecialized {
         samples: u32,
         aniso: bool,
     ) -> Option<wgpu::RenderPipeline> {
-        let s = self.0.lock().unwrap();
-        s.specialized.get(&(key, uid, samples, aniso)).cloned()
+        let mut s = self.0.lock().unwrap();
+        let p = s.specialized.get(&(key, uid, samples, aniso)).cloned()?;
+        s.touch((samples, aniso));
+        Some(p)
     }
 
     fn put(&self, key: PipelineKey, uid: Uid, samples: u32, aniso: bool, p: &wgpu::RenderPipeline) {
         let mut s = self.0.lock().unwrap();
+        s.touch((samples, aniso));
         s.specialized
             .entry((key, uid, samples, aniso))
             .or_insert_with(|| p.clone());
@@ -1841,5 +1874,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Indirect stage counts above 4 in BP 0x00 (bits 16..19 = 5..=7) clamp to 4 in `masks`,
+    /// `Uid::from_words`, `tev_gen::generate`, `compile_fragment_spirv`, and `texture_maps`,
+    /// matching `gx.wgsl` without shift overflow or out-of-range register corruption.
+    #[test]
+    fn indirect_stage_count_above_four_clamps_cleanly() {
+        for nind in 5..=7u32 {
+            let mut bp = [0u32; 256];
+            bp[0x00] = 2 | (nind << 16);
+            bp[0x25] = 0x1234;
+            bp[0x26] = 0x5678;
+            bp[0x27] = 0xFF_FFFF;
+            bp[0x28] = 0x40; // stage 0 enables map 0
+            let uid = Uid::of(&bp, crate::MODE_DRAW);
+            assert_eq!(
+                Uid::from_words(&uid.0),
+                Some(uid),
+                "nind={nind} failed Uid::from_words round-trip"
+            );
+            let m = masks(&bp);
+            // Must not corrupt iref's upper unused bits or stage order register 0x28.
+            assert_eq!(m[0x27], 0xFF_FFFF, "nind={nind} corrupted m[0x27]");
+            assert_eq!(m[0x28], 0x3FF, "nind={nind} corrupted m[0x28]");
+            let src = uid.source(false, false);
+            assert!(
+                !src.contains("ind4"),
+                "nind={nind} emitted out-of-range indirect lookup ind4"
+            );
+            let spv = compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::checked())
+                .unwrap_or_else(|e| panic!("nind={nind} SPIR-V compile failed: {e}"));
+            assert_eq!(spv.first(), Some(&0x0723_0203));
+
+            let mut state = melee_gx::State::new();
+            state.bp = bp;
+            let maps: Vec<usize> = crate::texture_maps(&state).collect();
+            assert_eq!(
+                maps.len(),
+                5,
+                "nind={nind}: 1 TEV map + 4 clamped indirect maps"
+            );
+        }
+    }
+
+    /// `SharedPipelines` retains at most `SHARED_BUCKETS` `(samples, aniso)` buckets so toggling
+    /// MSAA and anisotropic filtering cannot accumulate all four combinations indefinitely.
+    #[test]
+    fn shared_pipelines_caps_bucket_count() {
+        let mut s = SharedPipelines::default();
+        s.touch((1, false));
+        s.touch((1, true));
+        assert_eq!(s.buckets, [(1, false), (1, true)]);
+        s.touch((4, false));
+        assert_eq!(s.buckets, [(1, true), (4, false)]);
+        s.touch((1, true));
+        assert_eq!(s.buckets, [(4, false), (1, true)]);
+        s.touch((4, true));
+        assert_eq!(s.buckets, [(1, true), (4, true)]);
     }
 }

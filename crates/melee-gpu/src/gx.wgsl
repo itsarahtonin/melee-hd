@@ -123,6 +123,14 @@ fn opaque(x: f32) -> f32 {
     return bitcast<f32>(bitcast<u32>(x) ^ st.mode.y);
 }
 
+fn opaque2(x: vec2<f32>) -> vec2<f32> {
+    return bitcast<vec2<f32>>(bitcast<vec2<u32>>(x) ^ vec2<u32>(st.mode.y));
+}
+
+fn opaque4(x: vec4<f32>) -> vec4<f32> {
+    return bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) ^ vec4<u32>(st.mode.y));
+}
+
 fn bits(v: u32, at: u32, width: u32) -> u32 {
     return (v >> at) & ((1u << width) - 1u);
 }
@@ -550,9 +558,9 @@ fn fs_main(in: Varyings) -> Out {
     // The GPU interpolates where coverage is sampled, 9/16 into the pixel; GX's rasterizer
     // evaluates attributes at 0.495 into it. Back by the difference, along the attributes' slopes.
     let back = 0.5625 - 0.495;
-    let fixed_uv = array<vec2<i32>, 8>(fixed(uv[0] - back * (dx[0] + dy[0])), fixed(uv[1] - back * (dx[1] + dy[1])), fixed(uv[2] - back * (dx[2] + dy[2])), fixed(uv[3] - back * (dx[3] + dy[3])), fixed(uv[4] - back * (dx[4] + dy[4])), fixed(uv[5] - back * (dx[5] + dy[5])), fixed(uv[6] - back * (dx[6] + dy[6])), fixed(uv[7] - back * (dx[7] + dy[7])));
-    let c0 = in.c0 - back * (dpdxCoarse(in.c0) + dpdyCoarse(in.c0));
-    let c1 = in.c1 - back * (dpdxCoarse(in.c1) + dpdyCoarse(in.c1));
+    let fixed_uv = array<vec2<i32>, 8>(fixed(uv[0] - opaque2(back * (dx[0] + dy[0]))), fixed(uv[1] - opaque2(back * (dx[1] + dy[1]))), fixed(uv[2] - opaque2(back * (dx[2] + dy[2]))), fixed(uv[3] - opaque2(back * (dx[3] + dy[3]))), fixed(uv[4] - opaque2(back * (dx[4] + dy[4]))), fixed(uv[5] - opaque2(back * (dx[5] + dy[5]))), fixed(uv[6] - opaque2(back * (dx[6] + dy[6]))), fixed(uv[7] - opaque2(back * (dx[7] + dy[7]))));
+    let c0 = in.c0 - opaque4(back * (dpdxCoarse(in.c0) + dpdyCoarse(in.c0)));
+    let c1 = in.c1 - opaque4(back * (dpdxCoarse(in.c1) + dpdyCoarse(in.c1)));
 
     let ras0 = vec4<i32>(clamp(c0, vec4<f32>(0.0), vec4<f32>(255.0)));
     let ras1 = vec4<i32>(clamp(c1, vec4<f32>(0.0), vec4<f32>(255.0)));
@@ -784,10 +792,10 @@ fn fs_main(in: Varyings) -> Out {
         ze = opaque(ze) - st.fog.y;
         var fog = opaque(clamp(ze, 0.0, 1.0));
         switch fsel {
-            case 4u: { fog = 1.0 - exp2(-8.0 * fog); }
-            case 5u: { fog = 1.0 - exp2(-8.0 * fog * fog); }
-            case 6u: { fog = exp2(-8.0 * (1.0 - fog)); }
-            case 7u: { let f = 1.0 - fog; fog = exp2(-8.0 * f * f); }
+            case 4u: { fog = 1.0 - opaque(exp2(-8.0 * fog)); }
+            case 5u: { fog = 1.0 - opaque(exp2(opaque(-8.0 * fog) * fog)); }
+            case 6u: { fog = exp2(-8.0 * opaque(1.0 - fog)); }
+            case 7u: { let f = opaque(1.0 - fog); fog = exp2(opaque(-8.0 * f) * f); }
             default: {}
         }
         let fi = i32(fog * 256.0);

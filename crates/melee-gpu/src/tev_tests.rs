@@ -170,7 +170,7 @@ pub(crate) fn quad(rng: &mut Rng) -> [GpuVertex; 6] {
 /// buffer (wgpu's `DEPTH_TEXTURE_AND_BUFFER_COPIES`: the renderers never do, the tests alone read
 /// depth that way).
 pub(crate) fn read_depth(r: &Renderer) -> Vec<u8> {
-    if crate::needs::serial(&r.device) {
+    if crate::needs::serial(&r.device) || r.samples > 1 {
         return Vec::new();
     }
     let (width, height) = (EFB_WIDTH, EFB_HEIGHT);
@@ -343,6 +343,62 @@ fn check(seed: u64, configs: u32) {
 #[test]
 fn specialized_shaders_draw_as_the_uber_shader() {
     check(0x9E37_79B9_7F4A_7C15, 48);
+}
+
+/// Same check with a multisampled EFB (`samples = 4`), verifying uber-vs-specialized parity
+/// and draw determinism under MSAA across Vulkan and DirectX 12.
+#[test]
+fn specialized_shaders_draw_as_the_uber_shader_msaa() {
+    let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Plain) else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    if crate::needs::serial(&device) {
+        eprintln!("skipped: GL draws one sample a pixel and no specialized shader");
+        return;
+    }
+    let mut r = Renderer::with_device_msaa(device, queue, 1, 4);
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let (ids, levels) = textures(&mut r, &mut rng);
+    let mut drawn = 0;
+    let configs = 24;
+    for i in 0..configs {
+        let s = state(&mut rng);
+        let vs = quad(&mut rng);
+        let mode = if rng.below(6) == 0 {
+            MODE_DEPTH_ONLY
+        } else {
+            MODE_DRAW
+        };
+        let uber = draw(&mut r, &s, &vs, ids, levels, mode, TevMode::Off);
+        let uber2 = draw(&mut r, &s, &vs, ids, levels, mode, TevMode::Off);
+        if let Some(at) = (0..uber.0.len()).find(|&j| uber.0[j] != uber2.0[j]) {
+            let p = at / 4;
+            panic!(
+                "msaa config {i}: uber non-deterministic at ({}, {}): {:?} vs {:?}",
+                p % EFB_WIDTH as usize,
+                p / EFB_WIDTH as usize,
+                &uber.0[p * 4..p * 4 + 4],
+                &uber2.0[p * 4..p * 4 + 4],
+            );
+        }
+        let special = draw(&mut r, &s, &vs, ids, levels, mode, TevMode::Sync);
+        if let Some(at) = (0..uber.0.len()).find(|&j| uber.0[j] != special.0[j]) {
+            let p = at / 4;
+            panic!(
+                "msaa config {i}: color differs at ({}, {}): uber {:?}, specialized {:?}\n{}",
+                p % EFB_WIDTH as usize,
+                p / EFB_WIDTH as usize,
+                &uber.0[p * 4..p * 4 + 4],
+                &special.0[p * 4..p * 4 + 4],
+                tev::Uid::of(&s.bp, mode).source(false, false)
+            );
+        }
+        if uber.0.chunks(4).any(|c| c != [10, 200, 30, 140]) {
+            drawn += 1;
+        }
+    }
+    assert!(drawn > configs / 4, "only {drawn} of {configs} drew");
 }
 
 /// Many more configurations (minutes: each specialized pipeline compiles).

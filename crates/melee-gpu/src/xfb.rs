@@ -275,8 +275,6 @@ pub(crate) struct GpuXfb {
     /// refresh rate.
     shown: Vec<wgpu::Texture>,
     next_shown: usize,
-    /// Times the copy's passes, when set.
-    pub timer: Option<crate::GpuTimer>,
 }
 
 /// How many frames shown are kept for reuse.
@@ -419,7 +417,6 @@ impl GpuXfb {
             yuyv: None,
             shown: Vec::new(),
             next_shown: 0,
-            timer: None,
         }
     }
 
@@ -435,6 +432,7 @@ impl GpuXfb {
 
     /// Copies `rect` (left, top, right, bottom) of the EFB to the XFB as BP 0x52 value `value`
     /// asks, after everything already submitted, and returns the frame shown with its size.
+    #[allow(clippy::too_many_arguments)]
     pub fn copy(
         &mut self,
         device: &wgpu::Device,
@@ -443,6 +441,7 @@ impl GpuXfb {
         value: u32,
         rect: [u32; 4],
         (scale, efb_width): (u32, u32),
+        times: [Option<crate::gpu_time::PassTime>; 2],
     ) -> (wgpu::Texture, u32, u32) {
         // A scaled EFB copies out a scaled frame: the copy's rectangle in scaled pixels, the
         // EFB `scale` times the console's tall and `efb_width` wide for its 640.
@@ -577,14 +576,13 @@ impl GpuXfb {
             ],
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        for (view, pipeline, group) in [
+        for ((view, pipeline, group), time) in [
             (&yuyv_view, &self.pipelines.encode, &self.encode_group),
             (&shown_view, &self.pipelines.decode, &decode_group),
-        ] {
-            let time = self
-                .timer
-                .as_ref()
-                .and_then(|t| t.pass(crate::gpu_time::Stage::Xfb));
+        ]
+        .into_iter()
+        .zip(times)
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("xfb"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
