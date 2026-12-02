@@ -996,7 +996,8 @@ impl Renderer {
         let mut geometry = std::mem::take(&mut self.mesh_geometry);
         geometry.clear();
         let mut from = d.indices.start;
-        for &(_, end) in &self.scratch.runs {
+        let front_cw = vp.wd < 0.0;
+        for &(triangles, end) in &self.scratch.runs {
             let first = self.indices.len() as u32;
             self.indices.extend(
                 built.indices[from..end]
@@ -1011,8 +1012,9 @@ impl Renderer {
             geometry.push(Geometry {
                 first,
                 count,
-                // `mesh::build` already culled back faces on the CPU; don't double-cull on the GPU.
-                vertices: Vertices::cpu_mesh(),
+                // Match `draw_gpu_mesh`'s pipeline key so a first frame built on the CPU while
+                // transforms compile hits the shipped first-run pipeline list.
+                vertices: Vertices::for_mesh(if triangles { cull as u8 } else { 0 }, front_cw),
             });
         }
         self.built = built;

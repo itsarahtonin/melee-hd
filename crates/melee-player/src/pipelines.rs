@@ -191,10 +191,14 @@ fn boot_head(ruleset: Ruleset) -> usize {
 }
 
 fn boot_head_with(ruleset: Ruleset, shipped: bool) -> usize {
+    boot_head_from(SHIPPED_FIRST_RUN, ruleset, shipped)
+}
+
+fn boot_head_from(first_run: &str, ruleset: Ruleset, shipped: bool) -> usize {
     if !shipped {
         return BOOT_HEAD;
     }
-    let (spec, _) = first_run_indices(SHIPPED_FIRST_RUN, ruleset);
+    let (spec, _) = first_run_indices(first_run, ruleset);
     if spec.is_empty() {
         BOOT_HEAD
     } else {
@@ -452,8 +456,18 @@ mod tests {
             (vec![10, 11], vec![1])
         );
         assert_eq!(pick_indices(&[10, 20, 30], &[2, 0, 99]), vec![30, 10]);
+        assert_eq!(boot_head_from(sample, Ruleset::Slippi, true), 4);
+        assert_eq!(boot_head_from(sample, Ruleset::Vanilla, true), 2);
+        assert_eq!(boot_head_from(sample, Ruleset::Vanilla, false), BOOT_HEAD);
         assert_eq!(boot_head_with(Ruleset::Slippi, true), BOOT_HEAD);
-        assert_eq!(boot_head_with(Ruleset::Vanilla, true), 7);
+        assert_eq!(
+            boot_head_with(Ruleset::Vanilla, true),
+            BOOT_HEAD.min(
+                first_run_indices(SHIPPED_FIRST_RUN, Ruleset::Vanilla)
+                    .0
+                    .len()
+            )
+        );
         assert_eq!(boot_head_with(Ruleset::Vanilla, false), BOOT_HEAD);
     }
 
@@ -618,9 +632,14 @@ mod tests {
                 s.recycle(f);
             }
             let r = r.into_renderer();
-            assert_eq!(r.made_ahead(), transforms_made, "{case}");
+            let made = r.made_ahead();
             let rs_asked = r.specialized_keys();
             let rs_uber = r.pipeline_keys();
+            // Made now, before dropping the renderer (and before any asserting panic could drop
+            // `r` ahead of `release` and block on the 600 s hold).
+            drop(release);
+            drop(r);
+            assert_eq!(made, transforms_made, "{case}");
             let (rs_spec_idx, rs_uber_idx) = first_run_indices(SHIPPED_FIRST_RUN, ruleset);
             let rs_places: Vec<Option<usize>> = rs_asked
                 .iter()
@@ -653,8 +672,6 @@ mod tests {
             );
             asked.extend(rs_asked);
             asked_uber.extend(rs_uber);
-            // Made now, before the renderer waits for them as it goes.
-            drop(release);
         }
         {
             let at = |e: &Vec<u32>| shipped.iter().position(|s| s == e);
