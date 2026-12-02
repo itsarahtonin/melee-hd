@@ -348,7 +348,7 @@ impl Post {
         timer: Option<&GpuTimer>,
     ) {
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.draw_into(
+        if self.draw_into_inner(
             device,
             queue,
             &mut encoder,
@@ -357,15 +357,17 @@ impl Post {
             rect,
             filters,
             timer,
-        );
-        let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
-        queue.submit([encoder.finish()]);
+        ) {
+            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+            queue.submit([encoder.finish()]);
+        }
     }
 
     /// Draws `frame` into `view` at `rect` through `filters` into `encoder`, without submitting
     /// it, so a caller can combine post-processing with overlays and [`GpuTimer::end_frame_into`]
-    /// in a single submission. When a RetroArch preset is ready, wraps its passes in a validation
-    /// error scope so a preset GPU error drops the preset instead of failing the device.
+    /// in a single submission. When a RetroArch preset is ready, encodes and submits its passes in
+    /// a dedicated command encoder inside a validation error scope so deferred preset GPU errors
+    /// drop the preset and fall back into `encoder` instead of failing the device.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_into(
         &mut self,
@@ -378,23 +380,67 @@ impl Post {
         filters: &Filters,
         timer: Option<&GpuTimer>,
     ) {
+        let _ = self.draw_into_inner(device, queue, encoder, frame, view, rect, filters, timer);
+    }
+
+    /// Encodes `frame` into `encoder`, or submits a ready preset in its own validation-scoped
+    /// encoder. Returns `true` when passes were encoded into `encoder`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_into_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Texture,
+        view: &wgpu::TextureView,
+        rect: [f32; 4],
+        filters: &Filters,
+        timer: Option<&GpuTimer>,
+    ) -> bool {
         self.want(device, queue, filters);
         self.preset.poll_now();
         let preset_ready = matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_))
             && self.preset.is_ready();
-        // Only open a device-wide validation error scope when the preset is actually ready to draw
-        // and no loader thread holds a scope on the same device.
-        let scope_guard = preset_ready.then(preset::try_lock_error_scope).flatten();
-        let scope = scope_guard
-            .as_ref()
-            .map(|_| device.push_error_scope(wgpu::ErrorFilter::Validation));
+        if preset_ready {
+            // Only open a device-wide validation error scope when the preset is actually ready to
+            // draw and no loader thread holds a scope on the same device. Finish and submit the
+            // preset's dedicated encoder inside the scope so deferred command-encoder / render-pass
+            // validation errors fail the preset cleanly without poisoning `encoder`.
+            let scope_guard = preset::try_lock_error_scope();
+            let scope = scope_guard
+                .as_ref()
+                .map(|_| device.push_error_scope(wgpu::ErrorFilter::Validation));
+            let mut preset_encoder = device.create_command_encoder(&Default::default());
+            self.encode_inner(
+                device,
+                queue,
+                &mut preset_encoder,
+                frame,
+                view,
+                rect,
+                filters,
+                timer,
+                false,
+            );
+            {
+                let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+                queue.submit([preset_encoder.finish()]);
+            }
+            let err = scope.and_then(|s| pollster::block_on(s.pop()));
+            drop(scope_guard);
+            if let Some(e) = err {
+                self.preset.failed(e.to_string());
+                self.encode_inner(
+                    device, queue, encoder, frame, view, rect, filters, timer, false,
+                );
+                return true;
+            }
+            return false;
+        }
         self.encode_inner(
             device, queue, encoder, frame, view, rect, filters, timer, false,
         );
-        if let Some(e) = scope.and_then(|s| pollster::block_on(s.pop())) {
-            self.preset.failed(e.to_string());
-        }
-        drop(scope_guard);
+        true
     }
 
     /// Encodes `frame` drawn into `view` (`w` by `h`, cleared to black around it) at `rect`

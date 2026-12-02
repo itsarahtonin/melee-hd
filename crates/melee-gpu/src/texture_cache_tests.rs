@@ -107,3 +107,31 @@ fn a_draw_takes_the_texture_prepared_from_its_bytes() {
     id(&mut r, 0x480);
     assert_eq!(r.textures.iter().flatten().count(), made + 1, "other bytes");
 }
+
+/// When `bind_groups` exceeds `BIND_GROUP_CAP`, `evict` (which runs right after `self.frame += 1`
+/// at end of frame) drops stale entries while keeping bind groups used in the just-finished frame.
+#[test]
+fn evict_over_bind_group_cap_keeps_just_finished_frame_entries() {
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    let cap = crate::textures::BIND_GROUP_CAP;
+    r.frame = 10;
+    let id = r.add_texture(4, 4, &[vec![0x80; 64]]);
+    let active_a = [id, 0, 0, 0, 0, 0, 0, 0];
+    r.bind_group(active_a);
+    let group = r.bind_groups[&active_a].0.clone();
+    let active_b = [id, id, 0, 0, 0, 0, 0, 0];
+    r.bind_groups.insert(active_b, (group.clone(), 10));
+    for i in 1..=cap as u32 {
+        r.bind_groups
+            .insert([0, 0, 0, 0, 0, 0, 0, i], (group.clone(), 5));
+    }
+    assert!(r.bind_groups.len() > cap);
+    // Mirror `lib.rs` end-of-frame order: `self.frame += 1; self.evict();`.
+    r.frame += 1;
+    r.evict();
+    assert_eq!(r.bind_groups.len(), 2);
+    assert!(r.bind_groups.contains_key(&active_a));
+    assert!(r.bind_groups.contains_key(&active_b));
+}

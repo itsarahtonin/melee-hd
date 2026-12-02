@@ -698,18 +698,25 @@ impl<'a> Blend<'a> {
     }
 
     /// A laid-out `SisText`'s blended 3D view, background, depth, and glyph source for its `n`th
-    /// drawing this frame: none when t >= 1 or A did not draw it.
-    pub fn sis_text(&self, d: &TextDraw, n: u16, unshake: bool) -> Option<BlendedSisText<'a>> {
+    /// drawing this frame (`b_view` as B draws it, without its camera's shake when `unshake`, as
+    /// A's then is): none when t >= 1 or A did not draw it.
+    pub fn sis_text(
+        &self,
+        d: &TextDraw,
+        b_view: Option<Mtx34>,
+        n: u16,
+        unshake: bool,
+    ) -> Option<BlendedSisText<'a>> {
         if self.t >= 1.0 {
             return None;
         }
         let a = self.from.sis_texts.get(&(d.text, n))?;
-        let view = match (a.view, d.view) {
+        let view = match (a.view, b_view) {
             (Some(av), Some(bv)) => {
                 let from = self.unshaken(av, a.camera, unshake);
                 Some(moving_mtx(&from, &bv, self.t))
             }
-            _ => d.view,
+            _ => b_view,
         };
         let same_content = a.rect_len as usize == d.glyphs.len()
             && a.codes_hash == glyph_codes_hash(&d.glyphs)
@@ -1837,7 +1844,7 @@ mod tests {
                 from: &capture,
                 t: 1.0
             }
-            .sis_text(&b_td, 0, false)
+            .sis_text(&b_td, b_td.view, 0, false)
             .is_none()
         );
         // At t = 0.0: exact A.
@@ -1845,7 +1852,7 @@ mod tests {
             from: &capture,
             t: 0.0,
         }
-        .sis_text(&b_td, 0, false)
+        .sis_text(&b_td, b_td.view, 0, false)
         .expect("blended");
         assert_eq!(at0.view, a_td.view);
         assert_eq!(at0.background, Some([10.0, 20.0, 110.0, 50.0]));
@@ -1859,7 +1866,7 @@ mod tests {
             from: &capture,
             t: 0.5,
         }
-        .sis_text(&b_td, 0, false)
+        .sis_text(&b_td, b_td.view, 0, false)
         .expect("blended");
         assert!(close(
             &at5.view.unwrap(),
@@ -1880,7 +1887,7 @@ mod tests {
             from: &capture,
             t: 0.5,
         }
-        .sis_text(&changed, 0, false)
+        .sis_text(&changed, changed.view, 0, false)
         .expect("blended");
         assert!(ch5.from_rects.is_none());
         assert_eq!(ch5.background, Some([10.0, 16.0, 110.0, 46.0]));
@@ -1892,7 +1899,7 @@ mod tests {
             from: &capture,
             t: 0.5,
         }
-        .sis_text(&jumped, 0, false)
+        .sis_text(&jumped, jumped.view, 0, false)
         .expect("blended");
         assert!(jp5.from_rects.is_none());
     }

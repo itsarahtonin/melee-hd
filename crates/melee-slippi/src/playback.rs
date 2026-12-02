@@ -66,7 +66,7 @@ pub fn playback_codes(source: &[u8]) -> Vec<u8> {
     };
     let mut out = Vec::new();
     let mut at = 0;
-    while at + 8 <= source.len() {
+    while source.len().saturating_sub(at) >= 8 {
         let kind = source[at] & 0xFE;
         let address = (word(at) & 0x01FF_FFFF) | 0x8000_0000;
         let len = match kind {

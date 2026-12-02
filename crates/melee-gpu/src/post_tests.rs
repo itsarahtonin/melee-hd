@@ -289,12 +289,17 @@ fn draw_into_matches_draw_across_repeated_frames() {
     }
 }
 
+/// Serializes preset tests that observe process-wide `preset::ERROR_SCOPE` / `ACTIVE_LOADERS`.
+#[cfg(feature = "presets")]
+static PRESET_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A RetroArch preset of one pass that inverts the picture draws it inverted, through
 /// librashader on the device; a preset that can't be loaded (a shader that doesn't compile, a
 /// file that isn't there) says why and leaves the picture as it is without one.
 #[cfg(feature = "presets")]
 #[test]
 fn a_preset_draws_and_one_that_fails_leaves_the_picture() {
+    let _serial = PRESET_TESTS.lock().unwrap_or_else(|p| p.into_inner());
     use crate::preset::State;
     let Some((device, queue)) = device() else {
         return;
@@ -346,6 +351,7 @@ fn a_preset_draws_and_one_that_fails_leaves_the_picture() {
 #[cfg(feature = "presets")]
 #[test]
 fn the_built_in_crt_royale_draws_a_crt() {
+    let _serial = PRESET_TESTS.lock().unwrap_or_else(|p| p.into_inner());
     use crate::preset::State;
     let Some((device, queue)) = device() else {
         return;
@@ -438,6 +444,7 @@ fn the_built_in_crt_royale_draws_a_crt() {
 #[cfg(feature = "presets")]
 #[test]
 fn preset_drop_joins_in_flight_loaders_and_draw_avoids_scope_race() {
+    let _serial = PRESET_TESTS.lock().unwrap_or_else(|p| p.into_inner());
     let Some((device, queue)) = device() else {
         return;
     };
@@ -504,5 +511,118 @@ fn preset_drop_joins_in_flight_loaders_and_draw_avoids_scope_race() {
         crate::preset::try_lock_error_scope().is_some(),
         "validation error scope lock remained held after Post::drop"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Post::draw_into` renders a ready RetroArch preset cleanly and catches deferred command-encoder
+/// / render-pass validation errors inside its validation error scope, failing the preset instead
+/// of leaking an uncaptured error to the device.
+#[cfg(feature = "presets")]
+#[test]
+fn draw_into_with_preset_draws_and_catches_validation_error() {
+    let _serial = PRESET_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    use crate::preset::State;
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("melee-gpu-preset-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let invert = crate::testing::write_preset(&dir, "invert", crate::testing::INVERT_PRESET);
+    let (w, h) = (16, 8);
+    let rgba: Vec<u8> = (0..w * h)
+        .flat_map(|i| [(i * 2) as u8, 40, 200, 255])
+        .collect();
+    let frame = texture(&device, &queue, w, h, &rgba);
+    let make_target = |format: wgpu::TextureFormat| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("post preset scope test"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
+    let good_target = make_target(wgpu::TextureFormat::Rgba8Unorm);
+    let good_view = good_target.create_view(&Default::default());
+    let rect = [0.0, 0.0, w as f32, h as f32];
+    let filters = Filters {
+        screen: Screen::Preset(invert),
+        ..Filters::OFF
+    };
+    let mut post = Post::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    post.wait_for_preset(&device, &queue, &filters);
+    assert_eq!(post.preset_state(), State::Ready);
+
+    // Happy path through `draw_into`: preset runs and inverts the picture.
+    let mut encoder = device.create_command_encoder(&Default::default());
+    post.draw_into(
+        &device,
+        &queue,
+        &mut encoder,
+        &frame,
+        &good_view,
+        rect,
+        &filters,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+    assert_eq!(post.preset_state(), State::Ready);
+    let inverted: Vec<u8> = rgba
+        .chunks(4)
+        .flat_map(|p| [255 - p[0], 255 - p[1], 255 - p[2], 255])
+        .collect();
+    assert_eq!(
+        crate::post::read_rgba8(&device, &queue, &good_target),
+        inverted
+    );
+
+    // Deferred render-pass validation error (target format mismatches Post's pipeline format)
+    // must be caught inside `draw_into`'s error scope on `preset_encoder.finish()` + submit,
+    // marking the preset failed rather than escaping as an uncaptured device error.
+    let bad_target = make_target(wgpu::TextureFormat::Bgra8Unorm);
+    let bad_view = bad_target.create_view(&Default::default());
+    let mut bad_encoder = device.create_command_encoder(&Default::default());
+    let fallback_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    post.draw_into(
+        &device,
+        &queue,
+        &mut bad_encoder,
+        &frame,
+        &bad_view,
+        rect,
+        &filters,
+        None,
+    );
+    let _ = bad_encoder.finish();
+    let _ = pollster::block_on(fallback_scope.pop());
+    let State::Failed(why) = post.preset_state() else {
+        panic!(
+            "expected preset to fail on deferred validation error, got {:?}",
+            post.preset_state()
+        );
+    };
+    assert!(!why.is_empty());
+
+    // Subsequent `draw_into` on a valid target draws the clean non-preset fallback.
+    let mut encoder = device.create_command_encoder(&Default::default());
+    post.draw_into(
+        &device,
+        &queue,
+        &mut encoder,
+        &frame,
+        &good_view,
+        rect,
+        &filters,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+    assert_eq!(crate::post::read_rgba8(&device, &queue, &good_target), rgba);
     let _ = std::fs::remove_dir_all(&dir);
 }

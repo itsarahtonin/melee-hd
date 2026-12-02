@@ -32,17 +32,18 @@ impl Ctx<'_> {
         } else {
             self.hsd.state.set_z_mode(self.gx, false, GX_NEVER, false);
         }
+        let b_view = d.view.map(|v| self.hsd.unshaken(&v));
         let occ = self.blend.map(|_| self.hsd.motion.next_sis_text(d.text));
         let blended = match (self.blend, occ) {
             (Some(b), Some(n)) if self.hsd.motion.camera_blends => {
-                b.sis_text(d, n, self.hsd.no_screen_shake)
+                b.sis_text(d, b_view, n, self.hsd.no_screen_shake)
             }
             _ => None,
         };
         let view = blended
             .as_ref()
             .and_then(|x| x.view)
-            .or(d.view)
+            .or(b_view)
             .unwrap_or_else(|| self.hsd.view_mtx());
         let gx = &mut *self.gx;
         gx.set_current_mtx(0);

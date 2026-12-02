@@ -32,7 +32,7 @@ pub const COPY_KEPT_FOR: u64 = 120;
 /// Frames an unused texture bind group is kept before periodic pruning.
 const BIND_GROUP_KEPT_FOR: u64 = 600;
 /// Cap above which bind groups unused in the last frame are pruned immediately.
-const BIND_GROUP_CAP: usize = 2048;
+pub(crate) const BIND_GROUP_CAP: usize = 2048;
 
 /// The textures to drop at frame `frame`, of `entries` (each its slot, the frame it was last
 /// used and its decoded bytes, 0 for a copy's): copies unused for [`COPY_KEPT_FOR`] frames, and
@@ -756,7 +756,8 @@ impl Renderer {
         let frame = self.frame;
         let before = self.bind_groups.len();
         if before > BIND_GROUP_CAP {
-            self.bind_groups.retain(|_, &mut (_, used)| used >= frame);
+            self.bind_groups
+                .retain(|_, &mut (_, used)| frame.saturating_sub(used) <= 1);
         } else if frame.is_multiple_of(60) {
             self.bind_groups
                 .retain(|_, &mut (_, used)| frame.saturating_sub(used) < BIND_GROUP_KEPT_FOR);
