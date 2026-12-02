@@ -301,31 +301,25 @@ impl Present {
 
 /// How the next window presents.
 pub fn set_present(present: Present) {
-    *PRESENT.lock().unwrap() = present;
+    *PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = present;
 }
 
 /// The aspect ratio to show frames at.
 pub fn set_aspect(aspect: f32) {
-    *ASPECT.lock().unwrap() = aspect;
+    *ASPECT.lock().unwrap_or_else(|e| e.into_inner()) = aspect;
 }
 
 /// Texture filtering for every renderer from their next draw, and the present's filters from
-/// the next frame. Supersampling's factor multiplies the internal scale ([`supersampling`]).
+/// the next frame.
 pub fn set_filters(anisotropy: melee_gpu::Anisotropy, filters: melee_gpu::post::Filters) {
     ANISOTROPY.store(anisotropy.samples(), Ordering::Relaxed);
-    *FILTERS.lock().unwrap() = filters;
-}
-
-/// Supersampling's factor per side (1 when off): the EFB is drawn this many times the internal
-/// scale (at most the largest scale), and filtered down at the present.
-pub fn supersampling() -> u32 {
-    FILTERS.lock().unwrap().supersampling.max(1)
+    *FILTERS.lock().unwrap_or_else(|e| e.into_inner()) = filters;
 }
 
 /// The preset `screen` draws through as the present last found it: loading, ready, or why it
 /// can't draw (the settings panel says so); none while the present hasn't been asked for it.
 pub fn preset_state(screen: &melee_gpu::post::Screen) -> Option<melee_gpu::preset::State> {
-    match &*PRESET.lock().unwrap() {
+    match &*PRESET.lock().unwrap_or_else(|e| e.into_inner()) {
         Some((filters, state)) if filters.screen == *screen => Some(state.clone()),
         _ => None,
     }
@@ -334,7 +328,7 @@ pub fn preset_state(screen: &melee_gpu::post::Screen) -> Option<melee_gpu::prese
 /// Since when the Screen filter's preset has been loading, while the window's present last
 /// found it loading: the settings panel shows the meter once that's slow.
 pub fn preset_loading_since() -> Option<Instant> {
-    *PRESET_LOADING.lock().unwrap()
+    *PRESET_LOADING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Windows from now on let the flicker scan copy what they present ([`crate::flicker`]).
@@ -344,7 +338,7 @@ pub fn set_scanned(on: bool) {
 
 /// The window's first size.
 pub fn set_size(size: (u32, u32)) {
-    *SIZE.lock().unwrap() = size;
+    *SIZE.lock().unwrap_or_else(|e| e.into_inner()) = size;
 }
 
 /// The adapter's name and backend, for messages.

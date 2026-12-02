@@ -111,7 +111,7 @@ pub fn export() -> Option<String> {
         saves::export_gci(&dir)
     };
     let r = match bytes {
-        Some(b) => std::fs::write(&path, b).map_err(|e| e.to_string()),
+        Some(b) => melee_save::card::write_atomic(&path, &b).map_err(|e| e.to_string()),
         None => Err(Text::ExportNoSave.get().to_owned()),
     };
     match r {

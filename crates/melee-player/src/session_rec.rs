@@ -157,7 +157,7 @@ impl Writer {
             std::fs::create_dir_all(dir)?;
         }
         if let Some(card) = &setup.card {
-            std::fs::write(path.with_extension("card"), card)?;
+            melee_save::card::write_atomic(path.with_extension("card"), card)?;
         }
         let mut out = BufWriter::new(File::create(path)?);
         out.write_all(&header(setup, setup.card.is_some()))?;

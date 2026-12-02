@@ -329,10 +329,7 @@ impl Drawer {
         if fast {
             renderer.share_transforms(own);
         }
-        let mut frames = melee_render::frame::Frames::new();
-        frames.space.load_dol(&session.dol);
-        frames.hsd.widescreen = args.aspect.widescreen();
-        crate::cosmetic_frames(&mut frames, args);
+        let frames = crate::session::make_match_frames(&session.dol, args.aspect, args);
         Ok(Drawer {
             session,
             renderer: crate::gpu_for(renderer, one_thread, fast),

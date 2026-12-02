@@ -149,12 +149,6 @@ impl Back {
             }
         }
     }
-
-    /// Swaps the copy filled in with `front`, the one the frames draw (the paced bench's, which
-    /// keeps its own prediction).
-    pub fn swap_copy(&mut self, front: &mut Option<Shown>) {
-        std::mem::swap(&mut self.copy, front);
-    }
 }
 
 /// The ticks the paced frames draw from.

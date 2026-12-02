@@ -74,7 +74,8 @@ impl Recording {
             n += 1;
         }
         let path = self.dir.join(format!("{base}.{ext}"));
-        std::fs::write(&path, file).map_err(|e| format!("{}: {e}", path.display()))?;
+        melee_slippi::write::write_atomic(&path, &file)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Some(path))
     }
 }

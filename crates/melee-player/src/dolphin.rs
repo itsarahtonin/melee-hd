@@ -12,11 +12,9 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use melee_render::frame::Frames;
-
 use crate::comm::{self, Loaded, Player};
 use crate::dump::{self, Dump};
-use crate::{Args, Session, console, cosmetic_frames, gpu_for, pipelines, prepare_match, present};
+use crate::{Args, Session, console, gpu_for, pipelines, prepare_match, present};
 
 /// Frames drawn, not dumped, before a replay's start frame.
 const WARM_FRAMES: i32 = 10;
@@ -119,9 +117,14 @@ pub fn run(args: &Args) -> ExitCode {
     let scale = if args.given.scale {
         args.scale
     } else {
-        config
-            .scale
-            .unwrap_or_else(|| crate::scale_for(args.scale, args.size, args.aspect))
+        config.scale.unwrap_or_else(|| {
+            crate::scale_for(
+                args.scale,
+                args.size,
+                args.aspect,
+                args.filters.supersampling,
+            )
+        })
     };
     let gpu = dump
         .as_ref()
@@ -189,10 +192,7 @@ pub fn play(
         eprintln!("playing the replay {} (hidden)", watch.path);
         let mut session = session_for(&args, loaded, player).map_err(|(e, _)| e)?;
         played += 1;
-        let mut frames = Frames::new();
-        frames.space.load_dol(&session.dol);
-        frames.hsd.widescreen = args.aspect.widescreen();
-        cosmetic_frames(&mut frames, &args);
+        let mut frames = crate::session::make_match_frames(&session.dol, args.aspect, &args);
         let mut renderer = gpu.map(|(g, scale)| {
             let mut r = pipelines::renderer(g, scale, args.msaa, args.aspect);
             r.xfb_readback = true;

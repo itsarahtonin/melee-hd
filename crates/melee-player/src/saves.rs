@@ -174,13 +174,18 @@ fn back_up(dir: &Path, name: &str) -> std::io::Result<()> {
     std::fs::rename(from, b.join(format!("{name}.bak")))
 }
 
-/// Writes `dir/name` whole beside the old and renames it over, the old kept in the backups.
+/// Atomically writes `dir/name` (synced temp file + rename), keeping any previous version in
+/// `backups/{name}.bak` without leaving `dir/name` missing mid-save.
 pub fn write_keeping(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{name}.new"));
-    std::fs::write(&tmp, bytes)?;
-    back_up(dir, name)?;
-    std::fs::rename(tmp, dir.join(name))
+    let dest = dir.join(name);
+    if dest.exists() {
+        let old = std::fs::read(&dest)?;
+        let b = backups(dir);
+        std::fs::create_dir_all(&b)?;
+        melee_save::card::write_atomic(b.join(format!("{name}.bak")), &old)?;
+    }
+    melee_save::card::write_atomic(&dest, bytes)
 }
 
 /// What an import found: the card files to bring in, by name.
