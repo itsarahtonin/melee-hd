@@ -129,7 +129,13 @@ impl Sticks {
 
         let a_raw = currently_raw || (a.fit_coeffs_x[0] == 0.0 && a.fit_coeffs_y[0] == 0.0);
         let c_raw = currently_raw || (c.fit_coeffs_x[0] == 0.0 && c.fit_coeffs_y[0] == 0.0);
-        let raw_out = |v: f32| (FLOAT_ORIGIN + v * 100.0) as u8;
+        let raw_out = |v: f32| {
+            if !v.is_finite() {
+                INT_ORIGIN
+            } else {
+                (FLOAT_ORIGIN + v * 100.0).clamp(0.0, 255.0) as u8
+            }
+        };
         if read_a {
             if !a_raw {
                 hysteresis(&mut self.out[0], ax);

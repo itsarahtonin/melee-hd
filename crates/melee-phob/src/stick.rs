@@ -487,7 +487,7 @@ pub fn linearize_cal(
             p.fit_coeffs_x[i] = cx[i] as f32;
         }
         let x_zero = linearize(fit_x[2] as f32, &p.fit_coeffs_x);
-        if x_zero.is_finite() {
+        if x_zero.is_finite() && (p.fit_coeffs_x[3] - x_zero).is_finite() {
             p.fit_coeffs_x[3] -= x_zero;
         } else {
             p.fit_coeffs_x = [0.0; FIT_ORDER + 1];
@@ -502,7 +502,7 @@ pub fn linearize_cal(
             p.fit_coeffs_y[i] = cy[i] as f32;
         }
         let y_zero = linearize(fit_y[2] as f32, &p.fit_coeffs_y);
-        if y_zero.is_finite() {
+        if y_zero.is_finite() && (p.fit_coeffs_y[3] - y_zero).is_finite() {
             p.fit_coeffs_y[3] -= y_zero;
         } else {
             p.fit_coeffs_y = [0.0; FIT_ORDER + 1];
@@ -511,8 +511,16 @@ pub fn linearize_cal(
         p.fit_coeffs_y = [0.0; FIT_ORDER + 1];
     }
     for i in 0..=NOTCHES {
-        out_x[i] = linearize(in_x[i], &p.fit_coeffs_x);
-        out_y[i] = linearize(in_y[i], &p.fit_coeffs_y);
+        out_x[i] = if in_x[i].is_finite() {
+            linearize(in_x[i], &p.fit_coeffs_x)
+        } else {
+            0.0
+        };
+        out_y[i] = if in_y[i].is_finite() {
+            linearize(in_y[i], &p.fit_coeffs_y)
+        } else {
+            0.0
+        };
     }
     (out_x, out_y)
 }
@@ -595,7 +603,12 @@ pub fn notch_calibrate(
                 p.affine_coeffs[i - 1][r * 2 + k] = a[r][k];
             }
         }
-        p.boundary_angles[i - 1] = (y_in[i] - y_in[0]).atan2(x_in[i] - x_in[0]);
+        let angle = (y_in[i] - y_in[0]).atan2(x_in[i] - x_in[0]);
+        p.boundary_angles[i - 1] = if angle.is_finite() {
+            angle
+        } else {
+            NOTCH_ANGLE_DEFAULTS[i - 1]
+        };
         if p.boundary_angles[i - 1] < p.boundary_angles[0] {
             p.boundary_angles[i - 1] = (p.boundary_angles[i - 1] as f64 + PI * 2.0) as f32;
         }

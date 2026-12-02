@@ -352,13 +352,13 @@ fn update_icon_offsets(ent: &DirEntry, stat: &mut Stat) {
     match ent.banner_format() & 3 {
         1 => {
             put32(s, 0x3C, offset);
-            offset += 96 * 32;
+            offset = offset.wrapping_add(96 * 32);
             put32(s, 0x40, offset);
-            offset += 2 * 256;
+            offset = offset.wrapping_add(2 * 256);
         }
         2 => {
             put32(s, 0x3C, offset);
-            offset += 2 * 96 * 32;
+            offset = offset.wrapping_add(2 * 96 * 32);
             put32(s, 0x40, 0xFFFF_FFFF);
         }
         _ => {
@@ -371,19 +371,19 @@ fn update_icon_offsets(ent: &DirEntry, stat: &mut Stat) {
         match (ent.icon_format() >> (2 * i)) & 3 {
             1 => {
                 put32(s, 0x44 + 4 * i, offset);
-                offset += 32 * 32;
+                offset = offset.wrapping_add(32 * 32);
                 tlut = true;
             }
             2 => {
                 put32(s, 0x44 + 4 * i, offset);
-                offset += 2 * 32 * 32;
+                offset = offset.wrapping_add(2 * 32 * 32);
             }
             _ => put32(s, 0x44 + 4 * i, 0xFFFF_FFFF),
         }
     }
     if tlut {
         put32(s, 0x64, offset);
-        offset += 2 * 256;
+        offset = offset.wrapping_add(2 * 256);
     } else {
         put32(s, 0x64, 0xFFFF_FFFF);
     }
@@ -1174,7 +1174,8 @@ impl Mounted<'_> {
         self.fast_open(file_no)?;
         let (d, f) = self.ready()?;
         self.access(&self.entry_in(d, file_no as usize))?;
-        let mut block = self.seek(file_no, offset, buf.len() as u32)?;
+        let len = u32::try_from(buf.len()).map_err(|_| CardError::Limit)?;
+        let mut block = self.seek(file_no, offset, len)?;
         for (i, chunk) in buf.chunks(SECTOR).enumerate() {
             if i > 0 {
                 block = self.fat(f, block);
@@ -1375,17 +1376,23 @@ impl Mounted<'_> {
         }
         let (d, _) = self.ready()?;
         let ent = self.entry_in(d, file_no as usize);
-        let mut buf = vec![0; usize::from(ent.length()) * SECTOR];
+        let blocks = ent.length();
+        if blocks > BLOCKS - SYSTEM_BLOCKS {
+            return Err(CardError::Broken);
+        }
+        let mut buf = vec![0; usize::from(blocks) * SECTOR];
         if !buf.is_empty() {
             let (_, f) = self.ready()?;
+            let mut seen = [false; BLOCKS as usize];
             let mut block = ent.start_block();
             for (i, chunk) in buf.chunks_mut(SECTOR).enumerate() {
                 if i > 0 {
                     block = self.fat(f, block);
                 }
-                if !Self::valid_block(block) {
+                if !Self::valid_block(block) || seen[usize::from(block)] {
                     return Err(CardError::Broken);
                 }
+                seen[usize::from(block)] = true;
                 chunk.copy_from_slice(self.card.sector(usize::from(block)));
             }
         }

@@ -56,13 +56,14 @@ impl Gci {
             return Err(GciError::Short(bytes.len()));
         }
         let entry = DirEntry(bytes[..DIR_ENTRY].try_into().unwrap());
-        let data = bytes[DIR_ENTRY..].to_vec();
-        if data.len() != usize::from(entry.length()) * SECTOR_SIZE as usize {
+        let data_bytes = bytes.len() - DIR_ENTRY;
+        if data_bytes != usize::from(entry.length()) * SECTOR_SIZE as usize {
             return Err(GciError::Length {
                 entry_sectors: entry.length(),
-                data_bytes: data.len(),
+                data_bytes,
             });
         }
+        let data = bytes[DIR_ENTRY..].to_vec();
         Ok(Self { entry, data })
     }
 

@@ -90,13 +90,13 @@ pub fn fit_curve(
     n_coeffs: usize,
     coeffs: &mut [f64],
 ) -> Result<(), FitError> {
-    if n_coeffs != order + 1 {
+    if order.checked_add(1) != Some(n_coeffs) || coeffs.len() < n_coeffs {
         return Err(FitError::OrderAndNCoeffsDoNotMatch);
     }
     if n_coeffs > MAX_ORDER || n_coeffs < 2 {
         return Err(FitError::OrderIncorrect);
     }
-    if px.is_empty() {
+    if px.is_empty() || py.is_empty() {
         return Err(FitError::NPointsIncorrect);
     }
     let mut t = [0f64; MAX_ORDER];
@@ -121,6 +121,7 @@ pub fn fit_curve(
     if !denom.is_finite() || denom == 0.0 {
         return Err(FitError::Singular);
     }
+    let mut out = [0f64; MAX_ORDER];
     mat = master;
     for i in 0..n {
         // `subCol`: column i becomes the right-hand side.
@@ -131,9 +132,10 @@ pub fn fit_curve(
         if !c.is_finite() {
             return Err(FitError::Singular);
         }
-        coeffs[n - i - 1] = c;
+        out[n - i - 1] = c;
         mat = master;
     }
+    coeffs[..n].copy_from_slice(&out[..n]);
     Ok(())
 }
 

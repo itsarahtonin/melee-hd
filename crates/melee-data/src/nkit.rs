@@ -506,7 +506,10 @@ impl Layout {
 
     /// The restored disc's bytes at `offset` into `buf`, through `image`.
     fn read_at(&self, image: &mut DiscReader, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        if offset + buf.len() as u64 > self.size {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.size)
+        {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
         let mut at = offset;

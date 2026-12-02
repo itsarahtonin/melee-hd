@@ -147,7 +147,7 @@ pub fn raw_events(file: &[u8]) -> Result<&[u8], ReplayError> {
     let end = if len == 0 {
         file.len()
     } else {
-        (15 + len).min(file.len())
+        15usize.saturating_add(len).min(file.len())
     };
     Ok(&file[15..end])
 }
@@ -286,7 +286,11 @@ impl Replay {
     }
 
     pub fn player_exists(&self, port: usize) -> bool {
-        self.header[24 + 9 * port] >> 16 & 0xFF != 3
+        port < 4
+            && self
+                .header
+                .get(24 + 9 * port)
+                .is_some_and(|w| w >> 16 & 0xFF != 3)
     }
 
     pub fn version_at_least(&self, major: u8, minor: u8) -> bool {

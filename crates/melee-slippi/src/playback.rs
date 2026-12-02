@@ -13,6 +13,7 @@ use crate::replay::{PlayerFrame, Replay};
 /// without the codes playback leaves out.
 pub fn start(r: &Replay) -> ReplayStart {
     let mut header = r.header.clone();
+    header.resize(crate::replay::GAME_INFO_HEADER_WORDS, 0);
     for port in 0..4 {
         if !r.player_exists(port) {
             continue;
@@ -69,16 +70,16 @@ pub fn playback_codes(source: &[u8]) -> Vec<u8> {
         let kind = source[at] & 0xFE;
         let address = (word(at) & 0x01FF_FFFF) | 0x8000_0000;
         let len = match kind {
-            0xC0 | 0xC2 => 8 + 8 * word(at + 4) as usize,
+            0xC0 | 0xC2 => (word(at + 4) as usize).saturating_mul(8).saturating_add(8),
             0x08 => 16,
-            0x06 => 8 + ((word(at + 4) as usize + 7) & !7),
+            0x06 => ((word(at + 4) as usize).saturating_add(7) & !7).saturating_add(8),
             _ => 8,
         };
-        let end = (at + len).min(source.len());
+        let end = at.saturating_add(len).min(source.len());
         if DENYLIST.binary_search(&address).is_err() {
             out.extend_from_slice(&source[at..end]);
         }
-        at += len;
+        at = at.saturating_add(len);
     }
     out.extend_from_slice(&[0xFF, 0, 0, 0, 0, 0, 0, 0]);
     out

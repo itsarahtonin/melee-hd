@@ -235,14 +235,15 @@ fn counts(events: &[u8], sizes: &[u16; 256]) -> Result<[u32; 256], Error> {
 }
 
 /// Each command's reordered bytes' start, from its payload size and count, and their end.
-fn columns(sizes: &[u16; 256], counts: &[u32; 256]) -> ([usize; 256], usize) {
+fn columns(sizes: &[u16; 256], counts: &[u32; 256]) -> Option<([usize; 256], usize)> {
     let mut at = [0; 256];
-    let mut end = 0;
+    let mut end = 0usize;
     for e in 0..256 {
         at[e] = end;
-        end += usize::from(sizes[e]) * counts[e] as usize;
+        let span = usize::from(sizes[e]).checked_mul(counts[e] as usize)?;
+        end = end.checked_add(span)?;
     }
-    (at, end)
+    Some((at, end))
 }
 
 /// The events reordered: their count, their commands in order, then each command's payloads'
@@ -250,7 +251,7 @@ fn columns(sizes: &[u16; 256], counts: &[u32; 256]) -> ([usize; 256], usize) {
 fn reorder(events: &[u8], sizes: &[u16; 256]) -> Result<Vec<u8>, Error> {
     let counts = counts(events, sizes)?;
     let total = counts.iter().map(|&c| c as usize).sum::<usize>();
-    let (at, size) = columns(sizes, &counts);
+    let (at, size) = columns(sizes, &counts).ok_or(Error::InvalidSlp)?;
     // A last event cut short.
     if size != events.len() - total {
         return Err(Error::InvalidSlp);
@@ -289,7 +290,7 @@ fn unorder(b: &[u8], sizes: &[u16; 256], out: &mut Vec<u8>) -> Result<(), Error>
     for &e in order {
         counts[usize::from(e)] += 1;
     }
-    let (at, size) = columns(sizes, &counts);
+    let (at, size) = columns(sizes, &counts).ok_or(Error::Decompression)?;
     if size != columns_bytes.len() {
         return Err(Error::Decompression);
     }
