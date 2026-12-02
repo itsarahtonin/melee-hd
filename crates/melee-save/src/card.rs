@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -407,11 +408,45 @@ impl std::fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
-/// A raw card image (`.raw`, ssbm-rs's `.card`): the card's bytes, read and written as is.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Card {
-    image: Vec<u8>,
+/// Process-wide monotonic generation for [`Card`] images: shared clones carry the same
+/// generation, while any newly constructed or mutated card gets a strictly newer one.
+fn next_write_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
+
+/// A raw card image (`.raw`, ssbm-rs's `.card`): the card's bytes, read and written as is.
+///
+/// The 512 KiB image is copy-on-write (`Arc<Vec<u8>>`) so cloning a card is O(1) until the
+/// card is mutated, and [`Card::write_gen`] advances on every mutation.
+pub struct Card {
+    image: Arc<Vec<u8>>,
+    write_gen: u64,
+}
+
+impl Clone for Card {
+    fn clone(&self) -> Self {
+        Self {
+            image: Arc::clone(&self.image),
+            write_gen: self.write_gen,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        if !Arc::ptr_eq(&self.image, &source.image) {
+            self.image = Arc::clone(&source.image);
+        }
+        self.write_gen = source.write_gen;
+    }
+}
+
+impl PartialEq for Card {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.image, &other.image) || self.image == other.image
+    }
+}
+
+impl Eq for Card {}
 
 impl std::fmt::Debug for Card {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -425,14 +460,24 @@ impl Card {
         if image.len() != CARD_SIZE {
             return Err(ImageError::Size(image.len()));
         }
-        Ok(Self { image })
+        Ok(Self {
+            image: Arc::new(image),
+            write_gen: next_write_gen(),
+        })
     }
 
     /// Blank flash, every byte 0xFF: what a card reads as before its first format (broken).
     pub fn blank() -> Self {
         Self {
-            image: vec![0xFF; CARD_SIZE],
+            image: Arc::new(vec![0xFF; CARD_SIZE]),
+            write_gen: next_write_gen(),
         }
+    }
+
+    /// Monotonic generation counter for this card's image: preserved across clones and bumped on
+    /// every write or format.
+    pub fn write_gen(&self) -> u64 {
+        self.write_gen
     }
 
     /// The card's bytes.
@@ -460,7 +505,7 @@ impl Card {
     }
 
     pub fn into_image(self) -> Vec<u8> {
-        self.image
+        Arc::unwrap_or_clone(self.image)
     }
 
     fn sector(&self, n: usize) -> &[u8] {
@@ -469,7 +514,8 @@ impl Card {
 
     /// Erases and programs a whole sector, as each of the library's writes does.
     fn program(&mut self, n: usize, data: &[u8]) {
-        self.image[n * SECTOR..(n + 1) * SECTOR].copy_from_slice(data);
+        Arc::make_mut(&mut self.image)[n * SECTOR..(n + 1) * SECTOR].copy_from_slice(data);
+        self.write_gen = next_write_gen();
     }
 
     /// Mounts the card as `CARDMount` does on ssbm-rs's card (a 4 Mbit card, 8 KiB sectors,
@@ -517,7 +563,8 @@ impl Card {
     /// a new ID, empty directories and tables. The files' sectors keep what they held.
     pub fn format(&mut self, console: &Console, ticks: u64) {
         let work = system_areas(console, ticks);
-        self.image[..5 * SECTOR].copy_from_slice(&work);
+        Arc::make_mut(&mut self.image)[..5 * SECTOR].copy_from_slice(&work);
+        self.write_gen = next_write_gen();
     }
 
     /// Writes the card image to `path` crash-safely (sibling temp file, `sync_all`, atomic
@@ -1698,5 +1745,59 @@ mod tests {
         assert!(final_bytes == card_a.image() || final_bytes == card_b.image());
         assert!(tmp_entries(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Card` clones share the underlying 512 KiB buffer until mutated, and `write_gen` stays
+    /// stable on reads/clones while strictly advancing on every write or format.
+    #[test]
+    fn card_clone_is_cow_and_write_gen_tracks_mutations() {
+        let console = Console::ssbm_rs();
+        let mut card = Card::blank();
+        let g0 = card.write_gen();
+
+        // Clone and clone_from share the same Arc and write_gen.
+        let snap0 = card.clone();
+        assert!(Arc::ptr_eq(&card.image, &snap0.image));
+        assert_eq!(snap0.write_gen(), g0);
+        let mut target = Card::blank();
+        target.clone_from(&card);
+        assert!(Arc::ptr_eq(&card.image, &target.image));
+        assert_eq!(target.write_gen(), g0);
+
+        // Formatting detaches CoW and bumps write_gen while leaving the earlier clone intact.
+        card.format(&console, 42);
+        let g1 = card.write_gen();
+        assert!(g1 > g0);
+        assert!(!Arc::ptr_eq(&card.image, &snap0.image));
+        assert_ne!(card, snap0);
+
+        // Read-only mount + check keep CoW sharing and write_gen unchanged.
+        let snap1 = card.clone();
+        assert!(Arc::ptr_eq(&card.image, &snap1.image));
+        let mut clock = Clock::at(100);
+        {
+            let (mut m, r) = card.mount(&console, &mut clock);
+            assert_eq!(r, 0);
+            m.check().unwrap();
+        }
+        assert!(Arc::ptr_eq(&card.image, &snap1.image));
+        assert_eq!(card.write_gen(), g1);
+
+        // Creating and writing a file detaches CoW and bumps write_gen.
+        {
+            let (mut m, r) = card.mount(&console, &mut clock);
+            assert_eq!(r, 0);
+            let fno = m.create(b"CowTest", SECTOR as u32).unwrap();
+            m.write(fno, 0, &vec![0x77; SECTOR]).unwrap();
+        }
+        let g2 = card.write_gen();
+        assert!(g2 > g1);
+        assert!(!Arc::ptr_eq(&card.image, &snap1.image));
+        assert_ne!(card, snap1);
+
+        // Two cards with identical bytes compare equal even with distinct write_gen values.
+        let reloaded = Card::from_image(card.image().to_vec()).unwrap();
+        assert_ne!(reloaded.write_gen(), card.write_gen());
+        assert_eq!(reloaded, card);
     }
 }
