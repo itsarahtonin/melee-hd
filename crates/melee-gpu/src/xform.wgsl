@@ -406,16 +406,31 @@ fn regular(info: u32, n: u32, v: Input) -> vec3<f32> {
         case 1u: { src = v.normal[0]; }
         case 3u: { src = v.normal[1]; }
         case 4u: { src = v.normal[2]; }
-        case 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u: {
-            let t = v.tex[row - 5u];
-            src = vec3<f32>(t.x, t.y, 1.0);
-        }
+        case 5u: { src = vec3<f32>(v.tex[0].x, v.tex[0].y, 1.0); }
+        case 6u: { src = vec3<f32>(v.tex[1].x, v.tex[1].y, 1.0); }
+        case 7u: { src = vec3<f32>(v.tex[2].x, v.tex[2].y, 1.0); }
+        case 8u: { src = vec3<f32>(v.tex[3].x, v.tex[3].y, 1.0); }
+        case 9u: { src = vec3<f32>(v.tex[4].x, v.tex[4].y, 1.0); }
+        case 10u: { src = vec3<f32>(v.tex[5].x, v.tex[5].y, 1.0); }
+        case 11u: { src = vec3<f32>(v.tex[6].x, v.tex[6].y, 1.0); }
+        case 12u: { src = vec3<f32>(v.tex[7].x, v.tex[7].y, 1.0); }
         default: {}
     }
     if is_nan(src.x) { src.x = 1.0; }
     if is_nan(src.y) { src.y = 1.0; }
     if is_nan(src.z) { src.z = 1.0; }
-    let m = v.tex_mtx[n] * 4u;
+    var tex_mtx = v.tex_mtx[0];
+    switch n {
+        case 0u: { tex_mtx = v.tex_mtx[0]; }
+        case 1u: { tex_mtx = v.tex_mtx[1]; }
+        case 2u: { tex_mtx = v.tex_mtx[2]; }
+        case 3u: { tex_mtx = v.tex_mtx[3]; }
+        case 4u: { tex_mtx = v.tex_mtx[4]; }
+        case 5u: { tex_mtx = v.tex_mtx[5]; }
+        case 6u: { tex_mtx = v.tex_mtx[6]; }
+        default: { tex_mtx = v.tex_mtx[7]; }
+    }
+    let m = tex_mtx * 4u;
     // AB11 takes (a, b, 1, 1); ABC1 (a, b, c, 1).
     let ab11 = bits(info, 2u, 1u) == 0u;
     var third = vec3<f32>(pm(m + 2u), pm(m + 6u), pm(m + 10u));
@@ -450,11 +465,27 @@ fn texgen(n: u32, t: array<vec3<f32>, 8>, v: Input, out: Output) -> vec3<f32> {
         case 1u: {
             let l = light(bits(info, 15u, 3u));
             let ldir = normalized(l.pos - out.mv);
-            let src = t[bits(info, 12u, 3u)];
+            // Constant-indexed read: NVIDIA's OpenGL GLSL compiler miscompiled dynamic indexing
+            // into `t` when passed by value, corrupting emboss coordinates (Fountain of Dreams).
+            var src = t[0];
+            switch bits(info, 12u, 3u) {
+                case 0u: { src = t[0]; }
+                case 1u: { src = t[1]; }
+                case 2u: { src = t[2]; }
+                case 3u: { src = t[3]; }
+                case 4u: { src = t[4]; }
+                case 5u: { src = t[5]; }
+                case 6u: { src = t[6]; }
+                default: { src = t[7]; }
+            }
             return vec3<f32>(src.x + dot3(ldir, out.normal[1]), src.y + dot3(ldir, out.normal[2]), src.z);
         }
-        case 2u, 3u: {
-            let c = out.color[bits(info, 4u, 3u) - 2u];
+        case 2u: {
+            let c = out.color[0];
+            return vec3<f32>(f32(c.x) / 255.0, f32(c.y) / 255.0, 1.0);
+        }
+        case 3u: {
+            let c = out.color[1];
             return vec3<f32>(f32(c.x) / 255.0, f32(c.y) / 255.0, 1.0);
         }
         default: {

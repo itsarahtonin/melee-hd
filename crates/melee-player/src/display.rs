@@ -73,20 +73,12 @@ pub struct Kind {
 
 impl Kind {
     /// The renderer drawn with `msaa` samples and the fast renderer when `fast`, as it is with
-    /// OpenGL when `opengl`: one sample a pixel and the exact renderer
-    /// (`melee_gpu::Renderer::with_device_efb`, `main.rs`' `gpu_for`), so a change there makes
-    /// no renderer anew.
+    /// OpenGL when `opengl`: one sample a pixel (`melee_gpu::Renderer::with_device_efb`), so an
+    /// Antialiasing change there makes no renderer anew.
     pub fn on(msaa: u32, fast: bool, opengl: bool) -> Kind {
-        if opengl {
-            Kind {
-                msaa: 1,
-                fast: false,
-            }
-        } else {
-            Kind {
-                msaa: if msaa >= 4 { 4 } else { 1 },
-                fast,
-            }
+        Kind {
+            msaa: if !opengl && msaa >= 4 { 4 } else { 1 },
+            fast,
         }
     }
 }
@@ -514,21 +506,30 @@ mod tests {
         assert!(c.any() && c.redraws() && c.kind && c.present && c.fullscreen);
     }
 
-    /// With OpenGL, Antialiasing and the renderer make no renderer anew: it draws one sample a
-    /// pixel with the exact renderer whatever they say.
+    /// With OpenGL, Antialiasing makes no renderer anew (it draws one sample a pixel whatever
+    /// Antialiasing says), while switching between the fast and exact renderers still does.
     #[test]
     fn opengl_makes_no_renderer_anew() {
         let old = base();
-        let mut new = old.clone();
-        new.msaa = !new.msaa;
-        new.fast_renderer = !new.fast_renderer;
-        let c = Change::between(Some(&Display::of(&old, true)), &Display::of(&new, true));
+        let mut msaa_only = old.clone();
+        msaa_only.msaa = !msaa_only.msaa;
+        let c = Change::between(
+            Some(&Display::of(&old, true)),
+            &Display::of(&msaa_only, true),
+        );
         assert!(!c.kind && !c.any(), "{c:?}");
+        let mut renderer_changed = old.clone();
+        renderer_changed.fast_renderer = !renderer_changed.fast_renderer;
+        let c = Change::between(
+            Some(&Display::of(&old, true)),
+            &Display::of(&renderer_changed, true),
+        );
+        assert!(c.kind && c.any(), "{c:?}");
         assert_eq!(
             Kind::on(4, true, true),
             Kind {
                 msaa: 1,
-                fast: false
+                fast: true
             }
         );
     }

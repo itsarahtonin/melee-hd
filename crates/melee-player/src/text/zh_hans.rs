@@ -85,7 +85,6 @@ pub static TEXTS: &[(Text, &str)] = table! {
     RendererExact = "精确";
     RendererFastHelp = "用少得多的处理器时间绘制同样的画面：性能高，延迟最低。";
     RendererExactHelp = "像主机的图形芯片一样逐步绘制每一帧：用来检验快速渲染器的基准。";
-    RendererOpenglHelp = "使用 OpenGL 时为精确渲染器，因为快速渲染器会把部分表面画错。";
     AspectRatio = "画面比例";
     AspectGame = "73:60（游戏原始比例）";
     Aspect16By9 = "16:9（宽屏）";

@@ -85,7 +85,6 @@ pub static TEXTS: &[(Text, &str)] = table! {
     RendererExact = "Exato";
     RendererFastHelp = "Desenha a mesma imagem com muito menos tempo de processador: alto desempenho e a menor latência.";
     RendererExactHelp = "Desenha cada quadro passo a passo como o chip gráfico do console: a referência com que o renderizador rápido é conferido.";
-    RendererOpenglHelp = "Exato com OpenGL, onde o renderizador rápido desenha algumas superfícies errado.";
     AspectRatio = "Proporção de tela";
     AspectGame = "73:60 (a do jogo)";
     Aspect16By9 = "16:9 (widescreen)";

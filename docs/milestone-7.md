@@ -95,6 +95,7 @@ Follow-ups, each its own branch:
 - **Resizing on Linux** (`fix/linux-resize`, 2026-11-29; `6e2e194f`, docs only, not on `main` yet): the resize tests pass on the worker (a stale note had them skipped), and a window resized by Xwayland's window manager mid-replay exits cleanly.
 - **Timing tests under load** (`test/flakes`, 2026-11-29; `9d2f1ca7`, `e58ab4f7`, `7d69b9c8`, not on `main` yet): twelve tests that timed threads now check order or a condition, or take the best of three.
 - **The first run's numbers, and the warm power-on** (`docs/frs-numbers`, `c621ace3`, not on `main` yet; `perf/warm-boot`, in progress): on the worker's exclusive runner, `perf/first-run-stall` took a cold power-on's worst frame from 3.2 to 3.5 s to 23 to 27 ms but a warm power-on's first frame 0.47 to 0.76 s later; holding the power-on's lists while the console boots takes the cold first frame from about 7.3 s to 5.4 s and the warm from 4.9 s to 4.2 s.
+- **The fast renderer on GL** (`fix/fast-gl`): NVIDIA's OpenGL GLSL compiler miscompiled dynamic indexing into `t: array<vec3<f32>, 8>` passed by value into `xform.wgsl`'s `texgen` for emboss coordinates, corrupting Fountain of Dreams' tower top; replacing dynamic local-array indexing in `texgen` and `regular` with constant-index switches brought `gpu_mesh_tests` on GL in line with Vulkan and passed all 38 matches (125 frames) under `--renderer fast --test-backend gl`, so GL now uses the fast renderer by default ([the player](player.md#the-gl-fallback)).
 
 ### What's still open
 
@@ -102,7 +103,6 @@ Follow-ups, each its own branch:
 - **Task 11's checks on a Mac:** a run from power-on to a match with the adapter, and the rest of [the player's list](player.md#macos).
 - **A mid-match resize on native Wayland:** nothing outside the compositor can resize a window there, so only a first size is checked (`fix/linux-resize`'s note).
 - **The GPU-loss hang:** a run that loses its device without wgpu finding the loss hangs in the driver; there's no backtrace yet ([the player](player.md#the-player), "When the GPU device is lost"). A watchdog that saves the replay and the recordings and exits is to be built once a backtrace confirms where it waits.
-- **The fast renderer on GL** (Sarah, 2026-11-28: left for later): its GPU transforms put Fountain of Dreams out of tolerance there, so GL draws with the exact renderer ([the player](player.md#the-gl-fallback)).
 - **Quick match**, awaiting Sarah ([the player](player.md#quick-match-the-plan)).
 - **The console's crash screen:** not in the tiers ([below](#not-in-this-sequence)).
 - **The probe-window's overnight runs** (from 01:00 on 2026-11-30): a window's copy against flip presentation, and late-skip's DX12 fullscreen watch; results pending.

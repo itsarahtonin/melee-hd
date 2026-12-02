@@ -85,7 +85,6 @@ pub static TEXTS: &[(Text, &str)] = table! {
     RendererExact = "정확";
     RendererFastHelp = "같은 화면을 훨씬 적은 프로세서 시간으로 그려, 높은 성능과 가장 낮은 지연을 냅니다.";
     RendererExactHelp = "본체의 그래픽 칩처럼 모든 프레임을 단계별로 그립니다. 빠른 렌더러를 검증하는 기준입니다.";
-    RendererOpenglHelp = "OpenGL에서는 정확한 렌더러를 씁니다. 빠른 렌더러가 일부 면을 잘못 그리기 때문입니다.";
     AspectRatio = "화면 비율";
     AspectGame = "73:60(게임 원래 비율)";
     Aspect16By9 = "16:9(와이드)";

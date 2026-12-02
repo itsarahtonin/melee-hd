@@ -86,7 +86,6 @@ pub static TEXTS: &[(Text, &str)] = table! {
     RendererExact = "正確";
     RendererFastHelp = "同じ画面をはるかに少ないCPU時間で描画します。高いパフォーマンスと最小の遅延が得られます。";
     RendererExactHelp = "本体のグラフィックチップと同じように一コマずつ順に描画します。高速レンダラーの検証の基準です。";
-    RendererOpenglHelp = "OpenGLでは正確レンダラーになります。高速レンダラーでは一部の面が正しく描かれないためです。";
     AspectRatio = "アスペクト比";
     AspectGame = "73:60（ゲーム本来）";
     Aspect16By9 = "16:9（ワイド）";

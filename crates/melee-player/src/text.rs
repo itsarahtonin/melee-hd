@@ -186,9 +186,6 @@ texts! {
     RendererExact = "Exact";
     RendererFastHelp = "Draws the same picture with far less of the processor's time, giving high performance and the lowest latency.";
     RendererExactHelp = "Draws every frame step by step as the console's graphics chip does: the reference the fast renderer is checked against.";
-    /// The renderer's line when the player draws with OpenGL, which draws with the exact one
-    /// (`main.rs`' `gpu_for`).
-    RendererOpenglHelp = "Exact with OpenGL, where the fast renderer draws some surfaces wrong.";
     AspectRatio = "Aspect ratio";
     /// The aspect ratios (`crate::present::Aspect::CHOICES`).
     AspectGame = "73:60 (the game's)";

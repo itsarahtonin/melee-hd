@@ -5686,11 +5686,10 @@ fn save_menus(handoff: handoff::Handoff<Option<Gpu>>) {
 
 fn gpu_for(renderer: melee_gpu::Renderer, one_thread: bool, fast: bool) -> Gpu {
     // On GL the renderer's thread and this one would wait on the context's one lock, which
-    // wgpu gives up on after a second (`melee_gpu::needs::serial`): one thread draws, with the
-    // exact renderer, since GL's transforms on the GPU put the fast renderer's Fountain of Dreams
-    // out of its tolerance (docs/player.md, "The GL fallback").
+    // wgpu gives up on after a second (`melee_gpu::needs::serial`): one thread draws
+    // (docs/player.md, "The GL fallback").
     let gl = melee_gpu::needs::serial(renderer.device());
-    let (one_thread, fast) = (one_thread || gl, fast && !gl);
+    let one_thread = one_thread || gl;
     if fast {
         Gpu::fast(renderer, !one_thread)
     } else if one_thread {

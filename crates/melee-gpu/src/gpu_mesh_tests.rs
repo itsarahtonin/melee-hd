@@ -125,14 +125,6 @@ fn the_gpu_transforms_as_the_cpu_does() {
     let Some(mut renderer) = crate::testing::renderer() else {
         return;
     };
-    if crate::needs::serial(&renderer.device) {
-        // NVIDIA's GL driver (2026-11-28) gave texture coordinates and colors otherwise than
-        // the CPU (24,645 and 87 of 43,230 values; positions and depths all equal): float maths
-        // in another order (fused), which the fast renderer may differ in; its frames on GL are
-        // within its tolerance (docs/player.md, "The GL fallback").
-        eprintln!("skipped: GL's transforms aren't the CPU's to the bit");
-        return;
-    }
     // The writes and submissions on a thread of their own, as the render thread makes them.
     let device = renderer.device.clone();
     let mut queue = crate::submit::Ordered::new(renderer.queue.raw().clone());
@@ -226,4 +218,176 @@ fn a_mesh_stays_on_the_gpu_while_the_cache_holds_it() {
     meshes.end_frame(&device, &queue, 60 * 1001);
     assert_eq!(meshes.resident_count(), 1, "the one nothing holds goes");
     assert_eq!(meshes.uploaded, uploaded, "nothing uploaded again");
+}
+
+/// Emboss texture coordinates (`type == 1` in `TEXMTX_INFO`) read the named slot of `t` on
+/// every backend, including OpenGL (where dynamic indexing into `t` passed by value previously
+/// miscompiled on NVIDIA's GLSL compiler and corrupted Fountain of Dreams' tower top).
+#[test]
+fn emboss_texgens_read_the_named_slot() {
+    let Some(mut renderer) = crate::testing::renderer() else {
+        return;
+    };
+    let device = renderer.device.clone();
+    let mut queue = crate::submit::Ordered::new(renderer.queue.raw().clone());
+    queue.start();
+    let layout = renderer.vertex_layout.clone();
+    let meshes = renderer.gpu_meshes();
+
+    let mut mesh = Mesh::default();
+    mesh.normal_count = 3;
+    mesh.tex_count = 8;
+    mesh.positions = vec![[1.0, 2.0, -5.0], [-2.0, 1.5, -6.0], [0.5, -1.0, -4.5]];
+    mesh.normals = vec![
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.2, 0.3, 0.9],
+        [0.9, -0.2, 0.1],
+        [-0.1, 0.8, -0.3],
+        [-0.4, 0.5, 0.7],
+        [0.6, 0.6, -0.2],
+        [0.3, -0.5, 0.6],
+    ];
+    mesh.colors = vec![[[255; 4]; 2]; 3];
+    mesh.tex = (0..3)
+        .flat_map(|v| {
+            (0..8).map(move |t| {
+                [
+                    0.1 * (t as f32 + 1.0) + 0.03 * v as f32,
+                    0.2 * (t as f32 + 1.0),
+                ]
+            })
+        })
+        .collect();
+    mesh.elements = vec![0, 1, 2];
+    mesh.runs = vec![(Kind::Triangles, 0..3)];
+    mesh.stream_vertices = 3;
+    let mesh = Arc::new(mesh);
+    let normals: NormalCache = [[0.0; 3]; 3];
+
+    let base_state = || {
+        let mut s = melee_gx::State::default();
+        // Identity position matrix 0 and normal matrix 0.
+        let id = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        for (i, &v) in id.iter().enumerate() {
+            s.xf[melee_gx::xform::POS_MATRICES + i] = v.to_bits();
+        }
+        // Distinct 3x4 texture matrices 1..8 (indices 3, 6, 9, 12, 15, 18, 21, 24 -> *4 words).
+        for m in 0..8usize {
+            let at = melee_gx::xform::POS_MATRICES + ((m + 1) * 3) * 4;
+            let scale = (m + 1) as f32 * 0.5;
+            let mtx = [
+                scale,
+                0.0,
+                0.0,
+                (m as f32) * 0.1,
+                0.0,
+                scale,
+                0.0,
+                (m as f32) * 0.2,
+                0.0,
+                0.0,
+                scale,
+                (m as f32) * 0.3 + 1.0,
+            ];
+            for (i, &v) in mtx.iter().enumerate() {
+                s.xf[at + i] = v.to_bits();
+            }
+        }
+        let nm = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        for (i, &v) in nm.iter().enumerate() {
+            s.xf[melee_gx::xform::NORMAL_MATRICES + i] = v.to_bits();
+        }
+        // Perspective projection and standard 640x480 viewport.
+        let proj = [1.0f32, 0.0, 1.0, 0.0, -1.0, -0.1];
+        for (i, &v) in proj.iter().enumerate() {
+            s.xf[melee_gx::xform::PROJECTION + i] = v.to_bits();
+        }
+        let vp = [320.0f32, -240.0, 16777215.0, 320.0, 240.0, 16777215.0];
+        for (i, &v) in vp.iter().enumerate() {
+            s.xf[melee_gx::xform::VIEWPORT + i] = v.to_bits();
+        }
+        // Default texture matrices: slots 0..7 use matrix indices 3, 6, 9, 12, 15, 18, 21, 24.
+        s.xf[melee_gx::xform::MATINDEX_A] = (3 << 6) | (6 << 12) | (9 << 18) | (12 << 24);
+        s.xf[melee_gx::xform::MATINDEX_A + 1] = 15 | (18 << 6) | (21 << 12) | (24 << 18);
+        // Eight distinct lights.
+        for l in 0..8usize {
+            let at = melee_gx::xform::LIGHTS + l * 16;
+            let pos = [
+                (l as f32 - 3.5) * 3.0,
+                (l as f32) * 1.5 - 2.0,
+                2.0 + l as f32,
+            ];
+            for (i, &v) in pos.iter().enumerate() {
+                s.xf[at + 10 + i] = v.to_bits();
+            }
+        }
+        s.xf[melee_gx::xform::NUM_TEXGENS] = 8;
+        for n in 0..8 {
+            s.bp[melee_gx::xform::SU_SSIZE + 2 * n] = 63 + n as u32 * 8;
+            s.bp[melee_gx::xform::SU_SSIZE + 2 * n + 1] = 31 + n as u32 * 8;
+        }
+        s
+    };
+
+    // Pass 1: slots 0..3 regular (STQ), slots 4..7 emboss reading earlier slots (0, 2), a chained
+    // emboss slot (4), and an unwritten later slot (7 from slot 5, still zero at step 5).
+    // Pass 2: every source slot 0..7 read by an emboss coordinate in slot 7 (or 6 for slot 7).
+    let mut configs = Vec::new();
+    {
+        let mut s = base_state();
+        for n in 0..4u32 {
+            // Regular (type 0), STQ (bit 1), row = 5 + n (input tex[n]).
+            s.xf[melee_gx::xform::TEXMTX_INFO + n as usize] = (1 << 1) | ((5 + n) << 7);
+        }
+        // Slot 4 embosses slot 0 with light 1; slot 5 embosses unwritten slot 7 with light 2;
+        // slot 6 embosses slot 2 with light 5; slot 7 chains off emboss slot 4 with light 6.
+        for (slot, src, light) in [(4usize, 0u32, 1u32), (5, 7, 2), (6, 2, 5), (7, 4, 6)] {
+            s.xf[melee_gx::xform::TEXMTX_INFO + slot] = (1 << 4) | (src << 12) | (light << 15);
+        }
+        configs.push(s);
+    }
+    for src in 0..8u32 {
+        let mut s = base_state();
+        let dst = if src == 7 { 6usize } else { 7usize };
+        for n in 0..8u32 {
+            if n as usize == dst {
+                s.xf[melee_gx::xform::TEXMTX_INFO + dst] = (1 << 4) | (src << 12) | (src << 15);
+            } else {
+                s.xf[melee_gx::xform::TEXMTX_INFO + n as usize] = (1 << 1) | ((5 + n) << 7);
+            }
+        }
+        configs.push(s);
+    }
+
+    let mut c = Counts::default();
+    for (ci, s) in configs.iter().enumerate() {
+        let vp = Viewport::of(&s.xf);
+        let (_, off) = Renderer::scissor(s, &vp);
+        let (want, of_lines) = cpu_words(s, &mesh, &normals);
+        let got = meshes.words(&device, &queue, &layout, s, &mesh, &normals, off);
+        assert_eq!(got.len(), want.len(), "config {ci}: word count");
+        let stride = 6 + 3 * crate::texgens(s);
+        for (vi, ((a, b), &line)) in want
+            .chunks(stride)
+            .zip(got.chunks(stride))
+            .zip(&of_lines)
+            .enumerate()
+        {
+            let before = c.tex;
+            compare(a, b, line, &mut c);
+            assert_eq!(
+                c.tex, before,
+                "config {ci} vertex {vi}: emboss texgen mismatch"
+            );
+        }
+    }
+    assert_eq!(c.compared, configs.len() as u64 * 3);
+    assert_eq!(c.positions, 0);
+    assert_eq!(c.depths, 0);
+    assert_eq!(c.colors, 0);
+    assert_eq!(c.tex, 0);
 }

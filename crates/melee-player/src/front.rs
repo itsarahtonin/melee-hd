@@ -1661,23 +1661,18 @@ impl Panel {
                 help(ui, Text::StadiumScreenHelp.get());
                 ui.label(Text::Renderer.get());
                 let fast = &mut s.fast_renderer;
-                let shown = *fast && !opengl;
-                ui.add_enabled_ui(!opengl, |ui| {
-                    egui::ComboBox::from_id_salt("renderer")
-                        .selected_text(renderer_name(shown))
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            for f in [true, false] {
-                                ui.selectable_value(fast, f, renderer_name(f));
-                            }
-                        });
-                });
+                egui::ComboBox::from_id_salt("renderer")
+                    .selected_text(renderer_name(*fast))
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for f in [true, false] {
+                            ui.selectable_value(fast, f, renderer_name(f));
+                        }
+                    });
                 ui.end_row();
                 help(
                     ui,
-                    if opengl {
-                        Text::RendererOpenglHelp
-                    } else if s.fast_renderer {
+                    if s.fast_renderer {
                         Text::RendererFastHelp
                     } else {
                         Text::RendererExactHelp
