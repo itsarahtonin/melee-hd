@@ -306,10 +306,14 @@ thread_local! {
 /// Runs `f` with a copy of the lent card device in its place (a probe's run), the device put
 /// back as it was after.
 pub fn with_card_copy<R>(f: impl FnOnce() -> R) -> R {
-    let saved = LENT.with(|l| l.borrow().clone());
-    let r = f();
-    LENT.with(|l| *l.borrow_mut() = saved);
-    r
+    struct Guard(Option<CardDevice>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LENT.with(|l| *l.borrow_mut() = self.0.take());
+        }
+    }
+    let _guard = Guard(LENT.with(|l| l.borrow().clone()));
+    f()
 }
 
 /// A step's loan of the card device to the thread.
@@ -1516,5 +1520,28 @@ mod tests {
         assert_eq!(dev.exi_probe_timed(202 * TENTH, 0), (false, 24));
         assert_eq!(dev.exi_probe_timed(205 * TENTH, 0), (true, 24 + ID_READ));
         assert_eq!(dev.exi_probe_timed(206 * TENTH, 0), (true, 24));
+    }
+
+    #[test]
+    fn with_card_copy_restores_lent_device_after_panic() {
+        let mut dev = Some(CardDevice {
+            work_area: 0x8010_0000,
+            ..CardDevice::default()
+        });
+        let lent = CardLent::take(&mut dev);
+
+        let panicked = std::panic::catch_unwind(|| {
+            with_card_copy(|| {
+                set_work_area(0x8020_0000);
+                panic!("simulated probe panic");
+            });
+        });
+        assert!(panicked.is_err());
+
+        let seen = with_card_copy(|| LENT.with(|l| l.borrow().as_ref().unwrap().work_area));
+        assert_eq!(seen, 0x8010_0000);
+
+        lent.give_back(&mut dev);
+        assert_eq!(dev.unwrap().work_area, 0x8010_0000);
     }
 }

@@ -302,10 +302,32 @@ thread_local! {
     static SAVED: std::cell::RefCell<Saved> = std::cell::RefCell::new(Saved::default());
 }
 
-/// Keeps what drawing writes of the lights, for [`restore_drawn`] to put back: a cosmetic
+/// A saved copy of the lights ([`save_drawn`]): [`DrawnSaved::restore`] puts them back, and
+/// dropping it without restoring (a panic mid-draw) clears the slot so later draws aren't
+/// blocked.
+#[must_use]
+pub struct DrawnSaved(bool);
+
+impl DrawnSaved {
+    /// Puts back what [`save_drawn`] kept.
+    pub fn restore(mut self, lobjs: &mut LObjs) {
+        self.0 = false;
+        restore_drawn(lobjs);
+    }
+}
+
+impl Drop for DrawnSaved {
+    fn drop(&mut self) {
+        if self.0 {
+            SAVED.with_borrow_mut(|s| s.taken = false);
+        }
+    }
+}
+
+/// Keeps what drawing writes of the lights, for [`DrawnSaved::restore`] to put back: a cosmetic
 /// toggle's draw (a fighter the original leaves out) leaves the lights as it found them, so
 /// nothing of it reaches the state the original's draws leave (docs/architecture.md).
-pub fn save_drawn(lobjs: &LObjs) {
+pub fn save_drawn(lobjs: &LObjs) -> DrawnSaved {
     SAVED.with_borrow_mut(|s| {
         assert!(!s.taken, "the lights saved twice");
         s.taken = true;
@@ -330,10 +352,11 @@ pub fn save_drawn(lobjs: &LObjs) {
             lobjs.lightmask_alpha,
         ];
     });
+    DrawnSaved(true)
 }
 
 /// Puts back what [`save_drawn`] kept.
-pub fn restore_drawn(lobjs: &mut LObjs) {
+fn restore_drawn(lobjs: &mut LObjs) {
     SAVED.with_borrow_mut(|s| {
         assert!(s.taken, "the lights restored unsaved");
         s.taken = false;
@@ -1129,5 +1152,27 @@ mod tests {
             let set_up = f & TYPE_MASK != AMBIENT && f & (DIFFUSE | SPECULAR) != 0;
             assert!(!set_up || pos, "{desc:#x} is set up without a position");
         }
+    }
+
+    #[test]
+    fn save_drawn_releases_slot_after_panic() {
+        let mut lobjs = LObjs {
+            nb_active: 3,
+            lightmask_diffuse: 0x55,
+            ..Default::default()
+        };
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _saved = save_drawn(&lobjs);
+            panic!("simulated draw panic");
+        }));
+        assert!(panicked.is_err());
+
+        let saved = save_drawn(&lobjs);
+        lobjs.nb_active = 7;
+        lobjs.lightmask_diffuse = 0xAA;
+        saved.restore(&mut lobjs);
+        assert_eq!(lobjs.nb_active, 3);
+        assert_eq!(lobjs.lightmask_diffuse, 0x55);
     }
 }

@@ -212,14 +212,24 @@ pub fn with_feed<R>(
     console: &mut dyn Console,
     f: impl FnOnce(&mut dyn FnMut() -> PadData) -> R,
 ) -> R {
+    FEED.with(|c| {
+        assert!(
+            c.borrow().is_none(),
+            "a session step's feed inside another's"
+        );
+    });
+    struct Guard<'a>(&'a mut dyn Console);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let left = FEED.with(|c| c.borrow_mut().take()).map_or(0, |q| q.len());
+            self.0.unread(left);
+        }
+    }
     let ahead: std::collections::VecDeque<PadData> =
         (0..FEED_AHEAD).map(|_| console.read_pads()).collect();
-    let outer = FEED.with(|c| c.borrow_mut().replace(ahead));
-    assert!(outer.is_none(), "a session step's feed inside another's");
-    let r = f(&mut direct_read);
-    let left = FEED.with(|c| c.borrow_mut().take()).map_or(0, |q| q.len());
-    console.unread(left);
-    r
+    FEED.with(|c| *c.borrow_mut() = Some(ahead));
+    let _guard = Guard(console);
+    f(&mut direct_read)
 }
 
 /// The controllers of the console's next `PADRead` within a session's step: the game's own
@@ -1583,5 +1593,50 @@ mod tests {
         assert!(!song_had(Some((menu, 9)), &stem("/fod.hps"), &files));
         // The same song after a restore took its entry away: looked up again.
         assert!(!song_had(Some((menu, 9)), &menu, &files[..1]));
+    }
+
+    #[test]
+    fn with_feed_clears_and_unreads_after_panic() {
+        struct CountingConsole {
+            reads: usize,
+            unreads: usize,
+        }
+        impl Console for CountingConsole {
+            fn read_pads(&mut self) -> PadData {
+                self.reads += 1;
+                PadData::default()
+            }
+            fn entrynum(&mut self, _: &str) -> Option<i32> {
+                None
+            }
+            fn file(&mut self, _: &str) -> DiscFile {
+                unreachable!()
+            }
+            fn unread(&mut self, n: usize) {
+                self.unreads += n;
+            }
+        }
+
+        let mut console = CountingConsole {
+            reads: 0,
+            unreads: 0,
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_feed(&mut console, |read| {
+                let _ = read();
+                panic!("simulated step panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(console.reads, FEED_AHEAD);
+        assert_eq!(console.unreads, FEED_AHEAD - 1);
+
+        let ok = with_feed(&mut console, |read| {
+            let _ = read();
+            42
+        });
+        assert_eq!(ok, 42);
+        assert_eq!(console.reads, FEED_AHEAD * 2);
+        assert_eq!(console.unreads, (FEED_AHEAD - 1) * 2);
     }
 }

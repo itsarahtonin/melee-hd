@@ -603,12 +603,10 @@ impl Running<'_> {
         if cosmetic && !self.game.cosmetic.draw_offscreen_fighters {
             return;
         }
-        if cosmetic {
-            lobj::save_drawn(&self.game.objs.lobjs);
-        }
+        let saved = cosmetic.then(|| lobj::save_drawn(&self.game.objs.lobjs));
         self.draw_fighter_passes(g, pass);
-        if cosmetic {
-            lobj::restore_drawn(&mut self.game.objs.lobjs);
+        if let Some(saved) = saved {
+            saved.restore(&mut self.game.objs.lobjs);
         }
     }
 
