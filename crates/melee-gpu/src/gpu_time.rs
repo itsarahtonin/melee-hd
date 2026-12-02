@@ -257,6 +257,59 @@ pub fn writes(t: &Option<PassTime>) -> Option<wgpu::RenderPassTimestampWrites<'_
     t.as_ref().map(PassTime::writes)
 }
 
+/// Queries recorded into a caller's [`wgpu::CommandEncoder`] by [`GpuTimer::end_frame_into`].
+/// Call [`FrameResolve::map`] immediately after submitting that encoder so readback buffers are
+/// mapped only after the GPU submission references them. Dropping without calling `map` resets the
+/// reserved query slots so none leak.
+#[must_use = "call map() after submitting the encoder"]
+pub struct FrameResolve {
+    timer: GpuTimer,
+    r_idx: Option<usize>,
+    p_idx: Option<usize>,
+    to_map: [Option<(usize, u64)>; 2],
+    mapped: bool,
+}
+
+impl FrameResolve {
+    /// Whether any timestamp queries were recorded into the encoder.
+    pub fn has_work(&self) -> bool {
+        self.to_map.iter().any(Option::is_some)
+    }
+
+    /// Starts async readback mapping for the queries resolved in the submitted encoder.
+    pub fn map(mut self) {
+        self.mapped = true;
+        if !self.has_work() {
+            return;
+        }
+        let mut inner = self.timer.0.lock().unwrap();
+        for (i, bytes) in self.to_map.into_iter().flatten() {
+            let slot = &mut inner.slots[i];
+            let state = slot.state.clone();
+            state.store(MAPPING, Ordering::Release);
+            slot.readback
+                .map_async(wgpu::MapMode::Read, ..bytes, move |r| {
+                    state.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
+                });
+        }
+        inner.pending.push_back(PendingFrame {
+            render: self.r_idx,
+            present: self.p_idx,
+        });
+    }
+}
+
+impl Drop for FrameResolve {
+    fn drop(&mut self) {
+        if !self.mapped && self.has_work() {
+            let mut inner = self.timer.0.lock().unwrap();
+            for (i, _) in self.to_map.into_iter().flatten() {
+                inner.slots[i].reset();
+            }
+        }
+    }
+}
+
 impl GpuTimer {
     /// A timer on `device`, if it has timestamp queries.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<GpuTimer> {
@@ -322,13 +375,35 @@ impl GpuTimer {
     /// presenting thread's passes) are resolved and read back when the GPU gets there, and the
     /// next frame takes a free slot, if there is one.
     pub fn end_frame(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu time"),
+        });
+        let resolved = self.end_frame_into(&mut encoder);
+        if resolved.has_work() {
+            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+            queue.submit([encoder.finish()]);
+        }
+        resolved.map();
+    }
+
+    /// Encodes the frame's timestamp query resolves and readback copies into `encoder`, returning
+    /// a [`FrameResolve`] token whose [`FrameResolve::map`] must be called immediately after
+    /// submitting `encoder`.
+    pub fn end_frame_into(&self, encoder: &mut wgpu::CommandEncoder) -> FrameResolve {
+        let empty = || FrameResolve {
+            timer: self.clone(),
+            r_idx: None,
+            p_idx: None,
+            to_map: [None; 2],
+            mapped: true,
+        };
         let mut inner = self.0.lock().unwrap();
         let render = inner.ready_render.pop_front();
         let present_has_passes = inner
             .present_current
             .is_some_and(|i| !inner.slots[i].passes.is_empty());
         if render.is_none() && inner.present_current.is_some() && !present_has_passes {
-            return;
+            return empty();
         }
         let render_untimed = matches!(render, Some(ReadyRender::Untimed));
         let present_untimed = inner.present_current.is_none();
@@ -341,7 +416,7 @@ impl GpuTimer {
             }
             inner.untimed += 1;
             inner.present_current = inner.take_free();
-            return;
+            return empty();
         }
         let r_idx = match render {
             Some(ReadyRender::Slot(r)) => Some(r),
@@ -352,41 +427,28 @@ impl GpuTimer {
         } else {
             None
         };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gpu time"),
-        });
         let mut to_map = [None; 2];
         for (slot_pos, idx) in [r_idx, p_idx].into_iter().enumerate() {
             if let Some(i) = idx {
-                let slot = &inner.slots[i];
+                let slot = &mut inner.slots[i];
                 let n = 2 * slot.passes.len() as u32;
                 let bytes = u64::from(n) * u64::from(wgpu::QUERY_SIZE);
                 encoder.resolve_query_set(&slot.set, 0..n, &slot.resolve, 0);
                 encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, bytes);
+                slot.use_state = UseState::Pending;
                 to_map[slot_pos] = Some((i, bytes));
             }
         }
-        {
-            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
-            queue.submit([encoder.finish()]);
-        }
-        for (i, bytes) in to_map.into_iter().flatten() {
-            let slot = &mut inner.slots[i];
-            slot.use_state = UseState::Pending;
-            let state = slot.state.clone();
-            state.store(MAPPING, Ordering::Release);
-            slot.readback
-                .map_async(wgpu::MapMode::Read, ..bytes, move |r| {
-                    state.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
-                });
-        }
-        inner.pending.push_back(PendingFrame {
-            render: r_idx,
-            present: p_idx,
-        });
         if inner.present_current.is_none() {
             // A frame that starts without a free slot isn't timed, even if one frees partway.
             inner.present_current = inner.take_free();
+        }
+        FrameResolve {
+            timer: self.clone(),
+            r_idx,
+            p_idx,
+            to_map,
+            mapped: false,
         }
     }
 
@@ -565,5 +627,60 @@ mod tests {
         assert_eq!(frames[0].passes[Stage::Present as usize], 1);
         assert_eq!(frames[1].passes[Stage::Scene as usize], 1);
         assert_eq!(frames[1].passes[Stage::Present as usize], 1);
+    }
+
+    /// `end_frame_into` resolves queries inside a caller's shared command encoder, and `map()`
+    /// reads them back cleanly once submitted.
+    #[test]
+    fn end_frame_into_resolves_in_shared_encoder() {
+        let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Player)
+        else {
+            return;
+        };
+        let Some(timer) = GpuTimer::new(&device, &queue) else {
+            return;
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu time shared encoder test"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let present = timer.pass(Stage::Present);
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: writes(&present),
+                ..Default::default()
+            });
+        }
+        let resolved = timer.end_frame_into(&mut encoder);
+        assert!(resolved.has_work());
+        queue.submit([encoder.finish()]);
+        resolved.map();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let frames = timer.collect();
+        assert_eq!(timer.untimed(), 0);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].passes[Stage::Present as usize], 1);
     }
 }

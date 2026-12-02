@@ -78,6 +78,54 @@ pub const CONSOLE_LINES: f32 = 480.0;
 /// The intermediate picture's format, which sharpening reads.
 const MID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Cached intermediate texture with its view and per-param-slot bind groups.
+struct MidTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    groups: [Option<wgpu::BindGroup>; 3],
+}
+
+impl MidTexture {
+    fn new(device: &wgpu::Device, (w, h): (u32, u32)) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("post picture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: MID_FORMAT,
+            // A preset copies its input for its history.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Self {
+            texture,
+            view,
+            groups: [None, None, None],
+        }
+    }
+
+    fn bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        params: &wgpu::Buffer,
+        slot: usize,
+    ) -> wgpu::BindGroup {
+        self.groups[slot]
+            .get_or_insert_with(|| make_bind_group(device, layout, sampler, &self.view, params))
+            .clone()
+    }
+}
+
 /// The filters' pipelines for one target format, and the pictures between them.
 pub struct Post {
     layout: wgpu::BindGroupLayout,
@@ -86,6 +134,8 @@ pub struct Post {
     /// the filter down, sharpening and the screen filter each their own, as one encoder holds
     /// them all.
     params: [wgpu::Buffer; 3],
+    /// Last bit pattern written to each `params` buffer, to skip redundant uploads.
+    param_values: [Option<[u32; 8]>; 3],
     format: wgpu::TextureFormat,
     /// Filtered down into the target, and into the intermediate picture.
     down: wgpu::RenderPipeline,
@@ -96,46 +146,66 @@ pub struct Post {
     sharpen_mid: wgpu::RenderPipeline,
     crt: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
-    mid: Option<(wgpu::Texture, u32, u32)>,
+    mid: Option<MidTexture>,
     /// With a screen filter: the picture filtered down, sharpened, and drawn by the preset.
-    screen_mids: [Option<wgpu::Texture>; 3],
+    screen_mids: [Option<MidTexture>; 3],
+    /// Cached `(frame texture, params slot, bind group)` entries for the caller's frame ring.
+    frame_groups: Vec<(wgpu::Texture, usize, wgpu::BindGroup)>,
     preset: Preset,
 }
 
-/// A texture in `slot` `w` by `h` for the passes between, made anew when its size changes.
-fn mid_texture(
-    slot: &mut Option<wgpu::Texture>,
+/// A cached intermediate texture in `slot` `w` by `h`, made anew when its size changes.
+fn mid_texture<'a>(
+    slot: &'a mut Option<MidTexture>,
     device: &wgpu::Device,
     (w, h): (u32, u32),
-) -> wgpu::Texture {
-    if let Some(t) = slot
-        && (t.width(), t.height()) == (w, h)
-    {
-        return t.clone();
+) -> &'a mut MidTexture {
+    let reuse = slot
+        .as_ref()
+        .is_some_and(|m| (m.texture.width(), m.texture.height()) == (w, h));
+    if !reuse {
+        *slot = Some(MidTexture::new(device, (w, h)));
     }
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("post picture"),
-        size: wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: MID_FORMAT,
-        // A preset copies its input for its history.
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    *slot = Some(texture.clone());
-    texture
+    slot.as_mut().expect("the picture")
+}
+
+fn make_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    tview: &wgpu::TextureView,
+    params: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("post"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(tview),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: params.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 impl Post {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Post {
+        Self::with_cache(device, format, None)
+    }
+
+    pub fn with_cache(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Post {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post"),
             source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()),
@@ -214,7 +284,7 @@ impl Post {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         Post {
@@ -228,9 +298,11 @@ impl Post {
             layout,
             sampler,
             params: [params(), params(), params()],
+            param_values: [None, None, None],
             format,
             mid: None,
             screen_mids: [None, None, None],
+            frame_groups: Vec::new(),
             preset: Preset::default(),
         }
     }
@@ -262,13 +334,44 @@ impl Post {
     }
 
     /// Draws `frame` into `view` at `rect` through `filters` and submits it, as
-    /// [`Post::encode`] does; a GPU error the preset causes drops the preset, which reports it
+    /// [`Post::draw_into`] does; a GPU error the preset causes drops the preset, which reports it
     /// ([`Post::preset_state`]), rather than reaching the device.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        frame: &wgpu::Texture,
+        view: &wgpu::TextureView,
+        rect: [f32; 4],
+        filters: &Filters,
+        timer: Option<&GpuTimer>,
+    ) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.draw_into(
+            device,
+            queue,
+            &mut encoder,
+            frame,
+            view,
+            rect,
+            filters,
+            timer,
+        );
+        let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+        queue.submit([encoder.finish()]);
+    }
+
+    /// Draws `frame` into `view` at `rect` through `filters` into `encoder`, without submitting
+    /// it, so a caller can combine post-processing with overlays and [`GpuTimer::end_frame_into`]
+    /// in a single submission. When a RetroArch preset is ready, wraps its passes in a validation
+    /// error scope so a preset GPU error drops the preset instead of failing the device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::Texture,
         view: &wgpu::TextureView,
         rect: [f32; 4],
@@ -285,22 +388,9 @@ impl Post {
         let scope = scope_guard
             .as_ref()
             .map(|_| device.push_error_scope(wgpu::ErrorFilter::Validation));
-        let mut encoder = device.create_command_encoder(&Default::default());
         self.encode_inner(
-            device,
-            queue,
-            &mut encoder,
-            frame,
-            view,
-            rect,
-            filters,
-            timer,
-            false,
+            device, queue, encoder, frame, view, rect, filters, timer, false,
         );
-        {
-            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
-            queue.submit([encoder.finish()]);
-        }
         if let Some(e) = scope.and_then(|s| pollster::block_on(s.pop())) {
             self.preset.failed(e.to_string());
         }
@@ -368,28 +458,26 @@ impl Post {
         };
         let sharpness = filters.sharpening.unwrap_or(0).min(100) as f32 / 100.0;
         self.set_params(queue, 0, span, [x, y], [vw, vh], sharpness);
-        let params = self.params[0].clone();
-        let frame_group = self.bind_group(device, frame, &params);
+        let frame_group = self.frame_bind_group(device, frame, 0);
         let pass_time = || timer.and_then(|t| t.pass(Stage::Present));
         let (pipeline, source) = if filters.sharpening.is_some() {
-            if self
-                .mid
-                .as_ref()
-                .is_none_or(|(_, w, h)| (*w, *h) != mid_size)
-            {
-                let mut slot = None;
-                let texture = mid_texture(&mut slot, device, mid_size);
-                self.mid = Some((texture, mid_size.0, mid_size.1));
-            }
-            let mid = &self.mid.as_ref().expect("the picture").0;
+            let mid = mid_texture(&mut self.mid, device, mid_size);
             let time = pass_time();
             let pipeline = if filters.supersampling > 1 {
                 &self.down_mid
             } else {
                 &self.plain_mid
             };
-            pass(encoder, mid, None, pipeline, &frame_group, &time);
-            (&self.sharpen, self.bind_group(device, mid, &params))
+            pass_into(
+                encoder,
+                &mid.view,
+                None,
+                pipeline,
+                &frame_group,
+                gpu_time::writes(&time),
+            );
+            let mid_group = mid.bind_group(device, &self.layout, &self.sampler, &self.params[0], 0);
+            (&self.sharpen, mid_group)
         } else {
             (&self.down, frame_group)
         };
@@ -434,30 +522,54 @@ impl Post {
         let ss = filters.supersampling.max(1);
         let size = ((frame.width() / ss).max(1), (frame.height() / ss).max(1));
         let whole = [size.0 as f32, size.1 as f32];
-        let mut source = frame.clone();
+        // Track which texture currently holds the screen filter's input: None = incoming `frame`,
+        // Some(idx) = `self.screen_mids[idx]`.
+        let mut source_mid: Option<usize> = None;
         if ss > 1 || (preset && !frame.usage().contains(wgpu::TextureUsages::COPY_SRC)) {
             let span = [
                 frame.width() as f32 / whole[0],
                 frame.height() as f32 / whole[1],
             ];
             self.set_params(queue, 0, span, [0.0; 2], whole, 0.0);
+            let group = self.frame_bind_group(device, frame, 0);
             let out = mid_texture(&mut self.screen_mids[0], device, size);
-            let group = self.bind_group(device, &source, &self.params[0]);
             let pipeline = if ss > 1 {
                 &self.down_mid
             } else {
                 &self.plain_mid
             };
-            pass(encoder, &out, None, pipeline, &group, &pass_time());
-            source = out;
+            let time = pass_time();
+            pass_into(
+                encoder,
+                &out.view,
+                None,
+                pipeline,
+                &group,
+                gpu_time::writes(&time),
+            );
+            source_mid = Some(0);
         }
         if let Some(strength) = filters.sharpening {
             let sharpness = strength.min(100) as f32 / 100.0;
             self.set_params(queue, 1, [1.0; 2], [0.0; 2], whole, sharpness);
+            let group = match source_mid {
+                Some(idx) => self.screen_mids[idx]
+                    .as_mut()
+                    .expect("source mid")
+                    .bind_group(device, &self.layout, &self.sampler, &self.params[1], 1),
+                None => self.frame_bind_group(device, frame, 1),
+            };
             let out = mid_texture(&mut self.screen_mids[1], device, size);
-            let group = self.bind_group(device, &source, &self.params[1]);
-            pass(encoder, &out, None, &self.sharpen_mid, &group, &pass_time());
-            source = out;
+            let time = pass_time();
+            pass_into(
+                encoder,
+                &out.view,
+                None,
+                &self.sharpen_mid,
+                &group,
+                gpu_time::writes(&time),
+            );
+            source_mid = Some(1);
         }
         let [x, y, vw, vh] = rect;
         if preset {
@@ -465,8 +577,17 @@ impl Post {
             // place: a preset sizes its passes and its last pass's pixels by its output's size.
             let (x, y) = (x.round(), y.round());
             let (w, h) = (vw.round().max(1.0) as u32, vh.round().max(1.0) as u32);
-            let out = mid_texture(&mut self.screen_mids[2], device, (w, h));
-            let out_view = out.create_view(&Default::default());
+            let source_tex = match source_mid {
+                Some(idx) => self.screen_mids[idx]
+                    .as_ref()
+                    .expect("source mid")
+                    .texture
+                    .clone(),
+                None => frame.clone(),
+            };
+            let out_view = mid_texture(&mut self.screen_mids[2], device, (w, h))
+                .view
+                .clone();
             // The preset's passes are timed with the copy into place as one: the time starts
             // in a pass that clears its picture (which its last pass clears again).
             let time = pass_time();
@@ -477,19 +598,28 @@ impl Post {
             );
             if !self
                 .preset
-                .draw(encoder, &source, &out_view, MID_FORMAT, w, h)
+                .draw(encoder, &source_tex, &out_view, MID_FORMAT, w, h)
             {
                 clear_pass(encoder, &out_view, time.as_ref().map(PassTime::end_writes));
                 return false;
             }
             self.set_params(queue, 2, [1.0; 2], [x, y], [w as f32, h as f32], 0.0);
-            let group = self.bind_group(device, &out, &self.params[2]);
+            let group = self.screen_mids[2]
+                .as_mut()
+                .expect("preset mid")
+                .bind_group(device, &self.layout, &self.sampler, &self.params[2], 2);
             let rect = [x, y, w as f32, h as f32];
             let end = time.as_ref().map(PassTime::end_writes);
             pass_into(encoder, view, Some(rect), &self.copy, &group, end);
         } else {
             self.set_params(queue, 2, [1.0; 2], [x, y], [vw, vh], 0.0);
-            let group = self.bind_group(device, &source, &self.params[2]);
+            let group = match source_mid {
+                Some(idx) => self.screen_mids[idx]
+                    .as_mut()
+                    .expect("source mid")
+                    .bind_group(device, &self.layout, &self.sampler, &self.params[2], 2),
+                None => self.frame_bind_group(device, frame, 2),
+            };
             let time = pass_time();
             let writes = gpu_time::writes(&time);
             pass_into(encoder, view, Some(rect), &self.crt, &group, writes);
@@ -497,9 +627,9 @@ impl Post {
         true
     }
 
-    /// Parameters `i` (post.wgsl's `Params`).
+    /// Parameters `i` (post.wgsl's `Params`), uploaded only when changed.
     fn set_params(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         i: usize,
         span: [f32; 2],
@@ -517,37 +647,49 @@ impl Post {
             sharpness,
             CONSOLE_LINES,
         ];
-        {
-            let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
-            queue.write_buffer(&self.params[i], 0, bytemuck::cast_slice(&params));
+        let bits: [u32; 8] = bytemuck::cast(params);
+        if self.param_values[i] == Some(bits) {
+            return;
         }
+        self.param_values[i] = Some(bits);
+        let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
+        queue.write_buffer(&self.params[i], 0, bytemuck::cast_slice(&params));
     }
 
-    fn bind_group(
-        &self,
+    /// Cached bind group for incoming `frame` with `self.params[slot]`.
+    fn frame_bind_group(
+        &mut self,
         device: &wgpu::Device,
-        texture: &wgpu::Texture,
-        params: &wgpu::Buffer,
+        frame: &wgpu::Texture,
+        slot: usize,
     ) -> wgpu::BindGroup {
-        let tview = texture.create_view(&Default::default());
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&tview),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params.as_entire_binding(),
-                },
-            ],
-        })
+        if let Some((_, _, group)) = self
+            .frame_groups
+            .iter()
+            .find(|(t, s, _)| t == frame && *s == slot)
+        {
+            return group.clone();
+        }
+        if self
+            .frame_groups
+            .first()
+            .is_some_and(|(t, _, _)| (t.width(), t.height()) != (frame.width(), frame.height()))
+        {
+            self.frame_groups.clear();
+        }
+        let tview = frame.create_view(&Default::default());
+        let group = make_bind_group(
+            device,
+            &self.layout,
+            &self.sampler,
+            &tview,
+            &self.params[slot],
+        );
+        if self.frame_groups.len() >= 4 {
+            self.frame_groups.remove(0);
+        }
+        self.frame_groups.push((frame.clone(), slot, group.clone()));
+        group
     }
 
     /// `frame` through `filters` into a new RGBA8 image `w` by `h` (the picture filling it),
@@ -583,26 +725,6 @@ impl Post {
         self.draw(device, queue, frame, &view, rect, filters, None);
         read_rgba8(device, queue, &target)
     }
-}
-
-/// A pass drawing `pipeline` over all of `target`, cleared to black first.
-fn pass(
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::Texture,
-    rect: Option<[f32; 4]>,
-    pipeline: &wgpu::RenderPipeline,
-    group: &wgpu::BindGroup,
-    time: &Option<gpu_time::PassTime>,
-) {
-    let view = target.create_view(&Default::default());
-    pass_into(
-        encoder,
-        &view,
-        rect,
-        pipeline,
-        group,
-        gpu_time::writes(time),
-    );
 }
 
 /// A pass drawing `pipeline` into `view` at `rect` (all of it with none), cleared to black

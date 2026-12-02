@@ -259,6 +259,35 @@ impl Pipelines {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EncodeKey {
+    left: u32,
+    top: u32,
+    first_row: u32,
+    last_row: u32,
+    width: u32,
+    w_prev: u32,
+    w_mid: u32,
+    w_next: u32,
+    gamma: u32,
+}
+
+fn gamma_lut(gamma: f32) -> [[u32; 4]; 64] {
+    let mut lut = [[0u32; 4]; 64];
+    if gamma == 1.0 {
+        for c in 0..256 {
+            lut[c / 4][c % 4] = u32::from(((c as f32 / 255.0) * 255.0) as u8);
+        }
+    } else {
+        let gamma_rcp = 1.0 / gamma;
+        for c in 0..256 {
+            lut[c / 4][c % 4] =
+                u32::from(((c as f32 / 255.0).powf(gamma_rcp) * 255.0).clamp(0.0, 255.0) as u8);
+        }
+    }
+    lut
+}
+
 /// Copies to the XFB on the GPU (xfb.wgsl), leaving the frame in a texture, as `copy` makes it.
 pub(crate) struct GpuXfb {
     pub(crate) pipelines: Pipelines,
@@ -267,13 +296,20 @@ pub(crate) struct GpuXfb {
     encode_group: wgpu::BindGroup,
     /// Green's luma term less its U term, as `copy` rounds them, by luma * 256 + U.
     g_yu: wgpu::Buffer,
-    /// The encoded frame, kept for the next copy of its size.
-    yuyv: Option<wgpu::Texture>,
-    /// The frames shown, reused in turn by copies of their size: a frame stays as copied
-    /// until [`SHOWN`] more copies, long after it's presented. Made new for each copy, a 5x
+    /// The encoded frame and its view, kept for the next copy of its size.
+    yuyv: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// Row-mapping storage buffer (`out_height` entries) and the key it currently holds.
+    rows_buffer: Option<wgpu::Buffer>,
+    rows_key: Option<(u32, u32, u32)>,
+    /// Cached decode bind group; rebuilt only when `yuyv` or `rows_buffer` is recreated.
+    decode_group: Option<wgpu::BindGroup>,
+    encode_key: Option<EncodeKey>,
+    decode_width: Option<u32>,
+    /// The frames shown and their views, reused in turn by copies of their size: a frame stays as
+    /// copied until [`SHOWN`] more copies, long after it's presented. Made new for each copy, a 5x
     /// frame and its encoding were 60 MB of textures a frame, gigabytes a second at a high
     /// refresh rate.
-    shown: Vec<wgpu::Texture>,
+    shown: Vec<(wgpu::Texture, wgpu::TextureView)>,
     next_shown: usize,
 }
 
@@ -415,6 +451,11 @@ impl GpuXfb {
             encode_group,
             g_yu: g_yu_buffer,
             yuyv: None,
+            rows_buffer: None,
+            rows_key: None,
+            decode_group: None,
+            encode_key: None,
+            decode_width: None,
             shown: Vec::new(),
             next_shown: 0,
         }
@@ -449,7 +490,7 @@ impl GpuXfb {
         let [left, right] = [x(rect[0]), x(rect[2])];
         let [top, bottom] = [rect[1] * scale, rect[3] * scale];
         let (width, height) = (right - left, bottom - top);
-        let gamma_rcp = 1.0 / [1.0f32, 1.7, 2.2, 1.0][bits(value, 7, 2) as usize];
+        let gamma = [1.0f32, 1.7, 2.2, 1.0][bits(value, 7, 2) as usize];
         let (lo, hi) = (state.bp[0x53], state.bp[0x54]);
         let w = [
             bits(lo, 0, 6),
@@ -460,35 +501,76 @@ impl GpuXfb {
             bits(hi, 6, 6),
             bits(hi, 12, 6),
         ];
-        let mut lut = [[0u32; 4]; 64];
-        for c in 0..256 {
-            lut[c / 4][c % 4] =
-                u32::from(((c as f32 / 255.0).powf(gamma_rcp) * 255.0).clamp(0.0, 255.0) as u8);
-        }
-        let encode = EncodeParams {
+        let first_row = if bits(value, 0, 1) != 0 { top } else { 0 };
+        let last_row = if bits(value, 1, 1) != 0 {
+            bottom
+        } else {
+            crate::EFB_HEIGHT * scale
+        } - 1;
+        let encode_key = EncodeKey {
             left,
             top,
-            first_row: if bits(value, 0, 1) != 0 { top } else { 0 },
-            last_row: if bits(value, 1, 1) != 0 {
-                bottom
-            } else {
-                crate::EFB_HEIGHT * scale
-            } - 1,
+            first_row,
+            last_row,
             width,
             w_prev: w[0] + w[1],
             w_mid: w[2] + w[3] + w[4],
             w_next: w[5] + w[6],
-            lut,
+            gamma: gamma.to_bits(),
         };
+        if self.encode_key != Some(encode_key) {
+            let encode = EncodeParams {
+                left: encode_key.left,
+                top: encode_key.top,
+                first_row: encode_key.first_row,
+                last_row: encode_key.last_row,
+                width: encode_key.width,
+                w_prev: encode_key.w_prev,
+                w_mid: encode_key.w_mid,
+                w_next: encode_key.w_next,
+                lut: gamma_lut(gamma),
+            };
+            queue.write_buffer(&self.encode_params, 0, bytemuck::bytes_of(&encode));
+            self.encode_key = Some(encode_key);
+        }
+        if self.decode_width != Some(width) {
+            queue.write_buffer(
+                &self.decode_params,
+                0,
+                bytemuck::bytes_of(&DecodeParams::new(width)),
+            );
+            self.decode_width = Some(width);
+        }
         let y_scale = if bits(value, 10, 1) != 0 {
             256.0 / bits(state.bp[0x4E], 0, 9) as f32
         } else {
             bits(state.bp[0x4E], 0, 9) as f32 / 256.0
         };
         let out_height = ((height as f32) * y_scale) as u32;
-        let rows: Vec<u32> = (0..out_height)
-            .map(|oy| ((oy as f32 / y_scale) as u32).min(height - 1))
-            .collect();
+        let rows_key = (height, out_height, y_scale.to_bits());
+        if self.rows_key != Some(rows_key) {
+            let rows: Vec<u32> = (0..out_height)
+                .map(|oy| ((oy as f32 / y_scale) as u32).min(height - 1))
+                .collect();
+            let need = (rows.len().max(1) * 4) as u64;
+            if self.rows_buffer.as_ref().is_none_or(|b| b.size() < need) {
+                self.rows_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("xfb rows"),
+                    size: need,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.decode_group = None;
+            }
+            if !rows.is_empty() {
+                queue.write_buffer(
+                    self.rows_buffer.as_ref().expect("the rows buffer"),
+                    0,
+                    bytemuck::cast_slice(&rows),
+                );
+            }
+            self.rows_key = Some(rows_key);
+        }
         let texture = |label, w: u32, h: u32, format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -506,25 +588,32 @@ impl GpuXfb {
             })
         };
         let sized = |t: &wgpu::Texture, w: u32, h: u32| t.width() == w && t.height() == h;
-        if !self.yuyv.as_ref().is_some_and(|t| sized(t, width, height)) {
-            self.yuyv = Some(texture(
+        if !self
+            .yuyv
+            .as_ref()
+            .is_some_and(|(t, _)| sized(t, width, height))
+        {
+            let t = texture(
                 "xfb yuyv",
                 width,
                 height,
                 wgpu::TextureFormat::Rg8Uint,
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            ));
+            );
+            let v = t.create_view(&Default::default());
+            self.yuyv = Some((t, v));
+            self.decode_group = None;
         }
         if !self
             .shown
             .first()
-            .is_some_and(|t| sized(t, width, out_height))
+            .is_some_and(|(t, _)| sized(t, width, out_height))
         {
             self.shown.clear();
             self.next_shown = 0;
         }
         if self.shown.len() < SHOWN {
-            self.shown.push(texture(
+            let t = texture(
                 "xfb",
                 width,
                 out_height,
@@ -532,53 +621,45 @@ impl GpuXfb {
                 wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
-            ));
+            );
+            let v = t.create_view(&Default::default());
+            self.shown.push((t, v));
             self.next_shown = self.shown.len() - 1;
         }
-        let shown = self.shown[self.next_shown].clone();
+        let slot = self.next_shown;
         self.next_shown = (self.next_shown + 1) % SHOWN;
-        let yuyv = self.yuyv.as_ref().expect("the encoded frame's texture");
-        let rows_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("xfb rows"),
-            size: (rows.len().max(1) * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&rows_buffer, 0, bytemuck::cast_slice(&rows));
-        queue.write_buffer(&self.encode_params, 0, bytemuck::bytes_of(&encode));
-        queue.write_buffer(
-            &self.decode_params,
-            0,
-            bytemuck::bytes_of(&DecodeParams::new(width)),
-        );
-        let yuyv_view = yuyv.create_view(&Default::default());
-        let shown_view = shown.create_view(&Default::default());
-        let decode_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("xfb decode"),
-            layout: &self.pipelines.decode_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&yuyv_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.decode_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: rows_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.g_yu.as_entire_binding(),
-                },
-            ],
+        let (shown, shown_view) = &self.shown[slot];
+        let shown = shown.clone();
+        let (_, yuyv_view) = self.yuyv.as_ref().expect("the encoded frame's texture");
+        let rows_buffer = self.rows_buffer.as_ref().expect("the rows buffer");
+        let decode_group = self.decode_group.get_or_insert_with(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("xfb decode"),
+                layout: &self.pipelines.decode_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(yuyv_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.decode_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: rows_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.g_yu.as_entire_binding(),
+                    },
+                ],
+            })
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         for ((view, pipeline, group), time) in [
-            (&yuyv_view, &self.pipelines.encode, &self.encode_group),
-            (&shown_view, &self.pipelines.decode, &decode_group),
+            (yuyv_view, &self.pipelines.encode, &self.encode_group),
+            (shown_view, &self.pipelines.decode, &*decode_group),
         ]
         .into_iter()
         .zip(times)
@@ -603,5 +684,181 @@ impl GpuXfb {
         }
         queue.submit(encoder);
         (shown, width, out_height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gamma_one_fast_path_matches_powf_for_all_bytes() {
+        let fast = gamma_lut(1.0);
+        for c in 0..256 {
+            let pow = u32::from(((c as f32 / 255.0).powf(1.0) * 255.0).clamp(0.0, 255.0) as u8);
+            assert_eq!(fast[c / 4][c % 4], pow, "mismatch at byte {c}");
+        }
+    }
+
+    #[test]
+    fn gpu_xfb_reuses_cached_objects_and_updates_on_param_changes() {
+        let Some(mut r) = crate::testing::renderer() else {
+            return;
+        };
+        r.xfb_on_gpu = true;
+        r.xfb_readback = true;
+        // Fill EFB with deterministic non-uniform pattern.
+        let (ew, eh) = (crate::EFB_WIDTH, crate::EFB_HEIGHT);
+        let mut efb = vec![0u8; (ew * eh * 4) as usize];
+        for y in 0..eh {
+            for x in 0..ew {
+                let i = ((y * ew + x) * 4) as usize;
+                efb[i] = ((x * 3 + y * 5) & 0xFF) as u8;
+                efb[i + 1] = ((x * 7 + y * 2) & 0xFF) as u8;
+                efb[i + 2] = ((x * 11 + y * 13) & 0xFF) as u8;
+                efb[i + 3] = 255;
+            }
+        }
+        r.queue.raw().write_texture(
+            r.efb.as_image_copy(),
+            &efb,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ew * 4),
+                rows_per_image: Some(eh),
+            },
+            wgpu::Extent3d {
+                width: ew,
+                height: eh,
+                depth_or_array_layers: 1,
+            },
+        );
+        r.make_xfb();
+
+        let make_state = |y_scale_reg: u32| {
+            let mut s = State::new();
+            // Standard identity copy filter: w_mid = 64 (w[3] = 64? 6-bit max is 63 -> 21+22+21).
+            s.bp[0x53] = 21 << 12 | 22 << 18;
+            s.bp[0x54] = 21;
+            s.bp[0x4E] = y_scale_reg;
+            s
+        };
+        let copy_val = |gamma_bits: u32, y_scale_inv: bool| {
+            (1 << 14) | (gamma_bits << 7) | (u32::from(y_scale_inv) << 10) | (0x52 << 24)
+        };
+
+        let s1 = make_state(256); // y_scale = 1.0
+        let v1 = copy_val(0, false); // gamma = 1.0
+        let rect1 = [0, 0, 64, 48];
+        let (t1, w1, h1) = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s1,
+            v1,
+            rect1,
+            (1, ew),
+            [None, None],
+        );
+        let p1 = r.read_texture(&t1, w1, h1);
+        let cpu1 = copy(&s1, v1, &efb, rect1);
+        assert_eq!(p1, cpu1.rgba, "first copy must match CPU reference");
+
+        let rows_buf_1 = r.gpu_xfb.as_ref().unwrap().rows_buffer.clone().unwrap();
+        let decode_grp_1 = r.gpu_xfb.as_ref().unwrap().decode_group.clone().unwrap();
+        let yuyv_tex_1 = r.gpu_xfb.as_ref().unwrap().yuyv.as_ref().unwrap().0.clone();
+
+        // Second copy with identical parameters must reuse rows_buffer, decode_group, yuyv and
+        // produce bit-identical pixels.
+        let (t2, w2, h2) = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s1,
+            v1,
+            rect1,
+            (1, ew),
+            [None, None],
+        );
+        let p2 = r.read_texture(&t2, w2, h2);
+        assert_eq!(p2, p1, "steady-state copy must be bit-identical");
+        assert_eq!(
+            r.gpu_xfb.as_ref().unwrap().rows_buffer.as_ref().unwrap(),
+            &rows_buf_1,
+            "steady-state copy must reuse rows_buffer"
+        );
+        assert_eq!(
+            r.gpu_xfb.as_ref().unwrap().decode_group.as_ref().unwrap(),
+            &decode_grp_1,
+            "steady-state copy must reuse decode_group"
+        );
+        assert_eq!(
+            &r.gpu_xfb.as_ref().unwrap().yuyv.as_ref().unwrap().0,
+            &yuyv_tex_1,
+            "steady-state copy must reuse yuyv texture"
+        );
+
+        // Changing gamma must update encode_params and match CPU reference.
+        let v_gamma = copy_val(2, false); // gamma = 2.2
+        let (tg, wg, hg) = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s1,
+            v_gamma,
+            rect1,
+            (1, ew),
+            [None, None],
+        );
+        let pg = r.read_texture(&tg, wg, hg);
+        let cpug = copy(&s1, v_gamma, &efb, rect1);
+        assert_eq!(pg, cpug.rgba, "gamma change must match CPU reference");
+        assert_ne!(pg, p1, "gamma 2.2 must differ from gamma 1.0");
+
+        // Changing y_scale (2x vertical stretch) must grow rows_buffer, rebuild decode_group, and
+        // match CPU reference.
+        let s_stretch = make_state(128); // 256 / 128 = 2.0
+        let v_stretch = copy_val(0, true);
+        let (ts, ws, hs) = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s_stretch,
+            v_stretch,
+            rect1,
+            (1, ew),
+            [None, None],
+        );
+        assert_eq!((ws, hs), (64, 96));
+        let ps = r.read_texture(&ts, ws, hs);
+        let cpus = copy(&s_stretch, v_stretch, &efb, rect1);
+        assert_eq!(ps, cpus.rgba, "y_scale change must match CPU reference");
+        assert_ne!(
+            r.gpu_xfb.as_ref().unwrap().rows_buffer.as_ref().unwrap(),
+            &rows_buf_1,
+            "larger out_height must allocate larger rows_buffer"
+        );
+        assert_ne!(
+            r.gpu_xfb.as_ref().unwrap().decode_group.as_ref().unwrap(),
+            &decode_grp_1,
+            "reallocated rows_buffer must rebuild decode_group"
+        );
+
+        // Changing width & height must recreate yuyv, update decode_params, and match CPU reference.
+        let rect2 = [8, 4, 88, 68]; // 80x64
+        let (t3, w3, h3) = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s1,
+            v1,
+            rect2,
+            (1, ew),
+            [None, None],
+        );
+        assert_eq!((w3, h3), (80, 64));
+        let p3 = r.read_texture(&t3, w3, h3);
+        let cpu3 = copy(&s1, v1, &efb, rect2);
+        assert_eq!(p3, cpu3.rgba, "size change must match CPU reference");
+        assert_ne!(
+            &r.gpu_xfb.as_ref().unwrap().yuyv.as_ref().unwrap().0,
+            &yuyv_tex_1,
+            "size change must recreate yuyv"
+        );
     }
 }

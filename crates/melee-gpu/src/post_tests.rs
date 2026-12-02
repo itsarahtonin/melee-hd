@@ -232,6 +232,63 @@ fn the_crt_filter_draws_the_console_s_lines_and_a_grille() {
     );
 }
 
+#[test]
+fn draw_into_matches_draw_across_repeated_frames() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (w, h) = (32, 24);
+    let rgba: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            [(x * 7) as u8, (y * 9) as u8, ((x + y) * 3) as u8, 255]
+        })
+        .collect();
+    let frame = texture(&device, &queue, w, h, &rgba);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("post draw_into test"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut post = Post::with_cache(&device, wgpu::TextureFormat::Rgba8Unorm, None);
+    let filters = Filters {
+        supersampling: 1,
+        sharpening: Some(50),
+        screen: Screen::None,
+    };
+    let rect = [0.0, 0.0, w as f32, h as f32];
+    post.draw(&device, &queue, &frame, &view, rect, &filters, None);
+    let via_draw = crate::post::read_rgba8(&device, &queue, &target);
+
+    // Draw twice via `draw_into` (exercises cached `mid`, `frame_groups`, and dirty-checked params).
+    for _ in 0..2 {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        post.draw_into(
+            &device,
+            &queue,
+            &mut encoder,
+            &frame,
+            &view,
+            rect,
+            &filters,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        let via_draw_into = crate::post::read_rgba8(&device, &queue, &target);
+        assert_eq!(via_draw_into, via_draw);
+    }
+}
+
 /// A RetroArch preset of one pass that inverts the picture draws it inverted, through
 /// librashader on the device; a preset that can't be loaded (a shader that doesn't compile, a
 /// file that isn't there) says why and leaves the picture as it is without one.

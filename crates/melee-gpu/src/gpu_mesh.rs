@@ -191,31 +191,47 @@ impl Resident {
 }
 
 /// One flush's draws: their records, the XF sections they read, and the compute pass's work.
-#[derive(Default)]
 struct Batch {
     records: Vec<u32>,
     xf: Vec<u32>,
-    /// Each workgroup's record and first item.
+    /// Header at `[0]`, then each workgroup's record and first item.
     work: Vec<[u32; 2]>,
     /// The last of each section sent, by its place in `xf`.
     last: [Option<(u32, u32)>; 4],
     /// The output's words so far.
     out_words: u64,
-    /// The draws' indices copied from the index pool into the flush's, each workgroup's: from,
-    /// to, how many (at most `GROUP`) and the draw's first output vertex, added to each.
+    /// Header at `[0]`, then the draws' indices copied from the index pool into the flush's, each
+    /// workgroup's: from, to, how many (at most `GROUP`) and the draw's first output vertex, added
+    /// to each.
     copies: Vec<[u32; 4]>,
     /// The flush's indices so far.
     indices: u32,
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            xf: Vec::new(),
+            work: vec![[0; 2]],
+            last: [None; 4],
+            out_words: 0,
+            copies: vec![[0; 4]],
+            indices: 0,
+        }
+    }
 }
 
 impl Batch {
     fn clear(&mut self) {
         self.records.clear();
         self.xf.clear();
-        self.work.clear();
+        self.work.truncate(1);
+        self.work[0] = [0; 2];
         self.last = [None; 4];
         self.out_words = 0;
-        self.copies.clear();
+        self.copies.truncate(1);
+        self.copies[0] = [0; 4];
         self.indices = 0;
     }
 
@@ -671,17 +687,17 @@ impl GpuMeshes {
             queue.write_words(drawn, u64::from(mesh_indices) * 4, indices);
         }
         let place = (words_at as u32, mesh_indices);
-        if b.records.is_empty() && b.copies.is_empty() {
+        if b.records.is_empty() && b.copies.len() <= 1 {
             return place;
         }
         // The other draws' copies name their vertices from where their words start.
-        for c in &mut b.copies {
+        for c in &mut b.copies[1..] {
             if c[2] & CPU != 0 {
                 c[3] = (words_at / u64::from(c[3])) as u32;
             }
         }
-        let copies = b.copies.len() as u32;
-        b.copies.insert(0, [copies, mesh_indices, 0, 0]);
+        let copies = (b.copies.len() - 1) as u32;
+        b.copies[0] = [copies, mesh_indices, 0, 0];
         let size = (b.copies.len() * 16) as u64;
         ensure(&mut self.copies, device, "mesh index copies", storage, size);
         let copy_buffer = self.copies.as_ref().expect("copies");
@@ -704,9 +720,9 @@ impl GpuMeshes {
             });
             self.copy_group = Some((buffers.map(Clone::clone), group));
         }
-        let n = b.work.len() as u32;
+        let n = (b.work.len() - 1) as u32;
         if n > 0 {
-            b.work.insert(0, [n, 0]);
+            b.work[0] = [n, 0];
             ensure(
                 &mut self.records,
                 device,
@@ -828,8 +844,8 @@ impl GpuMeshes {
         let res = &self.resident[&(Arc::as_ptr(mesh) as usize)];
         let mut b = Batch::default();
         b.record(state, res, normals, (0.0, 0.0), 0, 0, true);
-        let n = b.work.len() as u32;
-        b.work.insert(0, [n, 0]);
+        let n = (b.work.len() - 1) as u32;
+        b.work[0] = [n, 0];
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let make = |label, usage, size: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
