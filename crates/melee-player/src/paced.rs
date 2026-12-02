@@ -336,6 +336,7 @@ impl Default for Ticker {
             .num_threads(1)
             .stack_size(melee_render::predict::STACK)
             .thread_name(|_| "tick".to_owned())
+            .spawn_handler(crate::priority::spawn_boosted)
             .build()
             .expect("the tick's thread");
         Ticker { pool }
@@ -436,6 +437,10 @@ mod tests {
         let ended = &AtomicBool::new(false);
         let (tick, frames) = ticker.beside(
             move || {
+                assert!(
+                    crate::priority::active_on_current_thread(),
+                    "the tick thread holds MMCSS Games priority"
+                );
                 // Never waits forever: a frames' side that failed doesn't let it end.
                 let _ = ending.recv_timeout(Duration::from_secs(60));
                 ended.store(true, Ordering::Relaxed);

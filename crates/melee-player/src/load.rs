@@ -27,6 +27,7 @@ impl Default for Worker {
             .num_threads(1)
             .stack_size(melee_render::predict::STACK)
             .thread_name(|_| "load".to_owned())
+            .spawn_handler(crate::priority::spawn_boosted)
             .build()
             .expect("the scene load worker thread");
         Worker { pool }
@@ -108,8 +109,9 @@ mod tests {
             render: true,
         };
         let mut pending = worker.spawn(plan, 41u32, |s| {
+            let boosted = crate::priority::active_on_current_thread();
             *s += 1;
-            *s * 2
+            (*s * 2, boosted)
         });
         // Wait for the worker to finish well before `plan.start`.
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -122,9 +124,10 @@ mod tests {
             Err(p) => p,
             Ok(_) => panic!("landed before plan.start"),
         };
-        let (got_plan, state, out) = pending
+        let (got_plan, state, (out, boosted)) = pending
             .take_ready(plan.start)
             .unwrap_or_else(|_| panic!("ready at plan.start"));
+        assert!(boosted, "the load worker thread holds MMCSS Games priority");
         assert_eq!(got_plan, plan);
         assert_eq!((state, out), (42, 84));
     }

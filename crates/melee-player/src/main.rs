@@ -122,6 +122,7 @@ mod predict_tests;
 #[cfg(test)]
 mod prepare_tests;
 mod present;
+mod priority;
 mod probe;
 mod progress;
 mod quick;
@@ -6632,6 +6633,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     if args.comm.is_some() && args.hidden {
         return dolphin::run(&args);
     }
+    let _priority = priority::boost_game_thread();
     // The console from power-on, with the settings panel: its settings in the command line,
     // and its power-on in the background once the window is up.
     let front = args.front.then(|| {
