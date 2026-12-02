@@ -6,7 +6,9 @@
 //! relocation table tells a pointer to offset 0 from a null. An archive is immutable game
 //! data, shared rather than snapshotted.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// An archive among those loaded, numbered in load order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -33,6 +35,69 @@ impl DataRef {
 #[derive(Clone, Debug, Default)]
 pub struct Archives {
     list: Vec<Arc<Archive>>,
+}
+
+/// Whether archives holding the same data share one block of it ([`share_data`]).
+static SHARE_DATA: AtomicBool = AtomicBool::new(false);
+/// Shared data blocks bucketed by `(len, fingerprint)` as long as an archive holds them.
+type SharedMap = HashMap<(usize, u64), Vec<Weak<[u8]>>>;
+
+fn shared_blocks() -> &'static Mutex<SharedMap> {
+    static SHARED: OnceLock<Mutex<SharedMap>> = OnceLock::new();
+    SHARED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Fast O(1) bucket fingerprint over the ends and middle of `b` (exact byte equality is still
+/// verified inside the bucket).
+fn fingerprint(b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (b.len() as u64);
+    let mix = |h: &mut u64, slice: &[u8]| {
+        for &byte in slice {
+            *h = (*h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    if b.len() <= 192 {
+        mix(&mut h, b);
+    } else {
+        let mid = b.len() / 2;
+        mix(&mut h, &b[..64]);
+        mix(&mut h, &b[mid - 32..mid + 32]);
+        mix(&mut h, &b[b.len() - 64..]);
+    }
+    h
+}
+
+/// From now on, archives made in the process whose data blocks hold the same bytes share one
+/// block: a process holding several sessions at once (the player's tests, cold-start drawing
+/// ahead, or a replay beside a console session set aside) keeps one copy of identical disc files.
+/// The bytes alone are shared: each archive stays its own, with its own [`Archive::serial`], so a
+/// memo keyed by one holds nothing another session worked out. Off by default.
+pub fn share_data() {
+    SHARE_DATA.store(true, Ordering::Relaxed);
+}
+
+/// `b` as an archive's data block.
+fn data_block(b: &[u8]) -> Arc<[u8]> {
+    if !SHARE_DATA.load(Ordering::Relaxed) {
+        return b.into();
+    }
+    let key = (b.len(), fingerprint(b));
+    let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
+    // Prune dead entries across the map periodically so dropped blocks leave no empty buckets.
+    if shared.len() > 256 {
+        shared.retain(|_, list| {
+            list.retain(|w| w.strong_count() > 0);
+            !list.is_empty()
+        });
+    }
+    let bucket = shared.entry(key).or_default();
+    bucket.retain(|w| w.strong_count() > 0);
+    if let Some(found) = bucket.iter().filter_map(Weak::upgrade).find(|a| **a == *b) {
+        return found;
+    }
+    let a: Arc<[u8]> = b.into();
+    bucket.push(Arc::downgrade(&a));
+    a
 }
 
 impl Archives {
@@ -111,7 +176,8 @@ pub enum ArchiveError {
 pub struct Archive {
     /// The file's header (`HSD_ArchiveHeader`), as on disc.
     header: [u8; HEADER],
-    data: Box<[u8]>,
+    /// Immutable; shared by archives holding the same bytes under [`share_data`].
+    data: Arc<[u8]>,
     /// The file's bytes after the data block (its tables and symbol names), then the bytes
     /// that followed it where it was read from ([`Archive::parse_in`]): what a buffer the
     /// file is copied into holds past the data.
@@ -206,7 +272,7 @@ impl Archive {
             header: file[..HEADER].try_into().unwrap(),
             tail: [&file[data_end..], after].concat().into(),
             pointer_words: pointer_words(&relocs, data.len()),
-            data: data.into(),
+            data: data_block(data),
             relocs: relocs.into(),
             publics: publics.iter().map(|&(off, sym)| (name(sym), off)).collect(),
             externs: externs.iter().map(|&(off, sym)| (name(sym), off)).collect(),
@@ -219,7 +285,7 @@ impl Archive {
     pub fn raw(file: &[u8]) -> Archive {
         Archive {
             header: [0; HEADER],
-            data: file.into(),
+            data: data_block(file),
             tail: Box::default(),
             relocs: Box::default(),
             pointer_words: Box::default(),
@@ -333,6 +399,42 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under [`share_data`], archives made from the same bytes share one data block, each with a
+    /// serial of its own; one byte different (even outside the fingerprint's sampled slices) isn't
+    /// shared; and a block nothing holds is let go.
+    #[test]
+    fn the_same_data_is_shared_and_its_archives_arent() {
+        share_data();
+        let bytes: Vec<u8> = (0..4096u32)
+            .map(|i| (i * 7 + i / 256 + 0x5A) as u8)
+            .collect();
+        let (mut a, mut b) = (Archives::default(), Archives::default());
+        let x = a.add(Archive::raw(&bytes));
+        let y = b.add(Archive::raw(&bytes));
+        assert!(Arc::ptr_eq(&a.get(x).data, &b.get(y).data), "one block");
+        assert_ne!(
+            a.get(x).serial(),
+            b.get(y).serial(),
+            "archives of their own"
+        );
+        // Flip a byte outside the first/mid/last 64-byte fingerprint slices to verify full equality.
+        let mut other = bytes.clone();
+        other[100] ^= 1;
+        assert_eq!(
+            fingerprint(&bytes),
+            fingerprint(&other),
+            "same bucket fingerprint"
+        );
+        let z = b.add(Archive::raw(&other));
+        assert!(!Arc::ptr_eq(&a.get(x).data, &b.get(z).data), "another byte");
+        assert_eq!(b.get(z).data(), other);
+        let block = Arc::downgrade(&a.get(x).data);
+        drop(a);
+        assert_eq!(block.strong_count(), 1, "held by the other archive");
+        drop(b);
+        assert_eq!(block.strong_count(), 0, "let go with its last archive");
+    }
 
     /// The bitmap answers as the search does: aligned words, unaligned relocations, and
     /// relocations past the data's end.
