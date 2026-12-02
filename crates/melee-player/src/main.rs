@@ -810,6 +810,7 @@ impl App {
         };
         let worker = self.loader.get_or_insert_with(load::Worker::default);
         let pending = worker.spawn(plan, state, move |st| {
+            let _fp = ResetFpMode;
             let start = Instant::now();
             st.snap.give();
             let f =
@@ -864,6 +865,18 @@ impl App {
         self.snap = state.snap;
         self.paced.back = state.back;
         self.after_tick(plan, ran);
+    }
+
+    /// Blocks until any in-flight scene load finishes and restores `self.session` without running
+    /// `after_tick`, for teardown and power-off paths where issuing new GPU work is unsafe.
+    fn drain_loading(&mut self) {
+        let Some(pending) = self.loading.take() else {
+            return;
+        };
+        let (_plan, state, _ran) = pending.wait();
+        self.session = Some(state.session);
+        self.snap = state.snap;
+        self.paced.back = state.back;
     }
 
     /// Runs the ticks that are due: controllers read, tick, and with Off its frame drawn and
@@ -2242,7 +2255,7 @@ impl App {
 
     /// Powers the console off: the session ends (its recordings saved), its renderer goes.
     fn power_off(&mut self) {
-        self.finish_loading();
+        self.drain_loading();
         if let Some(h) = self.booting.take() {
             let _ = h.join();
         }
@@ -3837,7 +3850,7 @@ impl ApplicationHandler for App {
     /// display connection (Wayland's, which its objects live on) still does; the window and the
     /// rest go after `run_app` returns.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.finish_loading();
+        self.drain_loading();
         end_feedback(&mut self.shown);
     }
 
@@ -4646,6 +4659,9 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     }
     let watchdog = present::start_watchdog(&app.gpu, present::saver().clone());
     let r = event_loop.run_app(&mut app);
+    // Drain any in-flight scene load even if `run_app` returned without calling `exiting()`, so
+    // the live `Session` is moved back into `app.session` and dropped cleanly below.
+    app.drain_loading();
     // Drop both active and set-aside sessions first so their recordings and in-progress replays
     // save cleanly (and aren't double-saved by `save_all()`) before joining any GPU threads that
     // may be wedged after a driver fault.
@@ -4701,7 +4717,9 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
             drop(console_view);
             drop(last_image);
         }
-        pipelines::save_driver_cache(&app.gpu);
+        if !app.gpu_lost {
+            pipelines::save_driver_cache(&app.gpu);
+        }
         app.console_view = None;
         app.last_image = None;
         app.scan = None;

@@ -214,6 +214,16 @@ pub fn want(s: Script) -> bool {
     found
 }
 
+struct InFlightGuard(bool);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Loads the script's font asynchronously on a background thread (at most once per script),
 /// bumping [`CHANGES`] once ready so [`sync`] picks it up on the next frame without blocking
 /// startup or UI interaction.
@@ -223,16 +233,18 @@ pub fn want_async(s: Script) {
         return;
     }
     IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    let mut fallback = InFlightGuard(true);
     if std::thread::Builder::new()
         .name(format!("font {}", s.name()))
         .spawn(move || {
+            let _guard = InFlightGuard(true);
             let _ = want(s);
-            IN_FLIGHT.fetch_sub(1, Ordering::Release);
         })
-        .is_err()
+        .is_ok()
     {
+        fallback.0 = false;
+    } else {
         let _ = want(s);
-        IN_FLIGHT.fetch_sub(1, Ordering::Release);
     }
 }
 

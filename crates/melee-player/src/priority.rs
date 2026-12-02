@@ -73,6 +73,7 @@ pub fn spawn_boosted(thread: rayon::ThreadBuilder) -> std::io::Result<()> {
         builder = builder.stack_size(stack_size);
     }
     builder.spawn(move || {
+        let _fp = crate::ResetFpMode;
         let _priority = boost_game_thread();
         thread.run();
     })?;
@@ -166,6 +167,21 @@ mod tests {
         })
         .join()
         .expect("mmcss test thread");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_boost_is_noop() {
+        std::thread::spawn(|| {
+            assert!(!active_on_current_thread());
+            let guard = boost_game_thread();
+            assert!(!guard.is_active());
+            assert!(active_on_current_thread());
+            drop(guard);
+            assert!(!active_on_current_thread());
+        })
+        .join()
+        .expect("non-windows priority test thread");
     }
 
     #[test]

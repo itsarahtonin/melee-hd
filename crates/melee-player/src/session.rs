@@ -354,6 +354,7 @@ impl Session {
                 saver.register_session(f);
             }
             saver.register_replay(p.live_replay.saver());
+            saver.register_replay_drain(p.replay_saver.waiter());
         }
         saver
     }
@@ -439,6 +440,8 @@ impl Session {
         };
         let live_replay = recording::LiveSlot::default();
         present::saver().register_replay(live_replay.saver());
+        let replay_saver = recording::BackgroundSaver::default();
+        present::saver().register_replay_drain(replay_saver.waiter());
         let play = args.bench.is_none() && !args.mute;
         let step = Instant::now();
         let (s, sound) = sound::power_on(setup, play)?;
@@ -465,7 +468,7 @@ impl Session {
             compress_replays: args.compress_replays,
             slp: None,
             live_replay,
-            replay_saver: recording::BackgroundSaver::default(),
+            replay_saver,
             gates: gates::Gates::default(),
             hooks: hooks::Hooks::default(),
         });

@@ -28,6 +28,9 @@ impl Default for Worker {
             .stack_size(melee_render::predict::STACK)
             .thread_name(|_| "load".to_owned())
             .spawn_handler(crate::priority::spawn_boosted)
+            // Let panics outside an inner `catch_unwind` unwind cleanly and surface through
+            // `Pending::wait` rather than aborting the worker process.
+            .panic_handler(|_| {})
             .build()
             .expect("the scene load worker thread");
         Worker { pool }
@@ -51,9 +54,16 @@ impl Worker {
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
         self.pool.spawn(move || {
+            struct DoneGuard(Arc<AtomicBool>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _done = DoneGuard(flag);
+            let tx = tx;
             let out = run(&mut state);
             let _ = tx.send((state, out));
-            flag.store(true, Ordering::Release);
         });
         Pending { plan, rx, done }
     }
@@ -130,5 +140,29 @@ mod tests {
         assert!(boosted, "the load worker thread holds MMCSS Games priority");
         assert_eq!(got_plan, plan);
         assert_eq!((state, out), (42, 84));
+    }
+
+    #[test]
+    fn worker_marks_ready_on_unwind() {
+        let worker = Worker::default();
+        let now = Instant::now();
+        let plan = jit::Plan {
+            start: now,
+            due: now,
+            target: None,
+            render: true,
+        };
+        let pending = worker.spawn(plan, 0u32, |_| -> u32 {
+            panic!("simulated load worker unwind");
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !pending.ready_at(Instant::now()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            pending.ready_at(Instant::now()),
+            "Pending::ready_at must turn true even when the worker closure panics"
+        );
+        assert!(pending.rx.try_recv().is_err());
     }
 }

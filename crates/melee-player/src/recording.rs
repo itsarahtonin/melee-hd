@@ -6,7 +6,7 @@
 //! `.slp`).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, TryLockError, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use melee_sim::game::record::Recorder;
@@ -91,6 +91,8 @@ enum SaveJob {
         raw: Vec<u8>,
         meta: Metadata,
     },
+    #[cfg(test)]
+    Delay(Duration),
 }
 
 impl SaveJob {
@@ -105,6 +107,11 @@ impl SaveJob {
                 raw,
                 meta,
             } => recording.save_raw(&raw, &meta),
+            #[cfg(test)]
+            SaveJob::Delay(d) => {
+                std::thread::sleep(d);
+                return;
+            }
         };
         match result {
             Ok(Some(path)) => eprintln!("saved the replay {}", path.display()),
@@ -114,16 +121,77 @@ impl SaveJob {
     }
 }
 
+struct PendingGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl PendingGuard {
+    fn new(pending: &Arc<(Mutex<usize>, Condvar)>) -> Self {
+        let mut count = pending.0.lock().unwrap_or_else(|p| p.into_inner());
+        *count += 1;
+        Self(Arc::clone(pending))
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut count = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
+/// Weak handle that waits for an owner's [`BackgroundSaver`] to finish queued replay writes before
+/// the GPU hang watchdog terminates the process.
+#[derive(Clone)]
+pub struct ReplayDrain(Weak<(Mutex<usize>, Condvar)>);
+
+impl ReplayDrain {
+    /// Whether the owning [`BackgroundSaver`] is still alive.
+    pub fn alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Waits up to `timeout` for all queued replay saves to reach 0.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let Some(pending) = self.0.upgrade() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
+        let mut count = pending.0.lock().unwrap_or_else(|p| p.into_inner());
+        while *count > 0 {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, res) = pending
+                .1
+                .wait_timeout(count, left)
+                .unwrap_or_else(|p| p.into_inner());
+            count = guard;
+            if res.timed_out() && *count > 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Offloads match-end `.slp`/`.slpz` compression and atomic writes onto a single FIFO background
 /// thread (preserving filename deduplication ordering) and joins cleanly on drop so queued replays
 /// are never lost on quit.
 #[derive(Default)]
 pub struct BackgroundSaver {
-    tx: Option<mpsc::Sender<SaveJob>>,
+    tx: Option<mpsc::Sender<(SaveJob, PendingGuard)>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    pending: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl BackgroundSaver {
+    /// Weak handle for the GPU hang watchdog to wait for queued replay writes before exiting.
+    pub fn waiter(&self) -> ReplayDrain {
+        ReplayDrain(Arc::downgrade(&self.pending))
+    }
+
     /// Queues `recorder`'s completed replay for background compression and atomic write. Falls
     /// back synchronously if the worker thread cannot be spawned.
     pub fn save_recorder(&mut self, recording: Recording, recorder: Box<Recorder>) {
@@ -149,13 +217,19 @@ impl BackgroundSaver {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn enqueue_delay(&mut self, delay: Duration) {
+        self.enqueue(SaveJob::Delay(delay));
+    }
+
     fn enqueue(&mut self, job: SaveJob) {
+        let guard = PendingGuard::new(&self.pending);
         if self.tx.is_none() {
-            let (tx, rx) = mpsc::channel::<SaveJob>();
+            let (tx, rx) = mpsc::channel::<(SaveJob, PendingGuard)>();
             match std::thread::Builder::new()
                 .name("replay saver".into())
                 .spawn(move || {
-                    while let Ok(job) = rx.recv() {
+                    while let Ok((job, _guard)) = rx.recv() {
                         job.run();
                     }
                 }) {
@@ -170,7 +244,7 @@ impl BackgroundSaver {
             }
         }
         if let Some(tx) = &self.tx
-            && let Err(mpsc::SendError(job)) = tx.send(job)
+            && let Err(mpsc::SendError((job, _guard))) = tx.send((job, guard))
         {
             job.run();
         }

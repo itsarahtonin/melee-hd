@@ -902,6 +902,11 @@ impl Recordings {
                 });
             }
         }
+        if self.error.is_some() || self.entries.is_empty() {
+            self.view.clear();
+            self.view_stale = false;
+            self.view_urgent = false;
+        }
     }
 
     /// The reading thread, started when first wanted.
@@ -1018,6 +1023,12 @@ impl Recordings {
         }
         self.view_stale = true;
         self.view_urgent = true;
+    }
+
+    /// Whether the tab needs another repaint soon (background reads in flight, or a throttled view
+    /// rebuild pending for a non-empty, error-free listing).
+    fn needs_repaint(&self) -> bool {
+        self.reading() || (self.view_stale && self.error.is_none() && !self.entries.is_empty())
     }
 
     /// Lays the tab out for the replays in `folder` (`custom`: picked rather than the replays
@@ -1140,7 +1151,7 @@ impl Recordings {
             }
             ui.weak(crate::text::Text::PlayHelp.get());
         });
-        if self.reading() || self.view_stale {
+        if self.needs_repaint() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         action
@@ -1849,6 +1860,41 @@ mod tests {
         );
         assert_eq!(date_of_name("fox-fox-fd.slp"), None);
         assert_eq!(date_of_name("Game_2026100xT213605.slp"), None);
+    }
+
+    #[test]
+    fn empty_and_missing_folder_do_not_spin_repaint() {
+        let base = std::env::temp_dir().join(format!(
+            "melee-hd-recordings-empty-test-{}",
+            std::process::id()
+        ));
+        let empty = base.join("empty");
+        let missing = base.join("missing");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&empty).unwrap();
+
+        let mut tab = Recordings {
+            store: Store::at(None),
+            ..Default::default()
+        };
+        tab.list_if_needed(&empty);
+        assert!(tab.error.is_none());
+        assert!(tab.entries.is_empty());
+        assert!(tab.view.is_empty());
+        assert!(!tab.view_stale, "empty folder must clear view_stale");
+        assert!(!tab.needs_repaint(), "empty folder must not spin repaint");
+        // Changing sort on an empty folder still must not trigger repaint spin.
+        tab.sort_by(Sort::Stage);
+        assert!(!tab.needs_repaint());
+
+        tab.list_if_needed(&missing);
+        assert!(tab.error.is_some());
+        assert!(tab.entries.is_empty());
+        assert!(tab.view.is_empty());
+        assert!(!tab.view_stale, "missing folder must clear view_stale");
+        assert!(!tab.needs_repaint(), "missing folder must not spin repaint");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

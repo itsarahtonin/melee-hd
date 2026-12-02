@@ -28,6 +28,7 @@ static OPENGL: AtomicBool = AtomicBool::new(false);
 pub struct EmergencySaver {
     sessions: Mutex<Vec<crate::session_rec::Flusher>>,
     replays: Mutex<Vec<crate::recording::ReplaySaver>>,
+    drains: Mutex<Vec<crate::recording::ReplayDrain>>,
 }
 
 impl EmergencySaver {
@@ -45,7 +46,15 @@ impl EmergencySaver {
         replays.push(saver);
     }
 
-    /// Flushes every live session recording and saves every in-progress Slippi replay.
+    /// Registers a background replay saver drain handle, pruning dropped ones.
+    pub fn register_replay_drain(&self, drain: crate::recording::ReplayDrain) {
+        let mut drains = self.drains.lock().unwrap_or_else(|p| p.into_inner());
+        drains.retain(crate::recording::ReplayDrain::alive);
+        drains.push(drain);
+    }
+
+    /// Flushes every live session recording, saves every in-progress Slippi replay, and waits up
+    /// to 2 seconds for queued background replay saves to finish before returning.
     pub fn save_all(&self) {
         let sessions = self
             .sessions
@@ -62,6 +71,16 @@ impl EmergencySaver {
             .clone();
         for r in replays {
             r.save();
+        }
+        let drains = self
+            .drains
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for d in drains {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let _ = d.wait(left);
         }
     }
 }
@@ -759,9 +778,9 @@ pub fn draw_notice(
     painter.paint(gpu, out, view, w, h)
 }
 
-/// Maximum cached `(Texture -> (TextureView, BindGroup))` entries on [`Blit`]: enough for every
-/// XFB ring slot while bounding retained GPU handles.
-const BLIT_CACHE_CAP: usize = 4;
+/// Maximum cached `(Texture -> (TextureView, BindGroup))` entries on [`Blit`]: matches
+/// `GpuXfb::SHOWN` (3) so same-resolution renderer swaps do not pin an orphaned XFB texture.
+const BLIT_CACHE_CAP: usize = 3;
 
 struct BlitCacheEntry {
     texture: wgpu::Texture,
@@ -2193,6 +2212,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// [`EmergencySaver::save_all`] waits for in-flight [`crate::recording::BackgroundSaver`]
+    /// jobs to finish writing their files before returning to the watchdog's hard exit.
+    #[test]
+    fn emergency_saver_waits_for_in_flight_background_replay_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-emergency-bg-drain-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bench_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench/fox-fox-fd.slp");
+        let slp_bytes = std::fs::read(&bench_path).expect("bench replay");
+        let raw = melee_slippi::replay::raw_events(&slp_bytes)
+            .expect("raw events")
+            .to_vec();
+        let rec = crate::recording::Recording::new(Some(&dir.display().to_string()), false);
+        let meta = melee_slippi::write::Metadata {
+            start_at: std::time::SystemTime::UNIX_EPOCH,
+            last_frame: 100,
+            characters: Default::default(),
+            played_on: "melee-hd".into(),
+            unlocks: None,
+            playback_note: None,
+        };
+        let mut bg = crate::recording::BackgroundSaver::default();
+        let saver = EmergencySaver::default();
+        saver.register_replay_drain(bg.waiter());
+
+        // Delay the worker briefly before the replay write so `save_all()` must genuinely wait.
+        bg.enqueue_delay(Duration::from_millis(80));
+        bg.save_raw(rec, raw, meta);
+
+        // Do NOT drop `bg` first: simulate watchdog firing while the session is still alive.
+        saver.save_all();
+
+        let saved: Vec<_> = std::fs::read_dir(&dir)
+            .expect("replays dir created before save_all returned")
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            saved.len(),
+            1,
+            "background replay must finish writing before save_all returns, got {saved:?}"
+        );
+        melee_slippi::Replay::parse(&std::fs::read(&saved[0]).unwrap())
+            .expect("drained replay parses cleanly");
+
+        drop(bg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// [`Blit`] reuses cached `(TextureView, BindGroup)` entries across repeated draws of the same
     /// XFB textures, returns a [`wgpu::SubmissionIndex`] directly on the plain blit path, bounds
     /// its cache to [`BLIT_CACHE_CAP`] with LRU eviction, and drops stale-size entries on resize.
@@ -2224,7 +2294,7 @@ mod tests {
         let target = make_tex(64, 48);
         let target_view = target.create_view(&Default::default());
         let off = melee_gpu::post::Filters::OFF;
-        let frames: Vec<_> = (0..5).map(|_| make_tex(32, 24)).collect();
+        let frames: Vec<_> = (0..4).map(|_| make_tex(32, 24)).collect();
 
         // First draw of frames 0 and 1: 2 misses, 0 hits, each returning a SubmissionIndex.
         assert!(
@@ -2248,28 +2318,28 @@ mod tests {
             let c = blit.bind_cache.lock().unwrap();
             assert_eq!((c.misses, c.hits, c.entries.len()), (2, 2, 2));
         }
-        // Fill past BLIT_CACHE_CAP (4): frames[0] is LRU and gets evicted by frames[4].
-        for f in &frames[2..5] {
+        // Fill past BLIT_CACHE_CAP (3): frames[0] is LRU and gets evicted by frames[3].
+        for f in &frames[2..4] {
             blit.draw_filtered(&gpu, Some(f), &target_view, 64, 48, off.clone());
         }
         {
             let c = blit.bind_cache.lock().unwrap();
             assert_eq!(c.entries.len(), BLIT_CACHE_CAP);
-            assert_eq!((c.misses, c.hits), (5, 2));
+            assert_eq!((c.misses, c.hits), (4, 2));
         }
         // Drawing frames[1] still hits, while evicted frames[0] misses.
         blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, off.clone());
         blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, off.clone());
         {
             let c = blit.bind_cache.lock().unwrap();
-            assert_eq!((c.misses, c.hits, c.entries.len()), (6, 3, BLIT_CACHE_CAP));
+            assert_eq!((c.misses, c.hits, c.entries.len()), (5, 3, BLIT_CACHE_CAP));
         }
         // A resized frame evicts all old-resolution entries immediately.
         let resized = make_tex(64, 48);
         blit.draw_filtered(&gpu, Some(&resized), &target_view, 64, 48, off);
         {
             let c = blit.bind_cache.lock().unwrap();
-            assert_eq!((c.misses, c.hits, c.entries.len()), (7, 3, 1));
+            assert_eq!((c.misses, c.hits, c.entries.len()), (6, 3, 1));
         }
     }
 
