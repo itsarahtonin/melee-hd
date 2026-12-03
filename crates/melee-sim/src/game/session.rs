@@ -192,6 +192,12 @@ pub trait Console {
     fn unread(&mut self, n: usize) {
         assert!(n == 0, "this console can't give back {n} reads");
     }
+    /// Whether this console can read new files from the disc during a step. Speculative
+    /// prediction consoles return `false` so predicted ticks skip post-tick lazy loads that
+    /// aren't needed for the predicted frame.
+    fn can_read_disc(&self) -> bool {
+        true
+    }
 }
 
 type ConsolePtr = std::ptr::NonNull<dyn Console + 'static>;
@@ -768,6 +774,9 @@ impl Session {
             card.give_back(&mut self.card);
             return self.live_tick(console);
         }
+        if console.can_read_disc() {
+            self.ensure_image_preload_reads(console);
+        }
         let lent = self.game.lend_model();
         let mut r = Running {
             game: &mut self.game,
@@ -783,11 +792,14 @@ impl Session {
         card.give_back(&mut self.card);
         // A song a scene started mid-scene (the sound test's): its reads come after the tick.
         self.read_song(console);
-        // Any background sound banks queued during the tick (e.g. Opening's attract demo).
-        self.load_wanted_banks(console);
-        // Submenu-specific assets (Gallery movies, Sound Test banks, Language switch, Opening
-        // demo banks) loaded after the tick that opens the submenu, before input can trigger use.
-        self.load_post_tick_files(console);
+        if console.can_read_disc() {
+            // Any background sound banks queued during the tick (e.g. Opening's attract demo).
+            self.load_wanted_banks(console);
+            // Submenu-specific assets (Gallery movies, Sound Test banks, Language/Erase switch,
+            // Opening demo banks) loaded after the tick that opens the submenu, before input can
+            // trigger use.
+            self.load_post_tick_files(console);
+        }
         // The files of opponents a single-player match's setup named in the tick.
         super::vs_match::load_joiner_files(
             &mut self.game,
@@ -808,17 +820,31 @@ impl Session {
     /// deferred archives, banks, songs, movies, and trophy models right before they are used,
     /// then the pad alarm's reads meanwhile and the scene loop's start.
     fn enter_next_scene(&mut self, console: &mut dyn Console) {
-        // 1. End the current scene (which may queue background character/stage `.ssm` banks).
+        // 1. End the current scene in two halves: run scene/mode-state `on_exit` first (which may
+        //    queue background character/stage `.ssm` banks), load any wanted banks immediately so
+        //    card waits advancing the audio clock in the flush half never hit missing banks, then
+        //    run `card_game_flush`, `card_complete_all_tasks`, `mthp_release`, and routing update.
         let lent = self.game.lend_model();
-        with_feed(console, |_| {
+        let ending = with_feed(console, |_| {
             Running {
                 game: &mut self.game,
                 data: &self.data,
             }
-            .step_end_scene()
+            .step_end_scene_exit()
         });
         lent.give_back(&mut self.game.objs.heap);
         self.load_wanted_banks(console);
+        if let Some((mode, scene_mode, overridden)) = ending {
+            let lent = self.game.lend_model();
+            with_feed(console, |_| {
+                Running {
+                    game: &mut self.game,
+                    data: &self.data,
+                }
+                .step_end_scene_flush(mode, scene_mode, overridden)
+            });
+            lent.give_back(&mut self.game.objs.heap);
+        }
 
         // 2. Run any pending mode transition (`on_unload` + `on_load`) after loading mode files.
         loop {
@@ -860,6 +886,7 @@ impl Session {
         lent.give_back(&mut self.game.objs.heap);
         if let Some((mode, scene_mode, overridden, scene)) = next {
             self.ensure_pre_enter_files(scene_mode, scene, console);
+            self.ensure_image_preload_reads(console);
             let lent = self.game.lend_model();
             with_feed(console, |_| {
                 Running {
@@ -929,6 +956,7 @@ impl Session {
                 self.read_scene_files(console);
             }
         }
+        self.ensure_image_preload_reads(console);
         let lent = self.game.lend_model();
         with_feed(console, |_| {
             Running {
@@ -1000,8 +1028,25 @@ impl Session {
         for slot in super::boot::match_ssm_slots(start) {
             self.ensure_ssm_slot(slot, ssm_us, console);
         }
+        // `vs_scene_on_enter` sets `vs.state.is_singleplayer` from `start.rules.opponent_list`
+        // after `read_match_files`, so check `opponent_list` here as well.
+        if self.game.vs_is_singleplayer() || start.rules.opponent_list.0 != 0 {
+            let mut opp_banks = 0u64;
+            for k in (0..3).map(|i| self.game.gm.opponents.kind(i)) {
+                if k != CharacterKind::NONE as i8 {
+                    opp_banks |= crate::lb::audio::character_banks(i32::from(k));
+                    if k == CharacterKind::Kirby {
+                        opp_banks |= 0x2_0000_4000;
+                    }
+                }
+            }
+            self.ensure_ssm_mask(opp_banks, ssm_us, console);
+        }
+        let grkind = crate::lb::audio::ground_kind(i32::from(start.rules.stkind.raw())) as i32;
         if super::gm::is_1p_mode(&self.game) {
             self.ensure_ssm_slot(4, ssm_us, console);
+        }
+        if super::gm::is_1p_mode(&self.game) || grkind == GrKind::FigureGet {
             for name in super::ty::collection::DISC_FILES {
                 self.ensure_archive(name, console);
             }
@@ -1012,7 +1057,6 @@ impl Session {
         super::vs_match::load_results_files(&mut self.game, &mut self.data, start, &mut |n| {
             console.file(n)
         });
-        let grkind = crate::lb::audio::ground_kind(i32::from(start.rules.stkind.raw())) as i32;
         let mut names: Vec<&str> = Vec::new();
         if let Some(name) = super::gr::registry::stage(GrKind::from_raw(grkind)).file(us) {
             names.push(name.trim_start_matches('/'));
@@ -1193,7 +1237,7 @@ impl Session {
                     }
                 }
                 if all_copies {
-                    for chunk in (0..0x19i8).collect::<Vec<_>>().chunks(4) {
+                    for chunk in (0..0x1Ai8).collect::<Vec<_>>().chunks(4) {
                         let mut set: Vec<(i8, u8)> = vec![(4, 0)];
                         set.extend(chunk.iter().map(|&c| (c, 0)));
                         sets.push(set);
@@ -1202,6 +1246,9 @@ impl Session {
                 let mut joiner_banks = 0u64;
                 for &(ck, _) in &joiners {
                     joiner_banks |= crate::lb::audio::character_banks(i32::from(ck));
+                    if ck == CharacterKind::Kirby {
+                        joiner_banks |= 0x2_0000_4000;
+                    }
                 }
                 self.ensure_ssm_mask(joiner_banks, ssm_us, console);
                 for set in sets {
@@ -1382,6 +1429,41 @@ impl Session {
             entrynum: file.entrynum,
             archive: id,
         });
+    }
+
+    /// Ensures any deferred archive recorded in `Dvd::image_reads` is parsed into `files.archives`
+    /// before `image_preload_reads()` drains the queue, so the heap image always records
+    /// `Src::File` identically to eager boot (zero heap-leftover divergence).
+    fn ensure_image_preload_reads(&mut self, console: &mut dyn Console) {
+        if !self.game.objs.heap.image.on {
+            return;
+        }
+        let Some(d) = self.game.audio.dvd.as_ref() else {
+            return;
+        };
+        if d.image_reads.is_empty() {
+            return;
+        }
+        let mut needed: Vec<String> = Vec::new();
+        let f = &self.game.ft.data.files;
+        for &(_, _, entry) in &d.image_reads {
+            if entry < 0 {
+                continue;
+            }
+            if let Some((name, _, _)) = f.entries.iter().find(|e| e.1 == entry)
+                && f.archive_id(name).is_none()
+                && !MOVIES.contains(&name.as_str())
+                && name.rsplit_once('.').is_some_and(|(_, ext)| {
+                    ext.eq_ignore_ascii_case("dat") || ext.eq_ignore_ascii_case("usd")
+                })
+                && !needed.iter().any(|n| n == name)
+            {
+                needed.push(name.clone());
+            }
+        }
+        for name in needed {
+            self.ensure_archive(&name, console);
+        }
     }
 
     /// Loads any `.ssm` sound banks currently wanted or queued in `audio.lb` / `synth.banks`.
@@ -1583,6 +1665,9 @@ impl Session {
             }
             GameScene::DebugMenu if scene_mode == GameMode::DebugSoundTest => {
                 self.ensure_archive("SmSt.dat", console);
+                self.ensure_all_ssm(ssm_us, console);
+            }
+            GameScene::Results if scene_mode == GameMode::Debug => {
                 self.ensure_all_ssm(ssm_us, console);
             }
             _ => {}
@@ -1918,6 +2003,7 @@ impl Session {
         // (`read_match_files`): the scenes after it load them from there (the results
         // screen's fighters, Sudden Death's stage).
         self.read_match_files(&d, console);
+        self.ensure_image_preload_reads(console);
         // The counters no scene resets, as the menus leave them (`live::Counters`): the
         // match takes them before its scene's entry, as Slippi Dolphin's live play has them.
         let counters = super::live::Counters::of(&self.game);
@@ -2497,6 +2583,64 @@ mod tests {
         assert_eq!((inner.reads, inner.unreads), (3, 0));
     }
 
+    struct CountingDisc<'a> {
+        disc: &'a melee_data::disc::Disc,
+        pads: PadData,
+        file_calls: usize,
+        file_bytes: u64,
+        info_calls: usize,
+    }
+
+    impl<'a> CountingDisc<'a> {
+        fn new(disc: &'a melee_data::disc::Disc) -> Self {
+            Self {
+                disc,
+                pads: PadData::default(),
+                file_calls: 0,
+                file_bytes: 0,
+                info_calls: 0,
+            }
+        }
+    }
+
+    impl Console for CountingDisc<'_> {
+        fn read_pads(&mut self) -> PadData {
+            self.pads
+        }
+        fn entrynum(&mut self, path: &str) -> Option<i32> {
+            self.disc.entrynum(path.trim_start_matches('/')).ok()
+        }
+        fn file_info(&mut self, path: &str) -> (i32, u32) {
+            self.info_calls += 1;
+            let path = path.trim_start_matches('/');
+            self.disc
+                .file_info(path)
+                .unwrap_or_else(|e| panic!("{path}: {e}"))
+        }
+        fn file_after(&mut self, path: &str) -> Vec<u8> {
+            let path = path.trim_start_matches('/');
+            self.disc
+                .read_after(path)
+                .unwrap_or_else(|e| panic!("{path}: {e}"))
+        }
+        fn file(&mut self, path: &str) -> DiscFile {
+            let path = path.trim_start_matches('/');
+            let bytes = self
+                .disc
+                .read_file(path)
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            self.file_calls += 1;
+            self.file_bytes += bytes.len() as u64;
+            DiscFile {
+                entrynum: self
+                    .disc
+                    .entrynum(path)
+                    .unwrap_or_else(|e| panic!("{path}: {e}")),
+                bytes,
+            }
+        }
+    }
+
     #[test]
     fn lazy_boot_defers_non_boot_files_and_loads_on_demand() {
         let Ok(disc_path) = std::env::var("SSBM_DISC") else {
@@ -2504,60 +2648,10 @@ mod tests {
             return;
         };
         let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
-        struct CountingDisc<'a> {
-            disc: &'a melee_data::disc::Disc,
-            pads: PadData,
-            file_calls: usize,
-            file_bytes: u64,
-            info_calls: usize,
-        }
-        impl Console for CountingDisc<'_> {
-            fn read_pads(&mut self) -> PadData {
-                self.pads
-            }
-            fn entrynum(&mut self, path: &str) -> Option<i32> {
-                self.disc.entrynum(path.trim_start_matches('/')).ok()
-            }
-            fn file_info(&mut self, path: &str) -> (i32, u32) {
-                self.info_calls += 1;
-                let path = path.trim_start_matches('/');
-                self.disc
-                    .file_info(path)
-                    .unwrap_or_else(|e| panic!("{path}: {e}"))
-            }
-            fn file_after(&mut self, path: &str) -> Vec<u8> {
-                let path = path.trim_start_matches('/');
-                self.disc
-                    .read_after(path)
-                    .unwrap_or_else(|e| panic!("{path}: {e}"))
-            }
-            fn file(&mut self, path: &str) -> DiscFile {
-                let path = path.trim_start_matches('/');
-                let bytes = self
-                    .disc
-                    .read_file(path)
-                    .unwrap_or_else(|e| panic!("{path}: {e}"));
-                self.file_calls += 1;
-                self.file_bytes += bytes.len() as u64;
-                DiscFile {
-                    entrynum: self
-                        .disc
-                        .entrynum(path)
-                        .unwrap_or_else(|e| panic!("{path}: {e}")),
-                    bytes,
-                }
-            }
-        }
 
         // 1. Boot with no card defers non-boot archives, trophy models, movies, songs, sound
         //    banks, and fighter effects while keeping all FST metadata complete.
-        let mut console = CountingDisc {
-            disc: &disc,
-            pads: PadData::default(),
-            file_calls: 0,
-            file_bytes: 0,
-            info_calls: 0,
-        };
+        let mut console = CountingDisc::new(&disc);
         let mut s = Session::new(Setup {
             ruleset: Ruleset::Slippi,
             ..Setup::default()
@@ -2695,5 +2789,374 @@ mod tests {
             entries_before,
             "lazy loading pre-indexed files must not duplicate entries"
         );
+    }
+
+    #[test]
+    fn step_end_scene_loads_wanted_banks_before_card_wait() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup {
+            card: Some(melee_save::Card::blank().into_image()),
+            ..Setup::default()
+        });
+        s.boot(&mut console);
+        // Let the boot's initial preload reads drain so `devcom` is idle when CSS exits, as on a
+        // real console reaching CSS.
+        for _ in 0..30 {
+            let _ = s.step_tick(&mut console);
+        }
+        // Fox's sound bank (slot 11) is deferred at boot.
+        assert!(
+            !s.game
+                .audio
+                .devcom
+                .files
+                .iter()
+                .any(|f| f.0 == crate::lb::audio::SSM_US[11]),
+            "fox.ssm should be deferred at boot"
+        );
+        // Put the session in VS Character Select with P1 = Fox ready to exit to Stage Select.
+        let css_state = crate::game::gm::registry::states(GameMode::Vs.id())
+            .iter()
+            .position(|st| st.scene == GameScene::CharacterSelect)
+            .expect("VS CSS state") as u8;
+        s.game.game_mode = GameMode::Vs.id();
+        s.game.machine.routing.curr_mode = GameMode::Vs.id();
+        s.game.machine.routing.curr_state_id = css_state;
+        s.game.machine.phase = crate::game::gm::machine::Phase::Scene {
+            mode: GameMode::Vs.id(),
+            scene_mode: GameMode::Vs.id(),
+            state: css_state,
+            overridden: false,
+        };
+        s.game.scene.ending = 1;
+        s.game.charsel.entered = true;
+        s.game.charsel.entered_mode = GameMode::Vs.id();
+        s.game.charsel.pending = 0;
+        s.game.charsel.doors_used = 0;
+        for p in &mut s.game.vs_melee.css.vs.start.players {
+            p.slot_type = PlayerKind::None.into();
+            p.ckind = Narrow::from_raw(CharacterKind::NONE as i8);
+        }
+        s.game.vs_melee.css.vs.start.players[0].slot_type = PlayerKind::Human.into();
+        s.game.vs_melee.css.vs.start.players[0].ckind = CharacterKind::Fox.into();
+        s.game.charsel.tokens[0] = Some(crate::game::mn::charsel::Token {
+            addr: 0,
+            gobj: crate::hsd::gobj::GObjId(0),
+            door: 0,
+            held_by: 0,
+            color: 0,
+            timer: 0,
+            target_x: 0.0,
+            target_y: 0.0,
+            x: 0.0,
+            y: 0.0,
+        });
+        assert!(
+            s.card.as_ref().is_some_and(|c| c.waits),
+            "memory card device must enable card waits"
+        );
+        // Queue pending memory card write steps (~600 ms total; `end_scene_loop_after` may consume
+        // a couple of steps before `charsel_on_exit`, leaving the rest for `card_game_flush()` to
+        // advance the audio clock past `fox.ssm`'s DVD transfer latency during `step_end_scene_flush()`).
+        s.game.card_game.write_state = 1;
+        s.game.audio.card_writer.steps = vec![
+            crate::audio::clock::CardWork {
+                step: true,
+                ticks: TB_HZ / 10,
+                chain: None,
+                unmount: false,
+            };
+            6
+        ];
+        s.game.audio.card_writer.next = 0;
+        s.game.audio.card_writer.done = Some((0, true));
+
+        // Exiting CSS with a memory card runs `charsel_on_exit` (queuing `fox.ssm`) and then
+        // `card_complete_all_tasks` (advancing the audio clock); `enter_next_scene` must load
+        // wanted banks between those two halves so `devcom_dvd_done` never panics on missing files.
+        let card = CardLent::take(&mut s.card);
+        s.enter_next_scene(&mut console);
+        card.give_back(&mut s.card);
+
+        assert!(
+            s.game
+                .audio
+                .devcom
+                .files
+                .iter()
+                .any(|f| f.0 == crate::lb::audio::SSM_US[11]),
+            "fox.ssm should be loaded before card waits finish its devcom transfer"
+        );
+    }
+
+    #[test]
+    fn ensure_image_preload_reads_resolves_deferred_archives_as_file_src() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup {
+            ruleset: Ruleset::Slippi,
+            ..Setup::default()
+        });
+        s.boot(&mut console);
+
+        let deferred = "MnSlChr.usd";
+        assert!(
+            s.game.ft.data.files.archive_id(deferred).is_none(),
+            "{deferred} should be deferred at boot"
+        );
+        let (dat_entry, dat_len) = s.game.ft.data.files.entry(deferred);
+        let (movie_entry, movie_len) = s.game.ft.data.files.entry(MOVIES[0]);
+        let dat_at = 0x8090_0000;
+        let movie_at = 0x80B0_0000;
+        let dvd = s.game.audio.dvd.as_mut().expect("preload cache");
+        dvd.image_reads.clear();
+        dvd.image_reads
+            .push((dat_at, dat_len.next_multiple_of(32), dat_entry));
+        dvd.image_reads
+            .push((movie_at, movie_len.next_multiple_of(32), movie_entry));
+
+        s.ensure_image_preload_reads(&mut console);
+        assert!(
+            s.game.ft.data.files.archive_id(deferred).is_some(),
+            "deferred DAT archive in image_reads must be parsed before draining"
+        );
+        assert!(
+            s.game.ft.data.files.archive_id(MOVIES[0]).is_none(),
+            "non-DAT movie entry in image_reads must not be parsed as an archive"
+        );
+
+        let lent = s.game.lend_model();
+        Running {
+            game: &mut s.game,
+            data: &s.data,
+        }
+        .image_preload_reads();
+        lent.give_back(&mut s.game.objs.heap);
+
+        let (_, known) = s.game.objs.heap.image.bytes(&s.data, dat_at, 32);
+        assert!(
+            known.iter().all(|&k| k),
+            "preloaded deferred archive must record known Src::File bytes, not Src::Unknown"
+        );
+        assert!(
+            s.game.objs.heap.image.live_unknown(dat_at, 32).is_empty(),
+            "preloaded deferred archive must not leave unknown regions in heap image"
+        );
+    }
+
+    #[test]
+    fn step_tick_skips_post_tick_lazy_loads_when_console_cannot_read_disc() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup {
+            ruleset: Ruleset::Slippi,
+            ..Setup::default()
+        });
+        s.boot(&mut console);
+
+        // Step until OpeningMovie is active.
+        let mut reached_opening = false;
+        for _ in 0..120 {
+            let (_, render) = s.step_tick(&mut console);
+            if render {
+                s.render();
+            }
+            if crate::game::gm::machine::scene_kind(s.game.machine.scene_info)
+                == Some(GameScene::OpeningMovie)
+            {
+                reached_opening = true;
+                break;
+            }
+        }
+        assert!(reached_opening);
+
+        // Arm the Opening attract demo post-tick bank preload for Fox (not yet loaded).
+        s.game.opening.logo_shown = true;
+        s.game.opening.preloaded = false;
+        s.game.boot_mode.demo.ckinds = [
+            CharacterKind::Fox.id() as u8,
+            CharacterKind::NONE,
+            CharacterKind::NONE,
+            CharacterKind::NONE,
+        ];
+        assert!(
+            !s.game
+                .audio
+                .devcom
+                .files
+                .iter()
+                .any(|f| f.0 == crate::lb::audio::SSM_US[11]),
+            "fox.ssm should not yet be loaded"
+        );
+
+        struct NoDiscConsole;
+        impl Console for NoDiscConsole {
+            fn read_pads(&mut self) -> PadData {
+                PadData::default()
+            }
+            fn entrynum(&mut self, path: &str) -> Option<i32> {
+                panic!("prediction must not query entrynum({path})")
+            }
+            fn file(&mut self, path: &str) -> DiscFile {
+                panic!("prediction must not read disc file({path})")
+            }
+            fn can_read_disc(&self) -> bool {
+                false
+            }
+        }
+
+        let mut no_disc = NoDiscConsole;
+        let _ = s.step_tick(&mut no_disc);
+        assert!(
+            !s.game
+                .audio
+                .devcom
+                .files
+                .iter()
+                .any(|f| f.0 == crate::lb::audio::SSM_US[11]),
+            "can_read_disc()==false must skip post-tick lazy loads"
+        );
+
+        // On a real console (`can_read_disc() == true`), the next tick loads `fox.ssm`.
+        let _ = s.step_tick(&mut console);
+        assert!(
+            s.game
+                .audio
+                .devcom
+                .files
+                .iter()
+                .any(|f| f.0 == crate::lb::audio::SSM_US[11]),
+            "real console tick should still lazy-load fox.ssm"
+        );
+    }
+
+    #[test]
+    fn read_match_files_and_pre_enter_cover_kirby_opponents_figure_get_and_debug_results() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+
+        let mut start = super::super::structs::StartMeleeData::default();
+        for p in &mut start.players {
+            p.slot_type = PlayerKind::None.into();
+            p.ckind = Narrow::from_raw(CharacterKind::NONE as i8);
+        }
+        start.players[0].slot_type = PlayerKind::Human.into();
+        start.players[0].ckind = CharacterKind::Mario.into();
+        start.rules.stkind = Narrow::from_raw(2);
+
+        // 1. Single-player opponent Kirby loads `kirbytm.ssm` (slot 33).
+        #[inline(never)]
+        fn check_kirby_opponent(
+            start: &super::super::structs::StartMeleeData,
+            console: &mut CountingDisc<'_>,
+        ) {
+            let mut s = Session::new(Setup::default());
+            s.boot(console);
+            let mut sp_start = start.clone();
+            sp_start.rules.opponent_list = crate::game::handles::RawPtr(0x8047_9D30);
+            s.game.game_mode = GameMode::Classic.id();
+            s.game.gm.opponents.kinds = [
+                CharacterKind::Kirby.id() as i8,
+                CharacterKind::NONE as i8,
+                CharacterKind::NONE as i8,
+            ];
+            assert!(
+                !s.game
+                    .audio
+                    .devcom
+                    .files
+                    .iter()
+                    .any(|f| f.0 == crate::lb::audio::SSM_US[33])
+            );
+            s.read_match_files(&sp_start, console);
+            assert!(
+                s.game
+                    .audio
+                    .devcom
+                    .files
+                    .iter()
+                    .any(|f| f.0 == crate::lb::audio::SSM_US[33]),
+                "single-player Kirby opponent must load kirbytm.ssm (slot 33)"
+            );
+        }
+
+        // 2. GrKind::FigureGet in DebugVs loads `ty::collection::DISC_FILES`.
+        #[inline(never)]
+        fn check_figure_get(
+            start: &super::super::structs::StartMeleeData,
+            console: &mut CountingDisc<'_>,
+        ) {
+            let mut s = Session::new(Setup::default());
+            s.boot(console);
+            let figure_get_stkind = (0..crate::lb::audio::STAGE_KINDS)
+                .find(|&st| crate::lb::audio::ground_kind(st as i32) as i32 == GrKind::FigureGet)
+                .expect("FigureGet stage kind") as u16;
+            let mut fg_start = start.clone();
+            fg_start.rules.stkind = Narrow::from_raw(figure_get_stkind);
+            s.game.game_mode = GameMode::DebugVs.id();
+            assert!(
+                s.game
+                    .ft
+                    .data
+                    .files
+                    .archive_id(crate::game::ty::collection::DISC_FILES[0])
+                    .is_none()
+            );
+            s.read_match_files(&fg_start, console);
+            for name in crate::game::ty::collection::DISC_FILES {
+                assert!(
+                    s.game.ft.data.files.archive_id(name).is_some(),
+                    "FigureGet in DebugVs must load {name}"
+                );
+            }
+        }
+
+        // 3. Debug Menu -> Result Test pre-enter loads all character `.ssm` banks + announcer.
+        #[inline(never)]
+        fn check_debug_results(console: &mut CountingDisc<'_>) {
+            let mut s = Session::new(Setup::default());
+            s.boot(console);
+            assert!(
+                !s.game
+                    .audio
+                    .devcom
+                    .files
+                    .iter()
+                    .any(|f| f.0 == crate::lb::audio::SSM_US[30])
+            );
+            s.ensure_pre_enter_files(GameMode::Debug.id(), GameScene::Results, console);
+            for slot in [5usize, 11, 14, 30] {
+                assert!(
+                    s.game
+                        .audio
+                        .devcom
+                        .files
+                        .iter()
+                        .any(|f| f.0 == crate::lb::audio::SSM_US[slot]),
+                    "Debug Result Test must pre-load ssm slot {slot}"
+                );
+            }
+        }
+
+        check_kirby_opponent(&start, &mut console);
+        check_figure_get(&start, &mut console);
+        check_debug_results(&mut console);
     }
 }

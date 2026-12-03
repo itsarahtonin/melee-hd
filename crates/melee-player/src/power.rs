@@ -336,6 +336,10 @@ impl session::Console for Held<'_> {
 
     fn unread(&mut self, _: usize) {}
 
+    fn can_read_disc(&self) -> bool {
+        false
+    }
+
     fn entrynum(&mut self, path: &str) -> Option<i32> {
         panic!("the prediction asks the disc for {path}")
     }

@@ -1503,8 +1503,10 @@ impl Running<'_> {
             }
             f.songs.push(0x2E);
             let si = usize::from(self.game.one_player.adventure_intro.stage);
-            let ckind = self.game.player(0).ckind;
-            f.banks = crate::lb::audio::character_banks(ckind.id()) | NORMAL_BANKS[si];
+            // `intro_normal_on_enter` calls `init_all_players()`, which resets `player(0).ckind`
+            // to `CharacterKind::Mario` before loading its sound bank.
+            f.banks =
+                crate::lb::audio::character_banks(CharacterKind::Mario.id()) | NORMAL_BANKS[si];
             return Some(f);
         }
         let e = self.intro_easy_enter();
@@ -1648,5 +1650,49 @@ impl Running<'_> {
             self.render_links(gobj, 7);
             crate::hsd::display::camera_end(&mut self.game.objs);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::gm::machine::Phase;
+    use crate::game::gm::registry::states;
+    use crate::game::gm::{GameMode, GameScene};
+    use crate::game::state::Game;
+    use melee_data::archive::Archives;
+
+    #[test]
+    fn adventure_intro_scene_files_requests_mario_bank_regardless_of_previous_player() {
+        let mut game = Game::default();
+        let data = Archives::default();
+        let state = states(GameMode::Adventure.id())
+            .iter()
+            .position(|s| s.scene == GameScene::AdventureIntro)
+            .expect("AdventureIntro state") as u8;
+        game.machine.phase = Phase::Entering {
+            mode: GameMode::Adventure.id(),
+            scene_mode: GameMode::Adventure.id(),
+            state,
+            overridden: false,
+        };
+        game.one_player.adventure_intro.stage = 0;
+        game.one_player.adventure_intro.stkind = 0;
+        game.player_mut(0).ckind = CharacterKind::Fox;
+
+        let files = Running {
+            game: &mut game,
+            data: &data,
+        }
+        .intro_scene_files()
+        .expect("AdventureIntro scene files");
+        let mario = crate::lb::audio::character_banks(CharacterKind::Mario.id());
+        let fox = crate::lb::audio::character_banks(CharacterKind::Fox.id());
+        assert_ne!(files.banks & mario, 0, "must request Mario's .ssm bank");
+        assert_eq!(
+            files.banks & fox,
+            0,
+            "must not request previous player(0) Fox's .ssm bank"
+        );
     }
 }

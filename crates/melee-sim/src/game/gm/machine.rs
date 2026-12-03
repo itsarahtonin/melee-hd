@@ -142,11 +142,93 @@ impl Running<'_> {
         self.game.gr.set_game_mode(m.routing.curr_mode);
     }
 
-    /// Runs `end_scene` when a scene is ending, leaving `phase` at `Phase::ModeLoop`.
-    pub(crate) fn step_end_scene(&mut self) {
-        if matches!(self.game.machine.phase, Phase::Scene { .. }) {
-            self.end_scene();
+    /// Runs the first half of `end_scene` (`end_scene_loop_after`, scene `on_exit`, and mode
+    /// state `on_exit`), returning the routing context for [`Self::step_end_scene_flush`] so the
+    /// session can load any `.ssm` banks queued by exit hooks before card waits advance the audio
+    /// clock.
+    pub(crate) fn step_end_scene_exit(&mut self) -> Option<(u8, u8, bool)> {
+        let Phase::Scene {
+            mode,
+            scene_mode,
+            state,
+            overridden,
+        } = self.game.machine.phase
+        else {
+            return None;
+        };
+        // `HSD_VIWaitXFBFlush`, the scene loop's end on the timeline: the last round's frame
+        // is rendered unless the scene ended at once.
+        let copied = self.game.scene.ending != 2;
+        self.game.audio.end_scene_loop_after(self.data, copied);
+        let resetting = self.game.main_lib.resetting;
+        assert!(!resetting, "a reset (gm_801A4014's) isn't ported");
+        let s = &states(scene_mode)[state as usize];
+        match s.scene {
+            GameScene::MemCard => self.memcard_on_exit(),
+            // No exit of their own.
+            GameScene::OpeningMovie
+            | GameScene::Title
+            | GameScene::Menu
+            | GameScene::HowToPlay
+            | GameScene::SpecialMovie => {}
+            GameScene::CameraCardCheck => self.camera_check_on_exit(),
+            GameScene::Vs | GameScene::SuddenDeath | GameScene::Training => {
+                if !std::mem::take(&mut self.game.machine.live_match) {
+                    self.vs_scene_on_exit(scene_mode, state);
+                }
+            }
+            GameScene::CharacterSelect => self.charsel_on_exit(),
+            GameScene::StageSelect => self.stagesel_on_exit(),
+            GameScene::ProgressiveScan => self.prog_scan_on_exit(),
+            GameScene::Results => self.results_on_exit(),
+            // No exit of their own.
+            GameScene::TrophyGallery | GameScene::TrophyLottery | GameScene::TrophyCollection => {}
+            // `ifPrize_Scene_OnExit` does nothing; the debug menu has no exit.
+            GameScene::Prize | GameScene::DebugMenu => {}
+            GameScene::ChallengerApproach => self.approach_on_exit(),
+            // The trophy fall, congratulations and the ending movie have no exits of their own;
+            // the staff roll's (`gm_Scene_StaffRoll_OnExit`) does nothing.
+            GameScene::TrophyFall | GameScene::Congratulations | GameScene::EndingMovie => {}
+            GameScene::StaffRoll => self.staff_roll_on_exit(),
+            GameScene::GameOver => self.game_over_on_exit(),
+            GameScene::ComingSoon => self.coming_soon_on_exit(),
+            // Classic's intro has no exit of its own.
+            GameScene::ClassicIntro => {}
+            GameScene::AdventureIntro => self.intro_normal_on_leave(),
+            // All-Star's intro has no exit of its own.
+            GameScene::AllStarIntro => {}
+            GameScene::TournamentSetup => self.tou_setup_on_exit(),
+            GameScene::TournamentBracket => self.tou_bracket_on_exit(),
+            GameScene::TournamentAlt => self.tou_alt_on_exit(),
+            // The cutscenes have no exit of their own.
+            k if crate::game::vi::scene_handlers(k).is_some() => {}
+            k => unported_call(&format!("game scene {k:?}'s exit")),
         }
+        if let Some(h) = s.on_exit {
+            h(self);
+        }
+        Some((mode, scene_mode, overridden))
+    }
+
+    /// Runs the second half of `end_scene` (routing advance, `card_game_flush`,
+    /// `card_complete_all_tasks`, `mthp_release`, and returning to `Phase::ModeLoop`).
+    pub(crate) fn step_end_scene_flush(&mut self, mode: u8, scene_mode: u8, overridden: bool) {
+        let m = &mut self.game.machine;
+        m.routing.prev_state_id = m.routing.curr_state_id;
+        if m.routing.next_state_id != 0 {
+            m.routing.curr_state_id = m.routing.next_state_id - 1;
+            m.routing.next_state_id = 0;
+        } else {
+            m.routing.curr_state_id = next_state(states(scene_mode), m.routing.curr_state_id);
+        }
+        self.card_game_flush();
+        self.card_complete_all_tasks();
+        self.mthp_release();
+        let m = &mut self.game.machine;
+        if overridden {
+            m.routing = m.backup_routing;
+        }
+        m.phase = Phase::ModeLoop { mode };
     }
 
     /// Runs `on_unload` and `run_game_mode` when a mode change is pending or at `Phase::StartMode`,
@@ -594,83 +676,10 @@ impl Running<'_> {
     /// writes finished (`lb_8001CDB4`), the card's tasks finished and the movie player let
     /// go; then, for an override's round, the mode's routing put back.
     fn end_scene(&mut self) {
-        let Phase::Scene {
-            mode,
-            scene_mode,
-            state,
-            overridden,
-        } = self.game.machine.phase
-        else {
-            unreachable!()
-        };
-        // `HSD_VIWaitXFBFlush`, the scene loop's end on the timeline: the last round's frame
-        // is rendered unless the scene ended at once.
-        let copied = self.game.scene.ending != 2;
-        self.game.audio.end_scene_loop_after(self.data, copied);
-        let resetting = self.game.main_lib.resetting;
-        assert!(!resetting, "a reset (gm_801A4014's) isn't ported");
-        let s = &states(scene_mode)[state as usize];
-        match s.scene {
-            GameScene::MemCard => self.memcard_on_exit(),
-            // No exit of their own.
-            // No exit of their own.
-            GameScene::OpeningMovie
-            | GameScene::Title
-            | GameScene::Menu
-            | GameScene::HowToPlay
-            | GameScene::SpecialMovie => {}
-            GameScene::CameraCardCheck => self.camera_check_on_exit(),
-            GameScene::Vs | GameScene::SuddenDeath | GameScene::Training => {
-                if !std::mem::take(&mut self.game.machine.live_match) {
-                    self.vs_scene_on_exit(scene_mode, state);
-                }
-            }
-            GameScene::CharacterSelect => self.charsel_on_exit(),
-            GameScene::StageSelect => self.stagesel_on_exit(),
-            GameScene::ProgressiveScan => self.prog_scan_on_exit(),
-            GameScene::Results => self.results_on_exit(),
-            // No exit of their own.
-            GameScene::TrophyGallery | GameScene::TrophyLottery | GameScene::TrophyCollection => {}
-            // `ifPrize_Scene_OnExit` does nothing; the debug menu has no exit.
-            GameScene::Prize | GameScene::DebugMenu => {}
-            GameScene::ChallengerApproach => self.approach_on_exit(),
-            // The trophy fall, congratulations and the ending movie have no exits of their own;
-            // the staff roll's (`gm_Scene_StaffRoll_OnExit`) does nothing.
-            GameScene::TrophyFall | GameScene::Congratulations | GameScene::EndingMovie => {}
-            GameScene::StaffRoll => self.staff_roll_on_exit(),
-            GameScene::GameOver => self.game_over_on_exit(),
-            GameScene::ComingSoon => self.coming_soon_on_exit(),
-            // Classic's intro has no exit of its own.
-            GameScene::ClassicIntro => {}
-            GameScene::AdventureIntro => self.intro_normal_on_leave(),
-            // All-Star's intro has no exit of its own.
-            GameScene::AllStarIntro => {}
-            GameScene::TournamentSetup => self.tou_setup_on_exit(),
-            GameScene::TournamentBracket => self.tou_bracket_on_exit(),
-            GameScene::TournamentAlt => self.tou_alt_on_exit(),
-            // The cutscenes have no exit of their own.
-            k if crate::game::vi::scene_handlers(k).is_some() => {}
-            k => unported_call(&format!("game scene {k:?}'s exit")),
-        }
-        if let Some(h) = s.on_exit {
-            h(self);
-        }
-        let m = &mut self.game.machine;
-        m.routing.prev_state_id = m.routing.curr_state_id;
-        if m.routing.next_state_id != 0 {
-            m.routing.curr_state_id = m.routing.next_state_id - 1;
-            m.routing.next_state_id = 0;
-        } else {
-            m.routing.curr_state_id = next_state(states(scene_mode), m.routing.curr_state_id);
-        }
-        self.card_game_flush();
-        self.card_complete_all_tasks();
-        self.mthp_release();
-        let m = &mut self.game.machine;
-        if overridden {
-            m.routing = m.backup_routing;
-        }
-        m.phase = Phase::ModeLoop { mode };
+        let (mode, scene_mode, overridden) = self
+            .step_end_scene_exit()
+            .expect("end_scene called outside Phase::Scene");
+        self.step_end_scene_flush(mode, scene_mode, overridden);
     }
 
     /// `gm_Mode_Opening_OnLoad`: the opening mode starts at the state the boot left

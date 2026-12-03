@@ -89,6 +89,14 @@ pub(crate) fn match_ssm_slots(start: &super::structs::StartMeleeData) -> Vec<usi
         }
     }
     let stkind = i32::from(start.rules.stkind.raw());
+    if stkind == super::gr::StKind::Corneria217 || stkind == super::gr::StKind::Greens229 {
+        mask |= 0x2_0000_4000;
+    }
+    if stkind == super::gr::StKind::AdventureCorneria
+        || stkind == super::gr::StKind::AdventureCorneria2
+    {
+        mask |= 0xC00;
+    }
     mask |= stage_banks(stkind);
     let gslot = ground_slot(ground_kind(stkind));
     if gslot < SSM_NAMES.len() {
@@ -177,5 +185,39 @@ pub(crate) fn boot_with(
     let qnum = u32::from(r.game.pads.lib.qnum);
     if let Some(c) = &mut r.game.audio.clock {
         c.pads = c.pads.min(qnum);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::gr::StKind;
+
+    #[test]
+    fn match_ssm_slots_includes_special_stage_banks() {
+        let mut start = super::super::structs::StartMeleeData::default();
+        for p in &mut start.players {
+            p.ckind =
+                super::super::mirror::Narrow::from_raw(super::super::ft::CharacterKind::NONE as i8);
+        }
+
+        // Adventure Corneria stages also need falco.ssm (10) and fox.ssm (11) (`0xC00`).
+        for st in [StKind::AdventureCorneria, StKind::AdventureCorneria2] {
+            start.rules.stkind = super::super::mirror::Narrow::from_raw(st.id() as u16);
+            let slots = match_ssm_slots(&start);
+            assert!(slots.contains(&10), "{st:?} should include falco.ssm (10)");
+            assert!(slots.contains(&11), "{st:?} should include fox.ssm (11)");
+        }
+
+        // Corneria217 and Greens229 also need kirby.ssm (14) and kirbytm.ssm (33) (`0x2_0000_4000`).
+        for st in [StKind::Corneria217, StKind::Greens229] {
+            start.rules.stkind = super::super::mirror::Narrow::from_raw(st.id() as u16);
+            let slots = match_ssm_slots(&start);
+            assert!(slots.contains(&14), "{st:?} should include kirby.ssm (14)");
+            assert!(
+                slots.contains(&33),
+                "{st:?} should include kirbytm.ssm (33)"
+            );
+        }
     }
 }
