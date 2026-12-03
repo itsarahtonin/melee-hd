@@ -142,11 +142,11 @@ impl Running<'_> {
         self.game.gr.set_game_mode(m.routing.curr_mode);
     }
 
-    /// Runs the first half of `end_scene` (`end_scene_loop_after`, scene `on_exit`, and mode
-    /// state `on_exit`), returning the routing context for [`Self::step_end_scene_flush`] so the
-    /// session can load any `.ssm` banks queued by exit hooks before card waits advance the audio
-    /// clock.
-    pub(crate) fn step_end_scene_exit(&mut self) -> Option<(u8, u8, bool)> {
+    /// Runs the scene's own `on_exit` (`end_scene_loop_after` and the scene's exit handler),
+    /// returning `(mode, scene_mode, state, overridden)` for [`Self::step_end_scene_mode_exit`]
+    /// and [`Self::step_end_scene_flush`] so the session can load any `.ssm` banks queued by the
+    /// scene exit (e.g. `charsel_on_exit`) before the mode state's `on_exit` waits on banks.
+    pub(crate) fn step_end_scene_scene_exit(&mut self) -> Option<(u8, u8, u8, bool)> {
         let Phase::Scene {
             mode,
             scene_mode,
@@ -204,10 +204,15 @@ impl Running<'_> {
             k if crate::game::vi::scene_handlers(k).is_some() => {}
             k => unported_call(&format!("game scene {k:?}'s exit")),
         }
-        if let Some(h) = s.on_exit {
+        Some((mode, scene_mode, state, overridden))
+    }
+
+    /// Runs the mode state's `on_exit` hook after [`Self::step_end_scene_scene_exit`] and before
+    /// [`Self::step_end_scene_flush`].
+    pub(crate) fn step_end_scene_mode_exit(&mut self, scene_mode: u8, state: u8) {
+        if let Some(h) = states(scene_mode)[state as usize].on_exit {
             h(self);
         }
-        Some((mode, scene_mode, overridden))
     }
 
     /// Runs the second half of `end_scene` (routing advance, `card_game_flush`,
@@ -676,9 +681,10 @@ impl Running<'_> {
     /// writes finished (`lb_8001CDB4`), the card's tasks finished and the movie player let
     /// go; then, for an override's round, the mode's routing put back.
     fn end_scene(&mut self) {
-        let (mode, scene_mode, overridden) = self
-            .step_end_scene_exit()
+        let (mode, scene_mode, state, overridden) = self
+            .step_end_scene_scene_exit()
             .expect("end_scene called outside Phase::Scene");
+        self.step_end_scene_mode_exit(scene_mode, state);
         self.step_end_scene_flush(mode, scene_mode, overridden);
     }
 
