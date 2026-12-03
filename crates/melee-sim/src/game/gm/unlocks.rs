@@ -584,4 +584,63 @@ mod tests {
             assert_eq!(g.trophy_count(5), if slippi { 0x63 } else { 0 });
         }
     }
+
+    /// `Unlocks::differs_from_slippi_vs` matches Slippi's all-unlocked set when every VS-match
+    /// unlock getter answers the same as `Unlocks::slippi()` and flags any difference.
+    #[test]
+    fn differs_from_slippi_vs_checks_every_match_unlock() {
+        use super::super::{LANG_JP, LANG_US, RECORD_CEREBI};
+        assert!(!Unlocks::slippi().differs_from_slippi_vs());
+
+        // A memory card with all 11 characters, all 11 stages, trophy 0x11A, US language, and
+        // without all 27 Pokémon trophies matches Slippi Dolphin in VS matches.
+        let matching = Unlocks {
+            characters: 0x07FF,
+            stages: 0x07FF,
+            language: LANG_US,
+            records: 0,
+            trophy_11a: 1,
+            codes: 0,
+        };
+        assert!(!matching.differs_from_slippi_vs());
+
+        // Missing any character, missing any stage, missing trophy 0x11A, Japanese language, or
+        // having all Pokémon trophies (enabling Celebi) all differ from Slippi Dolphin.
+        assert!(
+            Unlocks {
+                characters: 0x07FE,
+                ..matching
+            }
+            .differs_from_slippi_vs()
+        );
+        assert!(
+            Unlocks {
+                stages: 0x07FE,
+                ..matching
+            }
+            .differs_from_slippi_vs()
+        );
+        assert!(
+            Unlocks {
+                trophy_11a: 0,
+                ..matching
+            }
+            .differs_from_slippi_vs()
+        );
+        assert!(
+            Unlocks {
+                language: LANG_JP,
+                ..matching
+            }
+            .differs_from_slippi_vs()
+        );
+        let all_pokemon = ((1u32 << 0x1C) - 1) & !(1u32 << RECORD_CEREBI);
+        assert!(
+            Unlocks {
+                records: all_pokemon,
+                ..matching
+            }
+            .differs_from_slippi_vs()
+        );
+    }
 }

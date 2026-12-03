@@ -104,7 +104,10 @@ impl Ahead for Run {
                 c.data.clone_from(&r.data);
                 // `setup` (including the initial 512 KiB memory card image) is immutable after
                 // `Session::new`, so a copy of the same console session already holds it.
-                if c.setup.power_on != r.setup.power_on || c.setup.ruleset != r.setup.ruleset {
+                if c.setup.power_on != r.setup.power_on
+                    || c.setup.ruleset != r.setup.ruleset
+                    || c.setup.card.is_some() != r.setup.card.is_some()
+                {
                     c.setup.clone_from(&r.setup);
                 }
                 c.card.clone_from(&r.card);
@@ -165,14 +168,21 @@ pub(crate) fn days_since_2000(y: u32, m: u32, d: u32) -> u64 {
 /// and the developer setting's debug level (0 for retail's): `DbLevel` raised alone, as an
 /// Action Replay code raises it, with no `/develop.ini` (Sarah, 2026-10-29: no debug
 /// unlock-all written to the player's save). Under the Slippi ruleset (the panel's Ruleset)
-/// the console has no memory card, as Slippi Dolphin has none, and runs at retail's level: the
-/// developer setting is Vanilla's only, since playback can't rebuild a raised level.
-pub fn setup(card: Vec<u8>, power_on: u64, debug_level: i32, ruleset: Ruleset) -> Setup {
+/// the console runs at retail's level (the developer setting is Vanilla's only, since playback
+/// can't rebuild a raised level), and has no memory card by default unless `slippi_save` is on.
+pub fn setup(
+    card: Vec<u8>,
+    power_on: u64,
+    debug_level: i32,
+    ruleset: Ruleset,
+    slippi_save: bool,
+) -> Setup {
     let vanilla = ruleset == Ruleset::Vanilla;
+    let use_card = vanilla || slippi_save;
     Setup {
         disc: DiscSpeed::Drive,
         dsp: DspModel::Samples,
-        card: vanilla.then_some(card),
+        card: use_card.then_some(card),
         power_on,
         dtv: false,
         sram_flags: session::SRAM_FLAGS_DEFAULT,

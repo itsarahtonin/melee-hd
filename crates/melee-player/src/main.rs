@@ -2349,10 +2349,15 @@ impl App {
         // While Rebind… waits for an input, a controller's press is its binding, not a move.
         let capturing =
             (self.front.as_ref()).is_some_and(|f| f.panel.controllers.capturing().is_some());
+        // While the live PhobGCC workspace is visible, let the control stick drive the stick
+        // tester without moving menu focus (D-pad, face buttons, and mouse still navigate).
+        let ignore_stick = self.front.as_ref().is_some_and(|f| {
+            f.panel.tab == front::Tab::Controllers && f.panel.controllers.phob_stick_live()
+        });
         let inputs = &mut self.inputs;
         let navs = self
             .pad_nav
-            .poll(capturing, || inputs.read(), Instant::now());
+            .poll(capturing, ignore_stick, || inputs.read(), Instant::now());
         let (Some(f), Some(shown)) = (&mut self.front, &self.shown) else {
             return;
         };
@@ -2619,6 +2624,9 @@ impl App {
         f.panel.running = melee
             .and_then(Session::ruleset)
             .unwrap_or(f.panel.settings.ruleset);
+        f.panel.running_card = melee.and_then(Session::has_card).unwrap_or(
+            f.panel.settings.ruleset == Ruleset::Vanilla || f.panel.settings.slippi_save,
+        );
         // The Controllers tab: the devices there are now, and what the one being rebound holds.
         if f.panel.tab == front::Tab::Controllers {
             let c = &mut f.panel.controllers;
@@ -4175,6 +4183,7 @@ fn power_on_args(args: &Args, settings: Option<&front::Settings>) -> Args {
         args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
         args.compress_replays = s.compress_replays;
         args.ruleset = s.ruleset;
+        args.slippi_save = s.slippi_save;
     }
     args
 }

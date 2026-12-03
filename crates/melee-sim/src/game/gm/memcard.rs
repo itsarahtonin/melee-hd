@@ -201,6 +201,7 @@ impl Running<'_> {
                 self.after_card_load(r);
                 let m = &mut self.game.memcard;
                 if self.game.ruleset.skips_memcard_prompt()
+                    && self.game.gm.unlocks.codes != 0
                     && (r == result::DEVICE_ERROR || r == result::INVALID)
                 {
                     // Slippi's Skip Memcard Prompt (`C21AF6F4`, at the `cmpwi r29, 0` after the

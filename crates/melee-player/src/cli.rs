@@ -153,6 +153,9 @@ pub(crate) struct Args {
     /// The ruleset the console's next power-on runs (`--ruleset`, the panel's Ruleset): never
     /// a recorded session's (its own) or a replay's.
     pub(crate) ruleset: Ruleset,
+    /// Uses the player's memory card save under the Slippi ruleset (`--slippi-save` /
+    /// `--no-slippi-save`; off by default to match Slippi Dolphin).
+    pub(crate) slippi_save: bool,
     /// Slippi Dolphin's playback command line ([`comm`]): the comm file (`-i`), `--cout`,
     /// `--hide-seekbar`, `-b` (accepted: the playback Dolphin doesn't quit at a replay's end
     /// either), the user folder (`-u`) and the dumps' folder and name.
@@ -183,7 +186,7 @@ pub(crate) fn usage() -> String {
          replays: [--no-record] [--replays DIR] [--compress-replays] each match under the Slippi ruleset is saved to DIR, else to replays in the settings folder, as .slp or compressed as .slpz; Vanilla saves none; --replay plays a .slp or a .slpz; [--viewer-script SCRIPT] the replay viewer's controls by the seconds from its start, for testing, as 2:pause,3:step,4:seek=900,6:fast,8:rewind,9:rewind-end\n\
          special melee: [--special MODE] plays by a mode's rules: {}\n\
          developers: [--unfinished-stages] plays a stage or character not offered yet, which can stop mid-match; [--debug-level off|debug-rom|develop] the developer setting's debug level from power-on\n\
-         console: [--power-on] boots Melee from power-on into its menus; [--ruleset vanilla|slippi] the ruleset it runs (Slippi's: no memory card, no debug level); [--inputs FILE.inputs] plays a recorded session from power-on (with --bench, headless); [--record-session FILE] [--no-session-record] [--saves DIR] [--holds SCRIPT] (scripted controllers by tick, MONKEY_HOLD's form) [--card-after FILE] (the card as the session leaves it)\n\
+         console: [--power-on] boots Melee from power-on into its menus; [--ruleset vanilla|slippi] the ruleset it runs (Slippi's: no debug level; no memory card unless --slippi-save); [--slippi-save | --no-slippi-save] uses the saves folder's memory card under Slippi; [--inputs FILE.inputs] plays a recorded session from power-on (with --bench, headless); [--record-session FILE] [--no-session-record] [--saves DIR] [--holds SCRIPT] (scripted controllers by tick, MONKEY_HOLD's form) [--card-after FILE] (the card as the session leaves it)\n\
          saves: [--import-save FILE.gci|.raw] [--export-save FILE.gci|.raw] [--unlock-all], each with [--saves DIR], then quit\n\
          slippi dolphin's playback: [-i|--slippi-input COMM.json] plays the replays a Slippi comm file names, as Slippi Dolphin's playback does (modes normal, mirror and queue), following the file as it changes; [-e|--exec ISO] the disc; [-b|--batch]; [--hide-seekbar] hides the replay viewer's bar; [--cout] prints the playback's lines ([FILE_PATH], [PLAYBACK_START_FRAME], [GAME_END_FRAME], [CURRENT_FRAME] N, ...); [-u|--user DIR] the user folder, whose Config/Dolphin.ini's DumpFrames and DumpAudio dump the frames (through ffmpeg if it's on the path, else uncompressed) and the sound to its Dump folder as framedump0.avi and dspdump.wav; [--output-directory DIR] [-o|--output-filename-base NAME] where the dumps go and their name; [--hidden] plays in no window, as dumping does, and quits when the comm file's replays end; Dolphin's -v|--video_backend, -a|--audio_emulation, -c|--confirm and --slippi-spectator-port (with their values), -d and -l are accepted and ignored\n\
          with no --p1..--p4, --stage, --replay or --inputs, Melee boots from power-on with the native save; Esc opens the settings\n\
@@ -272,6 +275,7 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         unlock_all: false,
         card_after: None,
         ruleset: front::DEFAULT_RULESET,
+        slippi_save: false,
         comm: None,
         cout: false,
         hide_seekbar: false,
@@ -542,6 +546,14 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
                 a.ruleset = front::parse_ruleset(&value()?).ok_or("--ruleset vanilla|slippi")?;
                 a.given.ruleset = true;
             }
+            "--slippi-save" => {
+                a.slippi_save = true;
+                a.given.slippi_save = true;
+            }
+            "--no-slippi-save" => {
+                a.slippi_save = false;
+                a.given.slippi_save = true;
+            }
             "--no-session-record" => {
                 a.session_record = false;
                 a.given.record_sessions = true;
@@ -703,6 +715,9 @@ pub(crate) fn settings_of(args: &Args) -> front::Settings {
     if g.ruleset {
         s.ruleset = args.ruleset;
     }
+    if g.slippi_save {
+        s.slippi_save = args.slippi_save;
+    }
     s
 }
 
@@ -731,6 +746,7 @@ pub(crate) fn with_settings(mut a: Args, s: &front::Settings) -> Args {
     a.debug_level = s.debug_level;
     a.audio_exclusive = s.audio_exclusive;
     a.ruleset = s.ruleset;
+    a.slippi_save = s.slippi_save;
     a
 }
 

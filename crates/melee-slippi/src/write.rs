@@ -234,6 +234,7 @@ pub fn setup(r: &Replay) -> Setup {
         frozen_ps: r.is_frozen_ps != 0,
         language,
         unlocks: r.unlocks.is_some(),
+        unlocks_differ: false,
         scene: None,
     }
 }

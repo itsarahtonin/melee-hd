@@ -110,6 +110,9 @@ pub struct Back {
     pub seed: u32,
     pub ucf: super::ucf::Pads,
     pub end: i32,
+    /// The live match's `gm.unlocks.records` bitmask at exit, so rare Pokémon appearances
+    /// (Mew / Celebi) discovered during a Slippi + memory card match propagate to the save.
+    pub records: u32,
 }
 
 impl Running<'_> {
@@ -123,6 +126,7 @@ impl Running<'_> {
             seed: self.game.objs.rng.seed,
             ucf: self.game.ucf,
             end: self.game.scene.ending,
+            records: self.game.gm.unlocks.records,
         }
     }
 }

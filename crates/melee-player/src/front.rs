@@ -217,6 +217,7 @@ pub struct Given {
     pub debug_level: bool,
     pub audio_exclusive: bool,
     pub ruleset: bool,
+    pub slippi_save: bool,
     pub no_screen_shake: bool,
     pub pal_stock_icons: bool,
 }
@@ -297,8 +298,11 @@ pub struct Settings {
     /// The folder the Recordings tab lists (empty: the replays folder).
     pub recordings: String,
     /// The ruleset Melee's next power-on runs (the Game section's Ruleset): Vanilla, or Slippi's
-    /// with no memory card ([`DEFAULT_RULESET`] until picked).
+    /// ([`DEFAULT_RULESET`] until picked).
     pub ruleset: Ruleset,
+    /// Uses the player's memory card save under the Slippi ruleset (off by default: everything
+    /// unlocked and no memory card, matching Slippi Dolphin).
+    pub slippi_save: bool,
     /// The Controllers tab's: the ports chosen and the bindings changed (`port` and `bindings`
     /// lines, [`melee_input::Config::save`]).
     pub controllers: melee_input::Config,
@@ -615,6 +619,7 @@ impl Default for Settings {
             early_sfx: true,
             recordings: String::new(),
             ruleset: DEFAULT_RULESET,
+            slippi_save: false,
             controllers: melee_input::Config::default(),
             low_spec: None,
             update_check: true,
@@ -662,11 +667,12 @@ impl Settings {
             self.audio_device,
             on(self.audio_exclusive),
         ) + &*format!(
-            "early-sfx = {}\nrecordings = {}\ncompress-replays = {}\nruleset = {}\nrenderer = {}\nsettings-version = {SETTINGS_VERSION}\n",
+            "early-sfx = {}\nrecordings = {}\ncompress-replays = {}\nruleset = {}\nslippi-save = {}\nrenderer = {}\nsettings-version = {SETTINGS_VERSION}\n",
             on(self.early_sfx),
             self.recordings,
             on(self.compress_replays),
             ruleset_key(self.ruleset),
+            on(self.slippi_save),
             if self.fast_renderer { "fast" } else { "exact" }
         ) + &*format!(
             "texture-filtering = {}\nsupersampling = {}\nsharpening = {}\nsharpening-strength = {}\n",
@@ -994,6 +1000,11 @@ impl Settings {
                         self.ruleset = r;
                     }
                 }
+                "slippi-save" if !given.slippi_save => {
+                    if let Some(b) = on(v) {
+                        self.slippi_save = b;
+                    }
+                }
                 "low-spec" => low_spec = on(v).or(low_spec),
                 "low-spec-saved" => {
                     // `KEY = VALUE`, kept as the setting reads it back; one it wouldn't take is
@@ -1290,6 +1301,9 @@ pub struct Panel {
     /// The ruleset Melee runs now (the setting's takes effect at the next start): what the Save
     /// and Recording sections say.
     pub running: Ruleset,
+    /// Whether the currently running Melee session has a memory card inserted (Vanilla, or Slippi
+    /// with Memory card enabled).
+    pub running_card: bool,
     /// The Controllers tab's state.
     pub controllers: crate::controllers::Controllers,
     /// The adapter ports' PhobGCC sections.
@@ -1307,8 +1321,10 @@ pub struct Panel {
 impl Panel {
     pub fn new(settings: Settings, disc: String) -> Panel {
         let running = settings.ruleset;
+        let running_card = settings.ruleset == Ruleset::Vanilla || settings.slippi_save;
         let mut p = Panel {
             running,
+            running_card,
             tab: Tab::Display,
             quick: Default::default(),
             recordings: Default::default(),
@@ -2002,13 +2018,20 @@ impl Panel {
                         });
                     with_help(ui, r.response, &ruleset_help);
                     ui.end_row();
+
+                    if s.ruleset == Ruleset::Slippi {
+                        label_help(ui, Text::SlippiSave.get(), Text::SlippiSaveHelp.get());
+                        let r = ui.checkbox(&mut s.slippi_save, "");
+                        with_help(ui, r, Text::SlippiSaveHelp.get());
+                        ui.end_row();
+                    }
                 });
         }
 
         // Save.
         section(ui, Text::SectionSave.get());
         ui.label(&self.save_line);
-        if self.running == Ruleset::Slippi {
+        if self.running == Ruleset::Slippi && !self.running_card {
             ui.weak(Text::SaveSlippi.get());
         }
         ui.add_space(4.0);
@@ -2463,6 +2486,7 @@ mod tests {
             early_sfx: false,
             recordings: "D:/Slippi".to_owned(),
             ruleset: Ruleset::Slippi,
+            slippi_save: true,
             controllers: picked_controllers(),
             low_spec: None,
             update_check: false,
@@ -2521,6 +2545,7 @@ mod tests {
             audio_exclusive: rng.yes(),
             early_sfx: rng.yes(),
             ruleset: rng.pick(&[Ruleset::Vanilla, Ruleset::Slippi]),
+            slippi_save: rng.yes(),
             ..picked()
         }
     }

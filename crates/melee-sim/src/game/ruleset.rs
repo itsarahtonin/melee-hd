@@ -383,11 +383,13 @@ pub const UCF_0_84: UcfCodes = UcfCodes {
 };
 
 /// Which ruleset a session runs from power-on (`docs/slippi-ruleset.md`): Vanilla, NTSC 1.02
-/// as the console runs it, or Slippi's, which runs Slippi Dolphin's playback set's general
-/// codes (the unlocks and the special and trophy messages off,
-/// [`super::gm::UNLOCK_CODES`]), Skip Memcard Prompt, the 27 gameplay codes and the C-stick's
+/// as the console runs it, or Slippi's, which runs the 27 gameplay codes and the C-stick's
 /// smash attacks in the single-player modes ([`Rules::c_stick_1p`]) from power-on, in Slippi
-/// Dolphin's floating point, with no memory card. Its choices are [`Session`]'s.
+/// Dolphin's floating point. Without a memory card (the default, matching Slippi Dolphin), it
+/// also runs Slippi Dolphin's playback set's general codes (the unlocks and the special and
+/// trophy messages off, [`super::gm::UNLOCK_CODES`]) and Skip Memcard Prompt; with a memory
+/// card supplied in `session::Setup`, the card's own save and unlocks drive progression while
+/// matches still run Slippi's gameplay codes. Its choices are [`Session`]'s.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, melee_derive::StateEq)]
 pub enum Ruleset {
     #[default]
@@ -401,12 +403,12 @@ pub struct Session {
     /// The floating point the session runs in: the console's, or Slippi Dolphin's JIT's
     /// (menus included, design call 10).
     pub fp_mode: FpMode,
-    /// Whether the slots may hold a memory card and the developer setting may be on.
-    pub card_and_develop: bool,
-    /// The playback set's general codes in the unlock getters, from power-on
+    /// Whether the developer setting may be on.
+    pub develop: bool,
+    /// The playback set's general codes in the unlock getters when no memory card is inserted
     /// (`gm::UNLOCK_CODES`).
     pub general_codes: bool,
-    /// Slippi's Skip Memcard Prompt (`C21AF6F4`).
+    /// Slippi's Skip Memcard Prompt (`C21AF6F4`) when no memory card is inserted.
     pub skip_memcard_prompt: bool,
     /// Each VS match playback can rebuild is a live match built as Slippi's playback builds a
     /// replay's (`game::live`).
@@ -420,7 +422,7 @@ pub struct Session {
 /// Vanilla's session.
 pub const VANILLA_SESSION: Session = Session {
     fp_mode: FpMode::Hardware,
-    card_and_develop: true,
+    develop: true,
     general_codes: false,
     skip_memcard_prompt: false,
     live_matches: false,
@@ -432,7 +434,7 @@ pub const VANILLA_SESSION: Session = Session {
 /// attacks in the single-player modes.
 pub const SLIPPI_SESSION: Session = Session {
     fp_mode: FpMode::Slippi,
-    card_and_develop: false,
+    develop: false,
     general_codes: true,
     skip_memcard_prompt: true,
     live_matches: true,
@@ -467,10 +469,10 @@ impl Ruleset {
         self.session().rules.clone()
     }
 
-    /// Whether the session may have a memory card and the developer setting.
+    /// Whether the session may run with the developer setting.
     #[inline]
-    pub fn allows_card_and_develop(self) -> bool {
-        self.session().card_and_develop
+    pub fn allows_develop(self) -> bool {
+        self.session().develop
     }
 
     /// Whether the playback set's general codes run in the unlock getters.
@@ -957,7 +959,7 @@ mod tests {
         for ruleset in [Ruleset::Vanilla, Ruleset::Slippi] {
             let slippi = ruleset == Ruleset::Slippi;
             assert_eq!(ruleset.fp_mode() == FpMode::Slippi, slippi);
-            assert_eq!(ruleset.allows_card_and_develop(), !slippi);
+            assert_eq!(ruleset.allows_develop(), !slippi);
             assert_eq!(ruleset.runs_general_codes(), slippi);
             assert_eq!(ruleset.skips_memcard_prompt(), slippi);
             assert_eq!(ruleset.builds_live_matches(), slippi);

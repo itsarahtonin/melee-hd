@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn a_debug_level_is_marked_alone() {
         use melee_sim::game::session::Develop;
-        let mut setup = crate::power::setup(Vec::new(), 0, 3, Ruleset::Vanilla);
+        let mut setup = crate::power::setup(Vec::new(), 0, 3, Ruleset::Vanilla, false);
         setup.card = None;
         let bytes = header(&setup, false);
         assert_eq!(bytes[20], 0x49);
@@ -345,25 +345,32 @@ mod tests {
             })
         );
         assert_eq!(
-            crate::power::setup(Vec::new(), 0, 0, Ruleset::Vanilla).develop,
+            crate::power::setup(Vec::new(), 0, 0, Ruleset::Vanilla, false).develop,
             None
         );
     }
 
     /// A session under the Slippi ruleset is marked 0x04 (ssbm-rs's `--ruleset slippi`),
-    /// with no card, and reads back as the ruleset's. The player's console under the ruleset
-    /// has no card and no debug level, whatever the saves folder and the developer setting hold.
+    /// with no card by default, and reads back as the ruleset's. With `slippi_save` on it keeps
+    /// its card while still refusing the developer setting.
     #[test]
     fn the_slippi_ruleset_is_marked() {
-        let mut setup = crate::power::setup(vec![0; 16], 0, 4, Ruleset::Slippi);
+        let mut setup = crate::power::setup(vec![0; 16], 0, 4, Ruleset::Slippi, false);
         assert_eq!((setup.card.as_ref(), setup.develop), (None, None));
         let bytes = header(&setup, false);
         assert_eq!(bytes[20], 0x05);
         let rec = Recording::parse(&bytes, Path::new("s.inputs")).unwrap();
         assert_eq!(rec.ruleset, Ruleset::Slippi);
+        let with_card = crate::power::setup(vec![0; 16], 0, 4, Ruleset::Slippi, true);
+        assert!(with_card.card.is_some() && with_card.develop.is_none());
+        let bytes_card = header(&with_card, true);
+        assert_eq!(bytes_card[20], 0x07);
+        let rec_card = Recording::parse(&bytes_card, Path::new("sc.inputs")).unwrap();
+        assert_eq!(rec_card.ruleset, Ruleset::Slippi);
+        assert!(rec_card.card.is_some());
         setup.ruleset = Ruleset::Vanilla;
         assert_eq!(header(&setup, false)[20], 0x01);
-        let vanilla = crate::power::setup(vec![0; 16], 0, 4, Ruleset::Vanilla);
+        let vanilla = crate::power::setup(vec![0; 16], 0, 4, Ruleset::Vanilla, false);
         assert!(vanilla.card.is_some() && vanilla.develop.is_some());
     }
 
@@ -372,7 +379,7 @@ mod tests {
     /// every recording before it) play back at the flat model; a drive's pace keeps its rate.
     #[test]
     fn the_disc_speed_is_marked() {
-        let mut setup = crate::power::setup(Vec::new(), 0, 0, Ruleset::Vanilla);
+        let mut setup = crate::power::setup(Vec::new(), 0, 0, Ruleset::Vanilla, false);
         for (disc, rate, flag) in [
             (DiscSpeed::Fast, 0, DOLPHIN_DISC),
             (DiscSpeed::FastFlat, 0, 0),

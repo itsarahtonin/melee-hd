@@ -748,6 +748,22 @@ impl PhobPanel {
                 .map_or((false, false), |p| (p.a.is_some(), p.c.is_some())),
         };
 
+        // Clearly visible banner whenever the live stick workspace is shown: analog stick
+        // navigation is suppressed in `PadNav` so wiggling the stick tests it cleanly without
+        // moving menu focus, while D-pad and mouse remain active.
+        if adapter.is_some() {
+            egui::Frame::group(ui.style())
+                .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.25))
+                .stroke(egui::Stroke::new(1.0, ui.visuals().selection.stroke.color))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .corner_radius(4.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.strong(Text::PhobStickNavHint.get());
+                });
+            ui.add_space(6.0);
+        }
+
         // Header row 1: Mode switcher (Pass-through vs Software PhobGCC).
         ui.horizontal_wrapped(|ui| {
             let r_raw = ui.selectable_label(!on, Text::PhobModePassthrough.get());

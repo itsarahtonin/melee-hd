@@ -94,12 +94,6 @@ impl Recording {
         let rate = u64::from_le_bytes(data[12..20].try_into().unwrap());
         let flags = data[20];
         let ruleset = if flags & SLIPPI_RULESET != 0 {
-            if flags & CARD != 0 {
-                return Err(format!(
-                    "{}: the Slippi ruleset with a memory card",
-                    path.display()
-                ));
-            }
             if flags & DEVELOP_MASK != 0 {
                 return Err(format!(
                     "{}: the Slippi ruleset with a debug level",
@@ -304,8 +298,8 @@ mod tests {
     }
 
     /// The ruleset's flag (0x04, agreed with ssbm-rs's `--ruleset slippi`): Slippi's with it,
-    /// Vanilla's without, and refused beside a card or a debug level, which the ruleset
-    /// doesn't run with.
+    /// Vanilla's without, allowed beside a memory card (Slippi + Memory Card) and refused beside
+    /// a debug level, which the ruleset doesn't run with.
     #[test]
     fn the_flags_keep_the_ruleset() {
         use super::super::state::Ruleset;
@@ -324,10 +318,9 @@ mod tests {
         assert_eq!(rec.ruleset, Ruleset::Slippi);
         assert!(rec.sound && rec.card.is_none() && rec.develop.is_none());
         data[20] = SLIPPI_RULESET | CARD;
-        let e = Recording::parse(&data, Path::new("c.inputs"))
-            .err()
-            .unwrap();
-        assert!(e.contains("with a memory card"), "{e}");
+        let rec = Recording::parse(&data, Path::new("c.inputs")).unwrap();
+        assert_eq!(rec.ruleset, Ruleset::Slippi);
+        assert!(rec.card.is_some());
         data[20] = SLIPPI_RULESET | LEVEL_ALONE | (4 << DEVELOP_SHIFT);
         let e = Recording::parse(&data, Path::new("d.inputs"))
             .err()

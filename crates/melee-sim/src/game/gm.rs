@@ -543,6 +543,18 @@ impl Unlocks {
     pub fn is_us(&self) -> bool {
         self.language == LANG_US
     }
+
+    /// Whether a VS match with these unlocks can behave differently from Slippi Dolphin's
+    /// all-unlocked set ([`Unlocks::slippi`]): alternate stage music (characters, stages, or
+    /// trophy 0x11A), Mew (all characters), Celebi (all Pokémon trophies, which Slippi's
+    /// `SPECIAL_MESSAGES_OFF` keeps off), or Pokémon Stadium's saved language (Japanese).
+    pub fn differs_from_slippi_vs(&self) -> bool {
+        !self.all_characters()
+            || !self.all_stages()
+            || self.trophy_count(0x11A) == 0
+            || self.pokemon_trophies()
+            || self.is_jp()
+    }
 }
 
 /// Whether the language setting is Japanese, `lbLang_IsSettingJP`. The boot sets it from the

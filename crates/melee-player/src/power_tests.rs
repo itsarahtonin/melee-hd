@@ -222,6 +222,29 @@ fn the_slippi_ruleset_boots_past_the_card() {
         assert_eq!(slippi.game.rules, Ruleset::Slippi.rules());
         assert_eq!(decisions[0], 20, "Skip Memcard Prompt goes on at once");
         assert_eq!(slippi.game.memcard.answer, 0, "without saving");
+
+        // With a memory card inserted, Slippi still runs Slippi's float mode and gameplay rules,
+        // but leaves unlocks and the memory card prompt to the real save instead of general codes.
+        let card = crate::saves::card_of(&Default::default()).0.into_image();
+        let mut slippi_card = melee_sim::game::session::Session::new(Setup {
+            card: Some(card),
+            ruleset: Ruleset::Slippi,
+            ..Setup::default()
+        });
+        let mut console = crate::power::Live::new(&d, crate::power::Source::Now(none));
+        slippi_card.boot(&mut console);
+        assert_eq!(
+            melee_sim::gekko_fp::fp_mode(),
+            melee_sim::gekko_fp::FpMode::Slippi
+        );
+        let _ = crate::power::step(&mut slippi_card, &mut console);
+        assert!(slippi_card.has_card());
+        assert_eq!(slippi_card.game.gm.unlocks.codes, 0);
+        assert_eq!(slippi_card.game.rules, Ruleset::Slippi.rules());
+        assert_eq!(
+            slippi_card.game.memcard.decision, 1,
+            "Slippi with a blank memory card asks to create a save file instead of skipping"
+        );
         melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
     });
 }

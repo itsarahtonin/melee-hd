@@ -432,8 +432,9 @@ impl Session {
                 (setup, None, Some((r.reads, 0)))
             }
             None => {
-                // The Slippi ruleset runs with no card: the saves folder stays as it is.
-                let saves = saves.filter(|_| args.ruleset == Ruleset::Vanilla);
+                // Under Slippi with Memory card off, no card is inserted so the saves folder stays untouched.
+                let use_card = args.ruleset == Ruleset::Vanilla || args.slippi_save;
+                let saves = saves.filter(|_| use_card);
                 let (card, kept) = match saves {
                     Some(dir) => {
                         let (card, kept) = saves::Kept::open(dir);
@@ -452,6 +453,7 @@ impl Session {
                         power::power_on_clock(),
                         args.debug_level,
                         args.ruleset,
+                        args.slippi_save,
                     ),
                     kept,
                     None,
@@ -750,6 +752,14 @@ impl Session {
     pub(crate) fn ruleset(&self) -> Option<Ruleset> {
         match &self.run {
             power::Run::Console(s) => Some(s.setup.ruleset),
+            power::Run::Match(_) => None,
+        }
+    }
+
+    /// Whether the console session has a memory card inserted (none for a match's session).
+    pub(crate) fn has_card(&self) -> Option<bool> {
+        match &self.run {
+            power::Run::Console(s) => Some(s.has_card()),
             power::Run::Match(_) => None,
         }
     }

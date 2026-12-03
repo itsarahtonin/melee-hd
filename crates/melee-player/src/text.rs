@@ -262,17 +262,19 @@ texts! {
     RulesetVanilla = "Vanilla";
     RulesetVanillaHelp = "Melee as sold, with your save.";
     RulesetSlippi = "Slippi";
-    RulesetSlippiHelp = "Slippi Dolphin's gameplay rules (UCF and its fixes), everything unlocked and no memory card, so nothing is saved.";
+    RulesetSlippiHelp = "Slippi Dolphin's gameplay rules (UCF and its fixes), with everything unlocked and no memory card by default (or your save when Memory card is enabled).";
     /// The Ruleset setting's help line (proposed 2026-11-17, awaiting Sarah's word).
     RulesetHelp = "Applies from Melee's next start (Restart Melee\u{2026}), and never to a replay.";
+    /// Optional memory card save under the Slippi ruleset.
+    SlippiSave = "Memory card";
+    SlippiSaveHelp = "Uses your memory card save (tracking unlocks, records, trophies, and name tags) under Slippi's gameplay rules. Off matches Slippi Dolphin (everything unlocked, no card). Replays whose save unlocks differ from Slippi's are flagged. Applies from Melee's next start (Restart Melee\u{2026}).";
 
     // Save.
     /// The save's line: its file and when it was last written.
     SaveLine = "Your save: {file}, last written {when}";
     SaveNone = "Your save: none yet";
-    /// The Save section while Melee runs under the Slippi ruleset (proposed 2026-11-17, awaiting
-    /// Sarah's word).
-    SaveSlippi = "The Slippi ruleset runs with no memory card: this save is Vanilla's, and stays as it is until Melee runs under Vanilla again.";
+    /// The Save section while Melee runs under the Slippi ruleset without a memory card.
+    SaveSlippi = "The Slippi ruleset runs with no memory card by default: this save stays as it is until Melee runs under Vanilla or with Memory card enabled under Slippi.";
     ImportSave = "Import a save\u{2026}";
     ExportSave = "Export the save\u{2026}";
     UnlockEverything = "Unlock everything\u{2026}";
@@ -529,6 +531,8 @@ texts! {
     PhobStep = "Step {n} of 32";
     PhobNotchStep = "Notch {n} of 12";
     PhobCalibratingNote = "The game gets nothing from this controller until calibration ends.";
+    /// Shown prominently in the live PhobGCC workspace while analog-stick menu navigation is suppressed.
+    PhobStickNavHint = "Control stick is live for testing here \u{2014} use the D-pad or mouse to navigate the menu.";
     /// The notches' names, counterclockwise from the right.
     NotchRight = "right";
     NotchRightUpRight = "right, toward up-right";

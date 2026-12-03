@@ -36,9 +36,9 @@ pub enum Nav {
     Close,
 }
 
-/// The direction a controller holds: the D-pad's first, else the stick's, along its larger
-/// axis.
-fn direction(p: &PadStatus) -> Option<Nav> {
+/// The direction a controller holds: the D-pad's first, else (when `use_stick` is true) the
+/// stick's along its larger axis.
+fn direction(p: &PadStatus, use_stick: bool) -> Option<Nav> {
     let b = p.button;
     if b & BUTTON_UP != 0 {
         return Some(Nav::Up);
@@ -51,6 +51,9 @@ fn direction(p: &PadStatus) -> Option<Nav> {
     }
     if b & BUTTON_RIGHT != 0 {
         return Some(Nav::Right);
+    }
+    if !use_stick {
+        return None;
     }
     let (x, y) = (i32::from(p.stick_x), i32::from(p.stick_y));
     if x.abs().max(y.abs()) < STICK {
@@ -79,6 +82,9 @@ pub struct PadNav {
     pub drove: [bool; 4],
     /// Rebind… waited for an input: the next read starts again from what's held.
     resync_next: bool,
+    /// Analog stick navigation was suppressed on the last poll (e.g. while testing sticks in
+    /// the PhobGCC workspace): re-enabling waits for any held stick tilt to return to neutral.
+    stick_ignored: bool,
 }
 
 impl PadNav {
@@ -86,6 +92,7 @@ impl PadNav {
     /// until it's let go.
     pub fn reset(&mut self, pads: &PadData) {
         self.drove = [false; 4];
+        self.stick_ignored = false;
         self.resync(pads);
     }
 
@@ -96,7 +103,7 @@ impl PadNav {
         for (i, (port, p)) in self.ports.iter_mut().zip(pads).enumerate() {
             let p = present(p);
             port.buttons = p.button;
-            port.held = direction(&p).map(|d| (d, None));
+            port.held = direction(&p, true).map(|d| (d, None));
             if p.button != 0 || port.held.is_some() {
                 self.drove[i] = true;
             }
@@ -106,10 +113,13 @@ impl PadNav {
     /// The panel's moves now, the controllers read by `read`. While Rebind… waits for an input
     /// (`capturing`) a controller's press is its binding, not a move: nothing is read (a read
     /// would drop the gamepads' quick presses Rebind… looks for) and nothing moves; afterwards
-    /// what the controllers hold does nothing until it's let go.
+    /// what the controllers hold does nothing until it's let go. While `ignore_stick` is true
+    /// (for example on the live PhobGCC diagnostic workspace), analog stick tilts do not move
+    /// menu focus, while D-pad, A, B, and Start continue to work normally.
     pub fn poll(
         &mut self,
         capturing: bool,
+        ignore_stick: bool,
         read: impl FnOnce() -> PadData,
         now: Instant,
     ) -> Vec<Nav> {
@@ -119,21 +129,39 @@ impl PadNav {
         }
         let pads = read();
         if std::mem::take(&mut self.resync_next) {
+            self.stick_ignored = ignore_stick;
             self.resync(&pads);
             return Vec::new();
         }
-        self.read(&pads, now)
+        self.read_with(&pads, now, ignore_stick)
     }
 
     /// The moves since the last read, every port's in port order.
+    #[cfg(test)]
     pub fn read(&mut self, pads: &PadData, now: Instant) -> Vec<Nav> {
+        self.read_with(pads, now, false)
+    }
+
+    /// [`PadNav::read`] with optional analog-stick suppression (`ignore_stick`).
+    pub fn read_with(&mut self, pads: &PadData, now: Instant, ignore_stick: bool) -> Vec<Nav> {
+        let reenabled_stick = self.stick_ignored && !ignore_stick;
+        self.stick_ignored = ignore_stick;
         let mut out = Vec::new();
         for (i, (port, p)) in self.ports.iter_mut().zip(pads).enumerate() {
             let p = present(p);
             let before = out.len();
             let pressed = p.button & !port.buttons;
             port.buttons = p.button;
-            let dir = direction(&p);
+            // If analog stick navigation just turned back on while a stick is still tilted
+            // (and no D-pad direction is pressed), require returning to neutral before moving.
+            if reenabled_stick
+                && port.held.is_none()
+                && direction(&p, false).is_none()
+                && let Some(d) = direction(&p, true)
+            {
+                port.held = Some((d, None));
+            }
+            let dir = direction(&p, !ignore_stick);
             match (dir, port.held) {
                 (None, _) => port.held = None,
                 (Some(d), Some((h, next))) if d == h => {
@@ -230,13 +258,62 @@ mod tests {
         let mut n = PadNav::default();
         n.reset(&pads(3, 0, (0, 0)));
         let unread = || -> PadData { panic!("read while Rebind… waits") };
-        assert_eq!(n.poll(true, unread, t), []);
-        assert_eq!(n.poll(true, unread, t), []);
-        assert_eq!(n.poll(false, || pads(3, BUTTON_B, (0, 90)), t), []);
-        assert_eq!(n.poll(false, || pads(3, BUTTON_B, (0, 90)), t), []);
+        assert_eq!(n.poll(true, false, unread, t), []);
+        assert_eq!(n.poll(true, false, unread, t), []);
+        assert_eq!(n.poll(false, false, || pads(3, BUTTON_B, (0, 90)), t), []);
+        assert_eq!(n.poll(false, false, || pads(3, BUTTON_B, (0, 90)), t), []);
         assert_eq!(n.drove, [false, false, false, true]);
-        n.poll(false, || pads(3, 0, (0, 0)), t);
-        assert_eq!(n.poll(false, || pads(3, BUTTON_B, (0, 0)), t), [Nav::Back]);
+        n.poll(false, false, || pads(3, 0, (0, 0)), t);
+        assert_eq!(
+            n.poll(false, false, || pads(3, BUTTON_B, (0, 0)), t),
+            [Nav::Back]
+        );
+    }
+
+    /// While `ignore_stick` is active (such as on the live PhobGCC workspace), analog stick
+    /// tilts do not navigate the menu, while D-pad, A, B, and Start still work normally; when
+    /// `ignore_stick` ends, an already-held stick must return to neutral before moving focus.
+    #[test]
+    fn ignore_stick_blocks_analog_nav_but_keeps_dpad_and_buttons() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut n = PadNav::default();
+        n.reset(&pads(0, 0, (0, 0)));
+
+        // Stick tilts produce no Nav events while suppressed.
+        assert_eq!(n.poll(false, true, || pads(0, 0, (0, 127)), ms(0)), []);
+        assert_eq!(n.poll(false, true, || pads(0, 0, (-127, 0)), ms(500)), []);
+        assert_eq!(n.drove, [false; 4]);
+
+        // D-pad and face buttons still work even while the stick is tilted.
+        assert_eq!(
+            n.poll(false, true, || pads(0, BUTTON_DOWN, (0, 127)), ms(510)),
+            [Nav::Down]
+        );
+        assert_eq!(
+            n.poll(false, true, || pads(0, BUTTON_A, (0, 127)), ms(520)),
+            [Nav::Activate]
+        );
+        assert_eq!(
+            n.poll(false, true, || pads(0, BUTTON_B, (0, 127)), ms(530)),
+            [Nav::Back]
+        );
+        assert_eq!(
+            n.poll(false, true, || pads(0, BUTTON_START, (0, 127)), ms(540)),
+            [Nav::Close]
+        );
+
+        // Leaving `ignore_stick` while still holding the stick does not fire a spurious move.
+        assert_eq!(n.poll(false, true, || pads(0, 0, (0, 127)), ms(550)), []);
+        assert_eq!(n.poll(false, false, || pads(0, 0, (0, 127)), ms(560)), []);
+        assert_eq!(n.poll(false, false, || pads(0, 0, (0, 127)), ms(1200)), []);
+
+        // Returning to neutral and tilting again restores stick navigation.
+        assert_eq!(n.poll(false, false, || pads(0, 0, (0, 0)), ms(1210)), []);
+        assert_eq!(
+            n.poll(false, false, || pads(0, 0, (0, 127)), ms(1220)),
+            [Nav::Up]
+        );
     }
 
     /// What's held as the panel opens (the Z that opened it, a direction) does nothing until

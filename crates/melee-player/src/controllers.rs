@@ -328,6 +328,16 @@ impl Controllers {
         self.capture.as_ref().map(|c| &c.device)
     }
 
+    /// Whether the live GameCube Adapter & PhobGCC stick workspace is currently shown (matching
+    /// the condition under which `PhobPanel::show` displays the stick-navigation notice).
+    pub fn phob_stick_live(&self) -> bool {
+        self.selection == Selection::Adapter
+            && self
+                .adapter
+                .as_deref()
+                .is_some_and(|a| a.report_time().is_some())
+    }
+
     /// What the device being rebound holds now: an input it didn't hold at the last offer binds
     /// the target asked for. What it held when Rebind… began (the button that pressed Rebind…)
     /// binds nothing.

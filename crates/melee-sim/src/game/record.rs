@@ -130,9 +130,12 @@ pub struct Setup {
     /// (one the menus started reads the game's): 1, English, as an NTSC disc starts.
     pub language: u8,
     /// Whether the metadata carries the unlocks the match read (`gm::Unlocks`, as the game
-    /// held them at the game start): a Vanilla match's, whose save decides them, where Slippi's
-    /// playback runs its own unlock codes (milestone 5's call of 2026-10-23).
+    /// held them at the game start): a Vanilla match's, or a Slippi match with a memory card
+    /// whose unlocks differ from Slippi's all-unlocked set (milestone 5's call of 2026-10-23).
     pub unlocks: bool,
+    /// Whether this Slippi live match used a memory card save whose match-relevant unlocks or
+    /// language differ from Slippi Dolphin's all-unlocked set, which flags [`Recorder::playback_note`].
+    pub unlocks_differ: bool,
     /// The scene, minor then major, for a match not started from the menus' own scene: a live
     /// match the Slippi ruleset builds as playback builds a replay's (`Playback::live`) records
     /// the scene the menus started it in; none is the VS mode's match.
@@ -249,9 +252,13 @@ pub fn live_start(g: &Game, d: &StartMeleeData) -> (super::vs_match::ReplayStart
     response.extend_from_slice(&[0; 4 * 31]);
     response.extend_from_slice(&(codes.len() as u32).to_be_bytes());
     let r = &g.machine.routing;
+    let card_unlocks = (g.gm.unlocks.codes == 0).then_some(g.gm.unlocks);
+    let unlocks_differ = card_unlocks.is_some_and(|u| u.differs_from_slippi_vs());
     let setup = Setup {
         nametags,
         language: g.game_data.saved_language(),
+        unlocks: unlocks_differ,
+        unlocks_differ,
         scene: Some([r.curr_state_id, r.curr_mode]),
         ..Setup::slippi()
     };
@@ -261,7 +268,7 @@ pub fn live_start(g: &Game, d: &StartMeleeData) -> (super::vs_match::ReplayStart
         nametags,
         codes,
         response,
-        unlocks: None,
+        unlocks: card_unlocks,
     };
     (start, setup)
 }
@@ -365,14 +372,24 @@ impl Recorder {
 
     /// The note the metadata and the player's log carry when display-phase reads' outcomes
     /// differed or were made off playback's course (`live::DisplayPhase`, design call 9 of
-    /// `docs/slippi-ruleset.md`; Sarah's wording of 2026-11-18).
+    /// `docs/slippi-ruleset.md`; Sarah's wording of 2026-11-18), or when a Slippi match ran
+    /// with a memory card save whose unlocks or language differ from Slippi's all-unlocked set.
     pub fn playback_note(&self) -> Option<String> {
-        self.display_phase.map(|(n, first)| {
+        let display = self.display_phase.map(|(n, first)| {
             format!(
-                "may not play back exactly: {n} time{}, first at tick {first}, the match read something Slippi's playback can show differently (where the camera was, or a random number after Brinstar Depths' haze)",
+                "{n} time{}, first at tick {first}, the match read something Slippi's playback can show differently (where the camera was, or a random number after Brinstar Depths' haze)",
                 if n == 1 { "" } else { "s" }
             )
-        })
+        });
+        let unlocks = self.setup.unlocks_differ.then_some(
+            "the match used a memory card save whose unlocks or language differ from Slippi's all-unlocked set (stage music, Pokémon, or Pokémon Stadium text may differ in Slippi Dolphin)",
+        );
+        match (display, unlocks) {
+            (None, None) => None,
+            (Some(d), None) => Some(format!("may not play back exactly: {d}")),
+            (None, Some(u)) => Some(format!("may not play back exactly in Slippi Dolphin: {u}")),
+            (Some(d), Some(u)) => Some(format!("may not play back exactly: {d}; and {u}")),
+        }
     }
 
     fn game_start(&mut self, g: &Game, d: &StartMeleeData) {
@@ -1184,6 +1201,21 @@ mod tests {
                 "may not play back exactly: 3 times, first at tick 12, the match read something Slippi's playback can show differently (where the camera was, or a random number after Brinstar Depths' haze)"
             )
         );
+    }
+
+    #[test]
+    fn the_playback_note_flags_differing_card_unlocks() {
+        let mut setup = Setup::slippi();
+        setup.unlocks = true;
+        setup.unlocks_differ = true;
+        let mut r = Recorder::new(setup);
+        let note = r.playback_note().expect("unlocks note");
+        assert!(note.contains("Slippi Dolphin"), "{note}");
+        assert!(note.contains("memory card save"), "{note}");
+        r.display_phase = Some((1, 42));
+        let both = r.playback_note().expect("combined note");
+        assert!(both.contains("first at tick 42"), "{both}");
+        assert!(both.contains("memory card save"), "{both}");
     }
 
     #[test]

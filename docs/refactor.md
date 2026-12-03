@@ -258,7 +258,7 @@ The survey counted, at `f0fa4c81`, outside the rules' own modules (`game::slippi
 
 | Hook point | Sites (task 5's count) | `game::ruleset`'s functions | Rules |
 | --- | --- | --- | --- |
-| Session boot: card, unlock getters, messages, float mode, live matches | `game::session` (2), `gm::memcard`, `live::rebuild_refusal` | `Ruleset::fp_mode`, `rules`, `allows_card_and_develop`, `runs_general_codes`, `skips_memcard_prompt`, `builds_live_matches` | Ruleset (`VANILLA_SESSION`, `SLIPPI_SESSION`) |
+| Session boot: card, unlock getters, messages, float mode, live matches | `game::session` (2), `gm::memcard`, `live::rebuild_refusal` | `Ruleset::fp_mode`, `rules`, `allows_develop`, `runs_general_codes`, `skips_memcard_prompt`, `builds_live_matches` | Ruleset (`VANILLA_SESSION`, `SLIPPI_SESSION`) |
 | Match setup: spawns, the fighter and stage blocks zeroed | `gm::vs::place_players`, `ft::create::alloc_fighter_block`, `gr::setup::new_ground` | `neutral_spawns`, `inits_player_data`, `inits_stage_data` | neutral spawn, Init Player and Stage Data |
 | Controller input and the action states' input checks | `ft::input::read_inputs`, `ft::co::{escape, squat (2), damage, ground, guard, phys}`, `game::ucf` (2) | `ucf_pad_buffer`, `ucf_dashback`, `ucf_shield_drop`, `ucf_shield_drop_extended`, `ucf_crouch_fix`, `ucf_shield_sdi`, `ucf_sdi`, `ucf_tumble` | UCF 0.8, 0.84 (`UCF_0_8`, `UCF_0_84`, `UCF_OFF`) |
 | Off-screen damage | `ft::fighter::proc_anim` | `offscreen_damage_from_limits` | off-screen limits |

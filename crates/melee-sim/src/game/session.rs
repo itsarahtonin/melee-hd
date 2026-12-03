@@ -509,24 +509,23 @@ impl Session {
     /// The console at power-on: nothing of the game has run, and memory holds what the
     /// executable's data holds.
     pub fn new(setup: Setup) -> Session {
-        if !setup.ruleset.allows_card_and_develop() {
-            assert!(
-                setup.card.is_none() && setup.card_b.is_none(),
-                "the Slippi ruleset runs with no memory card"
-            );
+        if !setup.ruleset.allows_develop() {
             assert!(
                 setup.develop.is_none(),
                 "the developer setting is Vanilla's only"
             );
         }
-        // The ruleset's codes, from power-on: its gameplay rules in every match, its general
-        // codes in the unlock getters, Skip Memcard Prompt (`gm::memcard`).
+        let has_card = setup.card.is_some() || setup.card_b.is_some();
+        // The ruleset's codes, from power-on: its gameplay rules in every match, and when no
+        // memory card is inserted its general codes in the unlock getters and Skip Memcard
+        // Prompt (`gm::memcard`). With a memory card under Slippi, the card's own save and
+        // unlocks drive menus, progression, and match unlocks.
         let mut game = Game {
             ruleset: setup.ruleset,
             rules: setup.ruleset.rules(),
             ..Game::default()
         };
-        if setup.ruleset.runs_general_codes() {
+        if setup.ruleset.runs_general_codes() && !has_card {
             game.gm.unlocks.codes = super::gm::code::ALL;
         }
         game.gm.db_level = DB_NO_DEBUG_ROM;
@@ -2716,8 +2715,25 @@ impl Session {
         self.game.audio.dvd = cache;
         self.game.audio.clock = cache_clock;
         let theirs = std::mem::replace(&mut self.data, data);
+        let back_records = back.records;
         self.game.take_back_live_match(back);
+        if self.game.gm.unlocks.codes == 0 {
+            let mut r = Running {
+                game: &mut self.game,
+                data: &self.data,
+            };
+            for n in [super::gm::RECORD_MEW, super::gm::RECORD_CEREBI] {
+                if back_records & (1 << n) != 0 {
+                    r.record_rare_pokemon(n);
+                }
+            }
+        }
         self.game.go_on_from(at, &theirs, &mut self.data);
+    }
+
+    /// Whether a memory card was inserted in either slot at power-on.
+    pub fn has_card(&self) -> bool {
+        self.setup.card.is_some() || self.setup.card_b.is_some()
     }
 
     /// Whether a live match of the Slippi ruleset is running (`game::live`): the session's
