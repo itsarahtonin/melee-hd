@@ -1165,7 +1165,14 @@ impl Running<'_> {
             43 => {
                 let params = e.params(self).expect("the event's parameters");
                 let p = d.ptr(params.at(4)).expect("the event's third player");
-                (vec![with(p)], false)
+                let (ck, table_col) = (d.u8(p) as i8, d.u8(p.at(3)));
+                let ev = &self.game.game_data.vs.event;
+                let col = if ev.chars[2] == ck {
+                    ev.colors[2]
+                } else {
+                    table_col
+                };
+                (vec![(ck, Some(col))], false)
             }
             _ if e.kind(self) == 1 => {
                 let b = e.evbonus(self).expect("the event's crowd");

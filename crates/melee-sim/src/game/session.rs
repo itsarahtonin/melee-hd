@@ -1399,6 +1399,18 @@ impl Session {
                     kirby_costumes.extend(0..n);
                 } else {
                     kirby_costumes.push(usize::from(o.costume));
+                    for &c in o
+                        .costumes
+                        .iter()
+                        .take_while(|&&c| c != super::gm::opponents::END)
+                    {
+                        if c >= 0 {
+                            let c = c as usize;
+                            if !kirby_costumes.contains(&c) {
+                                kirby_costumes.push(c);
+                            }
+                        }
+                    }
                 }
             }
             if p1_active && i32::from(p1_ckind) == CharacterKind::Kirby {
@@ -3771,6 +3783,114 @@ mod tests {
             .files
             .archive_id(ef_name)
             .expect("deferred Ef*.dat loaded");
+        let (_, len) = s.game.ft.data.files.entry(ef_name);
+        let arch = s.data.get(id);
+        let actual_tail: Vec<u8> = (0..expected_tail.len() as u32)
+            .map(|i| {
+                arch.file_byte(len + i)
+                    .unwrap_or_else(|| panic!("{ef_name} missing tail byte at +{i}"))
+            })
+            .collect();
+        assert_eq!(actual_tail, expected_tail);
+    }
+
+    #[test]
+    fn event_44_mewtwo_color_clash_loads_bumped_costume_archive() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        for _ in 0..30 {
+            let _ = s.step_tick(&mut console);
+        }
+        // Event 44 ("Mewtwo Strikes!", index 43): P1 picks Mewtwo color 0 on CSS, so
+        // `event_enter_vs` bumps the joining Mewtwo (`ev.colors[2]`) to color 1 (`PlMtRe.dat`).
+        s.game.game_data.vs.event.event = 43;
+        s.game.game_data.vs.event.chosen_char = CharacterKind::Mewtwo.id() as i8;
+        s.game.game_data.vs.event.chosen_color = 0;
+        s.game.machine.routing.curr_mode = GameMode::Event.id();
+        s.game.machine.phase = crate::game::gm::machine::Phase::StartMode;
+        s.game.machine.get_override = None;
+        let card = CardLent::take(&mut s.card);
+        s.enter_next_scene(&mut console);
+        assert_eq!(
+            crate::game::gm::machine::scene_kind(s.game.machine.scene_info),
+            Some(GameScene::CharacterSelect)
+        );
+        s.game.event.css.vs.start.players[0].ckind = CharacterKind::Mewtwo.into();
+        s.game.event.css.vs.start.players[0].color = 0;
+        s.game.event.css.pending_scene_change = 1;
+        s.enter_next_scene(&mut console);
+        card.give_back(&mut s.card);
+        assert_eq!(
+            crate::game::gm::machine::scene_kind(s.game.machine.scene_info),
+            Some(GameScene::Vs)
+        );
+        assert!(
+            s.game.ft.data.files.archive_id("PlMtRe.dat").is_some(),
+            "Event 44 with P1 Mewtwo color 0 must load bumped joiner costume PlMtRe.dat"
+        );
+    }
+
+    #[test]
+    fn vi_load_scene_files_preserves_disc_tail_for_deferred_ef() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        let (ckind, ef_name, expected_tail) = (0..0x1Ai32)
+            .find_map(|ck| {
+                let kind = crate::game::pl::player::ckind_ftkind(ck, 0);
+                if kind < 0 {
+                    return None;
+                }
+                let ef = usize::from(
+                    crate::game::ft::data::kind_tables(FighterKind::from_raw(kind)).effect_file,
+                );
+                let (name, _) = crate::game::ef::FILES.get(ef).copied().flatten()?;
+                if s.game.ft.data.files.archive_id(name).is_some() {
+                    return None;
+                }
+                let tail = console.file_after(name);
+                (!tail.is_empty()).then_some((ck, name, tail))
+            })
+            .expect("at least one deferred fighter Ef*.dat has a non-empty 32-byte tail");
+        let mut players = crate::game::structs::StartMeleeData::default();
+        players.players[0].ckind = Narrow::from_raw(ckind as i8);
+        players.players[0].slot_type = PlayerKind::Human.into();
+        let files = crate::game::vi::SceneFiles {
+            names: Vec::new(),
+            players,
+            anims: Vec::new(),
+            songs: Vec::new(),
+            copies: Vec::new(),
+            raws: Vec::new(),
+            movies: Vec::new(),
+            banks: 0,
+        };
+        let c = std::cell::RefCell::new(&mut console);
+        crate::game::vi::load_scene_files(
+            &mut s.game,
+            &mut s.data,
+            &files,
+            &mut |n| c.borrow_mut().file(n),
+            &mut |n| c.borrow_mut().file_after(n),
+        );
+        let id = s
+            .game
+            .ft
+            .data
+            .files
+            .archive_id(ef_name)
+            .expect("deferred Ef*.dat loaded via vi::load_scene_files");
         let (_, len) = s.game.ft.data.files.entry(ef_name);
         let arch = s.data.get(id);
         let actual_tail: Vec<u8> = (0..expected_tail.len() as u32)

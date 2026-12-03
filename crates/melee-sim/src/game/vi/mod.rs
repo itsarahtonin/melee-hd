@@ -1096,7 +1096,7 @@ pub fn load_scene_files(
                 .push((name.clone(), file.entrynum, file.bytes.len() as u32));
         }
     }
-    super::vs_match::load_fighter_files(game, data, &files.players, load);
+    super::vs_match::load_fighter_files_in(game, data, &files.players, load, after);
     for &(kind, costume) in &files.copies {
         use super::ft::kirby::init::{COPY_EFFECTS, COPY_FILES, copy_costume_files};
         let mut names = Vec::new();
@@ -1112,7 +1112,8 @@ pub fn load_scene_files(
                 continue;
             }
             let file = load(&name);
-            let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let a = Archive::parse_in(&file.bytes, &after(&name))
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let id = data.add(a);
             let loaded = &mut game.ft.data.files;
             loaded.archives.push((name.clone(), id));
