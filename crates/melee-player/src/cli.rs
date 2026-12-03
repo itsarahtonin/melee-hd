@@ -286,10 +286,12 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
     let mut it = comm::split_long_values(args).into_iter();
     let size = |s: &str| -> Result<(u32, u32), String> {
         let (w, h) = s.split_once('x').ok_or("a size is WxH")?;
-        Ok((
-            w.parse().map_err(|_| "a width")?,
-            h.parse().map_err(|_| "a height")?,
-        ))
+        let w = w.parse().map_err(|_| "a width")?;
+        let h = h.parse().map_err(|_| "a height")?;
+        if w == 0 || h == 0 {
+            return Err("a size must be non-zero (WxH)".into());
+        }
+        Ok((w, h))
     };
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg} needs a value"));
@@ -583,6 +585,11 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         if let Some(why) = a.special.and_then(special_refusal) {
             return Err(format!("{why} (--unfinished-stages plays it anyway)"));
         }
+    }
+    if !a.resize_at.is_empty() && a.high_refresh.paced() {
+        return Err(
+            "--resize-at is not supported with --high-refresh interpolate|extrapolate".into(),
+        );
     }
     Ok(a)
 }
@@ -941,6 +948,10 @@ struct BesideTick {
 /// the next tick predicted (Extrapolate), at t = 0, 1/N ... (N-1)/N, as a display N times faster
 /// than the ticks shows them.
 fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
+    if !args.resize_at.is_empty() {
+        eprintln!("--resize-at is not supported with --high-refresh interpolate|extrapolate");
+        return ExitCode::FAILURE;
+    }
     let mut session = match Session::open(args) {
         Ok(s) => s,
         Err(e) => {
@@ -1364,4 +1375,47 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
     }
     pipelines::save_driver_cache(&gpu);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args_from(args.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    fn zero_size_and_paced_resize_at_are_rejected() {
+        for bad in ["0x0", "640x0", "0x480"] {
+            assert!(
+                parse(&["--size", bad]).is_err(),
+                "--size {bad} should be rejected"
+            );
+            assert!(
+                parse(&["--bench", "10", "--resize-at", &format!("5:{bad}")]).is_err(),
+                "--resize-at 5:{bad} should be rejected"
+            );
+        }
+        let ok = parse(&["--size", "640x480"]).expect("non-zero size");
+        assert_eq!(ok.size, (640, 480));
+
+        for mode in ["interpolate", "extrapolate"] {
+            assert!(
+                parse(&[
+                    "--bench",
+                    "10",
+                    "--high-refresh",
+                    mode,
+                    "--resize-at",
+                    "5:1920x1080",
+                ])
+                .is_err(),
+                "--resize-at with --high-refresh {mode} should be rejected"
+            );
+        }
+        let ok = parse(&["--bench", "10", "--resize-at", "5:1920x1080"])
+            .expect("--resize-at with high-refresh off");
+        assert_eq!(ok.resize_at, vec![(5, (1920, 1080))]);
+    }
 }

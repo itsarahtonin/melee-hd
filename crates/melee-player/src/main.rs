@@ -2983,7 +2983,9 @@ impl App {
             return false;
         };
         let mut args = self.args.clone();
-        args.mute = true;
+        if s.sound.as_ref().is_some_and(sound::Sound::has_output) {
+            args.mute = true;
+        }
         eprintln!("playing the replay {}", loaded.watch.path);
         match dolphin::session_for(&args, loaded, *p) {
             Ok(mut next) => {
@@ -4353,6 +4355,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         sound::set_volume(f.panel.settings.volume);
         sound::set_music(f.panel.settings.music);
         sound::set_early(f.panel.settings.early_sfx);
+        present::set_present(f.panel.settings.present);
         present::set_filters(f.panel.settings.anisotropy, f.panel.settings.filters());
     }
     // A command-line console (`--power-on` or `--inputs`) boots on a thread of its own too,

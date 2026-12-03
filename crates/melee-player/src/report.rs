@@ -164,9 +164,10 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
     zip.add("report.txt", redact(&summary(r, &notes)).as_bytes());
     let bytes = zip.finish();
     let part = path.with_extension("zip.part");
-    std::fs::write(&part, &bytes)
-        .and_then(|()| std::fs::rename(&part, path))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Err(e) = std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, path)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", path.display()));
+    }
     Ok(bytes.len() as u64)
 }
 
@@ -308,21 +309,45 @@ fn redact_home_os(text: &str, home: &str, case_insensitive: bool) -> String {
     if home.len() < 3 {
         return text.to_owned();
     }
-    let pat: Vec<char> = home.chars().collect();
+    let is_slash = |c: char| c == '/' || c == '\\';
+    let mut pat: Vec<char> = Vec::with_capacity(home.len());
+    for ch in home.chars() {
+        if is_slash(ch) && pat.last().is_some_and(|&c| is_slash(c)) {
+            continue;
+        }
+        pat.push(ch);
+    }
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
-        let mut iter = text[i..].char_indices();
+        let mut iter = text[i..].char_indices().peekable();
         let mut matched = true;
         let mut end_rel = 0;
         for &p in &pat {
-            match iter.next() {
-                Some((off, ch)) if path_char_eq(ch, p, case_insensitive) => {
-                    end_rel = off + ch.len_utf8();
+            if is_slash(p) {
+                let mut saw_slash = false;
+                while let Some(&(off, ch)) = iter.peek() {
+                    if is_slash(ch) {
+                        saw_slash = true;
+                        end_rel = off + ch.len_utf8();
+                        iter.next();
+                    } else {
+                        break;
+                    }
                 }
-                _ => {
+                if !saw_slash {
                     matched = false;
                     break;
+                }
+            } else {
+                match iter.next() {
+                    Some((off, ch)) if path_char_eq(ch, p, case_insensitive) => {
+                        end_rel = off + ch.len_utf8();
+                    }
+                    _ => {
+                        matched = false;
+                        break;
+                    }
                 }
             }
         }
@@ -553,6 +578,39 @@ mod tests {
             redact_home_os(&unix_lower, "/home/USER/", false),
             unix_lower
         );
+        // Debug-escaped (`{:?}`) Windows backslashes are redacted too.
+        let escaped = r#"err: "C:\\Users\\USER\\AppData\\Local\\melee-hd""#;
+        assert_eq!(
+            redact_home_os(escaped, r"C:\Users\USER", true),
+            r#"err: "~\\AppData\\Local\\melee-hd""#
+        );
+        let lower_escaped = format!("c:\\\\users\\\\{}\\\\Docs", "USER".to_ascii_lowercase());
+        assert_eq!(
+            redact_home_os(&lower_escaped, r"C:\Users\USER", true),
+            r#"~\\Docs"#
+        );
+    }
+
+    #[test]
+    fn failed_report_write_cleans_up_part_file() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-report-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("collision.zip");
+        // Make `target` an existing non-empty directory so `rename(&part, &target)` fails on every OS.
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep"), b"x").unwrap();
+        let r = Report {
+            stop: None,
+            session: None,
+            started: SystemTime::now(),
+            now: [2026, 12, 2, 10, 0, 0],
+        };
+        assert!(write(&r, &dir, &target).is_err());
+        assert!(
+            !target.with_extension("zip.part").exists(),
+            ".zip.part must be cleaned up when write/rename fails"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The session named and the two newest others, oldest first; none named, the newest
