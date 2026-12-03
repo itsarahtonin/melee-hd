@@ -251,23 +251,62 @@ impl Processor {
         let pressed = hw & !self.held;
         self.held = hw;
 
+        let passthrough = |k: usize| {
+            (input.sticks[k] as i32 - input.origin[k] as i32 + INT_ORIGIN as i32).clamp(0, 255)
+                as u8
+        };
+
         if let Some(stick) = self.cal.as_ref().map(|c| c.stick) {
             let (cal, p) = self.cal_and_params();
             let step = cal.as_ref().map_or(-1, |c| c.step);
+            let measuring = cal.as_deref().is_some_and(Calibration::measuring);
             if let Some(cal) = cal {
                 cal.adjust(step_ms, hw & X != 0, hw & Y != 0, hw & B != 0, p);
             }
-            self.sticks.read(
-                raw,
-                stick == WhichStick::A,
-                stick == WhichStick::C,
-                &s,
-                &n,
-                &self.a,
-                &self.c,
-                step,
-                false,
-            );
+            let raw_out = self
+                .sticks
+                .read(raw, true, true, &s, &n, &self.a, &self.c, step, false);
+            let a_cal = if stick == WhichStick::A {
+                !measuring || self.profile.a.is_some()
+            } else {
+                self.profile.a.is_some()
+            };
+            let c_cal = if stick == WhichStick::C {
+                !measuring || self.profile.c.is_some()
+            } else {
+                self.profile.c.is_some()
+            };
+            let mut sticks = self.sticks.out;
+            for (cal, k) in [(a_cal, 0), (c_cal, 2)] {
+                if !cal {
+                    sticks[k] = passthrough(k);
+                    sticks[k + 1] = passthrough(k + 1);
+                }
+            }
+            let a = [sticks[0] as i32 - 127, sticks[1] as i32 - 127];
+            let c = [sticks[2] as i32 - 127, sticks[3] as i32 - 127];
+            let u = raw_out.unfiltered;
+            let a_unfiltered = if a_cal {
+                [u[0], u[1]]
+            } else {
+                [a[0] as f32, a[1] as f32]
+            };
+            let c_unfiltered = if c_cal {
+                [u[2], u[3]]
+            } else {
+                [c[0] as f32, c[1] as f32]
+            };
+            self.diag.push(Sample {
+                step_ms,
+                a,
+                c,
+                a_unfiltered,
+                c_unfiltered,
+                sliders: input.sliders,
+                triggers: input.sliders,
+                l: hw & L != 0,
+                r: hw & R != 0,
+            });
             if hw & START != 0 {
                 self.skip();
             }
@@ -284,10 +323,6 @@ impl Processor {
                 .read(raw, true, true, &s, &n, &self.a, &self.c, -1, false);
             let mut sticks = self.sticks.out;
             // An uncalibrated stick sends the controller's own values, about its origin.
-            let passthrough = |k: usize| {
-                (input.sticks[k] as i32 - input.origin[k] as i32 + INT_ORIGIN as i32).clamp(0, 255)
-                    as u8
-            };
             for (cal, k) in [(self.profile.a.is_some(), 0), (self.profile.c.is_some(), 2)] {
                 if !cal {
                     sticks[k] = passthrough(k);
@@ -453,8 +488,10 @@ mod tests {
             let _ = p.process(&report(x, y, A), 8.0);
         }
         assert_eq!(p.revision(), 1);
+        let seq_after_cal = p.diag().seq();
+        assert!(seq_after_cal > 1);
         let _ = p.process(&report(0.8, 0.5, 0), 8.0);
-        assert_eq!(p.diag().seq(), 2);
+        assert_eq!(p.diag().seq(), seq_after_cal + 1);
         let s2 = p.diag().samples().next_back().unwrap();
         assert!(s2.a_unfiltered[0] > 90.0);
         assert_eq!(s2.c, [52, -37]);
@@ -466,5 +503,108 @@ mod tests {
         p.set_profile(Profile::default());
         assert_eq!(p.revision(), 0);
         assert!(p.calibration().is_none());
+    }
+
+    #[test]
+    fn calibration_streams_live_diagnostics_for_measuring_and_notch_adjustment() {
+        let mut p = Processor::new(Profile::default());
+        let (px, py) = ideal_points(0.3);
+        let origin = [128, 127, 128, 127];
+        let report = |ax: u8, ay: u8, buttons: u16, sliders: [u8; 2]| Input {
+            buttons,
+            sticks: [ax, ay, 180, 90],
+            sliders,
+            origin,
+        };
+
+        p.calibrate(WhichStick::A);
+        let seq0 = p.diag().seq();
+
+        // During measurement of an uncalibrated stick, diagnostics mirror origin-centred
+        // passthrough (not offset to +50) while the output stays NEUTRAL.
+        assert_eq!(p.process(&report(128, 127, 0, [45, 10]), 8.0), NEUTRAL);
+        assert_eq!(p.diag().seq(), seq0 + 1);
+        let s_center = *p.diag().samples().next_back().unwrap();
+        assert_eq!(s_center.a, [0, 0]);
+        assert_eq!(s_center.a_unfiltered, [0.0, 0.0]);
+        assert_eq!(s_center.c, [52, -37]);
+        assert_eq!(s_center.c_unfiltered, [52.0, -37.0]);
+        assert_eq!(s_center.sliders, [45, 10]);
+        assert_eq!(s_center.triggers, [45, 10]);
+        assert_eq!(s_center.step_ms, 8.0);
+
+        assert_eq!(p.process(&report(200, 127, L, [120, 0]), 8.0), NEUTRAL);
+        assert_eq!(p.diag().seq(), seq0 + 2);
+        let s_tilt = *p.diag().samples().next_back().unwrap();
+        assert_eq!(s_tilt.a, [72, 0]);
+        assert_eq!(s_tilt.a_unfiltered, [72.0, 0.0]);
+        assert!(s_tilt.l && !s_tilt.r);
+
+        // Complete all 32 measurement steps; output stays NEUTRAL and seq advances every report.
+        p.cancel_calibration();
+        p.calibrate(WhichStick::A);
+        let mut expected_seq = p.diag().seq();
+        while p.calibration().is_some_and(Calibration::measuring) {
+            let step = p.calibration().unwrap().step as usize;
+            let i = CAL_ORDER[step];
+            let (ax, ay) = (byte(px[i]), byte(py[i]));
+            for _ in 0..MEASURE {
+                assert_eq!(p.process(&report(ax, ay, 0, [0, 0]), 8.0), NEUTRAL);
+                expected_seq += 1;
+                assert_eq!(p.diag().seq(), expected_seq);
+            }
+            assert_eq!(p.process(&report(ax, ay, A, [0, 0]), 8.0), NEUTRAL);
+            expected_seq += 1;
+            assert_eq!(p.diag().seq(), expected_seq);
+        }
+
+        // Now in notch adjustment (step 32 adjusts notch 2, the NE diagonal at CAL_POINTS index 5).
+        assert_eq!(p.calibration().unwrap().step, 32);
+        let (ne_x, ne_y) = (byte(px[5]), byte(py[5]));
+        for _ in 0..20 {
+            assert_eq!(p.process(&report(ne_x, ne_y, 0, [0, 0]), 8.0), NEUTRAL);
+            expected_seq += 1;
+        }
+        assert_eq!(p.diag().seq(), expected_seq);
+        let base = *p.diag().samples().next_back().unwrap();
+        let base_angle = base.a_unfiltered[1].atan2(base.a_unfiltered[0]);
+        assert!(base.a[0] > 50 && base.a[1] > 50);
+
+        // Holding X adjusts the notch clockwise (angle decreases) live in diagnostics.
+        for _ in 0..40 {
+            assert_eq!(p.process(&report(ne_x, ne_y, X, [0, 0]), 8.0), NEUTRAL);
+            expected_seq += 1;
+        }
+        assert_eq!(p.diag().seq(), expected_seq);
+        let cw = *p.diag().samples().next_back().unwrap();
+        let cw_angle = cw.a_unfiltered[1].atan2(cw.a_unfiltered[0]);
+        assert!(
+            cw_angle < base_angle - 0.01,
+            "X should shift notch clockwise live: base={base_angle}, cw={cw_angle}"
+        );
+
+        // Holding Y adjusts counterclockwise (angle increases) live in diagnostics.
+        for _ in 0..80 {
+            assert_eq!(p.process(&report(ne_x, ne_y, Y, [0, 0]), 8.0), NEUTRAL);
+            expected_seq += 1;
+        }
+        assert_eq!(p.diag().seq(), expected_seq);
+        let ccw = *p.diag().samples().next_back().unwrap();
+        let ccw_angle = ccw.a_unfiltered[1].atan2(ccw.a_unfiltered[0]);
+        assert!(
+            ccw_angle > base_angle + 0.01,
+            "Y should shift notch counterclockwise live: base={base_angle}, ccw={ccw_angle}"
+        );
+
+        // Pressing B resets the notch back to baseline live in diagnostics.
+        assert_eq!(p.process(&report(ne_x, ne_y, B, [0, 0]), 8.0), NEUTRAL);
+        expected_seq += 1;
+        assert_eq!(p.diag().seq(), expected_seq);
+        let reset = *p.diag().samples().next_back().unwrap();
+        let reset_angle = reset.a_unfiltered[1].atan2(reset.a_unfiltered[0]);
+        assert!(
+            (reset_angle - base_angle).abs() < 1e-4,
+            "B should reset notch to baseline live: base={base_angle}, reset={reset_angle}"
+        );
     }
 }
