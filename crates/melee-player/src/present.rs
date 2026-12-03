@@ -1079,8 +1079,9 @@ impl Blit {
             return;
         }
         if let Some(post) = self.post.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // A preset no longer asked for is dropped.
+            // Drop any unused preset and post-processing intermediates when filters are off.
             post.forget_preset(device, &gpu.queue);
+            post.release_unused(&melee_gpu::post::Filters::OFF);
             *PRESET_LOADING.lock().unwrap_or_else(|e| e.into_inner()) = None;
             (self.notice.lock().unwrap_or_else(|e| e.into_inner())).found(
                 &melee_gpu::post::Screen::None,
