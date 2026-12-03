@@ -56,6 +56,7 @@ impl Sample {
 #[derive(Clone, Debug, Default)]
 pub struct Diag {
     samples: VecDeque<Sample>,
+    seq: u64,
 }
 
 impl Diag {
@@ -67,6 +68,12 @@ impl Diag {
             self.samples.pop_front();
         }
         self.samples.push_back(s);
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    /// Monotonic count of samples recorded into this buffer, across ring evictions and clears.
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
     pub fn samples(&self) -> impl ExactSizeIterator<Item = &Sample> + DoubleEndedIterator {
@@ -106,10 +113,26 @@ mod tests {
             ));
         }
         assert_eq!(d.samples().len(), Diag::CAPACITY);
+        assert_eq!(d.seq(), (Diag::CAPACITY + 25) as u64);
         assert_eq!(d.samples().next().unwrap().a[0], 25);
         assert_eq!(
             d.samples().next_back().unwrap().a[0],
             (Diag::CAPACITY + 24) as i32
         );
+
+        // `seq` stays monotonic across clears and subsequent pushes.
+        let before_clear = d.seq();
+        d.clear();
+        assert_eq!(d.samples().len(), 0);
+        assert_eq!(d.seq(), before_clear);
+        d.push(Sample::passthrough(
+            1.0,
+            [1, 2],
+            [0, 0],
+            [0, 0],
+            false,
+            false,
+        ));
+        assert_eq!(d.seq(), before_clear + 1);
     }
 }

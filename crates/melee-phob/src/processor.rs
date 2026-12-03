@@ -113,9 +113,10 @@ impl Processor {
     }
 
     /// Takes another profile (or the same one changed): the filters keep their history; a
-    /// calibration in progress is cancelled.
+    /// calibration in progress is cancelled and the calibration revision resets to 0.
     pub fn set_profile(&mut self, profile: Profile) {
         self.cal = None;
+        self.revision = 0;
         if profile.a != self.profile.a {
             self.a = params(&profile.a);
         }
@@ -295,13 +296,25 @@ impl Processor {
             }
             let (buttons, triggers) =
                 triggers::buttons(&s, hw, [input.sliders[0] as f32, input.sliders[1] as f32]);
+            let a = [sticks[0] as i32 - 127, sticks[1] as i32 - 127];
+            let c = [sticks[2] as i32 - 127, sticks[3] as i32 - 127];
             let u = raw_out.unfiltered;
+            let a_unfiltered = if self.profile.a.is_some() {
+                [u[0], u[1]]
+            } else {
+                [a[0] as f32, a[1] as f32]
+            };
+            let c_unfiltered = if self.profile.c.is_some() {
+                [u[2], u[3]]
+            } else {
+                [c[0] as f32, c[1] as f32]
+            };
             self.diag.push(Sample {
                 step_ms,
-                a: [sticks[0] as i32 - 127, sticks[1] as i32 - 127],
-                c: [sticks[2] as i32 - 127, sticks[3] as i32 - 127],
-                a_unfiltered: [u[0], u[1]],
-                c_unfiltered: [u[2], u[3]],
+                a,
+                c,
+                a_unfiltered,
+                c_unfiltered,
                 sliders: input.sliders,
                 triggers,
                 l: buttons & L != 0,
@@ -395,5 +408,63 @@ mod tests {
         p.calibrate(WhichStick::C);
         p.skip();
         assert_eq!(p.calibration().unwrap().step, 0);
+    }
+
+    #[test]
+    fn uncalibrated_diagnostics_mirror_passthrough_and_advance_seq() {
+        let mut p = Processor::new(Profile::default());
+        assert_eq!(p.diag().seq(), 0);
+
+        let input = Input {
+            buttons: 0,
+            sticks: [200, 60, 180, 90],
+            sliders: [0, 0],
+            origin: [128, 127, 128, 127],
+        };
+        let _ = p.process(&input, 8.0);
+        assert_eq!(p.diag().seq(), 1);
+        let s = p.diag().samples().next_back().unwrap();
+        assert_eq!(s.a, [72, -67]);
+        assert_eq!(s.c, [52, -37]);
+        assert_eq!(s.a_unfiltered, [72.0, -67.0]);
+        assert_eq!(s.c_unfiltered, [52.0, -37.0]);
+
+        // When A is calibrated and C is still uncalibrated, A uses remapped unfiltered values
+        // while C continues mirroring passthrough.
+        p.calibrate(WhichStick::A);
+        let (px, py) = ideal_points(0.3);
+        let report = |x: f32, y: f32, buttons: u16| Input {
+            buttons,
+            sticks: [byte(x), byte(y), 180, 90],
+            origin: [128, 127, 128, 127],
+            ..Input::default()
+        };
+        while p.calibration().is_some() {
+            let cal = p.calibration().unwrap();
+            let (x, y) = if cal.measuring() {
+                let i = CAL_ORDER[cal.step as usize];
+                (px[i], py[i])
+            } else {
+                (0.5, 0.5)
+            };
+            for _ in 0..MEASURE {
+                let _ = p.process(&report(x, y, 0), 8.0);
+            }
+            let _ = p.process(&report(x, y, A), 8.0);
+        }
+        assert_eq!(p.revision(), 1);
+        let _ = p.process(&report(0.8, 0.5, 0), 8.0);
+        assert_eq!(p.diag().seq(), 2);
+        let s2 = p.diag().samples().next_back().unwrap();
+        assert!(s2.a_unfiltered[0] > 90.0);
+        assert_eq!(s2.c, [52, -37]);
+        assert_eq!(s2.c_unfiltered, [52.0, -37.0]);
+
+        // `set_profile` resets revision to 0 and cancels any calibration in progress.
+        p.calibrate(WhichStick::C);
+        assert!(p.calibration().is_some());
+        p.set_profile(Profile::default());
+        assert_eq!(p.revision(), 0);
+        assert!(p.calibration().is_none());
     }
 }
