@@ -780,7 +780,9 @@ impl Clone for Image {
         self.overlay.clone_from(&o.overlay);
         self.live.clone_from(&o.live);
         self.before.clone_from(&o.before);
-        self.places.clone_from(&o.places);
+        if !same_opt_arc(&self.places, &o.places) {
+            self.places.clone_from(&o.places);
+        }
         self.words.clone_from(&o.words);
         self.taken = o.taken;
         self.id_order.clone_from(&o.id_order);
@@ -790,7 +792,9 @@ impl Clone for Image {
         self.alloc_order.clone_from(&o.alloc_order);
         self.render_fill = o.render_fill;
         self.unlaid.clone_from(&o.unlaid);
-        self.copies.clone_from(&o.copies);
+        if !same_opt_arc(&self.copies, &o.copies) {
+            self.copies.clone_from(&o.copies);
+        }
     }
 }
 
@@ -953,6 +957,22 @@ const WORD_TABLE: u32 = 0x0800_0000;
 /// No places: what an image starts from.
 static NO_PLACES: Vec<(u32, u32, ArchiveId)> = Vec::new();
 
+fn same_opt_arc<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn spans_overlap(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.1 > 0 && b.1 > 0 && a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+}
+
+fn span_covers(outer: (u32, u32), inner: (u32, u32)) -> bool {
+    outer.0 <= inner.0 && inner.0.saturating_add(inner.1) <= outer.0.saturating_add(outer.1)
+}
+
 impl Image {
     fn base(&self) -> &Spans {
         &self.base
@@ -960,6 +980,42 @@ impl Image {
 
     fn places(&self) -> &[(u32, u32, ArchiveId)] {
         self.places.as_deref().map_or(&NO_PLACES, |p| p)
+    }
+
+    /// Records `archive` placed at `[base, base + len)` while dropping superseded earlier
+    /// entries for the same `ArchiveId` that no reader (`file_src`, `data_addr`, `data_at`) can
+    /// observe, keeping `places` bounded across repeated scene transitions.
+    fn record_place(&mut self, base: u32, len: u32, archive: ArchiveId) {
+        let places = self.places();
+        if let Some(i) = places.iter().rposition(|&(_, _, a)| a == archive)
+            && places[i] == (base, len, archive)
+            && !places[i + 1..]
+                .iter()
+                .any(|&(b, l, _)| spans_overlap((b, l), (base, len)))
+        {
+            return;
+        }
+        let p = Arc::make_mut(self.places.get_or_insert_with(Default::default));
+        let mut i = 0;
+        while i < p.len() {
+            let (b, l, a) = p[i];
+            if a == archive
+                && l <= len
+                && (span_covers((base, len), (b, l))
+                    || p[i + 1..]
+                        .iter()
+                        .any(|&(nb, nl, _)| span_covers((nb, nl), (b, l)))
+                    || !p[..i].iter().enumerate().any(|(j, &(eb, el, ea))| {
+                        spans_overlap((eb, el), (b, l))
+                            && !p[j + 1..].iter().any(|&(_, _, na)| na == ea)
+                    }))
+            {
+                p.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        p.push((base, len, archive));
     }
 
     fn copies(&self) -> &[(u32, u32, ArchiveId)] {
@@ -1220,11 +1276,7 @@ impl Image {
             base: b @ 1..,
         } = src
         {
-            Arc::make_mut(self.places.get_or_insert_with(Default::default)).push((
-                b,
-                (hi - lo).saturating_sub(0x20),
-                archive,
-            ));
+            self.record_place(b, (hi - lo).saturating_sub(0x20), archive);
         }
         if src.is_render_target() {
             self.keep_before(lo, hi);
@@ -1341,13 +1393,7 @@ impl Image {
     /// hold the bytes of.
     pub fn place(&mut self, base: u32, len: u32, archive: ArchiveId) {
         if self.on {
-            // Placed again where it is already the archive's newest place: nothing new.
-            let newest = self.places().iter().rev().find(|&&(_, _, a)| a == archive);
-            if newest == Some(&(base, len, archive)) {
-                return;
-            }
-            Arc::make_mut(self.places.get_or_insert_with(Default::default))
-                .push((base, len, archive));
+            self.record_place(base, len, archive);
         }
     }
 
@@ -1682,8 +1728,11 @@ impl Image {
         self.scene_slots.clear();
         self.alloc_order.clear();
         self.unlaid.clear();
-        // The scene's ID table is forgotten with its heap (`_HSD_IDForgetMemory`).
+        // The scene's ID table is forgotten with its heap (`_HSD_IDForgetMemory`), and
+        // fighter animation buffers are scene-heap allocations discarded at scene end.
         self.id_order.clear();
+        self.copies = None;
+        self.copy_hint = None;
         if self.overlay.is_empty() {
             return;
         }
@@ -2183,5 +2232,90 @@ mod tests {
         let mut h = StateHasher::new();
         Image::default().state_hash(&mut h);
         assert_eq!(h.finish(), StateHasher::new().finish());
+    }
+
+    #[test]
+    fn places_and_copies_stay_bounded_across_scene_transitions() {
+        use melee_data::archive::DataRef;
+
+        let mut img = Image::power_on();
+        let a = ArchiveId(1);
+        let b = ArchiveId(2);
+        let c = ArchiveId(3);
+
+        // Repeated scene transitions loading the same archives (at identical and moved addresses)
+        // and animation buffer copies must not grow `places` or `copies` unboundedly.
+        for i in 0..50u32 {
+            let moved = 0x8050_0000 + (i % 4) * 0x1000;
+            img.hold(
+                0x8040_0000,
+                0x8040_1020,
+                Src::File {
+                    archive: a,
+                    offset: 0,
+                    base: 0x8040_0020,
+                },
+            );
+            img.place(moved, 0x800, b);
+            img.place_copy(0x8060_0020 + i * 0x40, 0x400, c);
+            assert_eq!(img.copy_at(c), Some(0x8060_0020 + i * 0x40));
+            img.end_scene();
+            assert!(img.copies().is_empty());
+            assert_eq!(img.copy_at(c), None);
+        }
+        assert_eq!(img.places().len(), 2);
+
+        // `file_src`, `data_addr`, and `data_at` match the newest places.
+        let da = DataRef {
+            archive: a,
+            offset: 0x100,
+        };
+        let db = DataRef {
+            archive: b,
+            offset: 0x40,
+        };
+        let b_base = 0x8050_1000;
+        assert_eq!(img.data_addr(da), Some(0x8040_0120));
+        assert_eq!(
+            img.file_src(da),
+            Some(Src::File {
+                archive: a,
+                offset: 0x120,
+                base: 0x8040_0020,
+            })
+        );
+        assert_eq!(img.data_addr(db), Some(b_base + 0x40));
+        assert_eq!(img.data_at(0x8040_0120), Some(da));
+        assert_eq!(img.data_at(b_base + 0x40), Some(db));
+        assert_eq!(img.data_at(0x8050_0040), None);
+
+        // Overlapping tombstone preservation: `b` at `x`, then `a` over `x`, then `a` moved to `y`.
+        // A stale pointer into `x` still points into `a`'s freed copy (returns `None`), NOT `b`!
+        let mut overlap = Image::power_on();
+        overlap.place(0x8070_0000, 0x1000, b);
+        overlap.place(0x8070_0000, 0x1000, a);
+        overlap.place(0x8080_0000, 0x1000, a);
+        assert_eq!(overlap.data_at(0x8070_0100), None);
+        assert_eq!(
+            overlap.data_at(0x8080_0100),
+            Some(DataRef {
+                archive: a,
+                offset: 0x100,
+            })
+        );
+        assert_eq!(
+            overlap.data_addr(DataRef {
+                archive: a,
+                offset: 0x100,
+            }),
+            Some(0x8080_0100)
+        );
+        assert_eq!(
+            overlap.data_addr(DataRef {
+                archive: b,
+                offset: 0x100,
+            }),
+            Some(0x8070_0100)
+        );
     }
 }

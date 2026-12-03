@@ -28,6 +28,7 @@ use super::heap;
 use crate::state_eq::{Diff, StateEq, StateHasher};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The first of the handles past every pool that stand for words the original's block held
 /// and nothing has written since (unknown until written, from a captured state's stale
@@ -35,14 +36,15 @@ use std::collections::HashMap;
 pub const UNKNOWN: u32 = 0xF000_0000;
 
 /// A pool's slots. A slot stays in place when freed and holds its last contents until reused.
-#[derive(melee_derive::CloneFrom, Debug)]
+#[derive(Debug)]
 pub struct Pool<T, const K: u8 = 0> {
     /// The first slot of the pool as last made anew: handles below it are the scenes gone's.
     base: u32,
     /// The address each of the scenes gone's slots last had, by handle (`base` of them): what
     /// a pointer a scene before kept still holds, which the heap's image lays out (a freed
-    /// GObj's object word naming a camera of a heap made anew since).
-    gone: Vec<u32>,
+    /// GObj's object word naming a camera of a heap made anew since). `None` when every retired
+    /// slot had address 0 (allocator model off), shared across snapshots via `Arc` otherwise.
+    gone: Option<Arc<Vec<u32>>>,
     /// Each slot's contents, from `base` on.
     store: Vec<T>,
     /// What each slot keeps beside its contents, from `base` on.
@@ -108,7 +110,7 @@ impl<T, const K: u8> Default for Pool<T, K> {
     fn default() -> Self {
         Pool {
             base: 0,
-            gone: Vec::new(),
+            gone: None,
             store: Vec::new(),
             meta: Vec::new(),
             free: Vec::new(),
@@ -117,6 +119,43 @@ impl<T, const K: u8> Default for Pool<T, K> {
             peak: 0,
             limit: NumLimit::default(),
         }
+    }
+}
+
+impl<T: Clone, const K: u8> Clone for Pool<T, K> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Pool {
+            base: self.base,
+            gone: self.gone.clone(),
+            store: self.store.clone(),
+            meta: self.meta.clone(),
+            free: self.free.clone(),
+            fresh: self.fresh.clone(),
+            used: self.used,
+            peak: self.peak,
+            limit: self.limit,
+        }
+    }
+
+    #[inline]
+    fn clone_from(&mut self, other: &Self) {
+        self.base = other.base;
+        let same_gone = match (&self.gone, &other.gone) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_gone {
+            self.gone.clone_from(&other.gone);
+        }
+        self.store.clone_from(&other.store);
+        self.meta.clone_from(&other.meta);
+        self.free.clone_from(&other.free);
+        self.fresh.clone_from(&other.fresh);
+        self.used = other.used;
+        self.peak = other.peak;
+        self.limit = other.limit;
     }
 }
 
@@ -266,7 +305,16 @@ impl<T, const K: u8> Pool<T, K> {
     /// more, and a block the heap gives again holds what the image says (a session's
     /// leftovers).
     pub fn retire(&mut self) {
-        self.gone.extend(self.meta.iter().map(|m| m.addr));
+        if let Some(gone) = &mut self.gone {
+            if !self.meta.is_empty() {
+                Arc::make_mut(gone).extend(self.meta.iter().map(|m| m.addr));
+            }
+        } else if self.meta.iter().any(|m| m.addr != 0) {
+            let mut gone = Vec::with_capacity(self.len() as usize);
+            gone.resize(self.base as usize, 0);
+            gone.extend(self.meta.iter().map(|m| m.addr));
+            self.gone = Some(Arc::new(gone));
+        }
         self.base = self.len();
         self.store.clear();
         self.meta.clear();
@@ -368,12 +416,12 @@ impl<T, const K: u8> Pool<T, K> {
     /// since names its new object's: the address a handle to the old one names is the
     /// comparer's ([`Pool::had_addr`]).
     pub fn addr(&self, slot: u32) -> u32 {
-        match self.gone.get(slot as usize) {
-            Some(&a) => a,
-            None => self
-                .meta
+        if slot < self.base {
+            self.gone.as_deref().map_or(0, |g| g[slot as usize])
+        } else {
+            self.meta
                 .get((slot - self.base) as usize)
-                .map_or(0, |m| m.addr),
+                .map_or(0, |m| m.addr)
         }
     }
 
@@ -534,15 +582,7 @@ impl<T, const K: u8> Pool<T, K> {
     where
         T: Clone,
     {
-        self.base = other.base;
-        self.gone.clone_from(&other.gone);
-        self.store.clone_from(&other.store);
-        self.meta.clone_from(&other.meta);
-        self.free.clone_from(&other.free);
-        self.fresh.clone_from(&other.fresh);
-        self.used = other.used;
-        self.peak = other.peak;
-        self.limit = other.limit;
+        self.clone_from(other);
     }
 }
 
@@ -649,8 +689,17 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
         let n = |p: &Self| p.store.len() as u32;
         let lens = (n(self), n(other));
         let (sb, ob) = (self.base, other.base);
-        self.gone
-            .state_diff(&other.gone)
+        let gone_diff = match (&self.gone, &other.gone) {
+            (None, None) => (sb != ob).then(|| Diff::new(format!("length {sb} != {ob}"))),
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => None,
+            (Some(a), Some(b)) => a.state_diff(b),
+            _ => seq_diff(
+                (sb, ob),
+                |i| self.gone.as_deref().map_or(0, |g| g[i as usize]),
+                |i| other.gone.as_deref().map_or(0, |g| g[i as usize]),
+            ),
+        };
+        gone_diff
             .map(|d| d.field("gone"))
             .or_else(|| {
                 self.store
@@ -694,7 +743,10 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
 
     fn state_hash(&self, h: &mut StateHasher) {
         let n = self.store.len() as u32;
-        self.gone.state_hash(h);
+        match &self.gone {
+            Some(g) => g.state_hash(h),
+            None => seq_hash(self.base, h, |_| 0u32),
+        }
         self.store.state_hash(h);
         self.free.state_hash(h);
         self.fresh.state_hash(h);
@@ -858,5 +910,83 @@ mod tests {
         p.set_num_limit(0);
         p.set_num_limit_flag(true);
         p.alloc(1);
+    }
+
+    #[test]
+    fn retired_addresses_share_arc_and_elide_zero_history() {
+        let hash = |p: &Pool<u32>| {
+            let mut h = crate::state_eq::StateHasher::new();
+            p.state_hash(&mut h);
+            h.finish()
+        };
+
+        // Allocator model off (all addrs 0): `gone` stays `None` across retires while `base`
+        // advances, `addr` returns 0, and `StateEq` compares and hashes identically to zeros.
+        let mut p: Pool<u32> = Pool::default();
+        let a = p.alloc(10);
+        let b = p.alloc(20);
+        p.retire();
+        let c = p.alloc(30);
+        p.retire();
+        assert!(p.gone.is_none());
+        assert_eq!(p.base(), 3);
+        assert_eq!((p.addr(a), p.addr(b), p.addr(c)), (0, 0, 0));
+
+        // Compare `None` representation against an explicit zero-filled `Some(Arc)` of same base.
+        let mut explicit_zero = p.clone();
+        assert!(explicit_zero.gone.is_none());
+        explicit_zero.gone = Some(std::sync::Arc::new(vec![0, 0, 0]));
+        assert!(p.state_diff(&explicit_zero).is_none());
+        assert_eq!(hash(&p), hash(&explicit_zero));
+
+        // Different zero-only retired bases still report a `.gone` length diff.
+        let mut shorter = p.clone();
+        let _ = shorter.alloc(40);
+        shorter.retire();
+        let diff = p.state_diff(&shorter).expect("different retired base");
+        assert_eq!(diff.path(), ".gone");
+        assert_ne!(hash(&p), hash(&shorter));
+
+        // Transitioning from allocator-off (`None`) to allocator-on backfills the prior zeros.
+        let d = p.alloc_at(0x8000_1234, 40);
+        let e = p.alloc_at(0x8000_5678, 50);
+        p.retire();
+        assert_eq!(
+            p.gone.as_deref().map(Vec::as_slice),
+            Some(&[0, 0, 0, 0x8000_1234, 0x8000_5678][..])
+        );
+        assert_eq!(
+            (p.addr(a), p.addr(b), p.addr(c), p.addr(d), p.addr(e)),
+            (0, 0, 0, 0x8000_1234, 0x8000_5678)
+        );
+
+        // `clone` and `restore_from` share the `Arc` without deep-copying.
+        let snap = p.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            p.gone.as_ref().unwrap(),
+            snap.gone.as_ref().unwrap()
+        ));
+        assert!(p.state_diff(&snap).is_none());
+        assert_eq!(hash(&p), hash(&snap));
+
+        // Retiring again triggers copy-on-write on `p` without mutating `snap`.
+        let f = p.alloc_at(0x8000_9ABC, 60);
+        p.retire();
+        assert!(!std::sync::Arc::ptr_eq(
+            p.gone.as_ref().unwrap(),
+            snap.gone.as_ref().unwrap()
+        ));
+        assert_eq!(snap.base(), 5);
+        assert_eq!(p.base(), 6);
+        assert_eq!(p.addr(f), 0x8000_9ABC);
+
+        // Restoring from `snap` re-shares `snap`'s `Arc` and restores bit-exact state.
+        p.restore_from(&snap);
+        assert!(std::sync::Arc::ptr_eq(
+            p.gone.as_ref().unwrap(),
+            snap.gone.as_ref().unwrap()
+        ));
+        assert!(p.state_diff(&snap).is_none());
+        assert_eq!(hash(&p), hash(&snap));
     }
 }

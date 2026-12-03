@@ -188,60 +188,65 @@ pub trait Console {
         (f.entrynum, f.bytes.len() as u32)
     }
     /// Gives back the last `n` reads [`Console::read_pads`] handed out, which the next reads
-    /// hand out again ([`with_feed`]'s reads ahead that the game didn't take).
+    /// hand out again. Retained for trait compatibility; [`with_feed`] reads lazily on demand.
     fn unread(&mut self, n: usize) {
         assert!(n == 0, "this console can't give back {n} reads");
     }
 }
 
-/// How many of the console's reads [`with_feed`] takes ahead: more than a step or a scene's
-/// entry reads.
-const FEED_AHEAD: usize = 2048;
+type ConsolePtr = std::ptr::NonNull<dyn Console + 'static>;
 
 thread_local! {
-    /// The console's next reads while a session step runs ([`with_feed`]), for the game's
-    /// own `PADRead`s in its code ([`direct_read`]) as well as the step's polls.
-    static FEED: std::cell::RefCell<Option<std::collections::VecDeque<PadData>>> =
-        const { std::cell::RefCell::new(None) };
+    /// The console lent to the current session step ([`with_feed`]), for the game's own
+    /// `PADRead`s in its code ([`direct_read`]) as well as the step's polls.
+    static FEED: std::cell::Cell<Option<ConsolePtr>> = const { std::cell::Cell::new(None) };
 }
 
-/// Runs `f` with the console's next reads taken ahead into the step's feed, `f`'s reads
-/// (the closure it's handed, and the game's [`direct_read`]) taking them in order; the
-/// reads left are given back to the console.
+/// Runs `f` with `console` installed as the step's lazy `PADRead` source so `f`'s closure and
+/// the game's [`direct_read`] pull from [`Console::read_pads`] on demand, restoring the previous
+/// thread-local console on return or unwind.
 pub fn with_feed<R>(
     console: &mut dyn Console,
     f: impl FnOnce(&mut dyn FnMut() -> PadData) -> R,
 ) -> R {
-    FEED.with(|c| {
-        assert!(
-            c.borrow().is_none(),
-            "a session step's feed inside another's"
-        );
-    });
-    struct Guard<'a>(&'a mut dyn Console);
-    impl Drop for Guard<'_> {
+    // SAFETY: `ptr` is only dereferenced on this thread while `Guard` is live on the stack,
+    // strictly within the lifetime of `console`, and `Guard::drop` restores `prev` even on unwind.
+    // `direct_read` clears `FEED` around each `read_pads` call so no aliased `&mut` can exist.
+    #[allow(clippy::transmute_ptr_to_ptr)]
+    let ptr: ConsolePtr = unsafe {
+        std::ptr::NonNull::new_unchecked(std::mem::transmute::<
+            *mut (dyn Console + '_),
+            *mut (dyn Console + 'static),
+        >(console as *mut (dyn Console + '_)))
+    };
+    struct Guard(Option<ConsolePtr>);
+    impl Drop for Guard {
         fn drop(&mut self) {
-            let left = FEED.with(|c| c.borrow_mut().take()).map_or(0, |q| q.len());
-            self.0.unread(left);
+            FEED.with(|c| c.set(self.0));
         }
     }
-    let ahead: std::collections::VecDeque<PadData> =
-        (0..FEED_AHEAD).map(|_| console.read_pads()).collect();
-    FEED.with(|c| *c.borrow_mut() = Some(ahead));
-    let _guard = Guard(console);
+    let prev = FEED.with(|c| c.replace(Some(ptr)));
+    let _guard = Guard(prev);
     f(&mut direct_read)
 }
 
 /// The controllers of the console's next `PADRead` within a session's step: the game's own
 /// reads (`HSD_PadRenewStatus`) and the step's polls.
 pub fn direct_read() -> PadData {
-    FEED.with(|c| {
-        c.borrow_mut()
-            .as_mut()
+    let mut ptr = FEED.with(|c| {
+        c.replace(None)
             .expect("a PADRead outside a session's step isn't ported")
-            .pop_front()
-            .expect("a step read more than its feed holds")
-    })
+    });
+    struct Restore(ConsolePtr);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FEED.with(|c| c.set(Some(self.0)));
+        }
+    }
+    let _restore = Restore(ptr);
+    // SAFETY: `ptr` was installed by an active `with_feed` on this thread and temporarily removed
+    // from `FEED` above so there is no re-entrant aliasing while `read_pads` runs.
+    unsafe { ptr.as_mut().read_pads() }
 }
 
 /// A running session: the game's state, the archives it has loaded, the console's setup and
@@ -1607,15 +1612,18 @@ mod tests {
     }
 
     #[test]
-    fn with_feed_clears_and_unreads_after_panic() {
+    fn with_feed_reads_lazily_and_restores_across_panic_and_nesting() {
         struct CountingConsole {
+            tag: u16,
             reads: usize,
             unreads: usize,
         }
         impl Console for CountingConsole {
             fn read_pads(&mut self) -> PadData {
                 self.reads += 1;
-                PadData::default()
+                let mut data = PadData::default();
+                data[0].button = self.tag + self.reads as u16;
+                data
             }
             fn entrynum(&mut self, _: &str) -> Option<i32> {
                 None
@@ -1629,25 +1637,58 @@ mod tests {
         }
 
         let mut console = CountingConsole {
+            tag: 0x100,
             reads: 0,
             unreads: 0,
         };
+        // Zero reads inside `with_feed` calls `read_pads` zero times.
+        with_feed(&mut console, |_| {});
+        assert_eq!((console.reads, console.unreads), (0, 0));
+
+        // Panic unwind restores `FEED` cleanly; only the single read before the panic occurred.
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_feed(&mut console, |read| {
-                let _ = read();
+                let first = read();
+                assert_eq!(first[0].button, 0x101);
                 panic!("simulated step panic");
             });
         }));
         assert!(panicked.is_err());
-        assert_eq!(console.reads, FEED_AHEAD);
-        assert_eq!(console.unreads, FEED_AHEAD - 1);
+        assert_eq!((console.reads, console.unreads), (1, 0));
 
+        // Outside `with_feed`, `direct_read` panics cleanly (no dangling pointer left behind).
+        let outside = std::panic::catch_unwind(direct_read);
+        assert!(outside.is_err());
+
+        // Subsequent `with_feed` and nested `with_feed` (both returning and unwinding) invoke
+        // `read_pads` exactly once per read and restore the outer console on exit.
+        let mut inner = CountingConsole {
+            tag: 0x200,
+            reads: 0,
+            unreads: 0,
+        };
         let ok = with_feed(&mut console, |read| {
-            let _ = read();
+            let a = read();
+            assert_eq!(a[0].button, 0x102);
+            let nested = with_feed(&mut inner, |inner_read| {
+                let b = inner_read();
+                let c = direct_read();
+                (b[0].button, c[0].button)
+            });
+            assert_eq!(nested, (0x201, 0x202));
+            let inner_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_feed(&mut inner, |inner_read| {
+                    let _ = inner_read();
+                    panic!("inner panic");
+                });
+            }));
+            assert!(inner_panicked.is_err());
+            let d = direct_read();
+            assert_eq!(d[0].button, 0x103);
             42
         });
         assert_eq!(ok, 42);
-        assert_eq!(console.reads, FEED_AHEAD * 2);
-        assert_eq!(console.unreads, (FEED_AHEAD - 1) * 2);
+        assert_eq!((console.reads, console.unreads), (3, 0));
+        assert_eq!((inner.reads, inner.unreads), (3, 0));
     }
 }
