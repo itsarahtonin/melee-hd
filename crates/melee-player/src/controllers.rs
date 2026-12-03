@@ -374,6 +374,11 @@ impl Controllers {
         self.capture = Some(Capture::new(device, false));
     }
 
+    #[cfg(test)]
+    pub(crate) fn select_adapter_for_test(&mut self) {
+        self.select(Selection::Adapter);
+    }
+
     /// Whether the current selection displays `id`'s Device Inspector.
     fn selection_shows_device(&self, id: &DeviceId) -> bool {
         match &self.selection {

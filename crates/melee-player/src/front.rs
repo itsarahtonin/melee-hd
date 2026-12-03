@@ -1299,6 +1299,9 @@ pub struct Panel {
     /// The presets in the Screen filter's folder, by the folder they were listed from (listed
     /// again when the folder changes, or [`Panel::look_at_presets`] asks).
     pub presets: Option<(String, Vec<String>)>,
+    /// Measured `(scroll_rect, footer_rect)` from the last [`Panel::show`] call, for layout tests.
+    #[cfg(test)]
+    last_layout: Option<(egui::Rect, egui::Rect)>,
 }
 
 impl Panel {
@@ -1326,6 +1329,8 @@ impl Panel {
             phob: Default::default(),
             update: Default::default(),
             presets: None,
+            #[cfg(test)]
+            last_layout: None,
         };
         p.look_at_save();
         p
@@ -1375,12 +1380,17 @@ impl Panel {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         clear_context_help(ui.ctx());
         let mut action = None;
-        let avail = ui.available_size();
-        let width = self.tab_width().min((avail.x - 16.0).max(240.0));
-        let left_pad = ((avail.x - width) / 2.0).max(0.0);
-        ui.horizontal(|ui| {
-            ui.add_space(left_pad);
-            ui.vertical(|ui| {
+        let avail_rect = ui.available_rect_before_wrap();
+        let width = self.tab_width().min((avail_rect.width() - 16.0).max(240.0));
+        let col_rect = egui::Rect::from_min_size(
+            egui::pos2(avail_rect.center().x - width * 0.5, avail_rect.min.y),
+            egui::vec2(width, avail_rect.height()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(col_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            |ui| {
                 ui.set_width(width);
                 ui.set_max_width(width);
                 ui.add_space(12.0);
@@ -1402,12 +1412,13 @@ impl Panel {
                 ui.separator();
 
                 let msg_h = if self.message.is_some() { 26.0 } else { 0.0 };
-                let footer_h = 136.0 + msg_h;
+                let footer_h = 142.0 + msg_h;
                 let scroll_h = (ui.available_height() - footer_h).max(120.0);
 
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(("panel-scroll", self.tab))
                     .auto_shrink([false, false])
+                    .min_scrolled_height(scroll_h)
                     .max_height(scroll_h)
                     .show(ui, |ui| {
                         ui.set_max_width((width - 14.0).max(200.0));
@@ -1478,7 +1489,7 @@ impl Panel {
 
                 ui.add_space(8.0);
                 // Global footer buttons: accented Resume, Restart Melee…, Quit melee-hd.
-                ui.horizontal(|ui| {
+                let footer_resp = ui.horizontal(|ui| {
                     let btn_w = 132.0;
                     let total_btn_w = btn_w * 3.0 + 16.0;
                     ui.add_space(((ui.available_width() - total_btn_w) / 2.0).max(0.0));
@@ -1508,6 +1519,11 @@ impl Panel {
                         action = Some(Action::Quit);
                     }
                 });
+                #[cfg(test)]
+                {
+                    self.last_layout = Some((scroll_out.inner_rect, footer_resp.response.rect));
+                }
+                let _ = (&scroll_out, &footer_resp);
 
                 ui.add_space(6.0);
                 let hint = if crate::ui::focus_ring(ui.ctx()) {
@@ -1519,8 +1535,8 @@ impl Panel {
                     ui.weak(egui::RichText::new(hint).small());
                 });
                 ui.add_space(8.0);
-            });
-        });
+            },
+        );
         action
     }
 
@@ -3347,5 +3363,78 @@ mod tests {
             let _ = panel.show(ui);
         });
         assert!(panel.controllers.capturing().is_none());
+    }
+
+    /// Headless egui layout-geometry check: every settings tab must give the scrollable content
+    /// area the real vertical space between the top tab bar and the docked footer (never collapsing
+    /// under `ui.horizontal`), keep the footer within the bottom band of the viewport, and stay
+    /// centered within `column_width()` at both 720p and 1080p.
+    #[test]
+    fn panel_layout_fills_viewport_across_all_tabs() {
+        for (px_w, px_h) in [(1280.0f32, 720.0f32), (1920.0f32, 1080.0f32)] {
+            let cases = [
+                (Tab::Display, false),
+                (Tab::AudioGame, false),
+                (Tab::Controllers, false),
+                (Tab::Controllers, true),
+                (Tab::Recordings, false),
+                (Tab::Advanced, false),
+            ];
+            for (tab, adapter_workspace) in cases {
+                let mut panel = Panel::new(Settings::default(), String::new());
+                panel.tab = tab;
+                if adapter_workspace {
+                    panel.controllers.select_adapter_for_test();
+                }
+                let ctx = crate::ui::context();
+                let logical = egui::vec2(px_w / crate::ui::ZOOM, px_h / crate::ui::ZOOM);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical)),
+                    ..Default::default()
+                };
+                // Run two passes so egui settles scroll/layout memory cleanly.
+                for _ in 0..2 {
+                    let _ = ctx.run_ui(input.clone(), |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let _ = panel.show(ui);
+                        });
+                    });
+                }
+                let (scroll_rect, footer_rect) = panel
+                    .last_layout
+                    .expect("Panel::show records layout metrics");
+                let min_scroll_h = logical.y * 0.55;
+                assert!(
+                    scroll_rect.height() >= min_scroll_h,
+                    "tab {tab:?} at {px_w}x{px_h}: scroll_rect height {:.1} collapsed below {:.1} (logical height {:.1})",
+                    scroll_rect.height(),
+                    min_scroll_h,
+                    logical.y
+                );
+                assert!(
+                    footer_rect.min.y >= logical.y - 110.0,
+                    "tab {tab:?} at {px_w}x{px_h}: footer_rect.min.y {:.1} floated above bottom band of {:.1}",
+                    footer_rect.min.y,
+                    logical.y
+                );
+                assert!(
+                    footer_rect.max.y <= logical.y + 1.0,
+                    "tab {tab:?} at {px_w}x{px_h}: footer_rect.max.y {:.1} clipped past viewport height {:.1}",
+                    footer_rect.max.y,
+                    logical.y
+                );
+                let col_half = panel.column_width() * 0.5 + 1.0;
+                let center_x = logical.x * 0.5;
+                assert!(
+                    scroll_rect.min.x >= center_x - col_half
+                        && scroll_rect.max.x <= center_x + col_half,
+                    "tab {tab:?} at {px_w}x{px_h}: scroll_rect x={:.1}..{:.1} exceeded column {:.1}..{:.1}",
+                    scroll_rect.min.x,
+                    scroll_rect.max.x,
+                    center_x - col_half,
+                    center_x + col_half
+                );
+            }
+        }
     }
 }
