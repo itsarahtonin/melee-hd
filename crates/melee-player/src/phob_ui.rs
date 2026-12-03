@@ -396,9 +396,14 @@ impl PhobPanel {
             return Err(Text::PhobNameReserved);
         }
         let target_file = file_name(&canon);
+        let target_lower = target_file.to_lowercase();
+        let target_upper = target_file.to_uppercase();
         let collides = self.profiles.keys().any(|existing| {
-            excluding != Some(existing.as_str())
-                && file_name(existing).eq_ignore_ascii_case(&target_file)
+            excluding != Some(existing.as_str()) && {
+                let existing_file = file_name(existing);
+                existing_file.to_lowercase() == target_lower
+                    || existing_file.to_uppercase() == target_upper
+            }
         });
         if collides {
             return Err(Text::PhobNameExists);
@@ -428,12 +433,13 @@ impl PhobPanel {
         Ok(name)
     }
 
-    /// Crash-safe two-step rename for case-only filename changes (`"Alpha.txt"` -> `"ALPHA.txt"`):
-    /// writes new contents to a unique temp file, moves `old_path` aside to a backup temp path
-    /// (freeing the directory entry's casing on macOS APFS / Windows NTFS and preventing duplicates
-    /// on case-sensitive Linux), renames the new temp file to `new_path` (restoring the backup on
-    /// failure), and removes the backup.
-    fn write_case_only_rename(&self, old_file: &str, new_file: &str, text: &str) -> bool {
+    /// Crash-safe two-step rename (`old_file` -> `new_file`): writes new contents to a unique
+    /// temp file, moves `old_path` aside to a backup temp path (so macOS APFS and Windows NTFS
+    /// update the directory entry's casing for ASCII or Unicode case-only/normalization renames
+    /// without any post-write `remove_file` ever deleting `new_path`, and case-sensitive Linux
+    /// never leaks the old file), renames the new temp file to `new_path` (restoring the backup
+    /// on failure), and removes the backup.
+    fn write_rename(&self, old_file: &str, new_file: &str, text: &str) -> bool {
         if let Err(e) = std::fs::create_dir_all(&self.folder) {
             eprintln!(
                 "phob: couldn't create {} for rename: {e}",
@@ -484,10 +490,10 @@ impl PhobPanel {
         true
     }
 
-    /// Renames `old` to the canonicalized form of `raw_new`. Case-only renames use a crash-safe
-    /// two-step rename so macOS APFS and Windows NTFS update the directory entry's casing and
-    /// case-sensitive Linux never leaks a duplicate old file; distinct-name renames write the new
-    /// file first before removing the old one.
+    /// Renames `old` to the canonicalized form of `raw_new`. Every filename change uses a
+    /// crash-safe two-step rename so macOS APFS and Windows NTFS update the directory entry's
+    /// casing (including non-ASCII Unicode case-only renames) without deleting the target and
+    /// case-sensitive Linux never leaks a duplicate old file.
     pub(crate) fn rename_profile(&mut self, old: &str, raw_new: &str) -> Result<String, Text> {
         let new = self.validate_profile_name(raw_new, Some(old))?;
         if new == old {
@@ -498,9 +504,8 @@ impl PhobPanel {
         };
         let old_file = file_name(old);
         let new_file = file_name(&new);
-        let case_only = old_file != new_file && old_file.eq_ignore_ascii_case(&new_file);
-        if case_only {
-            if !self.write_case_only_rename(&old_file, &new_file, &profile.to_text()) {
+        if old_file != new_file {
+            if !self.write_rename(&old_file, &new_file, &profile.to_text()) {
                 return Err(Text::PhobSaveFailed);
             }
         } else if !self.write(&new_file, &profile.to_text()) {
@@ -517,9 +522,6 @@ impl PhobPanel {
             self.offline_profile = new.clone();
         }
         self.save_ports();
-        if !case_only && old_file != new_file {
-            let _ = std::fs::remove_file(self.folder.join(&old_file));
-        }
         Ok(new)
     }
 
@@ -2240,6 +2242,46 @@ mod tests {
         );
         let back = PhobPanel::load(f.clone());
         assert_eq!(back.profiles.get("ALPHA").unwrap().settings.y_snapback, 9);
+        let _ = std::fs::remove_dir_all(&f);
+    }
+
+    #[test]
+    fn unicode_case_collision_and_case_only_rename_preserve_file() {
+        let f = folder("unicode-collision");
+        let mut p = PhobPanel::load(f.clone());
+        let a = p.create("über".into()).unwrap();
+        let b = p.create("Beta".into()).unwrap();
+        assert_eq!(p.create("Über".into()), Err(Text::PhobNameExists));
+        assert_eq!(p.rename_profile(&b, "Über"), Err(Text::PhobNameExists));
+
+        p.profiles.get_mut(&a).unwrap().settings.y_snapback = 7;
+        p.save_profile(&a);
+        let renamed = p.rename_profile(&a, "Über").unwrap();
+        assert_eq!(renamed, "Über");
+        assert!(
+            f.join("Über.txt").exists(),
+            "Unicode case-only rename must not delete the saved profile on NTFS/APFS"
+        );
+        let names: Vec<String> = std::fs::read_dir(&f)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "Über.txt"), "got {names:?}");
+        assert!(!names.iter().any(|n| n == "über.txt"), "got {names:?}");
+        assert!(
+            !names.iter().any(|n| n.ends_with(".tmp")),
+            "temp files must be cleaned up: {names:?}"
+        );
+        let back = PhobPanel::load(f.clone());
+        assert_eq!(back.profiles.get("Über").unwrap().settings.y_snapback, 7);
+
+        // Distinct-name rename also moves cleanly without leaking old or temp files.
+        let renamed2 = p.rename_profile(&renamed, "Élan").unwrap();
+        assert_eq!(renamed2, "Élan");
+        assert!(f.join("Élan.txt").exists());
+        assert!(!f.join("Über.txt").exists());
+        let back2 = PhobPanel::load(f.clone());
+        assert_eq!(back2.profiles.get("Élan").unwrap().settings.y_snapback, 7);
         let _ = std::fs::remove_dir_all(&f);
     }
 
