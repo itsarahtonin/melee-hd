@@ -557,7 +557,8 @@ impl Renderer {
                 scaled: scaled.map(|s| (s, self.scale)),
             },
         );
-        let mut plan: Vec<(u32, u32, Option<gpu_time::PassTime>)> = Vec::with_capacity(2);
+        let mut plan: [(u32, u32, Option<gpu_time::PassTime>); 2] = [(0, 0, None), (0, 0, None)];
+        let mut n = 0usize;
         for (target, factor) in id
             .map(|id| (id, 1))
             .into_iter()
@@ -568,28 +569,36 @@ impl Renderer {
                 .as_mut()
                 .expect("copy texture")
                 .last_used = self.frame;
-            plan.push((target, factor, time));
+            plan[n] = (target, factor, time);
+            n += 1;
         }
         let copier = self.copier.get_or_insert_with(|| {
             copy::Copier::new(&self.device, &self.efb_view, self.cache.as_ref())
         });
-        let passes: Vec<(&wgpu::TextureView, u32, Option<gpu_time::PassTime>)> = plan
-            .into_iter()
-            .map(|(target, factor, time)| {
-                let view = &self.textures[target as usize]
-                    .as_ref()
-                    .expect("copy texture")
-                    .view;
-                (view, factor, time)
-            })
-            .collect();
-        copier.copy(
-            &self.device,
-            &self.queue,
-            &passes,
-            r,
-            (self.scale, self.width),
-        );
+        let [p0, p1] = plan;
+        let view = |target: u32| {
+            &self.textures[target as usize]
+                .as_ref()
+                .expect("copy texture")
+                .view
+        };
+        match n {
+            0 => {}
+            1 => copier.copy(
+                &self.device,
+                &self.queue,
+                &[(view(p0.0), p0.1, p0.2)],
+                r,
+                (self.scale, self.width),
+            ),
+            _ => copier.copy(
+                &self.device,
+                &self.queue,
+                &[(view(p0.0), p0.1, p0.2), (view(p1.0), p1.1, p1.2)],
+                r,
+                (self.scale, self.width),
+            ),
+        }
         // What earlier copies read back left in memory there is gone.
         let f = r.footprint;
         let before = self.copies.len();

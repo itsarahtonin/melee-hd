@@ -45,7 +45,7 @@ impl Ctx<'_> {
     }
 
     /// The background flash's quads, after one setup.
-    pub fn quads(&mut self, quads: &[Quad]) {
+    pub fn quads(&mut self, quads: impl IntoIterator<Item = Quad>) {
         self.debug_draw_setup();
         for q in quads {
             let [r, g, b, a] = q.color;

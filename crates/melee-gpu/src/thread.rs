@@ -9,7 +9,7 @@
 //! once on a frame that is done when the stream's copy to the XFB returns
 //! ([`Threaded::spawn_synced`]): no frame later, in less time than one thread takes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use rustc_hash::FxHashMap;
@@ -706,7 +706,13 @@ impl Threaded {
 
     /// Sends the render thread the memory the draw's textures read, where it doesn't hold it.
     fn send_textures(&mut self, state: &State, mem: &dyn Memory) {
+        let mut seen = 0u8;
         for map in texture_maps(state) {
+            let bit = 1u8 << map;
+            if seen & bit != 0 {
+                continue;
+            }
+            seen |= bit;
             let image = sampled_image(state, map);
             let range = (image.address, image.size());
             // A copy there that the game has written over since is gone, even within the frame.
@@ -759,7 +765,7 @@ impl Memory for Arrays {
 }
 
 /// The memory textures read, as the game thread sent it.
-struct Held(HashMap<(u32, u32), Arc<[u8]>>);
+struct Held(FxHashMap<(u32, u32), Arc<[u8]>>);
 
 impl Memory for Held {
     fn read(&self, phys: u32, out: &mut [u8]) {
@@ -894,7 +900,7 @@ fn run(
     mut copies: u64,
 ) -> Renderer {
     let mut state = State::new();
-    let mut memory = Held(HashMap::new());
+    let mut memory = Held(FxHashMap::default());
     let mut built: Vec<Built> = Vec::with_capacity(workers.len());
     let mut next = vec![0usize; workers.len()];
     let mut next_normals = vec![0usize; workers.len()];

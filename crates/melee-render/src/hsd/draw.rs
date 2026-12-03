@@ -1091,7 +1091,8 @@ impl<'a> Ctx<'a> {
         let Binding::Envelopes(envs) = &objs.pobjs[p].u else {
             return;
         };
-        let mut loads = Vec::with_capacity(envs.len().min(10));
+        let mut loads = [(0u32, Mtx34::default()); 10];
+        let mut count = 0usize;
         for (i, env) in envs.iter().take(10).enumerate() {
             let first = env.first().expect("an empty envelope");
             let m = if first.weight >= whole {
@@ -1119,9 +1120,10 @@ impl<'a> Ctx<'a> {
                 Some(r) => m.concat(r),
                 None => m,
             };
-            loads.push((i as u32, vmtx.concat(&m)));
+            loads[count] = (i as u32, vmtx.concat(&m));
+            count += 1;
         }
-        for (i, tmp) in loads {
+        for &(i, tmp) in &loads[..count] {
             // `HSD_Index2PosNrmMtx`.
             let id = if crate::mutation::on("HSD_Index2PosNrmMtx") {
                 (i + 1) % 10 * 3

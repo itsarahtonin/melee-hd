@@ -533,13 +533,10 @@ impl<'a> Ctx<'a> {
     /// Draws the run of [`Draw::Particles`] at `draws[i]`, the links of one
     /// `psDispParticles` call; returns how many draws it took.
     pub fn particles(&mut self, draws: &[Draw], i: usize) -> usize {
-        let links: Vec<Option<ParticleId>> = draws[i..]
+        let n = draws[i..]
             .iter()
-            .map_while(|d| match d {
-                Draw::Particles { first, .. } => Some(*first),
-                _ => None,
-            })
-            .collect();
+            .take_while(|d| matches!(d, Draw::Particles { .. }))
+            .count();
         let sw = particle_pass(draws, i).unwrap_or_else(|| {
             self.hsd.note_once("particles outside their callback");
             2
@@ -547,17 +544,23 @@ impl<'a> Ctx<'a> {
         if sw > 2 {
             self.hsd.note_once("particles in a pass past 2");
         }
-        self.disp_particles(&links, sw);
-        links.len()
+        self.disp_particles(
+            draws[i..i + n].iter().filter_map(|d| match d {
+                Draw::Particles { first, .. } => Some(*first),
+                _ => None,
+            }),
+            sw,
+        );
+        n
     }
 
     /// `psDispParticles`'s drawing for pass `sw` (1, the `TexEdge` particles; 2, the rest):
     /// each link from its first particle drawn, as the display pass sorted it.
     #[doc(alias = "psDispParticles")]
-    pub fn disp_particles(&mut self, links: &[Option<ParticleId>], sw: u32) {
+    pub fn disp_particles(&mut self, links: impl IntoIterator<Item = Option<ParticleId>>, sw: u32) {
         let objs = self.ps_objs();
         let mut d = Disp::default();
-        for &first in links {
+        for first in links {
             let mut cur = first;
             while let Some(id) = cur {
                 let p = &objs.particles[id];

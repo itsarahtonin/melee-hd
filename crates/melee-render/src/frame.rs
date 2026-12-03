@@ -961,15 +961,15 @@ impl Ctx<'_> {
                 1
             }
             Draw::Quad(_) => {
-                let quads: Vec<_> = draws[i..]
+                let n = draws[i..]
                     .iter()
-                    .map_while(|d| match d {
-                        Draw::Quad(q) => Some(*q),
-                        _ => None,
-                    })
-                    .collect();
-                self.quads(&quads);
-                quads.len()
+                    .take_while(|d| matches!(d, Draw::Quad(_)))
+                    .count();
+                self.quads(draws[i..i + n].iter().filter_map(|d| match d {
+                    Draw::Quad(q) => Some(*q),
+                    _ => None,
+                }));
+                n
             }
             Draw::Afterimage(f) => {
                 self.afterimage(*f);

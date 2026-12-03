@@ -485,15 +485,18 @@ impl State {
     }
 
     fn set_tev_color(&mut self, reg: usize, new: u32) {
-        self.tracking.get_mut().tev = true;
         let i = (reg - TEV_COLOR) / 2;
         let konst = new & (1 << 23) != 0;
         let field = new & 0x7F_F7FF;
-        match (reg.is_multiple_of(2), konst) {
-            (true, false) => self.color_ra[i] = field,
-            (false, false) => self.color_bg[i] = field,
-            (true, true) => self.konst_ra[i] = field,
-            (false, true) => self.konst_bg[i] = field,
+        let slot = match (reg.is_multiple_of(2), konst) {
+            (true, false) => &mut self.color_ra[i],
+            (false, false) => &mut self.color_bg[i],
+            (true, true) => &mut self.konst_ra[i],
+            (false, true) => &mut self.konst_bg[i],
+        };
+        if *slot != field {
+            *slot = field;
+            self.tracking.get_mut().tev = true;
         }
     }
 
@@ -512,9 +515,12 @@ impl State {
             self.bp_mask = value;
         }
         self.bp[reg] = new;
-        self.tracking.get_mut().bp(reg);
-        if self.hashing && !trigger(reg) {
-            self.bp_hash.update(1, reg, old, new);
+        let trig = trigger(reg);
+        if old != new || trig {
+            self.tracking.get_mut().bp(reg);
+            if self.hashing && !trig {
+                self.bp_hash.update(1, reg, old, new);
+            }
         }
         match reg {
             SETDRAWDONE if new & 0xFF == 2 => out.push(Produced {
@@ -558,7 +564,12 @@ impl State {
     }
 
     fn write_cp(&mut self, reg: u8, value: u32) {
-        let old = std::mem::replace(&mut self.cp[reg as usize], value);
+        let slot = &mut self.cp[reg as usize];
+        let old = *slot;
+        if old == value {
+            return;
+        }
+        *slot = value;
         self.tracking.get_mut().cp(reg as usize);
         if self.hashing {
             self.cp_hash.update(2, reg as usize, old, value);
@@ -567,7 +578,12 @@ impl State {
 
     fn write_xf(&mut self, addr: usize, value: u32) {
         if addr < XF_SIZE {
-            let old = std::mem::replace(&mut self.xf[addr], value);
+            let slot = &mut self.xf[addr];
+            let old = *slot;
+            if old == value {
+                return;
+            }
+            *slot = value;
             self.tracking.get_mut().xf(addr);
             if self.hashing {
                 self.xf_hash.update(3, addr, old, value);
@@ -958,5 +974,97 @@ mod tests {
             let hashes = |s: &State| (s.bp_hash.0, s.cp_hash.0, s.xf_hash.0);
             assert_eq!(hashes(&early), hashes(&late), "seed {seed}");
         }
+    }
+
+    /// No-op BP, CP, XF, and TEV-color writes leave `Tracking` clean while real value changes,
+    /// trigger registers, and `BP_MASK` resets still fire identically.
+    #[test]
+    fn noop_register_writes_leave_tracking_clean() {
+        let mut s = State::new();
+        s.track_changes();
+        let _ = s.take_delta(); // drain initial full-state delta
+
+        let mut fifo = Vec::new();
+        let push_bp = |fifo: &mut Vec<u8>, reg: u8, val: u32| {
+            fifo.push(0x61);
+            fifo.extend(((u32::from(reg) << 24) | (val & 0xFF_FFFF)).to_be_bytes());
+        };
+        let push_cp = |fifo: &mut Vec<u8>, reg: u8, val: u32| {
+            fifo.push(0x08);
+            fifo.push(reg);
+            fifo.extend(val.to_be_bytes());
+        };
+        let push_xf = |fifo: &mut Vec<u8>, addr: u16, val: u32| {
+            fifo.push(0x10);
+            fifo.extend(0u16.to_be_bytes()); // 1 word (count - 1 = 0)
+            fifo.extend(addr.to_be_bytes());
+            fifo.extend(val.to_be_bytes());
+        };
+
+        // Initial real writes mark BP, CP, XF, and TEV dirty.
+        push_bp(&mut fifo, 0x40, 0x0000_0017);
+        push_cp(&mut fifo, 0x50, 0x0000_1234);
+        push_xf(&mut fifo, 0x1005, 0xDEAD_BEEF);
+        push_bp(&mut fifo, TEV_COLOR as u8, 0x0000_0123);
+        let mut out = Vec::new();
+        s.feed(&NoMemory, &fifo, &mut out, false);
+        let d1 = s.take_delta();
+        assert_eq!(d1.bp, [(0x40, 0x17), (TEV_COLOR as u8, 0x123)]);
+        assert_eq!(d1.cp, [(0x50, 0x1234)]);
+        assert_eq!(d1.xf, [(0x1005, 0xDEAD_BEEF)]);
+        assert!(d1.tev.is_some());
+
+        // Identical writes to BP, CP, XF leave delta completely empty.
+        fifo.clear();
+        push_bp(&mut fifo, 0x40, 0x0000_0017);
+        push_cp(&mut fifo, 0x50, 0x0000_1234);
+        push_xf(&mut fifo, 0x1005, 0xDEAD_BEEF);
+        s.feed(&NoMemory, &fifo, &mut out, false);
+        let d2 = s.take_delta();
+        assert!(
+            d2.bp.is_empty(),
+            "no-op BP write dirtied delta: {:?}",
+            d2.bp
+        );
+        assert!(
+            d2.cp.is_empty(),
+            "no-op CP write dirtied delta: {:?}",
+            d2.cp
+        );
+        assert!(
+            d2.xf.is_empty(),
+            "no-op XF write dirtied delta: {:?}",
+            d2.xf
+        );
+        assert!(d2.tev.is_none());
+
+        // Identical TEV color write leaves `tev` clean.
+        fifo.clear();
+        push_bp(&mut fifo, TEV_COLOR as u8, 0x0000_0123);
+        s.feed(&NoMemory, &fifo, &mut out, false);
+        let d3 = s.take_delta();
+        assert!(
+            d3.tev.is_none(),
+            "no-op TEV color write should not dirty tev"
+        );
+
+        // Trigger register with identical value still fires events and marks BP dirty, and
+        // BP_MASK resets even on a no-op write to the masked register.
+        fifo.clear();
+        push_bp(&mut fifo, BP_MASK as u8, 0x0000_00FF);
+        push_bp(&mut fifo, 0x40, 0x00FF_0017); // masked to low byte 0x17 == old -> no-op, must still reset bp_mask!
+        push_bp(&mut fifo, 0x40, 0x0001_0017); // must apply full 24 bits now that bp_mask reset
+        push_bp(&mut fifo, PE_TOKEN as u8, 0x0000_0000); // trigger with old == new == 0
+        out.clear();
+        s.feed(&NoMemory, &fifo, &mut out, false);
+        assert_eq!(s.bp[0x40], 0x0001_0017, "BP_MASK failed to reset on no-op");
+        assert!(
+            out.iter()
+                .any(|p| matches!(p.event, Event::Token { token: 0, .. })),
+            "trigger register failed to fire when old == new"
+        );
+        let d4 = s.take_delta();
+        assert!(d4.bp.contains(&(0x40, 0x0001_0017)));
+        assert!(d4.bp.contains(&(PE_TOKEN as u8, 0)));
     }
 }
