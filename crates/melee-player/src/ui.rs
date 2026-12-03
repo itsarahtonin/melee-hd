@@ -40,11 +40,16 @@ fn follow_id() -> egui::Id {
     egui::Id::new("melee-hd focus follow")
 }
 
+/// Whether the panel is currently being navigated with a controller or keyboard focus ring.
+pub fn focus_ring(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(follow_id()).unwrap_or(false))
+}
+
 /// Inside the panel's scroll area: scrolls the widget with the focus into view, while the panel
 /// is worked from a controller or the keys.
 pub fn keep_focus_shown(ui: &egui::Ui) {
     let ctx = ui.ctx();
-    if !ctx.data(|d| d.get_temp::<bool>(follow_id()).unwrap_or(false)) {
+    if !focus_ring(ctx) {
         return;
     }
     if let Some(r) = ctx
@@ -962,7 +967,7 @@ mod tests {
     /// drop-down closes and its button has the focus again; B closes it without picking.
     #[test]
     fn a_drop_down_works_from_a_controller() {
-        let mut h = Harness::new(Tab::Settings);
+        let mut h = Harness::new(Tab::Advanced);
         assert!(h.panel.settings.fast_renderer);
         h.press(&[Nav::Down]);
         h.down_to(accesskit::Role::ComboBox, "Fast");
@@ -994,31 +999,28 @@ mod tests {
         assert!(!h.panel.settings.fast_renderer);
     }
 
-    /// Left and right step a slider, and a number's box, which keeps the focus while up and
+    /// Left and right step a slider, and its number's box, which keeps the focus while up and
     /// down still leave it.
     #[test]
     fn left_and_right_step_sliders_and_numbers() {
-        let mut h = Harness::new(Tab::Settings);
+        // Added delay slider on Advanced.
+        let mut h = Harness::new(Tab::Advanced);
         h.press(&[Nav::Down]);
-        // The first enabled slider is Fountain of Dreams reflection.
-        h.down_to_role(accesskit::Role::Slider);
-        let fod = h.panel.settings.fod_reflection_res;
-        h.press(&[Nav::Right]);
-        assert!(h.panel.settings.fod_reflection_res > fod);
-        h.press(&[Nav::Left]);
-        assert_eq!(h.panel.settings.fod_reflection_res, fod);
-        // Added delay sits right after Present in Latency.
         h.down_to(
             accesskit::Role::ComboBox,
             crate::present::Present::Mailbox.name(),
         );
-        h.down_to_role(accesskit::Role::SpinButton);
+        h.down_to_role(accesskit::Role::Slider);
         let delay = h.panel.settings.added_delay;
-        let boxed = h.focused();
         h.press(&[Nav::Right]);
         h.press(&[Nav::Right]);
         h.press(&[Nav::Left]);
         assert_eq!(h.panel.settings.added_delay, delay + 1);
+        // Its box, next going down.
+        h.press(&[Nav::Down]);
+        let boxed = h.focused();
+        h.press(&[Nav::Right]);
+        assert_eq!(h.panel.settings.added_delay, delay + 2);
         assert_eq!(h.focused(), boxed);
         h.press(&[Nav::Down]);
         assert_ne!(h.focused(), boxed, "down leaves a number's box");
@@ -1026,10 +1028,12 @@ mod tests {
         assert_eq!(h.focused(), boxed, "up comes back to it");
         assert_eq!(
             h.panel.settings.added_delay,
-            delay + 1,
+            delay + 2,
             "and leaving it keeps the value"
         );
-        // The Volume slider.
+        // The Volume slider on Audio & Game.
+        let mut h = Harness::new(Tab::AudioGame);
+        h.press(&[Nav::Down]);
         h.down_to_role(accesskit::Role::Slider);
         let volume = h.panel.settings.volume;
         h.press(&[Nav::Left]);
@@ -1046,7 +1050,7 @@ mod tests {
     /// B and Start resume Melee, unless it stopped; A on a tab's name shows that tab.
     #[test]
     fn b_and_start_close_the_panel_unless_melee_stopped() {
-        let mut h = Harness::new(Tab::Settings);
+        let mut h = Harness::new(Tab::Display);
         assert_eq!(h.press(&[Nav::Back]), Some(Action::Resume));
         assert_eq!(h.press(&[Nav::Close]), Some(Action::Resume));
         let mut k = PadKeys::default();
@@ -1055,6 +1059,6 @@ mod tests {
         assert!(h.focused().is_some());
         h.press(&[Nav::Right]);
         h.press(&[Nav::Activate]);
-        assert_eq!(h.panel.tab, Tab::Controllers, "A on a tab's name shows it");
+        assert_eq!(h.panel.tab, Tab::AudioGame, "A on a tab's name shows it");
     }
 }

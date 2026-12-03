@@ -73,17 +73,18 @@ macro_rules! texts {
 
 texts! {
     // The panel's tabs, buttons and footer.
-    TabSettings = "Settings";
+    TabDisplay = "Display";
+    TabAudioGame = "Audio & Game";
     TabControllers = "Controllers";
-    TabQuickMatch = "Quick match";
-    TabRecordings = "Recordings";
+    TabRecordings = "Replays";
+    TabAdvanced = "Advanced";
     Resume = "Resume";
     RestartMelee = "Restart Melee\u{2026}";
     QuitMeleeHd = "Quit melee-hd";
     Keys = "Esc: settings. F11 or Alt+Enter: fullscreen. F3: latency overlay. F12: bug capture.";
-    /// The panel's footer lines for a controller ([`crate::pad_nav`], [`crate::hooks`]).
+    /// The panel's footer line for a controller ([`crate::pad_nav`]).
     PadKeys = "Controller: the D-pad or stick moves, A: choose, B: back, Start: close.";
-    PadOpen = "Press Z on Melee's Options list, or hold Z for a second in its main menu, to open these settings with a controller.";
+    ContextHelpHint = "Hover or focus a setting to see its description.";
     /// What the panel says when Melee stops (proposed 2026-11-14, awaiting Sarah's word): where
     /// the simulation stops by name, at a place the original would crash or melee-hd can't follow.
     StopTitle = "Melee stopped";
@@ -92,17 +93,21 @@ texts! {
     ReportButton = "Report a bug";
     ReportHelp = "Saves a zip in the settings folder with this session's recording, the log, your latest captures and your settings, and opens the folder. Nothing is sent anywhere: attach the zip to your report yourself.";
 
-    // The Settings tab's sections.
+    // The panel's sections.
     SectionDisplay = "Display";
-    SectionLatency = "Latency";
+    SectionVisuals = "Visuals";
+    SectionCosmeticsWindow = "Cosmetics & Window";
+    SectionEnhancements = "Enhancements";
     SectionAudio = "Audio";
+    SectionAudioAdvanced = "Audio advanced";
     SectionGame = "Game";
     SectionSave = "Save";
-    SectionRecording = "Recording";
-    SectionDeveloper = "Developer";
+    SectionReplays = "Replays";
     SectionDisc = "Disc";
     SectionUpdates = "Updates";
     SectionLanguage = "Language";
+    SectionRenderingTiming = "Rendering & Timing";
+    SectionDiagnosticsDeveloper = "Diagnostics & Developer";
 
     // Display.
     /// The panel's Display section's warning when the player draws with the software rasterizer
@@ -111,7 +116,10 @@ texts! {
     /// The notice over the picture at start when the player draws with a software rasterizer, not a
     /// GPU (`crate::present::StartNotice`).
     SoftwareNotice = "No usable graphics card: drawing in software, slowly and with flaws in the picture";
-    LowSpecMode = "Low-spec mode";
+    QualityPreset = "Quality preset";
+    QualityDefault = "Default";
+    QualityLowSpec = "Low-spec";
+    QualityCustom = "Custom";
     /// The Low-spec mode switch's help line (the plan's, its list from `front::LOW_SPEC`; proposed
     /// 2026-11-28, awaiting Sarah's word).
     LowSpecHelp = "Turns off what costs the most to draw: {list}. Turning it off puts your settings back.";
@@ -133,7 +141,9 @@ texts! {
     ResolutionAuto = "Auto (the window's)";
     /// A resolution: its factor and its size in pixels.
     ResolutionScaled = "{n}x ({width}x{height})";
+    ResolutionHelp = "Internal rendering resolution. Auto matches the window size.";
     Antialiasing = "Antialiasing (MSAA 4x)";
+    AntialiasingHelp = "Smooths jagged edges using 4x multisample antialiasing.";
     /// Antialiasing's line when the player draws with OpenGL, which draws one sample a pixel
     /// (`melee_gpu::Renderer::with_device_efb`).
     MsaaOpenglHelp = "Off with OpenGL, which can't read an antialiased picture's depth back.";
@@ -144,7 +154,6 @@ texts! {
     Supersampling = "Supersampling";
     SupersamplingHelp = "Draws at a higher resolution and scales down: smoother edges, at a large cost.";
     Sharpening = "Sharpening";
-    SharpeningStrength = "Strength";
     SharpeningHelp = "Restores detail softened by antialiasing or scaling.";
     /// A factor's name: off, or "Nx".
     FactorOff = "Off";
@@ -152,14 +161,13 @@ texts! {
     ScreenFilter = "Screen filter";
     ScreenFilterNone = "None";
     ScreenFilterCrt = "CRT";
-    /// The built-in crt-royale (proposed 2026-11-29 for Sarah's sign-off), and its help line,
-    /// shown while it's chosen: its cost from the worker's 4K bench.
+    /// The built-in crt-royale preset and its help line.
     ScreenFilterRoyale = "CRT (royale)";
-    ScreenFilterRoyaleHelp = "Heavier than CRT: about 2.5 ms a frame at 4K on a GTX 1080 Ti; may drop frames at high refresh rates.";
+    ScreenFilterRoyaleHelp = "Heavier than the built-in CRT filter; may drop frames at high refresh rates or 4K.";
     ScreenFilterPreset = "Preset folder\u{2026}";
     /// The Screen filter's words (task 18's, proposed for Sarah's sign-off): its help line, which
     /// says it's apart from Added delay, the preset's rows and what the present found of the preset.
-    ScreenFilterHelp = "The filter only changes the picture. For a CRT's feel, Added delay (Latency) adds its latency.";
+    ScreenFilterHelp = "The filter only changes the picture. For a CRT's feel, Added delay (Advanced) adds its latency.";
     PresetFolder = "Preset folder";
     PresetNoFolder = "None chosen";
     PresetChooseFolder = "Choose folder\u{2026}";
@@ -201,14 +209,16 @@ texts! {
     PalStockIcons = "PAL stock icons";
     PalStockIconsHelp = "The stock icons as the PAL version draws them.";
     Fullscreen = "Fullscreen";
+    FullscreenHelp = "Switches between fullscreen and windowed mode (F11 or Alt+Enter).";
     /// The Display section's cursor hiding toggle (on by default).
     HideCursor = "Hide cursor";
     HideCursorHelp = "Hides the mouse pointer over the window during play. In the replay viewer, it reappears when you move the mouse and hides after two seconds idle.";
     HighRefresh = "High refresh";
     HighRefreshHelp = "Draws frames between the game's 60 a second at your display's own rate by predicting the next one. Adds no latency.";
 
-    // Latency.
+    // Latency & Timing (Advanced).
     Present = "Present";
+    PresentHelp = "How finished frames reach the display. Mailbox avoids tearing without vsync's frame queue.";
     /// The present modes (`crate::present::Present::CHOICES`).
     PresentMailbox = "Mailbox (no tearing)";
     PresentFifo = "FIFO (vsync)";
@@ -218,15 +228,18 @@ texts! {
     AddedDelayFrames = " frames";
     AddedDelayHelp = "Holds the controllers back on purpose, for a CRT's feel.";
     TickTiming = "Tick timing";
+    TickTimingHelp = "Schedules each game tick just before display scanout to minimize input latency.";
     /// The tick timings (`crate::jit::Timing::CHOICES`).
     TimingAuto = "Just in time, auto (recommended)";
     TimingRefresh = "Just in time, fixed refresh";
     TimingVrr = "Just in time, variable refresh";
     TimingTimer = "Fixed timer";
     TimingMargin = "Timing margin";
+    TimingMarginHelp = "Safety buffer before scanout for just-in-time ticks. Higher is steadier; lower reduces latency.";
 
     // Audio.
     Volume = "Volume";
+    VolumeHelp = "Master output volume.";
     Music = "Music";
     /// The Music line's help (proposed 2026-11-27, awaiting Sarah's word).
     MusicHelp = "The music's volume within Volume. Melee's own sound balance (Options) sets the announcer against the effects.";
@@ -275,12 +288,13 @@ texts! {
     /// The "Save replays" help line while the chosen ruleset is Vanilla, whose box is off and
     /// greyed: only the Slippi ruleset saves replays (Sarah, 2026-11-19: "Slippi only"; this line
     /// signed off 2026-11-20).
-    ReplaysVanilla = "Slippi ruleset only: Slippi Dolphin can't play Vanilla's matches back exactly. Record sessions, below, keeps every session exactly.";
+    ReplaysVanilla = "Slippi ruleset only: Slippi Dolphin can't play Vanilla's matches back exactly. Record sessions (Advanced) keeps every session exactly.";
     /// The note under Save replays while the chosen ruleset isn't the one Melee runs (proposed
     /// 2026-11-20, awaiting Sarah's word).
     ReplaysNextStart = "Applies from Melee's next start (Restart Melee\u{2026}).";
     ReplaysFolder = "Replays folder";
     ReplaysFolderHint = "replays in the settings folder";
+    ReplaysFolderTitle = "Choose the folder where replays are saved";
     /// The replays' compression's box and its line (milestone 7's task 14, proposed 2026-11-27).
     CompressReplays = "Compress replays (.slpz)";
     CompressHelp = "Saves each replay compressed (.slpz). Slippi Launcher and Slippi Dolphin open only .slp files.";

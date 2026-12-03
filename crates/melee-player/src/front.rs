@@ -10,9 +10,9 @@
 //! older `last-match.txt`, the launcher's, is read when there's none yet), except those the
 //! command line gives.
 //!
-//! The panel has three tabs (Sarah, 2026-11-14): Settings, the panel as it was; Quick match,
-//! laid out until the Slippi ruleset can start its matches ([`crate::quick`]); and Recordings,
-//! the replays in a folder, any of them played from start to finish ([`crate::recordings`]).
+//! The panel has five tabs: Display, Audio & Game, Controllers, Replays (`Tab::Recordings`,
+//! [`crate::recordings`]), and Advanced. Quick match ([`crate::quick`]) stays hidden until
+//! match start is wired.
 
 use melee_sim::game::state::Ruleset;
 
@@ -1094,37 +1094,164 @@ pub struct ViewerView {
     pub position: crate::viewer::Position,
 }
 
+/// High-level display quality preset, mapping onto [`Settings::low_spec_on`] and
+/// [`Settings::low_spec_off`] without changing `settings.txt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualityPreset {
+    Default,
+    LowSpec,
+    Custom,
+}
+
+impl Settings {
+    /// Which quality preset the current graphics settings correspond to.
+    pub fn quality_preset(&self) -> QualityPreset {
+        if self.low_spec.is_some() && LOW_SPEC.iter().all(|l| (l.get)(self) == l.low) {
+            return QualityPreset::LowSpec;
+        }
+        let def = Settings::default();
+        if self.low_spec.is_none() && LOW_SPEC.iter().all(|l| (l.get)(self) == (l.get)(&def)) {
+            return QualityPreset::Default;
+        }
+        QualityPreset::Custom
+    }
+
+    /// Switches to `preset`, preserving [`Settings::low_spec_on`] and [`Settings::low_spec_off`].
+    pub fn set_quality_preset(&mut self, preset: QualityPreset) {
+        match preset {
+            QualityPreset::LowSpec => {
+                if self.low_spec.is_none() {
+                    self.low_spec_on();
+                } else {
+                    for l in &LOW_SPEC {
+                        (l.set)(self, l.low);
+                    }
+                }
+            }
+            QualityPreset::Default => {
+                if self.low_spec.is_some() {
+                    self.low_spec_off();
+                }
+                let def = Settings::default();
+                for l in &LOW_SPEC {
+                    let v = (l.get)(&def);
+                    (l.set)(self, &v);
+                }
+            }
+            QualityPreset::Custom => {
+                if self.low_spec.is_some() {
+                    self.low_spec_off();
+                }
+            }
+        }
+    }
+}
+
 /// The panel's tabs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Tab {
     #[default]
-    Settings,
+    Display,
+    AudioGame,
     Controllers,
-    QuickMatch,
     Recordings,
+    Advanced,
+    #[allow(dead_code)]
+    QuickMatch,
 }
 
 impl Tab {
-    /// The tabs in order, with their names.
-    pub const ALL: [(Tab, Text); 4] = [
-        (Tab::Settings, Text::TabSettings),
+    /// Legacy alias kept so callers referencing `Tab::Settings` continue to compile.
+    #[allow(non_upper_case_globals)]
+    pub const Settings: Tab = Tab::Display;
+
+    /// The visible top tabs in order, with their names.
+    pub const ALL: [(Tab, Text); 5] = [
+        (Tab::Display, Text::TabDisplay),
+        (Tab::AudioGame, Text::TabAudioGame),
         (Tab::Controllers, Text::TabControllers),
-        (Tab::QuickMatch, Text::TabQuickMatch),
         (Tab::Recordings, Text::TabRecordings),
+        (Tab::Advanced, Text::TabAdvanced),
     ];
 
     /// A tab by the name `--settings-tab` takes.
     pub fn parse(v: &str) -> Result<Tab, String> {
         match v {
-            "settings" => Ok(Tab::Settings),
+            "display" | "settings" => Ok(Tab::Display),
+            "audio-game" | "audio" => Ok(Tab::AudioGame),
             "controllers" => Ok(Tab::Controllers),
+            "replays" | "recordings" => Ok(Tab::Recordings),
+            "advanced" => Ok(Tab::Advanced),
             "quick-match" => Ok(Tab::QuickMatch),
-            "recordings" => Ok(Tab::Recordings),
             _ => Err(format!(
-                "unknown tab {v} (settings, controllers, quick-match or recordings)"
+                "unknown tab {v} (display, audio-game, controllers, replays or advanced)"
             )),
         }
     }
+}
+
+/// Contextual help collected during a panel frame for the docked description bar.
+#[derive(Clone, Default)]
+struct ContextHelp {
+    hover: Option<String>,
+    focus: Option<String>,
+}
+
+fn context_help_id() -> egui::Id {
+    egui::Id::new("melee-hd context help")
+}
+
+fn clear_context_help(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(context_help_id(), ContextHelp::default()));
+}
+
+pub(crate) fn record_context_help(ctx: &egui::Context, hovered: bool, focused: bool, help: &str) {
+    if !hovered && !focused {
+        return;
+    }
+    ctx.data_mut(|d| {
+        let entry = d.get_temp_mut_or_default::<ContextHelp>(context_help_id());
+        if hovered {
+            entry.hover = Some(help.to_owned());
+        }
+        if focused {
+            entry.focus = Some(help.to_owned());
+        }
+    });
+}
+
+/// Attaches a hover tooltip and feeds the docked contextual description bar on hover or focus.
+pub(crate) fn with_help(ui: &egui::Ui, r: egui::Response, help: &str) -> egui::Response {
+    let hovered = r.hovered() || (!r.enabled() && r.contains_pointer());
+    let focused = r.has_focus()
+        || ui
+            .ctx()
+            .memory(egui::Memory::focused)
+            .and_then(|id| ui.ctx().read_response(id))
+            .is_some_and(|fr| r.rect.contains(fr.rect.center()));
+    record_context_help(ui.ctx(), hovered, focused, help);
+    if r.enabled() {
+        r.on_hover_text(help)
+    } else {
+        r.on_disabled_hover_text(help)
+    }
+}
+
+fn active_context_help(ctx: &egui::Context) -> Option<String> {
+    let h = ctx.data(|d| {
+        d.get_temp::<ContextHelp>(context_help_id())
+            .unwrap_or_default()
+    });
+    if crate::ui::focus_ring(ctx) {
+        h.focus.or(h.hover)
+    } else {
+        h.hover.or(h.focus)
+    }
+}
+
+fn label_help(ui: &mut egui::Ui, label: &str, help: &str) {
+    let r = ui.label(label);
+    let _ = with_help(ui, r, help);
 }
 
 /// The panel: the settings and what it shows of the save and the disc.
@@ -1177,7 +1304,7 @@ impl Panel {
         let running = settings.ruleset;
         let mut p = Panel {
             running,
-            tab: Tab::Settings,
+            tab: Tab::Display,
             quick: Default::default(),
             recordings: Default::default(),
             playing: None,
@@ -1228,9 +1355,10 @@ impl Panel {
     /// The open tab's width, in egui's points.
     fn tab_width(&self) -> f32 {
         match self.tab {
-            Tab::Settings => 440.0,
-            Tab::Controllers => 520.0,
-            Tab::QuickMatch | Tab::Recordings => 640.0,
+            Tab::Display | Tab::AudioGame | Tab::Advanced => 540.0,
+            Tab::Recordings => 680.0,
+            Tab::Controllers => 760.0,
+            Tab::QuickMatch => 640.0,
         }
     }
 
@@ -1238,129 +1366,158 @@ impl Panel {
     /// with a margin, in egui's points: over the game, only it is dimmed (`crate::ui`), and the
     /// picture shows beside it.
     pub fn column_width(&self) -> f32 {
-        self.tab_width().max(500.0) + 64.0
+        self.tab_width().max(540.0) + 64.0
     }
 
     /// Lays the panel out; what was pressed, if anything.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        clear_context_help(ui.ctx());
         let mut action = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            crate::ui::keep_focus_shown(ui);
-            action = self.show_panel(ui);
-        });
-        action
-    }
-
-    fn show_panel(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let mut action = None;
-        ui.vertical_centered(|ui| {
-            ui.add_space(24.0);
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 500.0) / 2.0).max(0.0));
-                for (tab, name) in Tab::ALL {
-                    ui.selectable_value(
-                        &mut self.tab,
-                        tab,
-                        egui::RichText::new(name.get()).heading(),
-                    );
-                    ui.add_space(8.0);
-                }
-            });
-            ui.add_space(12.0);
-            let width = self.tab_width();
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-                ui.vertical(|ui| {
-                    ui.set_max_width(width);
-                    self.show_update(ui);
-                    // A stop shows whichever tab is open.
-                    if let Some(a) = self.show_stop(ui) {
-                        action = Some(a);
-                    }
-                    let tab = match self.tab {
-                        Tab::Settings => self.show_sections(ui),
-                        Tab::Controllers => {
-                            // Under each adapter port's controller, its PhobGCC section.
-                            let phob = &mut self.phob;
-                            self.controllers.show(
-                                ui,
-                                &mut self.settings.controllers,
-                                &mut |ui, port, adapter| phob.show(ui, usize::from(port), adapter),
-                            );
-                            None
-                        }
-                        Tab::QuickMatch => {
-                            self.quick.show(ui);
-                            None
-                        }
-                        Tab::Recordings => self.recordings.show(
-                            ui,
-                            &self.settings.recordings_folder(),
-                            !self.settings.recordings.is_empty(),
-                            self.playing.as_deref(),
-                            self.viewer,
-                            self.busy,
-                        ),
-                    };
-                    if tab.is_some() {
-                        action = tab;
+        let avail = ui.available_size();
+        let width = self.tab_width().min((avail.x - 16.0).max(240.0));
+        let left_pad = ((avail.x - width) / 2.0).max(0.0);
+        ui.horizontal(|ui| {
+            ui.add_space(left_pad);
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.set_max_width(width);
+                ui.add_space(12.0);
+                // Top tab bar.
+                ui.horizontal_wrapped(|ui| {
+                    for (tab, name) in Tab::ALL {
+                        ui.selectable_value(
+                            &mut self.tab,
+                            tab,
+                            egui::RichText::new(name.get()).heading(),
+                        );
+                        ui.add_space(6.0);
                     }
                 });
-            });
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 420.0) / 2.0).max(0.0));
-                let size = egui::vec2(130.0, 30.0);
-                if ui
-                    .add_enabled(
-                        !self.halted,
-                        egui::Button::new(Text::Resume.get()).min_size(size),
-                    )
-                    .clicked()
-                {
-                    action = Some(Action::Resume);
-                }
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(Text::RestartMelee.get()).min_size(size),
-                    )
-                    .clicked()
-                {
-                    action = Some(Action::Restart);
-                }
-                if ui
-                    .add(egui::Button::new(Text::QuitMeleeHd.get()).min_size(size))
-                    .clicked()
-                {
-                    action = Some(Action::Quit);
-                }
-            });
-            if let Some(m) = &self.message {
-                ui.add_space(8.0);
-                ui.scope(|ui| {
-                    ui.set_max_width(440.0);
+                ui.add_space(4.0);
+                ui.separator();
+
+                let msg_h = if self.message.is_some() { 26.0 } else { 0.0 };
+                let footer_h = 136.0 + msg_h;
+                let scroll_h = (ui.available_height() - footer_h).max(120.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt(("panel-scroll", self.tab))
+                    .auto_shrink([false, false])
+                    .max_height(scroll_h)
+                    .show(ui, |ui| {
+                        ui.set_max_width((width - 14.0).max(200.0));
+                        crate::ui::keep_focus_shown(ui);
+                        self.show_update(ui);
+                        // A stop shows whichever tab is open.
+                        if let Some(a) = self.show_stop(ui) {
+                            action = Some(a);
+                        }
+                        let tab = match self.tab {
+                            Tab::Display => self.show_display(ui),
+                            Tab::AudioGame => self.show_audio_game(ui),
+                            Tab::Controllers => {
+                                let phob = &mut self.phob;
+                                self.controllers.show(
+                                    ui,
+                                    &mut self.settings.controllers,
+                                    &mut |ui, port, adapter| {
+                                        phob.show(ui, usize::from(port), adapter)
+                                    },
+                                );
+                                None
+                            }
+                            Tab::Recordings => self.recordings.show(
+                                ui,
+                                &self.settings.recordings_folder(),
+                                !self.settings.recordings.is_empty(),
+                                self.playing.as_deref(),
+                                self.viewer,
+                                self.busy,
+                            ),
+                            Tab::Advanced => self.show_advanced(ui),
+                            Tab::QuickMatch => {
+                                self.quick.show(ui);
+                                None
+                            }
+                        };
+                        if tab.is_some() {
+                            action = tab;
+                        }
+                        ui.add_space(8.0);
+                    });
+
+                ui.add_space(4.0);
+                // Persistent 2-line Contextual Description Bar above the footer buttons.
+                let desc = active_context_help(ui.ctx());
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().faint_bg_color)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .corner_radius(4.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(34.0);
+                        let text = match &desc {
+                            Some(d) => egui::RichText::new(d).small(),
+                            None => egui::RichText::new(Text::ContextHelpHint.get())
+                                .small()
+                                .weak(),
+                        };
+                        ui.add(egui::Label::new(text).wrap());
+                    });
+
+                if let Some(m) = &self.message {
+                    ui.add_space(4.0);
                     if self.message_ok {
                         ui.label(m);
                     } else {
                         ui.colored_label(ui.visuals().error_fg_color, m);
                     }
+                }
+
+                ui.add_space(8.0);
+                // Global footer buttons: accented Resume, Restart Melee…, Quit melee-hd.
+                ui.horizontal(|ui| {
+                    let btn_w = 132.0;
+                    let total_btn_w = btn_w * 3.0 + 16.0;
+                    ui.add_space(((ui.available_width() - total_btn_w) / 2.0).max(0.0));
+                    let size = egui::vec2(btn_w, 30.0);
+                    let mut resume =
+                        egui::Button::new(egui::RichText::new(Text::Resume.get()).strong())
+                            .min_size(size);
+                    if !self.halted {
+                        resume = resume.fill(ui.visuals().selection.bg_fill);
+                    }
+                    if ui.add_enabled(!self.halted, resume).clicked() {
+                        action = Some(Action::Resume);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(Text::RestartMelee.get()).min_size(size),
+                        )
+                        .clicked()
+                    {
+                        action = Some(Action::Restart);
+                    }
+                    if ui
+                        .add(egui::Button::new(Text::QuitMeleeHd.get()).min_size(size))
+                        .clicked()
+                    {
+                        action = Some(Action::Quit);
+                    }
                 });
-            }
-            // Once Melee stopped, its message offers it.
-            if self.stop.is_none()
-                && let Some(a) = show_report(ui)
-            {
-                action = Some(a);
-            }
-            ui.add_space(16.0);
-            ui.scope(|ui| {
-                ui.set_max_width(self.column_width() - 32.0);
-                ui.weak(Text::Keys.get());
-                ui.weak(Text::PadKeys.get());
-                ui.weak(Text::PadOpen.get());
+
+                ui.add_space(6.0);
+                let hint = if crate::ui::focus_ring(ui.ctx()) {
+                    Text::PadKeys.get()
+                } else {
+                    Text::Keys.get()
+                };
+                ui.vertical_centered(|ui| {
+                    ui.weak(egui::RichText::new(hint).small());
+                });
+                ui.add_space(8.0);
             });
-            ui.add_space(16.0);
         });
         action
     }
@@ -1397,7 +1554,8 @@ impl Panel {
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(egui::RichText::new(why).weak().small()).selectable(true));
                 ui.add_space(8.0);
-                if ui.button(Text::ReportButton.get()).clicked() {
+                let r = ui.button(Text::ReportButton.get());
+                if with_help(ui, r, Text::ReportHelp.get()).clicked() {
                     action = Some(Action::ReportBug);
                 }
             });
@@ -1405,85 +1563,45 @@ impl Panel {
         action
     }
 
-    /// The sound: its volume and the music's, its output device and whether it takes the
-    /// device for itself.
-    fn show_audio(&mut self, ui: &mut egui::Ui) {
-        let s = &mut self.settings;
-        section(ui, Text::SectionAudio.get());
-        egui::Grid::new("audio")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                ui.label(Text::Volume.get());
-                // Steps of 1 for a controller's left and right (`crate::pad_nav`) in its box too.
-                ui.add(
-                    egui::Slider::new(&mut s.volume, 0..=100)
-                        .step_by(1.0)
-                        .suffix("%"),
-                );
-                ui.end_row();
-                ui.label(Text::Music.get());
-                ui.add(egui::Slider::new(&mut s.music, 0..=100).suffix("%"));
-                ui.end_row();
-                help(ui, Text::MusicHelp.get());
-                ui.label(Text::OutputDevice.get());
-                let device = &mut s.audio_device;
-                let name = |d: &str| match d {
-                    "" => Text::SystemDefault.get().to_owned(),
-                    d if self.devices.iter().any(|x| x == d) => d.to_owned(),
-                    d => Text::NotConnected.with(&[("name", &d)]),
-                };
-                egui::ComboBox::from_id_salt("audio-device")
-                    .selected_text(name(device))
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(device, String::new(), name(""));
-                        for d in &self.devices {
-                            ui.selectable_value(device, d.clone(), d);
-                        }
-                    });
-                ui.end_row();
-                help(ui, Text::AudioDeviceHelp.get());
-                if cfg!(windows) {
-                    ui.label("");
-                    ui.checkbox(&mut s.audio_exclusive, Text::ExclusiveMode.get());
-                    ui.end_row();
-                    help(ui, Text::ExclusiveHelp.get());
-                }
-                ui.label("");
-                ui.checkbox(&mut s.early_sfx, Text::EarlySfx.get());
-                ui.end_row();
-                help(ui, Text::EarlySfxHelp.get());
-            });
-    }
-
-    fn show_sections(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+    /// Tab 1: Display — essentials, quality preset, visuals, cosmetics & window, enhancements.
+    fn show_display(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
         let s = &mut self.settings;
         section(ui, Text::SectionDisplay.get());
         if let Some(adapter) = crate::present::software() {
-            ui.scope(|ui| {
-                ui.set_max_width(440.0);
-                ui.colored_label(ui.visuals().warn_fg_color, software_warning(&adapter));
-            });
+            ui.colored_label(ui.visuals().warn_fg_color, software_warning(&adapter));
             ui.add_space(4.0);
         }
-        egui::Grid::new("display")
+        egui::Grid::new("display-essentials")
             .num_columns(2)
             .spacing([16.0, 8.0])
+            .min_col_width(170.0)
             .show(ui, |ui| {
-                ui.label("");
-                let mut low = s.low_spec.is_some();
-                if ui.checkbox(&mut low, Text::LowSpecMode.get()).changed() {
-                    if low {
-                        s.low_spec_on();
-                    } else {
-                        s.low_spec_off();
-                    }
-                }
+                // Essentials first: Fullscreen, Aspect ratio, Resolution, High refresh, Quality preset.
+                label_help(ui, Text::Fullscreen.get(), Text::FullscreenHelp.get());
+                let r = ui.checkbox(&mut s.fullscreen, "");
+                with_help(ui, r, Text::FullscreenHelp.get());
                 ui.end_row();
-                help(ui, &low_spec_help());
-                ui.label(Text::Resolution.get());
+
+                label_help(ui, Text::AspectRatio.get(), Text::AspectHelp.get());
+                let aspect = &mut s.aspect;
+                let r = egui::ComboBox::from_id_salt("aspect")
+                    .selected_text(aspect.name())
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        let mut choices: Vec<Aspect> =
+                            Aspect::CHOICES.iter().map(|(a, _)| *a).collect();
+                        if !choices.contains(aspect) {
+                            choices.push(*aspect);
+                        }
+                        for a in choices {
+                            ui.selectable_value(aspect, a, a.name());
+                        }
+                    });
+                with_help(ui, r.response, Text::AspectHelp.get());
+                ui.end_row();
+
+                label_help(ui, Text::Resolution.get(), Text::ResolutionHelp.get());
                 let (scale, aspect) = (&mut s.scale, s.aspect);
                 let name = |n: u32| match n {
                     0 => Text::ResolutionAuto.get().to_owned(),
@@ -1494,75 +1612,123 @@ impl Panel {
                     ]),
                 };
                 *scale = (*scale).min(aspect.max_scale());
-                egui::ComboBox::from_id_salt("scale")
+                let r = egui::ComboBox::from_id_salt("scale")
                     .selected_text(name(*scale))
-                    .width(220.0)
+                    .width(260.0)
                     .show_ui(ui, |ui| {
                         for n in 0..=aspect.max_scale() {
                             ui.selectable_value(scale, n, name(n));
                         }
                     });
+                with_help(ui, r.response, Text::ResolutionHelp.get());
                 ui.end_row();
-                ui.label("");
-                let opengl = crate::present::opengl();
-                ui.add_enabled(
-                    !opengl,
-                    egui::Checkbox::new(&mut s.msaa, Text::Antialiasing.get()),
-                );
-                ui.end_row();
-                if opengl {
-                    help(ui, Text::MsaaOpenglHelp.get());
+
+                label_help(ui, Text::HighRefresh.get(), Text::HighRefreshHelp.get());
+                let mut on = s.high_refresh.paced();
+                let r = ui.checkbox(&mut on, "");
+                if with_help(ui, r, Text::HighRefreshHelp.get()).changed() {
+                    s.high_refresh = if on { Mode::Extrapolate } else { Mode::Off };
                 }
-                ui.label(Text::TextureFiltering.get());
+                ui.end_row();
+
+                let preset_help = low_spec_help();
+                label_help(ui, Text::QualityPreset.get(), &preset_help);
+                let current = s.quality_preset();
+                ui.horizontal(|ui| {
+                    let r = ui.selectable_label(
+                        current == QualityPreset::Default,
+                        Text::QualityDefault.get(),
+                    );
+                    if with_help(ui, r, &preset_help).clicked() {
+                        s.set_quality_preset(QualityPreset::Default);
+                    }
+                    let r = ui.selectable_label(
+                        current == QualityPreset::LowSpec,
+                        Text::QualityLowSpec.get(),
+                    );
+                    if with_help(ui, r, &preset_help).clicked() {
+                        s.set_quality_preset(QualityPreset::LowSpec);
+                    }
+                    let can_custom = current == QualityPreset::Custom || s.low_spec.is_some();
+                    let r = ui.add_enabled(
+                        can_custom,
+                        egui::Button::selectable(
+                            current == QualityPreset::Custom,
+                            Text::QualityCustom.get(),
+                        ),
+                    );
+                    if with_help(ui, r, &preset_help).clicked() {
+                        s.set_quality_preset(QualityPreset::Custom);
+                    }
+                });
+                ui.end_row();
+            });
+
+        // Visuals section.
+        section(ui, Text::SectionVisuals.get());
+        egui::Grid::new("display-visuals")
+            .num_columns(2)
+            .spacing([16.0, 8.0])
+            .min_col_width(170.0)
+            .show(ui, |ui| {
+                let opengl = crate::present::opengl();
+                let msaa_help = if opengl {
+                    Text::MsaaOpenglHelp.get()
+                } else {
+                    Text::AntialiasingHelp.get()
+                };
+                label_help(ui, Text::Antialiasing.get(), msaa_help);
+                let r = ui.add_enabled(!opengl, egui::Checkbox::new(&mut s.msaa, ""));
+                with_help(ui, r, msaa_help);
+                ui.end_row();
+
+                label_help(ui, Text::TextureFiltering.get(), Text::AnisotropyHelp.get());
                 let a = &mut s.anisotropy;
-                egui::ComboBox::from_id_salt("texture-filtering")
+                let r = egui::ComboBox::from_id_salt("texture-filtering")
                     .selected_text(factor_name(a.samples()))
-                    .width(220.0)
+                    .width(260.0)
                     .show_ui(ui, |ui| {
                         for c in melee_gpu::Anisotropy::CHOICES {
                             ui.selectable_value(a, c, factor_name(c.samples()));
                         }
                     });
+                with_help(ui, r.response, Text::AnisotropyHelp.get());
                 ui.end_row();
-                help(ui, Text::AnisotropyHelp.get());
-                ui.label(Text::Supersampling.get());
-                let ss = &mut s.supersampling;
-                egui::ComboBox::from_id_salt("supersampling")
-                    .selected_text(factor_name(*ss))
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for n in melee_gpu::post::Filters::SUPERSAMPLING {
-                            ui.selectable_value(ss, n, factor_name(n));
-                        }
-                    });
-                ui.end_row();
-                help(ui, Text::SupersamplingHelp.get());
-                ui.label("");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.sharpening, Text::Sharpening.get());
-                    ui.add_enabled(
+
+                let r = ui.checkbox(&mut s.sharpening, Text::Sharpening.get());
+                with_help(ui, r, Text::SharpeningHelp.get());
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = 180.0;
+                    let r = ui.add_enabled(
                         s.sharpening,
                         egui::Slider::new(&mut s.sharpness, 0..=100)
-                            .suffix("%")
-                            .text(Text::SharpeningStrength.get()),
+                            .step_by(1.0)
+                            .suffix("%"),
                     );
+                    with_help(ui, r, Text::SharpeningHelp.get());
                 });
                 ui.end_row();
-                help(ui, Text::SharpeningHelp.get());
-                ui.label(Text::ScreenFilter.get());
+
+                let filter_help = if s.screen_filter == ScreenFilter::Royale {
+                    Text::ScreenFilterRoyaleHelp.get()
+                } else {
+                    Text::ScreenFilterHelp.get()
+                };
+                label_help(ui, Text::ScreenFilter.get(), filter_help);
                 let was = s.screen_filter;
                 let f = &mut s.screen_filter;
-                egui::ComboBox::from_id_salt("screen-filter")
+                let r = egui::ComboBox::from_id_salt("screen-filter")
                     .selected_text(f.name())
-                    .width(220.0)
+                    .width(260.0)
                     .show_ui(ui, |ui| {
                         for (c, name) in ScreenFilter::CHOICES {
                             ui.selectable_value(f, c, name.get());
                         }
                     });
+                with_help(ui, r.response, filter_help);
                 ui.end_row();
+
                 if s.screen_filter == ScreenFilter::Preset {
-                    // Picking Preset with no folder yet asks for one.
                     if was != ScreenFilter::Preset && s.preset_folder.is_empty() {
                         action = Some(Action::ChoosePresetFolder);
                     }
@@ -1571,7 +1737,7 @@ impl Panel {
                         if s.preset_folder.is_empty() {
                             ui.weak(Text::PresetNoFolder.get());
                         } else {
-                            ui.label(&s.preset_folder);
+                            ui.add(egui::Label::new(&s.preset_folder).truncate());
                         }
                         if ui.button(Text::PresetChooseFolder.get()).clicked() {
                             action = Some(Action::ChoosePresetFolder);
@@ -1599,7 +1765,7 @@ impl Panel {
                             };
                             egui::ComboBox::from_id_salt("screen-preset")
                                 .selected_text(shown)
-                                .width(320.0)
+                                .width(260.0)
                                 .height(360.0)
                                 .show_ui(ui, |ui| {
                                     for p in list {
@@ -1610,190 +1776,224 @@ impl Panel {
                         ui.end_row();
                     }
                 }
-                if s.screen_filter == ScreenFilter::Royale {
-                    help(ui, Text::ScreenFilterRoyaleHelp.get());
-                }
-                let screen = s.filters().screen;
-                if screen.preset().is_some() {
-                    match crate::present::preset_state(&screen) {
-                        Some(melee_gpu::preset::State::Loading) => {
-                            help(ui, Text::PresetLoading.get());
-                        }
-                        Some(melee_gpu::preset::State::Failed(why)) => {
-                            let red = ui.visuals().error_fg_color;
-                            help_in(ui, egui::RichText::new(preset_failed(&why)).color(red));
-                        }
-                        _ => {}
-                    }
-                }
-                help(ui, Text::ScreenFilterHelp.get());
-                ui.label("");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.fod_reflection, Text::FodReflection.get());
-                    ui.add_enabled(
-                        s.fod_reflection,
-                        egui::Slider::new(
-                            &mut s.fod_reflection_res,
-                            MIN_FOD_REFLECTION_RES..=MAX_FOD_REFLECTION_RES,
-                        )
-                        .step_by(2.5)
-                        .max_decimals(1)
-                        .suffix("%")
-                        .text(Text::FodReflectionNative.get()),
-                    );
-                });
-                ui.end_row();
-                help(ui, Text::FodReflectionHelp.get());
-                ui.label("");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.stadium_screen, Text::StadiumScreen.get());
-                    ui.add_enabled(
-                        s.stadium_screen,
-                        egui::Slider::new(
-                            &mut s.stadium_screen_res,
-                            MIN_STADIUM_SCREEN_RES..=MAX_STADIUM_SCREEN_RES,
-                        )
-                        .suffix("%")
-                        .text(Text::StadiumScreenNative.get()),
-                    );
-                });
-                ui.end_row();
-                help(ui, Text::StadiumScreenHelp.get());
-                ui.label(Text::Renderer.get());
-                let fast = &mut s.fast_renderer;
-                egui::ComboBox::from_id_salt("renderer")
-                    .selected_text(renderer_name(*fast))
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for f in [true, false] {
-                            ui.selectable_value(fast, f, renderer_name(f));
-                        }
-                    });
-                ui.end_row();
-                help(
-                    ui,
-                    if s.fast_renderer {
-                        Text::RendererFastHelp
-                    } else {
-                        Text::RendererExactHelp
-                    }
-                    .get(),
-                );
-                ui.label(Text::AspectRatio.get());
-                let aspect = &mut s.aspect;
-                egui::ComboBox::from_id_salt("aspect")
-                    .selected_text(aspect.name())
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        let mut choices: Vec<Aspect> =
-                            Aspect::CHOICES.iter().map(|(a, _)| *a).collect();
-                        if !choices.contains(aspect) {
-                            choices.push(*aspect);
-                        }
-                        for a in choices {
-                            ui.selectable_value(aspect, a, a.name());
-                        }
-                    });
-                ui.end_row();
-                help(ui, Text::AspectHelp.get());
-                ui.label("");
-                ui.checkbox(&mut s.no_screen_shake, Text::NoScreenShake.get());
-                ui.end_row();
-                help(ui, Text::NoScreenShakeHelp.get());
-                ui.label("");
-                ui.checkbox(&mut s.pal_stock_icons, Text::PalStockIcons.get());
-                ui.end_row();
-                help(ui, Text::PalStockIconsHelp.get());
-                ui.label("");
-                ui.checkbox(&mut s.fullscreen, Text::Fullscreen.get());
-                ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut s.hide_cursor, Text::HideCursor.get());
-                ui.end_row();
-                help(ui, Text::HideCursorHelp.get());
-                ui.label("");
-                let mut on = s.high_refresh.paced();
-                if ui.checkbox(&mut on, Text::HighRefresh.get()).changed() {
-                    s.high_refresh = if on { Mode::Extrapolate } else { Mode::Off };
-                }
-                ui.end_row();
-                help(ui, Text::HighRefreshHelp.get());
             });
-        section(ui, Text::SectionLatency.get());
-        egui::Grid::new("latency")
+
+        // Inline status/error banners for active screen presets.
+        let screen = s.filters().screen;
+        if screen.preset().is_some() {
+            match crate::present::preset_state(&screen) {
+                Some(melee_gpu::preset::State::Loading) => {
+                    ui.add_space(4.0);
+                    ui.weak(Text::PresetLoading.get());
+                }
+                Some(melee_gpu::preset::State::Failed(why)) => {
+                    ui.add_space(4.0);
+                    ui.colored_label(ui.visuals().error_fg_color, preset_failed(&why));
+                }
+                _ => {}
+            }
+        }
+
+        // Cosmetics & Window section.
+        section(ui, Text::SectionCosmeticsWindow.get());
+        egui::Grid::new("display-cosmetics")
             .num_columns(2)
             .spacing([16.0, 8.0])
+            .min_col_width(170.0)
             .show(ui, |ui| {
-                ui.label(Text::Present.get());
-                let present = &mut s.present;
-                egui::ComboBox::from_id_salt("present")
-                    .selected_text(present.name())
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for (p, name) in Present::CHOICES {
-                            ui.selectable_value(present, p, name.get());
-                        }
-                    });
+                label_help(ui, Text::NoScreenShake.get(), Text::NoScreenShakeHelp.get());
+                let r = ui.checkbox(&mut s.no_screen_shake, "");
+                with_help(ui, r, Text::NoScreenShakeHelp.get());
                 ui.end_row();
-                ui.label(Text::AddedDelay.get());
-                ui.add(
-                    egui::DragValue::new(&mut s.added_delay)
-                        .range(0..=15)
-                        // A frame a step, so a controller's left and right step it (egui's
-                        // whole-number speed, 0.25, rounds each step away).
-                        .speed(1.0)
-                        .suffix(Text::AddedDelayFrames.get()),
-                );
+
+                label_help(ui, Text::PalStockIcons.get(), Text::PalStockIconsHelp.get());
+                let r = ui.checkbox(&mut s.pal_stock_icons, "");
+                with_help(ui, r, Text::PalStockIconsHelp.get());
                 ui.end_row();
-                help(ui, Text::AddedDelayHelp.get());
-                ui.label(Text::TickTiming.get());
-                let timing = &mut s.tick_timing;
-                egui::ComboBox::from_id_salt("tick-timing")
-                    .selected_text(timing.name())
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for (t, name) in Timing::CHOICES {
-                            ui.selectable_value(timing, t, name.get());
-                        }
-                    });
-                ui.end_row();
-                ui.label(Text::TimingMargin.get());
-                ui.add_enabled(
-                    s.tick_timing != Timing::Timer,
-                    egui::DragValue::new(&mut s.jit_margin)
-                        .range(0.0..=MAX_MARGIN_MS)
-                        .speed(0.05)
-                        .fixed_decimals(2)
-                        .suffix(" ms"),
-                );
+
+                label_help(ui, Text::HideCursor.get(), Text::HideCursorHelp.get());
+                let r = ui.checkbox(&mut s.hide_cursor, "");
+                with_help(ui, r, Text::HideCursorHelp.get());
                 ui.end_row();
             });
-        self.show_audio(ui);
-        let s = &mut self.settings;
-        section(ui, Text::SectionGame.get());
-        egui::Grid::new("game")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
+
+        // Enhancements (collapsed by default).
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new(egui::RichText::new(Text::SectionEnhancements.get()).strong())
+            .id_salt("display-enhancements")
+            .default_open(false)
             .show(ui, |ui| {
-                ui.label(Text::Ruleset.get());
-                let chosen = &mut s.ruleset;
-                egui::ComboBox::from_id_salt("ruleset")
-                    .selected_text(ruleset(*chosen).1.get())
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for (r, name, _) in RULESETS {
-                            ui.selectable_value(chosen, r, name.get());
-                        }
+                egui::Grid::new("display-enhancements-grid")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .min_col_width(170.0)
+                    .show(ui, |ui| {
+                        label_help(ui, Text::Supersampling.get(), Text::SupersamplingHelp.get());
+                        let ss = &mut s.supersampling;
+                        let r = egui::ComboBox::from_id_salt("supersampling")
+                            .selected_text(factor_name(*ss))
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                for n in melee_gpu::post::Filters::SUPERSAMPLING {
+                                    ui.selectable_value(ss, n, factor_name(n));
+                                }
+                            });
+                        with_help(ui, r.response, Text::SupersamplingHelp.get());
+                        ui.end_row();
+
+                        let r = ui.checkbox(&mut s.fod_reflection, Text::FodReflection.get());
+                        with_help(ui, r, Text::FodReflectionHelp.get());
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().slider_width = 160.0;
+                            let r = ui.add_enabled(
+                                s.fod_reflection,
+                                egui::Slider::new(
+                                    &mut s.fod_reflection_res,
+                                    MIN_FOD_REFLECTION_RES..=MAX_FOD_REFLECTION_RES,
+                                )
+                                .step_by(2.5)
+                                .max_decimals(1)
+                                .suffix("%"),
+                            );
+                            with_help(ui, r, Text::FodReflectionHelp.get());
+                            ui.weak(egui::RichText::new(Text::FodReflectionNative.get()).small());
+                        });
+                        ui.end_row();
+
+                        let r = ui.checkbox(&mut s.stadium_screen, Text::StadiumScreen.get());
+                        with_help(ui, r, Text::StadiumScreenHelp.get());
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().slider_width = 160.0;
+                            let r = ui.add_enabled(
+                                s.stadium_screen,
+                                egui::Slider::new(
+                                    &mut s.stadium_screen_res,
+                                    MIN_STADIUM_SCREEN_RES..=MAX_STADIUM_SCREEN_RES,
+                                )
+                                .suffix("%"),
+                            );
+                            with_help(ui, r, Text::StadiumScreenHelp.get());
+                            ui.weak(egui::RichText::new(Text::StadiumScreenNative.get()).small());
+                        });
+                        ui.end_row();
                     });
-                ui.end_row();
-                help(ui, ruleset(*chosen).2.get());
-                help(ui, Text::RulesetHelp.get());
             });
+        action
+    }
+
+    /// Tab 2: Audio & Game — Audio (plus collapsed Audio advanced), Game, Save, Replays, Disc,
+    /// Language, Updates.
+    fn show_audio_game(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut action = None;
+        // Audio.
+        {
+            let s = &mut self.settings;
+            section(ui, Text::SectionAudio.get());
+            egui::Grid::new("audio")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .min_col_width(170.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().slider_width = 180.0;
+                    label_help(ui, Text::Volume.get(), Text::VolumeHelp.get());
+                    let r = ui.add(
+                        egui::Slider::new(&mut s.volume, 0..=100)
+                            .step_by(1.0)
+                            .suffix("%"),
+                    );
+                    with_help(ui, r, Text::VolumeHelp.get());
+                    ui.end_row();
+
+                    label_help(ui, Text::Music.get(), Text::MusicHelp.get());
+                    let r = ui.add(
+                        egui::Slider::new(&mut s.music, 0..=100)
+                            .step_by(1.0)
+                            .suffix("%"),
+                    );
+                    with_help(ui, r, Text::MusicHelp.get());
+                    ui.end_row();
+
+                    label_help(ui, Text::OutputDevice.get(), Text::AudioDeviceHelp.get());
+                    let device = &mut s.audio_device;
+                    let name = |d: &str| match d {
+                        "" => Text::SystemDefault.get().to_owned(),
+                        d if self.devices.iter().any(|x| x == d) => d.to_owned(),
+                        d => Text::NotConnected.with(&[("name", &d)]),
+                    };
+                    let r = egui::ComboBox::from_id_salt("audio-device")
+                        .selected_text(name(device))
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(device, String::new(), name(""));
+                            for d in &self.devices {
+                                ui.selectable_value(device, d.clone(), d);
+                            }
+                        });
+                    with_help(ui, r.response, Text::AudioDeviceHelp.get());
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(Text::SectionAudioAdvanced.get())
+                .id_salt("audio-advanced")
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::Grid::new("audio-advanced-grid")
+                        .num_columns(2)
+                        .spacing([16.0, 8.0])
+                        .min_col_width(170.0)
+                        .show(ui, |ui| {
+                            if cfg!(windows) {
+                                label_help(
+                                    ui,
+                                    Text::ExclusiveMode.get(),
+                                    Text::ExclusiveHelp.get(),
+                                );
+                                let r = ui.checkbox(&mut s.audio_exclusive, "");
+                                with_help(ui, r, Text::ExclusiveHelp.get());
+                                ui.end_row();
+                            }
+                            label_help(ui, Text::EarlySfx.get(), Text::EarlySfxHelp.get());
+                            let r = ui.checkbox(&mut s.early_sfx, "");
+                            with_help(ui, r, Text::EarlySfxHelp.get());
+                            ui.end_row();
+                        });
+                });
+        }
+
+        // Game.
+        {
+            let s = &mut self.settings;
+            section(ui, Text::SectionGame.get());
+            egui::Grid::new("game")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .min_col_width(170.0)
+                .show(ui, |ui| {
+                    let chosen = &mut s.ruleset;
+                    let ruleset_help =
+                        format!("{} {}", ruleset(*chosen).2.get(), Text::RulesetHelp.get());
+                    label_help(ui, Text::Ruleset.get(), &ruleset_help);
+                    let r = egui::ComboBox::from_id_salt("ruleset")
+                        .selected_text(ruleset(*chosen).1.get())
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for (r, name, _) in RULESETS {
+                                ui.selectable_value(chosen, r, name.get());
+                            }
+                        });
+                    with_help(ui, r.response, &ruleset_help);
+                    ui.end_row();
+                });
+        }
+
+        // Save.
         section(ui, Text::SectionSave.get());
         ui.label(&self.save_line);
         if self.running == Ruleset::Slippi {
             ui.weak(Text::SaveSlippi.get());
         }
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!self.busy, egui::Button::new(Text::ImportSave.get()))
@@ -1815,7 +2015,7 @@ impl Panel {
                 egui::Button::new(Text::UnlockEverything.get()),
             );
             let b = if self.unlocked == Some(true) {
-                b.on_disabled_hover_text(Text::EverythingUnlocked.get())
+                with_help(ui, b, Text::EverythingUnlocked.get())
             } else {
                 b
             };
@@ -1826,96 +2026,232 @@ impl Panel {
         if self.unlocked == Some(true) {
             ui.weak(Text::EverythingUnlocked.get());
         }
-        // Replays are saved under the Slippi ruleset only: with Vanilla chosen the box shows off
-        // and greyed, and the setting stays kept for the Slippi ruleset.
+
+        // Replays.
         let (saves, replays_help, replays_note) = replays_box(self.settings.ruleset, self.running);
-        let s = &mut self.settings;
-        section(ui, Text::SectionRecording.get());
-        egui::Grid::new("recording")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("");
-                if saves {
-                    ui.checkbox(&mut s.record, Text::SaveReplays.get());
-                } else {
-                    ui.add_enabled(
-                        false,
-                        egui::Checkbox::new(&mut false, Text::SaveReplays.get()),
-                    );
-                }
-                ui.end_row();
-                help(ui, replays_help.get());
-                if let Some(note) = replays_note {
-                    help(ui, note.get());
-                }
-                ui.label(Text::ReplaysFolder.get());
-                ui.add_enabled(
-                    saves && s.record,
-                    egui::TextEdit::singleline(&mut s.replays)
-                        .hint_text(Text::ReplaysFolderHint.get())
-                        .desired_width(220.0),
-                );
-                ui.end_row();
-                ui.label("");
-                ui.add_enabled(
-                    saves && s.record,
-                    egui::Checkbox::new(&mut s.compress_replays, Text::CompressReplays.get()),
-                );
-                ui.end_row();
-                help(ui, Text::CompressHelp.get());
-                ui.label("");
-                ui.checkbox(&mut s.record_sessions, Text::RecordSessions.get());
-                ui.end_row();
-                help(ui, Text::RecordSessionsHelp.get());
-            });
-        section(ui, Text::SectionDeveloper.get());
-        egui::Grid::new("developer")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                ui.label(Text::DebugLevel.get());
-                // Vanilla's only: the level stays kept for it, and a Slippi start runs at
-                // retail's (`power::setup`).
-                let vanilla = s.ruleset == Ruleset::Vanilla;
-                let level = &mut s.debug_level;
-                ui.add_enabled_ui(vanilla, |ui| {
-                    egui::ComboBox::from_id_salt("debug-level")
-                        .selected_text(debug_level(if vanilla { *level } else { 0 }).1.get())
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            for (l, name, _) in DEBUG_LEVELS {
-                                ui.selectable_value(level, l, name.get());
+        {
+            let s = &mut self.settings;
+            section(ui, Text::SectionReplays.get());
+            egui::Grid::new("replays")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .min_col_width(170.0)
+                .show(ui, |ui| {
+                    label_help(ui, Text::SaveReplays.get(), replays_help.get());
+                    let r = if saves {
+                        ui.checkbox(&mut s.record, "")
+                    } else {
+                        ui.add_enabled(false, egui::Checkbox::new(&mut false, ""))
+                    };
+                    with_help(ui, r, replays_help.get());
+                    ui.end_row();
+
+                    label_help(ui, Text::ReplaysFolder.get(), replays_help.get());
+                    ui.horizontal(|ui| {
+                        let r = ui.add_enabled(
+                            saves && s.record,
+                            egui::TextEdit::singleline(&mut s.replays)
+                                .hint_text(Text::ReplaysFolderHint.get())
+                                .desired_width(195.0),
+                        );
+                        with_help(ui, r, replays_help.get());
+                        let pick = ui.add_enabled(
+                            saves && s.record,
+                            egui::Button::new(Text::PresetChooseFolder.get()),
+                        );
+                        if with_help(ui, pick, replays_help.get()).clicked() {
+                            let start = if s.replays.is_empty() {
+                                crate::recording::default_dir()
+                            } else {
+                                std::path::PathBuf::from(&s.replays)
+                            };
+                            let mut dialog =
+                                rfd::FileDialog::new().set_title(Text::ReplaysFolderTitle.get());
+                            if start.exists() {
+                                dialog = dialog.set_directory(&start);
                             }
-                        });
-                });
-                ui.end_row();
-                if !vanilla {
-                    help(ui, Text::DebugSlippi.get());
-                    return;
-                }
-                help(ui, debug_level(*level).2.get());
-                help(ui, Text::DebugHelp.get());
-                if *level != 0 {
-                    let warn = ui.visuals().warn_fg_color;
-                    help_in(
-                        ui,
-                        egui::RichText::new(Text::DebugWarning.get()).color(warn),
+                            if let Some(dir) = dialog.pick_folder() {
+                                s.replays = dir.display().to_string();
+                                s.keep();
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    label_help(ui, Text::CompressReplays.get(), Text::CompressHelp.get());
+                    let r = ui.add_enabled(
+                        saves && s.record,
+                        egui::Checkbox::new(&mut s.compress_replays, ""),
                     );
-                }
-            });
+                    with_help(ui, r, Text::CompressHelp.get());
+                    ui.end_row();
+                });
+            if !saves {
+                ui.add_space(4.0);
+                ui.colored_label(ui.visuals().warn_fg_color, Text::ReplaysVanilla.get());
+            }
+            if let Some(note) = replays_note {
+                ui.weak(note.get());
+            }
+        }
+
+        // Disc.
         section(ui, Text::SectionDisc.get());
-        ui.label(&self.disc);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(&self.disc);
+        });
+        ui.add_space(4.0);
         if ui
             .add_enabled(!self.busy, egui::Button::new(Text::ChangeDisc.get()))
             .clicked()
         {
             action = Some(Action::ChangeDisc);
         }
-        section(ui, Text::SectionUpdates.get());
-        ui.checkbox(&mut self.settings.update_check, Text::UpdateCheck.get());
-        ui.weak(Text::UpdateCheckHelp.get());
+
+        // Language.
         self.show_language(ui);
+
+        // Updates.
+        section(ui, Text::SectionUpdates.get());
+        let r = ui.checkbox(&mut self.settings.update_check, Text::UpdateCheck.get());
+        with_help(ui, r, Text::UpdateCheckHelp.get());
+
+        action
+    }
+
+    /// Tab 5: Advanced — Rendering & Timing, Diagnostics & Developer (including Report a bug).
+    fn show_advanced(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut action = None;
+        let s = &mut self.settings;
+        section(ui, Text::SectionRenderingTiming.get());
+        egui::Grid::new("advanced-rendering-timing")
+            .num_columns(2)
+            .spacing([16.0, 8.0])
+            .min_col_width(170.0)
+            .show(ui, |ui| {
+                ui.spacing_mut().slider_width = 180.0;
+
+                let renderer_help = if s.fast_renderer {
+                    Text::RendererFastHelp.get()
+                } else {
+                    Text::RendererExactHelp.get()
+                };
+                label_help(ui, Text::Renderer.get(), renderer_help);
+                let fast = &mut s.fast_renderer;
+                let r = egui::ComboBox::from_id_salt("renderer")
+                    .selected_text(renderer_name(*fast))
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for f in [true, false] {
+                            ui.selectable_value(fast, f, renderer_name(f));
+                        }
+                    });
+                with_help(ui, r.response, renderer_help);
+                ui.end_row();
+
+                label_help(ui, Text::Present.get(), Text::PresentHelp.get());
+                let present = &mut s.present;
+                let r = egui::ComboBox::from_id_salt("present")
+                    .selected_text(present.name())
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for (p, name) in Present::CHOICES {
+                            ui.selectable_value(present, p, name.get());
+                        }
+                    });
+                with_help(ui, r.response, Text::PresentHelp.get());
+                ui.end_row();
+
+                label_help(ui, Text::AddedDelay.get(), Text::AddedDelayHelp.get());
+                let r = ui.add(
+                    egui::Slider::new(&mut s.added_delay, 0..=15)
+                        .step_by(1.0)
+                        .suffix(Text::AddedDelayFrames.get()),
+                );
+                with_help(ui, r, Text::AddedDelayHelp.get());
+                ui.end_row();
+
+                label_help(ui, Text::TickTiming.get(), Text::TickTimingHelp.get());
+                let timing = &mut s.tick_timing;
+                let r = egui::ComboBox::from_id_salt("tick-timing")
+                    .selected_text(timing.name())
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for (t, name) in Timing::CHOICES {
+                            ui.selectable_value(timing, t, name.get());
+                        }
+                    });
+                with_help(ui, r.response, Text::TickTimingHelp.get());
+                ui.end_row();
+
+                label_help(ui, Text::TimingMargin.get(), Text::TimingMarginHelp.get());
+                let r = ui.add_enabled(
+                    s.tick_timing != Timing::Timer,
+                    egui::Slider::new(&mut s.jit_margin, 0.0..=MAX_MARGIN_MS)
+                        .step_by(0.05)
+                        .fixed_decimals(2)
+                        .suffix(" ms"),
+                );
+                with_help(ui, r, Text::TimingMarginHelp.get());
+                ui.end_row();
+            });
+
+        section(ui, Text::SectionDiagnosticsDeveloper.get());
+        let vanilla = s.ruleset == Ruleset::Vanilla;
+        let level_val = s.debug_level;
+        egui::Grid::new("advanced-diagnostics")
+            .num_columns(2)
+            .spacing([16.0, 8.0])
+            .min_col_width(170.0)
+            .show(ui, |ui| {
+                label_help(
+                    ui,
+                    Text::RecordSessions.get(),
+                    Text::RecordSessionsHelp.get(),
+                );
+                let r = ui.checkbox(&mut s.record_sessions, "");
+                with_help(ui, r, Text::RecordSessionsHelp.get());
+                ui.end_row();
+
+                let debug_help = if vanilla {
+                    format!(
+                        "{} {}",
+                        debug_level(level_val).2.get(),
+                        Text::DebugHelp.get()
+                    )
+                } else {
+                    Text::DebugSlippi.get().to_owned()
+                };
+                label_help(ui, Text::DebugLevel.get(), &debug_help);
+                let level = &mut s.debug_level;
+                let r = ui
+                    .add_enabled_ui(vanilla, |ui| {
+                        egui::ComboBox::from_id_salt("debug-level")
+                            .selected_text(debug_level(if vanilla { *level } else { 0 }).1.get())
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for (l, name, _) in DEBUG_LEVELS {
+                                    ui.selectable_value(level, l, name.get());
+                                }
+                            })
+                            .response
+                    })
+                    .inner;
+                with_help(ui, r, &debug_help);
+                ui.end_row();
+            });
+        if vanilla && s.debug_level != 0 {
+            ui.add_space(4.0);
+            ui.colored_label(ui.visuals().warn_fg_color, Text::DebugWarning.get());
+        } else if !vanilla {
+            ui.add_space(4.0);
+            ui.weak(Text::DebugSlippi.get());
+        }
+        ui.add_space(8.0);
+        let r = ui.button(Text::ReportButton.get());
+        if with_help(ui, r, Text::ReportHelp.get()).clicked() {
+            action = Some(Action::ReportBug);
+        }
         action
     }
 
@@ -1927,11 +2263,12 @@ impl Panel {
         egui::Grid::new("language")
             .num_columns(2)
             .spacing([16.0, 8.0])
+            .min_col_width(170.0)
             .show(ui, |ui| {
-                ui.label(Text::Language.get());
-                egui::ComboBox::from_id_salt("language")
+                label_help(ui, Text::Language.get(), Text::LanguageHelp.get());
+                let r = egui::ComboBox::from_id_salt("language")
                     .selected_text(language.name())
-                    .width(220.0)
+                    .width(260.0)
                     .show_ui(ui, |ui| {
                         // Each language's name in its own script, loaded asynchronously.
                         for s in crate::fonts::Script::ALL {
@@ -1945,8 +2282,8 @@ impl Panel {
                             ui.selectable_value(language, c, c.name());
                         }
                     });
+                with_help(ui, r.response, Text::LanguageHelp.get());
                 ui.end_row();
-                help(ui, Text::LanguageHelp.get());
             });
         if *language != was {
             crate::text::choose(*language);
@@ -1956,44 +2293,12 @@ impl Panel {
     }
 }
 
-/// Report a bug, which the panel offers whenever it shows, under its buttons.
-fn show_report(ui: &mut egui::Ui) -> Option<Action> {
-    ui.add_space(12.0);
-    let pressed = ui.button(Text::ReportButton.get()).clicked();
-    ui.add_space(4.0);
-    ui.scope(|ui| {
-        ui.set_max_width(440.0);
-        ui.weak(Text::ReportHelp.get());
-    });
-    pressed.then_some(Action::ReportBug)
-}
-
 /// A section's heading.
 fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(12.0);
+    ui.add_space(10.0);
     ui.strong(title);
     ui.separator();
 }
-
-/// A help line under a grid's row.
-fn help(ui: &mut egui::Ui, text: &str) {
-    help_in(ui, egui::RichText::new(text).weak());
-}
-
-/// A line under a grid's row in `text`'s look, wrapped within the panel's column: over the game,
-/// the picture beside the column is undimmed.
-fn help_in(ui: &mut egui::Ui, text: egui::RichText) {
-    ui.label("");
-    ui.scope(|ui| {
-        ui.set_max_width(HELP_WIDTH);
-        ui.add(egui::Label::new(text).wrap());
-    });
-    ui.end_row();
-}
-
-/// How wide a help line runs before it wraps, in egui's points: the Settings tab's second
-/// column.
-const HELP_WIDTH: f32 = 300.0;
 
 /// A file's time as the panel says it: the local date and time to the minute (UTC off
 /// Windows).
@@ -2979,5 +3284,63 @@ mod tests {
     fn dates_are_civil() {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(20_754), (2026, 10, 28));
+    }
+
+    #[test]
+    fn five_tabs_and_aliases() {
+        assert_eq!(
+            Tab::ALL.map(|(t, _)| t),
+            [
+                Tab::Display,
+                Tab::AudioGame,
+                Tab::Controllers,
+                Tab::Recordings,
+                Tab::Advanced,
+            ]
+        );
+        assert_eq!(Tab::Settings, Tab::Display);
+        assert_eq!(Tab::parse("display"), Ok(Tab::Display));
+        assert_eq!(Tab::parse("settings"), Ok(Tab::Display));
+        assert_eq!(Tab::parse("audio-game"), Ok(Tab::AudioGame));
+        assert_eq!(Tab::parse("controllers"), Ok(Tab::Controllers));
+        assert_eq!(Tab::parse("replays"), Ok(Tab::Recordings));
+        assert_eq!(Tab::parse("recordings"), Ok(Tab::Recordings));
+        assert_eq!(Tab::parse("advanced"), Ok(Tab::Advanced));
+        assert!(Tab::parse("bogus").is_err());
+        assert_eq!(Text::TabRecordings.get(), "Replays");
+        assert!(!Text::ScreenFilterRoyaleHelp.get().contains("1080"));
+    }
+
+    #[test]
+    fn quality_preset_transitions_preserve_low_spec() {
+        let mut s = Settings::default();
+        assert_eq!(s.quality_preset(), QualityPreset::Default);
+
+        s.set_quality_preset(QualityPreset::LowSpec);
+        assert_eq!(s.quality_preset(), QualityPreset::LowSpec);
+        assert!(s.low_spec.is_some());
+        assert_eq!(s.scale, 1);
+
+        s.set_quality_preset(QualityPreset::Default);
+        assert_eq!(s.quality_preset(), QualityPreset::Default);
+        assert!(s.low_spec.is_none());
+        assert_eq!(s.scale, 0);
+
+        // Custom -> LowSpec -> Custom restores the customized settings.
+        s.scale = 3;
+        s.msaa = true;
+        assert_eq!(s.quality_preset(), QualityPreset::Custom);
+        s.set_quality_preset(QualityPreset::LowSpec);
+        assert_eq!(s.quality_preset(), QualityPreset::LowSpec);
+        assert_eq!((s.scale, s.msaa), (1, false));
+        s.set_quality_preset(QualityPreset::Custom);
+        assert_eq!(s.quality_preset(), QualityPreset::Custom);
+        assert_eq!((s.scale, s.msaa), (3, true));
+
+        // Custom -> LowSpec -> Default resets LOW_SPEC settings back to defaults.
+        s.set_quality_preset(QualityPreset::LowSpec);
+        s.set_quality_preset(QualityPreset::Default);
+        assert_eq!(s.quality_preset(), QualityPreset::Default);
+        assert_eq!((s.scale, s.msaa), (0, false));
     }
 }
