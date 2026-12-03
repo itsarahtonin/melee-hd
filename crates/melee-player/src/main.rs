@@ -2684,7 +2684,7 @@ impl App {
             .grid
             .filter(|g| !g.period.is_zero())
             .map(|g| 1.0 / g.period.as_secs_f64())
-            .or_else(|| self.monitor_hz.map(f64::from));
+            .or_else(|| self.monitor_hz.map(|m| f64::from(m) / 1000.0));
         let adapter_hz = self
             .inputs
             .adapter
