@@ -223,15 +223,10 @@ fn file_name(name: &str) -> String {
     format!("{}.txt", canonical_name(name))
 }
 
-/// Reads diagnostic samples for `port`.
-fn read_diag_samples(adapter: &Adapter, port: usize, phob_on: bool) -> Vec<Sample> {
-    if phob_on {
-        adapter
-            .phob(port, |p| p.diag().samples().copied().collect())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    }
+/// Reads live diagnostic samples for `port` (processed + raw when Software PhobGCC is on,
+/// raw pass-through samples when off).
+fn read_diag_samples(adapter: &Adapter, port: usize) -> Vec<Sample> {
+    adapter.diag_samples(port)
 }
 
 impl PhobPanel {
@@ -670,7 +665,7 @@ impl PhobPanel {
 
         // Read diagnostic samples (works in Software PhobGCC now; ready for Pass-through on merge).
         let samples = match adapter {
-            Some(a) => read_diag_samples(a, port, on),
+            Some(a) => read_diag_samples(a, port),
             None => Vec::new(),
         };
 

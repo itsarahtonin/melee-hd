@@ -2345,13 +2345,10 @@ pub fn note(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
+    scale: f32,
 ) -> wgpu::SubmissionIndex {
-    let zoom = painter.ctx.zoom_factor();
-    let size = egui::vec2(w as f32, h as f32) / zoom;
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-        ..Default::default()
-    };
+    let (input, ppp) = crate::present::overlay_input(&painter.ctx, w, h, scale);
+    let size = egui::vec2(w as f32, h as f32) / ppp;
     let out = painter.ctx.run_ui(input, |ui| {
         egui::Area::new(egui::Id::new("gate-note"))
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -size.y * 0.08])
@@ -2383,8 +2380,8 @@ pub fn options_line(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
+    scale: f32,
 ) -> wgpu::SubmissionIndex {
-    let zoom = painter.ctx.zoom_factor();
     let [left, top, pw, ph] = crate::present::picture(w, h);
     let game_w = if aspect.widen {
         ph * melee_render::frame::GAME_ASPECT
@@ -2393,16 +2390,12 @@ pub fn options_line(
     };
     let x = left + (pw - game_w) / 2.0 + OPTIONS_LINE_AT[0] * game_w;
     let y = top + OPTIONS_LINE_AT[1] * ph;
-    let size = egui::vec2(w as f32, h as f32) / zoom;
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-        ..Default::default()
-    };
+    let (input, ppp) = crate::present::overlay_input(&painter.ctx, w, h, scale);
     // The text's size follows the picture's, as the menu's own text does.
-    let text = (ph / zoom * 0.026).max(9.0);
+    let text = (ph / ppp * 0.026).max(9.0);
     let out = painter.ctx.run_ui(input, |ui| {
         egui::Area::new(egui::Id::new("options-line"))
-            .fixed_pos(egui::pos2(x, y) / zoom)
+            .fixed_pos(egui::pos2(x, y) / ppp)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
                     .fill(egui::Color32::from_black_alpha(170))

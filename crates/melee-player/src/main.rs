@@ -1946,9 +1946,11 @@ impl App {
                     sub = Some(s);
                 }
                 match (note_painter, note) {
-                    (Some(p), Some(text)) => sub = Some(front::note(p, gpu, &text, view, w, h)),
+                    (Some(p), Some(text)) => {
+                        sub = Some(front::note(p, gpu, &text, view, w, h, scale));
+                    }
                     (Some(p), None) if options => {
-                        sub = Some(front::options_line(p, gpu, aspect, view, w, h));
+                        sub = Some(front::options_line(p, gpu, aspect, view, w, h, scale));
                     }
                     _ => {}
                 }
