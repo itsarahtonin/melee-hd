@@ -124,6 +124,9 @@ pub fn seal(app: &Path) -> Result<(), String> {
 
 /// Joins one executable per architecture into one universal executable, `out`.
 pub fn lipo(parts: &[PathBuf], out: &Path) -> Result<(), String> {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
     let mut args: Vec<&std::ffi::OsStr> = vec!["-create".as_ref(), "-output".as_ref()];
     args.push(out.as_os_str());
     args.extend(parts.iter().map(|p| p.as_os_str()));
@@ -262,6 +265,18 @@ mod tests {
             &["-lint".as_ref(), contents.join("Info.plist").as_os_str()],
         )
         .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lipo_creates_output_parent_dir() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-lipo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parent = dir.join("nested").join("dist");
+        let out = parent.join("melee-hd-universal");
+        assert!(!parent.exists());
+        assert!(lipo(&[], &out).is_err());
+        assert!(parent.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

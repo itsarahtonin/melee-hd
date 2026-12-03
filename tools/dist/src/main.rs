@@ -235,6 +235,14 @@ fn json_string(json: &str, key: &str) -> Option<String> {
 
 /// Copies the build to `out`, moving a copy that's still running aside.
 fn install(built: &Path, out: &Path) -> Result<PathBuf, String> {
+    install_with(built, out, |from, to| std::fs::rename(from, to))
+}
+
+fn install_with(
+    built: &Path,
+    out: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf, String> {
     let shown = |p: &Path| p.display().to_string();
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", shown(out)))?;
     // Copies earlier runs moved aside, once they've closed.
@@ -248,13 +256,17 @@ fn install(built: &Path, out: &Path) -> Result<PathBuf, String> {
     let dest = out.join(format!("melee-hd{EXE}"));
     let new = out.join(format!("melee-hd.new{EXE}"));
     std::fs::copy(built, &new).map_err(|e| format!("copying to {}: {e}", shown(&new)))?;
-    if std::fs::rename(&new, &dest).is_err() && dest.exists() {
+    if let Err(e) = rename(&new, &dest) {
+        if !dest.exists() {
+            let _ = std::fs::remove_file(&new);
+            return Err(format!("{}: {e}", shown(&dest)));
+        }
         // Running, most likely: it can't be replaced, but it can move.
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let aside = out.join(format!("melee-hd.old-{stamp}{EXE}"));
-        if let Err(e) = std::fs::rename(&dest, &aside) {
+        if let Err(e) = rename(&dest, &aside) {
             let _ = std::fs::remove_file(&new);
             return Err(format!(
                 "{} is in use and can't be replaced or moved aside ({e}): close melee-hd and run this again",
@@ -265,7 +277,10 @@ fn install(built: &Path, out: &Path) -> Result<PathBuf, String> {
             "the copy there was in use (melee-hd running?): moved aside to {}, deleted by the next run once it has closed",
             shown(&aside)
         );
-        std::fs::rename(&new, &dest).map_err(|e| format!("{}: {e}", shown(&dest)))?;
+        if let Err(e) = rename(&new, &dest) {
+            let _ = std::fs::remove_file(&new);
+            return Err(format!("{}: {e}", shown(&dest)));
+        }
     }
     Ok(dest)
 }
@@ -772,6 +787,58 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec![format!("melee-hd{EXE}")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_propagates_rename_failures_and_cleans_up_temp() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-dist-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("dist");
+        let built = dir.join("built");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(&built, "new").unwrap();
+        let dest = out.join(format!("melee-hd{EXE}"));
+        let new = out.join(format!("melee-hd.new{EXE}"));
+
+        // Initial rename fails when no destination exists: error is returned and temp file removed.
+        let err = install_with(&built, &out, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "blocked",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains(&dest.display().to_string()), "{err}");
+        assert!(err.contains("blocked"), "{err}");
+        assert!(!dest.exists());
+        assert!(!new.exists());
+
+        // Replacement retry rename fails after moving the existing copy aside: error is returned
+        // and temp file removed.
+        std::fs::write(&dest, "old").unwrap();
+        let mut calls = 0;
+        let err = install_with(&built, &out, |from, to| {
+            calls += 1;
+            match calls {
+                1 => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "in use",
+                )),
+                2 => std::fs::rename(from, to),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "retry blocked",
+                )),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(calls, 3);
+        assert!(err.contains(&dest.display().to_string()), "{err}");
+        assert!(err.contains("retry blocked"), "{err}");
+        assert!(!dest.exists());
+        assert!(!new.exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -73,6 +73,7 @@ pub fn train(
             .env("LLVM_PROFILE_FILE", raw.join("%p-%m.profraw"))
             .env("SSBM_DISC", disc)
             .env("MELEE_HD_SETTINGS", &settings)
+            .env("MELEE_HD_CACHE", &cache)
             .env("LOCALAPPDATA", &cache)
             .env("XDG_CACHE_HOME", &cache)
             .stdin(Stdio::null())
