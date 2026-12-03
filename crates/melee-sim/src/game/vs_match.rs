@@ -1668,6 +1668,7 @@ pub fn load_results_files(
     data: &mut Archives,
     start: &StartMeleeData,
     load: &mut dyn FnMut(&str) -> DiscFile,
+    after: &mut dyn FnMut(&str) -> Vec<u8>,
 ) {
     use super::ft::data::kind_tables;
     let files = &mut game.ft.data.files;
@@ -1676,7 +1677,8 @@ pub fn load_results_files(
             return id;
         }
         let file = load(name);
-        let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let a = Archive::parse_in(&file.bytes, &after(name))
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let id = data.add(a);
         files.archives.push((name.to_owned(), id));
         if !files.entries.iter().any(|e| e.0 == name) {

@@ -1008,19 +1008,21 @@ impl Session {
         if is_match {
             self.read_match_files(&start, console);
         } else {
-            {
-                let console = std::cell::RefCell::new(&mut *console);
-                super::vs_match::load_fighter_files_in(
-                    &mut self.game,
-                    &mut self.data,
-                    &start,
-                    &mut |n| console.borrow_mut().file(n),
-                    &mut |n| console.borrow_mut().file_after(n),
-                );
-            }
-            super::vs_match::load_results_files(&mut self.game, &mut self.data, &start, &mut |n| {
-                console.file(n)
-            });
+            let console = std::cell::RefCell::new(&mut *console);
+            super::vs_match::load_fighter_files_in(
+                &mut self.game,
+                &mut self.data,
+                &start,
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
+            );
+            super::vs_match::load_results_files(
+                &mut self.game,
+                &mut self.data,
+                &start,
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
+            );
         }
     }
 
@@ -1083,10 +1085,14 @@ impl Session {
                 &mut |n| console.borrow_mut().file(n),
                 &mut |n| console.borrow_mut().file_after(n),
             );
+            super::vs_match::load_results_files(
+                &mut self.game,
+                &mut self.data,
+                start,
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
+            );
         }
-        super::vs_match::load_results_files(&mut self.game, &mut self.data, start, &mut |n| {
-            console.file(n)
-        });
         let mut names: Vec<&str> = Vec::new();
         if let Some(name) = super::gr::registry::stage(GrKind::from_raw(grkind)).file(us) {
             names.push(name.trim_start_matches('/'));
@@ -3897,6 +3903,42 @@ mod tests {
             .map(|i| {
                 arch.file_byte(len + i)
                     .unwrap_or_else(|| panic!("{ef_name} missing tail byte at +{i}"))
+            })
+            .collect();
+        assert_eq!(actual_tail, expected_tail);
+    }
+
+    #[test]
+    fn load_results_files_preserves_sd_rst_disc_tail() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        assert!(s.game.ft.data.files.archive_id("SdRst.usd").is_none());
+        let expected_tail = console.file_after("SdRst.usd");
+        assert!(!expected_tail.is_empty(), "SdRst.usd has a 21-byte tail");
+        let mut start = crate::game::structs::StartMeleeData::default();
+        start.rules.stkind = Narrow::from_raw(2);
+        start.players[0].ckind = CharacterKind::Fox.into();
+        start.players[0].slot_type = PlayerKind::Human.into();
+        s.read_match_files(&start, &mut console);
+        let id = s
+            .game
+            .ft
+            .data
+            .files
+            .archive_id("SdRst.usd")
+            .expect("SdRst.usd loaded by read_match_files -> load_results_files");
+        let (_, len) = s.game.ft.data.files.entry("SdRst.usd");
+        let arch = s.data.get(id);
+        let actual_tail: Vec<u8> = (0..expected_tail.len() as u32)
+            .map(|i| {
+                arch.file_byte(len + i)
+                    .unwrap_or_else(|| panic!("SdRst.usd missing tail byte at +{i}"))
             })
             .collect();
         assert_eq!(actual_tail, expected_tail);
