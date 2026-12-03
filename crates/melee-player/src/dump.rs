@@ -253,7 +253,7 @@ fn wav_header(data: u32) -> [u8; 44] {
 /// The video's writer: `ffmpeg`'s standard input, or melee-hd's uncompressed AVI.
 pub enum Video {
     Ffmpeg {
-        child: Child,
+        child: Option<Child>,
         input: Option<BufWriter<ChildStdin>>,
         size: (u32, u32),
     },
@@ -313,7 +313,11 @@ impl Video {
             Ok(mut child) => {
                 let input = child.stdin.take().map(BufWriter::new);
                 eprintln!("dumping frames to {} through ffmpeg", path.display());
-                Ok(Video::Ffmpeg { child, input, size })
+                Ok(Video::Ffmpeg {
+                    child: Some(child),
+                    input,
+                    size,
+                })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if config.format != "avi" {
@@ -355,22 +359,36 @@ impl Video {
     }
 
     /// Ends the file: `ffmpeg` finishes it once its input closes.
-    pub fn finish(self) -> Result<(), String> {
-        match self {
-            Video::Ffmpeg {
-                mut child, input, ..
-            } => {
-                if let Some(mut i) = input {
-                    i.flush().map_err(|e| format!("ffmpeg: {e}"))?;
-                }
-                let status = child.wait().map_err(|e| format!("ffmpeg: {e}"))?;
-                if status.success() {
-                    Ok(())
-                } else {
+    pub fn finish(mut self) -> Result<(), String> {
+        match &mut self {
+            Video::Ffmpeg { child, input, .. } => {
+                // Flush and close stdin first so ffmpeg sees EOF, then always reap the child and
+                // report a non-zero exit status ahead of any broken-pipe flush error.
+                let flush_err = input.take().and_then(|mut i| i.flush().err());
+                let status = match child.take() {
+                    Some(mut c) => c.wait().map_err(|e| format!("ffmpeg: {e}"))?,
+                    None => return Ok(()),
+                };
+                if !status.success() {
                     Err(format!("ffmpeg failed ({status})"))
+                } else if let Some(e) = flush_err {
+                    Err(format!("ffmpeg: {e}"))
+                } else {
+                    Ok(())
                 }
             }
             Video::Avi(a) => a.finish().map_err(|e| e.to_string()),
+        }
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        if let Video::Ffmpeg { child, input, .. } = self {
+            drop(input.take());
+            if let Some(mut c) = child.take() {
+                let _ = c.wait();
+            }
         }
     }
 }
@@ -525,7 +543,7 @@ impl Avi {
         Ok(())
     }
 
-    pub fn finish(mut self) -> std::io::Result<()> {
+    pub fn finish(&mut self) -> std::io::Result<()> {
         self.resize()?;
         self.file.flush()
     }
@@ -800,5 +818,67 @@ mod tests {
         assert_eq!(size, 20 * 2);
         assert_eq!(&b[at..at + 6], &[200, 6, 2, 200, 7, 2]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ffmpeg_finish_reports_exit_status_ahead_of_broken_pipe_and_drop_reaps_child() {
+        use std::io::Read;
+
+        // Child exits immediately with a non-zero code; waiting for its stdout EOF ensures the
+        // pipe is already closed before `finish()` flushes buffered stdin.
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit", "7"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "exit 7"]);
+            c
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn failing child");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let input = child.stdin.take().map(BufWriter::new);
+        let mut sink = Vec::new();
+        let _ = stdout.read_to_end(&mut sink);
+        let mut video = Video::Ffmpeg {
+            child: Some(child),
+            input,
+            size: (2, 2),
+        };
+        // Buffer a small chunk inside BufWriter so `finish()` triggers a broken-pipe flush error.
+        let _ = video.frame(&[0u8; 64]);
+        let err = video.finish().expect_err("non-zero child status");
+        assert!(
+            err.starts_with("ffmpeg failed ("),
+            "expected exit status ahead of broken-pipe flush error, got: {err}"
+        );
+
+        // Dropping `Video::Ffmpeg` without calling `finish()` closes stdin first and reaps the
+        // child without hanging.
+        let mut wait_cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "findstr", "^"]);
+            c
+        } else {
+            Command::new("cat")
+        };
+        let mut wait_child = wait_cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stdin-reading child");
+        let wait_input = wait_child.stdin.take().map(BufWriter::new);
+        let dropped = Video::Ffmpeg {
+            child: Some(wait_child),
+            input: wait_input,
+            size: (2, 2),
+        };
+        drop(dropped);
     }
 }

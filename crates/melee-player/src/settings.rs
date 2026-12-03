@@ -60,8 +60,8 @@ pub fn read(name: &str) -> Option<String> {
 /// Writes a settings file, making the folder if need be; a failure is only logged.
 pub fn write(name: &str, text: &str) {
     let folder = folder();
-    if let Err(e) =
-        std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(folder.join(name), text))
+    if let Err(e) = std::fs::create_dir_all(&folder)
+        .and_then(|()| melee_save::card::write_atomic(folder.join(name), text.as_bytes()))
     {
         eprintln!("couldn't keep {name} in {}: {e}", folder.display());
     }

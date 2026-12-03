@@ -13,8 +13,8 @@
 //! hasn't played seldom waits for one.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use melee_sim::game::state::Ruleset;
 
@@ -350,6 +350,68 @@ fn merged<T: Clone + Eq + std::hash::Hash>(on_disk: Vec<T>, ours: Vec<T>) -> Vec
     list
 }
 
+/// Writes `bytes` to `path` via a unique sibling temp file and atomic rename (without
+/// `sync_all`, suitable for regenerable caches). Creates the parent directory if needed and
+/// removes the temp file on any error.
+pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => {
+            std::fs::create_dir_all(d)?;
+            d
+        }
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    let (tmp_path, file) = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(file_name);
+        name.push(format!(".{pid}.{seq}.tmp"));
+        let candidate = dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    struct TempGuard {
+        path: PathBuf,
+        active: bool,
+    }
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    // Declare guard before the write block so the handle closes before rename or cleanup.
+    let mut guard = TempGuard {
+        path: tmp_path,
+        active: true,
+    };
+    {
+        let mut file = file;
+        file.write_all(bytes)?;
+    }
+    std::fs::rename(&guard.path, path)?;
+    guard.active = false;
+    Ok(())
+}
+
 /// Keeps the tiny pipeline key lists (`pipelines.bin`, `specialized-pipelines.bin`) without
 /// synchronously serializing the 20–100 MB driver cache (`driver-pipelines.bin`), marking the
 /// driver cache dirty whenever new pipelines were compiled so [`save_driver_cache`] writes it
@@ -363,12 +425,9 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
     if let Some(s) = &summary {
         eprintln!("specialized shaders: {s}");
     }
-    let Some(d) = lists_dir() else {
+    let Some(_) = lists_dir() else {
         return summary;
     };
-    if std::fs::create_dir_all(&d).is_err() {
-        return summary;
-    }
     let on_disk = keys_path()
         .and_then(|p| std::fs::read(p).ok())
         .map_or_else(Vec::new, |b| pipeline_list(&b));
@@ -381,7 +440,7 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
             .iter()
             .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
             .collect();
-        let _ = std::fs::write(p, bytes);
+        let _ = write_cache_atomic(&p, &bytes);
     }
     let (_, mark) = melee_gpu::Renderer::specialized_key_format();
     let on_disk_spec = specialized_keys();
@@ -394,7 +453,7 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
             .chain(merged_spec.into_iter().flatten())
             .flat_map(u32::to_le_bytes)
             .collect();
-        let _ = std::fs::write(p, specialized);
+        let _ = write_cache_atomic(&p, &specialized);
     }
     summary
 }
@@ -402,17 +461,13 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
 /// Writes `driver-pipelines.bin` once at process exit if any renderer compiled new pipelines
 /// during the run (or no driver cache exists on disk yet).
 pub fn save_driver_cache(gpu: &Gpu) {
-    let Some(d) = lists_dir() else { return };
     let Some(p) = driver_path() else { return };
     let dirty = DRIVER_CACHE_DIRTY.swap(false, Ordering::AcqRel);
     if !dirty && p.exists() {
         return;
     }
-    if std::fs::create_dir_all(&d).is_err() {
-        return;
-    }
     if let Some(data) = gpu.pipeline_cache_data() {
-        let _ = std::fs::write(p, &data);
+        let _ = write_cache_atomic(&p, &data);
         drop(data);
         trim_heap();
     }
@@ -868,5 +923,46 @@ mod tests {
         if std::env::var_os("MELEE_SHIPPED_PIPELINES").is_none() {
             assert!(!use_shipped());
         }
+    }
+
+    #[test]
+    fn write_cache_atomic_replaces_cleans_up_and_handles_concurrency() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-cache-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("driver-pipelines.bin");
+
+        write_cache_atomic(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        write_cache_atomic(&path, b"second-payload").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second-payload");
+
+        // Renaming onto an existing directory fails and leaves no temp file behind.
+        let as_dir = dir.join("nested").join("occupied");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(write_cache_atomic(&as_dir, b"nope").is_err());
+
+        // Concurrent writers use distinct temp names and leave no stray temp files.
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        let payload = format!("writer-{i}-{j}");
+                        let _ = write_cache_atomic(&p, payload.as_bytes());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let leftover: Vec<_> = std::fs::read_dir(dir.join("nested"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

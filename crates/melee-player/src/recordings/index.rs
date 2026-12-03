@@ -152,16 +152,10 @@ impl Index {
         self.text()
     }
 
-    /// Writes serialized index `text` atomically into `file` (beside it, then renamed over it).
-    /// A failure is only logged: the index is a cache.
+    /// Writes serialized index `text` atomically into `file` (via a unique sibling temp file,
+    /// then renamed over it). A failure is only logged: the index is a cache.
     pub fn write_file(file: &Path, text: &str) {
-        let tmp = file.with_extension("txt.new");
-        let written = file
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, text))
-            .and_then(|()| std::fs::rename(&tmp, file));
-        if let Err(e) = written {
+        if let Err(e) = crate::pipelines::write_cache_atomic(file, text.as_bytes()) {
             eprintln!(
                 "couldn't keep the recordings' index in {}: {e}",
                 file.display()

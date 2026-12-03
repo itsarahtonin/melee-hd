@@ -73,7 +73,7 @@ impl Summary {
     /// How long it plays, `M:SS`, when the metadata says.
     pub fn length(&self) -> Option<String> {
         self.last_frame.map(|f| {
-            let s = (f - FIRST_FRAME + 1).max(0) / 60;
+            let s = f.saturating_sub(FIRST_FRAME).saturating_add(1).max(0) / 60;
             format!("{}:{:02}", s / 60, s % 60)
         })
     }
@@ -1902,5 +1902,25 @@ mod tests {
         assert!(summarize(b"", b"").is_err());
         assert!(summarize(b"{U\x03raw[$U#l\x00\x00\x00\x10\x35", b"").is_err());
         assert!(summarize(b"hello, world, this is text", b"").is_err());
+    }
+
+    #[test]
+    fn summary_length_saturates_extreme_last_frames() {
+        let with = |last_frame| Summary {
+            players: String::new(),
+            stage: String::new(),
+            last_frame,
+            names: Vec::new(),
+            refused: None,
+        };
+        assert_eq!(with(None).length(), None);
+        assert_eq!(with(Some(-123)).length().as_deref(), Some("0:00"));
+        assert_eq!(with(Some(3476)).length().as_deref(), Some("1:00"));
+        assert_eq!(with(Some(i64::MIN)).length().as_deref(), Some("0:00"));
+        let max_s = i64::MAX / 60;
+        assert_eq!(
+            with(Some(i64::MAX)).length().as_deref(),
+            Some(format!("{}:{:02}", max_s / 60, max_s % 60).as_str())
+        );
     }
 }
