@@ -279,15 +279,40 @@ pub struct LiveReplay {
 pub struct LiveSlot(Arc<Mutex<Option<LiveReplay>>>);
 
 impl LiveSlot {
-    /// Copies any newly recorded raw bytes and updated metadata from `r`.
+    /// Copies any newly recorded raw bytes and updates metadata in place from `r`, avoiding
+    /// per-sync `Metadata` / character `Vec` allocations.
     pub fn sync(&self, recording: &Recording, r: &Recorder) {
-        if r.last_frame().is_none() {
+        let Some(last_frame) = r.last_frame() else {
             return;
+        };
+        let raw = r.raw();
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_mut() {
+            Some(live) if live.raw.len() <= raw.len() => {
+                live.raw.extend_from_slice(&raw[live.raw.len()..]);
+                live.meta.last_frame = last_frame;
+                for (p, chars) in live.meta.characters.iter_mut().enumerate() {
+                    chars.clear();
+                    chars.extend_from_slice(r.characters(p));
+                }
+                live.meta.unlocks = r.unlocks().copied();
+                let note = r.playback_note();
+                if live.meta.playback_note != note {
+                    live.meta.playback_note = note;
+                }
+            }
+            _ => {
+                *guard = Some(LiveReplay {
+                    recording: recording.clone(),
+                    raw: raw.to_vec(),
+                    meta: Metadata::of(r, recording.started),
+                });
+            }
         }
-        self.sync_raw(recording, r.raw(), Metadata::of(r, recording.started));
     }
 
     /// Mirrors `raw` and `meta` into the slot, appending only new bytes when growing.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync_raw(&self, recording: &Recording, raw: &[u8], meta: Metadata) {
         let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_mut() {

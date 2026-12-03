@@ -2188,7 +2188,7 @@ impl App {
         // The session's recording is known once the power-on made it.
         self.session_rec = None;
         self.boot_started = Instant::now();
-        self.booting = Some(boot(args));
+        self.booting = Some(boot(args, None));
         self.make_next_renderer(ruleset);
     }
 
@@ -4157,14 +4157,17 @@ fn power_on_args(args: &Args, settings: Option<&front::Settings>) -> Args {
     args
 }
 
-/// Powers the console on with `args` on a thread of its own ([`App::power_on`]).
-fn boot(args: Args) -> std::thread::JoinHandle<Booted> {
+/// Powers the console on with `args` on a thread of its own ([`App::power_on`]), reusing an
+/// already-opened [`Disc`] when provided.
+fn boot(args: Args, disc: Option<Disc>) -> std::thread::JoinHandle<Booted> {
     progress::mark("power on");
     std::thread::Builder::new()
         .stack_size(GAME_STACK)
         .spawn(move || {
             let _fp = ResetFpMode;
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Session::open(&args)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Session::open_with_disc(&args, disc)
+            }));
             // A boot that stopped panicked on this thread; a disc that can't be read didn't.
             let stop = report::take_last();
             match r {
@@ -4262,8 +4265,14 @@ fn sync_window_size(current: (u32, u32), inner: (u32, u32)) -> (u32, u32) {
 }
 
 /// The player, with the NKit image the player said yes to restoring, if any ([`restore`]), which
-/// is restored in the window before Melee powers on, and the GPU if it was started already.
-fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> ExitCode {
+/// is restored in the window before Melee powers on, the GPU if it was started already, and the
+/// disc if already opened during the NKit check.
+fn run(
+    args: Args,
+    restore: Option<restore::Pending>,
+    gpu: Option<GpuStart>,
+    mut opened_disc: Option<Disc>,
+) -> ExitCode {
     if let Some(path) = &args.settings_shot {
         let gpu = present::Gpu::new();
         let mut panel = front::Panel::new(settings_of(&args), args.disc.clone());
@@ -4376,16 +4385,23 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
     // restore first powers on once it's restored).
     let early_boot = match (&front, &restore) {
         (Some(f), None) => Some((
-            boot(power_on_args(&args, Some(&f.panel.settings))),
+            boot(
+                power_on_args(&args, Some(&f.panel.settings)),
+                opened_disc.take(),
+            ),
             Instant::now(),
         )),
-        (None, None) if cli_console => Some((boot(args.clone()), Instant::now())),
+        (None, None) if cli_console => {
+            Some((boot(args.clone(), opened_disc.take()), Instant::now()))
+        }
         _ => None,
     };
     let session = if args.front || cli_console {
         None
     } else {
-        match dolphin::open(&args).unwrap_or_else(|| Session::open(&args)) {
+        match dolphin::open(&args)
+            .unwrap_or_else(|| Session::open_with_disc(&args, opened_disc.take()))
+        {
             Ok(s) => {
                 progress::mark("the match loaded");
                 Some(s)
@@ -4396,6 +4412,13 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
             }
         }
     };
+    // Discover gamepads and open the GameCube adapter concurrently with event loop setup and GPU
+    // initialization (`Inputs: Send`, as `App::tick_beside` already moves it across threads).
+    let use_adapter = args.adapter;
+    let inputs_start = std::thread::Builder::new()
+        .name("melee-hd inputs start".into())
+        .spawn(move || Inputs::new(use_adapter))
+        .expect("the inputs' start thread");
     present::set_size(args.size);
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut event_loop = {
@@ -4422,9 +4445,12 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         Some(g) => {
             let started = early::wait_for_gpu(&mut event_loop, g, args.fullscreen);
             if started.closed {
-                // Closed before the GPU was up: the power-on ends before the player quits.
+                // Closed before the GPU was up: the power-on and inputs end before quitting.
                 if let Some((b, _)) = early_boot {
                     let _ = b.join();
+                }
+                if let Ok(mut inputs) = inputs_start.join() {
+                    inputs.close();
                 }
                 return ExitCode::SUCCESS;
             }
@@ -4475,6 +4501,9 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         args.filters.supersampling,
     );
     let hide_cursor = front.as_ref().is_none_or(|f| f.panel.settings.hide_cursor);
+    let inputs = inputs_start
+        .join()
+        .unwrap_or_else(|p| std::panic::resume_unwind(p));
     let mut app = App {
         session,
         early_window,
@@ -4496,7 +4525,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
         gpu,
         renderer: None,
         shown: None,
-        inputs: Lent::new(Inputs::new(args.adapter)),
+        inputs: Lent::new(inputs),
         pad_nav: pad_nav::PadNav::default(),
         motors: [false; 4],
         jit: jit::Scheduler::new(
@@ -4836,7 +4865,6 @@ fn main() -> ExitCode {
         settings::folder().display(),
         pipelines::dir().map_or("none".into(), |d| d.display().to_string())
     );
-    text::choose(front::Settings::kept_language());
     let mut args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -4929,29 +4957,40 @@ fn main() -> ExitCode {
     }
     let hidden = args.comm.is_some() && args.hidden;
     let gpu = (args.bench.is_none() && args.settings_shot.is_none() && !hidden).then(start_gpu);
+    // Load the kept language (and any CJK system font it needs) after spawning `start_gpu()` so
+    // font disk I/O / `fc-list` overlaps with GPU init and never runs for headless CLI subcommands.
+    if args.bench.is_none() && !hidden {
+        text::choose(front::Settings::kept_language());
+    }
     // The disc picker on the main thread, where macOS wants its dialogs. An NKit image the player
     // said yes to restoring is restored in the window, which shows how far it has come.
     let mut restore = None;
+    let mut opened_disc = None;
     if args.disc.is_empty() && args.settings_shot.is_none() {
         match settings::disc() {
             Some((disc, r)) => (args.disc, restore) = (disc, r),
             None => return ExitCode::SUCCESS,
         }
     } else if args.settings_shot.is_none() {
-        // An NKit image named by --disc or SSBM_DISC, restored first as a picked one is.
+        // An NKit image named by --disc or SSBM_DISC, restored first as a picked one is; reuse
+        // the opened `Disc` for non-NKit images so the header and FST are parsed once.
         let path = std::path::Path::new(&args.disc);
-        if matches!(Disc::open(path), Err(melee_data::disc::DiscError::NKit)) {
-            let file = path
-                .file_name()
-                .map_or_else(|| args.disc.clone(), |n| n.to_string_lossy().into_owned());
-            match restore::prepare(path, &file) {
-                Ok(r) => restore = r,
-                Err(None) => return ExitCode::SUCCESS,
-                Err(Some(why)) => {
-                    console::fatal(&format!("melee-hd can't play {}: {why}", args.disc));
-                    return ExitCode::FAILURE;
+        match Disc::open(path) {
+            Ok(disc) => opened_disc = Some(disc),
+            Err(melee_data::disc::DiscError::NKit) => {
+                let file = path
+                    .file_name()
+                    .map_or_else(|| args.disc.clone(), |n| n.to_string_lossy().into_owned());
+                match restore::prepare(path, &file) {
+                    Ok(r) => restore = r,
+                    Err(None) => return ExitCode::SUCCESS,
+                    Err(Some(why)) => {
+                        console::fatal(&format!("melee-hd can't play {}: {why}", args.disc));
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
+            Err(_) => {}
         }
     }
     progress::mark("the disc chosen");
@@ -4967,13 +5006,13 @@ fn main() -> ExitCode {
     }
     // macOS runs winit's event loop on the process's first thread only, and its dialogs there.
     #[cfg(target_os = "macos")]
-    let done = run_on_first_thread(args, restore, gpu);
+    let done = run_on_first_thread(args, restore, gpu, opened_disc);
     // Elsewhere the game gets its stack by running everything on a thread that is itself the
     // event loop's only user.
     #[cfg(not(target_os = "macos"))]
     let done = std::thread::Builder::new()
         .stack_size(GAME_STACK)
-        .spawn(move || run(args, restore, gpu))
+        .spawn(move || run(args, restore, gpu, opened_disc))
         .expect("the player's thread")
         .join();
     done.unwrap_or_else(|p| {
@@ -4991,6 +5030,7 @@ fn run_on_first_thread(
     args: Args,
     restore: Option<restore::Pending>,
     gpu: Option<GpuStart>,
+    opened_disc: Option<Disc>,
 ) -> std::thread::Result<ExitCode> {
     // SAFETY: both only read the calling thread's attributes.
     let stack = unsafe { libc::pthread_get_stacksize_np(libc::pthread_self()) };
@@ -5001,7 +5041,9 @@ fn run_on_first_thread(
             GAME_STACK >> 20
         );
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args, restore, gpu)))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(args, restore, gpu, opened_disc)
+    }))
 }
 
 #[cfg(test)]

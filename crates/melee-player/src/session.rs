@@ -86,6 +86,9 @@ pub(crate) struct Platform {
     /// Mirror of the in-progress Slippi replay so the GPU hang watchdog can save it if the main
     /// thread wedges inside a driver call.
     pub(crate) live_replay: recording::LiveSlot,
+    /// Tick counter throttling [`LiveSlot::sync`] to every [`LIVE_SYNC_INTERVAL`] ticks while
+    /// still flushing the very first recorded frame immediately.
+    live_sync_ticks: u32,
     /// Offloads match-end `.slp`/`.slpz` compression and write off the simulation tick thread.
     pub(crate) replay_saver: recording::BackgroundSaver,
     pub(crate) gates: gates::Gates,
@@ -93,7 +96,16 @@ pub(crate) struct Platform {
     pub(crate) hooks: hooks::Hooks,
 }
 
+/// How many simulation ticks elapse between live watchdog replay mirror syncs (~0.25 s at 60 Hz).
+const LIVE_SYNC_INTERVAL: u32 = 15;
+
 impl Platform {
+    /// Clears the mirrored live replay and resets its throttle so the next match flushes frame 0.
+    fn clear_live_replay(&mut self) {
+        self.live_replay.clear();
+        self.live_sync_ticks = 0;
+    }
+
     /// The reads `live` handed the game, recorded, and the feed moved on.
     fn after(&mut self, next: usize) {
         if let Some((_, n)) = &mut self.feed {
@@ -112,7 +124,7 @@ impl Platform {
     fn reset_waiting_recorder(&mut self, s: &mut melee_sim::game::session::Session) {
         use melee_sim::game::record::{Recorder, Setup};
         self.slp = None;
-        self.live_replay.clear();
+        self.clear_live_replay();
         s.game.recorder = (self.replays.is_some() && saves_replays(s.setup.ruleset))
             .then(|| Box::new(Recorder::new(Setup::slippi())));
     }
@@ -134,14 +146,14 @@ impl Platform {
                 self.save_replay(r);
             } else {
                 self.slp = None;
-                self.live_replay.clear();
+                self.clear_live_replay();
             }
             return;
         };
         match &g.recorder {
             None => {
                 self.slp = None;
-                self.live_replay.clear();
+                self.clear_live_replay();
                 g.recorder = Some(Box::new(Recorder::new(Setup::slippi())));
             }
             Some(r) => {
@@ -174,13 +186,17 @@ impl Platform {
                         recording::Recording::new(dir.as_deref(), self.compress_replays),
                         !attract && !single_player && !unrebuilt,
                     ));
+                    self.live_sync_ticks = 0;
                 }
                 if r.ended() {
                     let r = g.recorder.take().expect("the recorder");
                     self.save_replay(r);
                     g.recorder = Some(Box::new(Recorder::new(Setup::slippi())));
                 } else if let Some((to, true)) = &self.slp {
-                    self.live_replay.sync(to, r);
+                    if self.live_sync_ticks == 0 {
+                        self.live_replay.sync(to, r);
+                    }
+                    self.live_sync_ticks = (self.live_sync_ticks + 1) % LIVE_SYNC_INTERVAL;
                 }
             }
         }
@@ -188,7 +204,7 @@ impl Platform {
 
     /// Saves the match's replay asynchronously, if one started and is kept.
     fn save_replay(&mut self, r: Box<melee_sim::game::record::Recorder>) {
-        self.live_replay.clear();
+        self.clear_live_replay();
         if let Some(note) = r.playback_note() {
             eprintln!("the match's replay {note}");
         }
@@ -233,7 +249,7 @@ impl Platform {
                 self.reset_waiting_recorder(s);
             } else if self.slp.is_some() {
                 self.slp = None;
-                self.live_replay.clear();
+                self.clear_live_replay();
             }
         }
         was_live
@@ -245,7 +261,7 @@ impl Platform {
         let is_live = s.in_live_match();
         if was_live != is_live {
             self.slp = None;
-            self.live_replay.clear();
+            self.clear_live_replay();
             if !is_live && s.game.recorder.as_deref().is_some_and(Self::recorder_dirty) {
                 self.reset_waiting_recorder(s);
             }
@@ -362,17 +378,36 @@ impl Session {
     /// The console from power-on, on `args`' disc: the card from the saves folder (none with
     /// `saves` none: a blank card's), the session recorded into `rec` when given, the reads
     /// played from `feed` when given.
+    #[cfg(test)]
     pub(crate) fn power_on(
         args: &Args,
         saves: Option<&std::path::Path>,
         feed: Option<melee_sim::game::inputs::Recording>,
         rec: Option<&std::path::Path>,
     ) -> Result<Session, String> {
+        Session::power_on_with_disc(args, saves, feed, rec, None)
+    }
+
+    /// [`Session::power_on`], reusing an already-opened [`Disc`] when provided to avoid parsing
+    /// the disc header and FST twice on launch.
+    pub(crate) fn power_on_with_disc(
+        args: &Args,
+        saves: Option<&std::path::Path>,
+        feed: Option<melee_sim::game::inputs::Recording>,
+        rec: Option<&std::path::Path>,
+        disc: Option<Disc>,
+    ) -> Result<Session, String> {
         melee_data::archive::share_data();
-        let step = Instant::now();
-        let disc = Disc::open(restore::playable(&args.disc))
-            .map_err(|e| format!("{}: {}", args.disc, settings::why(&e)))?;
-        progress::took("power-on: the disc opened", step);
+        let disc = match disc {
+            Some(d) => d,
+            None => {
+                let step = Instant::now();
+                let d = Disc::open(restore::playable(&args.disc))
+                    .map_err(|e| format!("{}: {}", args.disc, settings::why(&e)))?;
+                progress::took("power-on: the disc opened", step);
+                d
+            }
+        };
         let (setup, kept, feed) = match feed {
             Some(r) => {
                 let card = match &r.card {
@@ -468,6 +503,7 @@ impl Session {
             compress_replays: args.compress_replays,
             slp: None,
             live_replay,
+            live_sync_ticks: 0,
             replay_saver,
             gates: gates::Gates::default(),
             hooks: hooks::Hooks::default(),
@@ -511,8 +547,13 @@ impl Session {
     /// What the command line asks for: the console from power-on, a replay's match or the
     /// command line's.
     pub(crate) fn open(a: &Args) -> Result<Session, String> {
+        Session::open_with_disc(a, None)
+    }
+
+    /// [`Session::open`], reusing an already-opened [`Disc`] when provided.
+    pub(crate) fn open_with_disc(a: &Args, disc: Option<Disc>) -> Result<Session, String> {
         if !(a.power_on || a.inputs.is_some()) {
-            return Session::start(a);
+            return Session::start_with_disc_arg(a, disc);
         }
         let feed = match &a.inputs {
             Some(p) => Some(melee_sim::game::inputs::Recording::read(
@@ -533,12 +574,16 @@ impl Session {
             .saves
             .as_ref()
             .map_or_else(saves::dir, std::path::PathBuf::from);
-        let mut s = Session::power_on(a, Some(&saves), feed, rec.as_deref())?;
+        let mut s = Session::power_on_with_disc(a, Some(&saves), feed, rec.as_deref(), disc)?;
         s.set_aspect(a.aspect);
         Ok(s)
     }
 
     pub(crate) fn start(a: &Args) -> Result<Session, String> {
+        Session::start_with_disc_arg(a, None)
+    }
+
+    fn start_with_disc_arg(a: &Args, disc: Option<Disc>) -> Result<Session, String> {
         melee_data::archive::share_data();
         let replay = match &a.replay {
             Some(path) => {
@@ -550,7 +595,7 @@ impl Session {
             }
             None => None,
         };
-        Session::start_with(a, replay)
+        Session::start_with_disc(a, replay, disc)
     }
 
     /// [`Session::start`] with the replay read already (and its file's name, for errors).
@@ -558,8 +603,19 @@ impl Session {
         a: &Args,
         replay: Option<(Replay, String)>,
     ) -> Result<Session, String> {
-        let disc = Disc::open(restore::playable(&a.disc))
-            .map_err(|e| format!("{}: {}", a.disc, settings::why(&e)))?;
+        Session::start_with_disc(a, replay, None)
+    }
+
+    fn start_with_disc(
+        a: &Args,
+        replay: Option<(Replay, String)>,
+        disc: Option<Disc>,
+    ) -> Result<Session, String> {
+        let disc = match disc {
+            Some(d) => d,
+            None => Disc::open(restore::playable(&a.disc))
+                .map_err(|e| format!("{}: {}", a.disc, settings::why(&e)))?,
+        };
         let (settings, replay) = match replay {
             Some((replay, path)) => {
                 melee_sim::gekko_fp::set_fp_mode(replay_fp(&replay));

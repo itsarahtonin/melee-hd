@@ -9,9 +9,10 @@
 //! ([`crate::text::choose`], which shows English instead when there's none); the Language
 //! setting's list wants them all, to draw each language's name.
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// A script egui's default fonts don't draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +151,25 @@ struct Font {
     index: u32,
 }
 
+/// Reads a font file once per canonical path and shares the leaked slice across scripts/faces
+/// (e.g., Linux `NotoSansCJK-Regular.ttc` shared by Japanese, Korean, and Simplified Chinese).
+fn read_font_cached(path: &Path) -> Option<&'static [u8]> {
+    static FILES: OnceLock<Mutex<HashMap<PathBuf, &'static [u8]>>> = OnceLock::new();
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cache = FILES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&bytes) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Some(bytes);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = map.get(&key) {
+        return Some(existing);
+    }
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    map.insert(key, leaked);
+    Some(leaked)
+}
+
 /// Each script's font, looked for once: none when the system has none.
 fn font(s: Script) -> Option<&'static Font> {
     static FONTS: [OnceLock<Option<Font>>; 3] = [const { OnceLock::new() }; 3];
@@ -159,7 +179,7 @@ fn font(s: Script) -> Option<&'static Font> {
             let mut tried = s.candidates();
             let try_read = |list: &[(PathBuf, u32)]| -> Option<Font> {
                 for (path, index) in list {
-                    if let Ok(bytes) = std::fs::read(path) {
+                    if let Some(bytes) = read_font_cached(path) {
                         eprintln!(
                             "fonts: {} from {} ({} MB) in {:.0} ms",
                             s.name(),
@@ -168,7 +188,7 @@ fn font(s: Script) -> Option<&'static Font> {
                             since.elapsed().as_secs_f64() * 1000.0
                         );
                         return Some(Font {
-                            bytes: Box::leak(bytes.into_boxed_slice()),
+                            bytes,
                             index: *index,
                         });
                     }
@@ -423,5 +443,22 @@ mod tests {
         let again = seen;
         sync(&ctx, &mut seen);
         assert_eq!(seen, again, "nothing new: unchanged");
+    }
+
+    #[test]
+    fn font_files_are_deduplicated_by_canonical_path() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-font-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shared.ttc");
+        std::fs::write(&file, b"ttcf-fake-font-bytes").unwrap();
+        let alt = dir.join(".").join("shared.ttc");
+
+        let a = read_font_cached(&file).expect("first read");
+        let b = read_font_cached(&alt).expect("cached read");
+        assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()));
+        assert_eq!(a, b"ttcf-fake-font-bytes");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

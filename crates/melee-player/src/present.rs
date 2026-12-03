@@ -827,6 +827,10 @@ struct BlitBindCache {
 }
 
 impl BlitBindCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     fn get_or_insert(
         &mut self,
         device: &wgpu::Device,
@@ -1045,6 +1049,10 @@ impl Blit {
         if let Some(frame) = frame
             && !filters.is_off()
         {
+            self.bind_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             let mut post = self.post.lock().unwrap_or_else(|e| e.into_inner());
             let post = post.get_or_insert_with(|| {
                 let cache = gpu.pipeline_cache();
@@ -2398,6 +2406,19 @@ mod tests {
         {
             let c = blit.bind_cache.lock().unwrap();
             assert_eq!((c.misses, c.hits, c.entries.len()), (6, 3, 1));
+        }
+        // Entering the filtered post path clears `bind_cache` so old XFB textures aren't pinned.
+        let filtered = melee_gpu::post::Filters {
+            sharpening: Some(50),
+            ..melee_gpu::post::Filters::OFF
+        };
+        blit.draw_filtered(&gpu, Some(&resized), &target_view, 64, 48, filtered);
+        {
+            let c = blit.bind_cache.lock().unwrap();
+            assert!(
+                c.entries.is_empty(),
+                "filtered post path must clear bind_cache"
+            );
         }
     }
 
