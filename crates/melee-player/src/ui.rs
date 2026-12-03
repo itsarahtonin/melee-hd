@@ -832,9 +832,13 @@ mod tests {
             let mut h = Harness::new(tab);
             h.press(&[Nav::Down]);
             if tab == Tab::Controllers {
-                // The adapter port's PhobGCC section shows its settings once it's on: turned
-                // on from the controller, then the walk starts again from the first widget.
-                h.down_to(accesskit::Role::CheckBox, "Process this port with PhobGCC");
+                // The adapter port's PhobGCC workspace shows its settings once Software PhobGCC is
+                // active: turned on from the controller, then the walk starts again from the first
+                // widget.
+                h.down_to(
+                    accesskit::Role::Button,
+                    crate::text::Text::PhobModeSoftware.get(),
+                );
                 h.press(&[Nav::Activate]);
                 assert!(
                     h.nodes
@@ -842,7 +846,7 @@ mod tests {
                         .any(|n| n.role() == accesskit::Role::Slider),
                     "the PhobGCC section's settings show"
                 );
-                let on = h.focused().expect("the checkbox focused");
+                let on = h.focused().expect("the mode button focused");
                 h.ctx.memory_mut(|m| m.surrender_focus(on));
                 h.frame();
                 h.press(&[Nav::Down]);

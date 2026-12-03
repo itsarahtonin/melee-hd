@@ -477,23 +477,31 @@ texts! {
     BoxLightShield = "Light shield";
     BoxMidShield = "Mid shield";
 
-    // The PhobGCC sections (milestone 7's task 2).
-    PhobSection = "PhobGCC";
-    PhobOn = "Process this port with PhobGCC";
+    // The PhobGCC workspace (milestone 7's task 2).
+    PhobModePassthrough = "Pass-through (Raw)";
+    PhobModePassthroughHelp = "Passes controller inputs straight through untouched. Use for hardware PhobGCCs, box controllers, or raw stock sticks; diagnostics remain live on the right.";
+    PhobModeSoftware = "Software PhobGCC";
     PhobOnHelp = "PhobGCC's calibration, snapback filter and trigger modes for a stock controller, done in melee-hd. Off for a box or a controller that has its own.";
     PhobProfile = "Profile";
-    PhobNewProfile = "New profile";
+    PhobNewProfile = "New";
     /// A new profile's name: the first N free.
     PhobProfileName = "Controller {n}";
     PhobRename = "Rename";
+    PhobDelete = "Delete";
+    PhobDeleteConfirm = "Delete profile \"{name}\"?";
+    PhobNameEmpty = "Profile name cannot be empty.";
+    PhobNameReserved = "\"ports\" is reserved and cannot be used as a profile name.";
+    PhobNameExists = "Another profile already uses that file name.";
     PhobOk = "OK";
     PhobNotPlugged = "No controller in this port.";
     PhobNoAdapter = "No GameCube adapter is connected.";
-    PhobCalibrateA = "Calibrate\u{2026} (control stick)";
-    PhobCalibrateC = "Calibrate\u{2026} (C-stick)";
+    PhobCalibrateA = "Calibrate Control Stick";
+    PhobCalibrateC = "Calibrate C-Stick";
+    PhobCalibrated = "Calibrated";
+    PhobUncalibratedBadge = "Uncalibrated";
     PhobUncalibrated = "Not calibrated: the stick sends the controller's own values.";
     PhobUndo = "Undo";
-    PhobSkip = "Skip";
+    PhobSkip = "Skip to notches";
     PhobSkipHelp = "Skip measuring and adjust the notches of the last calibration.";
     PhobCancel = "Cancel";
     /// Calibration's prompts: the centre, a notch measured (one there may be none at), a notch
@@ -523,20 +531,34 @@ texts! {
     NotchDownDownRight = "down, toward down-right";
     NotchDownRight = "down-right";
     NotchRightDownRight = "right, toward down-right";
-    PhobSettings = "Settings";
-    PhobSnapback = "Snapback filter";
-    PhobSmoothing = "Smoothing";
-    PhobWaveshaping = "Waveshaping";
-    PhobCSmoothing = "C-stick smoothing";
-    PhobCWaveshaping = "C-stick waveshaping";
-    PhobCardinal = "Cardinal snapping";
-    PhobScaler = "Analog scaler";
-    PhobTriggerOffset = "Trigger offset";
+    PhobSectionFilters = "Snapback & Filters";
+    PhobSectionGeometry = "Stick Geometry";
+    PhobSectionTriggers = "Triggers";
+    PhobSnapbackX = "Snapback X";
+    PhobSnapbackY = "Snapback Y";
+    PhobSmoothingX = "Smoothing X";
+    PhobSmoothingY = "Smoothing Y";
+    PhobWaveshapingX = "Waveshaping X";
+    PhobWaveshapingY = "Waveshaping Y";
+    PhobCSmoothingX = "C-stick smoothing X";
+    PhobCSmoothingY = "C-stick smoothing Y";
+    PhobCWaveshapingX = "C-stick waveshaping X";
+    PhobCWaveshapingY = "C-stick waveshaping Y";
+    PhobControlCardinal = "Control cardinal snapping";
+    PhobCCardinal = "C-stick cardinal snapping";
+    PhobControlScaler = "Control analog scaler";
+    PhobCScaler = "C-stick analog scaler";
     PhobLTriggerMode = "L trigger mode";
     PhobRTriggerMode = "R trigger mode";
-    /// The settings grid's column heads.
-    PhobX = "x";
-    PhobY = "y";
+    PhobLTriggerOffset = "L trigger offset";
+    PhobRTriggerOffset = "R trigger offset";
+    PhobSnapbackHelp = "Suppresses opposite-direction stick bounce when releasing from the rim. Positive uses PhobGCC's snapback filter; negative uses a low-pass filter; 0 is off.";
+    PhobSmoothingHelp = "Smooths stick motion to reduce jitter or snapback at a slight responsiveness cost (0 is off).";
+    PhobWaveshapingHelp = "Adjusts stick velocity curve for faster dashes or crisper tilts; negative values also react to acceleration (0 is off).";
+    PhobCardinalHelp = "Width of the cardinal snapping zone around pure up, down, left, and right (-2 to 6; 6 is default).";
+    PhobScalerHelp = "Scales stick analog output magnitude in percent (90% to 110%; 100% is neutral).";
+    PhobTriggerModeHelp = "Selects how the analog slider and digital click map to Melee's shield and air dodge inputs.";
+    PhobTriggerOffsetHelp = "Analog threshold or scaled value for trigger modes 4\u{2013}9 (disabled for modes 1\u{2013}3).";
     PhobControlStick = "Control stick";
     PhobCStick = "C-stick";
     PhobL = "L";
@@ -552,10 +574,27 @@ texts! {
     PhobTriggerMode7 = "Analog scaled by the offset";
     PhobTriggerMode8 = "Analog up to the offset, no digital";
     PhobTriggerMode9 = "Analog up to the offset at 2.5x, digital at full";
-    PhobStickMap = "Stick map";
+    PhobStickView = "Stick";
     PhobSnapbackView = "Snapback";
     PhobTriggersView = "Triggers";
-    PhobSnapbackGraph = "x, last second";
+    PhobMeleeZones = "Melee zones";
+    PhobMeleeZonesHelp = "Overlays Melee's deadzone (\u{00b1}23), walk and dash bands, shield-drop region, and angle guides.";
+    PhobCaptureMode = "Capture (200 ms)";
+    PhobLiveMode = "Live (1 s)";
+    PhobFreeze = "Freeze";
+    PhobAxisStickX = "Stick X";
+    PhobAxisStickY = "Stick Y";
+    PhobAxisCStickX = "C-Stick X";
+    PhobAxisCStickY = "C-Stick Y";
+    PhobSnapbackPrompt = "Flick the stick to the rim and release to capture snapback.";
+    PhobOvershoot = "Overshoot: out {out} (raw {raw})";
+    PhobOvershootClean = "Clean";
+    PhobOvershootCrosses = "Crosses deadzone (>23)";
+    PhobClick = "Click";
+    PhobLightshield = "43 lightshield threshold";
+    PhobWaitingSamples = "Waiting for live controller samples\u{2026}";
+    PhobOfflineTitle = "PhobGCC Profiles";
+    PhobOfflineEmpty = "No saved profiles yet. Create one to tune PhobGCC settings offline.";
 
     // The Quick match tab.
     /// The note under Start while it waits.
