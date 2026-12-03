@@ -640,8 +640,9 @@ impl Match {
         game.audio.dsp = settings.dsp;
         if game.audio.clock.is_some() && !ran_boot {
             // The sound banks the match's bank choice may load, for the device command queue
-            // to read (boot_with already loaded SSM_NAMES when `ran_boot`).
-            for name in crate::lb::audio::SSM_NAMES {
+            // to read (boot_with already loaded them when `ran_boot`).
+            for slot in super::boot::match_ssm_slots(&settings.start) {
+                let name = crate::lb::audio::SSM_NAMES[slot];
                 let path = format!("audio/us/{name}");
                 if let (Some(r), Some(lookup)) = (reuse, entrynum.as_deref_mut())
                     && let Some(e) = lookup(&path)
@@ -736,31 +737,36 @@ impl Match {
             ));
         }
         load_fighter_files_with(&mut game, &mut data, &settings.start, load, reuse_ref);
-        // The effect files `efAsync_LoadSync` takes as the match and its fighters ask for
-        // them: disc data, each read before it's needed. The common and menu effects
-        // (`EfCoData.dat`, `EfMnData.dat`) are among them: the scene preloads those, and the
-        // match's setup registers them (`efAsync_LoadSync(0)` and `(0x1F)`).
-        for (i, f) in super::ef::FILES.iter().enumerate() {
-            if let Some((name, _)) = f {
+        // The common and menu effect files (`EfCoData.dat`, `EfMnData.dat`): the scene preloads
+        // those and the match's setup registers them (`efAsync_LoadSync(0)` and `(0x1F)`); each
+        // participating fighter's and Kirby copy's effect file was loaded above.
+        for i in [0usize, 0x1F] {
+            if let Some((name, _)) = super::ef::FILES[i]
+                && game.ef.files[i].is_none()
+            {
                 if let Some(r) = reuse_ref
                     && let Some((entrynum, len, id)) = r.archive(name)
                 {
                     game.ef.files[i] = Some(data.share(r.data, id));
-                    game.ft
-                        .data
-                        .files
-                        .entries
-                        .push(((*name).to_owned(), entrynum, len));
+                    if !game.ft.data.files.entries.iter().any(|e| e.0 == name) {
+                        game.ft
+                            .data
+                            .files
+                            .entries
+                            .push((name.to_owned(), entrynum, len));
+                    }
                     continue;
                 }
                 let file = load(name);
                 let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
                 game.ef.files[i] = Some(data.add(a));
-                game.ft.data.files.entries.push((
-                    (*name).to_owned(),
-                    file.entrynum,
-                    file.bytes.len() as u32,
-                ));
+                if !game.ft.data.files.entries.iter().any(|e| e.0 == name) {
+                    game.ft.data.files.entries.push((
+                        name.to_owned(),
+                        file.entrynum,
+                        file.bytes.len() as u32,
+                    ));
+                }
             }
         }
         if settings.heap.is_some_and(|l| l.from_menus) {
@@ -803,7 +809,9 @@ impl Match {
             );
         }
         for (f, id) in super::ef::FILES.iter().zip(&game.ef.files) {
-            if let (Some((name, _)), Some(id)) = (f, id) {
+            if let (Some((name, _)), Some(id)) = (f, id)
+                && !names.iter().any(|(n, _)| n == *name)
+            {
                 names.push(((*name).to_owned(), *id));
             }
         }
@@ -1176,28 +1184,35 @@ fn load_fighter_files_with(
     reuse: Option<&Reuse<'_>>,
 ) {
     use super::ft::data::{LoadedFiles, kind_tables};
-    let mut add = |files: &mut LoadedFiles, data: &mut Archives, name: &str| {
-        if !files.archives.iter().any(|(n, _)| n == name) {
-            if let Some(r) = reuse
-                && let Some((entrynum, len, id)) = r.archive(name)
-            {
-                files
-                    .archives
-                    .push((name.to_owned(), data.share(r.data, id)));
+    let mut add = |files: &mut LoadedFiles, data: &mut Archives, name: &str| -> ArchiveId {
+        if let Some(id) = files.archive_id(name) {
+            return id;
+        }
+        if let Some(r) = reuse
+            && let Some((entrynum, len, id)) = r.archive(name)
+        {
+            let shared = data.share(r.data, id);
+            files.archives.push((name.to_owned(), shared));
+            if !files.entries.iter().any(|e| e.0 == name) {
                 files.entries.push((name.to_owned(), entrynum, len));
-                return;
             }
-            let file = load(name);
-            let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            files.archives.push((name.to_owned(), data.add(a)));
+            return shared;
+        }
+        let file = load(name);
+        let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let id = data.add(a);
+        files.archives.push((name.to_owned(), id));
+        if !files.entries.iter().any(|e| e.0 == name) {
             files
                 .entries
                 .push((name.to_owned(), file.entrynum, file.bytes.len() as u32));
         }
+        id
     };
     let files = &mut game.ft.data.files;
     add(files, data, "PlCo.dat");
     let mut anims: Vec<&'static str> = Vec::new();
+    let mut effects: Vec<usize> = Vec::new();
     for p in &start.players {
         if p.slot_type == PlayerKind::None {
             continue;
@@ -1224,6 +1239,12 @@ fn load_fighter_files_with(
                 data,
                 &t.costumes[c].disc_file().expect("a costume without a file"),
             );
+            if t.effect_file != 0xFF {
+                let ef = usize::from(t.effect_file);
+                if !effects.contains(&ef) {
+                    effects.push(ef);
+                }
+            }
             let name = t.anim_file.expect("a fighter kind without animations");
             if !anims.contains(&name) {
                 anims.push(name);
@@ -1242,7 +1263,7 @@ fn load_fighter_files_with(
         .map(|p| usize::from(p.color))
         .collect();
     if !kirby_costumes.is_empty() {
-        use super::ft::kirby::init::{COPY_FILES, copy_costume_files};
+        use super::ft::kirby::init::{COPY_EFFECTS, COPY_FILES, copy_costume_files};
         for p in &start.players {
             if p.slot_type == PlayerKind::None {
                 continue;
@@ -1260,9 +1281,22 @@ fn load_fighter_files_with(
                         add(files, data, &file);
                     }
                 }
+                let ef = usize::from(COPY_EFFECTS[kind as usize]);
+                if ef != 0 && !effects.contains(&ef) {
+                    effects.push(ef);
+                }
             }
         }
     }
+    for ef in effects {
+        if let Some(Some((name, _))) = super::ef::FILES.get(ef)
+            && game.ef.files[ef].is_none()
+        {
+            let id = add(&mut game.ft.data.files, data, name);
+            game.ef.files[ef] = Some(id);
+        }
+    }
+    let files = &mut game.ft.data.files;
     let mut aram = ARAM_ANIM_BASE;
     for name in anims {
         aram += read_anim_file(files, data, name, aram, load, reuse);
@@ -1400,6 +1434,12 @@ pub fn load_joiner_files(
                     names.push(name);
                 }
             }
+            if let Some(Some((ef, _))) = super::ef::FILES.get(usize::from(t.effect_file)) {
+                let entry = (std::borrow::Cow::Borrowed(*ef), false);
+                if !names.contains(&entry) {
+                    names.push(entry);
+                }
+            }
         }
     }
     give_files(game, data, read, names, load);
@@ -1434,6 +1474,9 @@ pub fn load_kind_files(
             std::borrow::Cow::Borrowed(t.anim_file.expect("a fighter kind without animations")),
             true,
         ));
+        if let Some(Some((ef, _))) = super::ef::FILES.get(usize::from(t.effect_file)) {
+            names.push((std::borrow::Cow::Borrowed(*ef), false));
+        }
     }
     give_files(game, data, read, names, load);
 }
@@ -1449,7 +1492,7 @@ pub fn load_kirby_copy_files(
     playing: &[(i32, i32)],
     load: &mut dyn FnMut(&str) -> DiscFile,
 ) {
-    use super::ft::kirby::init::{COPY_FILES, copy_costume_files};
+    use super::ft::kirby::init::{COPY_EFFECTS, COPY_FILES, copy_costume_files};
     use super::gm::adventure::{hat_fighters, kirby_hat_characters};
     let mut kinds: Vec<(i32, usize)> = Vec::new();
     for ckind in kirby_hat_characters(game) {
@@ -1475,6 +1518,10 @@ pub fn load_kirby_copy_files(
         if let Some((file, _, _)) = copy_costume_files(kind as usize, c) {
             names.push((std::borrow::Cow::Owned(file), false));
         }
+        if let Some(Some((ef, _))) = super::ef::FILES.get(usize::from(COPY_EFFECTS[kind as usize]))
+        {
+            names.push((std::borrow::Cow::Borrowed(*ef), false));
+        }
     }
     names.dedup();
     give_files(game, data, read, names, load);
@@ -1489,14 +1536,26 @@ fn give_files(
     names: Vec<(std::borrow::Cow<'static, str>, bool)>,
     load: &mut dyn FnMut(&str) -> DiscFile,
 ) {
-    let files = &mut game.ft.data.files;
     for (name, anim) in names {
         let have = if anim {
-            files.anim_files.iter().any(|(n, _)| *n == *name)
+            game.ft
+                .data
+                .files
+                .anim_files
+                .iter()
+                .any(|(n, _)| *n == *name)
         } else {
-            files.archive_id(&name).is_some()
+            game.ft.data.files.archive_id(&name).is_some()
         };
         if have {
+            if !anim
+                && let Some(id) = game.ft.data.files.archive_id(&name)
+                && let Some(i) = super::ef::FILES
+                    .iter()
+                    .position(|f| f.is_some_and(|(n, _)| n == name))
+            {
+                game.ef.files[i] = Some(id);
+            }
             continue;
         }
         if !read.files.iter().any(|f| *f.0 == *name) {
@@ -1525,10 +1584,24 @@ fn give_files(
             .iter()
             .find(|f| *f.0 == *name)
             .expect("the file just read");
-        files.entries.push((n.clone(), *entrynum, *len));
+        if !game.ft.data.files.entries.iter().any(|e| e.0 == *n) {
+            game.ft
+                .data
+                .files
+                .entries
+                .push((n.clone(), *entrynum, *len));
+        }
         match file {
-            JoinerFile::Archive(id) => files.archives.push((n.clone(), *id)),
-            JoinerFile::Anims(anims) => files.anim_files.push((
+            JoinerFile::Archive(id) => {
+                game.ft.data.files.archives.push((n.clone(), *id));
+                if let Some(i) = super::ef::FILES
+                    .iter()
+                    .position(|f| f.is_some_and(|(f_name, _)| f_name == n))
+                {
+                    game.ef.files[i] = Some(*id);
+                }
+            }
+            JoinerFile::Anims(anims) => game.ft.data.files.anim_files.push((
                 n.clone(),
                 super::ft::AnimFile {
                     aram: 0,
@@ -1559,9 +1632,11 @@ pub fn load_results_files(
         let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let id = data.add(a);
         files.archives.push((name.to_owned(), id));
-        files
-            .entries
-            .push((name.to_owned(), file.entrynum, file.bytes.len() as u32));
+        if !files.entries.iter().any(|e| e.0 == name) {
+            files
+                .entries
+                .push((name.to_owned(), file.entrynum, file.bytes.len() as u32));
+        }
         id
     };
     for name in ["GmRst.usd", "SdRst.usd", "GmRst.dat", "SdRst.dat"] {

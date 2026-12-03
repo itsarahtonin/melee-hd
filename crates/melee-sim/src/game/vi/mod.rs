@@ -807,6 +807,8 @@ pub struct SceneFiles {
     pub raws: Vec<String>,
     /// Movies the scene plays (`lbMthp`): the ending movie's.
     pub movies: Vec<String>,
+    /// Sound bank slots (`SSM_NAMES` bitmask) the scene's entry loads and waits for.
+    pub banks: u64,
 }
 
 impl SceneFiles {
@@ -877,6 +879,7 @@ impl Running<'_> {
             GameScene::CutsceneLuigi => {
                 f.names.push("Vi0102.dat".into());
                 f.songs.push(0x56);
+                f.banks = 0x4_0000_0000;
                 stage(&mut f, 4);
                 f.player(0, 8, d[1]);
                 f.player(1, 7, d[3]);
@@ -887,6 +890,7 @@ impl Running<'_> {
                 let (ck, waits) = (i32::from(d[0]), wait_file(d[0]));
                 f.names
                     .extend(["Vi0401.dat", "IfAll.dat", waits].map(String::from));
+                f.banks = 0x100 << 32;
                 stage(&mut f, 6);
                 f.player(0, ck, d[1]);
                 f.anims(waits, ck, 3, 8);
@@ -894,10 +898,12 @@ impl Running<'_> {
             GameScene::CutsceneExplosion => {
                 f.names.push("Vi0402.dat".into());
                 f.songs.push(0x58);
+                f.banks = 0x100_0000_0000;
             }
             GameScene::CutsceneThreeKirbys => {
                 let (ck, waits) = (i32::from(d[0]), wait_file(d[0]));
                 f.names.extend(["Vi0501.dat", waits].map(String::from));
+                f.banks = 0x800_0000_4000;
                 stage(&mut f, 17);
                 f.player(0, ck, d[1]);
                 for slot in 1..4 {
@@ -913,6 +919,7 @@ impl Running<'_> {
                 let (ck, waits) = (i32::from(d[0]), wait_file(d[0]));
                 f.names
                     .extend(["Vi0502.dat", waits, "IrAls.dat"].map(String::from));
+                f.banks = 0x800_0000_4000;
                 stage(&mut f, 17);
                 f.player(0, ck, d[1]);
                 f.player(1, 4, d[3]);
@@ -922,17 +929,20 @@ impl Running<'_> {
             GameScene::CutsceneStarFox => {
                 f.names.push("Vi0601.dat".into());
                 f.songs.push(0x57);
+                f.banks = 8 << 32;
                 stage(&mut f, 7);
             }
             GameScene::CutsceneFZero => {
                 f.names.push("Vi0801.dat".into());
                 f.songs.push(0x5B);
+                f.banks = 0x2000_0000_0000;
                 stage(&mut f, 73);
             }
             GameScene::CutsceneMetal => {
                 let (ck, waits) = (i32::from(d[0]), wait_file(d[0]));
                 f.names.extend(["Vi1101.dat", waits].map(String::from));
                 f.songs.push(0x55);
+                f.banks = (0x20_u64 << 48) | crate::lb::audio::character_banks(ck);
                 stage(&mut f, 0x1F);
                 f.player(0, ck, d[1]);
                 f.anims(waits, ck, 3, 8);
@@ -952,6 +962,7 @@ impl Running<'_> {
                 f.names.push(trophy_data(us).into());
                 f.names.push(results.into());
                 f.songs.push(0x59);
+                f.banks = 0x20_u64 << 48;
                 stage(&mut f, 0x20);
                 f.player(0, ck, d[1]);
                 f.anims(results, ck, 0, 1);
@@ -963,6 +974,7 @@ impl Running<'_> {
                 f.names.push(trophy_data(us).into());
                 f.names.push(waits.into());
                 f.songs.push(0x5C);
+                f.banks = 0x20_u64 << 48;
                 stage(&mut f, 0x20);
                 f.player(0, ck, d[1]);
                 f.anims(waits, ck, 3, 8);
@@ -974,9 +986,13 @@ impl Running<'_> {
                     .extend(["Vi1202.dat", "TyKoopaR.dat", "GmRgStnd.dat"].map(String::from));
                 f.names.push(trophy_data(us).into());
                 f.songs.push(0x5A);
+                f.banks = 0x20_u64 << 48;
             }
             s => super::code::unported_call(&format!("the cutscene scene {s:?}'s files")),
         }
+        // Cutscenes may trigger `bg_flash_create` or stage trophy data loads.
+        f.names.push("LbBf.dat".into());
+        f.names.push(trophy_data(us).into());
         Some(f)
     }
 }
@@ -993,11 +1009,37 @@ pub fn load_scene_files(
 ) {
     use melee_data::archive::Archive;
     for &bgm in &files.songs {
+        let entrynum = crate::lb::audio::HPS[bgm];
+        if game.audio.devcom.files.iter().any(|f| f.0 == entrynum) {
+            continue;
+        }
         let file = load(&format!("audio/{}", crate::lb::audio::HPS_NAMES[bgm]));
-        let devcom = &mut game.audio.devcom.files;
-        if !devcom.iter().any(|f| f.0 == file.entrynum) {
-            let id = data.add(Archive::raw(&file.bytes));
-            devcom.push((file.entrynum, id));
+        let id = data
+            .find_raw(&file.bytes)
+            .unwrap_or_else(|| data.add(Archive::raw(&file.bytes)));
+        game.audio.devcom.files.push((file.entrynum, id));
+    }
+    if files.banks != 0 {
+        let us = game.audio.lb.ssm_stem_pos == 10;
+        let dir = if us { "audio/us/" } else { "audio/" };
+        for slot in 0..crate::lb::audio::SSM_NAMES.len() {
+            if files.banks & (1u64 << slot) == 0 {
+                continue;
+            }
+            let entrynum = if us {
+                crate::lb::audio::SSM_US[slot]
+            } else {
+                crate::lb::audio::SSM_JP[slot]
+            };
+            if game.audio.devcom.files.iter().any(|f| f.0 == entrynum) {
+                continue;
+            }
+            let name = crate::lb::audio::SSM_NAMES[slot];
+            let file = load(&format!("{dir}{name}"));
+            let id = data
+                .find_raw(&file.bytes)
+                .unwrap_or_else(|| data.add(Archive::raw(&file.bytes)));
+            game.audio.devcom.files.push((file.entrynum, id));
         }
     }
     for name in &files.names {
@@ -1011,9 +1053,11 @@ pub fn load_scene_files(
         let id = data.add(a);
         let loaded = &mut game.ft.data.files;
         loaded.archives.push((name.clone(), id));
-        loaded
-            .entries
-            .push((name.clone(), file.entrynum, file.bytes.len() as u32));
+        if !loaded.entries.iter().any(|e| &e.0 == name) {
+            loaded
+                .entries
+                .push((name.clone(), file.entrynum, file.bytes.len() as u32));
+        }
     }
     for name in &files.raws {
         let loaded = &game.ft.data.files;
@@ -1024,27 +1068,37 @@ pub fn load_scene_files(
         let id = data.add(Archive::raw(&file.bytes));
         let loaded = &mut game.ft.data.files;
         loaded.archives.push((name.clone(), id));
-        loaded
-            .entries
-            .push((name.clone(), file.entrynum, file.bytes.len() as u32));
+        if !loaded.entries.iter().any(|e| &e.0 == name) {
+            loaded
+                .entries
+                .push((name.clone(), file.entrynum, file.bytes.len() as u32));
+        }
     }
     for name in &files.movies {
         let loaded = &game.ft.data.files;
-        if loaded.entries.iter().any(|a| &a.0 == name) {
+        if let Some((_, entrynum, _)) = loaded.entries.iter().find(|a| &a.0 == name)
+            && game.audio.devcom.files.iter().any(|f| f.0 == *entrynum)
+        {
             continue;
         }
         let file = load(name);
-        let id = data.add(Archive::raw(&file.bytes));
-        game.audio.devcom.files.push((file.entrynum, id));
-        game.ft
-            .data
-            .files
-            .entries
-            .push((name.clone(), file.entrynum, file.bytes.len() as u32));
+        if !game.audio.devcom.files.iter().any(|f| f.0 == file.entrynum) {
+            let id = data
+                .find_raw(&file.bytes)
+                .unwrap_or_else(|| data.add(Archive::raw(&file.bytes)));
+            game.audio.devcom.files.push((file.entrynum, id));
+        }
+        if !game.ft.data.files.entries.iter().any(|e| &e.0 == name) {
+            game.ft
+                .data
+                .files
+                .entries
+                .push((name.clone(), file.entrynum, file.bytes.len() as u32));
+        }
     }
     super::vs_match::load_fighter_files(game, data, &files.players, load);
     for &(kind, costume) in &files.copies {
-        use super::ft::kirby::init::{COPY_FILES, copy_costume_files};
+        use super::ft::kirby::init::{COPY_EFFECTS, COPY_FILES, copy_costume_files};
         let mut names = Vec::new();
         if let Some((file, _)) = COPY_FILES[kind] {
             names.push(file.to_owned());
@@ -1062,9 +1116,35 @@ pub fn load_scene_files(
             let id = data.add(a);
             let loaded = &mut game.ft.data.files;
             loaded.archives.push((name.clone(), id));
-            loaded
-                .entries
-                .push((name, file.entrynum, file.bytes.len() as u32));
+            if !loaded.entries.iter().any(|e| e.0 == name) {
+                loaded
+                    .entries
+                    .push((name, file.entrynum, file.bytes.len() as u32));
+            }
+        }
+        let ef_idx = usize::from(COPY_EFFECTS[kind]);
+        if let Some(Some((ef_name, _))) = super::ef::FILES.get(ef_idx)
+            && game.ef.files[ef_idx].is_none()
+        {
+            let id = if let Some(id) = game.ft.data.files.archive_id(ef_name) {
+                id
+            } else {
+                let file = load(ef_name);
+                let a = Archive::parse_in(&file.bytes, &after(ef_name))
+                    .unwrap_or_else(|e| panic!("{ef_name}: {e:?}"));
+                let id = data.add(a);
+                let loaded = &mut game.ft.data.files;
+                loaded.archives.push(((*ef_name).to_owned(), id));
+                if !loaded.entries.iter().any(|e| e.0 == *ef_name) {
+                    loaded.entries.push((
+                        (*ef_name).to_owned(),
+                        file.entrynum,
+                        file.bytes.len() as u32,
+                    ));
+                }
+                id
+            };
+            game.ef.files[ef_idx] = Some(id);
         }
     }
     for (name, kind, idx, lo, hi) in &files.anims {

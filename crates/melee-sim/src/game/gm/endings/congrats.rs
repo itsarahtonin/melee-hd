@@ -415,7 +415,9 @@ impl Running<'_> {
     pub fn congrats_scene_files(&self) -> super::super::super::vi::SceneFiles {
         let mut f = super::super::super::vi::SceneFiles::default();
         let ckind = self.game.endings.gover.ckind();
+        f.names.push("LbBf.dat".into());
         f.raws.push(picture_file(picture_mode(self), ckind));
+        f.banks = 0x10;
         f
     }
 }

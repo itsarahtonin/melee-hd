@@ -1488,8 +1488,12 @@ impl Running<'_> {
         }
         let mut f = super::super::vi::SceneFiles::default();
         if scene == GameScene::AdventureIntro {
-            // Adventure's: `IrNml`, the stage's file and the intro's song.
+            // Adventure's: `IrNml`, the stage's file, `LbBf`, trophy data, the intro's song,
+            // and the banks `intro_normal_on_enter` waits for.
             f.names.push(self.intro_file_name(NORMAL_ARCHIVE));
+            f.names.push("LbBf.dat".to_owned());
+            f.names
+                .push(super::super::vi::trophy_data(self.files_us()).to_owned());
             let stkind = i32::from(self.game.one_player.adventure_intro.stkind);
             let grkind = crate::lb::audio::ground_kind(stkind) as i32;
             if let Some(name) =
@@ -1498,6 +1502,9 @@ impl Running<'_> {
                 f.names.push(name.trim_start_matches('/').to_owned());
             }
             f.songs.push(0x2E);
+            let si = usize::from(self.game.one_player.adventure_intro.stage);
+            let ckind = self.game.player(0).ckind;
+            f.banks = crate::lb::audio::character_banks(ckind.id()) | NORMAL_BANKS[si];
             return Some(f);
         }
         let e = self.intro_easy_enter();

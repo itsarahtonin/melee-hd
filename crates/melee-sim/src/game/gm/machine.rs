@@ -142,6 +142,85 @@ impl Running<'_> {
         self.game.gr.set_game_mode(m.routing.curr_mode);
     }
 
+    /// Runs `end_scene` when a scene is ending, leaving `phase` at `Phase::ModeLoop`.
+    pub(crate) fn step_end_scene(&mut self) {
+        if matches!(self.game.machine.phase, Phase::Scene { .. }) {
+            self.end_scene();
+        }
+    }
+
+    /// Runs `on_unload` and `run_game_mode` when a mode change is pending or at `Phase::StartMode`,
+    /// leaving `phase` at `Phase::ModeLoop`.
+    pub(crate) fn step_mode_transition(&mut self) {
+        loop {
+            match self.game.machine.phase {
+                Phase::StartMode => self.run_game_mode(),
+                Phase::ModeLoop { mode } if self.game.machine.pending_mode_change => {
+                    let on_unload = GameMode::of(mode).mode().on_unload;
+                    if !self.game.main_lib.resetting
+                        && let Some(h) = on_unload
+                    {
+                        h(self);
+                    }
+                    let m = &mut self.game.machine;
+                    let next = m.routing.pending_mode;
+                    if self.game.main_lib.resetting {
+                        self.game.main_lib.resetting = false;
+                    }
+                    let m = &mut self.game.machine;
+                    m.routing.prev_mode = m.routing.curr_mode;
+                    m.routing.curr_mode = next;
+                    m.phase = Phase::StartMode;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Resolves the next scene from `Phase::ModeLoop` (running `get_override` once if set) without
+    /// yet running `preload_state` or the mode state's `on_enter`, returning `(mode, scene_mode,
+    /// overridden, scene)`.
+    pub(crate) fn resolve_next_scene(&mut self) -> Option<(u8, u8, bool, GameScene)> {
+        let Phase::ModeLoop { mode } = self.game.machine.phase else {
+            return None;
+        };
+        let over = self
+            .game
+            .machine
+            .get_override
+            .map(|f| self.call_override(f));
+        let (scene_mode, overridden) = match over {
+            Some(o) if o != GameMode::NONE => {
+                let m = &mut self.game.machine;
+                m.backup_routing = m.routing;
+                m.pending_mode_change = false;
+                m.routing.curr_state_id = 0;
+                m.routing.prev_state_id = 0;
+                m.routing.next_state_id = 0;
+                (o, true)
+            }
+            _ => (mode, false),
+        };
+        let list = states(scene_mode);
+        let cur = self.game.machine.routing.curr_state_id;
+        let state = (cur..u8::MAX)
+            .find_map(|i| list.iter().position(|s| s.id == i))
+            .expect("a mode state");
+        Some((mode, scene_mode, overridden, list[state].scene))
+    }
+
+    /// Runs `enter_scene` (`preload_state`, mode state `on_enter`, and `Phase::Entering`).
+    pub(crate) fn run_enter_scene(&mut self, mode: u8, scene_mode: u8, overridden: bool) {
+        self.enter_scene(mode, scene_mode, overridden);
+    }
+
+    /// Runs `finish_entering` when `phase` is `Phase::Entering`.
+    pub(crate) fn step_finish_entering(&mut self) {
+        if matches!(self.game.machine.phase, Phase::Entering { .. }) {
+            self.finish_entering();
+        }
+    }
+
     /// Runs the modes' loops from where they stand to the next scene loop's start: the
     /// scene's preparation and entries (`gm_801A4014`), or first the end of the last scene
     /// ([`Running::end_scene`]) and of its mode.

@@ -1218,6 +1218,15 @@ impl Running<'_> {
         f.names.push("GmRgStnd.dat".into());
         f.names.push(stands_file(mode).into());
         f.names.push("ItCo.usd".into());
+        f.names
+            .push(super::super::super::vi::trophy_data(us).into());
+        let trophy = super::super::unlocks::mode_trophy(ckind, mode);
+        if let Some(name) =
+            super::super::super::session::trophy_model_name(self.game, self.data, trophy)
+        {
+            f.names.push(name);
+        }
+        f.banks = 0x0010_0000_0000_0000;
         let costume = self.game.endings.gover.color();
         f.player(0, i32::from(ckind), costume);
         f.anims(regend, i32::from(ckind), 2, 7);

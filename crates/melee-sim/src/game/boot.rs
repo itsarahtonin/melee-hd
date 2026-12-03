@@ -70,6 +70,35 @@ pub fn boot(
     boot_with(game, data, settings, load, None, None);
 }
 
+/// The `.ssm` sound bank slots a match needs (the boot's five, the VS announcer, each
+/// non-`NONE` player slot's character banks — matching `playback_scene_audio`, which reads every
+/// slot whose `ckind != NO_CHARACTER` regardless of `slot_type` — and the stage's bank).
+pub(crate) fn match_ssm_slots(start: &super::structs::StartMeleeData) -> Vec<usize> {
+    use crate::lb::audio::{
+        SSM_NAMES, character_banks, character_slot, ground_kind, ground_slot, stage_banks,
+    };
+    let mut mask: u64 = (1 << 0) | (1 << 0x33) | (1 << 1) | (1 << 0x36) | (1 << 2) | (1 << 5);
+    for p in &start.players {
+        let raw = p.ckind.raw() as u8 as usize;
+        if raw < usize::from(super::ft::CharacterKind::NONE) {
+            mask |= character_banks(i32::from(p.ckind.raw()));
+            let slot = character_slot(raw);
+            if slot < SSM_NAMES.len() {
+                mask |= 1u64 << slot;
+            }
+        }
+    }
+    let stkind = i32::from(start.rules.stkind.raw());
+    mask |= stage_banks(stkind);
+    let gslot = ground_slot(ground_kind(stkind));
+    if gslot < SSM_NAMES.len() {
+        mask |= 1u64 << gslot;
+    }
+    (0..SSM_NAMES.len())
+        .filter(|&slot| mask & (1u64 << slot) != 0)
+        .collect()
+}
+
 /// [`boot`], optionally reusing already-loaded immutable bank archives from `reuse` (a menus'
 /// session handing off to a live match).
 pub(crate) fn boot_with(
@@ -99,8 +128,9 @@ pub(crate) fn boot_with(
     let audio = &mut game.audio;
     audio.dsp = settings.dsp;
     audio.disc = settings.disc;
-    // The bank files the device command queue reads.
-    for name in SSM_NAMES {
+    // The bank files the device command queue reads for this match.
+    for slot in match_ssm_slots(&settings.start) {
+        let name = SSM_NAMES[slot];
         let path = format!("audio/us/{name}");
         if let (Some(r), Some(lookup)) = (reuse, entrynum.as_deref_mut())
             && let Some(e) = lookup(&path)

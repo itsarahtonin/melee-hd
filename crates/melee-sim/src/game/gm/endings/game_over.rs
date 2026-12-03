@@ -123,6 +123,23 @@ pub type TickWait = u16;
 impl Running<'_> {
     /// The game over's trophy for `ckind` in the mode running (`gm_80160474` by
     /// `gm_GetCurrentGameMode`), inline in `fn_8019F9C4`.
+    /// The trophy id shown on the Game Over screen, for lazy model loading before entry.
+    pub(crate) fn game_over_trophy_id(&self, scene_mode: u8) -> i32 {
+        let d = if self.one_player_game_over() {
+            self.game.one_player.game_over
+        } else if scene_mode == GameMode::Debug {
+            self.game.endings.debug_game_over
+        } else {
+            return self.game_over_trophy(MARIO);
+        };
+        let t = self.game_over_trophy(d.ckind);
+        if t == -1 {
+            self.game_over_trophy(MARIO)
+        } else {
+            t
+        }
+    }
+
     fn game_over_trophy(&self, ckind: u32) -> i32 {
         let mode = match GameMode::of(self.game.machine.routing.curr_mode) {
             GameMode::Classic => GameMode::Classic,

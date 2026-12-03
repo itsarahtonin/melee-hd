@@ -1207,6 +1207,8 @@ impl Running<'_> {
         let mut f = super::super::super::vi::SceneFiles::default();
         f.names.push("GmStRoll.dat".into());
         f.names.push("SdStRoll.dat".into());
+        f.names.push("LbBf.dat".into());
+        f.banks = 0x4_0000_0000_0000;
         let ckind = i32::from(self.game.endings.gover.ckind());
         for which in 0..2 {
             let song = crate::lb::audio::character_song(ckind, which);
