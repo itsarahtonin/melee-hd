@@ -2672,11 +2672,16 @@ impl App {
         if self.restoring.is_some() && !matches!(action, Action::Quit) {
             return;
         }
-        // While a power-on or replay load is in flight, refuse actions that would restart it.
+        // While a power-on or replay load is in flight, refuse actions that would restart it or
+        // detach its boot thread.
         if self.booting.is_some()
             && matches!(
                 action,
-                Action::Restart | Action::ChangeDisc | Action::Import | Action::UnlockAll
+                Action::Restart
+                    | Action::ChangeDisc
+                    | Action::Import
+                    | Action::UnlockAll
+                    | Action::BackToMelee
             )
         {
             return;
@@ -4203,16 +4208,41 @@ fn boot(args: Args, disc: Option<Disc>) -> std::thread::JoinHandle<Booted> {
         .expect("the power-on's thread")
 }
 
+/// A background thread handle that joins on drop unless explicitly taken, preventing detached
+/// startup threads (GPU driver init, disc boot) from racing process `exit()` on early error or
+/// cancel paths.
+struct JoinOnDrop<T>(Option<std::thread::JoinHandle<T>>);
+
+impl<T> JoinOnDrop<T> {
+    fn new(handle: std::thread::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take_handle(mut self) -> std::thread::JoinHandle<T> {
+        self.0.take().expect("JoinOnDrop handle already taken")
+    }
+}
+
+impl<T> Drop for JoinOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// The GPU, started on a thread of its own as the player starts: it takes about a second, which
 /// the launch's dialogs and Melee's boot hide.
-type GpuStart = std::thread::JoinHandle<present::Gpu>;
+type GpuStart = JoinOnDrop<present::Gpu>;
 
 /// Starts the GPU ([`GpuStart`]).
 fn start_gpu() -> GpuStart {
-    std::thread::Builder::new()
-        .name("melee-hd gpu start".into())
-        .spawn(present::Gpu::new)
-        .expect("the GPU's start thread")
+    JoinOnDrop::new(
+        std::thread::Builder::new()
+            .name("melee-hd gpu start".into())
+            .spawn(present::Gpu::new)
+            .expect("the GPU's start thread"),
+    )
 }
 
 /// The GPU's side of the frames: the renderer on threads of its own (each frame done before
@@ -4402,15 +4432,16 @@ fn run(
     // restore first powers on once it's restored).
     let early_boot = match (&front, &restore) {
         (Some(f), None) => Some((
-            boot(
+            JoinOnDrop::new(boot(
                 power_on_args(&args, Some(&f.panel.settings)),
                 opened_disc.take(),
-            ),
+            )),
             Instant::now(),
         )),
-        (None, None) if cli_console => {
-            Some((boot(args.clone(), opened_disc.take()), Instant::now()))
-        }
+        (None, None) if cli_console => Some((
+            JoinOnDrop::new(boot(args.clone(), opened_disc.take())),
+            Instant::now(),
+        )),
         _ => None,
     };
     let session = if args.front || cli_console {
@@ -4460,12 +4491,10 @@ fn run(
     #[cfg(windows)]
     let (gpu, early_window) = match gpu {
         Some(g) => {
-            let started = early::wait_for_gpu(&mut event_loop, g, args.fullscreen);
+            let started = early::wait_for_gpu(&mut event_loop, g.take_handle(), args.fullscreen);
             if started.closed {
                 // Closed before the GPU was up: the power-on and inputs end before quitting.
-                if let Some((b, _)) = early_boot {
-                    let _ = b.join();
-                }
+                drop(early_boot);
                 if let Ok(mut inputs) = inputs_start.join() {
                     inputs.close();
                 }
@@ -4478,7 +4507,10 @@ fn run(
     #[cfg(not(windows))]
     let (gpu, early_window) = (
         match gpu {
-            Some(g) => g.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            Some(g) => g
+                .take_handle()
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p)),
             None => present::Gpu::new(),
         },
         None::<std::sync::Arc<winit::window::Window>>,
@@ -4668,13 +4700,13 @@ fn run(
         match (restore, early_boot) {
             (Some(r), _) => app.restore(r, Restored::PowerOn),
             (None, Some((booting, started))) => {
-                (app.booting, app.boot_started) = (Some(booting), started);
+                (app.booting, app.boot_started) = (Some(booting.take_handle()), started);
                 app.make_next_renderer(app.args.ruleset);
             }
             (None, None) => app.power_on(),
         }
     } else if let Some((booting, started)) = early_boot {
-        (app.booting, app.boot_started) = (Some(booting), started);
+        (app.booting, app.boot_started) = (Some(booting.take_handle()), started);
         app.make_next_renderer(cli_ruleset);
     }
     // The pipelines the last runs needed, made before the first tick. A replay or a match from
@@ -5105,5 +5137,30 @@ mod unit_tests {
         })
         .join()
         .expect("fp guard test thread");
+    }
+
+    /// `JoinOnDrop` joins a running startup thread on early return (preventing detached threads
+    /// from racing process `exit()`), while `take_handle` transfers ownership cleanly.
+    #[test]
+    fn join_on_drop_waits_for_thread_before_returning() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        {
+            let _guard = JoinOnDrop::new(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                done_bg.store(true, Ordering::Release);
+            }));
+        }
+        assert!(
+            done.load(Ordering::Acquire),
+            "JoinOnDrop must join its background thread before returning from drop"
+        );
+
+        let guard = JoinOnDrop::new(std::thread::spawn(|| 42u32));
+        assert_eq!(guard.take_handle().join().unwrap(), 42);
     }
 }
