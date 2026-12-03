@@ -27,6 +27,31 @@ pub struct Sample {
     pub r: bool,
 }
 
+impl Sample {
+    /// A pass-through sample for a controller without software PhobGCC processing: the
+    /// origin-centred sticks and triggers copied into both the unfiltered and sent fields.
+    pub fn passthrough(
+        step_ms: f32,
+        a: [i32; 2],
+        c: [i32; 2],
+        triggers: [u8; 2],
+        l: bool,
+        r: bool,
+    ) -> Sample {
+        Sample {
+            step_ms,
+            a,
+            c,
+            a_unfiltered: [a[0] as f32, a[1] as f32],
+            c_unfiltered: [c[0] as f32, c[1] as f32],
+            sliders: triggers,
+            triggers,
+            l,
+            r,
+        }
+    }
+}
+
 /// The last [`Diag::CAPACITY`] samples, oldest first.
 #[derive(Clone, Debug, Default)]
 pub struct Diag {
@@ -50,5 +75,41 @@ impl Diag {
 
     pub fn clear(&mut self) {
         self.samples.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passthrough_sample_copies_raw_into_filtered_and_bounded_ring() {
+        let s = Sample::passthrough(8.0, [40, -60], [20, 15], [140, 49], true, false);
+        assert_eq!(s.step_ms, 8.0);
+        assert_eq!(s.a, [40, -60]);
+        assert_eq!(s.a_unfiltered, [40.0, -60.0]);
+        assert_eq!(s.c, [20, 15]);
+        assert_eq!(s.c_unfiltered, [20.0, 15.0]);
+        assert_eq!(s.sliders, [140, 49]);
+        assert_eq!(s.triggers, [140, 49]);
+        assert!((s.l, s.r) == (true, false));
+
+        let mut d = Diag::default();
+        for i in 0..(Diag::CAPACITY + 25) {
+            d.push(Sample::passthrough(
+                1.0,
+                [i as i32, 0],
+                [0, 0],
+                [0, 0],
+                false,
+                false,
+            ));
+        }
+        assert_eq!(d.samples().len(), Diag::CAPACITY);
+        assert_eq!(d.samples().next().unwrap().a[0], 25);
+        assert_eq!(
+            d.samples().next_back().unwrap().a[0],
+            (Diag::CAPACITY + 24) as i32
+        );
     }
 }

@@ -49,6 +49,8 @@ const NEEDS: &str = if cfg!(windows) {
 };
 
 // PADStatus buttons.
+const R_BUTTON: u16 = 0x0020;
+const L_BUTTON: u16 = 0x0040;
 const X: u16 = 0x0400;
 const Y: u16 = 0x0800;
 const START_BUTTON: u16 = 0x1000;
@@ -96,6 +98,40 @@ struct Shared {
     arrivals: VecDeque<Instant>,
     /// PhobGCC's processing, for the ports it's on for.
     phob: [Option<Phob>; 4],
+    /// Pass-through diagnostic ring per port, recorded while software PhobGCC processing is off.
+    diag: [RawDiag; 4],
+}
+
+/// Pass-through diagnostic samples recorded on the adapter thread when software PhobGCC
+/// processing is off, so live stick, snapback, and trigger views work for any controller.
+#[derive(Default)]
+struct RawDiag {
+    diag: melee_phob::diag::Diag,
+    last: Option<Instant>,
+}
+
+impl RawDiag {
+    fn reset(&mut self) {
+        self.diag.clear();
+        self.last = None;
+    }
+
+    fn record(&mut self, pad: PadStatus, now: Instant) {
+        let step_ms = match self.last {
+            Some(prev) => (now.saturating_duration_since(prev).as_secs_f64() * 1000.0)
+                .clamp(0.1, 1000.0) as f32,
+            None => 8.0,
+        };
+        self.last = Some(now);
+        self.diag.push(melee_phob::diag::Sample::passthrough(
+            step_ms,
+            [i32::from(pad.stick_x), i32::from(pad.stick_y)],
+            [i32::from(pad.substick_x), i32::from(pad.substick_y)],
+            [pad.trigger_left, pad.trigger_right],
+            pad.button & L_BUTTON != 0,
+            pad.button & R_BUTTON != 0,
+        ));
+    }
 }
 
 /// A port's PhobGCC processing: it runs on this thread for every report, so its filters see
@@ -170,6 +206,7 @@ impl Shared {
             let Some((kind, button, raw)) = decode(&data[1 + 9 * i..][..9]) else {
                 self.ports[i].connected = false;
                 self.ports[i].combo = None;
+                self.diag[i].reset();
                 if let Some(phob) = &mut self.phob[i] {
                     phob.reset();
                 }
@@ -183,6 +220,7 @@ impl Shared {
                     origin: raw,
                     combo: None,
                 };
+                self.diag[i].reset();
                 if let Some(phob) = &mut self.phob[i] {
                     phob.reset();
                 }
@@ -200,6 +238,8 @@ impl Shared {
                 };
                 let step = phob.step(now);
                 phob.out = Some(phob.processor.process(&input, step));
+            } else {
+                self.diag[i].record(status(button, raw, origin), now);
             }
         }
     }
@@ -247,6 +287,9 @@ impl Inner {
                     s.sent = [false; 4];
                     s.arrivals.clear();
                     s.ports = Default::default();
+                    for d in &mut s.diag {
+                        d.reset();
+                    }
                     for p in s.phob.iter_mut().flatten() {
                         p.reset();
                     }
@@ -399,13 +442,19 @@ impl Adapter {
     /// progress is cancelled) and the filters keep their history.
     pub fn set_phob(&self, port: usize, profile: Option<melee_phob::Profile>) {
         let mut s = self.inner.lock();
-        let Some(slot) = s.phob.get_mut(port) else {
+        if port >= s.phob.len() {
             return;
-        };
-        match (slot, profile) {
-            (slot, None) => *slot = None,
+        }
+        match (&mut s.phob[port], profile) {
+            (slot, None) => {
+                *slot = None;
+                s.diag[port].reset();
+            }
             (Some(p), Some(profile)) => p.processor.set_profile(profile),
-            (slot, Some(profile)) => *slot = Some(Phob::new(profile)),
+            (slot, Some(profile)) => {
+                *slot = Some(Phob::new(profile));
+                s.diag[port].reset();
+            }
         }
     }
 
@@ -418,6 +467,23 @@ impl Adapter {
     ) -> Option<R> {
         let mut s = self.inner.lock();
         s.phob.get_mut(port)?.as_mut().map(|p| f(&mut p.processor))
+    }
+
+    /// Recent diagnostic samples for adapter `port`, oldest first: processed and unfiltered
+    /// samples while software PhobGCC processing is on, pass-through samples from the raw
+    /// GameCube report while it is off, or empty if `port >= 4` or disconnected.
+    pub fn diag_samples(&self, port: usize) -> Vec<melee_phob::diag::Sample> {
+        if port >= 4 {
+            return Vec::new();
+        }
+        let s = self.inner.lock();
+        if !s.ports[port].connected {
+            return Vec::new();
+        }
+        match &s.phob[port] {
+            Some(phob) => phob.processor.diag().samples().copied().collect(),
+            None => s.diag[port].diag.samples().copied().collect(),
+        }
     }
 
     /// Whether a controller is plugged into an adapter port, by the latest report.
@@ -771,7 +837,11 @@ mod tests {
         r[0] = REPORT;
         r[1] = 0x10;
         let mut b = [0u8; 2];
-        for (byte, bit, pad) in [(0, 0x01, 0x0100u16), (1, 0x08, 0x0040)] {
+        for (byte, bit, pad) in [
+            (0, 0x01, 0x0100u16),
+            (1, 0x04, R_BUTTON),
+            (1, 0x08, L_BUTTON),
+        ] {
             if button & pad != 0 {
                 b[byte] |= bit;
             }
@@ -901,5 +971,70 @@ mod tests {
             start.elapsed() < Duration::from_millis(500),
             "Adapter::drop waited for the 1s sleep"
         );
+    }
+
+    #[test]
+    fn diag_samples_records_passthrough_switches_to_phob_and_clears_on_disconnect() {
+        let a = adapter();
+        let t = Instant::now();
+        // Empty when disconnected or out of range.
+        assert!(a.diag_samples(0).is_empty());
+        assert!(a.diag_samples(4).is_empty());
+
+        // Pass-through mode (Phob OFF): records live raw samples directly from decoded reports.
+        let origin = [128, 126, 129, 127, 30, 25];
+        a.inner.lock().take(one(0, origin), t);
+        a.inner.lock().take(
+            one(L_BUTTON | R_BUTTON, [200, 60, 149, 107, 170, 74]),
+            t + Duration::from_millis(8),
+        );
+        let samples = a.diag_samples(0);
+        assert_eq!(samples.len(), 2);
+        let s = samples[1];
+        assert_eq!(s.step_ms, 8.0);
+        assert_eq!(s.a, [72, -66]);
+        assert_eq!(s.a_unfiltered, [72.0, -66.0]);
+        assert_eq!(s.c, [20, -20]);
+        assert_eq!(s.c_unfiltered, [20.0, -20.0]);
+        assert_eq!(s.sliders, [140, 49]);
+        assert_eq!(s.triggers, [140, 49]);
+        assert!((s.l, s.r) == (true, true));
+        assert!(a.phob(0, |_| ()).is_none());
+
+        // Switching Phob ON switches diag_samples to processed + raw samples.
+        let mut profile = melee_phob::Profile::default();
+        profile.settings.l_mode = 1; // Digital only: analog L sent is 0 while slider stays 140.
+        a.set_phob(0, Some(profile));
+        assert!(a.diag_samples(0).is_empty());
+        a.inner.lock().take(
+            one(L_BUTTON, [200, 60, 149, 107, 170, 74]),
+            t + Duration::from_millis(16),
+        );
+        let phob_samples = a.diag_samples(0);
+        assert_eq!(phob_samples.len(), 1);
+        assert_eq!(phob_samples[0].sliders, [140, 49]);
+        assert_eq!(phob_samples[0].triggers, [0, 49]);
+        assert!(phob_samples[0].l && !phob_samples[0].r);
+        assert_eq!(
+            Some(phob_samples),
+            a.phob(0, |p| p.diag().samples().copied().collect())
+        );
+
+        // Switching Phob OFF resets back to clean pass-through recording.
+        a.set_phob(0, None);
+        assert!(a.diag_samples(0).is_empty());
+        for k in 0..(melee_phob::diag::Diag::CAPACITY as u64 + 10) {
+            a.inner.lock().take(
+                one(0, [138, 126, 129, 127, 30, 25]),
+                t + Duration::from_millis(24 + k),
+            );
+        }
+        assert_eq!(a.diag_samples(0).len(), melee_phob::diag::Diag::CAPACITY);
+
+        // Disconnecting clears pass-through diagnostics immediately.
+        let mut empty = [0u8; REPORT_LEN];
+        empty[0] = REPORT;
+        a.inner.lock().take(empty, t + Duration::from_millis(2000));
+        assert!(a.diag_samples(0).is_empty());
     }
 }
