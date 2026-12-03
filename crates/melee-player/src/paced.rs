@@ -411,7 +411,7 @@ impl Done {
                 crate::timing::sleep_until(deadline);
                 return self.is_done();
             }
-            std::thread::sleep((left - crate::timing::SPIN).min(LOOK));
+            crate::timing::sleep((left - crate::timing::SPIN).min(LOOK));
         }
     }
 }

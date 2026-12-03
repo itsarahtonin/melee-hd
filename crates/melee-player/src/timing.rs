@@ -23,6 +23,11 @@ use crate::jit::Grid;
 /// The last part of a precise wait, spun rather than slept: timers can wake this much late.
 pub const SPIN: Duration = Duration::from_micros(300);
 
+/// Waits for `d` using the platform's high-resolution timer.
+pub(crate) fn sleep(d: Duration) {
+    os::sleep(d);
+}
+
 /// Waits until `deadline`, precisely: a timer for most of it and a spin for the end.
 pub fn sleep_until(deadline: Instant) {
     let now = Instant::now();

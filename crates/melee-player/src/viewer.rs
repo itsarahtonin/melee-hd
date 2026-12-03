@@ -1189,13 +1189,10 @@ pub fn bar(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
+    scale: f32,
 ) -> (crate::cursor::Rect, wgpu::SubmissionIndex) {
-    let zoom = painter.ctx.zoom_factor();
-    let size = egui::vec2(w as f32, h as f32) / zoom;
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-        ..Default::default()
-    };
+    let (input, _) = crate::present::overlay_input(&painter.ctx, w, h, scale);
+    let size = input.screen_rect.expect("overlay screen rect").size();
     let mut area_rect = egui::Rect::NOTHING;
     let out = painter.ctx.run_ui(input, |ui| {
         let resp = egui::Area::new(egui::Id::new("replay-bar"))
@@ -1252,13 +1249,14 @@ pub fn bar(
             });
         area_rect = resp.response.rect;
     });
+    let ppp = out.pixels_per_point;
     let sub = painter.paint(gpu, out, view, w, h);
     (
         crate::cursor::Rect {
-            min_x: area_rect.min.x * zoom,
-            min_y: area_rect.min.y * zoom,
-            max_x: area_rect.max.x * zoom,
-            max_y: area_rect.max.y * zoom,
+            min_x: area_rect.min.x * ppp,
+            min_y: area_rect.min.y * ppp,
+            max_x: area_rect.max.x * ppp,
+            max_y: area_rect.max.y * ppp,
         },
         sub,
     )

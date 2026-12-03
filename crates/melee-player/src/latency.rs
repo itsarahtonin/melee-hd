@@ -490,15 +490,9 @@ pub fn overlay(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
+    scale: f32,
 ) -> wgpu::SubmissionIndex {
-    let zoom = painter.ctx.zoom_factor();
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(w as f32, h as f32) / zoom,
-        )),
-        ..Default::default()
-    };
+    let (input, _) = crate::present::overlay_input(&painter.ctx, w, h, scale);
     let out = painter.ctx.run_ui(input, |ui| {
         egui::Area::new(egui::Id::new("latency"))
             .fixed_pos([8.0, 8.0])

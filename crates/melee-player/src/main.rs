@@ -1934,13 +1934,14 @@ impl App {
             || (note_painter.is_some() && (note.is_some() || options))
             || probe.is_some();
         let presented = if has_over {
+            let scale = shown.window.scale_factor() as f32;
             shown.present(gpu, &frame, scan, |view, w, h| {
                 let mut sub = None;
                 if let (Some(p), Some(text)) = (overlay, text) {
-                    sub = Some(latency::overlay(p, gpu, &text, view, w, h));
+                    sub = Some(latency::overlay(p, gpu, &text, view, w, h, scale));
                 }
                 if let (Some(p), Some(b)) = (bar_painter, &bar) {
-                    let (rect, s) = viewer::bar(p, gpu, b, view, w, h);
+                    let (rect, s) = viewer::bar(p, gpu, b, view, w, h, scale);
                     drawn_bar = Some(rect);
                     sub = Some(s);
                 }
@@ -3077,8 +3078,9 @@ impl App {
         let (gpu, painter) = (&self.gpu, &mut self.bar_painter);
         let mut drawn_bar = None;
         if let (Some(p), Some(b)) = (painter.as_mut(), &bar) {
+            let scale = shown.window.scale_factor() as f32;
             let _ = shown.present(gpu, image, None, |view, w, h| {
-                let (rect, sub) = viewer::bar(p, gpu, b, view, w, h);
+                let (rect, sub) = viewer::bar(p, gpu, b, view, w, h, scale);
                 drawn_bar = Some(rect);
                 Some(sub)
             });
@@ -3558,7 +3560,7 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.shown.is_none() {
             let shown = match self.early_window.take() {
-                Some(w) => present::Shown::with_window(&self.gpu, w, self.args.fullscreen),
+                Some(w) => present::Shown::with_window(&self.gpu, w),
                 None => present::Shown::new(&self.gpu, event_loop, self.args.fullscreen),
             };
             // Sync the real window size right away (on Windows fullscreen launch, `early`
@@ -4381,6 +4383,7 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
             }
         }
     };
+    present::set_size(args.size);
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut event_loop = {
         let mut b = EventLoop::builder();
@@ -4602,7 +4605,6 @@ fn run(args: Args, restore: Option<restore::Pending>, gpu: Option<GpuStart>) -> 
             }
         }
     }
-    present::set_size(app.args.size);
     if app.front.is_some() {
         match (restore, early_boot) {
             (Some(r), _) => app.restore(r, Restored::PowerOn),

@@ -148,7 +148,7 @@ static START_NOTICE: Mutex<StartNotice> = Mutex::new(StartNotice::new());
 
 /// The player's adapter's name when it's a software rasterizer, not a GPU.
 pub fn software() -> Option<String> {
-    SOFTWARE.lock().unwrap().clone()
+    SOFTWARE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 /// The present's filters, Supersampling, Sharpening and the Screen filter (off: the plain
 /// blit).
@@ -446,7 +446,10 @@ impl StartNotice {
 
 /// The notice at start at `now`, while it's shown.
 pub fn start_notice(now: Instant) -> Option<&'static str> {
-    START_NOTICE.lock().unwrap().line(now)
+    START_NOTICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .line(now)
 }
 
 /// The GPU: the renderer and the window share its device.
@@ -496,8 +499,8 @@ impl Gpu {
         );
         if let Some(line) = take_adapter(
             &adapter.get_info(),
-            &mut SOFTWARE.lock().unwrap(),
-            &mut START_NOTICE.lock().unwrap(),
+            &mut SOFTWARE.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut START_NOTICE.lock().unwrap_or_else(|e| e.into_inner()),
         ) {
             eprintln!("{line}");
         }
@@ -734,6 +737,35 @@ impl PresetNotice {
     }
 }
 
+/// Builds an `egui::RawInput` for standalone overlays at physical size `w` by `h` and window
+/// DPI scale factor `scale`, returning the input and effective `pixels_per_point`.
+pub(crate) fn overlay_input(
+    ctx: &egui::Context,
+    w: u32,
+    h: u32,
+    scale: f32,
+) -> (egui::RawInput, f32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let ppp = scale * ctx.zoom_factor();
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(w as f32, h as f32) / ppp,
+        )),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(scale);
+    (input, ppp)
+}
+
 /// Draws the notice's `line` over the picture in `view` (`w` by `h`), centered near its top, on
 /// one line (cut short, if it's wider than the window).
 pub fn draw_notice(
@@ -743,13 +775,10 @@ pub fn draw_notice(
     view: &wgpu::TextureView,
     w: u32,
     h: u32,
+    scale: f32,
 ) -> wgpu::SubmissionIndex {
-    let zoom = painter.ctx.zoom_factor();
-    let size = egui::vec2(w as f32, h as f32) / zoom;
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-        ..Default::default()
-    };
+    let (input, _) = overlay_input(&painter.ctx, w, h, scale);
+    let size = input.screen_rect.expect("overlay screen rect").size();
     // Laid out and painted directly rather than in an egui area, which fades in and is placed by
     // its last frame's size: the notice is whole and in place from its first frame.
     let out = painter.ctx.run_ui(input, |ui| {
@@ -945,7 +974,11 @@ impl Blit {
 
     /// The notice of a preset that failed, at `now`, while it's shown.
     pub fn notice(&self, now: Instant) -> Option<String> {
-        self.notice.lock().unwrap().line(now).map(str::to_owned)
+        self.notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .line(now)
+            .map(str::to_owned)
     }
 
     /// Draws `frame` into `view` (`w` by `h`), letterboxed to the aspect ratio shown; with no
@@ -960,7 +993,7 @@ impl Blit {
         w: u32,
         h: u32,
     ) -> Option<wgpu::SubmissionIndex> {
-        let filters = FILTERS.lock().unwrap().clone();
+        let filters = FILTERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         self.draw_filtered(gpu, frame, view, w, h, filters)
     }
 
@@ -975,7 +1008,7 @@ impl Blit {
         w: u32,
         h: u32,
     ) {
-        let filters = FILTERS.lock().unwrap().clone();
+        let filters = FILTERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         self.encode_filtered(gpu, encoder, frame, view, (w, h), filters);
     }
 
@@ -1012,7 +1045,7 @@ impl Blit {
         if let Some(frame) = frame
             && !filters.is_off()
         {
-            let mut post = self.post.lock().unwrap();
+            let mut post = self.post.lock().unwrap_or_else(|e| e.into_inner());
             let post = post.get_or_insert_with(|| {
                 let cache = gpu.pipeline_cache();
                 melee_gpu::post::Post::with_cache(device, self.format, cache.as_ref())
@@ -1028,28 +1061,30 @@ impl Blit {
                 gpu.timer.as_ref(),
             );
             let state = post.preset_state();
-            *PRESET_LOADING.lock().unwrap() = post.preset_loading_since();
-            (self.notice.lock().unwrap()).found(&filters.screen, &state, Instant::now());
-            *PRESET.lock().unwrap() = Some((filters, state));
+            *PRESET_LOADING.lock().unwrap_or_else(|e| e.into_inner()) = post.preset_loading_since();
+            (self.notice.lock().unwrap_or_else(|e| e.into_inner())).found(
+                &filters.screen,
+                &state,
+                Instant::now(),
+            );
+            *PRESET.lock().unwrap_or_else(|e| e.into_inner()) = Some((filters, state));
             return;
         }
-        if let Some(post) = self.post.lock().unwrap().as_mut() {
+        if let Some(post) = self.post.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // A preset no longer asked for is dropped.
             post.forget_preset(device, &gpu.queue);
-            *PRESET_LOADING.lock().unwrap() = None;
-            (self.notice.lock().unwrap()).found(
+            *PRESET_LOADING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            (self.notice.lock().unwrap_or_else(|e| e.into_inner())).found(
                 &melee_gpu::post::Screen::None,
                 &melee_gpu::preset::State::Off,
                 Instant::now(),
             );
         }
         let group = frame.map(|frame| {
-            self.bind_cache.lock().unwrap().get_or_insert(
-                device,
-                &self.layout,
-                &self.sampler,
-                frame,
-            )
+            self.bind_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert(device, &self.layout, &self.sampler, frame)
         });
         let time = gpu
             .timer
@@ -1081,14 +1116,23 @@ impl Blit {
     }
 }
 
+/// Where the frame goes in an image `w` by `h`, letterboxed to `aspect`: left, top, width and
+/// height, clamped cleanly inside `[0, w] × [0, h]`.
+fn picture_for(w: u32, h: u32, aspect: f32) -> [f32; 4] {
+    let (sw, sh) = (w as f32, h as f32);
+    let scale = (sw / aspect).min(sh);
+    let vw = (aspect * scale).min(sw);
+    let vh = scale.min(sh);
+    let x = ((sw - vw) / 2.0).max(0.0);
+    let y = ((sh - vh) / 2.0).max(0.0);
+    [x, y, vw.min(sw - x), vh.min(sh - y)]
+}
+
 /// Where the frame goes in an image `w` by `h`, letterboxed to the aspect ratio shown: left,
 /// top, width and height.
 pub fn picture(w: u32, h: u32) -> [f32; 4] {
-    let (sw, sh) = (w as f32, h as f32);
-    let aspect = *ASPECT.lock().unwrap();
-    let scale = (sw / aspect).min(sh);
-    let (vw, vh) = (aspect * scale, scale);
-    [(sw - vw) / 2.0, (sh - vh) / 2.0, vw, vh]
+    let aspect = *ASPECT.lock().unwrap_or_else(|e| e.into_inner());
+    picture_for(w, h, aspect)
 }
 
 /// The window and its swap chain.
@@ -1099,7 +1143,6 @@ pub struct Shown {
     blit: Blit,
     /// Draws the notice of a preset that failed, while it's shown.
     notice: Option<crate::ui::Painter>,
-    fullscreen: bool,
     /// The present modes the display has.
     modes: Vec<wgpu::PresentMode>,
     /// The flicker scan can copy its images (else it draws the frame again).
@@ -1123,7 +1166,7 @@ fn window_icon() -> winit::window::Icon {
 /// The window's attributes: its title, icon and first size, borderless fullscreen on its monitor
 /// when `fullscreen`.
 pub fn window_attributes(fullscreen: bool) -> winit::window::WindowAttributes {
-    let (w, h) = *SIZE.lock().unwrap();
+    let (w, h) = *SIZE.lock().unwrap_or_else(|e| e.into_inner());
     Window::default_attributes()
         .with_title(crate::channel::title())
         .with_window_icon(Some(window_icon()))
@@ -1139,12 +1182,12 @@ impl Shown {
                 .create_window(window_attributes(fullscreen))
                 .expect("a window"),
         );
-        Shown::with_window(gpu, window, fullscreen)
+        Shown::with_window(gpu, window)
     }
 
     /// The window `window` (opened before the GPU was up, [`crate::early`]), drawn on `gpu`
-    /// from now; `fullscreen` as it was opened.
-    pub fn with_window(gpu: &Gpu, window: Arc<Window>, fullscreen: bool) -> Shown {
+    /// from now.
+    pub fn with_window(gpu: &Gpu, window: Arc<Window>) -> Shown {
         let surface = gpu
             .instance
             .create_surface(window.clone())
@@ -1156,8 +1199,17 @@ impl Shown {
             .iter()
             .copied()
             .find(|f| !f.is_srgb())
-            .unwrap_or(caps.formats[0]);
-        let present_mode = PRESENT.lock().unwrap().mode(&caps.present_modes);
+            .or_else(|| caps.formats.first().copied())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} cannot present to this window (no supported surface formats)",
+                    describe(&gpu.adapter)
+                )
+            });
+        let present_mode = PRESENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mode(&caps.present_modes);
         let copyable =
             SCANNED.load(Ordering::Relaxed) && caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let config = wgpu::SurfaceConfiguration {
@@ -1172,7 +1224,11 @@ impl Shown {
             height: size.height.max(1),
             present_mode,
             desired_maximum_frame_latency: 1,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
@@ -1194,7 +1250,6 @@ impl Shown {
             config,
             blit,
             notice: None,
-            fullscreen,
             modes: caps.present_modes,
             copyable,
             feedback,
@@ -1308,14 +1363,13 @@ impl Shown {
 
     /// Whether the window is fullscreen.
     pub fn fullscreen(&self) -> bool {
-        self.fullscreen
+        self.window.fullscreen().is_some()
     }
 
     /// Makes the window borderless fullscreen on the monitor it's on, or a window again. The
     /// surface follows the resize the window then gets.
     pub fn set_fullscreen(&mut self, on: bool) {
-        if on != self.fullscreen {
-            self.fullscreen = on;
+        if on != self.fullscreen() {
             self.window
                 .set_fullscreen(on.then(|| Fullscreen::Borderless(self.window.current_monitor())));
         }
@@ -1417,12 +1471,13 @@ impl Shown {
             match notice {
                 Some(line) => {
                     let format = self.config.format;
+                    let scale = self.window.scale_factor() as f32;
                     let painter = self.notice.get_or_insert_with(|| {
                         let mut p = crate::ui::Painter::new(gpu, format);
                         p.clear = false;
                         p
                     });
-                    submission = Some(draw_notice(painter, gpu, &line, &view, w, h));
+                    submission = Some(draw_notice(painter, gpu, &line, &view, w, h, scale));
                 }
                 None => self.notice = None,
             }
@@ -1549,7 +1604,10 @@ impl GpuDone {
         if let Some(s) = &self.send {
             let _ = s.send((self.next, submission));
         } else if let Some((_, frames)) = &self.asked {
-            frames.lock().unwrap().push_back((self.next, submission));
+            frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back((self.next, submission));
         }
         self.next
     }
@@ -1560,7 +1618,7 @@ impl GpuDone {
             return self.done.try_iter().collect();
         };
         // The GPU finishes submissions in order: the first not done ends the search.
-        let mut frames = frames.lock().unwrap();
+        let mut frames = frames.lock().unwrap_or_else(|e| e.into_inner());
         let mut done = Vec::new();
         while let Some((id, index)) = frames.front() {
             let finished = melee_gpu::lost::poll(
@@ -1969,7 +2027,7 @@ mod tests {
                     ..melee_gpu::post::Filters::OFF
                 },
             );
-            draw_notice(&mut painter, &gpu, &line, &view, w, h);
+            draw_notice(&mut painter, &gpu, &line, &view, w, h, 1.0);
         }
         let row = (4 * w).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2370,6 +2428,112 @@ mod tests {
             assert!(
                 !times.is_empty(),
                 "single-submit Offscreen::present_queued must resolve and map GPU timestamps"
+            );
+        }
+    }
+
+    /// `picture_for` clamps the letterboxed viewport strictly within `[0, w] × [0, h]` across
+    /// every width `1..=3840`, representative heights, and every aspect choice so `set_viewport`
+    /// never panics from f32 rounding overshoot.
+    #[test]
+    fn picture_stays_within_viewport_bounds_across_widths_and_aspects() {
+        let heights = [1u32, 240, 480, 600, 720, 960, 1080, 1440, 2160];
+        for (aspect, _) in Aspect::CHOICES {
+            for &h in &heights {
+                let sh = h as f32;
+                for w in 1..=3840u32 {
+                    let sw = w as f32;
+                    let [x, y, vw, vh] = picture_for(w, h, aspect.shown);
+                    assert!(
+                        x >= 0.0
+                            && y >= 0.0
+                            && vw >= 0.0
+                            && vh >= 0.0
+                            && x + vw <= sw
+                            && y + vh <= sh,
+                        "viewport out of bounds for {w}x{h} aspect {:?}: [{x}, {y}, {vw}, {vh}] (x+vw={}, y+vh={})",
+                        aspect,
+                        x + vw,
+                        y + vh
+                    );
+                }
+            }
+        }
+    }
+
+    /// Standalone overlays (`overlay_input`, `viewer::bar`) honour HiDPI `scale_factor()` via
+    /// `native_pixels_per_point`, size `screen_rect` by `scale * zoom_factor`, clamp invalid
+    /// scales to `1.0`, and return physical-pixel bounds for `viewer::bar`.
+    #[test]
+    fn overlays_scale_cleanly_for_hidpi() {
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.5);
+        // `set_zoom_factor` takes effect on the pass following the call in egui.
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let (w, h) = (1920u32, 1080u32);
+
+        let (in1, ppp1) = overlay_input(&ctx, w, h, 1.0);
+        let (in2, ppp2) = overlay_input(&ctx, w, h, 2.0);
+        assert_eq!(ppp1, 1.5);
+        assert_eq!(ppp2, 3.0);
+        assert_eq!(
+            in1.viewports[&egui::ViewportId::ROOT].native_pixels_per_point,
+            Some(1.0)
+        );
+        assert_eq!(
+            in2.viewports[&egui::ViewportId::ROOT].native_pixels_per_point,
+            Some(2.0)
+        );
+        assert_eq!(in1.screen_rect.unwrap().size(), egui::vec2(1280.0, 720.0));
+        assert_eq!(in2.screen_rect.unwrap().size(), egui::vec2(640.0, 360.0));
+
+        // egui produces matching output pixels_per_point for both scales.
+        let out1 = ctx.run_ui(in1, |_| {});
+        let out2 = ctx.run_ui(in2, |_| {});
+        assert_eq!(out1.pixels_per_point, 1.5);
+        assert_eq!(out2.pixels_per_point, 3.0);
+
+        // Non-finite or non-positive scale factors fall back to 1.0.
+        for bad in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            let (inp, ppp) = overlay_input(&ctx, w, h, bad);
+            assert_eq!(ppp, 1.5, "bad scale {bad:?}");
+            assert_eq!(
+                inp.viewports[&egui::ViewportId::ROOT].native_pixels_per_point,
+                Some(1.0)
+            );
+        }
+
+        // End-to-end check on `viewer::bar`: at scale 2.0 its physical-pixel rect stays inside
+        // the target and is taller in physical pixels than at scale 1.0.
+        if let Some(gpu) = Gpu::for_tests() {
+            let out = target(&gpu, w, h);
+            let view = out.create_view(&Default::default());
+            let mut painter = crate::ui::Painter::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+            painter.clear = false;
+            let bar_text = crate::viewer::BarText {
+                status: "Paused".into(),
+                time: "0:10 (frame 477) / 2:00".into(),
+                progress: 0.25,
+                meter: None,
+            };
+            // Warm up two frames at each scale so egui settles the anchored Area size.
+            let _ = crate::viewer::bar(&mut painter, &gpu, &bar_text, &view, w, h, 1.0);
+            let r1 = crate::viewer::bar(&mut painter, &gpu, &bar_text, &view, w, h, 1.0).0;
+            let _ = crate::viewer::bar(&mut painter, &gpu, &bar_text, &view, w, h, 2.0);
+            let r2 = crate::viewer::bar(&mut painter, &gpu, &bar_text, &view, w, h, 2.0).0;
+            let h1 = r1.max_y - r1.min_y;
+            let h2 = r2.max_y - r2.min_y;
+            assert!(
+                r1.min_x >= 0.0 && r1.max_x <= w as f32 && r1.min_y >= 0.0 && r1.max_y <= h as f32,
+                "scale 1.0 bar out of bounds: {r1:?}"
+            );
+            assert!(
+                r2.min_x >= 0.0 && r2.max_x <= w as f32 && r2.min_y >= 0.0 && r2.max_y <= h as f32,
+                "scale 2.0 bar out of bounds: {r2:?}"
+            );
+            assert!(
+                h2 > h1 * 1.5,
+                "expected scale 2.0 bar physical height ({h2}) > 1.5x scale 1.0 ({h1})"
             );
         }
     }
