@@ -363,6 +363,94 @@ fn set_tev_mode_invalidates_cached_material_records() {
     );
 }
 
+/// `Materials::end_frame` prunes expired per-frame (`frame: Some(old)`) and stale unused
+/// resolved texture entries every 60 frames while keeping current and recently used entries.
+#[test]
+fn end_frame_prunes_expired_and_stale_resolved_textures() {
+    let mut materials = material::Materials::default();
+    let expired_per_frame = [1, 0, 0, 0, 0];
+    let current_per_frame = [2, 0, 0, 0, 0];
+    let stale_persistent = [3, 0, 0, 0, 0];
+    let recent_persistent = [4, 0, 0, 0, 0];
+
+    materials.insert_test_texture(expired_per_frame, Some(59), 59);
+    materials.insert_test_texture(current_per_frame, Some(60), 60);
+    materials.insert_test_texture(stale_persistent, None, 0);
+    materials.insert_test_texture(recent_persistent, None, 120);
+
+    // Non-multiple of 60 does not prune.
+    materials.end_frame(59);
+    assert_eq!(materials.texture_count(), 4);
+
+    // Frame 60 prunes the expired per-frame entry (frame 59 != 60) and keeps the rest.
+    materials.end_frame(60);
+    assert!(!materials.has_texture(&expired_per_frame));
+    assert!(materials.has_texture(&current_per_frame));
+    assert!(materials.has_texture(&stale_persistent));
+    assert!(materials.has_texture(&recent_persistent));
+
+    // Frame 660 prunes the now-expired per-frame entry and the stale persistent entry
+    // (660 - 0 >= 600), while keeping the recently used entry (660 - 120 = 540 < 600).
+    materials.end_frame(660);
+    assert!(!materials.has_texture(&current_per_frame));
+    assert!(!materials.has_texture(&stale_persistent));
+    assert!(materials.has_texture(&recent_persistent));
+}
+
+/// A cache hit in `Renderer::material_textures` refreshes `Resolved::last_used` so repeatedly
+/// sampled textures survive `Materials::end_frame`, while un-hit and per-frame entries are pruned.
+#[test]
+fn material_textures_hit_refreshes_last_used_and_end_frame_prunes_stale() {
+    let Some(mut r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    struct DynamicMem(Vec<u8>);
+    impl Memory for DynamicMem {
+        fn read(&self, phys: u32, out: &mut [u8]) {
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = self.0[(phys as usize + i) % self.0.len()];
+            }
+        }
+    }
+
+    let mut rng = Rng(0x51C0_FFEE_1234_5678);
+    let stable_mem = memory(&mut rng);
+    let dynamic_mem = DynamicMem(stable_mem.0.clone());
+
+    let tex_state = |addr: u32| {
+        let mut s = State::new();
+        s.bp[0x88] = 7 | (7 << 10) | (6 << 20); // 8x8 RGBA8
+        s.bp[0x94] = addr >> 5;
+        s
+    };
+    let s_kept = tex_state(0x0000);
+    let s_stale = tex_state(0x1000);
+    let s_per_frame = tex_state(0x2000);
+
+    // Frame 1: resolve all three textures (two stable, one per-frame).
+    r.frame = 1;
+    let _ = r.material_textures(&s_kept, 1, &stable_mem);
+    let _ = r.material_textures(&s_stale, 1, &stable_mem);
+    let _ = r.material_textures(&s_per_frame, 1, &dynamic_mem);
+    assert_eq!(r.materials.texture_count(), 3);
+
+    // Frame 300: hit only `s_kept` (must refresh its `last_used` to 300).
+    r.frame = 300;
+    let kept_before = r.materials.stats.textures_kept;
+    let _ = r.material_textures(&s_kept, 1, &stable_mem);
+    assert_eq!(r.materials.stats.textures_kept, kept_before + 1);
+
+    // Frame 660: `s_per_frame` (frame 1 != 660) and `s_stale` (660 - 1 >= 600) are pruned,
+    // while `s_kept` (660 - 300 = 360 < 600) survives.
+    r.materials.end_frame(660);
+    assert_eq!(
+        r.materials.texture_count(),
+        1,
+        "only the recently hit texture entry should survive end_frame(660)"
+    );
+}
+
 trait CloneState {
     fn clone_state(&self) -> State;
 }

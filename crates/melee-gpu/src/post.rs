@@ -323,9 +323,61 @@ impl Post {
         self.preset.wait();
     }
 
-    /// Drops the preset, when the filters no longer pass through here.
+    /// Drops the preset and releases cached intermediate textures and frame bind groups when
+    /// the filters no longer pass through here.
     pub fn forget_preset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.preset.want(None, device, queue);
+        self.release_unused(&Filters::OFF);
+    }
+
+    /// Releases cached intermediate textures and frame bind groups that `filters` does not use.
+    pub fn release_unused(&mut self, filters: &Filters) {
+        if filters.is_off() {
+            self.mid = None;
+            self.screen_mids = [None, None, None];
+            self.frame_groups.clear();
+            return;
+        }
+        match filters.screen {
+            Screen::None => {
+                self.screen_mids = [None, None, None];
+                if filters.sharpening.is_none() {
+                    self.mid = None;
+                }
+            }
+            Screen::Crt => {
+                self.mid = None;
+                if filters.supersampling <= 1 {
+                    self.screen_mids[0] = None;
+                }
+                if filters.sharpening.is_none() {
+                    self.screen_mids[1] = None;
+                }
+                self.screen_mids[2] = None;
+            }
+            Screen::Preset(_) | Screen::Royale(_) => {
+                if self.preset.is_ready() {
+                    self.mid = None;
+                    if filters.sharpening.is_none() {
+                        self.screen_mids[1] = None;
+                    }
+                } else {
+                    self.screen_mids = [None, None, None];
+                    if filters.sharpening.is_none() {
+                        self.mid = None;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_state(&self) -> (bool, [bool; 3], usize) {
+        (
+            self.mid.is_some(),
+            self.screen_mids.each_ref().map(Option::is_some),
+            self.frame_groups.len(),
+        )
     }
 
     fn want(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, filters: &Filters) {
@@ -479,6 +531,7 @@ impl Post {
         if poll_preset {
             self.want(device, queue, filters);
         }
+        self.release_unused(filters);
         if filters.screen != Screen::None
             && self.encode_screen(
                 device,
@@ -594,6 +647,8 @@ impl Post {
                 gpu_time::writes(&time),
             );
             source_mid = Some(0);
+        } else {
+            self.screen_mids[0] = None;
         }
         if let Some(strength) = filters.sharpening {
             let sharpness = strength.min(100) as f32 / 100.0;

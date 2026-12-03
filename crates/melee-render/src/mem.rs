@@ -561,17 +561,43 @@ impl Space {
             self.write_gen.fetch_add(1, Ordering::Release);
             return;
         }
-        let mut ranges = self.ranges.write().unwrap();
-        let frame = ranges.frame;
-        for d in &mut ranges.dynamic {
-            if addr >= d.start && addr < d.start + d.size {
-                let at = (addr - d.start) as usize;
-                let n = bytes.len().min(d.bytes.len() - at);
-                d.bytes[at..at + n].copy_from_slice(&bytes[..n]);
-                d.used.store(frame, Ordering::Relaxed);
+        {
+            let ranges = self.ranges.read().unwrap();
+            let i = ranges.dynamic.partition_point(|d| d.start <= addr);
+            let Some(d) = i
+                .checked_sub(1)
+                .and_then(|i| ranges.dynamic.get(i))
+                .filter(|d| addr < d.start + d.size)
+            else {
+                return;
+            };
+            let at = (addr - d.start) as usize;
+            let n = bytes.len().min(d.bytes.len() - at);
+            if d.bytes[at..at + n] == bytes[..n] {
+                d.used.store(ranges.frame, Ordering::Relaxed);
+                return;
             }
         }
-        self.write_gen.fetch_add(1, Ordering::Release);
+        let mut ranges = self.ranges.write().unwrap();
+        let frame = ranges.frame;
+        let mut changed = false;
+        let i = ranges.dynamic.partition_point(|d| d.start <= addr);
+        if let Some(d) = i
+            .checked_sub(1)
+            .and_then(|i| ranges.dynamic.get_mut(i))
+            .filter(|d| addr < d.start + d.size)
+        {
+            let at = (addr - d.start) as usize;
+            let n = bytes.len().min(d.bytes.len() - at);
+            if d.bytes[at..at + n] != bytes[..n] {
+                d.bytes[at..at + n].copy_from_slice(&bytes[..n]);
+                changed = true;
+            }
+            d.used.store(frame, Ordering::Relaxed);
+        }
+        if changed {
+            self.write_gen.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Maps the executable's text and data sections (`main.dol`'s header: 18 file offsets,
@@ -1064,5 +1090,42 @@ mod tests {
         space.addr(&data, at(31, 0));
         assert!(space.reclaims() > 0);
         assert!(space.write_gen() > g_before_reclaim);
+    }
+
+    /// Rewriting identical bytes to a dynamic image takes the read-lock fast path without bumping
+    /// `write_gen`, while writing different bytes updates memory and bumps `write_gen`.
+    #[test]
+    fn dynamic_write_identical_bytes_keeps_write_gen_unchanged() {
+        let data = archives(0, 1);
+        let space = Space::default();
+        space.begin_frame(&[]);
+        let addr = space.dynamic(Dynamic::EraseDepth, 64);
+
+        let initial = [0xFFu8; 32];
+        let g0 = space.write_gen();
+        space.write(addr, &initial);
+        let g1 = space.write_gen();
+        assert!(g1 > g0, "first write of distinct bytes must bump write_gen");
+
+        // Rewriting the exact same slice across frames must not bump `write_gen`, while still
+        // updating `used` so the image is kept alive.
+        space.begin_frame(&[]);
+        space.write(addr, &initial);
+        assert_eq!(
+            space.write_gen(),
+            g1,
+            "identical dynamic write must not bump write_gen"
+        );
+        let mut readback = [0u8; 32];
+        space.read(&data, addr, &mut readback);
+        assert_eq!(readback, initial);
+
+        // Writing changed bytes must update memory and bump `write_gen`.
+        let updated = [0x5Au8; 32];
+        space.write(addr, &updated);
+        let g2 = space.write_gen();
+        assert!(g2 > g1, "changed dynamic write must bump write_gen");
+        space.read(&data, addr, &mut readback);
+        assert_eq!(readback, updated);
     }
 }

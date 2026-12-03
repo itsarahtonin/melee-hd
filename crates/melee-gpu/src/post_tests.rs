@@ -289,6 +289,73 @@ fn draw_into_matches_draw_across_repeated_frames() {
     }
 }
 
+/// `Post::release_unused` (and `Post::forget_preset`) releases cached intermediate textures and
+/// frame bind groups that the active filter configuration no longer uses.
+#[test]
+fn release_unused_drops_inactive_intermediates_and_frame_groups() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (w, h) = (32, 24);
+    let rgba = vec![128u8; (w * 2 * h * 2 * 4) as usize];
+    let frame = texture(&device, &queue, w * 2, h * 2, &rgba);
+    let mut post = Post::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+
+    // Sharpening populates `mid` and `frame_groups`.
+    let sharpen = Filters {
+        supersampling: 1,
+        sharpening: Some(50),
+        screen: Screen::None,
+    };
+    let _ = post.image(&device, &queue, &frame, w, h, &sharpen);
+    let (has_mid, screen_mids, groups) = post.cached_state();
+    assert!(has_mid, "sharpening must allocate mid");
+    assert_eq!(screen_mids, [false, false, false]);
+    assert!(groups > 0, "draw must cache frame bind group");
+
+    // Switching to CRT + supersampling + sharpening drops `mid` and populates `screen_mids[0..2]`.
+    let crt_full = Filters {
+        supersampling: 2,
+        sharpening: Some(50),
+        screen: Screen::Crt,
+    };
+    let _ = post.image(&device, &queue, &frame, w, h, &crt_full);
+    let (has_mid, screen_mids, groups) = post.cached_state();
+    assert!(!has_mid, "CRT mode must release unused mid");
+    assert_eq!(screen_mids, [true, true, false]);
+    assert!(groups > 0);
+
+    // Turning off supersampling and sharpening under CRT drops `screen_mids[0]` and `screen_mids[1]`.
+    let crt_only = Filters {
+        supersampling: 1,
+        sharpening: None,
+        screen: Screen::Crt,
+    };
+    post.release_unused(&crt_only);
+    let (has_mid, screen_mids, _) = post.cached_state();
+    assert!(!has_mid);
+    assert_eq!(screen_mids, [false, false, false]);
+
+    // Re-populate `screen_mids` and `frame_groups`, then turn filters off via `release_unused`.
+    let _ = post.image(&device, &queue, &frame, w, h, &crt_full);
+    post.release_unused(&Filters::OFF);
+    assert_eq!(
+        post.cached_state(),
+        (false, [false, false, false], 0),
+        "release_unused(&Filters::OFF) must clear mid, screen_mids, and frame_groups"
+    );
+
+    // `forget_preset` must likewise drop `mid`, `screen_mids`, and `frame_groups`.
+    let _ = post.image(&device, &queue, &frame, w, h, &sharpen);
+    assert!(post.cached_state().0 && post.cached_state().2 > 0);
+    post.forget_preset(&device, &queue);
+    assert_eq!(
+        post.cached_state(),
+        (false, [false, false, false], 0),
+        "forget_preset must release cached intermediates and frame_groups"
+    );
+}
+
 /// Serializes preset tests that observe process-wide `preset::ERROR_SCOPE` / `ACTIVE_LOADERS`.
 #[cfg(feature = "presets")]
 static PRESET_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());

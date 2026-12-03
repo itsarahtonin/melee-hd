@@ -168,6 +168,8 @@ struct Resolved {
     span: (u32, u32),
     /// The frame it holds for, when its bytes are hashed every frame.
     frame: Option<u64>,
+    /// The last frame a draw resolved or hit this entry.
+    last_used: u64,
     /// Its palette's offset in texture memory and the bytes it read there.
     tlut: Option<(usize, Box<[u8]>)>,
 }
@@ -249,7 +251,8 @@ impl Materials {
         self.last_uniforms = None;
     }
 
-    /// Between frames: materials unused for a while go.
+    /// Between frames: materials and resolved textures unused for a while go, along with expired
+    /// per-frame resolved textures.
     pub(crate) fn end_frame(&mut self, frame: u64) {
         if !frame.is_multiple_of(60) {
             return;
@@ -264,8 +267,41 @@ impl Materials {
                 self.free.push(at as u32);
             }
         }
+        self.textures.retain(|_, r| {
+            r.frame.is_none_or(|f| f == frame) && frame.saturating_sub(r.last_used) < KEPT_FOR
+        });
         self.last = None;
         self.last_uniforms = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_texture(
+        &mut self,
+        regs: [u32; 5],
+        frame: Option<u64>,
+        last_used: u64,
+    ) {
+        self.textures.insert(
+            regs,
+            Resolved {
+                id: 0,
+                levels: 1,
+                span: (0, 32),
+                frame,
+                last_used,
+                tlut: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_texture(&self, regs: &[u32; 5]) -> bool {
+        self.textures.contains_key(regs)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn texture_count(&self) -> usize {
+        self.textures.len()
     }
 }
 
@@ -487,7 +523,7 @@ impl Renderer {
                 }
             }
             let frame = self.frame;
-            let kept = self.materials.textures.get(&regs).filter(|r| {
+            let kept = self.materials.textures.get_mut(&regs).filter(|r| {
                 r.frame.is_none_or(|f| f == frame)
                     && r.tlut.as_ref().is_none_or(|(at, bytes)| {
                         state.tmem.get(*at..*at + bytes.len()) == Some(&bytes[..])
@@ -496,6 +532,7 @@ impl Renderer {
             if let Some(r) = kept {
                 let (id, l) = (r.id, r.levels);
                 if let Some(Some(entry)) = self.textures.get_mut(id as usize) {
+                    r.last_used = frame;
                     entry.last_used = frame;
                     self.materials.stats.textures_kept += 1;
                     ids[map] = id;
@@ -523,6 +560,7 @@ impl Renderer {
                     levels: l,
                     span: (image.address & crate::PHYS_MASK, image.size()),
                     frame: per_frame.then_some(frame),
+                    last_used: frame,
                     tlut,
                 },
             );
