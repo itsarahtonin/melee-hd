@@ -336,9 +336,10 @@ impl Gone {
         }
     }
 
-    /// Whether copy number `copy` to `address` went with it.
-    pub fn takes(&self, address: u32, copy: u64) -> bool {
-        (self.start..self.end).contains(&address) && copy <= self.copy
+    /// Whether copy number `copy` spanning `start..end` went with it.
+    pub fn takes(&self, start: u32, end: u32, copy: u64) -> bool {
+        melee_gx::overlaps(start, end.saturating_sub(start), self.start, self.end)
+            && copy <= self.copy
     }
 }
 

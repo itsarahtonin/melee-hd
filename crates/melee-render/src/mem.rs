@@ -276,6 +276,8 @@ pub struct Space {
     /// Monotonic counter bumped whenever visible memory bytes change (writes, reclaims,
     /// overlay mutations, display-list patches, or DOL loads).
     write_gen: AtomicU64,
+    /// Lock-free mirror of `ranges.reclaims`, updated under `ranges` write lock before release.
+    reclaims: AtomicU64,
 }
 
 /// Per-`Space` generation prefix so two distinct `Space` instances never share a `write_gen` value.
@@ -296,6 +298,7 @@ impl Default for Space {
             overlay: Mutex::new(Vec::new()),
             overlaid: AtomicBool::new(false),
             write_gen: AtomicU64::new(NEXT_SPACE_GEN.fetch_add(1, Ordering::Relaxed) << 36),
+            reclaims: AtomicU64::new(0),
         }
     }
 }
@@ -407,14 +410,15 @@ impl Space {
             pinned: AtomicBool::new(false),
         });
         if ranges.reclaims != reclaims_before {
+            self.reclaims.store(ranges.reclaims, Ordering::Release);
             self.write_gen.fetch_add(1, Ordering::Release);
         }
         start + r.offset
     }
 
-    /// How many ranges have gone back so far.
+    /// How many ranges have gone back so far (lock-free).
     pub fn reclaims(&self) -> u64 {
-        self.ranges.read().unwrap().reclaims
+        self.reclaims.load(Ordering::Acquire)
     }
 
     /// The ranges (start, end) that went back since there had been `seen` ([`Space::reclaims`]),
@@ -499,6 +503,7 @@ impl Space {
             },
         );
         if ranges.reclaims != reclaims_before {
+            self.reclaims.store(ranges.reclaims, Ordering::Release);
             self.write_gen.fetch_add(1, Ordering::Release);
         }
         start

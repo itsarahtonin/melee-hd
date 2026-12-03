@@ -469,8 +469,8 @@ fn a_newer_copy_outlives_an_older_one_written_over() {
             copy: 0
         }]
     );
-    assert!(gone[0].takes(0x1000, 0));
-    assert!(!gone[0].takes(0x1C00, 1));
+    assert!(gone[0].takes(0x1000, 0x2000, 0));
+    assert!(!gone[0].takes(0x1C00, 0x1D80, 1));
     // The newer copy goes when the game writes over it in turn.
     footprints.new_frame();
     assert_eq!(footprints.take_if_overwritten(0x1C00, &ram), None);
@@ -485,7 +485,7 @@ fn a_newer_copy_outlives_an_older_one_written_over() {
         })
     );
     // Memory that holds other bytes takes every copy in it, however late.
-    assert!(copy::Gone::all(0x1000, 0x2000).takes(0x1C00, u64::MAX - 1));
+    assert!(copy::Gone::all(0x1000, 0x2000).takes(0x1C00, 0x1D80, u64::MAX - 1));
 }
 
 /// A depth copy to Z24X8 lays depth out as RGBA8: alpha 255 and z's high byte, then its middle
@@ -583,14 +583,14 @@ fn footprints_contiguous_read_and_skip_already_checked_in_same_frame() {
         "take_overwritten must skip already-checked f1"
     );
     assert_eq!(gone.len(), 1);
-    assert!(gone[0].takes(0x3000, 1));
+    assert!(gone[0].takes(0x3000, 0x3400, 1));
 
     // After new_frame, f1 is checked again and detects writes.
     fp.new_frame();
     ram.bytes.borrow_mut()[0x1040] = 0x77;
     let gone2 = fp.take_overwritten(&ram);
     assert_eq!(gone2.len(), 1);
-    assert!(gone2[0].takes(0x1000, 0));
+    assert!(gone2[0].takes(0x1000, 0x1400, 0));
 }
 
 /// When `Memory::write_generation` reports `Some(gen)`, `Footprints` skips hashing entries already
@@ -654,5 +654,76 @@ fn footprints_skip_hashing_when_write_generation_is_unchanged() {
     let gone = fp.take_overwritten(&ram);
     assert_eq!(ram.reads.get(), 3);
     assert_eq!(gone.len(), 1);
-    assert!(gone[0].takes(0x1000, 0));
+    assert!(gone[0].takes(0x1000, 0x1400, 0));
+}
+
+/// A `copy::Gone` range that overlaps the middle or tail of an earlier GPU copy (without
+/// containing its start address) still invalidates that GPU copy and any `on_cpu` span entry.
+#[test]
+fn mid_copy_span_overlap_invalidates_gpu_copy_and_on_cpu() {
+    // Pure `Gone::takes` span overlap check: copy spans 0x1000..0x2000, gone is 0x1800..0x2400.
+    let gone = copy::Gone {
+        start: 0x1800,
+        end: 0x2400,
+        copy: 5,
+    };
+    assert!(
+        gone.takes(0x1000, 0x2000, 4),
+        "mid-copy overlap must invalidate earlier copy"
+    );
+    assert!(
+        !gone.takes(0x1000, 0x2000, 6),
+        "newer copy number must survive"
+    );
+    assert!(
+        !gone.takes(0x0800, 0x1800, 4),
+        "adjacent non-overlapping span must survive"
+    );
+    assert!(
+        !gone.takes(0x2400, 0x3000, 4),
+        "disjoint later span must survive"
+    );
+
+    // End-to-end Renderer::forget check on both gpu_copies and on_cpu.
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    let addr = 0x0002_0000;
+    let fp = copy::Footprint {
+        address: addr,
+        stride: 0x100,
+        row_bytes: 0x100,
+        rows: 8, // spans 0x20000..0x20800
+    };
+    r.gpu_copies.insert(
+        addr,
+        copy::Copied {
+            id: None,
+            copy: 2,
+            format: 4,
+            width: 32,
+            height: 32,
+            footprint: fp,
+            scaled: None,
+        },
+    );
+    let cpu_addr = 0x0003_0000;
+    r.on_cpu.insert(cpu_addr, (cpu_addr, cpu_addr + 0x800));
+
+    // Mid-span invalidation at +0x400..+0x600 does not contain the start address of either entry.
+    r.forget(copy::Gone {
+        start: addr + 0x400,
+        end: addr + 0x600,
+        copy: 2,
+    });
+    assert!(
+        !r.gpu_copies.contains_key(&addr),
+        "mid-copy span overlap must evict gpu_copies entry"
+    );
+
+    r.forget(copy::Gone::all(cpu_addr + 0x400, cpu_addr + 0x600));
+    assert!(
+        !r.on_cpu.contains_key(&cpu_addr),
+        "mid-copy span overlap must evict on_cpu entry"
+    );
 }

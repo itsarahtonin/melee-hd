@@ -667,8 +667,8 @@ impl Renderer {
             return;
         };
         // Its later copies go to memory too, rather than back and forth.
-        self.on_cpu.insert(address);
         let (start, end) = c.footprint.span();
+        self.on_cpu.insert(address, (start, end));
         self.materials.forget(start & PHYS_MASK, end & PHYS_MASK);
         let Some(texels) = self.read_copy_texels(&c) else {
             return;
@@ -698,8 +698,12 @@ impl Renderer {
     pub(crate) fn forget(&mut self, gone: copy::Gone) {
         let (start, end) = (gone.start, gone.end);
         self.materials.forget(start & PHYS_MASK, end & PHYS_MASK);
-        self.gpu_copies.retain(|&a, c| !gone.takes(a, c.copy));
-        self.on_cpu.retain(|a| !(start..end).contains(a));
+        self.gpu_copies.retain(|_, c| {
+            let (cs, ce) = c.footprint.span();
+            !gone.takes(cs, ce, c.copy)
+        });
+        self.on_cpu
+            .retain(|_, &mut (cs, ce)| !melee_gx::overlaps(cs, ce.saturating_sub(cs), start, end));
         let (start, end) = (start & PHYS_MASK, end & PHYS_MASK);
         self.copies.retain(|(a, b, copy)| {
             *copy > gone.copy || *a as usize + b.len() <= start as usize || *a >= end

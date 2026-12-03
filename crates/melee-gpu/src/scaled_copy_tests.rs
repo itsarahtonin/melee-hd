@@ -273,7 +273,7 @@ fn scale_above_one_skips_native_copy_and_materializes_from_scaled() {
     sample.bp[melee_gx::texture::reg(melee_gx::texture::SETIMAGE3, 0)] = addr >> 5;
     let _ = r.texture_resolved(&sample, 0, &NoMemory);
     assert!(!r.gpu_copies.contains_key(&addr));
-    assert!(r.on_cpu.contains(&addr));
+    assert!(r.on_cpu.contains_key(&addr));
     assert!(
         r.copies.iter().any(|(at, _, _)| *at == addr),
         "materialize on scaled-only copy must populate r.copies"

@@ -949,7 +949,7 @@ pub fn lerp_mtx(a: &Mtx34, b: &Mtx34, t: f32) -> Mtx34 {
 
 /// A moving object's matrix at t: B's if it moved more than [`JUMP`], else [`blend_mtx`].
 pub fn moving_mtx(a: &Mtx34, b: &Mtx34, t: f32) -> Mtx34 {
-    if distance(translation(a), translation(b)) > JUMP {
+    if exceeds(distance(translation(a), translation(b)), JUMP) {
         *b
     } else {
         blend_mtx(a, b, t)
@@ -992,7 +992,7 @@ pub fn blend_camera(a: &CameraView, b: &CameraView, t: f32) -> Option<CameraView
         (Some(da), Some(db)) if da.mirrored == db.mirrored => {
             let (ea, eb) = (da.eye(&a.view_mtx)?, db.eye(&b.view_mtx)?);
             let dot = quat_dot(da.q, db.q).abs().min(1.0);
-            if distance(ea, eb) > CUT_DISTANCE || 2.0 * dot.acos() > CUT_ANGLE {
+            if exceeds(distance(ea, eb), CUT_DISTANCE) || exceeds(2.0 * dot.acos(), CUT_ANGLE) {
                 return None;
             }
             if t <= 0.0 {
@@ -1014,7 +1014,10 @@ pub fn blend_camera(a: &CameraView, b: &CameraView, t: f32) -> Option<CameraView
             v.view_mtx.m[2][3] = -r.z;
         }
         _ => {
-            if distance(translation(&a.view_mtx), translation(&b.view_mtx)) > CUT_DISTANCE {
+            if exceeds(
+                distance(translation(&a.view_mtx), translation(&b.view_mtx)),
+                CUT_DISTANCE,
+            ) {
                 return None;
             }
             if t <= 0.0 {
@@ -1902,5 +1905,51 @@ mod tests {
         .sis_text(&jumped, jumped.view, 0, false)
         .expect("blended");
         assert!(jp5.from_rects.is_none());
+    }
+
+    /// Non-finite camera or moving-object inputs snap cleanly to B instead of propagating NaN
+    /// through `distance(...) > limit`.
+    #[test]
+    fn nan_camera_and_moving_mtx_snap_to_b() {
+        let mut a_mtx = Mtx34::IDENTITY;
+        a_mtx.m[0][3] = f32::NAN;
+        let b_mtx = Mtx34::translation(4.0, 5.0, 6.0);
+
+        let moved = moving_mtx(&a_mtx, &b_mtx, 0.5);
+        assert_eq!(
+            moved, b_mtx,
+            "moving_mtx with NaN translation must snap to B"
+        );
+
+        // Decomposable camera (identity 3x3 + NaN translation -> NaN eye distance).
+        let cam_b = CameraView {
+            viewport: [0.0, 640.0, 0.0, 480.0],
+            scissor: [0, 640, 0, 480],
+            projection_type: cobj::PERSPECTIVE,
+            projection: [45.0, 4.0 / 3.0, 0.0, 0.0],
+            near: 1.0,
+            far: 1000.0,
+            view_mtx: b_mtx,
+        };
+        let cam_a = CameraView {
+            view_mtx: a_mtx,
+            ..cam_b
+        };
+        assert!(
+            blend_camera(&cam_a, &cam_b, 0.5).is_none(),
+            "blend_camera with NaN eye must cut (snap to B)"
+        );
+
+        // Degenerate camera (zero 3x3 fallback branch + NaN translation).
+        let mut deg_a = Mtx34::default();
+        deg_a.m[1][3] = f32::NAN;
+        let cam_deg = CameraView {
+            view_mtx: deg_a,
+            ..cam_b
+        };
+        assert!(
+            blend_camera(&cam_deg, &cam_b, 0.5).is_none(),
+            "blend_camera fallback branch with NaN translation must cut (snap to B)"
+        );
     }
 }

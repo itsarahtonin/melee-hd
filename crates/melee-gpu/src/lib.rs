@@ -88,7 +88,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use melee_gx::{Draw, Memory, Sink, State, vertex};
 
@@ -397,7 +397,9 @@ pub struct Renderer {
     /// encoding them overlaps the stream.
     pub(crate) flush_at: Option<usize>,
     /// Copy addresses sampled another way than copied, whose copies are encoded into memory.
-    on_cpu: FxHashSet<u32>,
+    /// Copy destinations that fell back to CPU bytes (address -> footprint `(start, end)`), so
+    /// later copies there skip the GPU path until that span is forgotten.
+    on_cpu: FxHashMap<u32, (u32, u32)>,
     scratch: Scratch,
     built: Built,
     /// The last alpha test register and whether it can fail.
@@ -1061,7 +1063,7 @@ impl Renderer {
             }
             self.materials.end_frame(self.frame);
         } else if let Some(request) = copy::request(state, value)
-            && !self.on_cpu.contains(&request.footprint.address)
+            && !self.on_cpu.contains_key(&request.footprint.address)
         {
             self.gpu_copy(&request);
             if self.copies_to_memory.contains(&request.format) {

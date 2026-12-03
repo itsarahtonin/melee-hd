@@ -170,3 +170,66 @@ fn a_reused_range_draws_the_new_archive() {
 fn a_reused_range_draws_the_new_archive_threaded() {
     check(true);
 }
+
+/// Under `Gpu::run_streamed` (fast renderer), `Gpu::begin` runs before the frame's draws allocate
+/// archives; a mid-frame `Space` reclaim must still call `forget_reclaimed` before the next piece
+/// draws, so archive B at A's old addresses draws green rather than A's stale red texture.
+#[test]
+fn a_reused_range_draws_the_new_archive_streamed() {
+    let Some(mut renderer) = melee_gpu::testing::renderer() else {
+        return;
+    };
+    renderer.xfb_on_gpu = true;
+    renderer.xfb_readback = true;
+    let mut gpu = Gpu::fast(renderer, true);
+    let mut data = Archives::default();
+    let a = data.add(texture_archive(0xF800));
+    let filler = data.add(Archive::raw(&vec![
+        0;
+        (ARCHIVES.end - ARCHIVES.start) as usize
+            - 0x80
+    ]));
+    let b = data.add(texture_archive(0x07E0));
+    let mut game = Game::default();
+    game.objs.display.cameras = vec![camera()];
+    let mut frames = Frames::new();
+    let mut out = [[0u8; 4]; 2];
+    for (i, archive) in [a, b].into_iter().enumerate() {
+        let id = SObjId(
+            game.objs
+                .sobjs
+                .alloc(sprite(DataRef { archive, offset: 0 })),
+        );
+        let draws = [
+            Draw::Camera(CObjId(0), 0),
+            Draw::SpriteSetup,
+            Draw::SObj(id),
+            Draw::SpriteEnd,
+            Draw::EndCamera,
+        ];
+        let f = gpu
+            .run_streamed(&mut frames, &game, &data, &draws, None, None)
+            .pop()
+            .expect("a frame");
+        if i == 0 {
+            frames.space.addr(
+                &data,
+                DataRef {
+                    archive: filler,
+                    offset: 0,
+                },
+            );
+        }
+        let at = ((f.height / 2 * f.width + f.width / 2) * 4) as usize;
+        out[i] = f.rgba[at..at + 4].try_into().unwrap();
+        game.objs.sobjs.free(id.0);
+    }
+    let red = |p: [u8; 4]| p[0] > 200 && p[1] < 60 && p[2] < 60;
+    let green = |p: [u8; 4]| p[1] > 200 && p[0] < 60 && p[2] < 60;
+    assert!(red(out[0]), "A's sprite is red: {:?}", out[0]);
+    assert!(
+        green(out[1]),
+        "B's sprite after mid-frame streamed reclaim is green: {:?}",
+        out[1]
+    );
+}

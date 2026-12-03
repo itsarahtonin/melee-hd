@@ -229,17 +229,25 @@ impl Memory for Quiet<'_> {
     }
 }
 
-/// Clears a new renderer's EFB as `GXInit` sets the copy's clear up: black and the farthest
-/// depth, color, alpha and depth all written. A new state has none of `GXInit`'s registers
-/// yet, and a clear with it writes no depth, leaving the depth buffer as it was made, all
-/// nearest: every depth-tested draw of the first frame would fail.
-fn clear_new(renderer: &mut Renderer) {
+/// Synthetic GX state for clearing a fresh EFB before any frame has initialized BP clear
+/// registers: `GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE)`, color and alpha updates, farthest depth.
+fn initial_clear_state() -> State {
     let mut s = State::new();
     // `GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE)`, color and alpha updates, the clear's depth.
     s.bp[0x40] = 0x17;
     s.bp[0x41] = 0x18;
     s.bp[0x51] = 0xFF_FFFF;
-    renderer.clear_efb(&s);
+    // Mark registers dirty so `Threaded::resize_efb` forwards this clear state in its delta.
+    s.track_changes();
+    s
+}
+
+/// Clears a new renderer's EFB as `GXInit` sets the copy's clear up: black and the farthest
+/// depth, color, alpha and depth all written. A new state has none of `GXInit`'s registers
+/// yet, and a clear with it writes no depth, leaving the depth buffer as it was made, all
+/// nearest: every depth-tested draw of the first frame would fail.
+fn clear_new(renderer: &mut Renderer) {
+    renderer.clear_efb(&initial_clear_state());
 }
 
 /// The texture an image description (`HSD_ImageDesc` at `d`) and palette (`HSD_TlutDesc` at
@@ -440,12 +448,19 @@ impl Gpu {
     /// of it once (`GXInit`, at the first frame) or only when it changes (HSD's state cache),
     /// so the frames after need it as it is.
     pub fn resize_efb(&mut self, scale: u32, width: u32) {
+        let initial;
+        let state = if self.state.bp[0x40] == 0 && self.state.bp[0x51] == 0 {
+            initial = initial_clear_state();
+            &initial
+        } else {
+            &self.state
+        };
         match self.renderer.get_mut() {
             Backend::Here(r) => {
                 r.resize_efb(scale, width);
-                r.clear_efb(&self.state);
+                r.clear_efb(state);
             }
-            Backend::Threaded(t) => t.resize_efb(&self.state, scale, width),
+            Backend::Threaded(t) => t.resize_efb(state, scale, width),
         }
     }
 
@@ -725,6 +740,9 @@ impl Gpu {
         fifo: &[u8],
         observer: Option<&dyn Observer>,
     ) {
+        if space.reclaims() != self.reclaims {
+            self.forget_reclaimed(space);
+        }
         let host = Host {
             space,
             data,
@@ -744,6 +762,9 @@ impl Gpu {
         records: &Records,
         observer: Option<&dyn Observer>,
     ) {
+        if space.reclaims() != self.reclaims {
+            self.forget_reclaimed(space);
+        }
         let host = Host {
             space,
             data,
@@ -766,6 +787,149 @@ impl Gpu {
         match &mut *r {
             Backend::Here(r) => r.take_frames(),
             Backend::Threaded(t) => t.take_frames(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gx::{Color, Gx, enums::*};
+    use crate::mem::Dynamic;
+
+    /// A mid-frame `Space` reclaim (such as a dynamic image growth or archive wrap during a
+    /// streamed frame after `Gpu::begin`) triggers `forget_reclaimed` before `feed` and
+    /// `feed_records` forward subsequent work.
+    #[test]
+    fn mid_frame_reclaim_syncs_before_feed_and_feed_records() {
+        let Some(renderer) = melee_gpu::testing::renderer() else {
+            return;
+        };
+        let mut gpu = Gpu::new(renderer);
+        let space = Space::default();
+        let data = Archives::default();
+
+        space.begin_frame(&[]);
+        gpu.begin(&space);
+        assert_eq!(gpu.reclaims, 0);
+
+        // Grow a dynamic image mid-frame to trigger a Space reclaim without calling `gpu.begin`.
+        let _ = space.dynamic(Dynamic::Shadow(0), 64);
+        let _ = space.dynamic(Dynamic::Shadow(0), 128);
+        assert!(space.reclaims() > gpu.reclaims);
+
+        gpu.feed(&space, &data, &[], None);
+        assert_eq!(
+            gpu.reclaims,
+            space.reclaims(),
+            "feed must forget mid-frame reclaimed spans"
+        );
+
+        // Trigger another mid-frame reclaim and verify `feed_records` catches it too.
+        let _ = space.dynamic(Dynamic::Shadow(0), 256);
+        assert!(space.reclaims() > gpu.reclaims);
+
+        gpu.feed_records(&space, &data, &Records::default(), None);
+        assert_eq!(
+            gpu.reclaims,
+            space.reclaims(),
+            "feed_records must forget mid-frame reclaimed spans"
+        );
+    }
+
+    /// Calling `Gpu::resize_efb` before any frame has initialized BP clear registers must clear
+    /// EFB depth to farthest (`0xFF_FFFF` / `1.0`) rather than leaving it `0.0` (which would
+    /// depth-reject all 3D geometry on frame 0).
+    #[test]
+    fn pre_frame_zero_resize_efb_clears_depth_to_far() {
+        for threaded in [false, true] {
+            let Some(mut renderer) = melee_gpu::testing::renderer() else {
+                return;
+            };
+            renderer.xfb_on_gpu = true;
+            renderer.xfb_readback = true;
+            let mut gpu = if threaded {
+                Gpu::threaded(renderer)
+            } else {
+                Gpu::new(renderer)
+            };
+            // Pre-frame-0 resize changes EFB dimensions, allocating a fresh zeroed depth buffer.
+            assert_eq!(gpu.state.bp[0x40], 0);
+            assert_eq!(gpu.state.bp[0x51], 0);
+            gpu.resize_efb(1, 800);
+
+            // Issue a single depth-tested (LEQUAL) red quad at z = 0.0 (depth 0.5) without
+            // clearing the EFB first: it passes only if `resize_efb` cleared depth to 1.0.
+            let mut gx = Gx::new();
+            gx.init();
+            gx.set_viewport(0.0, 0.0, 640.0, 480.0, 0.0, 1.0);
+            gx.set_scissor(0, 0, 640, 480);
+            gx.set_scissor_box_offset(0, 0);
+            gx.set_cull_mode(GX_CULL_NONE);
+            gx.set_z_mode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+            gx.set_color_update(GX_TRUE);
+            gx.set_alpha_update(GX_TRUE);
+            gx.set_blend_mode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+            gx.set_alpha_compare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
+            gx.set_num_chans(1);
+            gx.set_num_tex_gens(0);
+            gx.set_num_tev_stages(1);
+            gx.set_tev_order(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+            gx.set_tev_op(GX_TEVSTAGE0, GX_PASSCLR);
+            gx.set_chan_ctrl(
+                GX_COLOR0A0,
+                GX_FALSE,
+                GX_SRC_REG,
+                GX_SRC_VTX,
+                0,
+                GX_DF_NONE,
+                GX_AF_NONE,
+            );
+            let ortho = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, -0.5, -0.5],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            gx.set_projection(&ortho, GX_ORTHOGRAPHIC);
+            let id = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ];
+            gx.load_pos_mtx_imm(&id, GX_PNMTX0);
+            gx.set_current_mtx(GX_PNMTX0);
+            gx.clear_vtx_desc();
+            gx.set_vtx_desc(GX_VA_POS, GX_DIRECT);
+            gx.set_vtx_desc(GX_VA_CLR0, GX_DIRECT);
+            gx.set_vtx_attr_fmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+            gx.set_vtx_attr_fmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+            gx.begin(GX_QUADS, GX_VTXFMT0, 4);
+            for (x, y) in [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                gx.position3f32(x, y, 0.0);
+                gx.color4u8(255, 0, 0, 255);
+            }
+            gx.end();
+            gx.set_disp_copy_src(0, 0, 640, 480);
+            gx.set_disp_copy_dst(640, 480);
+            gx.set_disp_copy_y_scale(1.0);
+            gx.set_copy_filter(GX_FALSE, &[[6, 6]; 12], GX_TRUE, &[0, 0, 21, 22, 21, 0, 0]);
+            gx.set_copy_clear(Color::new(0, 0, 0, 255), 0xFF_FFFF);
+            gx.copy_disp(0, GX_FALSE);
+
+            let fifo = gx.take_fifo();
+            let space = Space::default();
+            let data = Archives::default();
+            let frame = gpu
+                .run(&space, &data, &fifo, None)
+                .pop()
+                .expect("a copied frame");
+            let at = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
+            let px = &frame.rgba[at..at + 4];
+            assert!(
+                px[0] > 200 && px[1] < 40 && px[2] < 40,
+                "threaded={threaded}: depth-tested red quad was rejected after pre-frame-0 resize_efb: {px:?}"
+            );
         }
     }
 }
