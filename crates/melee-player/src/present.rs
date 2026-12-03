@@ -405,14 +405,14 @@ fn take_adapter(
     };
     let first = software.is_none();
     *software = Some(info.name.clone());
-    notice.raise(crate::text::Text::SoftwareNotice.get());
+    notice.raise(crate::text::Text::SoftwareNotice);
     first.then_some(line)
 }
 
 /// The notice over the picture at start, for [`NOTICE_TIME`] from the first frame that shows it:
 /// that the player draws in software. Raised once a run.
 pub struct StartNotice {
-    line: Option<&'static str>,
+    line: Option<crate::text::Text>,
     since: Option<Instant>,
 }
 
@@ -425,7 +425,7 @@ impl StartNotice {
     }
 
     /// Raises the notice, unless it's been raised already.
-    pub fn raise(&mut self, line: &'static str) {
+    pub fn raise(&mut self, line: crate::text::Text) {
         if self.line.is_none() {
             self.line = Some(line);
         }
@@ -440,7 +440,7 @@ impl StartNotice {
     pub fn line(&mut self, now: Instant) -> Option<&'static str> {
         let line = self.line?;
         let since = *self.since.get_or_insert(now);
-        (now.saturating_duration_since(since) < NOTICE_TIME).then_some(line)
+        (now.saturating_duration_since(since) < NOTICE_TIME).then(|| line.get())
     }
 }
 

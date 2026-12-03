@@ -1690,7 +1690,10 @@ impl App {
     /// builder and the renderer draw it as they draw any frame, as high refresh draws a tick
     /// several times; the state is only read (`display_tests`).
     fn draw_still(&mut self) -> bool {
-        if self.renderer.is_none() || self.ended() || self.hold.holds(Instant::now()) {
+        if self.renderer.is_none()
+            || (self.ended() && !self.viewer.as_ref().is_some_and(|v| v.finished))
+            || self.hold.holds(Instant::now())
+        {
             return false;
         }
         let Some(session) = self.session.take() else {
@@ -1790,7 +1793,7 @@ impl App {
     fn capture_still(&mut self) -> bool {
         if self.capture_next.is_none()
             || self.renderer.is_none()
-            || self.ended()
+            || (self.ended() && !self.viewer.as_ref().is_some_and(|v| v.finished))
             || self.hold.holds(Instant::now())
         {
             return false;
@@ -2305,6 +2308,7 @@ impl App {
         let s = f.panel.settings.clone();
         s.keep();
         self.apply(&s);
+        let redraw_paused = self.redraw && self.viewer.as_ref().is_some_and(|v| !v.plays());
         // The next tick draws as the settings are.
         self.redraw = false;
         // A controller that worked the panel hands the game nothing it still holds (read on
@@ -2317,6 +2321,10 @@ impl App {
         self.start_clock();
         self.start_pacing(self.pacing_mode());
         if self.viewer.as_ref().is_some_and(|v| !v.plays()) {
+            // Apply any pending MSAA/Renderer/Display redraw before showing the paused frame.
+            if redraw_paused {
+                self.draw_still();
+            }
             // A paused replay shows its frame again, with the bar.
             self.show_still();
         }
@@ -3130,9 +3138,18 @@ impl App {
     /// Extrapolate a tick beside the frames ([`App::tick_beside`]) has always landed by the time
     /// the viewer acts (it takes the session to its thread and gives it back before the loop
     /// goes on), and the paced frames' copy of the state is marked stale here, as the state is
-    /// about to change ([`paced::Paced::state_changed`]).
-    fn viewer_hold(&mut self) {
+    /// about to change ([`paced::Paced::state_changed`]). When `keep_still` is true (the session
+    /// state has not changed yet: pause, finish, rewind start, step), the latest paced tick's
+    /// draws are preserved in `self.still` so live display previews and F12 captures keep working.
+    fn viewer_hold(&mut self, keep_still: bool) {
         assert!(self.inputs.0.is_some(), "a tick still beside the frames");
+        if let Some(f) = self.paced.take_latest() {
+            if keep_still {
+                self.keep_still(f);
+            } else if let Some(s) = &mut self.session {
+                s.recycle(f);
+            }
+        }
         self.paced.state_changed();
         if let Some(p) = self.pending.take() {
             self.queue_row(None, p);
@@ -3161,7 +3178,7 @@ impl App {
             Control::Step => {
                 v.paused = true;
                 if v.seek.is_none() && v.rewinding.is_none() {
-                    self.viewer_hold();
+                    self.viewer_hold(true);
                     self.step_frame();
                 }
             }
@@ -3198,7 +3215,7 @@ impl App {
         let plays = self.viewer.as_ref().is_some_and(viewer::Viewer::plays);
         match (was_playing, plays) {
             (_, true) => self.viewer_resume(),
-            (true, false) => self.viewer_hold(),
+            (true, false) => self.viewer_hold(true),
             (false, false) => self.viewer_sound(),
         }
         if !plays {
@@ -3274,7 +3291,7 @@ impl App {
         v.begin_seek(s, now, target);
         // The ticks the session has run: a keyframe's, when one was restored.
         self.ticks = v.seek.map_or(now, |s| s.at);
-        self.viewer_hold();
+        self.viewer_hold(false);
     }
 
     /// Frame advance: the next tick, drawn and shown.
@@ -4046,7 +4063,7 @@ impl ApplicationHandler for App {
             v.finish();
             v.show_bar();
             eprintln!("the replay ended: it stays on its last frame");
-            self.viewer_hold();
+            self.viewer_hold(true);
             self.show_still_if_unchanged();
         }
         if self.viewer.as_ref().is_some_and(|v| v.finished) && !paneled {

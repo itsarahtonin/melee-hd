@@ -602,6 +602,7 @@ impl Comm {
                 path,
                 start_frame: self.settings.start_frame,
                 end_frame: self.settings.end_frame,
+                game_station: self.settings.game_station.clone(),
                 ..Watch::default()
             },
         };
@@ -769,7 +770,7 @@ impl Player {
     ) {
         let path = PathBuf::from(&self.comm.current.path);
         let mut size = None;
-        while !holds(replay, index) {
+        while !holds(replay, index) && !self.ends_at(index) {
             let now = std::fs::metadata(&path).map(|m| m.len()).ok();
             if now != size {
                 size = now;
@@ -801,7 +802,7 @@ pub fn step(
 ) -> (melee_sim::game::vs_match::Frame, Option<(i32, bool)>) {
     use melee_sim::game::playback::Playback;
     let next = Playback::next_index(&m.game);
-    if !holds(replay, next) {
+    if !holds(replay, next) && !player.ends_at(next) {
         let mut since = (std::time::Instant::now(), latest_index(replay));
         player.wait_for(replay, next, |replay| {
             let latest = latest_index(replay);
@@ -1268,5 +1269,96 @@ mod tests {
         assert_eq!(latest_index(&r), 15451);
         assert_ne!(game_end_method(&r), 0);
         assert_eq!(game_end_method(&Replay::default()), 0);
+    }
+
+    #[test]
+    fn wait_for_returns_immediately_on_end_frame_or_new_replay() {
+        let mut f = File::new("wait-early-bail");
+        // Write an incomplete replay (no GAME_END event, only the first few frames) so
+        // `read_replay` keeps `game_ended == false` and `!holds(&replay, 10)`.
+        let full = Replay::parse(&std::fs::read(bench("fox-fox-fd")).unwrap()).unwrap();
+        let mut raw = Vec::new();
+        for ev in full.events.iter().take(40) {
+            if ev.command == melee_slippi::replay::event::GAME_END {
+                break;
+            }
+            raw.push(ev.command);
+            raw.extend_from_slice(&ev.payload);
+        }
+        let meta = melee_slippi::write::Metadata {
+            start_at: SystemTime::UNIX_EPOCH,
+            last_frame: GAME_FIRST_FRAME,
+            characters: Default::default(),
+            played_on: "melee-hd".into(),
+            unlocks: None,
+            playback_note: None,
+        };
+        let live_path = f.dir.join("live.slp");
+        std::fs::write(&live_path, melee_slippi::write::slp(&raw, &meta)).unwrap();
+        let live = json_str(&live_path.display().to_string());
+
+        // (a) Reaching `endFrame` on an incomplete replay bails out immediately without waiting.
+        f.write(&format!(
+            r#"{{"mode":"mirror","replay":"{live}","endFrame":5,"commandId":"a"}}"#
+        ));
+        let mut p = Player::new(f.comm(), false, Box::new(Lines::default()));
+        let mut replay = Arc::new(p.poll().expect("incomplete replay loads").replay);
+        assert!(!replay.game_ended);
+        assert!(!holds(&replay, 6));
+        let start = std::time::Instant::now();
+        let mut polls = 0usize;
+        p.wait_for(&mut replay, 6, |_| {
+            polls += 1;
+            true
+        });
+        assert_eq!(polls, 0, "wait_for must bail immediately past endFrame");
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+
+        // (b) Writing a new replay to comm.json during mirror wait bails out immediately.
+        f.write(&format!(
+            r#"{{"mode":"mirror","replay":"{live}","commandId":"b"}}"#
+        ));
+        let mut replay = Arc::new(p.poll().expect("mirror replay loads").replay);
+        assert!(!holds(&replay, 10));
+        assert!(!p.ends_at(10));
+        let next = json_str(&f.replay("next.slp"));
+        let start = std::time::Instant::now();
+        let mut polls = 0usize;
+        p.wait_for(&mut replay, 10, |_| {
+            polls += 1;
+            if polls == 1 {
+                f.write(&format!(
+                    r#"{{"mode":"mirror","replay":"{next}","commandId":"c"}}"#
+                ));
+            }
+            polls >= 25
+        });
+        assert_eq!(
+            polls, 1,
+            "wait_for must stop on the next iteration once comm.json names a new replay"
+        );
+        assert!(p.ends_at(10));
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn load_game_populates_game_station_in_normal_and_mirror_modes() {
+        let mut f = File::new("station");
+        let a = json_str(&f.replay("a.slp"));
+        let mut c = Comm::new(f.comm());
+
+        f.write(&format!(
+            r#"{{"mode":"normal","replay":"{a}","commandId":"1","gameStation":"Setup 3"}}"#
+        ));
+        assert!(c.is_new_replay());
+        assert!(c.load_game().is_some());
+        assert_eq!(c.current.game_station, "Setup 3");
+
+        f.write(&format!(
+            r#"{{"mode":"mirror","replay":"{a}","commandId":"2","gameStation":"Stream A"}}"#
+        ));
+        assert!(c.is_new_replay());
+        assert!(c.load_game().is_some());
+        assert_eq!(c.current.game_station, "Stream A");
     }
 }
