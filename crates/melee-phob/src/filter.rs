@@ -39,15 +39,32 @@ pub fn recompute_gains(s: &Settings, gains: &mut FilterGains, step_ms: f64) -> F
     gains.cx_smoothing = smoothing(s.cx_smoothing);
     gains.cy_smoothing = smoothing(s.cy_smoothing);
 
+    // Non-finite or non-positive steps would produce NaN/Inf gains; keep 1.0 ms bit-identical
+    // to upstream PhobGCC while keeping arbitrary polling intervals finite and stable.
+    let step_ms = if step_ms.is_finite() {
+        step_ms.clamp(0.1, 1000.0)
+    } else {
+        1.0
+    };
     let time_factor = (step_ms / 1.2) as f32;
     let time_divisor = (1.2 / step_ms) as f32;
     let g = *gains;
+    // Exact linear formula at 1.0 ms matches upstream bit-for-bit; for other steps use
+    // exponential decay so `(1.0 - vel_decay)` stays in [0, 1] even at step_ms >= 12.0 ms.
+    let vel_decay = |d: f32| {
+        if step_ms == 1.0 {
+            d * time_factor
+        } else {
+            (1.0 - (1.0 - d.clamp(0.0, 1.0) as f64).powf(time_factor as f64)) as f32
+        }
+        .clamp(0.0, 1.0)
+    };
     let mut n = FilterGains {
         max_stick: g.max_stick * g.max_stick,
-        x_vel_decay: g.x_vel_decay * time_factor,
-        y_vel_decay: g.y_vel_decay * time_factor,
-        x_vel_pos_factor: g.x_vel_pos_factor * time_factor,
-        y_vel_pos_factor: g.y_vel_pos_factor * time_factor,
+        x_vel_decay: vel_decay(g.x_vel_decay),
+        y_vel_decay: vel_decay(g.y_vel_decay),
+        x_vel_pos_factor: (g.x_vel_pos_factor * time_factor).clamp(0.0, 1.0),
+        y_vel_pos_factor: (g.y_vel_pos_factor * time_factor).clamp(0.0, 1.0),
         x_vel_damp: g.x_vel_damp,
         y_vel_damp: g.y_vel_damp,
         vel_thresh: 1.0 / (g.vel_thresh * time_factor),
@@ -55,10 +72,10 @@ pub fn recompute_gains(s: &Settings, gains: &mut FilterGains, step_ms: f64) -> F
         ..FilterGains::default()
     };
     if s.x_snapback >= 0 {
-        n.x_vel_damp *= time_divisor;
+        n.x_vel_damp = (n.x_vel_damp * time_divisor).clamp(0.0, 1.0);
     }
     if s.y_snapback >= 0 {
-        n.y_vel_damp *= time_divisor;
+        n.y_vel_damp = (n.y_vel_damp * time_divisor).clamp(0.0, 1.0);
     }
     n.vel_thresh *= n.vel_thresh;
     n.accel_thresh *= n.accel_thresh;
@@ -288,5 +305,96 @@ mod tests {
         assert_eq!(calc_waveshape_mult(1), (1.0f64 / 400.0) as f32);
         assert_eq!(calc_waveshape_mult(24), (1.0f64 / 4.0) as f32);
         assert_eq!(calc_waveshape_mult(25), 0.0);
+    }
+
+    #[test]
+    fn gains_at_1ms_stay_bit_exact_to_upstream_formula() {
+        for snapback in -10..=10 {
+            for smooth in [0, 5, 8, 9, 18] {
+                let s = Settings {
+                    x_snapback: snapback,
+                    y_snapback: -snapback,
+                    ax_smoothing: smooth,
+                    ay_smoothing: smooth,
+                    cx_smoothing: smooth,
+                    cy_smoothing: smooth,
+                    ..Settings::default()
+                };
+                let mut g = GAINS;
+                let n = recompute_gains(&s, &mut g, 1.0);
+                let tf = (1.0 / 1.2) as f32;
+                let td = (1.2 / 1.0) as f32;
+                assert_eq!(n.x_vel_decay.to_bits(), (GAINS.x_vel_decay * tf).to_bits());
+                assert_eq!(n.y_vel_decay.to_bits(), (GAINS.y_vel_decay * tf).to_bits());
+                assert_eq!(
+                    n.x_vel_pos_factor.to_bits(),
+                    (GAINS.x_vel_pos_factor * tf).to_bits()
+                );
+                let mut expected_xdamp = vel_damp_from_snapback(s.x_snapback);
+                if s.x_snapback >= 0 {
+                    expected_xdamp *= td;
+                }
+                assert_eq!(n.x_vel_damp.to_bits(), expected_xdamp.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn kalman_stays_finite_and_non_oscillatory_for_extreme_steps() {
+        let s = Settings::default();
+        for step_ms in [0.0, -1.0, f64::NAN, f64::INFINITY, 12.0, 16.0] {
+            let mut g = GAINS;
+            let n = recompute_gains(&s, &mut g, step_ms);
+            assert!(
+                (0.0..=1.0).contains(&n.x_vel_decay) && (0.0..=1.0).contains(&n.y_vel_decay),
+                "step_ms={step_ms}: decay out of [0, 1]: {}, {}",
+                n.x_vel_decay,
+                n.y_vel_decay
+            );
+            assert!(
+                (0.0..=1.0).contains(&n.x_vel_damp) && (0.0..=1.0).contains(&n.y_vel_damp),
+                "step_ms={step_ms}: damp out of [0, 1]: {}, {}",
+                n.x_vel_damp,
+                n.y_vel_damp
+            );
+            assert!(n.vel_thresh.is_finite() && n.accel_thresh.is_finite());
+
+            // Seed a non-zero velocity filter state at rest near origin: with a valid decay in
+            // [0, 1], x_vel_filt must decay smoothly without flipping sign (oscillating).
+            let mut k = Kalman {
+                x_vel_filt: -50.0,
+                y_vel_filt: 50.0,
+                ..Kalman::default()
+            };
+            let mut prev_x = k.x_vel_filt;
+            let mut prev_y = k.y_vel_filt;
+            for _ in 0..20 {
+                k.run(0.0, 0.0, &s, &n);
+                assert!(k.x_pos_filt.is_finite() && k.y_pos_filt.is_finite());
+                assert!(k.x_vel_filt.is_finite() && k.y_vel_filt.is_finite());
+                assert!(
+                    k.x_vel_filt <= 0.0 && k.x_vel_filt.abs() <= prev_x.abs() + 1e-6,
+                    "step_ms={step_ms}: x_vel_filt oscillated or grew: {prev_x} -> {}",
+                    k.x_vel_filt
+                );
+                assert!(
+                    k.y_vel_filt >= 0.0 && k.y_vel_filt.abs() <= prev_y.abs() + 1e-6,
+                    "step_ms={step_ms}: y_vel_filt oscillated or grew: {prev_y} -> {}",
+                    k.y_vel_filt
+                );
+                prev_x = k.x_vel_filt;
+                prev_y = k.y_vel_filt;
+            }
+            // Step response to a flick and hold remains finite and settles cleanly.
+            let mut k = Kalman::default();
+            for _ in 0..5 {
+                k.run(80.0, -80.0, &s, &n);
+                assert!(k.x_pos_filt.is_finite() && k.y_pos_filt.is_finite());
+            }
+            for _ in 0..30 {
+                k.run(0.0, 0.0, &s, &n);
+                assert!(k.x_pos_filt.is_finite() && k.y_pos_filt.is_finite());
+            }
+        }
     }
 }

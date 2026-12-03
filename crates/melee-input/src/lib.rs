@@ -119,15 +119,31 @@ enum How {
     Pad { exact: bool },
 }
 
-/// How gamepad `device`, the box `model` if melee-hd recognizes one, is read under `config`: a
-/// recognized box as itself unless the player turned its box reading off.
-fn how(config: &Config, device: &DeviceId, model: Option<&boxes::Model>) -> How {
+/// How gamepad `device`, the box `model` if melee-hd recognizes one, is read under `config` on
+/// `platform`: a recognized box as itself unless the player turned its box reading off, or the
+/// platform can't decode its DInput HID codes (falling back to standard gamepad reading).
+fn how_on(
+    config: &Config,
+    device: &DeviceId,
+    model: Option<&boxes::Model>,
+    platform: boxes::Platform,
+) -> How {
     match model {
-        Some(m) if config.reads_box(device) => How::Box(m.report),
+        Some(m)
+            if config.reads_box(device)
+                && (m.report != boxes::Report::HayBoxDInput || platform.supports_dinput()) =>
+        {
+            How::Box(m.report)
+        }
         _ => How::Pad {
             exact: config.is_exact(device),
         },
     }
+}
+
+/// How gamepad `device`, the box `model` if melee-hd recognizes one, is read under `config`.
+fn how(config: &Config, device: &DeviceId, model: Option<&boxes::Model>) -> How {
+    how_on(config, device, model, boxes::PLATFORM)
 }
 
 /// Every controller the player reads, each playing its port ([`ports`]).
@@ -354,7 +370,10 @@ impl Inputs {
         }
         for p in &self.pads {
             // Named as the box it is while it's read as one.
-            let name = match (&p.names, self.config.reads_box(&p.device)) {
+            let name = match (
+                &p.names,
+                matches!(how(&self.config, &p.device, p.model), How::Box(_)),
+            ) {
                 ((_, Some(b)), true) => b,
                 ((g, _), _) => g,
             };
@@ -380,7 +399,15 @@ impl Inputs {
         match self.config.bindings.iter().find(|b| b.0 == *d) {
             Some(b) => &b.1,
             None => match d {
-                DeviceId::Box { .. } if !self.config.reads_box(d) => &self.defaults[1],
+                DeviceId::Box {
+                    vendor, product, ..
+                } if !matches!(
+                    how(&self.config, d, boxes::model(*vendor, *product)),
+                    How::Box(_)
+                ) =>
+                {
+                    &self.defaults[1]
+                }
                 DeviceId::Adapter(_) | DeviceId::Box { .. } => &self.defaults[0],
                 DeviceId::Gamepad { .. } => &self.defaults[1],
                 DeviceId::Keyboard => &self.defaults[2],
@@ -1086,6 +1113,52 @@ mod tests {
         inputs.set_config(config.clone());
         assert_eq!(*inputs.bindings(&d), Bindings::gamepad());
         assert_eq!(config.bindings(&d), Bindings::gamepad());
+    }
+
+    #[test]
+    fn unknown_platform_falls_back_from_haybox_dinput_to_gamepad() {
+        let dinput_model = boxes::model(0x2e8a, 0x000a).unwrap();
+        let dinput_box = DeviceId::Box {
+            vendor: 0x2e8a,
+            product: 0x000a,
+            nth: 0,
+        };
+        let xinput_model = boxes::model(0x0738, 0x4726).unwrap();
+        let xinput_box = DeviceId::Box {
+            vendor: 0x0738,
+            product: 0x4726,
+            nth: 0,
+        };
+        let config = Config::default();
+        for p in [
+            boxes::Platform::Wgi,
+            boxes::Platform::Evdev,
+            boxes::Platform::MacOs,
+        ] {
+            assert_eq!(
+                how_on(&config, &dinput_box, Some(dinput_model), p),
+                How::Box(boxes::Report::HayBoxDInput)
+            );
+        }
+        assert_eq!(
+            how_on(
+                &config,
+                &dinput_box,
+                Some(dinput_model),
+                boxes::Platform::Other
+            ),
+            How::Pad { exact: false }
+        );
+        // XInput uses gilrs's named axes and buttons, so it still reads as a box on Other.
+        assert_eq!(
+            how_on(
+                &config,
+                &xinput_box,
+                Some(xinput_model),
+                boxes::Platform::Other
+            ),
+            How::Box(boxes::Report::HayBoxXInput)
+        );
     }
 
     /// Rumble follows the port: a controller in the adapter's second port playing port 4

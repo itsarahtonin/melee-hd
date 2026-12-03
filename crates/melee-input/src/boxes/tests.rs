@@ -228,6 +228,58 @@ fn evdev_values(report: &[u8; 16]) -> Vec<(u32, Raw)> {
     out
 }
 
+/// gilrs's values for the report on macOS: IOHIDManager packs `(usage_page << 16) | usage`
+/// (`0x01` Generic Desktop axes `0x30..=0x35` over 0 to 65535 and hat axes `0x39`/`0x3a` over
+/// -1 to 1; `0x09` Button usages starting at 1); gilrs's default macOS mapping turns Y (`0x31`),
+/// Rz (`0x35`), and DPadY (`0x3a`).
+fn macos_values(report: &[u8; 16], changed_only: bool) -> Vec<(u32, Raw)> {
+    let (axes, hat, buttons) = parse(report);
+    let (rest_axes, _, _) = parse(&dinput_report(&Output::default()));
+    let mut out = Vec::new();
+    for (i, &a) in axes.iter().enumerate() {
+        if changed_only && a == rest_axes[i] {
+            continue;
+        }
+        let v = axis_value(0, 65535, i32::from(a));
+        let turned = matches!(i, 1 | 5);
+        let v = if turned { turn(v) } else { v };
+        out.push((
+            0x01 << 16 | (0x30 + i as u32),
+            Raw::Axis {
+                value: v,
+                turned: turned && v != 0.0,
+            },
+        ));
+    }
+    if !changed_only || hat.0 != 0 {
+        out.push((
+            0x01 << 16 | 0x39,
+            Raw::Axis {
+                value: axis_value(-1, 1, hat.0),
+                turned: false,
+            },
+        ));
+    }
+    if !changed_only || hat.1 != 0 {
+        let v = turn(axis_value(-1, 1, hat.1));
+        out.push((
+            0x01 << 16 | 0x3a,
+            Raw::Axis {
+                value: v,
+                turned: v != 0.0,
+            },
+        ));
+    }
+    for n in 0..16 {
+        let on = buttons >> n & 1 == 1;
+        if changed_only && !on {
+            continue;
+        }
+        out.push((0x09 << 16 | (n + 1), Raw::Pressed(on)));
+    }
+    out
+}
+
 /// HayBox's XInput report, as `XInputBackend::SendReport` fills it: each stick
 /// `(v − 128) × 65535 / 255 + 128` in C's integer arithmetic, each trigger 255 with its click
 /// or else its analog value; then the values gilrs gives for it on Windows (the gamepad's
@@ -314,6 +366,37 @@ fn dinput_reports_decode_to_their_bytes_on_linux() {
 }
 
 #[test]
+fn dinput_reports_decode_to_their_bytes_on_macos() {
+    for o in reports(13) {
+        let report = dinput_report(&o);
+        let want = through_hat(haybox_status(&o));
+        for changed_only in [false, true] {
+            let h = hid(Platform::MacOs, macos_values(&report, changed_only));
+            assert_eq!(h.haybox_status(), want, "{o:?} {changed_only}");
+        }
+    }
+    // Triggers mapped as Travel (button-mapped axes) and Select/Home (HID buttons 9 and 13).
+    let h = hid(
+        Platform::MacOs,
+        [
+            (
+                0x01 << 16 | 0x32,
+                Raw::Travel(btn_value(0, 65535, 141 * 257)),
+            ),
+            (
+                0x01 << 16 | 0x35,
+                Raw::Travel(btn_value(0, 65535, 50 * 257)),
+            ),
+            (0x09 << 16 | 9, Raw::Pressed(true)),
+            (0x09 << 16 | 13, Raw::Pressed(true)),
+        ],
+    );
+    let p = h.haybox_status();
+    assert_eq!((p.trigger_left, p.trigger_right), (140, 49));
+    assert_eq!(p.button, LEFT | RIGHT);
+}
+
+#[test]
 fn xinput_reports_decode_to_their_bytes() {
     for o in reports(5) {
         let want = haybox_status(&o);
@@ -369,6 +452,7 @@ fn every_byte_reads_back() {
         for h in [
             hid(Platform::Wgi, wgi_values(&report, true)),
             hid(Platform::Evdev, evdev_values(&report)),
+            hid(Platform::MacOs, macos_values(&report, true)),
         ] {
             assert_eq!(h.haybox_status(), want, "{v}");
         }
@@ -447,6 +531,15 @@ fn native_codes() {
         (Platform::Evdev, 0x0001_0127, Some(Button(7))),
         (Platform::Evdev, 0x0001_02c1, Some(Button(17))),
         (Platform::Evdev, 0x0001_0110, None),
+        (Platform::MacOs, 0x0001_0030, Some(Axis(X_AXIS))),
+        (Platform::MacOs, 0x0001_0032, Some(Axis(Z_AXIS))),
+        (Platform::MacOs, 0x0001_0035, Some(Axis(RZ_AXIS))),
+        (Platform::MacOs, 0x0001_0036, None),
+        (Platform::MacOs, 0x0001_0039, Some(HatX)),
+        (Platform::MacOs, 0x0001_003a, Some(HatY)),
+        (Platform::MacOs, 0x0009_0001, Some(Button(0))),
+        (Platform::MacOs, 0x0009_000a, Some(Button(9))),
+        (Platform::MacOs, 0x0009_0000, None),
         (Platform::Other, 0x0001_0000, None),
     ] {
         assert_eq!(HidInput::of(p, code), want, "{code:#x}");

@@ -249,7 +249,17 @@ pub enum Platform {
     /// Linux's evdev: the event type (1 a key, 3 an absolute axis) shifted 16 left, then its
     /// code.
     Evdev,
+    /// macOS's IOHIDManager (gilrs's macOS backend): the HID usage page (`0x01` Generic Desktop,
+    /// `0x09` Button) shifted 16 left, then the HID usage.
+    MacOs,
     Other,
+}
+
+impl Platform {
+    /// Whether this platform's native codes can decode a HayBox DInput HID report.
+    pub const fn supports_dinput(self) -> bool {
+        !matches!(self, Platform::Other)
+    }
 }
 
 /// The system this build reads.
@@ -257,6 +267,8 @@ pub const PLATFORM: Platform = if cfg!(windows) {
     Platform::Wgi
 } else if cfg!(target_os = "linux") {
     Platform::Evdev
+} else if cfg!(target_os = "macos") {
+    Platform::MacOs
 } else {
     Platform::Other
 };
@@ -271,7 +283,9 @@ impl HidInput {
     /// controller's axes in DirectInput's order (X, Y, Z, Rx, Ry, Rz, as the SDL mappings gilrs
     /// applies to these devices number them) and its hat as switch 0, which gilrs splits into
     /// two codes; evdev names each axis (ABS_X to ABS_RZ, ABS_HAT0X and ABS_HAT0Y) and numbers a
-    /// gamepad's buttons from BTN_GAMEPAD (a joystick's from BTN_JOYSTICK).
+    /// gamepad's buttons from BTN_GAMEPAD (a joystick's from BTN_JOYSTICK); macOS's IOHIDManager
+    /// packs `(page << 16) | usage` with Generic Desktop (`0x01`) axes `0x30..=0x35`, hat axes
+    /// `0x39`/`0x3a`, and Button page (`0x09`) usages starting at 1.
     pub fn of(platform: Platform, code: u32) -> Option<HidInput> {
         let (kind, n) = (code >> 16, code & 0xffff);
         match (platform, kind) {
@@ -294,6 +308,13 @@ impl HidInput {
                 0x2c0..=0x2e7 => Some(HidInput::Button(n - 0x2c0 + 16)),
                 _ => None,
             },
+            (Platform::MacOs, 0x01) => match n {
+                0x30..=0x35 => Some(HidInput::Axis((n - 0x30) as usize)),
+                0x39 => Some(HidInput::HatX),
+                0x3a => Some(HidInput::HatY),
+                _ => None,
+            },
+            (Platform::MacOs, 0x09) if n > 0 => Some(HidInput::Button(n - 1)),
             _ => None,
         }
     }
@@ -386,6 +407,7 @@ pub fn gilrs_values(gp: &gilrs::Gamepad<'_>) -> Vec<(u32, Raw)> {
         let axis_kind = match PLATFORM {
             Platform::Wgi => n >> 16 == 1,
             Platform::Evdev => n >> 16 == 3,
+            Platform::MacOs => n >> 16 == 0x01,
             Platform::Other => false,
         };
         out.push((

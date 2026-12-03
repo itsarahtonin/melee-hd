@@ -164,6 +164,9 @@ impl Calibration {
         s: &Settings,
         p: &mut StickParams,
     ) -> Option<StickCal> {
+        if self.finished() {
+            return None;
+        }
         if self.step < POINTS {
             let i = CAL_ORDER[self.step as usize];
             self.points_x[i] = point.0;
@@ -318,5 +321,20 @@ mod tests {
         assert!(cal.notch_angles[2] > before);
         cal.adjust(8.0, false, false, true, &mut p);
         assert_eq!(cal.notch_angles[2], cal.measured[2]);
+    }
+
+    #[test]
+    fn advance_after_finish_returns_none_without_panicking() {
+        let mut cal = Calibration::start(WhichStick::A, StickCal::default());
+        let mut p = StickParams::default();
+        let _ = calibrate(&mut cal, &mut p);
+        assert!(cal.finished());
+        let snapshot = cal.clone();
+        let params_snapshot = p;
+        let s = Settings::default();
+        assert_eq!(cal.advance((0.5, 0.5), &s, &mut p), None);
+        assert_eq!(cal.advance((0.2, 0.8), &s, &mut p), None);
+        assert_eq!(cal, snapshot);
+        assert_eq!(p, params_snapshot);
     }
 }
