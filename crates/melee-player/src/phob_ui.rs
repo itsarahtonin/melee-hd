@@ -8,7 +8,8 @@
 //! This file is melee-hd's own (GPL-3.0-or-later): it only calls `melee_phob`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use melee_input::Adapter;
@@ -252,25 +253,8 @@ fn is_reserved_stem(stem: &str) -> bool {
         && (b[..3].eq_ignore_ascii_case(b"com") || b[..3].eq_ignore_ascii_case(b"lpt"))
 }
 
-/// Whether `a` and `b` refer to the same file on disk (prevents deleting the newly written file on
-/// case-insensitive filesystems during a case-only rename, while still cleaning up the old file on
-/// case-sensitive filesystems such as Linux ext4).
-fn same_file(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-        }
-        false
-    }
-    #[cfg(not(unix))]
-    {
-        a.file_name()
-            .zip(b.file_name())
-            .is_some_and(|(na, nb)| na.eq_ignore_ascii_case(nb))
-    }
-}
+/// Sequence counter for unique temporary paths during two-step case-only profile renames.
+static RENAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Reads live diagnostic samples for `port` (processed + raw when Software PhobGCC is on,
 /// raw pass-through samples when off).
@@ -445,9 +429,66 @@ impl PhobPanel {
         Ok(name)
     }
 
-    /// Renames `old` to the canonicalized form of `raw_new`, writing the new file before deleting
-    /// the old one (preserving the file when both paths refer to the same inode / case-insensitive
-    /// file, and removing the old file on case-sensitive filesystems).
+    /// Crash-safe two-step rename for case-only filename changes (`"Alpha.txt"` -> `"ALPHA.txt"`):
+    /// writes new contents to a unique temp file, moves `old_path` aside to a backup temp path
+    /// (freeing the directory entry's casing on macOS APFS / Windows NTFS and preventing duplicates
+    /// on case-sensitive Linux), renames the new temp file to `new_path` (restoring the backup on
+    /// failure), and removes the backup.
+    fn write_case_only_rename(&self, old_file: &str, new_file: &str, text: &str) -> bool {
+        if let Err(e) = std::fs::create_dir_all(&self.folder) {
+            eprintln!(
+                "phob: couldn't create {} for rename: {e}",
+                self.folder.display()
+            );
+            return false;
+        }
+        let seq = RENAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let new_tmp = self.folder.join(format!(".rename-new-{pid}-{seq}.tmp"));
+        let old_bak = self.folder.join(format!(".rename-old-{pid}-{seq}.tmp"));
+        let old_path = self.folder.join(old_file);
+        let new_path = self.folder.join(new_file);
+
+        if let Err(e) = melee_save::card::write_atomic(&new_tmp, text.as_bytes()) {
+            eprintln!(
+                "phob: couldn't stage {new_file} in {}: {e}",
+                self.folder.display()
+            );
+            return false;
+        }
+        let moved_old = match std::fs::rename(&old_path, &old_bak) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = std::fs::remove_file(&new_tmp);
+                eprintln!(
+                    "phob: couldn't move {old_file} aside in {}: {e}",
+                    self.folder.display()
+                );
+                return false;
+            }
+        };
+        if let Err(e) = std::fs::rename(&new_tmp, &new_path) {
+            if moved_old {
+                let _ = std::fs::rename(&old_bak, &old_path);
+            }
+            let _ = std::fs::remove_file(&new_tmp);
+            eprintln!(
+                "phob: couldn't rename {old_file} to {new_file} in {}: {e}",
+                self.folder.display()
+            );
+            return false;
+        }
+        if moved_old {
+            let _ = std::fs::remove_file(&old_bak);
+        }
+        true
+    }
+
+    /// Renames `old` to the canonicalized form of `raw_new`. Case-only renames use a crash-safe
+    /// two-step rename so macOS APFS and Windows NTFS update the directory entry's casing and
+    /// case-sensitive Linux never leaks a duplicate old file; distinct-name renames write the new
+    /// file first before removing the old one.
     pub(crate) fn rename_profile(&mut self, old: &str, raw_new: &str) -> Result<String, Text> {
         let new = self.validate_profile_name(raw_new, Some(old))?;
         if new == old {
@@ -458,8 +499,12 @@ impl PhobPanel {
         };
         let old_file = file_name(old);
         let new_file = file_name(&new);
-        // Write the new file FIRST before removing the old one.
-        if !self.write(&new_file, &profile.to_text()) {
+        let case_only = old_file != new_file && old_file.eq_ignore_ascii_case(&new_file);
+        if case_only {
+            if !self.write_case_only_rename(&old_file, &new_file, &profile.to_text()) {
+                return Err(Text::PhobSaveFailed);
+            }
+        } else if !self.write(&new_file, &profile.to_text()) {
             return Err(Text::PhobSaveFailed);
         }
         self.profiles.remove(old);
@@ -473,10 +518,8 @@ impl PhobPanel {
             self.offline_profile = new.clone();
         }
         self.save_ports();
-        let old_path = self.folder.join(&old_file);
-        let new_path = self.folder.join(&new_file);
-        if old_path != new_path && !same_file(&old_path, &new_path) {
-            let _ = std::fs::remove_file(&old_path);
+        if !case_only && old_file != new_file {
+            let _ = std::fs::remove_file(self.folder.join(&old_file));
         }
         Ok(new)
     }
@@ -2183,12 +2226,23 @@ mod tests {
         assert_eq!(p.rename_profile(&b, "My!Pad"), Err(Text::PhobNameExists));
         assert!(p.profiles.contains_key(&c));
 
-        // Case-only self-rename keeps the file intact on case-insensitive filesystems.
+        // Case-only self-rename updates the directory entry's casing on macOS/Windows and leaves no
+        // duplicate old file or temp file behind on Linux.
         p.profiles.get_mut(&a).unwrap().settings.y_snapback = 9;
         p.save_profile(&a);
         let renamed = p.rename_profile(&a, "ALPHA").unwrap();
         assert_eq!(renamed, "ALPHA");
         assert!(f.join("ALPHA.txt").exists());
+        let names: Vec<String> = std::fs::read_dir(&f)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "ALPHA.txt"), "got {names:?}");
+        assert!(!names.iter().any(|n| n == "Alpha.txt"), "got {names:?}");
+        assert!(
+            !names.iter().any(|n| n.ends_with(".tmp")),
+            "temp files must be cleaned up: {names:?}"
+        );
         let back = PhobPanel::load(f.clone());
         assert_eq!(back.profiles.get("ALPHA").unwrap().settings.y_snapback, 9);
         let _ = std::fs::remove_dir_all(&f);
