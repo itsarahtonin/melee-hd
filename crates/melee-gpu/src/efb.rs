@@ -12,6 +12,17 @@ use crate::{EFB_HEIGHT, EFB_WIDTH, Renderer, bits, copy, gpu_time, lost, tev};
 pub(crate) const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// Synthetic GX state for clearing a fresh EFB before any frame has initialized BP clear
+/// registers: `GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE)`, color and alpha updates, farthest depth.
+pub fn initial_clear_state() -> State {
+    let mut s = State::new();
+    // `GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE)`, color and alpha updates, the clear's depth.
+    s.bp[0x40] = 0x17;
+    s.bp[0x41] = 0x18;
+    s.bp[0x51] = 0xFF_FFFF;
+    s
+}
+
 /// The EFB's 24-bit depth `z` as the depth buffer holds it, as gx.wgsl's `efb_depth`.
 pub(crate) fn efb_depth(z: u32) -> f32 {
     (z as f32 + if z < 0x7F_FFFF { 1.5 } else { 1.0 }) / 16_777_216.0

@@ -74,8 +74,14 @@ enum Packet {
     Forget(copy::Gone),
     /// Memory that holds other bytes from now on (`Sink::forget_memory`).
     ForgetMemory(u32, u32),
-    /// The EFB made again at a scale and width, and cleared (`Renderer::resize_efb`).
-    Resize(u32, u32),
+    /// The EFB made again at a scale and width, and cleared (`Renderer::resize_efb`): with
+    /// [`crate::initial_clear_state`] when `clear_default` is set (leaving the render thread's
+    /// persistent GX state untouched), or with the render thread's state otherwise.
+    Resize {
+        scale: u32,
+        width: u32,
+        clear_default: bool,
+    },
     /// The copy formats also handed back to the host from now on
     /// (`Renderer::copies_to_memory`).
     CopiesToMemory(Vec<u32>),
@@ -431,7 +437,23 @@ impl Threaded {
     /// this thread forgets where they went.
     pub fn resize_efb(&mut self, state: &State, scale: u32, width: u32) {
         self.changes(state);
-        self.batch.packets.push(Packet::Resize(scale, width));
+        self.batch.packets.push(Packet::Resize {
+            scale,
+            width,
+            clear_default: false,
+        });
+        self.footprints = copy::Footprints::default();
+    }
+
+    /// Makes the renderer's EFB `scale` times the console's tall and `width` wide before any
+    /// frame has drawn, clearing it with [`crate::initial_clear_state`] on the render thread
+    /// without mutating the render thread's persistent GX state.
+    pub fn resize_efb_with_default_clear(&mut self, scale: u32, width: u32) {
+        self.batch.packets.push(Packet::Resize {
+            scale,
+            width,
+            clear_default: true,
+        });
         self.footprints = copy::Footprints::default();
     }
 
@@ -950,9 +972,18 @@ fn run(
                         .retain(|&(a, len), _| !melee_gx::overlaps(a, len, start, end));
                     renderer.forget_memory(start, end);
                 }
-                Packet::Resize(scale, width) => {
+                Packet::Resize {
+                    scale,
+                    width,
+                    clear_default,
+                } => {
                     renderer.resize_efb(*scale, *width);
-                    renderer.clear_efb(&state);
+                    if *clear_default {
+                        let initial = crate::initial_clear_state();
+                        renderer.clear_efb(&initial);
+                    } else {
+                        renderer.clear_efb(&state);
+                    }
                 }
                 Packet::CopiesToMemory(formats) => renderer.copies_to_memory.clone_from(formats),
                 Packet::FinishSpecialized(done) => {

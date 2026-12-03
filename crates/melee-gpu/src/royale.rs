@@ -17,7 +17,10 @@
 //! librashader loads a preset from files, so the files are written into a folder of the
 //! caller's (the player's cache) before it loads ([`unpack`]).
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The slang-shaders commit the files are from.
 pub const COMMIT: &str = "02bf134555c4595bd6b69be89feaff923da83754";
@@ -200,21 +203,82 @@ pub fn path_in(dir: &Path) -> PathBuf {
     dir.join(FOLDER).join(PRESET)
 }
 
+/// Per-call sequence number so concurrent threads in one process never share a `.part` path.
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Removes an uncommitted temporary `.part` file when dropped unless disarmed after rename.
+struct PartGuard(Option<PathBuf>);
+
+impl PartGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Writes the files into a folder of their own in `dir`, where one isn't there with these bytes
-/// already (each written whole under another name and then renamed, so another player
-/// unpacking at once never reads one half written), and gives the preset's path.
+/// already (each written whole under a unique temporary name and then renamed, so concurrent
+/// callers never race on the same temp file or read one half written), and gives the preset's
+/// path.
 pub fn unpack(dir: &Path) -> std::io::Result<PathBuf> {
     let root = dir.join(FOLDER);
+    let pid = std::process::id();
     for (path, bytes, _) in FILES {
         let to = root.join(path);
         if std::fs::read(&to).is_ok_and(|b| b == *bytes) {
             continue;
         }
         std::fs::create_dir_all(to.parent().expect("a file in a folder"))?;
-        let mut part = to.clone().into_os_string();
-        part.push(format!(".{}.part", std::process::id()));
-        std::fs::write(&part, bytes)?;
-        std::fs::rename(&part, &to)?;
+        let (mut file, part) = loop {
+            let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut os = to.clone().into_os_string();
+            os.push(format!(".{pid}.{seq}.part"));
+            let candidate = PathBuf::from(os);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (file, candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let mut guard = PartGuard(Some(part.clone()));
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        let mut renamed = false;
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match std::fs::rename(&part, &to) {
+                Ok(()) => {
+                    guard.disarm();
+                    renamed = true;
+                    break;
+                }
+                Err(e) => {
+                    if std::fs::read(&to).is_ok_and(|b| b == *bytes) {
+                        renamed = true;
+                        break;
+                    }
+                    last_err = Some(e);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            }
+        }
+        if !renamed && !std::fs::read(&to).is_ok_and(|b| b == *bytes) {
+            return Err(last_err.expect("rename failed"));
+        }
     }
     Ok(path_in(dir))
 }
@@ -356,6 +420,44 @@ mod tests {
         std::fs::remove_file(dir.join(FOLDER).join(PRESET)).expect("removed");
         unpack(&dir).expect("unpacked again");
         check();
+        std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
+    /// Concurrent same-process `unpack` calls into the same folder succeed with zero errors,
+    /// intact files, and no leftover `.part` files.
+    #[test]
+    fn concurrent_unpack_succeeds_without_leftover_parts() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-gpu-royale-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let threads = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let dir = dir.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    unpack(&dir)
+                })
+            })
+            .collect();
+        for h in handles {
+            let path = h.join().expect("unpack thread").expect("concurrent unpack");
+            assert_eq!(path, path_in(&dir));
+        }
+        let mut found = Vec::new();
+        walk(&dir.join(FOLDER), &dir.join(FOLDER), &mut found);
+        assert!(
+            !found.iter().any(|p| p.ends_with(".part")),
+            "leftover .part files after concurrent unpack: {found:?}"
+        );
+        for (p, bytes, _) in FILES {
+            let got = std::fs::read(dir.join(FOLDER).join(p)).expect("written");
+            assert!(got == *bytes, "{p}");
+        }
         std::fs::remove_dir_all(&dir).expect("cleaned up");
     }
 }

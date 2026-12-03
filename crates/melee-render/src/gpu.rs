@@ -37,6 +37,9 @@ pub struct Gpu {
     records: bool,
     /// How the last frame's records drew ([`Gpu::record_counts`]).
     counts: Counts,
+    /// Whether any frame has started rendering on this GPU (distinguishes pre-frame-0 resizes
+    /// from post-frame-0 resizes where BP clear registers happen to be zero).
+    has_drawn: bool,
 }
 
 /// Where the renderer runs: on the game's thread, or on threads of its own that work on a frame
@@ -229,25 +232,12 @@ impl Memory for Quiet<'_> {
     }
 }
 
-/// Synthetic GX state for clearing a fresh EFB before any frame has initialized BP clear
-/// registers: `GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE)`, color and alpha updates, farthest depth.
-fn initial_clear_state() -> State {
-    let mut s = State::new();
-    // `GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE)`, color and alpha updates, the clear's depth.
-    s.bp[0x40] = 0x17;
-    s.bp[0x41] = 0x18;
-    s.bp[0x51] = 0xFF_FFFF;
-    // Mark registers dirty so `Threaded::resize_efb` forwards this clear state in its delta.
-    s.track_changes();
-    s
-}
-
 /// Clears a new renderer's EFB as `GXInit` sets the copy's clear up: black and the farthest
 /// depth, color, alpha and depth all written. A new state has none of `GXInit`'s registers
 /// yet, and a clear with it writes no depth, leaving the depth buffer as it was made, all
 /// nearest: every depth-tested draw of the first frame would fail.
 fn clear_new(renderer: &mut Renderer) {
-    renderer.clear_efb(&initial_clear_state());
+    renderer.clear_efb(&melee_gpu::initial_clear_state());
 }
 
 /// The texture an image description (`HSD_ImageDesc` at `d`) and palette (`HSD_TlutDesc` at
@@ -327,6 +317,7 @@ impl Gpu {
             fed: std::time::Duration::ZERO,
             records: false,
             counts: Counts::default(),
+            has_drawn: false,
         }
     }
 
@@ -438,6 +429,7 @@ impl Gpu {
             fed: std::time::Duration::ZERO,
             records: false,
             counts: Counts::default(),
+            has_drawn: false,
         }
     }
 
@@ -448,19 +440,23 @@ impl Gpu {
     /// of it once (`GXInit`, at the first frame) or only when it changes (HSD's state cache),
     /// so the frames after need it as it is.
     pub fn resize_efb(&mut self, scale: u32, width: u32) {
-        let initial;
-        let state = if self.state.bp[0x40] == 0 && self.state.bp[0x51] == 0 {
-            initial = initial_clear_state();
-            &initial
-        } else {
-            &self.state
-        };
+        let clear_default = !self.has_drawn;
         match self.renderer.get_mut() {
             Backend::Here(r) => {
                 r.resize_efb(scale, width);
-                r.clear_efb(state);
+                if clear_default {
+                    r.clear_efb(&melee_gpu::initial_clear_state());
+                } else {
+                    r.clear_efb(&self.state);
+                }
             }
-            Backend::Threaded(t) => t.resize_efb(state, scale, width),
+            Backend::Threaded(t) => {
+                if clear_default {
+                    t.resize_efb_with_default_clear(scale, width);
+                } else {
+                    t.resize_efb(&self.state, scale, width);
+                }
+            }
         }
     }
 
@@ -726,6 +722,7 @@ impl Gpu {
     /// A frame's run starts: the renderer forgets the ranges the address space gave back, the
     /// mesh cache starts its frame.
     fn begin(&mut self, space: &Space) {
+        self.has_drawn = true;
         self.forget_reclaimed(space);
         if let Some(m) = &mut self.meshes {
             m.get_mut().begin_frame();
@@ -931,5 +928,149 @@ mod tests {
                 "threaded={threaded}: depth-tested red quad was rejected after pre-frame-0 resize_efb: {px:?}"
             );
         }
+    }
+
+    /// On `Threaded`, pre-frame-0 `Gpu::resize_efb` must clear depth to far without mutating the
+    /// render thread's persistent GX state (so a subsequent no-op `bp[0x40] = 0` write is never
+    /// desynced), and a post-frame-0 `Gpu::resize_efb` when `bp[0x40] == 0 && bp[0x51] == 0`
+    /// must preserve persistent GX state instead of re-applying `initial_clear_state`.
+    #[test]
+    fn threaded_resize_efb_preserves_persistent_gx_state() {
+        let Some(mut renderer) = melee_gpu::testing::renderer() else {
+            return;
+        };
+        renderer.xfb_on_gpu = true;
+        renderer.xfb_readback = true;
+        let mut gpu = Gpu::threaded(renderer);
+        let space = Space::default();
+        let data = Archives::default();
+
+        // Drain the initial all-zeros delta (render thread also starts at `State::new()`), so a
+        // subsequent `GXSetZMode(GX_FALSE, GX_NEVER, GX_FALSE)` (`bp[0x40] = 0`) is a no-op on
+        // the main thread and will not be resent unless the render thread stayed synced at 0.
+        let _ = gpu.state.take_delta();
+        assert!(!gpu.has_drawn);
+        gpu.resize_efb(1, 800);
+
+        let emit_quad = |gx: &mut Gx, z: f32, r: u8, g: u8, b: u8| {
+            gx.begin(GX_QUADS, GX_VTXFMT0, 4);
+            for (x, y) in [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                gx.position3f32(x, y, z);
+                gx.color4u8(r, g, b, 255);
+            }
+            gx.end();
+        };
+
+        // Initialize `Gx`'s software register headers via `gx.init()` and discard its FIFO so
+        // Frame 0's stream never writes `bp[0x40] = 0x17` before writing `bp[0x40] = 0`.
+        let mut gx = Gx::new();
+        gx.init();
+        let _ = gx.take_fifo();
+
+        // Frame 0: verify `bp[0x40]` stayed 0 on the render thread (depth test disabled) by
+        // drawing a near red quad (depth 0.25) followed by a far green quad (depth 0.75). If
+        // `resize_efb` had overwritten render-thread `bp[0x40]` to `0x17`, the green quad would
+        // be depth-rejected because `GXSetZMode(FALSE, NEVER, FALSE)` is dropped as a no-op.
+        gx.set_pixel_fmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+        gx.set_viewport(0.0, 0.0, 640.0, 480.0, 0.0, 1.0);
+        gx.set_scissor(0, 0, 640, 480);
+        gx.set_scissor_box_offset(0, 0);
+        gx.set_cull_mode(GX_CULL_NONE);
+        gx.set_z_mode(GX_FALSE, GX_NEVER, GX_FALSE);
+        gx.set_color_update(GX_TRUE);
+        gx.set_alpha_update(GX_TRUE);
+        gx.set_blend_mode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+        gx.set_alpha_compare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
+        gx.set_num_chans(1);
+        gx.set_num_tex_gens(0);
+        gx.set_num_tev_stages(1);
+        gx.set_tev_swap_mode_table(
+            GX_TEV_SWAP0,
+            GX_CH_RED,
+            GX_CH_GREEN,
+            GX_CH_BLUE,
+            GX_CH_ALPHA,
+        );
+        gx.set_tev_swap_mode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+        gx.set_tev_order(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+        gx.set_tev_op(GX_TEVSTAGE0, GX_PASSCLR);
+        gx.set_chan_ctrl(
+            GX_COLOR0A0,
+            GX_FALSE,
+            GX_SRC_REG,
+            GX_SRC_VTX,
+            0,
+            GX_DF_NONE,
+            GX_AF_NONE,
+        );
+        let ortho = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, -0.5, -0.5],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        gx.set_projection(&ortho, GX_ORTHOGRAPHIC);
+        let id = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        gx.load_pos_mtx_imm(&id, GX_PNMTX0);
+        gx.set_current_mtx(GX_PNMTX0);
+        gx.clear_vtx_desc();
+        gx.set_vtx_desc(GX_VA_POS, GX_DIRECT);
+        gx.set_vtx_desc(GX_VA_CLR0, GX_DIRECT);
+        gx.set_vtx_attr_fmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+        gx.set_vtx_attr_fmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+        emit_quad(&mut gx, 0.5, 255, 0, 0);
+        emit_quad(&mut gx, -0.5, 0, 255, 0);
+        gx.set_disp_copy_src(0, 0, 640, 480);
+        gx.set_disp_copy_dst(640, 480);
+        gx.set_disp_copy_y_scale(1.0);
+        gx.set_copy_filter(GX_FALSE, &[[6, 6]; 12], GX_TRUE, &[0, 0, 21, 22, 21, 0, 0]);
+        gx.set_copy_clear(Color::new(0, 0, 0, 255), 0);
+        gx.copy_disp(0, GX_FALSE);
+
+        let frame0 = gpu
+            .run(&space, &data, &gx.take_fifo(), None)
+            .pop()
+            .expect("frame 0");
+        let center = |frame: &Frame| {
+            let at = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
+            [
+                frame.rgba[at],
+                frame.rgba[at + 1],
+                frame.rgba[at + 2],
+                frame.rgba[at + 3],
+            ]
+        };
+        let px0 = center(&frame0);
+        assert!(
+            px0[0] < 40 && px0[1] > 200 && px0[2] < 40,
+            "pre-frame-0 resize_efb desynced render-thread bp[0x40]: expected green, got {px0:?}"
+        );
+
+        // Now `has_drawn` is true while `bp[0x40] == 0 && bp[0x51] == 0`. A post-frame-0 resize
+        // must preserve persistent GX state (viewport, projection, TEV, z-mode) rather than
+        // sending `initial_clear_state()`.
+        assert!(gpu.has_drawn);
+        assert_eq!(gpu.state.bp[0x40], 0);
+        assert_eq!(gpu.state.bp[0x51], 0);
+        gpu.resize_efb(1, 640);
+
+        gx.set_z_mode(GX_FALSE, GX_NEVER, GX_FALSE);
+        emit_quad(&mut gx, 0.5, 255, 0, 0);
+        emit_quad(&mut gx, -0.5, 0, 255, 0);
+        gx.copy_disp(0, GX_FALSE);
+
+        let frame1 = gpu
+            .run(&space, &data, &gx.take_fifo(), None)
+            .pop()
+            .expect("frame 1");
+        let px1 = center(&frame1);
+        assert!(
+            px1[0] < 40 && px1[1] > 200 && px1[2] < 40,
+            "post-frame-0 resize_efb desynced persistent GX state: expected green, got {px1:?}"
+        );
     }
 }

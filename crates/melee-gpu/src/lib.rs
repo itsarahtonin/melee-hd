@@ -62,6 +62,7 @@ mod vertex_tests;
 mod written_over_tests;
 mod xfb;
 
+pub use efb::initial_clear_state;
 pub use gpu_time::GpuTimer;
 pub use pipeline::Anisotropy;
 pub use tev::{ListsHeld, SharedSpecialized, TevMode, TevStats};
