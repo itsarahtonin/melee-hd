@@ -10,7 +10,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use melee_input::Adapter;
 use melee_phob::diag::Sample;
@@ -137,8 +136,8 @@ pub(crate) struct SnapbackCapture {
     pub raw_overshoot: f32,
     /// Peak opposite-direction overshoot of the filtered output after crossing into neutral.
     pub out_overshoot: f32,
-    /// Estimated wall-clock timestamp of the trigger sample (neutral crossing).
-    pub trigger_at: Instant,
+    /// Monotonic diagnostic sequence number of the trigger sample (neutral crossing).
+    pub trigger_seq: u64,
     /// Whether the capture had full [`SNAPBACK_PRE_MS`] pre-trigger context when extracted.
     pub has_full_pre: bool,
 }
@@ -256,10 +255,10 @@ fn is_reserved_stem(stem: &str) -> bool {
 /// Sequence counter for unique temporary paths during two-step case-only profile renames.
 static RENAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Reads live diagnostic samples for `port` (processed + raw when Software PhobGCC is on,
-/// raw pass-through samples when off).
-fn read_diag_samples(adapter: &Adapter, port: usize) -> Vec<Sample> {
-    adapter.diag_samples(port)
+/// Reads live diagnostic samples and their monotonic sequence number for `port` (processed + raw
+/// when Software PhobGCC is on, raw pass-through samples when off).
+fn read_diag_samples(adapter: &Adapter, port: usize) -> (Vec<Sample>, u64) {
+    adapter.diag_samples_with_seq(port)
 }
 
 impl PhobPanel {
@@ -537,6 +536,7 @@ impl PhobPanel {
         for (i, p) in self.ports.iter_mut().enumerate() {
             if p.profile == name {
                 p.profile = fallback.clone();
+                self.diag[i].last_capture = None;
                 if p.on
                     && let Some(a) = adapter
                     && let Some(prof) = self.profiles.get(&fallback)
@@ -557,6 +557,7 @@ impl PhobPanel {
     /// processor's current revision so switching profiles never spuriously triggers
     /// [`take_calibration`].
     fn sync_port_profile(&mut self, port: usize, adapter: Option<&Adapter>) {
+        self.diag[port].last_capture = None;
         if let Some(a) = adapter {
             a.set_phob(port, self.profile_on(port).cloned());
             self.saved[port] = a.phob(port, |p| p.revision()).unwrap_or(0);
@@ -608,8 +609,9 @@ impl PhobPanel {
         }
     }
 
-    /// Ensures `port` has a valid assigned profile when turning Software PhobGCC on.
-    fn ensure_port_profile(&mut self, port: usize) {
+    /// Ensures `port` has a valid assigned profile when turning Software PhobGCC on. Returns
+    /// `false` if no existing profile is available and creating a default profile fails.
+    fn ensure_port_profile(&mut self, port: usize) -> bool {
         if !self.profiles.contains_key(&self.ports[port].profile) {
             let name = self
                 .profiles
@@ -618,10 +620,11 @@ impl PhobPanel {
                 .cloned()
                 .unwrap_or_else(|| self.new_name());
             if !self.profiles.contains_key(&name) && self.create(name.clone()).is_err() {
-                return;
+                return false;
             }
             self.ports[port].profile = name;
         }
+        true
     }
 
     /// Sets Software PhobGCC mode on or off for `port` and pushes the change to `adapter`.
@@ -629,8 +632,8 @@ impl PhobPanel {
         if self.ports[port].on == on {
             return;
         }
-        if on {
-            self.ensure_port_profile(port);
+        if on && !self.ensure_port_profile(port) {
+            return;
         }
         self.ports[port].on = on;
         self.save_ports();
@@ -772,14 +775,16 @@ impl PhobPanel {
 
         ui.add_space(8.0);
 
-        // Read diagnostic samples (works in Software PhobGCC now; ready for Pass-through on merge).
-        let samples = match adapter {
+        let plugged = adapter.is_some_and(|a| a.plugged(port));
+        if !plugged {
+            self.diag[port].last_capture = None;
+        }
+
+        // Read diagnostic samples and monotonic sequence number under one lock.
+        let (samples, sample_seq) = match adapter {
             Some(a) => read_diag_samples(a, port),
-            None => Vec::new(),
+            None => (Vec::new(), 0),
         };
-        let sample_time = adapter
-            .and_then(Adapter::report_time)
-            .unwrap_or_else(Instant::now);
 
         // Keep the diagnostic stick synced to whichever stick is actively calibrating.
         if let Some(cal) = calibrating {
@@ -792,7 +797,6 @@ impl PhobPanel {
 
         let target_notch = calibrating.map(|cal| cal.notch);
         let avail_w = ui.available_width();
-        let plugged = adapter.is_some_and(|a| a.plugged(port));
 
         if avail_w >= 640.0 {
             let right_w = 310.0;
@@ -812,7 +816,7 @@ impl PhobPanel {
                         port,
                         &mut self.diag[port],
                         &samples,
-                        sample_time,
+                        sample_seq,
                         target_notch,
                         adapter.is_some(),
                         plugged,
@@ -828,7 +832,7 @@ impl PhobPanel {
                 port,
                 &mut self.diag[port],
                 &samples,
-                sample_time,
+                sample_seq,
                 target_notch,
                 adapter.is_some(),
                 plugged,
@@ -1338,7 +1342,7 @@ fn show_right_pane(
     port: usize,
     state: &mut DiagViewState,
     samples: &[Sample],
-    sample_time: Instant,
+    sample_seq: u64,
     target_notch: Option<Option<usize>>,
     has_adapter: bool,
     plugged: bool,
@@ -1378,7 +1382,7 @@ fn show_right_pane(
                     port,
                     state,
                     samples,
-                    sample_time,
+                    sample_seq,
                     has_adapter,
                     plugged,
                     phob_on,
@@ -1408,8 +1412,6 @@ const SNAPBACK_PRE_MS: f32 = 20.0;
 const SNAPBACK_WINDOW_MS: f32 = 200.0;
 /// One Melee frame duration (ms) for snapback grid lines.
 const FRAME_MS: f32 = 1000.0 / 60.0;
-/// Maximum drift (ms) treated as the same snapback trigger across consecutive UI frames.
-const SAME_TRIGGER_TOLERANCE: Duration = Duration::from_millis(10);
 
 /// Melee's exact `HSD_PadClampCheck3` radius-80 radial clamp: pulls vectors outside radius 80
 /// back onto the circle, truncating each coordinate toward zero.
@@ -1428,11 +1430,11 @@ pub(crate) fn melee_clamp(x: i32, y: i32) -> (i32, i32) {
 }
 
 /// Extracts the most recent 200 ms rim-to-neutral release capture from `samples` on `axis`,
-/// anchoring the trigger timestamp relative to `now` (the timestamp of the latest sample).
+/// tagging the trigger sample with its exact monotonic sequence number derived from `seq`.
 pub(crate) fn extract_snapback_capture(
     samples: &[Sample],
     axis: SnapbackAxis,
-    now: Instant,
+    seq: u64,
 ) -> Option<SnapbackCapture> {
     if samples.is_empty() {
         return None;
@@ -1459,11 +1461,7 @@ pub(crate) fn extract_snapback_capture(
     }
 
     let (trigger_idx, trigger_t, dir) = last_trigger?;
-    let total_t = *times.last()?;
-    let age_ms = (total_t - trigger_t).max(0.0);
-    let trigger_at = now
-        .checked_sub(Duration::from_secs_f64(f64::from(age_ms) / 1000.0))
-        .unwrap_or(now);
+    let trigger_seq = seq.saturating_sub(samples.len() as u64) + trigger_idx as u64;
     let has_full_pre = trigger_t >= SNAPBACK_PRE_MS;
     let win_start = (trigger_t - SNAPBACK_PRE_MS).max(0.0);
     let win_end = win_start + SNAPBACK_WINDOW_MS;
@@ -1497,18 +1495,23 @@ pub(crate) fn extract_snapback_capture(
         cross_ms: trigger_t - win_start,
         raw_overshoot,
         out_overshoot,
-        trigger_at,
+        trigger_seq,
         has_full_pre,
     })
 }
 
-/// Updates `state.last_capture` from `samples` without overwriting an intact capture with a
-/// pre-trigger-clipped trace as samples age out of the ring buffer.
-fn update_snapback_capture(state: &mut DiagViewState, samples: &[Sample], now: Instant) {
+/// Updates `state.last_capture` from `samples` and their monotonic sequence count `seq` without
+/// overwriting an intact capture with a pre-trigger-clipped trace as samples age out of the ring.
+fn update_snapback_capture(state: &mut DiagViewState, samples: &[Sample], seq: u64) {
     if state.freeze {
         return;
     }
-    let Some(cap) = extract_snapback_capture(samples, state.snapback_axis, now) else {
+    if let Some(prev) = &state.last_capture
+        && seq <= prev.trigger_seq
+    {
+        state.last_capture = None;
+    }
+    let Some(cap) = extract_snapback_capture(samples, state.snapback_axis, seq) else {
         return;
     };
     if !cap.has_full_pre {
@@ -1517,18 +1520,10 @@ fn update_snapback_capture(state: &mut DiagViewState, samples: &[Sample], now: I
     let replace = match &state.last_capture {
         None => true,
         Some(prev) => {
-            if cap.trigger_at > prev.trigger_at + SAME_TRIGGER_TOLERANCE {
-                true
-            } else {
-                let diff = cap
-                    .trigger_at
-                    .checked_duration_since(prev.trigger_at)
-                    .or_else(|| prev.trigger_at.checked_duration_since(cap.trigger_at))
-                    .unwrap_or(Duration::MAX);
-                diff <= SAME_TRIGGER_TOLERANCE
+            cap.trigger_seq > prev.trigger_seq
+                || (cap.trigger_seq == prev.trigger_seq
                     && (cap.span_ms() > prev.span_ms() + 0.01
-                        || cap.points.len() > prev.points.len())
-            }
+                        || cap.points.len() > prev.points.len()))
         }
     };
     if replace {
@@ -1796,7 +1791,7 @@ fn show_snapback_view(
     port: usize,
     state: &mut DiagViewState,
     samples: &[Sample],
-    sample_time: Instant,
+    sample_seq: u64,
     has_adapter: bool,
     plugged: bool,
     phob_on: bool,
@@ -1835,7 +1830,7 @@ fn show_snapback_view(
         }
     });
 
-    update_snapback_capture(state, samples, sample_time);
+    update_snapback_capture(state, samples, sample_seq);
 
     ui.add_space(4.0);
     let w = ui.available_width().max(200.0);
@@ -2306,10 +2301,11 @@ mod tests {
                 ..Default::default()
             });
         }
-        let now = Instant::now();
-        let cap = extract_snapback_capture(&samples, SnapbackAxis::StickX, now)
+        let seq = samples.len() as u64;
+        let cap = extract_snapback_capture(&samples, SnapbackAxis::StickX, seq)
             .expect("release from +82 across +23 should trigger capture");
         assert_eq!(cap.release_dir, 1.0);
+        assert_eq!(cap.trigger_seq, 32);
         assert!((cap.raw_overshoot - 35.0).abs() < 0.01);
         assert!((cap.out_overshoot - 12.0).abs() < 0.01);
         assert!(cap.cross_ms >= 15.0 && cap.cross_ms <= 24.0);
@@ -2324,7 +2320,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        assert!(extract_snapback_capture(&gentle, SnapbackAxis::StickX, now).is_none());
+        assert!(
+            extract_snapback_capture(&gentle, SnapbackAxis::StickX, gentle.len() as u64).is_none()
+        );
     }
 
     #[test]
@@ -2357,85 +2355,171 @@ mod tests {
             a_unfiltered: [raw, 0.0],
             ..Default::default()
         };
-        // Simulate a 1000-sample (1000 ms @ 1000 Hz) ring buffer timeline.
-        let mut ring = std::collections::VecDeque::with_capacity(1000);
-        let push = |ring: &mut std::collections::VecDeque<Sample>, s: Sample| {
-            if ring.len() == 1000 {
-                ring.pop_front();
-            }
-            ring.push_back(s);
-        };
-        let t0 = Instant::now();
-        let mut elapsed_ms = 0u64;
+        // Simulate a 1000-sample (1000 ms @ 1000 Hz) ring buffer timeline with monotonic `seq`.
+        let mut diag = melee_phob::diag::Diag::default();
         // 40 ms held at rim (+80).
         for _ in 0..40 {
-            push(&mut ring, make_sample(80.0, 80));
-            elapsed_ms += 1;
+            diag.push(make_sample(80.0, 80));
         }
-        // Release crosses neutral on sample 41, overshoots to -32, settles over 60 ms.
-        push(&mut ring, make_sample(15.0, 10));
-        elapsed_ms += 1;
-        push(&mut ring, make_sample(-32.0, -10));
-        elapsed_ms += 1;
+        // Release crosses neutral on sample index 40 (`trigger_seq == 40`), overshoots to -32,
+        // settles over 60 ms.
+        diag.push(make_sample(15.0, 10));
+        diag.push(make_sample(-32.0, -10));
         for _ in 0..58 {
-            push(&mut ring, make_sample(0.0, 0));
-            elapsed_ms += 1;
+            diag.push(make_sample(0.0, 0));
         }
 
         let mut state = DiagViewState::default();
         // Partial post-trigger window (60 ms after trigger).
-        let buf: Vec<Sample> = ring.iter().copied().collect();
-        update_snapback_capture(&mut state, &buf, t0 + Duration::from_millis(elapsed_ms));
+        let buf: Vec<Sample> = diag.samples().copied().collect();
+        update_snapback_capture(&mut state, &buf, diag.seq());
         let partial = state.last_capture.clone().expect("initial capture");
         assert!(partial.has_full_pre);
+        assert_eq!(partial.trigger_seq, 40);
         assert!((partial.cross_ms - SNAPBACK_PRE_MS).abs() < 1.5);
         assert!((partial.raw_overshoot - 32.0).abs() < 0.01);
 
         // Fill the rest of the 180 ms post-trigger window: same trigger updates cleanly.
         for _ in 0..140 {
-            push(&mut ring, make_sample(0.0, 0));
-            elapsed_ms += 1;
+            diag.push(make_sample(0.0, 0));
         }
-        let buf: Vec<Sample> = ring.iter().copied().collect();
-        update_snapback_capture(&mut state, &buf, t0 + Duration::from_millis(elapsed_ms));
+        let buf: Vec<Sample> = diag.samples().copied().collect();
+        update_snapback_capture(&mut state, &buf, diag.seq());
         let full = state.last_capture.clone().expect("full capture");
+        assert_eq!(full.trigger_seq, 40);
         assert!(full.points.len() > partial.points.len());
         assert!((full.span_ms() - SNAPBACK_WINDOW_MS).abs() < 2.0);
         assert!((full.cross_ms - SNAPBACK_PRE_MS).abs() < 1.5);
 
         // Age the ring buffer past ~985 ms so the trigger has only ~10 ms of pre-trigger left.
         for _ in 0..790 {
-            push(&mut ring, make_sample(0.0, 0));
-            elapsed_ms += 1;
+            diag.push(make_sample(0.0, 0));
         }
-        let buf: Vec<Sample> = ring.iter().copied().collect();
-        let clipped = extract_snapback_capture(
-            &buf,
-            SnapbackAxis::StickX,
-            t0 + Duration::from_millis(elapsed_ms),
-        )
-        .expect("aging trigger still inside ring");
+        let buf: Vec<Sample> = diag.samples().copied().collect();
+        let clipped = extract_snapback_capture(&buf, SnapbackAxis::StickX, diag.seq())
+            .expect("aging trigger still inside ring");
+        assert_eq!(clipped.trigger_seq, 40);
         assert!(!clipped.has_full_pre, "trigger should now be pre-clipped");
         assert!(clipped.cross_ms < SNAPBACK_PRE_MS);
 
         // Updating state must preserve the complete capture instead of overwriting it.
-        update_snapback_capture(&mut state, &buf, t0 + Duration::from_millis(elapsed_ms));
+        update_snapback_capture(&mut state, &buf, diag.seq());
         assert_eq!(state.last_capture.as_ref(), Some(&full));
 
         // A genuinely new release with full pre-trigger context replaces the old capture.
         for _ in 0..30 {
-            push(&mut ring, make_sample(-80.0, -80));
-            elapsed_ms += 1;
+            diag.push(make_sample(-80.0, -80));
         }
-        push(&mut ring, make_sample(-10.0, -5));
-        elapsed_ms += 1;
-        push(&mut ring, make_sample(45.0, 15));
-        elapsed_ms += 1;
-        let buf: Vec<Sample> = ring.iter().copied().collect();
-        update_snapback_capture(&mut state, &buf, t0 + Duration::from_millis(elapsed_ms));
+        let expected_new_seq = diag.seq();
+        diag.push(make_sample(-10.0, -5));
+        diag.push(make_sample(45.0, 15));
+        let buf: Vec<Sample> = diag.samples().copied().collect();
+        update_snapback_capture(&mut state, &buf, diag.seq());
         let newer = state.last_capture.as_ref().expect("newer capture");
+        assert_eq!(newer.trigger_seq, expected_new_seq);
         assert_eq!(newer.release_dir, -1.0);
         assert!((newer.raw_overshoot - 45.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn snapback_capture_grows_across_rounded_step_ms_and_resets_after_seq_restart() {
+        // Simulate 600 Hz polling where `Phob::step()` rounds 1.667 ms up to `step_ms = 2.0`:
+        // wall-clock reconstruction would drift by >30 ms across the 180 ms post-trigger window,
+        // whereas exact `trigger_seq` tracking keeps growing the waveform cleanly to 200 ms.
+        let mut diag = melee_phob::diag::Diag::default();
+        let push = |d: &mut melee_phob::diag::Diag, raw: f32, out: i32| {
+            d.push(Sample {
+                step_ms: 2.0,
+                a: [out, 0],
+                a_unfiltered: [raw, 0.0],
+                ..Default::default()
+            });
+        };
+        // Pre-fill past ring capacity so `seq > samples.len()` exercises eviction offset math.
+        for _ in 0..(melee_phob::diag::Diag::CAPACITY + 50) {
+            push(&mut diag, 0.0, 0);
+        }
+        // Hold at rim (+80) for 20 samples (40 ms of step_ms).
+        for _ in 0..20 {
+            push(&mut diag, 80.0, 80);
+        }
+        let expected_trigger_seq = diag.seq();
+        // Trigger sample + overshoot.
+        push(&mut diag, 18.0, 14);
+        push(&mut diag, -28.0, -9);
+
+        let mut state = DiagViewState::default();
+        let samples: Vec<Sample> = diag.samples().copied().collect();
+        update_snapback_capture(&mut state, &samples, diag.seq());
+        let first = state.last_capture.clone().expect("initial capture");
+        assert_eq!(first.trigger_seq, expected_trigger_seq);
+        assert!(first.span_ms() < 30.0);
+
+        // Feed the remaining ~180 ms post-trigger samples incrementally (each with `step_ms = 2.0`),
+        // verifying the waveform never freezes mid-capture and reaches the full 200 ms window.
+        let mut prev_len = first.points.len();
+        for batch in 0..9 {
+            for _ in 0..10 {
+                push(&mut diag, 0.0, 0);
+            }
+            let samples: Vec<Sample> = diag.samples().copied().collect();
+            update_snapback_capture(&mut state, &samples, diag.seq());
+            let cur = state.last_capture.as_ref().expect("growing capture");
+            assert_eq!(cur.trigger_seq, expected_trigger_seq);
+            assert!(
+                cur.points.len() > prev_len || cur.span_ms() >= SNAPBACK_WINDOW_MS - 2.0,
+                "capture froze at batch {batch}: len={} span={}",
+                cur.points.len(),
+                cur.span_ms()
+            );
+            prev_len = cur.points.len();
+        }
+        let complete = state.last_capture.as_ref().expect("complete capture");
+        assert!(
+            (complete.span_ms() - SNAPBACK_WINDOW_MS).abs() <= 2.0,
+            "expected full 200 ms capture, got {} ms",
+            complete.span_ms()
+        );
+
+        // If a fresh Processor restarts at seq == 0 (e.g. unobserved quick replug), the stale
+        // high `trigger_seq` never blocks capturing a new release.
+        let mut fresh = melee_phob::diag::Diag::default();
+        for _ in 0..20 {
+            push(&mut fresh, -80.0, -80);
+        }
+        let fresh_trigger_seq = fresh.seq();
+        assert!(fresh_trigger_seq < expected_trigger_seq);
+        push(&mut fresh, -10.0, -6);
+        push(&mut fresh, 36.0, 12);
+        let samples: Vec<Sample> = fresh.samples().copied().collect();
+        update_snapback_capture(&mut state, &samples, fresh.seq());
+        let replaced = state.last_capture.as_ref().expect("post-reset capture");
+        assert_eq!(replaced.trigger_seq, fresh_trigger_seq);
+        assert_eq!(replaced.release_dir, -1.0);
+    }
+
+    #[test]
+    fn set_port_mode_stays_off_when_default_profile_creation_fails() {
+        // Place a regular file at the folder path so creating the default profile fails.
+        let blocker = folder("mode-fail-file");
+        let _ = std::fs::remove_file(&blocker);
+        std::fs::write(&blocker, b"not a directory").unwrap();
+
+        let mut p = PhobPanel::load(blocker.clone());
+        assert!(!p.is_on(0));
+        assert!(p.profile_name(0).is_empty());
+
+        p.set_port_mode(0, true, None);
+        assert!(
+            !p.is_on(0),
+            "port mode must remain off when creating the default profile fails"
+        );
+        assert!(
+            p.profile_name(0).is_empty(),
+            "port profile must remain empty when default profile creation fails"
+        );
+
+        let _ = std::fs::remove_file(&blocker);
     }
 
     #[test]
@@ -2514,12 +2598,12 @@ mod tests {
             melee_zones: true,
             ..Default::default()
         };
-        let now = Instant::now();
+        let seq = samples.len() as u64;
         for empty in [false, true] {
-            let s: &[Sample] = if empty { &[] } else { &samples };
+            let (s, q): (&[Sample], u64) = if empty { (&[], 0) } else { (&samples, seq) };
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 show_stick_view(ui, &mut state, s, Some(Some(2)), true, true, true);
-                show_snapback_view(ui, 0, &mut state, s, now, true, true, true);
+                show_snapback_view(ui, 0, &mut state, s, q, true, true, true);
                 show_triggers_view(ui, s, true, true, true);
             });
         }

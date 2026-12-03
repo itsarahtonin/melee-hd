@@ -473,17 +473,27 @@ impl Adapter {
     /// samples while software PhobGCC processing is on, pass-through samples from the raw
     /// GameCube report while it is off, or empty if `port >= 4` or disconnected.
     pub fn diag_samples(&self, port: usize) -> Vec<melee_phob::diag::Sample> {
+        self.diag_samples_with_seq(port).0
+    }
+
+    /// Recent diagnostic samples for adapter `port`, oldest first, together with the diagnostic
+    /// buffer's monotonic sample sequence number (`Diag::seq`), read under one lock: processed
+    /// and unfiltered samples while software PhobGCC processing is on, pass-through samples from
+    /// the raw GameCube report while it is off, or `(Vec::new(), 0)` if `port >= 4` or
+    /// disconnected.
+    pub fn diag_samples_with_seq(&self, port: usize) -> (Vec<melee_phob::diag::Sample>, u64) {
         if port >= 4 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let s = self.inner.lock();
         if !s.ports[port].connected {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
-        match &s.phob[port] {
-            Some(phob) => phob.processor.diag().samples().copied().collect(),
-            None => s.diag[port].diag.samples().copied().collect(),
-        }
+        let diag = match &s.phob[port] {
+            Some(phob) => phob.processor.diag(),
+            None => &s.diag[port].diag,
+        };
+        (diag.samples().copied().collect(), diag.seq())
     }
 
     /// Whether a controller is plugged into an adapter port, by the latest report.
@@ -1036,5 +1046,41 @@ mod tests {
         empty[0] = REPORT;
         a.inner.lock().take(empty, t + Duration::from_millis(2000));
         assert!(a.diag_samples(0).is_empty());
+        assert_eq!(a.diag_samples_with_seq(0), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn diag_samples_with_seq_tracks_monotonic_count_across_ring_evictions() {
+        let a = adapter();
+        let t = Instant::now();
+        assert_eq!(a.diag_samples_with_seq(0), (Vec::new(), 0));
+        assert_eq!(a.diag_samples_with_seq(4), (Vec::new(), 0));
+
+        // Pass-through mode: seq grows monotonically even past ring capacity.
+        let total = melee_phob::diag::Diag::CAPACITY as u64 + 37;
+        for k in 0..total {
+            a.inner.lock().take(
+                one(0, [128, 128, 128, 128, 0, 0]),
+                t + Duration::from_millis(k),
+            );
+        }
+        let (samples, seq) = a.diag_samples_with_seq(0);
+        assert_eq!(samples.len(), melee_phob::diag::Diag::CAPACITY);
+        assert_eq!(seq, total);
+
+        // Switching to Phob starts a fresh Processor at seq == 0 and counts its reports.
+        a.set_phob(0, Some(melee_phob::Profile::default()));
+        let (samples, seq) = a.diag_samples_with_seq(0);
+        assert!(samples.is_empty());
+        assert_eq!(seq, 0);
+        for k in 0..5u64 {
+            a.inner.lock().take(
+                one(0, [140, 128, 128, 128, 0, 0]),
+                t + Duration::from_millis(total + 1 + k),
+            );
+        }
+        let (samples, seq) = a.diag_samples_with_seq(0);
+        assert_eq!(samples.len(), 5);
+        assert_eq!(seq, 5);
     }
 }
