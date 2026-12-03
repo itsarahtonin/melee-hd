@@ -157,6 +157,16 @@ struct Port {
     profile: String,
 }
 
+/// Snapshot of an active calibration step for rendering the left and right panes.
+struct CalView {
+    prompt: String,
+    step: i32,
+    stick: WhichStick,
+    measuring: bool,
+    undo_ok: bool,
+    notch: Option<usize>,
+}
+
 /// Active rename session in the UI.
 struct RenameState {
     /// `Some(port)` for an adapter port, `None` for the offline profile editor.
@@ -330,7 +340,7 @@ impl PhobPanel {
     /// Atomically writes `file` inside `self.folder` via `melee_save::card::write_atomic`.
     fn write(&self, file: &str, text: &str) -> bool {
         match std::fs::create_dir_all(&self.folder)
-            .and_then(|()| melee_save::card::write_atomic(&self.folder.join(file), text.as_bytes()))
+            .and_then(|()| melee_save::card::write_atomic(self.folder.join(file), text.as_bytes()))
         {
             Ok(()) => true,
             Err(e) => {
@@ -607,15 +617,13 @@ impl PhobPanel {
         let cal_info = adapter.and_then(|a| {
             a.phob(port, |p| {
                 (
-                    p.calibration().map(|c| {
-                        (
-                            prompt(c),
-                            c.step,
-                            c.stick,
-                            c.measuring(),
-                            c.undo_ok,
-                            c.notch(),
-                        )
+                    p.calibration().map(|c| CalView {
+                        prompt: prompt(c),
+                        step: c.step,
+                        stick: c.stick,
+                        measuring: c.measuring(),
+                        undo_ok: c.undo_ok,
+                        notch: c.notch(),
                     }),
                     p.profile().a.is_some(),
                     p.profile().c.is_some(),
@@ -667,15 +675,15 @@ impl PhobPanel {
         };
 
         // Keep the diagnostic stick synced to whichever stick is actively calibrating.
-        if let Some((_, _, stick, _, _, _)) = calibrating {
+        if let Some(cal) = calibrating {
             self.diag[port].view = View::StickMap;
-            self.diag[port].stick = match stick {
+            self.diag[port].stick = match cal.stick {
                 WhichStick::A => DiagStick::Control,
                 WhichStick::C => DiagStick::CStick,
             };
         }
 
-        let target_notch = calibrating.map(|(_, _, _, _, _, notch)| *notch);
+        let target_notch = calibrating.map(|cal| cal.notch);
         let avail_w = ui.available_width();
         let plugged = adapter.is_some_and(|a| a.plugged(port));
 
@@ -885,7 +893,7 @@ impl PhobPanel {
         ui: &mut egui::Ui,
         port: usize,
         adapter: Option<&Adapter>,
-        calibrating: Option<&(String, i32, WhichStick, bool, bool, Option<usize>)>,
+        calibrating: Option<&CalView>,
         a_cal: bool,
         c_cal: bool,
     ) {
@@ -903,20 +911,20 @@ impl PhobPanel {
             return;
         }
 
-        if let Some((prompt_text, step, stick, measuring, undo_ok, _)) = calibrating {
-            let stored = match stick {
+        if let Some(cal) = calibrating {
+            let stored = match cal.stick {
                 WhichStick::A => a_cal,
                 WhichStick::C => c_cal,
             };
-            let (progress, step_label) = if *measuring {
+            let (progress, step_label) = if cal.measuring {
                 (
-                    (*step + 1) as f32 / 32.0,
-                    Text::PhobStep.with(&[("n", &(step + 1))]),
+                    (cal.step + 1) as f32 / 32.0,
+                    Text::PhobStep.with(&[("n", &(cal.step + 1))]),
                 )
             } else {
                 (
-                    (*step - 31) as f32 / 12.0,
-                    Text::PhobNotchStep.with(&[("n", &(step - 31))]),
+                    (cal.step - 31) as f32 / 12.0,
+                    Text::PhobNotchStep.with(&[("n", &(cal.step - 31))]),
                 )
             };
             egui::Frame::group(ui.style())
@@ -927,21 +935,21 @@ impl PhobPanel {
                     ui.set_width(ui.available_width());
                     ui.add(egui::ProgressBar::new(progress.clamp(0.0, 1.0)).text(step_label));
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(prompt_text).strong());
-                    if !*measuring {
+                    ui.label(egui::RichText::new(&cal.prompt).strong());
+                    if !cal.measuring {
                         ui.add_space(4.0);
                         ui.label(Text::PhobAdjustHelp.get());
                     }
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(*undo_ok, egui::Button::new(Text::PhobUndo.get()))
+                            .add_enabled(cal.undo_ok, egui::Button::new(Text::PhobUndo.get()))
                             .clicked()
                             && let Some(a) = adapter
                         {
                             a.phob(port, |p| p.undo());
                         }
-                        if *measuring {
+                        if cal.measuring {
                             let r = ui.add_enabled(stored, egui::Button::new(Text::PhobSkip.get()));
                             if with_help(ui, r, Text::PhobSkipHelp.get()).clicked()
                                 && let Some(a) = adapter

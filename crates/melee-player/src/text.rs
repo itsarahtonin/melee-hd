@@ -338,11 +338,25 @@ texts! {
     ControllersNone = "None";
     Rebind = "Rebind\u{2026}";
     ResetToDefault = "Reset to default";
-    Ports = "Ports";
-    Devices = "Devices";
     Bindings = "Bindings";
     /// A port's name: "Port 1" to "Port 4".
     Port = "Port {n}";
+    PortChange = "Change";
+    PortCardHelp = "Click or press A to inspect Port {n}'s bindings and options.";
+    PortAssignHelp = "Choose which connected device plays Port {n}.";
+    PortEmpty = "No controller assigned to Port {n}. Choose a device on the card above.";
+    AdapterAndPhob = "GameCube Adapter & PhobGCC";
+    AdapterAndPhobHelp = "Configure GameCube USB adapter polling, Software PhobGCC profiles, calibration, and live stick and trigger diagnostics.";
+    AdapterNotDetected = "No GameCube USB adapter detected";
+    AdapterSetupWindows = "Plug in a Wii U or Mayflash (Wii U mode) GameCube adapter using the WinUSB driver (Zadig). You can still edit PhobGCC profiles offline below.";
+    AdapterSetupLinux = "Plug in a Wii U or Mayflash (Wii U mode) GameCube adapter with a udev rule granting access. You can still edit PhobGCC profiles offline below.";
+    AdapterSetupMacos = "Plug in a Wii U or Mayflash (Wii U mode) GameCube adapter. You can still edit PhobGCC profiles offline below.";
+    AdapterRateHz = "{n} Hz";
+    AdapterPortShort = "GC Port {n}";
+    OpenPhobWorkspace = "Open PhobGCC & diagnostics \u{2192}";
+    PhobSummaryOn = "PhobGCC: {profile}";
+    PhobSummaryOff = "PhobGCC: Pass-through";
+    UnassignedDevices = "Unassigned:";
     /// Rebind…'s prompts, and how far it has come.
     PressKeyOrButton = "Press the key or button for {target} (Esc skips it)";
     PressKey = "Press the key for {button} (Esc skips it)";

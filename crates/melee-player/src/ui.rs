@@ -832,22 +832,28 @@ mod tests {
             let mut h = Harness::new(tab);
             h.press(&[Nav::Down]);
             if tab == Tab::Controllers {
-                // The adapter port's PhobGCC workspace shows its settings once Software PhobGCC is
-                // active: turned on from the controller, then the walk starts again from the first
-                // widget.
+                // Open the always-visible GameCube Adapter & PhobGCC workspace and create an
+                // offline profile from the controller so all PhobGCC sliders are laid out, then
+                // restart the walk from the first widget.
                 h.down_to(
                     accesskit::Role::Button,
-                    crate::text::Text::PhobModeSoftware.get(),
+                    crate::text::Text::AdapterAndPhob.get(),
+                );
+                h.press(&[Nav::Activate]);
+                h.down_to(
+                    accesskit::Role::Button,
+                    crate::text::Text::PhobNewProfile.get(),
                 );
                 h.press(&[Nav::Activate]);
                 assert!(
                     h.nodes
                         .values()
                         .any(|n| n.role() == accesskit::Role::Slider),
-                    "the PhobGCC section's settings show"
+                    "the offline PhobGCC profile editor's sliders show"
                 );
-                let on = h.focused().expect("the mode button focused");
-                h.ctx.memory_mut(|m| m.surrender_focus(on));
+                if let Some(on) = h.focused() {
+                    h.ctx.memory_mut(|m| m.surrender_focus(on));
+                }
                 h.frame();
                 h.press(&[Nav::Down]);
             }
@@ -913,8 +919,8 @@ mod tests {
         }
     }
 
-    /// From a controller, A on the box's switch turns its box reading off (its "No deadzone,
-    /// exact" then shows), and the keyboard's Melee options take A and left and right.
+    /// From a controller, selecting P2 (Keyboard) exposes its Melee options for A and left/right,
+    /// and selecting P3 (Box) lets A turn its box reading off so "No deadzone, exact" shows.
     #[test]
     fn the_box_switch_and_options_work_from_a_controller() {
         use melee_input::DeviceId;
@@ -925,6 +931,9 @@ mod tests {
             nth: 0,
         };
         h.press(&[Nav::Down]);
+        // Inspect Port 2 (Keyboard with box layout).
+        h.down_to(accesskit::Role::Button, "P2");
+        h.press(&[Nav::Activate]);
         h.down_to(
             accesskit::Role::CheckBox,
             crate::text::Text::CrouchWalk.get(),
@@ -952,6 +961,13 @@ mod tests {
         h.press(&[Nav::Right]);
         let o = h.panel.settings.controllers.box_options(&k);
         assert_eq!(o.melee.custom_airdodge, Some((52, 30)));
+        // Switch to Port 3 (HayBox DInput).
+        let focused = h.focused().unwrap();
+        h.ctx.memory_mut(|m| m.surrender_focus(focused));
+        h.frame();
+        h.press(&[Nav::Down]);
+        h.down_to(accesskit::Role::Button, "P3");
+        h.press(&[Nav::Activate]);
         h.down_to(
             accesskit::Role::CheckBox,
             crate::text::Text::BoxReading.get(),

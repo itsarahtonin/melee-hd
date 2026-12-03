@@ -1416,13 +1416,10 @@ impl Panel {
                             Tab::Display => self.show_display(ui),
                             Tab::AudioGame => self.show_audio_game(ui),
                             Tab::Controllers => {
-                                let phob = &mut self.phob;
                                 self.controllers.show(
                                     ui,
                                     &mut self.settings.controllers,
-                                    &mut |ui, port, adapter| {
-                                        phob.show(ui, usize::from(port), adapter)
-                                    },
+                                    &mut self.phob,
                                 );
                                 None
                             }

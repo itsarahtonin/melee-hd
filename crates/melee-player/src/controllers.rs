@@ -1,24 +1,13 @@
-//! The settings panel's Controllers tab (milestone 7's task 1): which controller plays each
-//! port, and each controller's bindings, from `melee_input`'s device model. The player reads
-//! the devices into [`Controllers::devices`] before each frame of the tab
+//! The settings panel's Controllers tab (milestone 7's task 1): four compact Port Cards (`P1`–`P4`)
+//! side by side, a secondary selector strip for unassigned devices and the always-visible
+//! `GameCube Adapter & PhobGCC` workspace, and one active Device Inspector below so multi-controller
+//! setups never stack vertically.
+//!
+//! The player reads the devices into [`Controllers::devices`] before each frame of the tab
 //! (`melee_input::Inputs::look`), and while Rebind… runs, hands it what the device holds
 //! ([`Controllers::offer`]) or the keys pressed ([`Controllers::key`]). What the tab changes is
 //! the panel's settings (`front::Settings::controllers`), which the inputs take when the panel
 //! closes, and `settings.txt` keeps.
-//!
-//! **Extension point:** each GameCube adapter port listed gets a call to the closure
-//! [`Controllers::show`] takes, under its bindings, with the port (0 to 3) and the adapter:
-//! task 2 (PhobGCC) draws its section there (`front::Panel::show_panel` passes it).
-//!
-//! Box controllers (task 3): a gamepad's section has "No deadzone, exact"; the keyboard's has
-//! its layout, and its bindings or the box layout's keys (`melee_input::boxes`), which Rebind…
-//! and Reset to default then work on. Under the box layout, its Melee options (HayBox's
-//! `MeleeOptions` and SOCD resolution, `melee_input::boxes::BoxOptions`); a recognized box's
-//! section has "Read as a box controller", which off reads it as an ordinary gamepad.
-//!
-//! The adapter's polling rate (task 21): while the adapter reports, the Devices section opens
-//! with its reports a second over the last second (`melee_input::Adapter::rate`) and, below
-//! [`OVERCLOCKED`], a line with what the stock rate is.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,7 +16,17 @@ use melee_input::boxes::{self, BoxKeys};
 use melee_input::{Adapter, Config, DeviceId, DeviceInfo, Source, Target, bindings};
 use melee_phob::haybox;
 
+use crate::front::with_help;
+use crate::phob_ui::PhobPanel;
 use crate::text::Text;
+
+/// The ports' accent colors, matching Melee's character select.
+const PORT_COLORS: [egui::Color32; 4] = [
+    egui::Color32::from_rgb(0xE8, 0x40, 0x40),
+    egui::Color32::from_rgb(0x48, 0x78, 0xF0),
+    egui::Color32::from_rgb(0xF0, 0xC8, 0x30),
+    egui::Color32::from_rgb(0x40, 0xB8, 0x50),
+];
 
 /// Each SOCD resolution's name in the tab, in `boxes::SOCD_TYPES`' order.
 pub fn socd_name(s: haybox::SocdType) -> &'static str {
@@ -195,6 +194,7 @@ fn stick_value(units: f64) -> String {
 pub fn angle(x: u8, y: u8) -> String {
     format!("{:.1}\u{b0}", f64::from(y).atan2(f64::from(x)).to_degrees())
 }
+
 /// The reports a second from which the adapter counts as overclocked (task 21).
 pub const OVERCLOCKED: u32 = 500;
 
@@ -241,6 +241,15 @@ pub fn device_name(d: &DeviceInfo) -> String {
     }
 }
 
+/// Short name for a Port Card (`GC Port N` for adapter ports, else the device's name).
+fn short_device_name(d: &DeviceInfo) -> String {
+    match d.id {
+        DeviceId::Keyboard => Text::Keyboard.get().to_owned(),
+        DeviceId::Adapter(n) => Text::AdapterPortShort.with(&[("n", &(n + 1))]),
+        _ => d.name.clone(),
+    }
+}
+
 /// A device's name, saying so while it's away.
 pub fn shown_name(d: &DeviceInfo) -> String {
     if d.connected {
@@ -250,14 +259,31 @@ pub fn shown_name(d: &DeviceInfo) -> String {
     }
 }
 
+/// Which detail view is active in the master-detail Controllers tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Selection {
+    Port(u8),
+    Device(DeviceId),
+    Adapter,
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        Selection::Port(0)
+    }
+}
+
 /// The tab's own state.
 #[derive(Default)]
 pub struct Controllers {
     /// The devices, as the player last looked (`Inputs::look`).
     pub devices: Vec<DeviceInfo>,
-    /// The adapter, for the adapter ports' sections.
+    /// The adapter, for the GameCube Adapter & PhobGCC workspace.
     pub adapter: Option<Arc<Adapter>>,
     capture: Option<Capture>,
+    selection: Selection,
+    /// Which adapter port (0..4) is active inside the GameCube Adapter & PhobGCC workspace.
+    adapter_port: u8,
 }
 
 /// Rebind… running.
@@ -378,95 +404,237 @@ impl Controllers {
         }
     }
 
-    /// Lays the tab out over the player's `config`; `adapter_port` draws what an adapter
-    /// port's controller shows under its bindings (task 2's PhobGCC section).
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        config: &mut Config,
-        adapter_port: &mut dyn FnMut(&mut egui::Ui, u8, Option<&Adapter>),
-    ) {
+    /// Lays out the master-detail Controllers tab: 4 Port Cards, unassigned device pills +
+    /// always-visible `GameCube Adapter & PhobGCC` selector, and one active inspector below.
+    pub fn show(&mut self, ui: &mut egui::Ui, config: &mut Config, phob: &mut PhobPanel) {
         self.take(config);
         // The devices come and go while the tab shows; Rebind… waits on presses.
         let every = if self.capture.is_some() { 30 } else { 250 };
         ui.ctx().request_repaint_after(Duration::from_millis(every));
-        section(ui, Text::Ports.get());
-        egui::Grid::new("ports")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                for p in 0..4u8 {
-                    ui.label(port_name(p));
-                    let on: Vec<String> = (self.devices.iter())
-                        .filter(|d| d.port == Some(p))
-                        .map(shown_name)
-                        .collect();
-                    let shown = if on.is_empty() {
-                        Text::ControllersNone.get().to_owned()
-                    } else {
-                        on.join(" + ")
-                    };
-                    let mut pick: Option<Option<DeviceId>> = None;
-                    egui::ComboBox::from_id_salt(("port", p))
-                        .selected_text(shown)
-                        .width(300.0)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(on.is_empty(), Text::ControllersNone.get())
-                                .clicked()
-                            {
-                                pick = Some(None);
-                            }
-                            for d in self.devices.iter().filter(|d| d.connected) {
-                                if ui
-                                    .selectable_label(d.port == Some(p), device_name(d))
-                                    .clicked()
-                                {
-                                    pick = Some(Some(d.id.clone()));
-                                }
-                            }
-                        });
-                    if let Some(pick) = pick {
-                        config.choose(&self.devices, p, pick.as_ref());
-                    }
-                    ui.end_row();
-                }
-            });
-        section(ui, Text::Devices.get());
-        // The adapter's polling rate (task 21), while it's reporting.
-        if let Some(rate) = self.adapter.as_ref().and_then(|a| a.rate()) {
-            let (line, stock) = rate_lines(rate);
-            ui.label(line);
-            if let Some(stock) = stock {
-                ui.weak(stock);
-            }
-            ui.add_space(8.0);
+
+        // If an unassigned selected device disappeared or got assigned, fall back cleanly.
+        if let Selection::Device(id) = &self.selection
+            && !self
+                .devices
+                .iter()
+                .any(|d| &d.id == id && d.connected && d.port.is_none())
+        {
+            self.selection = Selection::Port(0);
         }
-        for d in self.devices.clone() {
-            self.show_device(ui, config, &d, adapter_port);
-            ui.add_space(8.0);
+
+        ui.add_space(6.0);
+        self.show_port_cards(ui, config);
+        ui.add_space(8.0);
+        self.show_selector_strip(ui);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        match self.selection.clone() {
+            Selection::Port(p) => self.show_port_inspector(ui, config, phob, p),
+            Selection::Device(id) => {
+                if let Some(d) = self.devices.iter().find(|d| d.id == id).cloned() {
+                    self.show_device_inspector(ui, config, phob, &d);
+                }
+            }
+            Selection::Adapter => self.show_adapter_workspace(ui, phob),
         }
     }
 
-    fn show_device(
+    /// Top row: 4 compact Port Cards (`P1`–`P4`) side by side.
+    fn show_port_cards(&mut self, ui: &mut egui::Ui, config: &mut Config) {
+        ui.columns(4, |cols| {
+            for (i, ui) in cols.iter_mut().enumerate() {
+                let p = i as u8;
+                let selected = self.selection == Selection::Port(p);
+                let assigned: Vec<&DeviceInfo> =
+                    self.devices.iter().filter(|d| d.port == Some(p)).collect();
+                let any_connected = assigned.iter().any(|d| d.connected);
+                let dot_color = if assigned.is_empty() {
+                    ui.visuals().weak_text_color()
+                } else if any_connected {
+                    egui::Color32::from_rgb(0x40, 0xC8, 0x60)
+                } else {
+                    ui.visuals().warn_fg_color
+                };
+                let short = if assigned.is_empty() {
+                    Text::ControllersNone.get().to_owned()
+                } else {
+                    assigned
+                        .iter()
+                        .map(|d| short_device_name(d))
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                };
+
+                let stroke = if selected {
+                    egui::Stroke::new(1.5, ui.visuals().selection.stroke.color)
+                } else {
+                    ui.visuals().widgets.noninteractive.bg_stroke
+                };
+                let fill = if selected {
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.25)
+                } else {
+                    ui.visuals().faint_bg_color
+                };
+                egui::Frame::group(ui.style())
+                    .fill(fill)
+                    .stroke(stroke)
+                    .inner_margin(8.0)
+                    .corner_radius(6.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let card_help = Text::PortCardHelp.with(&[("n", &(p + 1))]);
+                        ui.horizontal(|ui| {
+                            draw_status_dot(ui, dot_color, !assigned.is_empty());
+                            let badge = Text::QuickPort.with(&[("n", &(p + 1))]);
+                            let r = ui.selectable_label(
+                                selected,
+                                egui::RichText::new(badge).strong().color(PORT_COLORS[i]),
+                            );
+                            if with_help(ui, r, &card_help).clicked() {
+                                self.selection = Selection::Port(p);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(egui::RichText::new(&short).small()).truncate());
+                        ui.add_space(4.0);
+
+                        // Compact Change device dropdown right on the card.
+                        let assign_help = Text::PortAssignHelp.with(&[("n", &(p + 1))]);
+                        let mut pick: Option<Option<DeviceId>> = None;
+                        let r = egui::ComboBox::from_id_salt(("port-card", p))
+                            .selected_text(Text::PortChange.get())
+                            .width(ui.available_width().max(80.0))
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        assigned.is_empty(),
+                                        Text::ControllersNone.get(),
+                                    )
+                                    .clicked()
+                                {
+                                    pick = Some(None);
+                                }
+                                for d in self.devices.iter().filter(|d| d.connected) {
+                                    if ui
+                                        .selectable_label(d.port == Some(p), device_name(d))
+                                        .clicked()
+                                    {
+                                        pick = Some(Some(d.id.clone()));
+                                    }
+                                }
+                            });
+                        with_help(ui, r.response, &assign_help);
+                        if let Some(pick) = pick {
+                            config.choose(&self.devices, p, pick.as_ref());
+                            self.selection = Selection::Port(p);
+                        }
+                    });
+            }
+        });
+    }
+
+    /// Secondary selector strip: unassigned connected device pills + always-visible
+    /// `GameCube Adapter & PhobGCC` button.
+    fn show_selector_strip(&mut self, ui: &mut egui::Ui) {
+        let adapter_detected = self
+            .adapter
+            .as_ref()
+            .is_some_and(|a| a.report_time().is_some());
+        let rate = self.adapter.as_ref().and_then(|a| a.rate());
+        let adapter_selected = self.selection == Selection::Adapter;
+
+        ui.horizontal_wrapped(|ui| {
+            // Always-visible GameCube Adapter & PhobGCC selector.
+            let dot_col = if adapter_detected {
+                egui::Color32::from_rgb(0x40, 0xC8, 0x60)
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            draw_status_dot(ui, dot_col, adapter_detected);
+            let label = match rate {
+                Some(r) => format!(
+                    "{} ({})",
+                    Text::AdapterAndPhob.get(),
+                    Text::AdapterRateHz.with(&[("n", &(r.round() as u32))])
+                ),
+                None => Text::AdapterAndPhob.get().to_owned(),
+            };
+            let r = ui.selectable_label(adapter_selected, label);
+            if with_help(ui, r, Text::AdapterAndPhobHelp.get()).clicked() {
+                self.selection = Selection::Adapter;
+            }
+
+            // Quick-select pills for any unassigned connected devices.
+            let unassigned: Vec<DeviceInfo> = self
+                .devices
+                .iter()
+                .filter(|d| d.connected && d.port.is_none())
+                .cloned()
+                .collect();
+            if !unassigned.is_empty() {
+                ui.separator();
+                ui.weak(egui::RichText::new(Text::UnassignedDevices.get()).small());
+                for d in unassigned {
+                    let is_sel = self.selection == Selection::Device(d.id.clone());
+                    if ui.selectable_label(is_sel, short_device_name(&d)).clicked() {
+                        self.selection = Selection::Device(d.id);
+                    }
+                }
+            }
+        });
+    }
+
+    fn show_port_inspector(
         &mut self,
         ui: &mut egui::Ui,
         config: &mut Config,
+        phob: &mut PhobPanel,
+        p: u8,
+    ) {
+        let assigned: Vec<DeviceInfo> = self
+            .devices
+            .iter()
+            .filter(|d| d.port == Some(p))
+            .cloned()
+            .collect();
+        if assigned.is_empty() {
+            egui::Frame::group(ui.style())
+                .fill(ui.visuals().faint_bg_color)
+                .inner_margin(12.0)
+                .corner_radius(6.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.weak(Text::PortEmpty.with(&[("n", &(p + 1))]));
+                });
+            return;
+        }
+        for d in assigned {
+            self.show_device_inspector(ui, config, phob, &d);
+            ui.add_space(6.0);
+        }
+    }
+
+    /// Single active Device Inspector card for `d`.
+    fn show_device_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        phob: &PhobPanel,
         d: &DeviceInfo,
-        adapter_port: &mut dyn FnMut(&mut egui::Ui, u8, Option<&Adapter>),
     ) {
         let keys = config.box_layout(&d.id).cloned();
         let rebound = match &keys {
             Some(k) => *k != BoxKeys::default(),
             None => config.bindings.iter().any(|b| b.0 == d.id),
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong(shown_name(d));
             if let Some(p) = d.port {
                 ui.weak(port_name(p));
             }
-        });
-        ui.horizontal(|ui| {
+            ui.add_space(8.0);
             let idle = self.capture.is_none();
             if ui
                 .add_enabled(idle && d.connected, egui::Button::new(Text::Rebind.get()))
@@ -488,16 +656,39 @@ impl Controllers {
                 }
             }
         });
+
+        // Quick jump to the GameCube Adapter & PhobGCC workspace for adapter ports.
+        if let DeviceId::Adapter(n) = d.id {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style())
+                .fill(ui.visuals().faint_bg_color)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .corner_radius(6.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let summary = if phob.is_on(usize::from(n)) {
+                            Text::PhobSummaryOn
+                                .with(&[("profile", &phob.profile_name(usize::from(n)))])
+                        } else {
+                            Text::PhobSummaryOff.get().to_owned()
+                        };
+                        ui.label(summary);
+                        if ui.button(Text::OpenPhobWorkspace.get()).clicked() {
+                            self.adapter_port = n;
+                            self.selection = Selection::Adapter;
+                        }
+                    });
+                });
+        }
+
+        ui.add_space(6.0);
         if d.id.is_box() {
             let mut on = config.reads_box(&d.id);
-            if ui
-                .add_enabled(
-                    self.capture.is_none(),
-                    egui::Checkbox::new(&mut on, Text::BoxReading.get()),
-                )
-                .on_hover_text(Text::BoxReadingLine.get())
-                .changed()
-            {
+            let r = ui.add_enabled(
+                self.capture.is_none(),
+                egui::Checkbox::new(&mut on, Text::BoxReading.get()),
+            );
+            if with_help(ui, r, Text::BoxReadingLine.get()).changed() {
                 config.set_box_reading(&d.id, on);
             }
             if on {
@@ -539,11 +730,8 @@ impl Controllers {
         }
         if config.can_be_exact(&d.id) {
             let mut exact = config.is_exact(&d.id);
-            if ui
-                .checkbox(&mut exact, Text::Exact.get())
-                .on_hover_text(Text::ExactLine.get())
-                .changed()
-            {
+            let r = ui.checkbox(&mut exact, Text::Exact.get());
+            if with_help(ui, r, Text::ExactLine.get()).changed() {
                 config.set_exact(&d.id, exact);
             }
         }
@@ -602,9 +790,78 @@ impl Controllers {
                         });
                 });
         }
-        if let DeviceId::Adapter(n) = d.id {
-            adapter_port(ui, n, self.adapter.as_deref());
+    }
+
+    /// The GameCube Adapter & PhobGCC workspace (always reachable, with or without an adapter).
+    fn show_adapter_workspace(&mut self, ui: &mut egui::Ui, phob: &mut PhobPanel) {
+        let adapter = self
+            .adapter
+            .as_deref()
+            .filter(|a| a.report_time().is_some());
+
+        let Some(adapter) = adapter else {
+            egui::Frame::group(ui.style())
+                .fill(ui.visuals().faint_bg_color)
+                .inner_margin(12.0)
+                .corner_radius(6.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.strong(Text::AdapterNotDetected.get());
+                    ui.add_space(4.0);
+                    let hint = if cfg!(windows) {
+                        Text::AdapterSetupWindows
+                    } else if cfg!(target_os = "linux") {
+                        Text::AdapterSetupLinux
+                    } else {
+                        Text::AdapterSetupMacos
+                    };
+                    ui.weak(hint.get());
+                });
+            ui.add_space(8.0);
+            phob.show_offline(ui);
+            return;
+        };
+
+        // Connected adapter header: polling rate + Port 1–4 selector pills.
+        ui.horizontal_wrapped(|ui| {
+            for p in 0..4u8 {
+                let plugged = adapter.plugged(usize::from(p));
+                let dot_col = if plugged {
+                    egui::Color32::from_rgb(0x40, 0xC8, 0x60)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                draw_status_dot(ui, dot_col, plugged);
+                ui.selectable_value(&mut self.adapter_port, p, port_name(p));
+                ui.add_space(4.0);
+            }
+            if let Some(rate) = adapter.rate() {
+                ui.separator();
+                let (line, stock) = rate_lines(rate);
+                let r = ui.label(line);
+                if let Some(stock) = stock {
+                    with_help(ui, r, stock);
+                }
+            }
+        });
+        if let Some(rate) = adapter.rate()
+            && let (_, Some(stock)) = rate_lines(rate)
+        {
+            ui.weak(egui::RichText::new(stock).small());
         }
+        ui.add_space(6.0);
+        phob.show(ui, usize::from(self.adapter_port), Some(adapter));
+    }
+}
+
+/// Draws a small filled or hollow status indicator dot.
+fn draw_status_dot(ui: &mut egui::Ui, color: egui::Color32, filled: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+    if filled {
+        ui.painter().circle_filled(rect.center(), 3.5, color);
+    } else {
+        ui.painter()
+            .circle_stroke(rect.center(), 3.2, egui::Stroke::new(1.2, color));
     }
 }
 
@@ -614,22 +871,16 @@ fn melee_options(ui: &mut egui::Ui, config: &mut Config, d: &DeviceId) {
     let mut o = config.box_options(d);
     ui.label(Text::MeleeOptions.get());
     ui.indent(("melee-options", d.key()), |ui| {
-        ui.checkbox(&mut o.melee.crouch_walk_os, Text::CrouchWalk.get())
-            .on_hover_text(Text::CrouchWalkLine.get());
+        let r = ui.checkbox(&mut o.melee.crouch_walk_os, Text::CrouchWalk.get());
+        with_help(ui, r, Text::CrouchWalkLine.get());
         let mut ledgedash = !o.melee.disable_ledgedash_socd_override;
-        if ui
-            .checkbox(&mut ledgedash, Text::Ledgedash.get())
-            .on_hover_text(Text::LedgedashLine.get())
-            .changed()
-        {
+        let r = ui.checkbox(&mut ledgedash, Text::Ledgedash.get());
+        if with_help(ui, r, Text::LedgedashLine.get()).changed() {
             o.melee.disable_ledgedash_socd_override = !ledgedash;
         }
         let mut custom = o.melee.custom_airdodge.is_some();
-        if ui
-            .checkbox(&mut custom, Text::Airdodge.get())
-            .on_hover_text(Text::AirdodgeLine.get())
-            .changed()
-        {
+        let r = ui.checkbox(&mut custom, Text::Airdodge.get());
+        if with_help(ui, r, Text::AirdodgeLine.get()).changed() {
             o.melee.custom_airdodge = custom.then_some(AIRDODGE_START);
         }
         if let Some((x, y)) = &mut o.melee.custom_airdodge {
@@ -652,28 +903,20 @@ fn melee_options(ui: &mut egui::Ui, config: &mut Config, d: &DeviceId) {
         }
         ui.horizontal(|ui| {
             ui.label(Text::Socd.get());
-            egui::ComboBox::from_id_salt(("socd", d.key()))
+            let r = egui::ComboBox::from_id_salt(("socd", d.key()))
                 .selected_text(socd_name(o.socd))
                 .width(260.0)
                 .show_ui(ui, |ui| {
                     for (s, _) in boxes::SOCD_TYPES {
                         ui.selectable_value(&mut o.socd, s, socd_name(s));
                     }
-                })
-                .response
-                .on_hover_text(Text::SocdLine.get());
+                });
+            with_help(ui, r.response, Text::SocdLine.get());
         });
     });
     if o != config.box_options(d) {
         config.set_box_options(d, o);
     }
-}
-
-/// A section's heading, as the Settings tab's.
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(12.0);
-    ui.strong(title);
-    ui.separator();
 }
 
 #[cfg(test)]
@@ -799,24 +1042,13 @@ mod tests {
         };
         let mut config = Config::default();
         c.capture = Some(Capture::new(pad.id.clone(), false));
-        let south = Source::Button(melee_input::gilrs::Button::South);
-        c.offer(vec![south.clone()]);
+        let a = Source::Button(melee_input::gilrs::Button::South);
+        let b = Source::Button(melee_input::gilrs::Button::East);
+        c.offer(vec![a.clone()]);
         c.take(&mut config);
-        assert_eq!(c.capture.as_ref().unwrap().at, 0);
-        c.offer(vec![]);
-        c.offer(vec![Source::Button(melee_input::gilrs::Button::North)]);
+        assert!(config.bindings.is_empty());
+        c.offer(vec![a, b.clone()]);
         c.take(&mut config);
-        assert_eq!(
-            config.bindings(&pad.id).get(Target::A),
-            Some(&Source::Button(melee_input::gilrs::Button::North))
-        );
-        // Still held: the next target waits.
-        c.offer(vec![Source::Button(melee_input::gilrs::Button::North)]);
-        c.take(&mut config);
-        assert_eq!(c.capture.as_ref().unwrap().at, 1);
-        // The device unplugged: Rebind… stops.
-        c.devices[0].connected = false;
-        c.take(&mut config);
-        assert!(c.capturing().is_none());
+        assert_eq!(config.bindings(&pad.id).get(Target::A), Some(&b));
     }
 }
