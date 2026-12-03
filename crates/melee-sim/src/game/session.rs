@@ -1856,6 +1856,7 @@ impl Session {
                 }
                 self.ensure_lang_archive(us, "NtMemAc.usd", "NtMemAc.dat", console);
                 self.ensure_lang_archive(us, "SdMsgBox.usd", "SdMsgBox.dat", console);
+                self.ensure_lang_archive(us, "SdVsCam.usd", "SdVsCam.dat", console);
             }
             GameScene::TrophyGallery => {
                 for name in ["TyDataf.dat", "TyMnBg.dat", "TyLight.dat", "TyStand.dat"] {
@@ -3342,6 +3343,41 @@ mod tests {
         assert!(
             s.game.ft.data.files.archive_id(deferred).is_some(),
             "queued deferred effect archive in Dvd::cache.entries must be loaded even when image_reads is empty"
+        );
+    }
+
+    #[test]
+    fn camera_card_check_loads_sd_vs_cam_before_entering() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        for _ in 0..30 {
+            let _ = s.step_tick(&mut console);
+        }
+        assert!(
+            s.game.ft.data.files.archive_id("SdVsCam.usd").is_none(),
+            "SdVsCam.usd should be deferred at boot"
+        );
+        s.game.machine.routing.curr_mode = GameMode::CameraMode.id();
+        s.game.machine.phase = crate::game::gm::machine::Phase::StartMode;
+        s.game.machine.get_override = None;
+
+        let card = CardLent::take(&mut s.card);
+        s.enter_next_scene(&mut console);
+        card.give_back(&mut s.card);
+
+        assert!(
+            s.game.ft.data.files.archive_id("SdVsCam.usd").is_some(),
+            "CameraCardCheck must load SdVsCam.usd before camera_check_on_enter"
+        );
+        assert_eq!(
+            crate::game::gm::machine::scene_kind(s.game.machine.scene_info),
+            Some(GameScene::CameraCardCheck)
         );
     }
 }
