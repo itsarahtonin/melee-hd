@@ -801,12 +801,16 @@ impl Session {
             self.load_post_tick_files(console);
         }
         // The files of opponents a single-player match's setup named in the tick.
-        super::vs_match::load_joiner_files(
-            &mut self.game,
-            &mut self.data,
-            &mut self.joiner_files,
-            &mut |n| console.file(n),
-        );
+        {
+            let console = std::cell::RefCell::new(&mut *console);
+            super::vs_match::load_joiner_files(
+                &mut self.game,
+                &mut self.data,
+                &mut self.joiner_files,
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
+            );
+        }
         let out = Frame {
             events: std::mem::take(&mut self.game.events),
             pads: t.pads,
@@ -1004,9 +1008,16 @@ impl Session {
         if is_match {
             self.read_match_files(&start, console);
         } else {
-            super::vs_match::load_fighter_files(&mut self.game, &mut self.data, &start, &mut |n| {
-                console.file(n)
-            });
+            {
+                let console = std::cell::RefCell::new(&mut *console);
+                super::vs_match::load_fighter_files_in(
+                    &mut self.game,
+                    &mut self.data,
+                    &start,
+                    &mut |n| console.borrow_mut().file(n),
+                    &mut |n| console.borrow_mut().file_after(n),
+                );
+            }
             super::vs_match::load_results_files(&mut self.game, &mut self.data, &start, &mut |n| {
                 console.file(n)
             });
@@ -1063,9 +1074,16 @@ impl Session {
                 self.ensure_archive(name, console);
             }
         }
-        super::vs_match::load_fighter_files(&mut self.game, &mut self.data, start, &mut |n| {
-            console.file(n)
-        });
+        {
+            let console = std::cell::RefCell::new(&mut *console);
+            super::vs_match::load_fighter_files_in(
+                &mut self.game,
+                &mut self.data,
+                start,
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
+            );
+        }
         super::vs_match::load_results_files(&mut self.game, &mut self.data, start, &mut |n| {
             console.file(n)
         });
@@ -1117,11 +1135,13 @@ impl Session {
                     p.slot_type = PlayerKind::Cpu.into();
                 }
             }
-            super::vs_match::load_fighter_files(
+            let console = std::cell::RefCell::new(&mut *console);
+            super::vs_match::load_fighter_files_in(
                 &mut self.game,
                 &mut self.data,
                 &joining,
-                &mut |n| console.file(n),
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
             );
         }
         // Classic's horde stages' opponents join in the costumes their setup drew, every one
@@ -1140,12 +1160,14 @@ impl Session {
                     }
                 }
             }
+            let console = std::cell::RefCell::new(&mut *console);
             super::vs_match::load_kind_files(
                 &mut self.game,
                 &mut self.data,
                 &mut self.joiner_files,
                 &kinds,
-                &mut |n| console.file(n),
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
             );
         }
         // Classic's boss stage's start hook loads Crazy Hand's costume for his arrival
@@ -1155,12 +1177,14 @@ impl Session {
                 super::gm::one_player_match::BOSS_START,
             ))
         {
+            let console = std::cell::RefCell::new(&mut *console);
             super::vs_match::load_kind_files(
                 &mut self.game,
                 &mut self.data,
                 &mut self.joiner_files,
                 &[FighterKind::CrazyHand.id()],
-                &mut |n| console.file(n),
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
             );
         }
         // Adventure's matches' start hook loads its joining opponents' fighters whole.
@@ -1175,17 +1199,27 @@ impl Session {
                     .filter(|&&k| k != CharacterKind::NONE as i8)
                     .map(|&k| i32::from(k))
                     .collect();
+            let console = std::cell::RefCell::new(&mut *console);
             super::vs_match::load_kind_files(
                 &mut self.game,
                 &mut self.data,
                 &mut self.joiner_files,
                 &kinds,
-                &mut |n| console.file(n),
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
             );
-            // Kirby's hats on Green Greens, and Kirby's data setup's copies.
+            // Kirby's hats on Green Greens, and Kirby's data setup's copies (for both the
+            // joiners' Kirby costume and P1's own costume when P1 plays Kirby).
             if kinds.contains(&FighterKind::Kirby.id()) {
                 let a = self.game.one_player.adventure.base.player;
-                let costume = usize::from(a.ckind == CharacterKind::Kirby && a.color == 0);
+                let mut costumes =
+                    vec![usize::from(a.ckind == CharacterKind::Kirby && a.color == 0)];
+                if a.ckind == CharacterKind::Kirby {
+                    let p1_color = usize::from(a.color);
+                    if !costumes.contains(&p1_color) {
+                        costumes.push(p1_color);
+                    }
+                }
                 let playing: Vec<(i32, i32)> = start
                     .players
                     .iter()
@@ -1200,9 +1234,10 @@ impl Session {
                     &mut self.game,
                     &mut self.data,
                     &mut self.joiner_files,
-                    costume,
+                    &costumes,
                     &playing,
-                    &mut |n| console.file(n),
+                    &mut |n| console.borrow_mut().file(n),
+                    &mut |n| console.borrow_mut().file_after(n),
                 );
             }
         }
@@ -1223,17 +1258,19 @@ impl Session {
                 p.color = 0;
                 p.slot_type = PlayerKind::Cpu.into();
             }
-            super::vs_match::load_fighter_files(
+            let console = std::cell::RefCell::new(&mut *console);
+            super::vs_match::load_fighter_files_in(
                 &mut self.game,
                 &mut self.data,
                 &joining,
-                &mut |n| console.file(n),
+                &mut |n| console.borrow_mut().file(n),
+                &mut |n| console.borrow_mut().file_after(n),
             );
         }
         // An event's players who join after the match's start (a crowd's, Event 36's later
-        // opponents, Event 44's third player): their fighters' files, each costume of a
-        // crowd's (it may shuffle them), and with a Kirby among them his copies' (every
-        // character's for a crowd that copies).
+        // opponents, Event 44's third player): their fighters' files, every costume of a
+        // crowd's (it may shuffle all costumes, including Kirby's 6th), and with a copying
+        // Kirby crowd his copies' files for every character and every Kirby costume.
         if self.game.game_mode == GameMode::Event {
             let r = Running {
                 game: &mut self.game,
@@ -1241,48 +1278,174 @@ impl Session {
             };
             if r.entering_scene() == Some(GameScene::Vs) {
                 let (joiners, all_copies) = r.event_joiners();
-                let mut sets: Vec<Vec<(i8, u8)>> = Vec::new();
-                for &(ck, color) in &joiners {
-                    match color {
-                        Some(c) => sets.push(vec![(ck, c)]),
-                        None => sets.push((0..5).map(|c| (ck, c)).collect()),
-                    }
-                }
-                if all_copies {
-                    for chunk in (0..0x1Ai8).collect::<Vec<_>>().chunks(4) {
-                        let mut set: Vec<(i8, u8)> = vec![(4, 0)];
-                        set.extend(chunk.iter().map(|&c| (c, 0)));
-                        sets.push(set);
-                    }
-                }
                 let mut joiner_banks = 0u64;
-                for &(ck, _) in &joiners {
+                let mut all_costume_kinds: Vec<i32> = Vec::new();
+                let mut specific_joiners: Vec<(i8, u8)> = Vec::new();
+                for &(ck, color) in &joiners {
                     joiner_banks |= crate::lb::audio::character_banks(i32::from(ck));
                     if ck == CharacterKind::Kirby {
                         joiner_banks |= 0x2_0000_4000;
                     }
+                    match color {
+                        Some(c) => specific_joiners.push((ck, c)),
+                        None => {
+                            let m =
+                                super::pl::player::mapping(CharacterKind::from_raw(i32::from(ck)));
+                            for k in [m.internal_id, m.extra_internal_id] {
+                                if k >= 0 && !all_costume_kinds.contains(&i32::from(k)) {
+                                    all_costume_kinds.push(i32::from(k));
+                                }
+                            }
+                        }
+                    }
                 }
                 self.ensure_ssm_mask(joiner_banks, ssm_us, console);
-                for set in sets {
-                    let mut joining = start.clone();
-                    let free: Vec<usize> = (1..6)
-                        .filter(|&i| joining.players[i].slot_type == PlayerKind::None)
-                        .collect();
-                    for (&i, &(ck, c)) in free.iter().zip(&set) {
-                        let t = super::ft::data::kind_tables(FighterKind::from_raw(
-                            super::pl::player::ckind_ftkind(i32::from(ck), 0),
-                        ));
-                        let p = &mut joining.players[i];
-
-                        p.ckind = Narrow::from_raw(ck);
-                        p.color = if c < t.costume_count { c } else { 0 };
-                        p.slot_type = PlayerKind::Cpu.into();
-                    }
-                    super::vs_match::load_fighter_files(
+                let console = std::cell::RefCell::new(&mut *console);
+                if !all_costume_kinds.is_empty() {
+                    super::vs_match::load_kind_files(
                         &mut self.game,
                         &mut self.data,
-                        &joining,
-                        &mut |n| console.file(n),
+                        &mut self.joiner_files,
+                        &all_costume_kinds,
+                        &mut |n| console.borrow_mut().file(n),
+                        &mut |n| console.borrow_mut().file_after(n),
+                    );
+                }
+                let free: Vec<usize> = (1..6)
+                    .filter(|&i| start.players[i].slot_type == PlayerKind::None)
+                    .collect();
+                if !specific_joiners.is_empty() {
+                    if free.is_empty() {
+                        let mut kinds: Vec<i32> = Vec::new();
+                        for &(ck, _) in &specific_joiners {
+                            let m =
+                                super::pl::player::mapping(CharacterKind::from_raw(i32::from(ck)));
+                            for k in [m.internal_id, m.extra_internal_id] {
+                                if k >= 0 && !kinds.contains(&i32::from(k)) {
+                                    kinds.push(i32::from(k));
+                                }
+                            }
+                        }
+                        super::vs_match::load_kind_files(
+                            &mut self.game,
+                            &mut self.data,
+                            &mut self.joiner_files,
+                            &kinds,
+                            &mut |n| console.borrow_mut().file(n),
+                            &mut |n| console.borrow_mut().file_after(n),
+                        );
+                    } else {
+                        for chunk in specific_joiners.chunks(free.len()) {
+                            let mut joining = start.clone();
+                            for (&i, &(ck, c)) in free.iter().zip(chunk) {
+                                let t = super::ft::data::kind_tables(FighterKind::from_raw(
+                                    super::pl::player::ckind_ftkind(i32::from(ck), 0),
+                                ));
+                                let p = &mut joining.players[i];
+                                p.ckind = Narrow::from_raw(ck);
+                                p.color = if c < t.costume_count { c } else { 0 };
+                                p.slot_type = PlayerKind::Cpu.into();
+                            }
+                            super::vs_match::load_fighter_files_in(
+                                &mut self.game,
+                                &mut self.data,
+                                &joining,
+                                &mut |n| console.borrow_mut().file(n),
+                                &mut |n| console.borrow_mut().file_after(n),
+                            );
+                        }
+                    }
+                }
+                if all_copies {
+                    let n_kirby = usize::from(super::playback::costume_count(4));
+                    let mut pairs: Vec<(i32, usize)> = Vec::new();
+                    for ck in 0..0x1Ai8 {
+                        if i32::from(ck) == CharacterKind::Kirby {
+                            continue;
+                        }
+                        for sub in 0..2 {
+                            let kind = super::pl::player::ckind_ftkind(i32::from(ck), sub);
+                            if kind >= 0 && kind != FighterKind::Kirby {
+                                for c in 0..n_kirby {
+                                    pairs.push((kind, c));
+                                }
+                            }
+                        }
+                    }
+                    super::vs_match::load_kirby_copy_pairs(
+                        &mut self.game,
+                        &mut self.data,
+                        &mut self.joiner_files,
+                        &pairs,
+                        &mut |n| console.borrow_mut().file(n),
+                        &mut |n| console.borrow_mut().file_after(n),
+                    );
+                }
+            }
+        }
+        // Single-player matches with joining opponents run `joiner_kirby_copies` and
+        // `joiner_kirby_costumes` during `place_single_player`, loading Kirby copy costume
+        // archives for every Kirby costume in play (Classic Kirby Team, Adventure Green
+        // Greens, Event Match Kirby crowds).
+        if start.rules.opponent_list.0 != 0 {
+            let o = self.game.gm.opponents;
+            let p1 = &start.players[0];
+            let p1_active = p1.slot_type != PlayerKind::None;
+            let p1_ckind = p1.ckind.raw();
+            let mut kirby_costumes: Vec<usize> = Vec::new();
+            if o.kinds.contains(&4) {
+                if o.costume_mode == 0 {
+                    let n = usize::from(super::playback::costume_count(4));
+                    kirby_costumes.extend(0..n);
+                } else {
+                    kirby_costumes.push(usize::from(o.costume));
+                }
+            }
+            if p1_active && i32::from(p1_ckind) == CharacterKind::Kirby {
+                let c = usize::from(p1.color);
+                if !kirby_costumes.contains(&c) {
+                    kirby_costumes.push(c);
+                }
+            }
+            if !kirby_costumes.is_empty() {
+                let mut copy_kinds: Vec<i32> = Vec::new();
+                let mut push_ck = |ck: i8| {
+                    if (0..0x21).contains(&ck) && i32::from(ck) != CharacterKind::Kirby {
+                        for sub in 0..2 {
+                            let kind = super::pl::player::ckind_ftkind(i32::from(ck), sub);
+                            if kind >= 0
+                                && kind != FighterKind::Kirby
+                                && !copy_kinds.contains(&kind)
+                            {
+                                copy_kinds.push(kind);
+                            }
+                        }
+                    }
+                };
+                for &k in &o.kinds {
+                    push_ck(k);
+                }
+                if p1_active {
+                    push_ck(p1_ckind);
+                }
+                if o.copy_mode != 0 {
+                    for ck in 0..0x1Ai8 {
+                        push_ck(ck);
+                    }
+                }
+                let pairs: Vec<(i32, usize)> = copy_kinds
+                    .iter()
+                    .flat_map(|&k| kirby_costumes.iter().map(move |&c| (k, c)))
+                    .collect();
+                if !pairs.is_empty() {
+                    let console = std::cell::RefCell::new(&mut *console);
+                    super::vs_match::load_kirby_copy_pairs(
+                        &mut self.game,
+                        &mut self.data,
+                        &mut self.joiner_files,
+                        &pairs,
+                        &mut |n| console.borrow_mut().file(n),
+                        &mut |n| console.borrow_mut().file_after(n),
                     );
                 }
             }
@@ -1805,6 +1968,14 @@ impl Session {
                     for name in super::ty::collection::DISC_FILES {
                         self.ensure_archive(name, console);
                     }
+                }
+                if super::gm::is_1p_mode(&self.game) || self.game.vs_melee.start.rules.clear_scores
+                {
+                    self.ensure_archive("GmRegClr.dat", console);
+                    self.ensure_lang_archive(us, "SdClr.usd", "SdClr.dat", console);
+                    self.ensure_lang_archive(us, "SdDec.usd", "SdDec.dat", console);
+                    self.ensure_song(0x0A, console);
+                    self.ensure_song(0x0B, console);
                 }
                 if self.game.gm.db_level >= super::gm::DB_DEBUG_ROM {
                     self.ensure_archive("DbCo.dat", console);
@@ -3379,5 +3550,235 @@ mod tests {
             crate::game::gm::machine::scene_kind(s.game.machine.scene_info),
             Some(GameScene::CameraCardCheck)
         );
+    }
+
+    #[test]
+    fn stage_clear_loads_reg_clr_and_fonts_in_1p_vs_under_lazy_boot() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        for _ in 0..30 {
+            let _ = s.step_tick(&mut console);
+        }
+        for deferred in ["GmRegClr.dat", "SdClr.usd", "SdDec.usd"] {
+            assert!(
+                s.game.ft.data.files.archive_id(deferred).is_none(),
+                "{deferred} should be deferred at boot"
+            );
+        }
+        s.game.game_mode = GameMode::Classic.id();
+        s.ensure_scene_files(GameMode::Classic.id(), GameScene::Vs, &mut console);
+        for needed in ["GmRegClr.dat", "SdClr.usd", "SdDec.usd"] {
+            assert!(
+                s.game.ft.data.files.archive_id(needed).is_some(),
+                "1P GameScene::Vs must preload {needed} for Stage Clear"
+            );
+        }
+        assert!(
+            s.game
+                .audio
+                .devcom
+                .files
+                .iter()
+                .any(|f| f.0 == crate::lb::audio::HPS[0x0A]),
+            "1P GameScene::Vs must preload Stage Clear song 0x0A"
+        );
+        assert!(
+            s.game
+                .audio
+                .devcom
+                .files
+                .iter()
+                .any(|f| f.0 == crate::lb::audio::HPS[0x0B]),
+            "1P GameScene::Vs must preload Stage Clear song 0x0B"
+        );
+    }
+
+    #[test]
+    fn event_kirby_crowd_loads_all_costumes_and_copy_costumes() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        for _ in 0..30 {
+            let _ = s.step_tick(&mut console);
+        }
+        // Find a copying Kirby crowd event from `GmEvent.dat` (e.g. Event 28 "Puffballs
+        // Unite!"), enter its Vs scene, and verify Kirby costume 5 (`PlKbWh.dat`) and all 6
+        // Kirby costume copy archives (`PlKbWhCpDk.dat`, `PlKbWhCpFc.dat`, etc.) are loaded
+        // before `place_single_player`.
+        s.ensure_archive("GmEvent.dat", &mut console);
+        let a = s.game.ft.data.files.archive("GmEvent.dat");
+        s.game.menu.event_levels = s
+            .data
+            .get(a)
+            .public("sqEventInitDataLevelTbl")
+            .map(|offset| melee_data::archive::DataRef { archive: a, offset });
+        let copy_event = (0..crate::game::gm::event::EVENTS)
+            .find(|&n| {
+                s.game.game_data.vs.event.event = n;
+                Running {
+                    game: &mut s.game,
+                    data: &s.data,
+                }
+                .event_joiners()
+                .1
+            })
+            .expect("GmEvent.dat has a copying Kirby crowd event");
+        s.game.game_data.vs.event.event = copy_event;
+        s.game.game_data.vs.event.chosen_char = CharacterKind::Donkey.id() as i8;
+        s.game.machine.routing.curr_mode = GameMode::Event.id();
+        s.game.machine.phase = crate::game::gm::machine::Phase::StartMode;
+        s.game.machine.get_override = None;
+        let card = CardLent::take(&mut s.card);
+        s.enter_next_scene(&mut console);
+        if crate::game::gm::machine::scene_kind(s.game.machine.scene_info)
+            == Some(GameScene::CharacterSelect)
+        {
+            s.game.event.css.vs.start.players[0].ckind = CharacterKind::Donkey.into();
+            s.game.event.css.pending_scene_change = 1;
+            s.enter_next_scene(&mut console);
+        }
+        card.give_back(&mut s.card);
+        assert_eq!(
+            crate::game::gm::machine::scene_kind(s.game.machine.scene_info),
+            Some(GameScene::Vs)
+        );
+        for name in [
+            "PlKbWh.dat",
+            "PlKbNrCpDk.dat",
+            "PlKbWhCpDk.dat",
+            "PlKbWhCpFc.dat",
+        ] {
+            assert!(
+                s.game.ft.data.files.archive_id(name).is_some(),
+                "Event {} copying Kirby crowd must load {name}",
+                copy_event + 1
+            );
+        }
+    }
+
+    #[test]
+    fn classic_kirby_team_loads_all_six_kirby_copy_costumes() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        let mut start = crate::game::structs::StartMeleeData::default();
+        start.rules.stkind = Narrow::from_raw(2);
+        start.rules.opponent_list = crate::game::handles::RawPtr(1);
+        start.players[0].ckind = CharacterKind::Donkey.into();
+        start.players[0].slot_type = PlayerKind::Human.into();
+        s.game.game_mode = GameMode::Classic.id();
+        s.game.one_player.classic.base.stage[0] = 8;
+        s.game.gm.opponents.kinds = [CharacterKind::Kirby.id() as i8, 0x21, 0x21];
+        s.game.gm.opponents.costume_mode = 0;
+        s.read_match_files(&start, &mut console);
+        for name in ["PlKbNrCpDk.dat", "PlKbWhCpDk.dat"] {
+            assert!(
+                s.game.ft.data.files.archive_id(name).is_some(),
+                "Classic Kirby Team with P1 DK must load {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn adventure_green_greens_loads_p1_kirby_copy_costumes() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        let mut start = crate::game::structs::StartMeleeData::default();
+        start.rules.stkind = Narrow::from_raw(0x2A); // Adventure Green Greens
+        start.rules.on_match_start = Some(crate::game::handles::CodeRef(
+            crate::game::gm::adventure::ON_MATCH_START,
+        ));
+        start.rules.opponent_list = crate::game::handles::RawPtr(1);
+        start.players[0].ckind = CharacterKind::Kirby.into();
+        start.players[0].color = 0;
+        start.players[0].slot_type = PlayerKind::Human.into();
+        s.game.game_mode = GameMode::Adventure.id();
+        s.game.one_player.adventure.base.player.ckind = CharacterKind::Kirby.id() as i8;
+        s.game.one_player.adventure.base.player.color = 0;
+        s.game.gm.opponents.kinds = [CharacterKind::Kirby.id() as i8, 0x21, 0x21];
+        s.game.gm.opponents.costume_mode = 1;
+        s.game.gm.opponents.costume = 1;
+        s.game.gm.opponents.copy_mode = 1;
+        s.read_match_files(&start, &mut console);
+        for name in ["PlKbNrCpDk.dat", "PlKbYeCpDk.dat"] {
+            assert!(
+                s.game.ft.data.files.archive_id(name).is_some(),
+                "Adventure Green Greens with P1 Kirby color 0 must load {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_ef_file_preserves_disc_tail_via_load_fighter_files_in() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = CountingDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        // Find a fighter whose deferred `Ef*.dat` has a non-empty 32-byte-aligned disc tail,
+        // and verify `read_match_files` -> `load_fighter_files_in` preserves those tail bytes.
+        let (ckind, ef_name, expected_tail) = (0..0x1Ai32)
+            .find_map(|ck| {
+                let kind = crate::game::pl::player::ckind_ftkind(ck, 0);
+                if kind < 0 {
+                    return None;
+                }
+                let ef = usize::from(
+                    crate::game::ft::data::kind_tables(FighterKind::from_raw(kind)).effect_file,
+                );
+                let (name, _) = crate::game::ef::FILES.get(ef).copied().flatten()?;
+                if s.game.ft.data.files.archive_id(name).is_some() {
+                    return None;
+                }
+                let tail = console.file_after(name);
+                (!tail.is_empty()).then_some((ck, name, tail))
+            })
+            .expect("at least one deferred fighter Ef*.dat has a non-empty 32-byte tail");
+        let mut start = crate::game::structs::StartMeleeData::default();
+        start.rules.stkind = Narrow::from_raw(2);
+        start.players[0].ckind = Narrow::from_raw(ckind as i8);
+        start.players[0].slot_type = PlayerKind::Human.into();
+        s.read_match_files(&start, &mut console);
+        let id = s
+            .game
+            .ft
+            .data
+            .files
+            .archive_id(ef_name)
+            .expect("deferred Ef*.dat loaded");
+        let (_, len) = s.game.ft.data.files.entry(ef_name);
+        let arch = s.data.get(id);
+        let actual_tail: Vec<u8> = (0..expected_tail.len() as u32)
+            .map(|i| {
+                arch.file_byte(len + i)
+                    .unwrap_or_else(|| panic!("{ef_name} missing tail byte at +{i}"))
+            })
+            .collect();
+        assert_eq!(actual_tail, expected_tail);
     }
 }

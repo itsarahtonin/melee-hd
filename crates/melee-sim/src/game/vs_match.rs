@@ -736,7 +736,7 @@ impl Match {
                 ty.bytes.len() as u32,
             ));
         }
-        load_fighter_files_with(&mut game, &mut data, &settings.start, load, reuse_ref);
+        load_fighter_files_with(&mut game, &mut data, &settings.start, load, None, reuse_ref);
         // The common and menu effect files (`EfCoData.dat`, `EfMnData.dat`): the scene preloads
         // those and the match's setup registers them (`efAsync_LoadSync(0)` and `(0x1F)`); each
         // participating fighter's and Kirby copy's effect file was loaded above.
@@ -1173,14 +1173,29 @@ pub fn load_fighter_files(
     start: &StartMeleeData,
     load: &mut dyn FnMut(&str) -> DiscFile,
 ) {
-    load_fighter_files_with(game, data, start, load, None);
+    load_fighter_files_with(game, data, start, load, None, None);
 }
+
+/// Like [`load_fighter_files`], also preserving each archive's 32-byte-aligned disc tail via
+/// `after` (`Archive::parse_in`) for heap-image parity in full sessions.
+pub fn load_fighter_files_in(
+    game: &mut Game,
+    data: &mut Archives,
+    start: &StartMeleeData,
+    load: &mut dyn FnMut(&str) -> DiscFile,
+    after: &mut dyn FnMut(&str) -> Vec<u8>,
+) {
+    load_fighter_files_with(game, data, start, load, Some(after), None);
+}
+
+type FileTail<'a> = &'a mut dyn FnMut(&str) -> Vec<u8>;
 
 fn load_fighter_files_with(
     game: &mut Game,
     data: &mut Archives,
     start: &StartMeleeData,
     load: &mut dyn FnMut(&str) -> DiscFile,
+    mut after: Option<FileTail<'_>>,
     reuse: Option<&Reuse<'_>>,
 ) {
     use super::ft::data::{LoadedFiles, kind_tables};
@@ -1199,7 +1214,11 @@ fn load_fighter_files_with(
             return shared;
         }
         let file = load(name);
-        let a = Archive::parse(&file.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let a = match after.as_deref_mut() {
+            Some(tail) => Archive::parse_in(&file.bytes, &tail(name)),
+            None => Archive::parse(&file.bytes),
+        }
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let id = data.add(a);
         files.archives.push((name.to_owned(), id));
         if !files.entries.iter().any(|e| e.0 == name) {
@@ -1384,6 +1403,7 @@ pub fn load_joiner_files(
     data: &mut Archives,
     read: &mut JoinerFiles,
     load: &mut dyn FnMut(&str) -> DiscFile,
+    after: &mut dyn FnMut(&str) -> Vec<u8>,
 ) {
     use super::ft::data::kind_tables;
     use super::gm::opponents::{END, JOINING, LIST_LEN, NONE};
@@ -1442,7 +1462,7 @@ pub fn load_joiner_files(
             }
         }
     }
-    give_files(game, data, read, names, load);
+    give_files(game, data, read, names, load, after);
 }
 
 /// Gives the match every costume's file of fighter kinds `kinds`, with their data and
@@ -1455,6 +1475,7 @@ pub fn load_kind_files(
     read: &mut JoinerFiles,
     kinds: &[i32],
     load: &mut dyn FnMut(&str) -> DiscFile,
+    after: &mut dyn FnMut(&str) -> Vec<u8>,
 ) {
     use super::ft::data::kind_tables;
     let mut names: Vec<(std::borrow::Cow<'static, str>, bool)> = Vec::new();
@@ -1478,53 +1499,77 @@ pub fn load_kind_files(
             names.push((std::borrow::Cow::Borrowed(*ef), false));
         }
     }
-    give_files(game, data, read, names, load);
+    give_files(game, data, read, names, load, after);
 }
 
-/// Gives the match the copy files Kirby's hats on Green Greens load (`ftLib_LoadKirbyHats`, in
-/// Kirby's costume `costume`) and Kirby's data setup does (`ftData_800857E0`: the playing
+/// Gives the match Kirby's copy archives (`PlKbCp*.dat`, `PlKb*Cp*.dat`, and copy effect
+/// archives) for every `(fighter_kind, kirby_costume)` pair in `pairs`.
+pub fn load_kirby_copy_pairs(
+    game: &mut Game,
+    data: &mut Archives,
+    read: &mut JoinerFiles,
+    pairs: &[(i32, usize)],
+    load: &mut dyn FnMut(&str) -> DiscFile,
+    after: &mut dyn FnMut(&str) -> Vec<u8>,
+) {
+    use super::ft::kirby::init::{COPY_EFFECTS, COPY_FILES, copy_costume_files};
+    let mut names: Vec<(std::borrow::Cow<'static, str>, bool)> = Vec::new();
+    for &(kind, c) in pairs {
+        if kind < 0 || kind == FighterKind::Kirby {
+            continue;
+        }
+        if let Some((file, _)) = COPY_FILES[kind as usize] {
+            let entry = (std::borrow::Cow::Borrowed(file), false);
+            if !names.contains(&entry) {
+                names.push(entry);
+            }
+        }
+        if let Some((file, _, _)) = copy_costume_files(kind as usize, c) {
+            let entry = (std::borrow::Cow::Owned(file), false);
+            if !names.contains(&entry) {
+                names.push(entry);
+            }
+        }
+        if let Some(Some((ef, _))) = super::ef::FILES.get(usize::from(COPY_EFFECTS[kind as usize]))
+        {
+            let entry = (std::borrow::Cow::Borrowed(*ef), false);
+            if !names.contains(&entry) {
+                names.push(entry);
+            }
+        }
+    }
+    give_files(game, data, read, names, load, after);
+}
+
+/// Gives the match the copy files Kirby's hats on Green Greens load (`ftLib_LoadKirbyHats`, for
+/// each Kirby costume in `costumes`) and Kirby's data setup does (`ftData_800857E0`: the playing
 /// slots' copies, first costume), in the scene's entry, as [`load_kind_files`]'s.
 pub fn load_kirby_copy_files(
     game: &mut Game,
     data: &mut Archives,
     read: &mut JoinerFiles,
-    costume: usize,
+    costumes: &[usize],
     playing: &[(i32, i32)],
     load: &mut dyn FnMut(&str) -> DiscFile,
+    after: &mut dyn FnMut(&str) -> Vec<u8>,
 ) {
-    use super::ft::kirby::init::{COPY_EFFECTS, COPY_FILES, copy_costume_files};
     use super::gm::adventure::{hat_fighters, kirby_hat_characters};
-    let mut kinds: Vec<(i32, usize)> = Vec::new();
+    let mut pairs: Vec<(i32, usize)> = Vec::new();
     for ckind in kirby_hat_characters(game) {
         for sub in 0..hat_fighters(ckind) {
-            kinds.push((
-                super::pl::player::ckind_ftkind(i32::from(ckind), sub),
-                costume,
-            ));
+            let kind = super::pl::player::ckind_ftkind(i32::from(ckind), sub);
+            for &costume in costumes {
+                pairs.push((kind, costume));
+            }
         }
     }
     for &(kind, extra) in playing {
-        kinds.push((kind, 0));
-        kinds.push((extra, 0));
-    }
-    let mut names: Vec<(std::borrow::Cow<'static, str>, bool)> = Vec::new();
-    for (kind, c) in kinds {
-        if kind < 0 || kind == FighterKind::Kirby {
-            continue;
-        }
-        if let Some((file, _)) = COPY_FILES[kind as usize] {
-            names.push((std::borrow::Cow::Borrowed(file), false));
-        }
-        if let Some((file, _, _)) = copy_costume_files(kind as usize, c) {
-            names.push((std::borrow::Cow::Owned(file), false));
-        }
-        if let Some(Some((ef, _))) = super::ef::FILES.get(usize::from(COPY_EFFECTS[kind as usize]))
-        {
-            names.push((std::borrow::Cow::Borrowed(*ef), false));
+        for &costume in costumes {
+            pairs.push((kind, costume));
+            pairs.push((extra, costume));
         }
     }
-    names.dedup();
-    give_files(game, data, read, names, load);
+    load_kirby_copy_pairs(game, data, read, &pairs, load, after);
 }
 
 /// The files `names` (animation files flagged) the match hasn't, read once into `read` and
@@ -1535,6 +1580,7 @@ fn give_files(
     read: &mut JoinerFiles,
     names: Vec<(std::borrow::Cow<'static, str>, bool)>,
     load: &mut dyn FnMut(&str) -> DiscFile,
+    after: &mut dyn FnMut(&str) -> Vec<u8>,
 ) {
     for (name, anim) in names {
         let have = if anim {
@@ -1570,7 +1616,8 @@ fn give_files(
                 (e, len, JoinerFile::Anims(f.anims))
             } else {
                 let f = load(&name);
-                let a = Archive::parse(&f.bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                let a = Archive::parse_in(&f.bytes, &after(&name))
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
                 (
                     f.entrynum,
                     f.bytes.len() as u32,
