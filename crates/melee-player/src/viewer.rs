@@ -553,7 +553,7 @@ impl Viewer {
                 modeled: false,
             },
             screens: Screens::default(),
-            stadium: false,
+            stadium: copies_frames(s.game()),
             forget: 0,
             rewound: false,
             first,
@@ -632,10 +632,23 @@ impl Viewer {
         (i64::from(self.last) + 1 + self.offset).max(1) as u64
     }
 
+    /// Syncs the replay's latest frame when mirroring a live Slippi comm stream.
+    fn sync_last(&mut self, s: &Session) {
+        if s.cli.is_some()
+            && let Some(last) = s
+                .replay
+                .as_ref()
+                .and_then(|r| r.frames.keys().next_back().copied())
+        {
+            self.last = self.last.max(last);
+        }
+    }
+
     /// After a tick that left the session at `tick` ticks: a keyframe kept when one is due, the
     /// frame it read, and on Pokémon Stadium what it did with the screens, from `draws`, its full
     /// display pass's (none after the state-only pass).
     pub fn ticked(&mut self, s: &Session, tick: u64, draws: Option<&[Draw]>) {
+        self.sync_last(s);
         self.take_ahead();
         self.stadium |= copies_frames(s.game());
         if let (true, Some(d)) = (self.stadium, draws) {
@@ -714,8 +727,10 @@ impl Viewer {
     /// nothing before it is drawn again (a seek on a few ticks draws them all). The sound goes
     /// quiet while it runs. Rewinding stops.
     pub fn begin_seek(&mut self, s: &mut Session, now: u64, target: u64) {
+        self.sync_last(s);
         let target = target.clamp(1, self.end().max(1));
         self.take_ahead();
+        self.rewinding = None;
         self.rewind = None;
         self.finished = false;
         // After a rewind (its mix log off) the mixer is behind and the frames skipped the
@@ -1470,5 +1485,111 @@ mod tests {
             game,
             Default::default(),
         )))
+    }
+
+    /// A lightweight session around a parsed replay, for viewer state-machine unit tests that do
+    /// not execute simulation ticks.
+    fn dummy_session(
+        replay: melee_slippi::Replay,
+        cli: Option<Box<crate::comm::Player>>,
+    ) -> Session {
+        Session {
+            run: dummy(),
+            dol: std::sync::Arc::from([]),
+            replay: Some(std::sync::Arc::new(replay)),
+            ended: false,
+            sound: None,
+            length: None,
+            console: None,
+            fp: melee_sim::gekko_fp::FpMode::Hardware,
+            cli,
+            cli_read: None,
+        }
+    }
+
+    fn bench_replay(name: &str) -> melee_slippi::Replay {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench")
+            .join(name);
+        melee_slippi::Replay::parse(&std::fs::read(&path).expect("bench replay"))
+            .expect("parsed replay")
+    }
+
+    /// Starting a seek while rewinding stops rewind immediately.
+    #[test]
+    fn begin_seek_clears_rewinding() {
+        let mut s = dummy_session(bench_replay("fox-fox-fd.slp"), None);
+        let mut v = Viewer::new(&s).expect("viewer");
+        v.rewinding = Some(Instant::now());
+        v.begin_seek(&mut s, 50, 20);
+        assert!(v.rewinding.is_none(), "begin_seek must clear rewinding");
+        assert!(v.rewind.is_none());
+        assert_eq!(v.seek.map(|seek| seek.target), Some(20));
+    }
+
+    /// In live mirror mode (`s.cli.is_some()`), `Viewer::end()` grows as `s.replay` receives new
+    /// frames, both during `ticked` and before `begin_seek` clamps its target.
+    #[test]
+    fn live_mirror_syncs_last_frame_as_replay_grows() {
+        let full = bench_replay("fox-fox-fd.slp");
+        let mut partial = full.clone();
+        partial.frames.retain(|&f, _| f <= 0);
+        assert!(full.frames.len() > partial.frames.len());
+        let cli = Box::new(crate::comm::Player::new(
+            "comm.json",
+            false,
+            Box::new(std::io::sink()),
+        ));
+        let mut s = dummy_session(partial.clone(), Some(cli));
+        let mut v = Viewer::new(&s).expect("viewer");
+        let initial_end = v.end();
+
+        // Append frames up to frame 200 and confirm `ticked` extends `end()`.
+        let mut mid = full.clone();
+        mid.frames.retain(|&f, _| f <= 200);
+        let mid_last = *mid.frames.keys().next_back().unwrap();
+        s.replay = Some(std::sync::Arc::new(mid));
+        v.ticked(&s, 1, None);
+        assert_eq!(v.last, mid_last);
+        assert_eq!(v.end(), initial_end + mid_last as u64);
+
+        // Append all remaining frames and confirm `begin_seek` syncs before clamping `target`.
+        let full_last = *full.frames.keys().next_back().unwrap();
+        s.replay = Some(std::sync::Arc::new(full));
+        let target = initial_end + full_last as u64;
+        v.begin_seek(&mut s, 1, target);
+        assert_eq!(v.last, full_last);
+        assert_eq!(v.end(), target);
+        assert_eq!(v.seek.map(|seek| seek.target), Some(target));
+    }
+
+    /// A Pokémon Stadium replay starts with `stadium == true` at tick 0 so an immediate seek
+    /// before any tick runs uses the modeled screen plan.
+    #[test]
+    fn pokemon_stadium_viewer_models_tick_zero_seek() {
+        crate::on_game_stack(|| {
+            let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+                melee_local_data::skip!("skipped: no disc");
+                return;
+            };
+            let disc =
+                melee_data::disc::Disc::open(std::path::Path::new(&disc_path)).expect("open disc");
+            let replay = bench_replay("fox-marth-ps.slp");
+            let settings =
+                melee_sim::game::vs_match::Settings::from_replay(&melee_slippi::start(&replay))
+                    .expect("settings");
+            let mut s =
+                Session::begin(&disc, &settings, Some(replay), false).expect("stadium session");
+            let mut v = Viewer::new(&s).expect("viewer");
+            assert!(
+                v.stadium,
+                "Viewer::new must detect Pokémon Stadium at tick 0"
+            );
+            v.begin_seek(&mut s, 0, 100);
+            assert!(
+                v.plan.modeled,
+                "tick-0 seek on Pokémon Stadium must use modeled screen plan"
+            );
+        });
     }
 }
