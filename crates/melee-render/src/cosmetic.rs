@@ -99,6 +99,16 @@ impl Unshake {
         })
     }
 
+    /// The shift taking `recorded` to `drawn`: `recorded · world = drawn`, and
+    /// `view · (recorded · M) = drawn · M`.
+    pub fn between(recorded: &Mtx34, drawn: &Mtx34) -> Option<Unshake> {
+        let inv = recorded.inverse()?;
+        Some(Unshake {
+            world: inv.concat(drawn),
+            view: drawn.concat(&inv),
+        })
+    }
+
     /// Camera view `v` without the shake.
     pub fn camera(&self, v: &Mtx34) -> Mtx34 {
         v.concat(&self.world)
@@ -110,6 +120,225 @@ impl Unshake {
     }
 }
 
+/// Melee's own per-tick camera easing rates (`cm_803BCCA0` in `melee-sim::game::camera`):
+/// `Camera_80029C88` eye follow (`PARAMS[15]`), `Camera_80029AAC` fast interest follow
+/// (`PARAMS[12]`), and `Camera_Update` FOV follow (`PARAMS[17]`).
+pub const ROLLBACK_EYE_FOLLOW: f32 = 0.15;
+pub const ROLLBACK_INTEREST_FOLLOW: f32 = 0.10;
+pub const ROLLBACK_FOV_FOLLOW: f32 = 0.10;
+
+/// Thresholds below which a rollback camera delta settles cleanly to exact zero (sub-pixel at
+/// Melee's ~300-unit camera depth).
+const ROLLBACK_SETTLE_POS: f32 = 0.05;
+const ROLLBACK_SETTLE_FOV: f32 = 0.02;
+
+/// Hard-cut guards: jumps larger than this (such as a scene cut or teleport) snap immediately
+/// instead of panning across the stage.
+const ROLLBACK_MAX_JUMP_DIST: f32 = 250.0;
+const ROLLBACK_MAX_JUMP_FOV: f32 = 30.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CameraPose {
+    cobj: CObjId,
+    eye: Vec3,
+    interest: Vec3,
+    fov: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ActiveRollbackEase {
+    cobj: CObjId,
+    last_pass: u32,
+    delta_eye: Vec3,
+    delta_interest: Vec3,
+    delta_fov: f32,
+}
+
+/// Presentation-only camera smoothing after a rollback: keeps the rendered game camera moving
+/// toward the corrected authoritative pose using Melee's own per-tick easing rates instead of
+/// snapping in a single frame. Strictly read-only on `Game`: simulation state is untouched.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RollbackCamera {
+    last_drawn: Option<CameraPose>,
+    pending: bool,
+    active: Option<ActiveRollbackEase>,
+}
+
+fn vec3_len(v: Vec3) -> f32 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn vec3_scale(v: Vec3, s: f32) -> Vec3 {
+    Vec3::new(v.x * s, v.y * s, v.z * s)
+}
+
+fn settled(de: Vec3, di: Vec3, df: f32) -> bool {
+    vec3_len(de) <= ROLLBACK_SETTLE_POS
+        && vec3_len(di) <= ROLLBACK_SETTLE_POS
+        && df.abs() <= ROLLBACK_SETTLE_FOV
+}
+
+impl RollbackCamera {
+    /// Arms smoothing for the next game camera draw after a rollback restored and re-simulated
+    /// ticks. If the corrected camera matches the pre-rollback displayed pose, the next draw
+    /// settles immediately as a zero-overhead no-op.
+    pub fn on_rollback(&mut self) {
+        if self.last_drawn.is_some() {
+            self.pending = true;
+        }
+    }
+
+    /// Clears all remembered camera poses and active easing (e.g. on session reset).
+    pub fn reset(&mut self) {
+        self.last_drawn = None;
+        self.pending = false;
+        self.active = None;
+    }
+
+    /// Whether a rollback camera transition is armed or currently easing.
+    pub fn is_active(&self) -> bool {
+        self.pending || self.active.is_some()
+    }
+
+    /// The last presented game camera `(eye, interest, fov)`, if any.
+    pub fn last_drawn(&self) -> Option<(Vec3, Vec3, f32)> {
+        self.last_drawn.map(|p| (p.eye, p.interest, p.fov))
+    }
+
+    /// Updates rollback smoothing for camera `c` and returns `(shift_from_recorded, drawn_fov)`
+    /// while easing is active; returns `None` on non-game cameras or when settled so the
+    /// normal path stays bit-exact.
+    pub fn apply(
+        &mut self,
+        game: &Game,
+        c: CObjId,
+        recorded: &CameraView,
+        unshake: Option<Unshake>,
+    ) -> Option<(Unshake, Option<f32>)> {
+        if crate::blend::game_camera(game) != Some(c) {
+            return None;
+        }
+        let mode = game.camera.mode();
+        if (mode != camera::STANDARD && mode != camera::FIXED && mode != camera::FREE)
+            || recorded.projection_type != cobj::PERSPECTIVE
+        {
+            self.reset();
+            return None;
+        }
+        let o = game.objs.cobjs.pool.get(c.0)?;
+        let wobj = |w: Option<melee_sim::hsd::wobj::WObjId>| {
+            let w = w?;
+            game.objs.wobjs.get(w.0).map(|w| w.pos)
+        };
+        let (eye_s, int_s) = (wobj(o.eyepos)?, wobj(o.interest)?);
+        let (target_eye, target_interest) = if unshake.is_some() {
+            let (pos, int) = (game.camera.position(), game.camera.interest());
+            let d = Vec3::new(int_s.x - int.x, int_s.y - int.y, 0.0);
+            let unshaken_y = pos.y + d.y;
+            let raised = eye_s.y - unshaken_y > 1e-3 * unshaken_y.abs().max(1.0);
+            let eye = if raised {
+                Vec3::new(pos.x, pos.y.max(eye_s.y), pos.z)
+            } else {
+                Vec3::new(eye_s.x - d.x, eye_s.y - d.y, eye_s.z)
+            };
+            (eye, int)
+        } else {
+            (eye_s, int_s)
+        };
+        // The game camera in Standard/Fixed/Free modes has no roll (`Camera_8002AF68` uses
+        // world +Y), so rebuilding the view with `NO_UP_VECTOR` keeps the horizon level.
+        let target_up = cobj::NO_UP_VECTOR;
+        let target_fov = recorded.projection[0];
+        let pass = game.scene.frames_drawn;
+
+        if self.pending {
+            self.pending = false;
+            self.active = self.last_drawn.and_then(|prev| {
+                if prev.cobj != c {
+                    return None;
+                }
+                let de = vec3_sub(prev.eye, target_eye);
+                let di = vec3_sub(prev.interest, target_interest);
+                let df = prev.fov - target_fov;
+                if vec3_len(de) > ROLLBACK_MAX_JUMP_DIST
+                    || vec3_len(di) > ROLLBACK_MAX_JUMP_DIST
+                    || df.abs() > ROLLBACK_MAX_JUMP_FOV
+                    || settled(de, di, df)
+                {
+                    return None;
+                }
+                // Advance one Melee easing tick immediately so the first post-rollback frame
+                // begins gliding smoothly toward the corrected pose rather than stalling.
+                let de = vec3_scale(de, 1.0 - ROLLBACK_EYE_FOLLOW);
+                let di = vec3_scale(di, 1.0 - ROLLBACK_INTEREST_FOLLOW);
+                let df = df * (1.0 - ROLLBACK_FOV_FOLLOW);
+                if settled(de, di, df) {
+                    return None;
+                }
+                Some(ActiveRollbackEase {
+                    cobj: c,
+                    last_pass: pass,
+                    delta_eye: de,
+                    delta_interest: di,
+                    delta_fov: df,
+                })
+            });
+        } else if let Some(ease) = &mut self.active {
+            if ease.cobj != c || pass < ease.last_pass {
+                self.active = None;
+            } else if pass > ease.last_pass {
+                let dt = (pass - ease.last_pass).min(16) as i32;
+                ease.delta_eye = vec3_scale(ease.delta_eye, (1.0 - ROLLBACK_EYE_FOLLOW).powi(dt));
+                ease.delta_interest = vec3_scale(
+                    ease.delta_interest,
+                    (1.0 - ROLLBACK_INTEREST_FOLLOW).powi(dt),
+                );
+                ease.delta_fov *= (1.0 - ROLLBACK_FOV_FOLLOW).powi(dt);
+                ease.last_pass = pass;
+                if settled(ease.delta_eye, ease.delta_interest, ease.delta_fov) {
+                    self.active = None;
+                }
+            }
+        }
+
+        if let Some(ease) = self.active {
+            let drawn_eye = vec3_add(target_eye, ease.delta_eye);
+            let drawn_interest = vec3_add(target_interest, ease.delta_interest);
+            let drawn_fov = (target_fov + ease.delta_fov).clamp(5.0, 120.0);
+            if vec3_len(vec3_sub(drawn_eye, drawn_interest)) >= 1.0 {
+                let drawn_view = Mtx34::look_at(drawn_eye, target_up, drawn_interest);
+                if let Some(shift) = Unshake::between(&recorded.view_mtx, &drawn_view) {
+                    self.last_drawn = Some(CameraPose {
+                        cobj: c,
+                        eye: drawn_eye,
+                        interest: drawn_interest,
+                        fov: drawn_fov,
+                    });
+                    let fov = (ease.delta_fov.abs() > 1e-4).then_some(drawn_fov);
+                    return Some((shift, fov));
+                }
+            }
+            self.active = None;
+        }
+
+        self.last_drawn = Some(CameraPose {
+            cobj: c,
+            eye: target_eye,
+            interest: target_interest,
+            fov: target_fov,
+        });
+        None
+    }
+}
+
 /// The game camera as a display pass left its CObj, which the next tick's logic reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PassCamera {
@@ -118,8 +347,10 @@ pub struct PassCamera {
     pub cobj: CObjId,
     /// The view the pass recorded, shaken.
     pub view: CameraView,
-    /// Its shake ([`Unshake::of`]).
+    /// Its view shift ([`Unshake::of`] and/or [`RollbackCamera::apply`]).
     pub unshake: Option<Unshake>,
+    /// Drawn perspective FOV when rollback smoothing adjusted it.
+    pub drawn_fov: Option<f32>,
 }
 
 /// The game camera of the last three display passes the frame builder drew, for the players'
@@ -133,9 +364,16 @@ pub struct PassCameras {
 
 impl PassCameras {
     /// Keeps camera `c`'s `view`, as the display pass `game` was left by recorded it, and its
-    /// shake ([`Unshake::of`]), if it's the game camera. A pass drawn again (frames between
-    /// two ticks) replaces its own.
-    pub fn keep(&mut self, game: &Game, c: CObjId, view: &CameraView, unshake: Option<Unshake>) {
+    /// shift (`unshake` / rollback smoothing), if it's the game camera. A pass drawn again
+    /// (frames between two ticks) replaces its own.
+    pub fn keep(
+        &mut self,
+        game: &Game,
+        c: CObjId,
+        view: &CameraView,
+        unshake: Option<Unshake>,
+        drawn_fov: Option<f32>,
+    ) {
         if crate::blend::game_camera(game) != Some(c) {
             return;
         }
@@ -145,6 +383,7 @@ impl PassCameras {
             cobj: c,
             view: *view,
             unshake,
+            drawn_fov,
         });
         if self.kept[2].is_some_and(|k| k.pass == pass) {
             self.kept[2] = kept;
@@ -153,14 +392,14 @@ impl PassCameras {
         }
     }
 
-    /// Whether any kept pass within two frames of `game`'s current pass had a shaking game
-    /// camera (covering Interpolate's pass N-2, B's pass N-1, and Extrapolate's pass N).
+    /// Whether any kept pass within two frames of `game`'s current pass had a shifted game
+    /// camera (screen shake removed or rollback smoothing active; covering Interpolate's pass
+    /// N-2, B's pass N-1, and Extrapolate's pass N).
     pub fn any_shaking(&self, game: &Game) -> bool {
         let pass = game.scene.frames_drawn;
-        self.kept
-            .iter()
-            .flatten()
-            .any(|k| k.unshake.is_some() && pass.wrapping_sub(k.pass) <= 2)
+        self.kept.iter().flatten().any(|k| {
+            (k.unshake.is_some() || k.drawn_fov.is_some()) && pass.wrapping_sub(k.pass) <= 2
+        })
     }
 
     /// The game camera as the display pass before `game`'s left it: what this tick's logic
@@ -176,19 +415,24 @@ impl PassCameras {
     }
 }
 
-/// How far no screen shake moves a player's tag, in the game's screen (640 by 480, y down):
-/// from where the tag's process (`fn_802FCC44`) put it through the shaken camera of the pass
-/// before, `before`, to where that pass's still camera would have. None if that camera didn't
-/// shake or the slot has no fighter.
+/// How far presentation camera adjustments (no screen shake or rollback camera smoothing) move
+/// a player's tag, in the game's screen (640 by 480, y down): from where the tag's process
+/// (`fn_802FCC44`) put it through the recorded camera of the pass before, `before`, to where
+/// that pass's drawn camera would have. None if that camera wasn't shifted or the slot has no
+/// fighter.
 ///
 /// Both places are of the point the process projected ([`tag_point`]) through the pass
-/// before's view, shaken and not ([`screen`]).
+/// before's view, recorded and drawn ([`screen`]).
 pub fn tag_shift(game: &Game, data: &Archives, before: &PassCamera, slot: u8) -> Option<[f32; 2]> {
     let u = before.unshake?;
     let p = tag_point(game, data, slot)?;
     let v = &before.view;
     let shaken = screen(v, &v.view_mtx, p)?;
-    let still = screen(v, &u.camera(&v.view_mtx), p)?;
+    let mut drawn = *v;
+    if let Some(fov) = before.drawn_fov {
+        drawn.projection[0] = fov;
+    }
+    let still = screen(&drawn, &u.camera(&v.view_mtx), p)?;
     Some([still[0] - shaken[0], still[1] - shaken[1]])
 }
 
@@ -431,7 +675,7 @@ mod tests {
             let u = Unshake::of(game, c, &v);
             let mut view = view_of(v);
             view.near = pass as f32;
-            kept.keep(game, c, &view, u);
+            kept.keep(game, c, &view, u, None);
         };
         game.scene.frames_drawn = 7;
         keep(&mut kept, &game, 7);
@@ -460,7 +704,7 @@ mod tests {
                 .pool
                 .alloc(melee_sim::hsd::cobj::CObj::default()),
         );
-        kept.keep(&game, hud, &view_of(v), None);
+        kept.keep(&game, hud, &view_of(v), None, None);
         game.scene.frames_drawn = 12;
         assert_eq!(kept.before(&game), None);
     }
@@ -551,5 +795,162 @@ mod tests {
         // Another GObj: nothing.
         game.world.gobj_mut(g).user_data = None;
         assert_eq!(pal_stock_row(&game, g), None);
+    }
+
+    fn set_aim(game: &mut Game, c: CObjId, eye: Vec3, int: Vec3, fov: f32) -> CameraView {
+        use melee_sim::hsd::cobj;
+        {
+            let parts = game.camera.raw_parts_mut();
+            parts.cam.mode = camera::STANDARD;
+            parts.cam.transform.position = eye;
+            parts.cam.transform.interest = int;
+        }
+        cobj::set_eye_position(&mut game.objs, c, eye);
+        cobj::set_interest(&mut game.objs, c, int);
+        let mut view = view_of(Mtx34::look_at(eye, cobj::NO_UP_VECTOR, int));
+        view.projection[0] = fov;
+        view
+    }
+
+    #[test]
+    fn rollback_camera_noop_when_unchanged() {
+        let eye = Vec3::new(0.0, 20.0, 150.0);
+        let int = Vec3::new(0.0, 10.0, 0.0);
+        let (mut game, c, _) = aimed(eye, int, eye, int);
+        let mut rc = RollbackCamera::default();
+        game.scene.frames_drawn = 10;
+        let v = set_aim(&mut game, c, eye, int, 38.0);
+        assert_eq!(rc.apply(&game, c, &v, None), None);
+        rc.on_rollback();
+        assert!(rc.is_active());
+        game.scene.frames_drawn = 11;
+        // Same pose after rollback: settles immediately with zero matrix shift.
+        assert_eq!(rc.apply(&game, c, &v, None), None);
+        assert!(!rc.is_active());
+    }
+
+    #[test]
+    fn rollback_camera_eases_jump_with_melee_rates_and_settles() {
+        let eye0 = Vec3::new(0.0, 20.0, 150.0);
+        let int0 = Vec3::new(0.0, 10.0, 0.0);
+        let (mut game, c, _) = aimed(eye0, int0, eye0, int0);
+        let mut rc = RollbackCamera::default();
+        game.scene.frames_drawn = 10;
+        let v0 = set_aim(&mut game, c, eye0, int0, 38.0);
+        assert_eq!(rc.apply(&game, c, &v0, None), None);
+
+        // Rollback jumps the camera +20 units in X, +10 interest X, +4 deg FOV.
+        rc.on_rollback();
+        let eye1 = Vec3::new(20.0, 20.0, 150.0);
+        let int1 = Vec3::new(10.0, 10.0, 0.0);
+        let v1 = set_aim(&mut game, c, eye1, int1, 42.0);
+        game.scene.frames_drawn = 11;
+        let (shift1, fov1) = rc.apply(&game, c, &v1, None).expect("easing active");
+        let expected_eye = Vec3::new(20.0 - 20.0 * (1.0 - ROLLBACK_EYE_FOLLOW), 20.0, 150.0);
+        let expected_int = Vec3::new(10.0 - 10.0 * (1.0 - ROLLBACK_INTEREST_FOLLOW), 10.0, 0.0);
+        let expected_v = Mtx34::look_at(
+            expected_eye,
+            melee_sim::hsd::cobj::NO_UP_VECTOR,
+            expected_int,
+        );
+        assert!(
+            close(&shift1.camera(&v1.view_mtx), &expected_v, 1e-3),
+            "{:?} vs {:?}",
+            shift1.camera(&v1.view_mtx),
+            expected_v
+        );
+        let fov1 = fov1.expect("smoothed fov");
+        assert!((fov1 - (42.0 - 4.0 * (1.0 - ROLLBACK_FOV_FOLLOW))).abs() < 1e-3);
+
+        // Re-drawing the same simulation tick (high-refresh sub-frames) must NOT double-decay.
+        let (shift1_again, fov1_again) = rc.apply(&game, c, &v1, None).expect("still active");
+        assert!(close(&shift1.world, &shift1_again.world, 1e-5));
+        assert_eq!(fov1_again, Some(fov1));
+
+        // Subsequent ticks converge monotonically and settle cleanly to None.
+        let mut prev_dist = f32::INFINITY;
+        for step in 12..90u32 {
+            game.scene.frames_drawn = step;
+            match rc.apply(&game, c, &v1, None) {
+                Some((s, _)) => {
+                    let cur = s.camera(&v1.view_mtx);
+                    let d = (cur.m[0][3] - v1.view_mtx.m[0][3]).abs();
+                    assert!(d < prev_dist, "step {step}: {d} >= {prev_dist}");
+                    prev_dist = d;
+                }
+                None => break,
+            }
+        }
+        assert!(!rc.is_active(), "must settle within 80 ticks");
+    }
+
+    #[test]
+    fn rollback_camera_chains_back_to_back_and_snaps_on_hard_cut() {
+        let eye0 = Vec3::new(0.0, 20.0, 150.0);
+        let int0 = Vec3::new(0.0, 10.0, 0.0);
+        let (mut game, c, _) = aimed(eye0, int0, eye0, int0);
+        let mut rc = RollbackCamera::default();
+        game.scene.frames_drawn = 1;
+        let v0 = set_aim(&mut game, c, eye0, int0, 38.0);
+        rc.apply(&game, c, &v0, None);
+
+        // First rollback jump to X = 20.
+        rc.on_rollback();
+        game.scene.frames_drawn = 2;
+        let v1 = set_aim(&mut game, c, Vec3::new(20.0, 20.0, 150.0), int0, 38.0);
+        let (s1, _) = rc.apply(&game, c, &v1, None).expect("first ease");
+        let after_first_x = -s1.camera(&v1.view_mtx).m[0][3];
+
+        // Immediate second rollback back toward X = 0 chains from displayed pose (~3.0), not 20.0.
+        rc.on_rollback();
+        game.scene.frames_drawn = 3;
+        let (s2, _) = rc.apply(&game, c, &v0, None).expect("chained ease");
+        let after_second_x = -s2.camera(&v0.view_mtx).m[0][3];
+        assert!(
+            (after_second_x - after_first_x).abs() < 3.0,
+            "chained rollback must not snap: {after_first_x} -> {after_second_x}"
+        );
+
+        // Hard camera cut (> 250 units) snaps immediately instead of smearing.
+        rc.on_rollback();
+        game.scene.frames_drawn = 4;
+        let v_far = set_aim(&mut game, c, Vec3::new(500.0, 20.0, 150.0), int0, 38.0);
+        assert_eq!(rc.apply(&game, c, &v_far, None), None);
+        assert!(!rc.is_active());
+    }
+
+    #[test]
+    fn rollback_camera_composes_with_no_screen_shake() {
+        let eye0 = Vec3::new(0.0, 20.0, 150.0);
+        let int0 = Vec3::new(0.0, 10.0, 0.0);
+        let (mut game, c, _) = aimed(eye0, int0, eye0, int0);
+        let mut rc = RollbackCamera::default();
+        game.scene.frames_drawn = 1;
+        let v0 = set_aim(&mut game, c, eye0, int0, 38.0);
+        rc.apply(&game, c, &v0, None);
+
+        // Post-rollback frame has both a 20-unit camera jump AND a (3, -2) screen shake.
+        rc.on_rollback();
+        game.scene.frames_drawn = 2;
+        let pos1 = Vec3::new(20.0, 20.0, 150.0);
+        let int1 = Vec3::new(0.0, 10.0, 0.0);
+        let shake = Vec3::new(3.0, -2.0, 0.0);
+        let (mut game2, c2, v_shaken) = aimed(pos1.sdk_add(shake), int1.sdk_add(shake), pos1, int1);
+        game2.scene.frames_drawn = 2;
+        let mut view_shaken = view_of(v_shaken);
+        view_shaken.projection[0] = 38.0;
+        let unshake = Unshake::of(&game2, c2, &view_shaken.view_mtx).expect("shaken");
+        let (composed, _) = rc
+            .apply(&game2, c2, &view_shaken, Some(unshake))
+            .expect("composed ease");
+        // Composed shift takes the shaken recorded view to the unshaken eased pose.
+        let expected_eye = Vec3::new(20.0 - 20.0 * (1.0 - ROLLBACK_EYE_FOLLOW), 20.0, 150.0);
+        let expected = Mtx34::look_at(expected_eye, melee_sim::hsd::cobj::NO_UP_VECTOR, int1);
+        assert!(
+            close(&composed.camera(&view_shaken.view_mtx), &expected, 1e-3),
+            "{:?} vs {:?}",
+            composed.camera(&view_shaken.view_mtx),
+            expected
+        );
     }
 }

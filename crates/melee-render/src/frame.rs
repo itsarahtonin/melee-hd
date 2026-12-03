@@ -109,6 +109,19 @@ impl Default for Frames {
 }
 
 impl Frames {
+    /// Signals that a rollback just restored and re-simulated ticks so the next game camera
+    /// draw eases smoothly from its last displayed pose toward the corrected authoritative
+    /// camera using Melee's own smoothing rates (`cosmetic::RollbackCamera`). Strictly
+    /// presentation-only: never modifies simulation state.
+    pub fn notify_rollback(&mut self) {
+        self.hsd.rollback_camera.on_rollback();
+    }
+
+    /// Whether rollback camera smoothing is armed or currently easing toward the corrected pose.
+    pub fn rollback_camera_active(&self) -> bool {
+        self.hsd.rollback_camera.is_active()
+    }
+
     /// GX as the game sets it up at boot: `GXInit`, then the video setup.
     pub fn new() -> Frames {
         let mut gx = Gx::new();
@@ -595,19 +608,36 @@ impl Ctx<'_> {
             Draw::Camera(c, view) => {
                 let mut v = self.game.objs.display.cameras[usize::from(*view)];
                 self.hsd.camera_recorded = Some(v.view_mtx);
-                // No screen shake: the game camera without the quake's displacement, and
-                // kept for the next tick's tags.
-                self.hsd.unshake = if self.hsd.no_screen_shake {
-                    let u = crate::cosmetic::Unshake::of(self.game, *c, &v.view_mtx);
-                    self.hsd.pass_cameras.keep(self.game, *c, &v, u);
-                    u
+                // No screen shake and/or rollback camera smoothing: adjust the game camera's
+                // drawn view (and optional smoothed FOV) and keep it for the next tick's tags.
+                let unshake = if self.hsd.no_screen_shake {
+                    crate::cosmetic::Unshake::of(self.game, *c, &v.view_mtx)
                 } else {
                     None
                 };
+                let (shift, drawn_fov) =
+                    match self.hsd.rollback_camera.apply(self.game, *c, &v, unshake) {
+                        Some((s, fov)) => (Some(s), fov),
+                        None => (unshake, None),
+                    };
+                self.hsd.unshake = shift;
+                if self.hsd.no_screen_shake
+                    || shift.is_some()
+                    || self.hsd.pass_cameras.any_shaking(self.game)
+                {
+                    self.hsd
+                        .pass_cameras
+                        .keep(self.game, *c, &v, shift, drawn_fov);
+                }
+                let shift_active =
+                    self.hsd.no_screen_shake || self.hsd.pass_cameras.any_shaking(self.game);
                 self.hsd.tags_camera =
-                    self.hsd.no_screen_shake && crate::cosmetic::is_tags_camera(self.game, *c);
-                if let Some(u) = self.hsd.unshake {
+                    shift_active && crate::cosmetic::is_tags_camera(self.game, *c);
+                if let Some(u) = shift {
                     v.view_mtx = u.camera(&v.view_mtx);
+                }
+                if let Some(fov) = drawn_fov {
+                    v.projection[0] = fov;
                 }
                 if let Some(b) = self.blend {
                     let m = &mut self.hsd.motion;
@@ -697,7 +727,9 @@ impl Ctx<'_> {
                     _ => None,
                 }
                 .or_else(|| {
-                    let g = (*g).filter(|_| self.hsd.no_screen_shake)?;
+                    let shift_active =
+                        self.hsd.no_screen_shake || self.hsd.pass_cameras.any_shaking(self.game);
+                    let g = (*g).filter(|_| shift_active)?;
                     let (game, data) = (self.game, self.data);
                     crate::cosmetic::tag_fix(game, data, &self.hsd.pass_cameras, g)
                 });

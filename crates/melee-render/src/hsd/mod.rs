@@ -130,9 +130,12 @@ pub struct Hsd {
     /// `cosmetic::tag_fix`).
     pub model_fix: Option<Mtx34>,
     /// The game camera of the last display passes drawn, kept from frame to frame while no
-    /// screen shake is on: the players' tags were placed through the pass before's.
+    /// screen shake or rollback camera smoothing is active: the players' tags were placed
+    /// through the pass before's.
     pub pass_cameras: crate::cosmetic::PassCameras,
-    /// The current camera is the tags' and no screen shake is on: its text is the names'.
+    /// Presentation-only rollback camera smoothing ([`crate::cosmetic::RollbackCamera`]).
+    pub rollback_camera: crate::cosmetic::RollbackCamera,
+    /// The current camera is the tags' and camera adjustment is active: its text is the names'.
     pub tags_camera: bool,
     /// What a frame between two ticks keeps track of as it draws (`crate::blend`).
     pub motion: Motion,

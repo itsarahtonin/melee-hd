@@ -595,3 +595,115 @@ fn presentation_toggles_change_no_gameplay() {
         );
     });
 }
+
+/// Presentation-only rollback camera smoothing eases the rendered camera toward a corrected
+/// post-rollback pose across subsequent frames without modifying a single bit of simulation
+/// state. Skips without `SSBM_DISC`.
+#[test]
+fn rollback_camera_smooths_jump_without_touching_simulation() {
+    use melee_sim::game::roster;
+    use melee_sim::game::vs_match::{Player, Settings};
+    crate::on_game_stack(|| {
+        let Some(disc) = disc() else { return };
+        melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
+        let player = |key: &str, port: u8| Player {
+            character: roster::character(key).expect("ported").vs_kind(),
+            costume: 0,
+            port,
+            kind: 0,
+            cpu_level: 0,
+            team: port,
+        };
+        let players = [player("fox", 0), player("marth", 1)];
+        let stage = roster::stage("fd").expect("ported").vs_kind();
+        let settings = Settings::vs(stage, &players, 4, 8);
+        let mut s_smooth = Session::begin(&disc, &settings, None, false).expect("smooth session");
+        let mut s_raw = Session::begin(&disc, &settings, None, false).expect("raw session");
+        let mut frames_smooth = melee_render::frame::Frames::new();
+        let mut frames_raw = melee_render::frame::Frames::new();
+        frames_smooth.space.load_dol(&s_smooth.dol);
+        frames_raw.space.load_dol(&s_raw.dol);
+
+        // Advance past match start countdown, then run Fox right so the camera pans noticeably.
+        let mut snap = None;
+        let mut pre_eye = None;
+        for tick in 0..320u32 {
+            let mut pads = [PadStatus::default(); 4];
+            if tick >= 220 {
+                pads[0].stick_x = 127;
+            }
+            let fs = s_smooth.tick(pads);
+            let fr = s_raw.tick(pads);
+            let _ = frames_smooth.frame(s_smooth.game(), s_smooth.data(), &fs.draws);
+            let _ = frames_raw.frame(s_raw.game(), s_raw.data(), &fr.draws);
+            if tick == 240 {
+                snap = Some(s_smooth.run.clone());
+            }
+            if tick == 319 {
+                pre_eye = frames_smooth
+                    .hsd
+                    .rollback_camera
+                    .last_drawn()
+                    .map(|(e, _, _)| e);
+            }
+            s_smooth.recycle(fs);
+            s_raw.recycle(fr);
+        }
+        let pre_eye = pre_eye.expect("pre-rollback displayed eye");
+
+        // Restore tick 240 on both sessions (simulating a rollback to an earlier camera pose),
+        // arming rollback camera smoothing on `frames_smooth` only.
+        let snap = snap.expect("snapshot");
+        s_smooth.run = snap.clone();
+        s_raw.run = snap;
+        frames_smooth.notify_rollback();
+        assert!(frames_smooth.rollback_camera_active());
+
+        let dist = |a: melee_sim::vec::Vec3, b: melee_sim::vec::Vec3| {
+            ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
+        };
+        let mut saw_eased_frame = false;
+        let mut settled = false;
+        for _ in 0..90u32 {
+            let pads = [PadStatus::default(); 4];
+            let fs = s_smooth.tick(pads);
+            let fr = s_raw.tick(pads);
+            let _ = frames_smooth.frame(s_smooth.game(), s_smooth.data(), &fs.draws);
+            let _ = frames_raw.frame(s_raw.game(), s_raw.data(), &fr.draws);
+            if let Some(d) = s_smooth.game().state_diff(s_raw.game()) {
+                panic!("rollback camera smoothing altered simulation state at game{d}");
+            }
+            if !saw_eased_frame && frames_smooth.rollback_camera_active() {
+                let sm_eye = frames_smooth
+                    .hsd
+                    .rollback_camera
+                    .last_drawn()
+                    .expect("smooth eye")
+                    .0;
+                let rw_eye = frames_raw
+                    .hsd
+                    .rollback_camera
+                    .last_drawn()
+                    .expect("raw eye")
+                    .0;
+                let d_smooth = dist(sm_eye, pre_eye);
+                let d_raw = dist(rw_eye, pre_eye);
+                assert!(
+                    d_raw > 1.0 && d_smooth < d_raw,
+                    "smoothed camera should bridge the rollback jump ({d_smooth} vs {d_raw})"
+                );
+                saw_eased_frame = true;
+            }
+            if saw_eased_frame && !frames_smooth.rollback_camera_active() {
+                settled = true;
+                s_smooth.recycle(fs);
+                s_raw.recycle(fr);
+                break;
+            }
+            s_smooth.recycle(fs);
+            s_raw.recycle(fr);
+        }
+        assert!(saw_eased_frame, "expected rollback camera easing to engage");
+        assert!(settled, "expected rollback camera easing to settle cleanly");
+    });
+}
