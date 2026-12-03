@@ -147,6 +147,19 @@ impl MixLog {
         });
     }
 
+    /// The command list carried from the last mixed frame into the next.
+    pub fn pending_list(&self) -> Option<List> {
+        self.next_list
+    }
+
+    /// Resets the log to a snapshot's pending command list, discarding any unmixed frames or ARAM
+    /// writes from an abandoned rollback timeline.
+    pub fn reset_to(&mut self, next_list: Option<List>) {
+        self.frames.clear();
+        self.aram.clear();
+        self.next_list = next_list;
+    }
+
     /// Empties the log, keeping its storage.
     pub fn clear(&mut self) {
         self.frames.clear();

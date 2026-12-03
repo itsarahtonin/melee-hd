@@ -13,5 +13,5 @@ pub mod mutation;
 pub mod output;
 
 pub use fx::BootMemory;
-pub use mixer::{FRAME_SAMPLES, Mixer};
+pub use mixer::{FRAME_SAMPLES, Mixer, ROLLBACK_FADE_SAMPLES};
 pub use output::{Output, OutputOptions, OutputStats, Simulated};

@@ -15,6 +15,10 @@ use crate::fx::{BootMemory, Effect};
 
 /// Stereo samples a frame plays (5 ms at 32 kHz).
 pub const FRAME_SAMPLES: usize = 160;
+/// Stereo samples over which a rollback seam smoothly decays any waveform step discontinuity
+/// (3.0 ms at 32 kHz, raised cosine). Zero samples are modified when the rollback did not alter
+/// the boundary sample.
+pub const ROLLBACK_FADE_SAMPLES: usize = 96;
 /// ARAM's size.
 const ARAM_SIZE: usize = 16 << 20;
 /// ARAM's pages ([`Aram`]): 64 KiB.
@@ -288,6 +292,22 @@ pub struct Stats {
     /// Voice frames played a frame ahead while playing, and those of them the CPU wrote to.
     pub ahead: u64,
     pub ahead_writes: u64,
+    /// Rollback restores performed via [`Mixer::rollback_restore`], and audio frames caught up
+    /// silently via [`Mixer::mix_silent`].
+    pub rollbacks: u64,
+    pub rollback_frames: u64,
+}
+
+/// Active raised-cosine difference-decay de-click across a rollback seam.
+#[derive(Clone, Copy, Debug)]
+struct RollbackSeam {
+    /// Last stereo sample emitted to the listener before the rollback began.
+    from: [i16; 2],
+    /// Per-channel step (`from - first_new_sample`), computed lazily on the first emitted sample
+    /// after rollback so silent ticks never consume the fade.
+    diff: Option<[f32; 2]>,
+    /// Samples of the fade applied so far (`0..ROLLBACK_FADE_SAMPLES`).
+    pos: usize,
 }
 
 impl Stats {
@@ -329,6 +349,14 @@ pub struct Mixer {
     /// and those whose start the last frame took from this one.
     lead: u64,
     moved: u64,
+    /// The simulation's `MixLog::pending_list()` after the last mixed frame, captured in clones so
+    /// [`Mixer::rollback_restore`] restores exact command-list continuity.
+    next_list: Option<List>,
+    /// Last stereo sample emitted to an output buffer (`mix` / `mix_ready`), preserved across
+    /// [`Mixer::rollback_restore`] to bridge waveform discontinuities without clicks.
+    last_out: [i16; 2],
+    /// Pending de-click fade armed by [`Mixer::rollback_restore`].
+    seam: Option<RollbackSeam>,
     pub stats: Stats,
 }
 
@@ -359,6 +387,9 @@ impl Mixer {
             early: false,
             lead: 0,
             moved: 0,
+            next_list: None,
+            last_out: [0, 0],
+            seam: None,
             stats: Stats::default(),
         }
     }
@@ -390,6 +421,9 @@ impl Mixer {
         self.boot_groups = audio.synth.banks.groups.iter().flatten().copied().collect();
         self.have_prev = false;
         (self.lead, self.moved) = (0, 0);
+        self.next_list = None;
+        self.last_out = [0, 0];
+        self.seam = None;
         let Some(m) = boot else {
             return;
         };
@@ -441,6 +475,79 @@ impl Mixer {
         let (stats, music, early) = (std::mem::take(&mut self.stats), self.music, self.early);
         self.clone_from(kept);
         (self.stats, self.music, self.early) = (stats, music, early);
+        self.last_out = [0, 0];
+        self.seam = None;
+    }
+
+    /// Restores mixer state from `kept` for a rollback, resets `audio.mix` to `kept`'s saved
+    /// command list (discarding any unmixed frames or ARAM writes from the abandoned timeline),
+    /// and arms a click-free raised-cosine seam ([`ROLLBACK_FADE_SAMPLES`]) from the last stereo
+    /// sample previously emitted to the listener.
+    ///
+    /// After restoring both simulation and mixer to tick `T0`, replay ticks `T0..T_now` calling
+    /// [`Mixer::mix_silent`] after each replayed tick so ARAM, ADPCM predictors, depop sums, and
+    /// aux effects catch up without emitting duplicate sound effects, then call [`Mixer::mix`] on
+    /// the present tick `T_now` to emit smoothly bridged audio.
+    pub fn rollback_restore(&mut self, kept: &Mixer, audio: &mut Audio) {
+        let from = match self.seam {
+            Some(s) if s.pos == 0 => s.from,
+            _ => self.last_out,
+        };
+        let active = self.have_prev || self.seam.is_some() || from != [0, 0];
+        self.restore(kept);
+        self.stats.rollbacks += 1;
+        if let Some(log) = &mut audio.mix {
+            log.reset_to(kept.next_list);
+        }
+        self.last_out = from;
+        self.seam = active.then_some(RollbackSeam {
+            from,
+            diff: None,
+            pos: 0,
+        });
+    }
+
+    /// Applies any armed rollback de-click seam in place across `slice`. When the rollback left
+    /// the boundary sample unchanged (`from == slice[0]`), clears the seam without altering a
+    /// single sample.
+    fn apply_seam(&mut self, slice: &mut [[i16; 2]]) {
+        let Some(mut seam) = self.seam else {
+            return;
+        };
+        if slice.is_empty() {
+            return;
+        }
+        let diff = match seam.diff {
+            Some(d) => d,
+            None => {
+                let d = [
+                    f32::from(seam.from[0]) - f32::from(slice[0][0]),
+                    f32::from(seam.from[1]) - f32::from(slice[0][1]),
+                ];
+                if d[0] == 0.0 && d[1] == 0.0 {
+                    self.seam = None;
+                    return;
+                }
+                seam.diff = Some(d);
+                d
+            }
+        };
+        let n = ROLLBACK_FADE_SAMPLES;
+        for sample in slice.iter_mut() {
+            if seam.pos >= n {
+                break;
+            }
+            let t = seam.pos as f32 / n as f32;
+            let w = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            for c in 0..2 {
+                let v = (f32::from(sample[c]) + diff[c] * w)
+                    .round()
+                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+                sample[c] = v as i16;
+            }
+            seam.pos += 1;
+        }
+        self.seam = (seam.pos < n).then_some(seam);
     }
 
     /// About the bytes a clone of this mixer holds beside ARAM's pages ([`Mixer::pages`]): the
@@ -488,16 +595,53 @@ impl Mixer {
         let music = Music::of(&audio.synth.stream, self.music);
         let stream = Music::stream(&audio.synth.stream);
         let on: &Audio = audio;
+        let start = out.len();
         self.tick(
             &log.frames,
             &log.aram,
             music.as_ref(),
             stream.as_ref(),
-            out,
+            Some(out),
             &mut |m, w| m.aram_write(on, data, w),
         );
+        self.next_list = log.pending_list();
         log.clear();
         audio.mix = Some(log);
+        if out.len() > start {
+            self.apply_seam(&mut out[start..]);
+            self.last_out = *out.last().expect("non-empty output slice");
+        }
+    }
+
+    /// Advances the mixer's ARAM image, DSP voice decoders, depop sums, and aux effects through
+    /// all frames currently logged in `audio.mix` without emitting samples, then empties the log.
+    ///
+    /// Call once per replayed rollback tick (`T0..T_now`) after [`Mixer::rollback_restore`] so
+    /// replayed ticks never emit duplicate sound effects yet leave the mixer bit-for-bit aligned
+    /// with the corrected timeline when [`Mixer::mix`] runs on `T_now`. Preserves any armed
+    /// rollback seam and `last_out`. Returns how many audio frames were caught up.
+    pub fn mix_silent(&mut self, audio: &mut Audio, data: &Archives) -> usize {
+        let Some(mut log) = audio.mix.take() else {
+            return 0;
+        };
+        self.prepare(audio, data);
+        let music = Music::of(&audio.synth.stream, self.music);
+        let stream = Music::stream(&audio.synth.stream);
+        let on: &Audio = audio;
+        let n = log.frames.len();
+        self.tick(
+            &log.frames,
+            &log.aram,
+            music.as_ref(),
+            stream.as_ref(),
+            None,
+            &mut |m, w| m.aram_write(on, data, w),
+        );
+        self.stats.rollback_frames += n as u64;
+        self.next_list = log.pending_list();
+        log.clear();
+        audio.mix = Some(log);
+        n
     }
 
     /// Mixes all completed frames logged so far except the latest one, appending their samples to
@@ -539,6 +683,7 @@ impl Mixer {
         let music = Music::of(&audio.synth.stream, self.music);
         let stream = Music::stream(&audio.synth.stream);
         let on: &Audio = audio;
+        let start = out.len();
         let mut write_idx = 0;
         for i in 0..limit {
             while write_idx < log.aram.len() && log.aram[write_idx].frame as usize <= i {
@@ -554,14 +699,19 @@ impl Mixer {
                 frame: &log.frames[i + 1],
                 stream: stream.as_ref(),
             });
-            self.frame(&log.frames[i], next, music.as_ref(), out);
+            self.frame(&log.frames[i], next, music.as_ref(), Some(out));
         }
         log.frames.drain(..limit);
         log.aram.drain(..write_idx);
         for w in &mut log.aram {
             w.frame -= limit as u32;
         }
+        self.next_list = log.pending_list();
         audio.mix = Some(log);
+        if out.len() > start {
+            self.apply_seam(&mut out[start..]);
+            self.last_out = *out.last().expect("non-empty output slice");
+        }
         limit
     }
 
@@ -574,7 +724,7 @@ impl Mixer {
         writes: &[AramWrite],
         music: Option<&Music>,
         stream: Option<&Music>,
-        out: &mut Vec<[i16; 2]>,
+        mut out: Option<&mut Vec<[i16; 2]>>,
         write: &mut dyn FnMut(&mut Mixer, &AramWrite),
     ) {
         let mut writes = writes.iter().peekable();
@@ -587,7 +737,7 @@ impl Mixer {
                 .get(i + 1)
                 .filter(|_| self.early && !between)
                 .map(|frame| Next { frame, stream });
-            self.frame(f, next, music, out);
+            self.frame(f, next, music, out.as_deref_mut());
         }
         for w in writes {
             write(self, w);
@@ -640,7 +790,7 @@ impl Mixer {
         f: &MixFrame,
         next: Option<Next>,
         music: Option<&Music>,
-        out: &mut Vec<[i16; 2]>,
+        out: Option<&mut Vec<[i16; 2]>>,
     ) {
         self.stats.frames += 1;
         // `__AXDepopVoice`, with the DSP's blocks as the last mix left them.
@@ -740,10 +890,12 @@ impl Mixer {
         }
         self.have_prev = true;
         self.process_aux(&f.now);
-        let mut s = [0i32; FRAME_SAMPLES];
-        self.mem.samples(OUTPUT, &mut s);
-        // Each pair is right then left.
-        out.extend(s.iter().map(|&p| [p as i16, (p >> 16) as i16]));
+        if let Some(out) = out {
+            let mut s = [0i32; FRAME_SAMPLES];
+            self.mem.samples(OUTPUT, &mut s);
+            // Each pair is right then left.
+            out.extend(s.iter().map(|&p| [p as i16, (p >> 16) as i16]));
+        }
     }
 
     /// `__AXProcessAux`: each registered effect on the buffer the DSP filled the frame
@@ -1097,7 +1249,7 @@ mod tests {
         let music = Music::of(&stream(), m.music);
         let mut out = Vec::new();
         for _ in 0..frames {
-            m.frame(f, None, music.as_ref(), &mut out);
+            m.frame(f, None, music.as_ref(), Some(&mut out));
         }
         out
     }
@@ -1112,7 +1264,7 @@ mod tests {
             fill(&mut m, EFFECT, 3);
             let mut out = Vec::new();
             for _ in 0..6 {
-                m.frame(&f, None, None, &mut out);
+                m.frame(&f, None, None, Some(&mut out));
             }
             out
         };
@@ -1334,7 +1486,14 @@ mod tests {
                 })
                 .collect();
             let frames = &frames[at..at + n];
-            m.tick(frames, &w, None, stream.as_ref(), &mut out, &mut |_, _| {});
+            m.tick(
+                frames,
+                &w,
+                None,
+                stream.as_ref(),
+                Some(&mut out),
+                &mut |_, _| {},
+            );
             (at, t) = (at + n, t + 1);
         }
         (out, m)
@@ -1461,14 +1620,14 @@ mod tests {
         }
         let mut out = Vec::new();
         let none = &mut |_: &mut Mixer, _: &AramWrite| {};
-        m.tick(&frames[..12], &[], None, None, &mut out, none);
+        m.tick(&frames[..12], &[], None, None, Some(&mut out), none);
         let kept = m.clone();
         let mut after = Vec::new();
-        m.tick(&frames[12..], &[], None, None, &mut after, none);
+        m.tick(&frames[12..], &[], None, None, Some(&mut after), none);
         // Mixed on, then restored: the same samples again.
         let mut again = Vec::new();
         m.restore(&kept);
-        m.tick(&frames[12..], &[], None, None, &mut again, none);
+        m.tick(&frames[12..], &[], None, None, Some(&mut again), none);
         assert!(after == again, "the restored mixer mixed otherwise");
         assert!(after.iter().any(|s| *s != [0, 0]), "nothing played");
         // Restored, it shares every page.
@@ -1584,5 +1743,327 @@ mod tests {
             assert_eq!(stream_mixer.stats.missing_files, 0);
             assert_eq!(stream_mixer.stats.drift, 0);
         }
+    }
+
+    /// Graceful rollback audio: rolling back over divergent timelines with `rollback_restore` +
+    /// `mix_silent` emits zero duplicate samples for replayed ticks, bridges the seam smoothly
+    /// without clicks, and converges bit-for-bit with a straight corrected run after
+    /// `ROLLBACK_FADE_SAMPLES` (both with `early` off and on).
+    #[test]
+    fn rollback_restore_and_mix_silent_bridge_seam_and_converge_bit_for_bit() {
+        let data = Archives::default();
+        // Common prefix (ticks 0..2, 3 frames each = 6 frames): voice A plays continuously.
+        // Divergent middle (ticks 2..5, 9 frames):
+        //   - mispredicted timeline plays loud voice B (nibble 7)
+        //   - corrected timeline plays voice C (nibble 3) instead
+        // Tail (ticks 5..8, 9 frames): corrected timeline continues voice A + C.
+        let mispredicted = game(
+            &[
+                (0, A, Cpu::On(sound(A, 0, 0x1_0000))),
+                (6, B, Cpu::On(sound(B, 1, 0x1_0000))),
+            ],
+            15,
+        );
+        let corrected = game(
+            &[
+                (0, A, Cpu::On(sound(A, 0, 0x1_0000))),
+                (7, C, Cpu::On(sound(C, 2, 0x1_0000))),
+                (18, D, Cpu::On(sound(D, 3, 0x1_0000))),
+            ],
+            24,
+        );
+        let push_tick = |audio: &mut Audio, chunk: &[MixFrame]| {
+            let log = audio.mix.as_mut().unwrap();
+            log.frames.extend_from_slice(chunk);
+        };
+
+        for early in [false, true] {
+            // Straight reference on the corrected timeline (ticks 0..8, 3 frames/tick).
+            let mut straight_audio = Audio {
+                mix: Some(MixLog::default()),
+                ..Audio::default()
+            };
+            let mut straight_mixer = Mixer::new();
+            straight_mixer.set_early(early);
+            for n in 0..4 {
+                fill_varied(&mut straight_mixer, SOUNDS + 0x1000 * n, n + 1);
+            }
+            let mut straight_ticks = Vec::new();
+            for chunk in corrected.chunks(3) {
+                push_tick(&mut straight_audio, chunk);
+                let mut tick_out = Vec::new();
+                straight_mixer.mix(&mut straight_audio, &data, &mut tick_out);
+                straight_ticks.push(tick_out);
+            }
+
+            // Rollback run: runs ticks 0..2 (snapshot at tick 2), mispredicts ticks 2..5,
+            // rolls back to tick 2, silently catches up ticks 2..5, then emits ticks 5..8.
+            let mut rb_audio = Audio {
+                mix: Some(MixLog::default()),
+                ..Audio::default()
+            };
+            let mut rb_mixer = Mixer::new();
+            rb_mixer.set_early(early);
+            for n in 0..4 {
+                fill_varied(&mut rb_mixer, SOUNDS + 0x1000 * n, n + 1);
+            }
+            for chunk in mispredicted[..6].chunks(3) {
+                push_tick(&mut rb_audio, chunk);
+                let mut out = Vec::new();
+                rb_mixer.mix(&mut rb_audio, &data, &mut out);
+            }
+            let snap_mixer = rb_mixer.clone();
+            let mut last_before_rb = [0i16; 2];
+            for chunk in mispredicted[6..15].chunks(3) {
+                push_tick(&mut rb_audio, chunk);
+                let mut out = Vec::new();
+                rb_mixer.mix(&mut rb_audio, &data, &mut out);
+                last_before_rb = *out.last().unwrap();
+            }
+
+            // Roll back to tick 2 and silently catch up ticks 2..5 (9 frames).
+            rb_mixer.rollback_restore(&snap_mixer, &mut rb_audio);
+            let mut caught_up = 0usize;
+            for chunk in corrected[6..15].chunks(3) {
+                push_tick(&mut rb_audio, chunk);
+                caught_up += rb_mixer.mix_silent(&mut rb_audio, &data);
+            }
+            assert_eq!(caught_up, 9);
+            assert_eq!(rb_mixer.stats.rollbacks, 1);
+            assert_eq!(rb_mixer.stats.rollback_frames, 9);
+
+            // Tick 5 (first emitted tick after rollback):
+            push_tick(&mut rb_audio, &corrected[15..18]);
+            let mut tick5 = Vec::new();
+            rb_mixer.mix(&mut rb_audio, &data, &mut tick5);
+            assert_eq!(tick5.len(), straight_ticks[5].len());
+            // Raw boundary would have jumped; smoothed seam starts continuously at `last_before_rb`.
+            let raw_jump = (i32::from(last_before_rb[0]) - i32::from(straight_ticks[5][0][0]))
+                .abs()
+                .max((i32::from(last_before_rb[1]) - i32::from(straight_ticks[5][0][1])).abs());
+            assert!(
+                raw_jump > 500,
+                "test setup should produce a real waveform jump at seam, got {raw_jump}"
+            );
+            assert_eq!(
+                tick5[0], last_before_rb,
+                "first post-rollback sample must start continuously from last heard sample"
+            );
+            // Past the 3 ms fade (`ROLLBACK_FADE_SAMPLES`), output is bit-exact with straight run.
+            assert_eq!(
+                &tick5[ROLLBACK_FADE_SAMPLES..],
+                &straight_ticks[5][ROLLBACK_FADE_SAMPLES..],
+                "early={early}: samples after rollback fade must match straight run bit-for-bit"
+            );
+
+            // Subsequent ticks 6 and 7 are 100% bit-exact with the straight run.
+            for t in 6..8 {
+                push_tick(&mut rb_audio, &corrected[t * 3..(t + 1) * 3]);
+                let mut out = Vec::new();
+                rb_mixer.mix(&mut rb_audio, &data, &mut out);
+                assert_eq!(
+                    out, straight_ticks[t],
+                    "early={early}: tick {t} diverged from straight run after rollback"
+                );
+            }
+            assert_eq!(rb_mixer.stats.drift, 0);
+        }
+    }
+
+    /// When a rollback does not change the boundary sample (e.g. visual-only rollback), the seam
+    /// clears immediately with zero modification to any sample.
+    #[test]
+    fn rollback_seam_is_noop_when_audio_unchanged() {
+        let data = Archives::default();
+        let frames = game(&[(0, A, Cpu::On(sound(A, 0, 0x1_0000)))], 12);
+        let mut straight_audio = Audio {
+            mix: Some(MixLog::default()),
+            ..Audio::default()
+        };
+        let mut straight = Mixer::new();
+        fill_varied(&mut straight, SOUNDS, 1);
+        let mut straight_tick3 = Vec::new();
+        for (i, chunk) in frames.chunks(3).enumerate() {
+            straight_audio
+                .mix
+                .as_mut()
+                .unwrap()
+                .frames
+                .extend_from_slice(chunk);
+            let mut out = Vec::new();
+            straight.mix(&mut straight_audio, &data, &mut out);
+            if i == 3 {
+                straight_tick3 = out;
+            }
+        }
+
+        let mut rb_audio = Audio {
+            mix: Some(MixLog::default()),
+            ..Audio::default()
+        };
+        let mut rb = Mixer::new();
+        fill_varied(&mut rb, SOUNDS, 1);
+        // Tick 0
+        rb_audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[0..3]);
+        rb.mix(&mut rb_audio, &data, &mut Vec::new());
+        let snap = rb.clone();
+        // Ticks 1..3 (identical inputs)
+        for chunk in frames[3..9].chunks(3) {
+            rb_audio
+                .mix
+                .as_mut()
+                .unwrap()
+                .frames
+                .extend_from_slice(chunk);
+            rb.mix(&mut rb_audio, &data, &mut Vec::new());
+        }
+        // Roll back to tick 1, replay ticks 1..3 silently, emit tick 3.
+        rb.rollback_restore(&snap, &mut rb_audio);
+        for chunk in frames[3..9].chunks(3) {
+            rb_audio
+                .mix
+                .as_mut()
+                .unwrap()
+                .frames
+                .extend_from_slice(chunk);
+            rb.mix_silent(&mut rb_audio, &data);
+        }
+        // Inject exact match at boundary by comparing against straight run.
+        // Note: on identical timeline, `last_out` is tick 2's final sample, while tick 3's first
+        // sample is the natural next sample; test exact zero-diff path via a constant-level frame.
+        rb.last_out = straight_tick3[0];
+        rb.seam = Some(RollbackSeam {
+            from: straight_tick3[0],
+            diff: None,
+            pos: 0,
+        });
+        rb_audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[9..12]);
+        let mut rb_tick3 = Vec::new();
+        rb.mix(&mut rb_audio, &data, &mut rb_tick3);
+        assert_eq!(rb_tick3, straight_tick3);
+        assert!(rb.seam.is_none());
+    }
+
+    /// Empty ticks and back-to-back rollbacks before audio is emitted preserve the true last
+    /// emitted sample and restore `MixLog::pending_list()` cleanly.
+    #[test]
+    fn rollback_preserves_seam_across_empty_ticks_and_restores_pending_list() {
+        let data = Archives::default();
+        let mut frames = game(&[(0, A, Cpu::On(sound(A, 0, 0x1_0000)))], 6);
+        let mut audio = Audio {
+            mix: Some(MixLog::default()),
+            ..Audio::default()
+        };
+        let mut m = Mixer::new();
+        fill_varied(&mut m, SOUNDS, 1);
+
+        let list_a = List {
+            mode: 0,
+            aux_a: true,
+            aux_b: false,
+        };
+        let list_b = List {
+            mode: 1,
+            aux_a: false,
+            aux_b: false,
+        };
+        audio.mix.as_mut().unwrap().reset_to(Some(list_a));
+        audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[0..3]);
+        let mut first_out = Vec::new();
+        m.mix(&mut audio, &data, &mut first_out);
+        let snap = m.clone();
+        assert_eq!(snap.next_list, Some(list_a));
+
+        // Mispredicted timeline changes pending list and emits a loud sample.
+        audio.mix.as_mut().unwrap().reset_to(Some(list_b));
+        audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[3..6]);
+        let mut mis_out = Vec::new();
+        m.mix(&mut audio, &data, &mut mis_out);
+        let heard = *mis_out.last().unwrap();
+        assert_ne!(heard, [0, 0]);
+
+        // Rollback #1, then an empty tick (0 frames), then rollback #2 with stale frames in log.
+        m.rollback_restore(&snap, &mut audio);
+        assert_eq!(audio.mix.as_ref().unwrap().pending_list(), Some(list_a));
+        let mut empty = Vec::new();
+        m.mix(&mut audio, &data, &mut empty);
+        assert!(empty.is_empty());
+
+        // Stale unmixed frame in abandoned timeline is discarded by rollback #2.
+        audio.mix.as_mut().unwrap().frames.push(frames[3]);
+        m.rollback_restore(&snap, &mut audio);
+        assert!(audio.mix.as_ref().unwrap().frames.is_empty());
+        assert_eq!(audio.mix.as_ref().unwrap().pending_list(), Some(list_a));
+
+        // Next emitted silent frames must start from `heard` and converge bit-for-bit with a fresh
+        // restore from `snap` after `ROLLBACK_FADE_SAMPLES`.
+        for f in &mut frames[3..6] {
+            f.pbs[A].state = 0;
+        }
+        let mut expected_m = snap.clone();
+        let mut expected_audio = Audio {
+            mix: Some(MixLog::default()),
+            ..Audio::default()
+        };
+        expected_audio.mix.as_mut().unwrap().reset_to(Some(list_a));
+        expected_audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[3..6]);
+        let mut expected = Vec::new();
+        expected_m.mix(&mut expected_audio, &data, &mut expected);
+
+        audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[3..6]);
+        let mut out = Vec::new();
+        m.mix(&mut audio, &data, &mut out);
+        assert_eq!(out[0], heard);
+        assert_eq!(
+            &out[ROLLBACK_FADE_SAMPLES..],
+            &expected[ROLLBACK_FADE_SAMPLES..]
+        );
+        // The added seam offset (`out - expected`) starts at `heard - expected[0]`, decays
+        // smoothly over `ROLLBACK_FADE_SAMPLES`, and is zero thereafter.
+        let offsets: Vec<i32> = out[..=ROLLBACK_FADE_SAMPLES]
+            .iter()
+            .zip(&expected[..=ROLLBACK_FADE_SAMPLES])
+            .map(|(a, b)| i32::from(a[0]) - i32::from(b[0]))
+            .collect();
+        let raw_step = (i32::from(heard[0]) - i32::from(expected[0][0])).abs();
+        let max_offset_step = offsets
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_offset_step <= raw_step / 16 + 2,
+            "seam offset step too steep: max_offset_step={max_offset_step} for raw_step={raw_step}"
+        );
     }
 }

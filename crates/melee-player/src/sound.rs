@@ -396,4 +396,159 @@ mod tests {
         let s = Sound::new(Mixer::new(), false);
         assert!(!s.has_output());
     }
+
+    /// Real-match rollback audio test (Fox vs Marth on FD): injects a 5-tick input misprediction
+    /// (Fox Down+B shine on the mispredicted timeline vs running + jab on the corrected timeline),
+    /// rolls back both simulation (`Ahead::restore_from`) and audio (`Mixer::rollback_restore` +
+    /// `Mixer::mix_silent`), and verifies zero duplicate samples, smooth seam continuity, and
+    /// bit-for-bit convergence with a straight match from 3 ms after the rollback onward.
+    #[test]
+    fn real_match_rollback_audio_converges_bit_for_bit_without_clicks() {
+        use melee_render::predict::Ahead;
+        use melee_sim::game::roster;
+        use melee_sim::game::vs_match::Player;
+        use melee_sim::input::pad::PadStatus;
+
+        crate::on_game_stack(|| {
+            let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+                melee_local_data::skip!("no SSBM_DISC: skipping");
+                return;
+            };
+            let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+            let mut load = |path: &str| {
+                let p = path.trim_start_matches('/');
+                DiscFile {
+                    entrynum: disc.entrynum(p).unwrap_or_else(|e| panic!("{p}: {e}")),
+                    bytes: disc.read_file(p).unwrap_or_else(|e| panic!("{p}: {e}")),
+                }
+            };
+            melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
+            let player = |key: &str, port: u8| Player {
+                character: roster::character(key).expect("ported").vs_kind(),
+                costume: 0,
+                port,
+                kind: 0,
+                cpu_level: 0,
+                team: port,
+            };
+            let players = [player("fox", 0), player("marth", 1)];
+            let stage = roster::stage("fd").expect("ported").vs_kind();
+            let settings = Settings::vs(stage, &players, 4, 8);
+
+            let (mut straight_match, straight_sound) =
+                start(&settings, false, &mut load).expect("straight match");
+            let mut straight_mixer = straight_sound.expect("audio").mixer;
+            straight_mixer.set_early(true);
+
+            let (mut rb_match, rb_sound) = start(&settings, false, &mut load).expect("rb match");
+            let mut rb_mixer = rb_sound.expect("audio").mixer;
+            rb_mixer.set_early(true);
+
+            // Advance both matches past "READY... GO!" into live play (tick 220).
+            const ROLLBACK_TO: usize = 220;
+            const ROLLBACK_DEPTH: usize = 5;
+            const END_TICK: usize = 260;
+
+            let neutral = [PadStatus::default(); 4];
+            for _ in 0..ROLLBACK_TO {
+                let f1 = straight_match.step(neutral);
+                straight_match.recycle(f1);
+                straight_mixer.mix(
+                    &mut straight_match.game.audio,
+                    &straight_match.data,
+                    &mut Vec::new(),
+                );
+
+                let f2 = rb_match.step(neutral);
+                rb_match.recycle(f2);
+                rb_mixer.mix(&mut rb_match.game.audio, &rb_match.data, &mut Vec::new());
+            }
+
+            let snap_match = rb_match.clone();
+            let snap_mixer = rb_mixer.clone();
+
+            // Straight reference for ticks ROLLBACK_TO..END_TICK (P1 runs right and jabs).
+            let corrected_pad = |t: usize| {
+                let mut p = neutral;
+                p[0].stick_x = 80;
+                if t == ROLLBACK_TO + 10 {
+                    p[0].button |= 0x0100; // A
+                }
+                p
+            };
+            let mut straight_audio = Vec::new();
+            for t in ROLLBACK_TO..END_TICK {
+                let f = straight_match.step(corrected_pad(t));
+                straight_match.recycle(f);
+                let mut out = Vec::new();
+                straight_mixer.mix(
+                    &mut straight_match.game.audio,
+                    &straight_match.data,
+                    &mut out,
+                );
+                straight_audio.push(out);
+            }
+
+            // Mispredicted timeline for ROLLBACK_DEPTH ticks: P1 triggers Fox Down+B (shine SFX).
+            let mut last_heard = [0i16; 2];
+            for t in ROLLBACK_TO..ROLLBACK_TO + ROLLBACK_DEPTH {
+                let mut wrong = neutral;
+                wrong[0].stick_y = -80;
+                if t == ROLLBACK_TO {
+                    wrong[0].button |= 0x0200; // B
+                }
+                let f = rb_match.step(wrong);
+                rb_match.recycle(f);
+                let mut out = Vec::new();
+                rb_mixer.mix(&mut rb_match.game.audio, &rb_match.data, &mut out);
+                if let Some(&s) = out.last() {
+                    last_heard = s;
+                }
+            }
+
+            // Roll back to ROLLBACK_TO, silently catch up ROLLBACK_DEPTH ticks, then resume live.
+            rb_match.restore_from(&snap_match);
+            rb_mixer.rollback_restore(&snap_mixer, &mut rb_match.game.audio);
+            let mut silent_frames = 0usize;
+            for t in ROLLBACK_TO..ROLLBACK_TO + ROLLBACK_DEPTH {
+                let f = rb_match.step(corrected_pad(t));
+                rb_match.recycle(f);
+                silent_frames += rb_mixer.mix_silent(&mut rb_match.game.audio, &rb_match.data);
+            }
+            assert!(
+                silent_frames >= 15,
+                "5 ticks should catch up ~16-17 AX frames, got {silent_frames}"
+            );
+
+            // First emitted tick after rollback bridges from `last_heard` and converges after 3 ms.
+            let present = ROLLBACK_TO + ROLLBACK_DEPTH;
+            let f = rb_match.step(corrected_pad(present));
+            rb_match.recycle(f);
+            let mut present_out = Vec::new();
+            rb_mixer.mix(&mut rb_match.game.audio, &rb_match.data, &mut present_out);
+            let expected_present = &straight_audio[ROLLBACK_DEPTH];
+            assert_eq!(present_out.len(), expected_present.len());
+            assert_eq!(present_out[0], last_heard);
+            assert_eq!(
+                &present_out[melee_audio::ROLLBACK_FADE_SAMPLES..],
+                &expected_present[melee_audio::ROLLBACK_FADE_SAMPLES..],
+                "post-fade samples on rollback tick must match straight match bit-for-bit"
+            );
+
+            // All subsequent ticks match straight run bit-for-bit with zero drift.
+            for t in present + 1..END_TICK {
+                let f = rb_match.step(corrected_pad(t));
+                rb_match.recycle(f);
+                let mut out = Vec::new();
+                rb_mixer.mix(&mut rb_match.game.audio, &rb_match.data, &mut out);
+                assert_eq!(
+                    out,
+                    straight_audio[t - ROLLBACK_TO],
+                    "tick {t} audio diverged after rollback"
+                );
+            }
+            assert_eq!(rb_mixer.stats.rollbacks, 1);
+            assert_eq!(rb_mixer.stats.drift, 0);
+        });
+    }
 }
