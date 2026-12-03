@@ -504,8 +504,9 @@ texts! {
     PhobDelete = "Delete";
     PhobDeleteConfirm = "Delete profile \"{name}\"?";
     PhobNameEmpty = "Profile name cannot be empty.";
-    PhobNameReserved = "\"ports\" is reserved and cannot be used as a profile name.";
+    PhobNameReserved = "That name is reserved and cannot be used as a profile name.";
     PhobNameExists = "Another profile already uses that file name.";
+    PhobSaveFailed = "Could not save profile to disk.";
     PhobOk = "OK";
     PhobNotPlugged = "No controller in this port.";
     PhobNoAdapter = "No GameCube adapter is connected.";

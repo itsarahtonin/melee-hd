@@ -1079,6 +1079,8 @@ pub enum Action {
     /// Picks the folder the Recordings tab lists, or goes back to the replays folder.
     ChooseFolder,
     ReplaysFolder,
+    /// Picks the folder the player saves matches' replays to.
+    ChooseReplaysFolder,
     /// Picks the folder the Screen filter's presets are listed from.
     ChoosePresetFolder,
     /// The replay viewer's controls under the replay playing ([`crate::viewer`]).
@@ -1393,6 +1395,9 @@ impl Panel {
                         ui.add_space(6.0);
                     }
                 });
+                if self.tab != Tab::Controllers {
+                    self.controllers.stop();
+                }
                 ui.add_space(4.0);
                 ui.separator();
 
@@ -2057,20 +2062,7 @@ impl Panel {
                             egui::Button::new(Text::PresetChooseFolder.get()),
                         );
                         if with_help(ui, pick, replays_help.get()).clicked() {
-                            let start = if s.replays.is_empty() {
-                                crate::recording::default_dir()
-                            } else {
-                                std::path::PathBuf::from(&s.replays)
-                            };
-                            let mut dialog =
-                                rfd::FileDialog::new().set_title(Text::ReplaysFolderTitle.get());
-                            if start.exists() {
-                                dialog = dialog.set_directory(&start);
-                            }
-                            if let Some(dir) = dialog.pick_folder() {
-                                s.replays = dir.display().to_string();
-                                s.keep();
-                            }
+                            action = Some(Action::ChooseReplaysFolder);
                         }
                     });
                     ui.end_row();
@@ -3332,5 +3324,28 @@ mod tests {
         s.set_quality_preset(QualityPreset::Default);
         assert_eq!(s.quality_preset(), QualityPreset::Default);
         assert_eq!((s.scale, s.msaa), (0, false));
+    }
+
+    #[test]
+    fn switching_tab_away_from_controllers_cancels_rebind_capture() {
+        let mut panel = Panel::new(Settings::default(), String::new());
+        panel.tab = Tab::Controllers;
+        panel.controllers.devices = vec![melee_input::DeviceInfo {
+            id: melee_input::DeviceId::Keyboard,
+            name: melee_input::ports::KEYBOARD.into(),
+            connected: true,
+            port: Some(0),
+        }];
+        panel
+            .controllers
+            .start_capture_for_test(melee_input::DeviceId::Keyboard);
+        assert!(panel.controllers.capturing().is_some());
+
+        panel.tab = Tab::Display;
+        let ctx = crate::ui::context();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = panel.show(ui);
+        });
+        assert!(panel.controllers.capturing().is_none());
     }
 }

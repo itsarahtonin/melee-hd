@@ -30,6 +30,21 @@ pub fn recordings_folder(from: &Path) -> Option<std::path::PathBuf> {
         .pick_folder()
 }
 
+/// "Choose folder…" for saved replays: the folder matches' replays go to, starting from `from`
+/// (or the default replays folder when empty).
+pub fn replays_folder(from: &str) -> Option<std::path::PathBuf> {
+    let start = if from.is_empty() {
+        crate::recording::default_dir()
+    } else {
+        std::path::PathBuf::from(from)
+    };
+    let mut dialog = FileDialog::new().set_title(Text::ReplaysFolderTitle.get());
+    if start.exists() {
+        dialog = dialog.set_directory(&start);
+    }
+    dialog.pick_folder()
+}
+
 /// The Screen filter's "Choose folder…": the folder its presets are listed from, starting
 /// from `from` (or the system's own start, with none).
 pub fn preset_folder(from: &str) -> Option<std::path::PathBuf> {

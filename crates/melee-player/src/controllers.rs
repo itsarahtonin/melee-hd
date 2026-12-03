@@ -364,9 +364,41 @@ impl Controllers {
         self.next();
     }
 
-    /// Rebind… stops (the panel closed).
+    /// Rebind… stops (the panel closed, tab changed, or selection left the captured device).
     pub fn stop(&mut self) {
         self.capture = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_capture_for_test(&mut self, device: DeviceId) {
+        self.capture = Some(Capture::new(device, false));
+    }
+
+    /// Whether the current selection displays `id`'s Device Inspector.
+    fn selection_shows_device(&self, id: &DeviceId) -> bool {
+        match &self.selection {
+            Selection::Port(p) => self
+                .devices
+                .iter()
+                .any(|d| d.id == *id && d.port == Some(*p)),
+            Selection::Device(sel) => sel == id,
+            Selection::Adapter => false,
+        }
+    }
+
+    /// Switches the active detail selection, cancelling any Rebind… capture whose device is no
+    /// longer shown.
+    fn select(&mut self, selection: Selection) {
+        if self.selection != selection {
+            self.selection = selection;
+            if self
+                .capture
+                .as_ref()
+                .is_some_and(|c| !self.selection_shows_device(&c.device))
+            {
+                self.stop();
+            }
+        }
     }
 
     fn next(&mut self) {
@@ -419,13 +451,20 @@ impl Controllers {
                 .iter()
                 .any(|d| &d.id == id && d.connected && d.port.is_none())
         {
-            self.selection = Selection::Port(0);
+            self.select(Selection::Port(0));
         }
 
         ui.add_space(6.0);
         self.show_port_cards(ui, config);
         ui.add_space(8.0);
         self.show_selector_strip(ui);
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|c| !self.selection_shows_device(&c.device))
+        {
+            self.stop();
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
@@ -449,15 +488,16 @@ impl Controllers {
                 let selected = self.selection == Selection::Port(p);
                 let assigned: Vec<&DeviceInfo> =
                     self.devices.iter().filter(|d| d.port == Some(p)).collect();
+                let has_assigned = !assigned.is_empty();
                 let any_connected = assigned.iter().any(|d| d.connected);
-                let dot_color = if assigned.is_empty() {
+                let dot_color = if !has_assigned {
                     ui.visuals().weak_text_color()
                 } else if any_connected {
                     egui::Color32::from_rgb(0x40, 0xC8, 0x60)
                 } else {
                     ui.visuals().warn_fg_color
                 };
-                let short = if assigned.is_empty() {
+                let short = if !has_assigned {
                     Text::ControllersNone.get().to_owned()
                 } else {
                     assigned
@@ -486,14 +526,14 @@ impl Controllers {
                         ui.set_width(ui.available_width());
                         let card_help = Text::PortCardHelp.with(&[("n", &(p + 1))]);
                         ui.horizontal(|ui| {
-                            draw_status_dot(ui, dot_color, !assigned.is_empty());
+                            draw_status_dot(ui, dot_color, has_assigned);
                             let badge = Text::QuickPort.with(&[("n", &(p + 1))]);
                             let r = ui.selectable_label(
                                 selected,
                                 egui::RichText::new(badge).strong().color(PORT_COLORS[i]),
                             );
                             if with_help(ui, r, &card_help).clicked() {
-                                self.selection = Selection::Port(p);
+                                self.select(Selection::Port(p));
                             }
                         });
                         ui.add_space(4.0);
@@ -508,10 +548,7 @@ impl Controllers {
                             .width(ui.available_width().max(80.0))
                             .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_label(
-                                        assigned.is_empty(),
-                                        Text::ControllersNone.get(),
-                                    )
+                                    .selectable_label(!has_assigned, Text::ControllersNone.get())
                                     .clicked()
                                 {
                                     pick = Some(None);
@@ -528,7 +565,14 @@ impl Controllers {
                         with_help(ui, r.response, &assign_help);
                         if let Some(pick) = pick {
                             config.choose(&self.devices, p, pick.as_ref());
-                            self.selection = Selection::Port(p);
+                            if self
+                                .capture
+                                .as_ref()
+                                .is_some_and(|c| pick.as_ref() != Some(&c.device))
+                            {
+                                self.stop();
+                            }
+                            self.select(Selection::Port(p));
                         }
                     });
             }
@@ -563,7 +607,7 @@ impl Controllers {
             };
             let r = ui.selectable_label(adapter_selected, label);
             if with_help(ui, r, Text::AdapterAndPhobHelp.get()).clicked() {
-                self.selection = Selection::Adapter;
+                self.select(Selection::Adapter);
             }
 
             // Quick-select pills for any unassigned connected devices.
@@ -579,7 +623,7 @@ impl Controllers {
                 for d in unassigned {
                     let is_sel = self.selection == Selection::Device(d.id.clone());
                     if ui.selectable_label(is_sel, short_device_name(&d)).clicked() {
-                        self.selection = Selection::Device(d.id);
+                        self.select(Selection::Device(d.id));
                     }
                 }
             }
@@ -675,7 +719,7 @@ impl Controllers {
                         ui.label(summary);
                         if ui.button(Text::OpenPhobWorkspace.get()).clicked() {
                             self.adapter_port = n;
-                            self.selection = Selection::Adapter;
+                            self.select(Selection::Adapter);
                         }
                     });
                 });
@@ -1050,5 +1094,31 @@ mod tests {
         c.offer(vec![a, b.clone()]);
         c.take(&mut config);
         assert_eq!(config.bindings(&pad.id).get(Target::A), Some(&b));
+    }
+
+    /// Changing selection away from the captured device cancels Rebind… capture.
+    #[test]
+    fn switching_selection_cancels_rebind_capture() {
+        let mut c = Controllers {
+            devices: vec![keyboard()],
+            ..Controllers::default()
+        };
+        c.selection = Selection::Port(0);
+        c.capture = Some(Capture::new(DeviceId::Keyboard, false));
+        assert_eq!(c.capturing(), Some(&DeviceId::Keyboard));
+
+        // Staying on Port 0 keeps capture active.
+        c.select(Selection::Port(0));
+        assert_eq!(c.capturing(), Some(&DeviceId::Keyboard));
+
+        // Switching to another port cancels capture.
+        c.select(Selection::Port(1));
+        assert!(c.capturing().is_none());
+
+        // Switching to Adapter workspace also cancels capture.
+        c.select(Selection::Port(0));
+        c.capture = Some(Capture::new(DeviceId::Keyboard, false));
+        c.select(Selection::Adapter);
+        assert!(c.capturing().is_none());
     }
 }

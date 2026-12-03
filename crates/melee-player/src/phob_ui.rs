@@ -8,7 +8,8 @@
 //! This file is melee-hd's own (GPL-3.0-or-later): it only calls `melee_phob`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use melee_input::Adapter;
 use melee_phob::diag::Sample;
@@ -135,6 +136,17 @@ pub(crate) struct SnapbackCapture {
     pub raw_overshoot: f32,
     /// Peak opposite-direction overshoot of the filtered output after crossing into neutral.
     pub out_overshoot: f32,
+    /// Estimated wall-clock timestamp of the trigger sample (neutral crossing).
+    pub trigger_at: Instant,
+    /// Whether the capture had full [`SNAPBACK_PRE_MS`] pre-trigger context when extracted.
+    pub has_full_pre: bool,
+}
+
+impl SnapbackCapture {
+    /// Total duration covered by `points` from the start of the capture window (ms).
+    fn span_ms(&self) -> f32 {
+        self.points.last().map_or(0.0, |p| p.0)
+    }
 }
 
 /// Per-port diagnostic view UI state.
@@ -221,6 +233,43 @@ pub(crate) fn canonical_name(raw: &str) -> String {
 /// A profile's name as a file name: [`canonical_name`] followed by `.txt`.
 fn file_name(name: &str) -> String {
     format!("{}.txt", canonical_name(name))
+}
+
+/// Whether `stem` is reserved (`"ports"`, or a Windows reserved device name `CON`, `PRN`, `AUX`,
+/// `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive).
+fn is_reserved_stem(stem: &str) -> bool {
+    if stem.eq_ignore_ascii_case("ports")
+        || stem.eq_ignore_ascii_case("con")
+        || stem.eq_ignore_ascii_case("prn")
+        || stem.eq_ignore_ascii_case("aux")
+        || stem.eq_ignore_ascii_case("nul")
+    {
+        return true;
+    }
+    let b = stem.as_bytes();
+    b.len() == 4
+        && matches!(b[3], b'1'..=b'9')
+        && (b[..3].eq_ignore_ascii_case(b"com") || b[..3].eq_ignore_ascii_case(b"lpt"))
+}
+
+/// Whether `a` and `b` refer to the same file on disk (prevents deleting the newly written file on
+/// case-insensitive filesystems during a case-only rename, while still cleaning up the old file on
+/// case-sensitive filesystems such as Linux ext4).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        a.file_name()
+            .zip(b.file_name())
+            .is_some_and(|(na, nb)| na.eq_ignore_ascii_case(nb))
+    }
 }
 
 /// Reads live diagnostic samples for `port` (processed + raw when Software PhobGCC is on,
@@ -348,8 +397,9 @@ impl PhobPanel {
         }
     }
 
-    /// Validates and canonicalizes a candidate profile name. Rejects empty names, case-insensitive
-    /// `"ports"`, and any name whose `file_name` collides case-insensitively with another profile.
+    /// Validates and canonicalizes a candidate profile name. Rejects empty names, reserved stems
+    /// (`"ports"` and Windows device names), and any name whose `file_name` collides
+    /// case-insensitively with another profile.
     pub(crate) fn validate_profile_name(
         &self,
         raw: &str,
@@ -359,7 +409,7 @@ impl PhobPanel {
         if canon.is_empty() {
             return Err(Text::PhobNameEmpty);
         }
-        if canon.eq_ignore_ascii_case("ports") {
+        if is_reserved_stem(&canon) {
             return Err(Text::PhobNameReserved);
         }
         let target_file = file_name(&canon);
@@ -384,8 +434,11 @@ impl PhobPanel {
     /// Creates a new default profile using the canonicalized name.
     pub(crate) fn create(&mut self, raw_name: String) -> Result<String, Text> {
         let name = self.validate_profile_name(&raw_name, None)?;
-        self.profiles.insert(name.clone(), Profile::default());
-        self.save_profile(&name);
+        let profile = Profile::default();
+        if !self.write(&file_name(&name), &profile.to_text()) {
+            return Err(Text::PhobSaveFailed);
+        }
+        self.profiles.insert(name.clone(), profile);
         if self.offline_profile.is_empty() {
             self.offline_profile = name.clone();
         }
@@ -393,7 +446,8 @@ impl PhobPanel {
     }
 
     /// Renames `old` to the canonicalized form of `raw_new`, writing the new file before deleting
-    /// the old one (skipping delete when old and new filenames match case-insensitively).
+    /// the old one (preserving the file when both paths refer to the same inode / case-insensitive
+    /// file, and removing the old file on case-sensitive filesystems).
     pub(crate) fn rename_profile(&mut self, old: &str, raw_new: &str) -> Result<String, Text> {
         let new = self.validate_profile_name(raw_new, Some(old))?;
         if new == old {
@@ -406,7 +460,7 @@ impl PhobPanel {
         let new_file = file_name(&new);
         // Write the new file FIRST before removing the old one.
         if !self.write(&new_file, &profile.to_text()) {
-            return Ok(old.to_owned());
+            return Err(Text::PhobSaveFailed);
         }
         self.profiles.remove(old);
         self.profiles.insert(new.clone(), profile);
@@ -419,9 +473,10 @@ impl PhobPanel {
             self.offline_profile = new.clone();
         }
         self.save_ports();
-        // Skip delete if old and new map to the same case-insensitive filename (Windows/macOS).
-        if !old_file.eq_ignore_ascii_case(&new_file) {
-            let _ = std::fs::remove_file(self.folder.join(old_file));
+        let old_path = self.folder.join(&old_file);
+        let new_path = self.folder.join(&new_file);
+        if old_path != new_path && !same_file(&old_path, &new_path) {
+            let _ = std::fs::remove_file(&old_path);
         }
         Ok(new)
     }
@@ -444,6 +499,7 @@ impl PhobPanel {
                     && let Some(prof) = self.profiles.get(&fallback)
                 {
                     a.set_phob(i, Some(prof.clone()));
+                    self.saved[i] = a.phob(i, |proc| proc.revision()).unwrap_or(0);
                 }
             }
         }
@@ -452,6 +508,18 @@ impl PhobPanel {
         }
         self.save_ports();
         true
+    }
+
+    /// Pushes `port`'s active profile to `adapter` and syncs `self.saved[port]` with the
+    /// processor's current revision so switching profiles never spuriously triggers
+    /// [`take_calibration`].
+    fn sync_port_profile(&mut self, port: usize, adapter: Option<&Adapter>) {
+        if let Some(a) = adapter {
+            a.set_phob(port, self.profile_on(port).cloned());
+            self.saved[port] = a.phob(port, |p| p.revision()).unwrap_or(0);
+        } else {
+            self.saved[port] = 0;
+        }
     }
 
     /// After a profile changed: every port on with it gets it (the processor's own included).
@@ -491,6 +559,7 @@ impl PhobPanel {
             for (i, p) in self.ports.iter().enumerate() {
                 if i != port && p.on && p.profile == name {
                     adapter.set_phob(i, Some(stored.clone()));
+                    self.saved[i] = adapter.phob(i, |proc| proc.revision()).unwrap_or(0);
                 }
             }
         }
@@ -505,8 +574,8 @@ impl PhobPanel {
                 .next()
                 .cloned()
                 .unwrap_or_else(|| self.new_name());
-            if !self.profiles.contains_key(&name) {
-                let _ = self.create(name.clone());
+            if !self.profiles.contains_key(&name) && self.create(name.clone()).is_err() {
+                return;
             }
             self.ports[port].profile = name;
         }
@@ -521,11 +590,8 @@ impl PhobPanel {
             self.ensure_port_profile(port);
         }
         self.ports[port].on = on;
-        self.saved[port] = 0;
         self.save_ports();
-        if let Some(a) = adapter {
-            a.set_phob(port, self.profile_on(port).cloned());
-        }
+        self.sync_port_profile(port, adapter);
     }
 
     /// Offline PhobGCC Profiles editor (shown when no GameCube USB adapter is detected).
@@ -668,6 +734,9 @@ impl PhobPanel {
             Some(a) => read_diag_samples(a, port),
             None => Vec::new(),
         };
+        let sample_time = adapter
+            .and_then(Adapter::report_time)
+            .unwrap_or_else(Instant::now);
 
         // Keep the diagnostic stick synced to whichever stick is actively calibrating.
         if let Some(cal) = calibrating {
@@ -700,6 +769,7 @@ impl PhobPanel {
                         port,
                         &mut self.diag[port],
                         &samples,
+                        sample_time,
                         target_notch,
                         adapter.is_some(),
                         plugged,
@@ -715,6 +785,7 @@ impl PhobPanel {
                 port,
                 &mut self.diag[port],
                 &samples,
+                sample_time,
                 target_notch,
                 adapter.is_some(),
                 plugged,
@@ -777,11 +848,8 @@ impl PhobPanel {
         });
         if chosen != self.ports[port].profile {
             self.ports[port].profile = chosen;
-            self.saved[port] = 0;
             self.save_ports();
-            if let Some(a) = adapter {
-                a.set_phob(port, self.profile_on(port).cloned());
-            }
+            self.sync_port_profile(port, adapter);
             self.renaming = None;
             self.deleting = None;
         }
@@ -1227,6 +1295,7 @@ fn show_right_pane(
     port: usize,
     state: &mut DiagViewState,
     samples: &[Sample],
+    sample_time: Instant,
     target_notch: Option<Option<usize>>,
     has_adapter: bool,
     plugged: bool,
@@ -1261,9 +1330,16 @@ fn show_right_pane(
                     plugged,
                     phob_on,
                 ),
-                View::Snapback => {
-                    show_snapback_view(ui, port, state, samples, has_adapter, plugged, phob_on)
-                }
+                View::Snapback => show_snapback_view(
+                    ui,
+                    port,
+                    state,
+                    samples,
+                    sample_time,
+                    has_adapter,
+                    plugged,
+                    phob_on,
+                ),
                 View::Triggers => {
                     show_triggers_view(ui, samples, has_adapter, plugged, phob_on);
                 }
@@ -1289,11 +1365,31 @@ const SNAPBACK_PRE_MS: f32 = 20.0;
 const SNAPBACK_WINDOW_MS: f32 = 200.0;
 /// One Melee frame duration (ms) for snapback grid lines.
 const FRAME_MS: f32 = 1000.0 / 60.0;
+/// Maximum drift (ms) treated as the same snapback trigger across consecutive UI frames.
+const SAME_TRIGGER_TOLERANCE: Duration = Duration::from_millis(10);
 
-/// Extracts the most recent 200 ms rim-to-neutral release capture from `samples` on `axis`.
+/// Melee's exact `HSD_PadClampCheck3` radius-80 radial clamp: pulls vectors outside radius 80
+/// back onto the circle, truncating each coordinate toward zero.
+pub(crate) fn melee_clamp(x: i32, y: i32) -> (i32, i32) {
+    let xf = f64::from(x);
+    let yf = f64::from(y);
+    let r = xf.hypot(yf);
+    if r > f64::from(RIM) {
+        (
+            (xf * f64::from(RIM) / r).trunc() as i32,
+            (yf * f64::from(RIM) / r).trunc() as i32,
+        )
+    } else {
+        (x, y)
+    }
+}
+
+/// Extracts the most recent 200 ms rim-to-neutral release capture from `samples` on `axis`,
+/// anchoring the trigger timestamp relative to `now` (the timestamp of the latest sample).
 pub(crate) fn extract_snapback_capture(
     samples: &[Sample],
     axis: SnapbackAxis,
+    now: Instant,
 ) -> Option<SnapbackCapture> {
     if samples.is_empty() {
         return None;
@@ -1320,6 +1416,12 @@ pub(crate) fn extract_snapback_capture(
     }
 
     let (trigger_idx, trigger_t, dir) = last_trigger?;
+    let total_t = *times.last()?;
+    let age_ms = (total_t - trigger_t).max(0.0);
+    let trigger_at = now
+        .checked_sub(Duration::from_secs_f64(f64::from(age_ms) / 1000.0))
+        .unwrap_or(now);
+    let has_full_pre = trigger_t >= SNAPBACK_PRE_MS;
     let win_start = (trigger_t - SNAPBACK_PRE_MS).max(0.0);
     let win_end = win_start + SNAPBACK_WINDOW_MS;
 
@@ -1352,7 +1454,43 @@ pub(crate) fn extract_snapback_capture(
         cross_ms: trigger_t - win_start,
         raw_overshoot,
         out_overshoot,
+        trigger_at,
+        has_full_pre,
     })
+}
+
+/// Updates `state.last_capture` from `samples` without overwriting an intact capture with a
+/// pre-trigger-clipped trace as samples age out of the ring buffer.
+fn update_snapback_capture(state: &mut DiagViewState, samples: &[Sample], now: Instant) {
+    if state.freeze {
+        return;
+    }
+    let Some(cap) = extract_snapback_capture(samples, state.snapback_axis, now) else {
+        return;
+    };
+    if !cap.has_full_pre {
+        return;
+    }
+    let replace = match &state.last_capture {
+        None => true,
+        Some(prev) => {
+            if cap.trigger_at > prev.trigger_at + SAME_TRIGGER_TOLERANCE {
+                true
+            } else {
+                let diff = cap
+                    .trigger_at
+                    .checked_duration_since(prev.trigger_at)
+                    .or_else(|| prev.trigger_at.checked_duration_since(cap.trigger_at))
+                    .unwrap_or(Duration::MAX);
+                diff <= SAME_TRIGGER_TOLERANCE
+                    && (cap.span_ms() > prev.span_ms() + 0.01
+                        || cap.points.len() > prev.points.len())
+            }
+        }
+    };
+    if replace {
+        state.last_capture = Some(cap);
+    }
 }
 
 /// Target stick coordinates (in Melee units) for a calibration notch (`None` = centre).
@@ -1539,16 +1677,17 @@ fn show_stick_view(
         painter.circle_stroke(pos, 8.5, egui::Stroke::new(2.2, green));
     }
 
-    // Sample trail (fade from faint to bright).
+    // Sample trail (fade from faint to bright), plotted at Melee's clamped stick coordinates.
     let trail_len = 120usize;
     let start = samples.len().saturating_sub(trail_len);
     let slice = &samples[start..];
     let n = slice.len().max(1);
     for (idx, s) in slice.iter().enumerate() {
         let (ox, oy) = match state.stick {
-            DiagStick::Control => (s.a[0] as f32, s.a[1] as f32),
-            DiagStick::CStick => (s.c[0] as f32, s.c[1] as f32),
+            DiagStick::Control => (s.a[0], s.a[1]),
+            DiagStick::CStick => (s.c[0], s.c[1]),
         };
+        let (cx, cy) = melee_clamp(ox, oy);
         let frac = (idx + 1) as f32 / n as f32;
         let alpha = (frac * frac * 170.0) as u8;
         let dot_col = egui::Color32::from_rgba_unmultiplied(
@@ -1557,33 +1696,35 @@ fn show_stick_view(
             strong.b(),
             alpha.max(20),
         );
-        painter.circle_filled(at(ox, oy), 1.6, dot_col);
+        painter.circle_filled(at(cx as f32, cy as f32), 1.6, dot_col);
     }
 
-    // Current raw (faint) and output (bright) dots + monospace readout.
-    let (ox_i, oy_i) = if let Some(s) = samples.last() {
+    // Current raw (faint, clamped visually to canvas rim) and Melee-clamped output (bright) dots.
+    let (ox_i, oy_i, cx_i, cy_i) = if let Some(s) = samples.last() {
         let ((rx, ry), (ox, oy)) = match state.stick {
             DiagStick::Control => ((s.a_unfiltered[0], s.a_unfiltered[1]), (s.a[0], s.a[1])),
             DiagStick::CStick => ((s.c_unfiltered[0], s.c_unfiltered[1]), (s.c[0], s.c[1])),
         };
+        let (cx, cy) = melee_clamp(ox, oy);
+        let raw_pos = at(rx.clamp(-100.0, 100.0), ry.clamp(-100.0, 100.0));
         // Faint raw dot.
-        painter.circle_filled(at(rx, ry), 3.5, weak.gamma_multiply(0.65));
-        painter.circle_stroke(at(rx, ry), 3.5, egui::Stroke::new(1.0, weak));
-        // Bright output dot.
-        painter.circle_filled(at(ox as f32, oy as f32), 4.5, strong);
-        (ox, oy)
+        painter.circle_filled(raw_pos, 3.5, weak.gamma_multiply(0.65));
+        painter.circle_stroke(raw_pos, 3.5, egui::Stroke::new(1.0, weak));
+        // Bright Melee-clamped output dot.
+        painter.circle_filled(at(cx as f32, cy as f32), 4.5, strong);
+        (ox, oy, cx, cy)
     } else {
-        (0, 0)
+        (0, 0, 0, 0)
     };
 
     ui.add_space(6.0);
-    let mx = ox_i as f32 / RIM;
-    let my = oy_i as f32 / RIM;
+    let mx = cx_i as f32 / RIM;
+    let my = cy_i as f32 / RIM;
     let mag = (mx * mx + my * my).sqrt();
-    let deg = if ox_i == 0 && oy_i == 0 {
+    let deg = if cx_i == 0 && cy_i == 0 {
         0.0
     } else {
-        let d = (oy_i as f32).atan2(ox_i as f32).to_degrees();
+        let d = (cy_i as f32).atan2(cx_i as f32).to_degrees();
         if d < 0.0 { d + 360.0 } else { d }
     };
     ui.label(
@@ -1606,11 +1747,13 @@ fn show_stick_view(
 
 /// The Snapback diagnostic view: axis selector, Capture (200 ms) vs Live (1 s), Freeze toggle,
 /// 1-frame (16.67 ms) grid lines, ±23 / ±64 / ±80 lines, raw vs filtered trace, and peak overshoot.
+#[allow(clippy::too_many_arguments)]
 fn show_snapback_view(
     ui: &mut egui::Ui,
     port: usize,
     state: &mut DiagViewState,
     samples: &[Sample],
+    sample_time: Instant,
     has_adapter: bool,
     plugged: bool,
     phob_on: bool,
@@ -1649,11 +1792,7 @@ fn show_snapback_view(
         }
     });
 
-    if !state.freeze
-        && let Some(cap) = extract_snapback_capture(samples, state.snapback_axis)
-    {
-        state.last_capture = Some(cap);
-    }
+    update_snapback_capture(state, samples, sample_time);
 
     ui.add_space(4.0);
     let w = ui.available_width().max(200.0);
@@ -2113,12 +2252,14 @@ mod tests {
                 ..Default::default()
             });
         }
-        let cap = extract_snapback_capture(&samples, SnapbackAxis::StickX)
+        let now = Instant::now();
+        let cap = extract_snapback_capture(&samples, SnapbackAxis::StickX, now)
             .expect("release from +82 across +23 should trigger capture");
         assert_eq!(cap.release_dir, 1.0);
         assert!((cap.raw_overshoot - 35.0).abs() < 0.01);
         assert!((cap.out_overshoot - 12.0).abs() < 0.01);
         assert!(cap.cross_ms >= 15.0 && cap.cross_ms <= 24.0);
+        assert!(cap.has_full_pre);
 
         // No rim deflection -> no capture.
         let gentle: Vec<Sample> = (0..40)
@@ -2129,7 +2270,171 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        assert!(extract_snapback_capture(&gentle, SnapbackAxis::StickX).is_none());
+        assert!(extract_snapback_capture(&gentle, SnapbackAxis::StickX, now).is_none());
+    }
+
+    #[test]
+    fn melee_clamp_matches_hsd_pad_clamp_check3() {
+        let (x, y) = melee_clamp(100, 0);
+        assert_eq!((x, y), (80, 0));
+        assert_eq!(
+            format!("Melee ({:+.4}, {:+.4})", x as f32 / RIM, y as f32 / RIM),
+            "Melee (+1.0000, +0.0000)"
+        );
+
+        let (x, y) = melee_clamp(-73, -68);
+        assert_eq!((x, y), (-58, -54));
+        assert_eq!(
+            format!("Melee ({:+.4}, {:+.4})", x as f32 / RIM, y as f32 / RIM),
+            "Melee (-0.7250, -0.6750)"
+        );
+
+        // Vectors at or within radius 80 stay unchanged.
+        assert_eq!(melee_clamp(56, 56), (56, 56));
+        assert_eq!(melee_clamp(-23, 0), (-23, 0));
+        assert_eq!(melee_clamp(0, 0), (0, 0));
+    }
+
+    #[test]
+    fn snapback_capture_preserves_aging_trace_against_clipped_overwrite() {
+        let make_sample = |raw: f32, out: i32| Sample {
+            step_ms: 1.0,
+            a: [out, 0],
+            a_unfiltered: [raw, 0.0],
+            ..Default::default()
+        };
+        // Simulate a 1000-sample (1000 ms @ 1000 Hz) ring buffer timeline.
+        let mut ring = std::collections::VecDeque::with_capacity(1000);
+        let push = |ring: &mut std::collections::VecDeque<Sample>, s: Sample| {
+            if ring.len() == 1000 {
+                ring.pop_front();
+            }
+            ring.push_back(s);
+        };
+        let t0 = Instant::now();
+        let mut elapsed_ms = 0u64;
+        // 40 ms held at rim (+80).
+        for _ in 0..40 {
+            push(&mut ring, make_sample(80.0, 80));
+            elapsed_ms += 1;
+        }
+        // Release crosses neutral on sample 41, overshoots to -32, settles over 60 ms.
+        push(&mut ring, make_sample(15.0, 10));
+        elapsed_ms += 1;
+        push(&mut ring, make_sample(-32.0, -10));
+        elapsed_ms += 1;
+        for _ in 0..58 {
+            push(&mut ring, make_sample(0.0, 0));
+            elapsed_ms += 1;
+        }
+
+        let mut state = DiagViewState::default();
+        // Partial post-trigger window (60 ms after trigger).
+        let buf: Vec<Sample> = ring.iter().copied().collect();
+        update_snapback_capture(&mut state, &buf, t0 + Duration::from_millis(elapsed_ms));
+        let partial = state.last_capture.clone().expect("initial capture");
+        assert!(partial.has_full_pre);
+        assert!((partial.cross_ms - SNAPBACK_PRE_MS).abs() < 1.5);
+        assert!((partial.raw_overshoot - 32.0).abs() < 0.01);
+
+        // Fill the rest of the 180 ms post-trigger window: same trigger updates cleanly.
+        for _ in 0..140 {
+            push(&mut ring, make_sample(0.0, 0));
+            elapsed_ms += 1;
+        }
+        let buf: Vec<Sample> = ring.iter().copied().collect();
+        update_snapback_capture(&mut state, &buf, t0 + Duration::from_millis(elapsed_ms));
+        let full = state.last_capture.clone().expect("full capture");
+        assert!(full.points.len() > partial.points.len());
+        assert!((full.span_ms() - SNAPBACK_WINDOW_MS).abs() < 2.0);
+        assert!((full.cross_ms - SNAPBACK_PRE_MS).abs() < 1.5);
+
+        // Age the ring buffer past ~985 ms so the trigger has only ~10 ms of pre-trigger left.
+        for _ in 0..790 {
+            push(&mut ring, make_sample(0.0, 0));
+            elapsed_ms += 1;
+        }
+        let buf: Vec<Sample> = ring.iter().copied().collect();
+        let clipped = extract_snapback_capture(
+            &buf,
+            SnapbackAxis::StickX,
+            t0 + Duration::from_millis(elapsed_ms),
+        )
+        .expect("aging trigger still inside ring");
+        assert!(!clipped.has_full_pre, "trigger should now be pre-clipped");
+        assert!(clipped.cross_ms < SNAPBACK_PRE_MS);
+
+        // Updating state must preserve the complete capture instead of overwriting it.
+        update_snapback_capture(&mut state, &buf, t0 + Duration::from_millis(elapsed_ms));
+        assert_eq!(state.last_capture.as_ref(), Some(&full));
+
+        // A genuinely new release with full pre-trigger context replaces the old capture.
+        for _ in 0..30 {
+            push(&mut ring, make_sample(-80.0, -80));
+            elapsed_ms += 1;
+        }
+        push(&mut ring, make_sample(-10.0, -5));
+        elapsed_ms += 1;
+        push(&mut ring, make_sample(45.0, 15));
+        elapsed_ms += 1;
+        let buf: Vec<Sample> = ring.iter().copied().collect();
+        update_snapback_capture(&mut state, &buf, t0 + Duration::from_millis(elapsed_ms));
+        let newer = state.last_capture.as_ref().expect("newer capture");
+        assert_eq!(newer.release_dir, -1.0);
+        assert!((newer.raw_overshoot - 45.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn windows_reserved_device_names_are_rejected() {
+        let f = folder("win-reserved");
+        let mut p = PhobPanel::load(f.clone());
+        let first = p.create("Main".into()).unwrap();
+        for bad in [
+            "CON", "con", "Prn", "AUX", "nul", "NUL", "COM1", "com9", "LPT1", "lpt9", "  CON  ",
+        ] {
+            assert_eq!(
+                p.validate_profile_name(bad, None),
+                Err(Text::PhobNameReserved),
+                "{bad}"
+            );
+            assert_eq!(p.create(bad.into()), Err(Text::PhobNameReserved), "{bad}");
+            assert_eq!(
+                p.rename_profile(&first, bad),
+                Err(Text::PhobNameReserved),
+                "{bad}"
+            );
+        }
+        // Non-reserved neighbors remain valid.
+        assert!(p.validate_profile_name("COM0", None).is_ok());
+        assert!(p.validate_profile_name("COM10", None).is_ok());
+        assert!(p.validate_profile_name("CONSOLE", None).is_ok());
+        let _ = std::fs::remove_dir_all(&f);
+    }
+
+    #[test]
+    fn write_failure_surfaces_error_without_ghost_profile() {
+        // Place a regular file at the folder path so writes into it fail on every OS.
+        let blocker = folder("write-fail-file");
+        let _ = std::fs::remove_file(&blocker);
+        std::fs::write(&blocker, b"not a directory").unwrap();
+
+        let mut p = PhobPanel::load(blocker.clone());
+        assert_eq!(p.create("Ghost".into()), Err(Text::PhobSaveFailed));
+        assert!(
+            !p.profiles.contains_key("Ghost"),
+            "failed create must not insert an unsavable ghost profile"
+        );
+
+        // Seed an in-memory profile and attempt a rename against the unwritable folder.
+        p.profiles.insert("Existing".into(), Profile::default());
+        assert_eq!(
+            p.rename_profile("Existing", "Renamed"),
+            Err(Text::PhobSaveFailed)
+        );
+        assert!(p.profiles.contains_key("Existing"));
+        assert!(!p.profiles.contains_key("Renamed"));
+
+        let _ = std::fs::remove_file(&blocker);
     }
 
     #[test]
@@ -2155,11 +2460,12 @@ mod tests {
             melee_zones: true,
             ..Default::default()
         };
+        let now = Instant::now();
         for empty in [false, true] {
             let s: &[Sample] = if empty { &[] } else { &samples };
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 show_stick_view(ui, &mut state, s, Some(Some(2)), true, true, true);
-                show_snapback_view(ui, 0, &mut state, s, true, true, true);
+                show_snapback_view(ui, 0, &mut state, s, now, true, true, true);
                 show_triggers_view(ui, s, true, true, true);
             });
         }

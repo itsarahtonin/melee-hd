@@ -2746,6 +2746,14 @@ impl App {
                     f.panel.settings.keep();
                 }
             }
+            Action::ChooseReplaysFolder => {
+                if let Some(f) = &mut self.front
+                    && let Some(dir) = dialogs::replays_folder(&f.panel.settings.replays)
+                {
+                    f.panel.settings.replays = dir.display().to_string();
+                    f.panel.settings.keep();
+                }
+            }
             Action::ChoosePresetFolder => {
                 if let Some(f) = &mut self.front
                     && let Some(dir) = dialogs::preset_folder(&f.panel.settings.preset_folder)

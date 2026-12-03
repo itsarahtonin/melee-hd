@@ -15,7 +15,7 @@ use crate::present::{Gpu, Shown};
 use crate::progress::View;
 
 /// How much larger than egui's own sizes the panel is drawn.
-const ZOOM: f32 = 1.5;
+pub(crate) const ZOOM: f32 = 1.5;
 
 /// egui on the player's GPU: a context and a renderer for one target format.
 pub struct Painter {
@@ -137,6 +137,13 @@ const COLUMN_DIM: egui::Color32 = egui::Color32::from_black_alpha(215);
 /// The focus ring's color: Melee's menus' yellow.
 pub const FOCUS_RING: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xD0, 0x40);
 
+/// A fresh egui context with [`ZOOM`] settled immediately from frame 0.
+pub(crate) fn context() -> egui::Context {
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.zoom_factor = ZOOM);
+    ctx
+}
+
 impl Painter {
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Painter {
         Self::with_fonts(gpu, format, true)
@@ -148,8 +155,7 @@ impl Painter {
     }
 
     fn with_fonts(gpu: &Gpu, format: wgpu::TextureFormat, system_fonts: bool) -> Painter {
-        let ctx = egui::Context::default();
-        ctx.set_zoom_factor(ZOOM);
+        let ctx = context();
         let mut fonts = 0;
         if system_fonts {
             // Load a Japanese font asynchronously for player names and folders in replays without

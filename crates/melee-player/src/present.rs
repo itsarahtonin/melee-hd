@@ -2466,10 +2466,8 @@ mod tests {
     /// scales to `1.0`, and return physical-pixel bounds for `viewer::bar`.
     #[test]
     fn overlays_scale_cleanly_for_hidpi() {
-        let ctx = egui::Context::default();
-        ctx.set_zoom_factor(1.5);
-        // `set_zoom_factor` takes effect on the pass following the call in egui.
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        let ctx = crate::ui::context();
+        assert_eq!(ctx.zoom_factor(), crate::ui::ZOOM);
         let (w, h) = (1920u32, 1080u32);
 
         let (in1, ppp1) = overlay_input(&ctx, w, h, 1.0);
@@ -2509,6 +2507,7 @@ mod tests {
             let out = target(&gpu, w, h);
             let view = out.create_view(&Default::default());
             let mut painter = crate::ui::Painter::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+            assert_eq!(painter.ctx.zoom_factor(), crate::ui::ZOOM);
             painter.clear = false;
             let bar_text = crate::viewer::BarText {
                 status: "Paused".into(),
