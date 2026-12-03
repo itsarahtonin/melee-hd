@@ -200,6 +200,7 @@ pub struct Given {
     pub fullscreen: bool,
     pub present: bool,
     pub added_delay: bool,
+    pub sim_delay: bool,
     pub high_refresh: bool,
     pub tick_timing: bool,
     pub jit_margin: bool,
@@ -272,6 +273,11 @@ pub struct Settings {
     pub present: Present,
     /// Ticks each controller read is held back.
     pub added_delay: u32,
+    /// Fractional sub-frame simulation delay (0.00 to 0.95 frames, step 0.05) for fine CRT
+    /// latency tuning.
+    pub sim_delay: f32,
+    /// User-editable estimated monitor panel processing lag (ms) used by the CRT latency guide.
+    pub panel_lag_ms: f32,
     pub tick_timing: Timing,
     /// The just-in-time tick's margin, in milliseconds.
     pub jit_margin: f32,
@@ -605,6 +611,8 @@ impl Default for Settings {
             high_refresh: Mode::Extrapolate,
             present: Present::Mailbox,
             added_delay: 0,
+            sim_delay: 0.0,
+            panel_lag_ms: crate::crt_feel::DEFAULT_PANEL_LAG_MS,
             tick_timing: Timing::Auto,
             jit_margin: (crate::jit::DEFAULT_MARGIN.as_secs_f64() * 1000.0) as f32,
             record: true,
@@ -696,10 +704,13 @@ impl Settings {
             on(self.update_check),
             self.language.key()
         ) + &*format!(
-            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\n",
+            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\nsim-delay = {:.2}\npanel-lag-ms = {:.1}\n",
             on(self.no_screen_shake),
             on(self.pal_stock_icons),
             on(self.hide_cursor),
+            crate::crt_feel::snap_sim_delay(self.sim_delay),
+            self.panel_lag_ms
+                .clamp(0.0, crate::crt_feel::MAX_PANEL_LAG_MS),
         ) + &*self.low_spec_lines()
             + &*self.controllers.save()
     }
@@ -927,6 +938,22 @@ impl Settings {
                 "added-delay" if !given.added_delay => {
                     if let Some(n) = v.parse().ok().filter(|n| *n <= 15) {
                         self.added_delay = n;
+                    }
+                }
+                "sim-delay" if !given.sim_delay => {
+                    if let Ok(f) = v.parse::<f32>()
+                        && f.is_finite()
+                        && (0.0..=crate::crt_feel::MAX_SIM_DELAY).contains(&f)
+                    {
+                        self.sim_delay = crate::crt_feel::snap_sim_delay(f);
+                    }
+                }
+                "panel-lag-ms" => {
+                    if let Ok(ms) = v.parse::<f32>()
+                        && ms.is_finite()
+                        && (0.0..=crate::crt_feel::MAX_PANEL_LAG_MS).contains(&ms)
+                    {
+                        self.panel_lag_ms = (ms * 2.0).round() / 2.0;
                     }
                 }
                 "tick-timing" if !given.tick_timing => {
@@ -1313,6 +1340,8 @@ pub struct Panel {
     /// The presets in the Screen filter's folder, by the folder they were listed from (listed
     /// again when the folder changes, or [`Panel::look_at_presets`] asks).
     pub presets: Option<(String, Vec<String>)>,
+    /// Live display & latency telemetry for the CRT latency guide chart.
+    pub latency_telemetry: crate::crt_feel::Telemetry,
     /// Measured `(scroll_rect, footer_rect)` from the last [`Panel::show`] call, for layout tests.
     #[cfg(test)]
     last_layout: Option<(egui::Rect, egui::Rect)>,
@@ -1345,6 +1374,7 @@ impl Panel {
             phob: Default::default(),
             update: Default::default(),
             presets: None,
+            latency_telemetry: crate::crt_feel::Telemetry::default(),
             #[cfg(test)]
             last_layout: None,
         };
@@ -2199,6 +2229,17 @@ impl Panel {
                 with_help(ui, r, Text::AddedDelayHelp.get());
                 ui.end_row();
 
+                label_help(ui, Text::SimDelay.get(), Text::SimDelayHelp.get());
+                let r = ui.add(
+                    egui::Slider::new(&mut s.sim_delay, 0.0..=crate::crt_feel::MAX_SIM_DELAY)
+                        .step_by(0.05)
+                        .fixed_decimals(2)
+                        .suffix(Text::AddedDelayFrames.get()),
+                );
+                s.sim_delay = crate::crt_feel::snap_sim_delay(s.sim_delay);
+                with_help(ui, r, Text::SimDelayHelp.get());
+                ui.end_row();
+
                 label_help(ui, Text::TickTiming.get(), Text::TickTimingHelp.get());
                 let timing = &mut s.tick_timing;
                 let r = egui::ComboBox::from_id_salt("tick-timing")
@@ -2223,6 +2264,8 @@ impl Panel {
                 with_help(ui, r, Text::TimingMarginHelp.get());
                 ui.end_row();
             });
+
+        crate::crt_feel::show(ui, s, &self.latency_telemetry);
 
         section(ui, Text::SectionDiagnosticsDeveloper.get());
         let vanilla = s.ruleset == Ruleset::Vanilla;
@@ -2472,6 +2515,8 @@ mod tests {
             high_refresh: Mode::Off,
             present: Present::Immediate,
             added_delay: 2,
+            sim_delay: 0.35,
+            panel_lag_ms: 4.5,
             tick_timing: Timing::Vrr,
             jit_margin: 2.5,
             record: false,
@@ -2535,6 +2580,8 @@ mod tests {
             high_refresh: rng.pick(&[Mode::Off, Mode::Interpolate, Mode::Extrapolate]),
             present: rng.pick(&Present::CHOICES.map(|(p, _)| p)),
             added_delay: rng.below(16) as u32,
+            sim_delay: rng.below(20) as f32 / 20.0,
+            panel_lag_ms: rng.below(51) as f32 * 0.5,
             tick_timing: rng.pick(&Timing::CHOICES.map(|(t, _)| t)),
             jit_margin: rng.below(33) as f32 / 4.0,
             record: rng.yes(),

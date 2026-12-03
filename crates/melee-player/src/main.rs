@@ -82,6 +82,7 @@ mod console;
 mod controllers;
 #[cfg(test)]
 mod cosmetic_tests;
+mod crt_feel;
 mod cursor;
 mod dialogs;
 mod display;
@@ -512,6 +513,11 @@ struct App {
     latency: Option<latency::Log>,
     /// The input latency added back on purpose.
     delay: melee_input::Delay,
+    /// Fractional sub-frame simulation delay (`Settings::sim_delay`, 0.00..=0.95 frames).
+    sim_delay_frames: f32,
+    sim_delay: Duration,
+    /// Pre-sampled controller read taken `sim_delay` before `plan.start`, keyed by `self.ticks`.
+    pending_sample: Option<(u64, [melee_sim::input::pad::PadStatus; 4])>,
     /// The last second's latency, and the overlay showing it (F3), while it's on.
     live: latency::Live,
     overlay: Option<ui::Painter>,
@@ -902,6 +908,17 @@ impl App {
                 return now + load::POLL;
             }
             let plan = self.plan_tick(now);
+            if !self.sim_delay.is_zero() && !self.ended() {
+                let poll_at = plan.start.checked_sub(self.sim_delay).unwrap_or(plan.start);
+                let have = self.pending_sample.is_some_and(|(t, _)| t == self.ticks);
+                if !have {
+                    if now < poll_at {
+                        return poll_at;
+                    }
+                    let pads = self.inputs.read();
+                    self.pending_sample = Some((self.ticks, pads));
+                }
+            }
             if self.ended() || now < plan.start {
                 return plan.start;
             }
@@ -941,7 +958,12 @@ impl App {
         let held = self.hold.take();
         self.show_held(held);
         let start = Instant::now();
-        let mut pads = self.delay.apply(self.inputs.read());
+        let raw_pads = self
+            .pending_sample
+            .take()
+            .filter(|(t, _)| *t == self.ticks)
+            .map_or_else(|| self.inputs.read(), |(_, p)| p);
+        let mut pads = self.delay.apply(raw_pads);
         if let Some(h) = &self.args.holds {
             pads = h.at(self.ticks);
         }
@@ -989,6 +1011,12 @@ impl App {
         let mut inputs = self.inputs.lend();
         let added = self.delay.frames();
         let mut delay = std::mem::replace(&mut self.delay, melee_input::Delay::new(added));
+        let sim_delay = self.sim_delay;
+        let presampled = self
+            .pending_sample
+            .take()
+            .filter(|(t, _)| *t == self.ticks)
+            .map(|(_, p)| p);
         let holds = self.args.holds.as_ref().map(|h| h.at(self.ticks));
         let mut back = std::mem::take(&mut self.paced.back);
         let mut snap = std::mem::take(&mut self.snap);
@@ -996,9 +1024,25 @@ impl App {
         let ticker = self.ticker.take().unwrap_or_default();
         let (ran, drawn) = ticker.beside(
             || {
-                timing::sleep_until(plan.start);
+                let raw_pads = match presampled {
+                    Some(p) => {
+                        timing::sleep_until(plan.start);
+                        p
+                    }
+                    None if !sim_delay.is_zero() => {
+                        let poll_at = plan.start.checked_sub(sim_delay).unwrap_or(plan.start);
+                        timing::sleep_until(poll_at);
+                        let p = inputs.read();
+                        timing::sleep_until(plan.start);
+                        p
+                    }
+                    None => {
+                        timing::sleep_until(plan.start);
+                        inputs.read()
+                    }
+                };
                 let start = Instant::now();
-                let mut pads = delay.apply(inputs.read());
+                let mut pads = delay.apply(raw_pads);
                 if let Some(h) = holds {
                     pads = h;
                 }
@@ -1879,6 +1923,7 @@ impl App {
             self.live.text(
                 &format!("{:?}", shown.present_mode()),
                 self.delay.frames(),
+                self.sim_delay_frames,
                 &display_text(self.grid, self.monitor_hz, &self.vrr),
             )
         });
@@ -2248,6 +2293,7 @@ impl App {
         self.viewer_pads.reset(&pads);
         self.start_script();
         self.ticks = 0;
+        self.pending_sample = None;
         self.stats = Stats::default();
         self.start_clock();
         let mode = if self.front.is_some() {
@@ -2288,6 +2334,7 @@ impl App {
         f.panel.recordings.refresh();
         // Every key goes up: none stays held into the game when it resumes.
         self.inputs.keyboard = Default::default();
+        self.pending_sample = None;
         // End any active replay rewind: its release event won't reach the viewer once paneled.
         self.cancel_rewind();
         // What the controllers hold as it opens (the Z that opened it) does nothing in it.
@@ -2375,6 +2422,9 @@ impl App {
         self.displayed = None;
         self.apply_display(display::Display::of(s, present::opengl()), true);
         self.delay = melee_input::Delay::new(s.added_delay);
+        self.sim_delay_frames = crt_feel::snap_sim_delay(s.sim_delay);
+        self.sim_delay = Duration::from_secs_f64(f64::from(self.sim_delay_frames) / TICK_RATE);
+        self.pending_sample = None;
         self.timing = s.tick_timing;
         self.margin = Duration::from_secs_f64(f64::from(s.jit_margin) / 1000.0);
         self.mode = s.high_refresh;
@@ -2627,6 +2677,28 @@ impl App {
         f.panel.running_card = melee.and_then(Session::has_card).unwrap_or(
             f.panel.settings.ruleset == Ruleset::Vanilla || f.panel.settings.slippi_save,
         );
+        // Live display & latency telemetry for the CRT latency guide chart.
+        let (measured_input_ms, measured_shown_ms, shown_measured, live_adapter_hz) =
+            self.live.snapshot();
+        let refresh_hz = self
+            .grid
+            .filter(|g| !g.period.is_zero())
+            .map(|g| 1.0 / g.period.as_secs_f64())
+            .or_else(|| self.monitor_hz.map(f64::from));
+        let adapter_hz = self
+            .inputs
+            .adapter
+            .as_deref()
+            .and_then(|a| a.rate())
+            .or(live_adapter_hz);
+        f.panel.latency_telemetry = crt_feel::Telemetry {
+            refresh_hz,
+            vrr: self.vrr.answer(),
+            adapter_hz,
+            measured_input_ms,
+            measured_shown_ms,
+            shown_measured,
+        };
         // The Controllers tab: the devices there are now, and what the one being rebound holds.
         if f.panel.tab == front::Tab::Controllers {
             let c = &mut f.panel.controllers;
@@ -3789,6 +3861,7 @@ impl ApplicationHandler for App {
                     // inputs, and any active replay-viewer rewind so none sticks.
                     self.alt = false;
                     self.inputs.keyboard = Default::default();
+                    self.pending_sample = None;
                     self.cancel_rewind();
                 }
                 self.sync_cursor(Instant::now());
@@ -4623,6 +4696,11 @@ fn run(
         started: std::time::SystemTime::now(),
         latency: None,
         delay: melee_input::Delay::new(args.added_delay),
+        sim_delay_frames: crt_feel::snap_sim_delay(args.sim_delay),
+        sim_delay: Duration::from_secs_f64(
+            f64::from(crt_feel::snap_sim_delay(args.sim_delay)) / TICK_RATE,
+        ),
+        pending_sample: None,
         live: latency::Live::default(),
         overlay: None,
         probe: args.probe_flash.then(probe::Flash::new),

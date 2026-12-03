@@ -36,6 +36,8 @@ pub(crate) struct Args {
     pub(crate) present: present::Present,
     /// Ticks each controller read is held back before the simulation sees it (0: none).
     pub(crate) added_delay: u32,
+    /// Fractional sub-frame simulation delay (0.0 to 0.95 frames) for fine CRT latency matching.
+    pub(crate) sim_delay: f32,
     /// Takes the audio device in exclusive mode (Windows).
     pub(crate) audio_exclusive: bool,
     /// Mixes the sound but opens no audio device: nothing is heard.
@@ -220,6 +222,7 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         latency_log: None,
         present: present::Present::Mailbox,
         added_delay: 0,
+        sim_delay: 0.0,
         audio_exclusive: false,
         mute: false,
         latency_overlay: false,
@@ -363,6 +366,14 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
             "--added-delay" => {
                 a.added_delay = value()?.parse().map_err(|_| "--added-delay FRAMES")?;
                 a.given.added_delay = true;
+            }
+            "--sim-delay" => {
+                let f: f32 = value()?.parse().map_err(|_| "--sim-delay 0.0..0.95")?;
+                if !f.is_finite() || !(0.0..=crate::crt_feel::MAX_SIM_DELAY).contains(&f) {
+                    return Err("--sim-delay 0.0..0.95".into());
+                }
+                a.sim_delay = crate::crt_feel::snap_sim_delay(f);
+                a.given.sim_delay = true;
             }
             "--audio-exclusive" => {
                 a.audio_exclusive = true;
@@ -688,6 +699,9 @@ pub(crate) fn settings_of(args: &Args) -> front::Settings {
     if g.added_delay {
         s.added_delay = args.added_delay;
     }
+    if g.sim_delay {
+        s.sim_delay = args.sim_delay;
+    }
     if g.high_refresh {
         s.high_refresh = args.high_refresh;
     }
@@ -736,6 +750,7 @@ pub(crate) fn with_settings(mut a: Args, s: &front::Settings) -> Args {
     a.fast = s.fast_renderer;
     a.present = s.present;
     a.added_delay = s.added_delay;
+    a.sim_delay = s.sim_delay;
     a.high_refresh = s.high_refresh;
     a.tick_timing = s.tick_timing;
     a.jit_margin = Duration::from_secs_f64(f64::from(s.jit_margin) / 1000.0);

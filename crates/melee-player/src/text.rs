@@ -227,6 +227,27 @@ texts! {
     /// Added delay's unit, after its number.
     AddedDelayFrames = " frames";
     AddedDelayHelp = "Holds the controllers back on purpose, for a CRT's feel.";
+    SimDelay = "Simulation delay";
+    SimDelayHelp = "Adds a sub-frame offset (0.00 to 0.95 frames) between controller poll and simulation for fine CRT latency matching without disrupting frame pacing.";
+    CrtGuideHeading = "CRT latency guide";
+    CrtDetectedLine = "Detected: {display} \u{00b7} {poll} \u{00b7} {pipeline} pipeline";
+    CrtBarReference = "GameCube + CRT";
+    CrtBarYours = "Your setup";
+    CrtLegendPoll = "Poll";
+    CrtLegendInputDelay = "Input delay";
+    CrtLegendSimDelay = "Sim delay";
+    CrtLegendPipeline = "Sim + GPU";
+    CrtLegendScanout = "Scanout";
+    CrtLegendPanel = "Est. panel lag";
+    CrtMatches = "Your setup: {ms} ms ({frames}f) \u{2014} matches GameCube + CRT";
+    CrtFaster = "Your setup: {ms} ms ({frames}f) \u{2014} {delta} ms faster than CRT";
+    CrtSlower = "Your setup: {ms} ms ({frames}f) \u{2014} {delta} ms slower than CRT";
+    CrtPanelLag = "Est. monitor lag";
+    CrtPanelLagHelp = "Your display's internal processing and pixel response time (not reported by the OS; typically 1\u{2013}3 ms on gaming OLED/IPS, 6\u{2013}15 ms on office displays/TVs).";
+    CrtMatchButton = "Match CRT";
+    CrtMatchHelp = "Sets Added delay and Simulation delay to match a GameCube + NTSC CRT (~25.0 ms poll-to-mid-screen).";
+    CrtLowestButton = "Lowest latency";
+    CrtLowestHelp = "Resets Added delay and Simulation delay to 0 for minimum latency.";
     TickTiming = "Tick timing";
     TickTimingHelp = "Schedules each game tick just before display scanout to minimize input latency.";
     /// The tick timings (`crate::jit::Timing::CHOICES`).

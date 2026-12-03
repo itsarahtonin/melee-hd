@@ -418,12 +418,12 @@ impl Live {
         self.recent.push_back(t);
     }
 
-    /// The overlay's lines: the last second's means, and `display`, what's known of it.
-    pub fn text(&self, present_mode: &str, added_delay: u32, display: &str) -> String {
+    /// Rolling last-second summary for the CRT-feel calculator:
+    /// `(mean_input_ms, mean_shown_ms, shown_measured, adapter_hz)`.
+    pub fn snapshot(&self) -> (Option<f64>, Option<f64>, bool, Option<f64>) {
         let mean = |v: Vec<Duration>| -> Option<f64> {
             (!v.is_empty()).then(|| ms(v.iter().sum::<Duration>()) / v.len() as f64)
         };
-        let show = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.1} ms"));
         let r = &self.recent;
         let input = mean(r.iter().filter_map(|t| t.ages.adapter).collect()).or_else(|| {
             mean(
@@ -432,29 +432,47 @@ impl Live {
                     .collect(),
             )
         });
-        let presented = mean(r.iter().filter_map(|t| Some(t.frame?.presented)).collect());
         let shown = mean(r.iter().filter_map(|t| t.frame?.shown).collect());
-        // Measured when most of the last second's frames were.
         let (measured, all) = r
             .iter()
             .filter_map(|t| t.frame.filter(|f| f.shown.is_some()))
             .fold((0, 0), |(m, n), f| (m + usize::from(f.measured), n + 1));
-        let how = if all > 0 && measured * 2 > all {
+        let shown_measured = all > 0 && measured * 2 > all;
+        let adapter_hz = match (r.front(), r.back()) {
+            (Some(a), Some(b)) => match (a.at, b.at, a.adapter_reports, b.adapter_reports) {
+                (Some(t0), Some(t1), Some(n0), Some(n1)) if t1 > t0 => {
+                    Some((n1 - n0) as f64 / (t1 - t0).as_secs_f64())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        (input, shown, shown_measured, adapter_hz)
+    }
+
+    /// The overlay's lines: the last second's means, and `display`, what's known of it.
+    pub fn text(
+        &self,
+        present_mode: &str,
+        added_delay: u32,
+        sim_delay: f32,
+        display: &str,
+    ) -> String {
+        let mean = |v: Vec<Duration>| -> Option<f64> {
+            (!v.is_empty()).then(|| ms(v.iter().sum::<Duration>()) / v.len() as f64)
+        };
+        let show = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.1} ms"));
+        let r = &self.recent;
+        let (input, shown, shown_measured, adapter_hz) = self.snapshot();
+        let presented = mean(r.iter().filter_map(|t| Some(t.frame?.presented)).collect());
+        let how = if shown_measured {
             "measured"
         } else {
             "estimated"
         };
         let audio = mean(r.iter().filter_map(|t| Some(t.audio?.total())).collect());
         let underruns = r.back().and_then(|t| t.audio).map_or(0, |a| a.underruns);
-        let rate = match (r.front(), r.back()) {
-            (Some(a), Some(b)) => match (a.at, b.at, a.adapter_reports, b.adapter_reports) {
-                (Some(t0), Some(t1), Some(n0), Some(n1)) if t1 > t0 => {
-                    format!(", {:.0} Hz", (n1 - n0) as f64 / (t1 - t0).as_secs_f64())
-                }
-                _ => String::new(),
-            },
-            _ => String::new(),
-        };
+        let rate = adapter_hz.map_or(String::new(), |hz| format!(", {hz:.0} Hz"));
         // Events a second over the span from the first to the last.
         let per_second =
             |first: Option<Instant>, last: Option<Instant>, n: usize| match (first, last) {
@@ -471,8 +489,13 @@ impl Live {
         );
         let f = &self.frames;
         let frame_rate = per_second(f.front().copied(), f.back().copied(), f.len());
+        let delay_str = if sim_delay > 0.0 {
+            format!("added delay {added_delay} (+{sim_delay:.2}f sim)")
+        } else {
+            format!("added delay {added_delay}")
+        };
         format!(
-            "{tick_rate} ticks/s, {frame_rate} frames/s\n{}\ninput age {}{rate}\ntick to present {}, to screen ({how}) {}\naudio queue {}, underruns {underruns}\n{present_mode}, added delay {added_delay}\n{display}",
+            "{tick_rate} ticks/s, {frame_rate} frames/s\n{}\ninput age {}{rate}\ntick to present {}, to screen ({how}) {}\naudio queue {}, underruns {underruns}\n{present_mode}, {delay_str}\n{display}",
             self.frame_costs(),
             show(input),
             show(presented),
@@ -599,7 +622,12 @@ mod tests {
         for i in 0..200u64 {
             live.frame(t0 + Duration::from_micros(11_111 * i));
         }
-        let text = live.text("Mailbox", 0, "display 144 Hz, fixed refresh (measured)");
+        let text = live.text(
+            "Mailbox",
+            0,
+            0.0,
+            "display 144 Hz, fixed refresh (measured)",
+        );
         assert!(
             text.starts_with("60 ticks/s, 90 frames/s\nGPU -\n"),
             "{text}"
@@ -618,7 +646,12 @@ mod tests {
             };
             live.cpu(t0 + us(10_000 * i), c);
         }
-        let text = live.text("Mailbox", 0, "display 144 Hz, fixed refresh (measured)");
+        let text = live.text(
+            "Mailbox",
+            0,
+            0.0,
+            "display 144 Hz, fixed refresh (measured)",
+        );
         assert!(
             text.contains("\nGPU 7.25 ms/frame: scene 6.50, XFB copy 0.50, present 0.25\nCPU ms/frame: build 2.00, swap chain 0.10, present 0.30\n"),
             "{text}"
@@ -640,8 +673,12 @@ mod tests {
             all.tick(t);
         }
         assert!(
-            all.text("Mailbox", 0, "")
+            all.text("Mailbox", 1, 0.3, "")
                 .contains("to screen (measured) 7.0 ms")
+        );
+        assert!(
+            all.text("Mailbox", 1, 0.3, "")
+                .contains("added delay 1 (+0.30f sim)")
         );
         let summary = log.summary();
         assert!(summary.contains("120 ticks, 60 frames"), "{summary}");
