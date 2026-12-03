@@ -40,7 +40,7 @@ pub struct Archives {
 /// Whether archives holding the same data share one block of it ([`share_data`]).
 static SHARE_DATA: AtomicBool = AtomicBool::new(false);
 /// Shared data blocks bucketed by `(len, fingerprint)` as long as an archive holds them.
-type SharedMap = HashMap<(usize, u64), Vec<Weak<[u8]>>>;
+type SharedMap = HashMap<(usize, u64), Vec<Weak<Vec<u8>>>>;
 
 fn shared_blocks() -> &'static Mutex<SharedMap> {
     static SHARED: OnceLock<Mutex<SharedMap>> = OnceLock::new();
@@ -77,9 +77,9 @@ pub fn share_data() {
 }
 
 /// `b` as an archive's data block.
-fn data_block(b: &[u8]) -> Arc<[u8]> {
+fn data_block(b: &[u8]) -> Arc<Vec<u8>> {
     if !SHARE_DATA.load(Ordering::Relaxed) {
-        return b.into();
+        return Arc::new(b.to_vec());
     }
     let key = (b.len(), fingerprint(b));
     let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
@@ -92,10 +92,41 @@ fn data_block(b: &[u8]) -> Arc<[u8]> {
     }
     let bucket = shared.entry(key).or_default();
     bucket.retain(|w| w.strong_count() > 0);
-    if let Some(found) = bucket.iter().filter_map(Weak::upgrade).find(|a| **a == *b) {
+    if let Some(found) = bucket
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|a| a.as_slice() == b)
+    {
         return found;
     }
-    let a: Arc<[u8]> = b.into();
+    let a = Arc::new(b.to_vec());
+    bucket.push(Arc::downgrade(&a));
+    a
+}
+
+/// Owned `b` as an archive's data block without copying its buffer.
+fn data_block_owned(b: Vec<u8>) -> Arc<Vec<u8>> {
+    if !SHARE_DATA.load(Ordering::Relaxed) {
+        return Arc::new(b);
+    }
+    let key = (b.len(), fingerprint(&b));
+    let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
+    if shared.len() > 256 {
+        shared.retain(|_, list| {
+            list.retain(|w| w.strong_count() > 0);
+            !list.is_empty()
+        });
+    }
+    let bucket = shared.entry(key).or_default();
+    bucket.retain(|w| w.strong_count() > 0);
+    if let Some(found) = bucket
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|a| a.as_slice() == b.as_slice())
+    {
+        return found;
+    }
+    let a = Arc::new(b);
     bucket.push(Arc::downgrade(&a));
     a
 }
@@ -123,8 +154,8 @@ impl Archives {
     }
 
     /// Like [`Archives::find_raw`], short-circuiting byte comparisons when two archives already
-    /// share the same `Arc<[u8]>` allocation (`share_data` / prior `share`).
-    fn find_raw_arc(&self, file: &Arc<[u8]>) -> Option<ArchiveId> {
+    /// share the same `Arc<Vec<u8>>` allocation (`share_data` / prior `share`).
+    fn find_raw_arc(&self, file: &Arc<Vec<u8>>) -> Option<ArchiveId> {
         self.list
             .iter()
             .position(|a| {
@@ -144,7 +175,7 @@ impl Archives {
                 a.data.len() == file.len()
                     && a.relocs.is_empty()
                     && a.header == [0; HEADER]
-                    && *a.data == *file
+                    && a.data.as_slice() == file
             })
             .map(|i| ArchiveId(i as u16))
     }
@@ -191,7 +222,7 @@ pub struct Archive {
     /// The file's header (`HSD_ArchiveHeader`), as on disc.
     header: [u8; HEADER],
     /// Immutable; shared by archives holding the same bytes under [`share_data`].
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
     /// The file's bytes after the data block (its tables and symbol names), then the bytes
     /// that followed it where it was read from ([`Archive::parse_in`]): what a buffer the
     /// file is copied into holds past the data.
@@ -312,6 +343,21 @@ impl Archive {
         Archive {
             header: [0; HEADER],
             data: data_block(file),
+            tail: Box::default(),
+            relocs: Box::default(),
+            pointer_words: Box::default(),
+            publics: Box::default(),
+            externs: Box::default(),
+            serial: next_serial(),
+        }
+    }
+
+    /// Like [`Archive::raw`], taking ownership of `file` to avoid copying large payloads
+    /// (such as `.mth` movies, `.hps` songs, and `.ssm` sound banks).
+    pub fn raw_owned(file: Vec<u8>) -> Archive {
+        Archive {
+            header: [0; HEADER],
+            data: data_block_owned(file),
             tail: Box::default(),
             relocs: Box::default(),
             pointer_words: Box::default(),

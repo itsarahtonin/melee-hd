@@ -63,6 +63,8 @@ pub(crate) struct Session {
 /// What the console from power-on reads from and writes to besides the game's state.
 pub(crate) struct Platform {
     pub(crate) disc: Disc,
+    /// Off-thread disc file prefetcher for bulk lazy-loaded submenus and trophies.
+    pub(crate) prefetch: power::Prefetch,
     /// The disc's directory, read at the first prediction, which names files by it on its own
     /// thread.
     pub(crate) directory: std::sync::OnceLock<power::Directory>,
@@ -223,7 +225,7 @@ impl Platform {
                 Some((reads, next)) => power::Source::Reads { reads, next: *next },
                 None => power::Source::Now(pads),
             };
-            let mut live = power::Live::new(&self.disc, source);
+            let mut live = power::Live::with_prefetch(&self.disc, &mut self.prefetch, source);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.boot(&mut live)));
             let next = live.record(self.rec.as_mut());
             if let Err(p) = r {
@@ -293,7 +295,7 @@ impl Platform {
                 Some((reads, next)) => power::Source::Reads { reads, next: *next },
                 None => power::Source::Now(gated),
             };
-            let mut live = power::Live::new(&self.disc, source);
+            let mut live = power::Live::with_prefetch(&self.disc, &mut self.prefetch, source);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 power::step(s, &mut live)
             }));
@@ -486,6 +488,7 @@ impl Session {
         }
         let mut platform = Box::new(Platform {
             disc,
+            prefetch: power::Prefetch::new(),
             directory: std::sync::OnceLock::new(),
             feed,
             rec_path: rec

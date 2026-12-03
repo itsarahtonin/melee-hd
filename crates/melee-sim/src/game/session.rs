@@ -198,6 +198,14 @@ pub trait Console {
     fn can_read_disc(&self) -> bool {
         true
     }
+    /// Hints that the session will soon need the disc file at `path`, allowing a live player
+    /// console to read it on a background thread before a tick ingests it.
+    fn prefetch(&mut self, _path: &str) {}
+    /// Whether `path` can be read via [`Console::file`] (and [`Console::file_after`]) without
+    /// blocking on disc I/O. Synchronous consoles (the oracle, tests) return `true`.
+    fn is_ready(&self, _path: &str) -> bool {
+        true
+    }
 }
 
 type ConsolePtr = std::ptr::NonNull<dyn Console + 'static>;
@@ -683,16 +691,34 @@ impl Session {
                 }
             }
         }
-        // Movies (`MOVIES`): record FST metadata at boot and defer reading raw payloads until
-        // Opening, How to Play, Special Movie, or the Gallery submenu needs them.
+        // Movies (`MOVIES`): load the opening movie (`MvOpen.mth`) at boot because every boot
+        // transitions into OpeningMovie right after MemCard/ProgressiveScan and reading its ~150 MiB
+        // payload mid-stream would starve the audio ring; defer How to Play and Special Movie until
+        // their scenes or the Gallery submenu need them.
         for &name in MOVIES {
-            let (entrynum, len) = console.file_info(name);
-            self.game
-                .ft
-                .data
-                .files
-                .entries
-                .push((name.to_owned(), entrynum, len));
+            if name == super::gm::opening::MOVIE {
+                let file = console.file(name);
+                let len = file.bytes.len() as u32;
+                let id = self
+                    .data
+                    .find_raw(&file.bytes)
+                    .unwrap_or_else(|| self.data.add(Archive::raw_owned(file.bytes)));
+                self.game.audio.devcom.files.push((file.entrynum, id));
+                self.game
+                    .ft
+                    .data
+                    .files
+                    .entries
+                    .push((name.to_owned(), file.entrynum, len));
+            } else {
+                let (entrynum, len) = console.file_info(name);
+                self.game
+                    .ft
+                    .data
+                    .files
+                    .entries
+                    .push((name.to_owned(), entrynum, len));
+            }
         }
         bank
     }
@@ -1488,10 +1514,14 @@ impl Session {
         }
     }
 
+    fn has_archive(&self, name: &str) -> bool {
+        self.game.ft.data.files.archive_id(name).is_some()
+    }
+
     /// Ensures DAT archive `name` is parsed into `self.data` and registered in `files.archives`
     /// (and `files.entries` if not already recorded at boot). Zero disc I/O once loaded.
     fn ensure_archive(&mut self, name: &str, console: &mut dyn Console) {
-        if self.game.ft.data.files.archive_id(name).is_some() {
+        if self.has_archive(name) {
             return;
         }
         let file = console.file(name);
@@ -1510,16 +1540,28 @@ impl Session {
         self.ensure_archive(if us { usd } else { dat }, console);
     }
 
-    /// Ensures `.ssm` sound bank `slot` for language `us` is loaded into `audio.devcom.files`.
-    /// Checks static entry numbers first so already-loaded banks make zero `console` calls.
-    fn ensure_ssm_slot(&mut self, slot: usize, us: bool, console: &mut dyn Console) {
-        let Some(&name) = crate::lb::audio::SSM_NAMES.get(slot) else {
-            return;
-        };
+    fn ssm_slot_info(slot: usize, us: bool) -> Option<(i32, &'static str)> {
+        let &name = crate::lb::audio::SSM_NAMES.get(slot)?;
         let entrynum = if us {
             crate::lb::audio::SSM_US[slot]
         } else {
             crate::lb::audio::SSM_JP[slot]
+        };
+        Some((entrynum, name))
+    }
+
+    fn has_ssm_slot(&self, slot: usize, us: bool) -> bool {
+        let Some((entrynum, _)) = Self::ssm_slot_info(slot, us) else {
+            return true;
+        };
+        self.game.audio.devcom.files.iter().any(|f| f.0 == entrynum)
+    }
+
+    /// Ensures `.ssm` sound bank `slot` for language `us` is loaded into `audio.devcom.files`.
+    /// Checks static entry numbers first so already-loaded banks make zero `console` calls.
+    fn ensure_ssm_slot(&mut self, slot: usize, us: bool, console: &mut dyn Console) {
+        let Some((entrynum, name)) = Self::ssm_slot_info(slot, us) else {
+            return;
         };
         if self.game.audio.devcom.files.iter().any(|f| f.0 == entrynum) {
             return;
@@ -1529,7 +1571,7 @@ impl Session {
         let id = self
             .data
             .find_raw(&file.bytes)
-            .unwrap_or_else(|| self.data.add(Archive::raw(&file.bytes)));
+            .unwrap_or_else(|| self.data.add(Archive::raw_owned(file.bytes)));
         self.game.audio.devcom.files.push((file.entrynum, id));
     }
 
@@ -1550,13 +1592,17 @@ impl Session {
         }
     }
 
+    fn has_song(&self, bgm: usize) -> bool {
+        let Some(&entrynum) = crate::lb::audio::HPS.get(bgm) else {
+            return true;
+        };
+        self.game.audio.devcom.files.iter().any(|f| f.0 == entrynum)
+    }
+
     /// Ensures `.hps` song `bgm` is loaded into `audio.devcom.files`. Zero `console` calls once
     /// loaded.
     fn ensure_song(&mut self, bgm: usize, console: &mut dyn Console) {
-        let Some(&entrynum) = crate::lb::audio::HPS.get(bgm) else {
-            return;
-        };
-        if self.game.audio.devcom.files.iter().any(|f| f.0 == entrynum) {
+        if self.has_song(bgm) {
             return;
         }
         let name = crate::lb::audio::HPS_NAMES[bgm];
@@ -1564,25 +1610,36 @@ impl Session {
         let id = self
             .data
             .find_raw(&file.bytes)
-            .unwrap_or_else(|| self.data.add(Archive::raw(&file.bytes)));
+            .unwrap_or_else(|| self.data.add(Archive::raw_owned(file.bytes)));
         self.game.audio.devcom.files.push((file.entrynum, id));
+    }
+
+    fn has_movie(&self, name: &str) -> bool {
+        self.game
+            .ft
+            .data
+            .files
+            .entries
+            .iter()
+            .find(|e| e.0 == name)
+            .is_some_and(|(_, entrynum, _)| {
+                self.game
+                    .audio
+                    .devcom
+                    .files
+                    .iter()
+                    .any(|f| f.0 == *entrynum)
+            })
     }
 
     /// Ensures `.mth` movie `name` is loaded into `audio.devcom.files`. Zero `console` calls once
     /// loaded.
     fn ensure_movie(&mut self, name: &str, console: &mut dyn Console) {
-        if let Some((_, entrynum, _)) = self.game.ft.data.files.entries.iter().find(|e| e.0 == name)
-            && self
-                .game
-                .audio
-                .devcom
-                .files
-                .iter()
-                .any(|f| f.0 == *entrynum)
-        {
+        if self.has_movie(name) {
             return;
         }
         let file = console.file(name);
+        let len = file.bytes.len() as u32;
         if !self
             .game
             .audio
@@ -1594,15 +1651,16 @@ impl Session {
             let id = self
                 .data
                 .find_raw(&file.bytes)
-                .unwrap_or_else(|| self.data.add(Archive::raw(&file.bytes)));
+                .unwrap_or_else(|| self.data.add(Archive::raw_owned(file.bytes)));
             self.game.audio.devcom.files.push((file.entrynum, id));
         }
         if !self.game.ft.data.files.entries.iter().any(|e| e.0 == name) {
-            self.game.ft.data.files.entries.push((
-                name.to_owned(),
-                file.entrynum,
-                file.bytes.len() as u32,
-            ));
+            self.game
+                .ft
+                .data
+                .files
+                .entries
+                .push((name.to_owned(), file.entrynum, len));
         }
     }
 
@@ -1613,15 +1671,197 @@ impl Session {
         }
         let path = if lang == 0 { SOUND_BANK_JP } else { SOUND_BANK };
         let file = console.file(path);
+        let len = file.bytes.len() as u32;
         let id = self
             .data
             .find_raw(&file.bytes)
-            .unwrap_or_else(|| self.data.add(Archive::raw(&file.bytes)));
+            .unwrap_or_else(|| self.data.add(Archive::raw_owned(file.bytes)));
         self.game.audio.lang_banks[lang] = Some(crate::lb::audio::SoundBank {
-            len: file.bytes.len() as u32,
+            len,
             entrynum: file.entrynum,
             archive: id,
         });
+    }
+
+    /// Prefetches unloaded trophy model archives and ingests up to `budget` ready ones per tick,
+    /// or loads all remaining ones synchronously when `barrier` is set right before consumption.
+    fn pace_trophy_models(
+        &mut self,
+        models: &[String],
+        budget: usize,
+        barrier: bool,
+        console: &mut dyn Console,
+    ) {
+        let mut loaded = 0usize;
+        for name in models {
+            if self.has_archive(name) {
+                continue;
+            }
+            if barrier {
+                self.ensure_archive(name, console);
+            } else if loaded < budget && console.is_ready(name) {
+                self.ensure_archive(name, console);
+                loaded += 1;
+            } else {
+                console.prefetch(name);
+            }
+        }
+    }
+
+    /// Prefetches the opposite language's sound bank, `.ssm` slots, and localized archives and
+    /// ingests at most one ready file per tick, or loads all remaining ones synchronously when
+    /// `barrier` is set right before a language change or full-data erase can execute.
+    fn pace_other_language_files(
+        &mut self,
+        other_lang: usize,
+        barrier: bool,
+        console: &mut dyn Console,
+    ) {
+        let other_us = other_lang != 0;
+        if barrier {
+            self.ensure_lang_bank(other_lang, console);
+            for slot in [0x33usize, 1, 0x36, 2, 3] {
+                self.ensure_ssm_slot(slot, other_us, console);
+            }
+            self.ensure_lang_archive(other_us, "IfAll.usd", "IfAll.dat", console);
+            self.ensure_lang_archive(other_us, "TyDatai.usd", "TyDatai.dat", console);
+            return;
+        }
+        let mut ingested = false;
+        if self.game.audio.lang_banks[other_lang].is_none() {
+            let path = if other_lang == 0 {
+                SOUND_BANK_JP
+            } else {
+                SOUND_BANK
+            };
+            if !ingested && console.is_ready(path) {
+                self.ensure_lang_bank(other_lang, console);
+                ingested = true;
+            } else {
+                console.prefetch(path);
+            }
+        }
+        let dir = if other_us { "audio/us/" } else { "audio/" };
+        for slot in [0x33usize, 1, 0x36, 2, 3] {
+            if self.has_ssm_slot(slot, other_us) {
+                continue;
+            }
+            let Some((_, name)) = Self::ssm_slot_info(slot, other_us) else {
+                continue;
+            };
+            let path = format!("{dir}{name}");
+            if !ingested && console.is_ready(&path) {
+                self.ensure_ssm_slot(slot, other_us, console);
+                ingested = true;
+            } else {
+                console.prefetch(&path);
+            }
+        }
+        for name in [
+            if other_us { "IfAll.usd" } else { "IfAll.dat" },
+            if other_us {
+                "TyDatai.usd"
+            } else {
+                "TyDatai.dat"
+            },
+        ] {
+            if self.has_archive(name) {
+                continue;
+            }
+            if !ingested && console.is_ready(name) {
+                self.ensure_archive(name, console);
+                ingested = true;
+            } else {
+                console.prefetch(name);
+            }
+        }
+    }
+
+    /// Prefetches the Data menu's two movies and songs, ingesting at most one ready file per tick,
+    /// and synchronously ensuring the hovered movie and song once the user can press A/Start.
+    fn pace_gallery_movies(&mut self, hovered: u8, barrier: bool, console: &mut dyn Console) {
+        let items: [(&str, usize); 2] = if hovered == 0 {
+            [
+                (super::gm::howto::OMAKE_MOVIE, 0x52),
+                (super::gm::howto::HOWTO_MOVIE, 0x24),
+            ]
+        } else {
+            [
+                (super::gm::howto::HOWTO_MOVIE, 0x24),
+                (super::gm::howto::OMAKE_MOVIE, 0x52),
+            ]
+        };
+        if barrier {
+            self.ensure_movie(items[0].0, console);
+            self.ensure_song(items[0].1, console);
+        }
+        let mut ingested = false;
+        for (movie, song) in items {
+            if !self.has_movie(movie) {
+                if !ingested && console.is_ready(movie) {
+                    self.ensure_movie(movie, console);
+                    ingested = true;
+                } else {
+                    console.prefetch(movie);
+                }
+            }
+            if !self.has_song(song) {
+                let path = format!("audio/{}", crate::lb::audio::HPS_NAMES[song]);
+                if !ingested && console.is_ready(&path) {
+                    self.ensure_song(song, console);
+                    ingested = true;
+                } else {
+                    console.prefetch(&path);
+                }
+            }
+        }
+    }
+
+    /// Prefetches the opening movie and its song off-thread during the preceding boot scenes
+    /// (`MemCard` / `ProgressiveScan`) so entering `OpeningMovie` doesn't stall audio on a
+    /// synchronous ~160 MiB read.
+    fn prefetch_opening_movie(&self, console: &mut dyn Console) {
+        if !self.has_movie(super::gm::opening::MOVIE) {
+            console.prefetch(super::gm::opening::MOVIE);
+        }
+        if !self.has_song(0x3E) {
+            let path = format!("audio/{}", crate::lb::audio::HPS_NAMES[0x3E]);
+            console.prefetch(&path);
+        }
+        let title_ar = if super::gm::language_setting_is_us() {
+            "GmTtAll.usd"
+        } else {
+            "GmTtAll.dat"
+        };
+        if !self.has_archive(title_ar) {
+            console.prefetch(title_ar);
+        }
+    }
+
+    /// Prefetches all `.ssm` sound banks for Sound Test, ingesting up to `budget` ready banks per
+    /// tick, or loading all remaining ones synchronously once the player enters a category's sounds.
+    fn pace_all_ssm(&mut self, us: bool, budget: usize, barrier: bool, console: &mut dyn Console) {
+        if barrier {
+            self.ensure_all_ssm(us, console);
+            return;
+        }
+        let dir = if us { "audio/us/" } else { "audio/" };
+        let mut loaded = 0usize;
+        for slot in 0..crate::lb::audio::SSM_NAMES.len() {
+            if self.has_ssm_slot(slot, us) {
+                continue;
+            }
+            let Some((_, name)) = Self::ssm_slot_info(slot, us) else {
+                continue;
+            };
+            let path = format!("{dir}{name}");
+            if loaded < budget && console.is_ready(&path) {
+                self.ensure_ssm_slot(slot, us, console);
+                loaded += 1;
+            } else {
+                console.prefetch(&path);
+            }
+        }
     }
 
     /// Ensures any deferred archive recorded in `Dvd::image_reads` or queued in
@@ -1693,30 +1933,129 @@ impl Session {
     }
 
     /// Post-tick lazy loads for submenus and mid-scene transitions that announce intent several
-    /// ticks before loading (Gallery movies, Sound Test banks, Language/Erase switch, Opening's
-    /// attract demo). Makes zero `console` calls once loaded.
+    /// ticks before loading (Gallery movies, Sound Test banks, Language/Erase switch, Trophy
+    /// Lottery/Gallery models, Opening's attract demo). Prefetches non-blocking on live consoles
+    /// and paces ingestion across ticks, with synchronous barriers before any tick that can
+    /// consume a deferred file. Makes zero `console` calls once loaded.
     fn load_post_tick_files(&mut self, console: &mut dyn Console) {
         match super::gm::machine::scene_kind(self.game.machine.scene_info) {
             Some(GameScene::Menu) => {
                 let cur = self.game.menu.flow.cur_menu;
                 if cur == 0x1A {
-                    self.ensure_movie(super::gm::howto::HOWTO_MOVIE, console);
-                    self.ensure_movie(super::gm::howto::OMAKE_MOVIE, console);
-                    self.ensure_song(0x24, console);
-                    self.ensure_song(0x52, console);
+                    let gd = self.game.gallery.gobj.and_then(|g| {
+                        match self.game.world.gobj(g).user_data {
+                            Some(super::state::UserData::GalleryList(a)) => {
+                                self.game.gallery.data.get(&a).copied()
+                            }
+                            _ => None,
+                        }
+                    });
+                    let hovered = gd.map_or(0, |d| d.hovered);
+                    let barrier = gd.is_some_and(|d| d.state == 1);
+                    self.pace_gallery_movies(hovered, barrier, console);
                 } else if cur == super::mn::sound_test::SOUND_TEST {
+                    let barrier = self
+                        .game
+                        .sound_test
+                        .gobj
+                        .and_then(|g| match self.game.world.gobj(g).user_data {
+                            Some(super::state::UserData::SoundTest(a)) => {
+                                self.game.sound_test.data.get(&a)
+                            }
+                            _ => None,
+                        })
+                        .is_some_and(|d| d.view == 2);
                     let us = self.game.audio.lb.ssm_stem_pos == 10;
-                    self.ensure_all_ssm(us, console);
+                    self.pace_all_ssm(us, 2, barrier, console);
                 } else if cur == super::mn::options::LANGUAGE || cur == super::mn::options::ERASE {
                     let other_lang = usize::from(self.game.audio.lb.lang == 0);
-                    let other_us = other_lang != 0;
-                    self.ensure_lang_bank(other_lang, console);
-                    for slot in [0x33usize, 1, 0x36, 2, 3] {
-                        self.ensure_ssm_slot(slot, other_us, console);
-                    }
-                    self.ensure_lang_archive(other_us, "IfAll.usd", "IfAll.dat", console);
-                    self.ensure_lang_archive(other_us, "TyDatai.usd", "TyDatai.dat", console);
+                    let barrier = if cur == super::mn::options::LANGUAGE {
+                        self.game
+                            .options
+                            .language
+                            .gobj
+                            .and_then(|g| match self.game.world.gobj(g).user_data {
+                                Some(super::state::UserData::OptionMenu(a)) => {
+                                    self.game.options.menus.get(&a)
+                                }
+                                _ => None,
+                            })
+                            .is_some_and(|m| m.setting != Some(m.cursor))
+                    } else {
+                        self.game
+                            .options
+                            .datadel
+                            .gobj
+                            .and_then(|g| match self.game.world.gobj(g).user_data {
+                                Some(super::state::UserData::DataDel(a)) => {
+                                    self.game.options.datadel.data.get(&a)
+                                }
+                                _ => None,
+                            })
+                            .is_some_and(|d| d.warning == 2 && d.yes != 0)
+                    };
+                    self.pace_other_language_files(other_lang, barrier, console);
                 }
+            }
+            Some(GameScene::TrophyLottery) => {
+                if !any_trophy_model_missing(&self.game, &self.data) {
+                    return;
+                }
+                let l = &self.game.toys.lottery;
+                let barrier = l.drawing != 0 && l.state == 6 && l.state_frames <= 1;
+                let models = all_trophy_model_names(&self.game, &self.data);
+                self.pace_trophy_models(&models, 8, barrier, console);
+            }
+            Some(GameScene::TrophyGallery) => {
+                if !any_trophy_model_missing(&self.game, &self.data) {
+                    return;
+                }
+                let g = &self.game.toys.gallery;
+                let editor_barrier = g.editor_step != 0;
+                let neighbor_barrier = g.cooldown <= 1 || g.debug_z != 0 || g.debug_l != 0;
+                if neighbor_barrier {
+                    let mut ring_models: Vec<String> = Vec::new();
+                    for e in &g.entries {
+                        if let Some(file) = e.file {
+                            let bytes =
+                                &self.data.get(file.archive).data()[file.offset as usize + 4..];
+                            let n = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                            let name = String::from_utf8_lossy(&bytes[..n]).into_owned();
+                            if !ring_models.contains(&name) {
+                                ring_models.push(name);
+                            }
+                        }
+                    }
+                    let own_table = super::gm::is_1p_mode(&self.game)
+                        || self.game.game_mode == GameMode::TrophyLottery;
+                    let total = if own_table {
+                        i32::from(self.game.toys.table.count)
+                    } else {
+                        i32::from(self.game.game_data.card.save_data.trophy_count)
+                    };
+                    if total > 0 && !g.order.is_empty() {
+                        let total_usize = (total as usize).min(g.order.len());
+                        let sel = i32::from(g.selected);
+                        for delta in [-2i32, -1, 0, 1, 2] {
+                            let idx = (sel + delta).rem_euclid(total_usize as i32) as usize;
+                            let trophy = i32::from(g.order[idx]);
+                            if let Some(name) = trophy_model_name(&self.game, &self.data, trophy)
+                                && !ring_models.contains(&name)
+                            {
+                                ring_models.push(name);
+                            }
+                        }
+                    }
+                    for name in ring_models {
+                        self.ensure_archive(&name, console);
+                    }
+                }
+                let models = if self.game.gm.db_level >= super::gm::DB_DEBUG_ROM {
+                    all_trophy_model_names(&self.game, &self.data)
+                } else {
+                    owned_trophy_model_names(&self.game, &self.data)
+                };
+                self.pace_trophy_models(&models, 8, editor_barrier, console);
             }
             Some(GameScene::OpeningMovie)
                 if self.game.opening.logo_shown && !self.game.opening.preloaded =>
@@ -1887,10 +2226,14 @@ impl Session {
                 self.ensure_lang_archive(us, "NtMemAc.usd", "NtMemAc.dat", console);
                 self.ensure_archive("NtMsgWin.dat", console);
                 self.ensure_lang_archive(us, "SdMsgBox.usd", "SdMsgBox.dat", console);
+                // OpeningMovie follows MemCard (~60 ticks later) and needs the ~160 MiB opening
+                // movie; start prefetching it off-thread so the transition doesn't starve audio.
+                self.prefetch_opening_movie(console);
             }
             GameScene::ProgressiveScan => {
                 self.ensure_archive("NtProge.dat", console);
                 self.ensure_lang_archive(us, "SdProge.usd", "SdProge.dat", console);
+                self.prefetch_opening_movie(console);
             }
             GameScene::OpeningMovie => {
                 self.ensure_lang_archive(
@@ -2063,13 +2406,20 @@ impl Session {
                 if gallery_song >= 0 {
                     self.ensure_song(gallery_song as usize, console);
                 }
+                if let Some(trophy) = initial_gallery_trophy(&self.game, &self.data, us)
+                    && let Some(name) = trophy_model_name(&self.game, &self.data, trophy)
+                {
+                    self.ensure_archive(&name, console);
+                }
                 let models = if self.game.gm.db_level >= super::gm::DB_DEBUG_ROM {
                     all_trophy_model_names(&self.game, &self.data)
                 } else {
                     owned_trophy_model_names(&self.game, &self.data)
                 };
                 for name in models {
-                    self.ensure_archive(&name, console);
+                    if !self.has_archive(&name) {
+                        console.prefetch(&name);
+                    }
                 }
             }
             GameScene::TrophyLottery => {
@@ -2082,7 +2432,9 @@ impl Session {
                 self.ensure_lang_archive(us, "NtMemAc.usd", "NtMemAc.dat", console);
                 self.ensure_song(0x35, console);
                 for name in all_trophy_model_names(&self.game, &self.data) {
-                    self.ensure_archive(&name, console);
+                    if !self.has_archive(&name) {
+                        console.prefetch(&name);
+                    }
                 }
             }
             GameScene::TrophyCollection => {
@@ -2482,6 +2834,76 @@ pub(crate) fn trophy_model_name(game: &Game, data: &Archives, trophy: i32) -> Op
     find_in("tyModelFileTbl", super::ty::TROPHY_COUNT)
 }
 
+/// Returns `true` if any trophy model archive listed in `TyDataf.dat` is not yet parsed into
+/// `files.archives` (zero heap allocation fast-path check).
+fn any_trophy_model_missing(game: &Game, data: &Archives) -> bool {
+    let Some(dataf) = game.ft.data.files.archive_id("TyDataf.dat") else {
+        return false;
+    };
+    let a = data.get(dataf);
+    for (table, n) in [
+        ("tyModelFileTbl", super::ty::TROPHY_COUNT),
+        ("tyModelFileUsTbl", 5),
+    ] {
+        let Some(at) = a.public(table) else {
+            continue;
+        };
+        let at = at as usize;
+        for i in 0..n {
+            let raw = &a.data()[at + 0x54 * i + 4..at + 0x54 * i + 0x24];
+            let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            if let Ok(name) = std::str::from_utf8(&raw[..len])
+                && game.ft.data.files.archive_id(name).is_none()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The single trophy model `toy_gallery` loads on entry into `GameScene::TrophyGallery`, matching
+/// `toy_on_enter` (`t.sort = 0, t.sort_dir = 0`) -> `toy_sort_keys` -> `toy_order(0, false)` ->
+/// `toy_display_list(false)`.
+fn initial_gallery_trophy(game: &Game, data: &Archives, us: bool) -> Option<i32> {
+    let own_table = super::gm::is_1p_mode(game) || game.game_mode == GameMode::TrophyLottery;
+    let (flags, count) = if own_table {
+        (&game.toys.table.flags, i32::from(game.toys.table.count))
+    } else {
+        (
+            &game.game_data.card.save_data.trophy_flags,
+            i32::from(game.game_data.card.save_data.trophy_count),
+        )
+    };
+    if count <= 0 {
+        return None;
+    }
+    let datai_name = if us { "TyDatai.usd" } else { "TyDatai.dat" };
+    let datai = game.ft.data.files.archive_id(datai_name)?;
+    let a = data.get(datai);
+    let at = a.public("tyModelSortTbl")? as usize;
+    let bytes = a.data();
+    let mut sort0 = Vec::with_capacity(count as usize);
+    for (i, &flag) in flags.iter().enumerate().take(super::ty::TROPHY_COUNT) {
+        if flag as u8 != 0 {
+            let off = at + 0xC * i;
+            let k = u16::from_be_bytes(bytes[off..off + 2].try_into().ok()?) as i16;
+            sort0.push(k);
+        }
+    }
+    let total = count as usize;
+    let t = &game.toys.table;
+    if sort0.iter().take(total).any(|&k| k == t.selected_trophy) {
+        return Some(i32::from(t.selected_trophy));
+    }
+    let sel = if t.selected < 0 || i32::from(t.selected) > count {
+        0usize
+    } else {
+        t.selected as usize
+    };
+    Some(i32::from(sort0.get(sel).copied().unwrap_or(0)))
+}
+
 /// The trophy model archive names currently owned in the save or trophy table.
 fn owned_trophy_model_names(game: &Game, data: &Archives) -> Vec<String> {
     let mut models = Vec::new();
@@ -2525,7 +2947,7 @@ fn read_song(game: &mut Game, data: &mut Archives, console: &mut dyn Console) ->
         // its first read added: the archives are shared, never part of a snapshot.
         let id = match data.find_raw(&file.bytes) {
             Some(id) => id,
-            None => data.add(Archive::raw(&file.bytes)),
+            None => data.add(Archive::raw_owned(file.bytes)),
         };
         game.audio.devcom.files.push((file.entrynum, id));
     }
@@ -2868,30 +3290,37 @@ mod tests {
             ..Setup::default()
         });
         s.boot(&mut console);
-        assert_eq!(console.file_calls, 17, "only boot files read at power-on");
+        assert_eq!(console.file_calls, 18, "only boot files read at power-on");
+        let (_, open_len) = s.game.ft.data.files.entry(crate::game::gm::opening::MOVIE);
         assert!(
-            console.file_bytes < 16 * 1024 * 1024,
-            "boot read too much data: {} bytes",
-            console.file_bytes
+            console.file_bytes - u64::from(open_len) < 16 * 1024 * 1024,
+            "boot read too much non-movie data: {} bytes",
+            console.file_bytes - u64::from(open_len)
         );
         let dvd = s.game.audio.dvd.as_ref().expect("preload cache");
         assert_eq!(s.game.ft.data.files.entries.len(), 469);
         assert_eq!(dvd.sizes.len(), 779);
         assert_eq!(dvd.names.len(), 346);
         assert_eq!(s.game.ft.data.files.archives.len(), 11);
-        assert_eq!(s.game.audio.devcom.files.len(), 5);
+        assert_eq!(s.game.audio.devcom.files.len(), 6);
         assert!(s.game.audio.lang_banks[0].is_none());
         assert!(s.game.audio.lang_banks[1].is_some());
 
-        // Deferred trophy models, movies, songs, sound banks, and fighter effects are absent at
-        // boot, yet their FST entries are already known.
+        // Deferred trophy models, optional movies, songs, sound banks, and fighter effects are
+        // absent at boot, yet their FST entries are already known (`MvOpen.mth` loads at boot to
+        // keep the immediate MemCard -> OpeningMovie transition audio-glitch-free).
         let mario_trophy =
             trophy_model_name(&s.game, &s.data, 0).expect("trophy 0 model in TyDataf.dat");
         assert!(s.game.ft.data.files.archive_id(&mario_trophy).is_none());
         let _ = s.game.ft.data.files.entry(&mario_trophy);
         for &movie in MOVIES {
             let (e, _) = s.game.ft.data.files.entry(movie);
-            assert!(!s.game.audio.devcom.files.iter().any(|f| f.0 == e));
+            let expected = movie == crate::game::gm::opening::MOVIE;
+            assert_eq!(
+                s.game.audio.devcom.files.iter().any(|f| f.0 == e),
+                expected,
+                "{movie}"
+            );
         }
         for &bgm in SONGS {
             let e = crate::lb::audio::HPS[bgm];
@@ -3942,5 +4371,309 @@ mod tests {
             })
             .collect();
         assert_eq!(actual_tail, expected_tail);
+    }
+
+    /// Mock console that separates non-blocking `prefetch` hints from synchronous `file` reads,
+    /// returning `is_ready(path) == true` only for paths explicitly marked ready.
+    struct AsyncMockDisc<'a> {
+        disc: &'a melee_data::disc::Disc,
+        ready: std::collections::HashSet<String>,
+        prefetched: Vec<String>,
+        file_calls: Vec<String>,
+    }
+
+    impl<'a> AsyncMockDisc<'a> {
+        fn new(disc: &'a melee_data::disc::Disc) -> Self {
+            Self {
+                disc,
+                ready: std::collections::HashSet::new(),
+                prefetched: Vec::new(),
+                file_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl Console for AsyncMockDisc<'_> {
+        fn read_pads(&mut self) -> PadData {
+            [crate::input::pad::PadStatus::error(crate::input::pad::ERR_NO_CONTROLLER); 4]
+        }
+
+        fn entrynum(&mut self, path: &str) -> Option<i32> {
+            self.disc.entrynum(path.trim_start_matches('/')).ok()
+        }
+
+        fn file_info(&mut self, path: &str) -> (i32, u32) {
+            let path = path.trim_start_matches('/');
+            self.disc
+                .file_info(path)
+                .unwrap_or_else(|e| panic!("{path}: {e}"))
+        }
+
+        fn file_after(&mut self, path: &str) -> Vec<u8> {
+            let path = path.trim_start_matches('/');
+            self.disc
+                .read_after(path)
+                .unwrap_or_else(|e| panic!("{path}: {e}"))
+        }
+
+        fn file(&mut self, path: &str) -> DiscFile {
+            let path = path.trim_start_matches('/');
+            self.file_calls.push(path.to_owned());
+            DiscFile {
+                entrynum: self
+                    .disc
+                    .entrynum(path)
+                    .unwrap_or_else(|e| panic!("{path}: {e}")),
+                bytes: self
+                    .disc
+                    .read_file(path)
+                    .unwrap_or_else(|e| panic!("{path}: {e}")),
+            }
+        }
+
+        fn prefetch(&mut self, path: &str) {
+            let path = path.trim_start_matches('/').to_owned();
+            if !self.prefetched.contains(&path) {
+                self.prefetched.push(path);
+            }
+        }
+
+        fn is_ready(&self, path: &str) -> bool {
+            self.ready.contains(path.trim_start_matches('/'))
+        }
+    }
+
+    #[test]
+    fn trophy_lottery_defers_models_paces_ingestion_and_honors_barrier() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = AsyncMockDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+        console.file_calls.clear();
+        console.prefetched.clear();
+
+        let models = all_trophy_model_names(&s.game, &s.data);
+        assert!(models.len() > 200, "expected ~293 trophy models");
+
+        // Scene entry loads only the lightweight scene files and queues trophy models via prefetch.
+        s.ensure_scene_files(
+            GameMode::TrophyLottery.id(),
+            GameScene::TrophyLottery,
+            &mut console,
+        );
+        for name in &models {
+            assert!(
+                s.game.ft.data.files.archive_id(name).is_none(),
+                "{name} must not block scene entry"
+            );
+        }
+        assert_eq!(console.prefetched.len(), models.len());
+
+        // Set scene_info to TrophyLottery and test post-tick pacing with zero ready files.
+        let lot_state = crate::game::gm::registry::states(GameMode::TrophyLottery.id())
+            .iter()
+            .position(|st| st.scene == GameScene::TrophyLottery)
+            .expect("lottery state") as u8;
+        s.game.machine.scene_info = Some((GameMode::TrophyLottery.id(), lot_state));
+        console.file_calls.clear();
+        s.load_post_tick_files(&mut console);
+        assert!(
+            console.file_calls.is_empty(),
+            "zero blocking reads when no prefetched trophy models are ready"
+        );
+
+        // Mark 10 models ready; one tick ingests at most 8.
+        for name in &models[..10] {
+            console.ready.insert(name.clone());
+        }
+        s.load_post_tick_files(&mut console);
+        assert_eq!(console.file_calls.len(), 8);
+        assert!(s.game.ft.data.files.archive_id(&models[7]).is_some());
+        assert!(s.game.ft.data.files.archive_id(&models[8]).is_none());
+
+        // Safety barrier one tick before `lot_reveal` (`drawing != 0 && state == 6 && state_frames <= 1`)
+        // synchronously loads all remaining trophy models even if not yet ready.
+        s.game.toys.lottery.drawing = 1;
+        s.game.toys.lottery.state = 6;
+        s.game.toys.lottery.state_frames = 1;
+        s.load_post_tick_files(&mut console);
+        for name in &models {
+            assert!(
+                s.game.ft.data.files.archive_id(name).is_some(),
+                "barrier must ensure {name}"
+            );
+        }
+
+        // Steady state after all models are loaded makes zero console calls.
+        console.file_calls.clear();
+        s.load_post_tick_files(&mut console);
+        assert!(console.file_calls.is_empty());
+    }
+
+    #[test]
+    fn language_and_sound_test_defer_bulk_reads_and_honor_barriers() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = AsyncMockDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+
+        let menu_state = crate::game::gm::registry::states(GameMode::Menu.id())
+            .iter()
+            .position(|st| st.scene == GameScene::Menu)
+            .expect("menu state") as u8;
+        s.game.machine.scene_info = Some((GameMode::Menu.id(), menu_state));
+
+        // Language Options: first tick defers all 8 opposite-language files into prefetch.
+        s.game.menu.flow.cur_menu = crate::game::mn::options::LANGUAGE;
+        let lang_gobj = s.game.world.create(0, 1, 0);
+        s.game.world.init_user_data(
+            lang_gobj,
+            0,
+            crate::game::state::UserData::OptionMenu(0x1000),
+        );
+        s.game.options.language.gobj = Some(lang_gobj);
+        s.game.options.menus.insert(
+            0x1000,
+            crate::game::mn::options::OptionMenu {
+                cursor: 1,
+                setting: Some(1),
+                state: Some(0),
+                ..Default::default()
+            },
+        );
+        console.file_calls.clear();
+        console.prefetched.clear();
+        s.load_post_tick_files(&mut console);
+        assert!(
+            console.file_calls.is_empty(),
+            "entering Language Options must make zero blocking reads"
+        );
+        assert_eq!(console.prefetched.len(), 8);
+
+        // Marking 3 ready ingests only 1 per tick.
+        for p in console.prefetched.iter().take(3) {
+            console.ready.insert(p.clone());
+        }
+        s.load_post_tick_files(&mut console);
+        assert_eq!(console.file_calls.len(), 1);
+
+        // Moving cursor to the other language triggers the barrier so all 8 are ready before A.
+        s.game.options.menus.get_mut(&0x1000).unwrap().cursor = 0;
+        s.load_post_tick_files(&mut console);
+        assert_eq!(console.file_calls.len(), 8);
+        assert!(s.game.audio.lang_banks[0].is_some());
+        assert!(s.game.ft.data.files.archive_id("IfAll.dat").is_some());
+        assert!(s.game.ft.data.files.archive_id("TyDatai.dat").is_some());
+
+        // Sound Test: defers unloaded `.ssm` banks, ingests 2/tick when ready, barriers on view==2.
+        s.game.menu.flow.cur_menu = crate::game::mn::sound_test::SOUND_TEST;
+        let st_gobj = s.game.world.create(0, 1, 0);
+        s.game
+            .world
+            .init_user_data(st_gobj, 0, crate::game::state::UserData::SoundTest(0x2000));
+        s.game.sound_test.gobj = Some(st_gobj);
+        s.game.sound_test.data.insert(
+            0x2000,
+            crate::game::mn::sound_test::SoundTestData {
+                view: 0,
+                ..Default::default()
+            },
+        );
+        console.file_calls.clear();
+        console.prefetched.clear();
+        console.ready.clear();
+        s.load_post_tick_files(&mut console);
+        assert!(
+            console.file_calls.is_empty(),
+            "entering Sound Test must make zero blocking reads"
+        );
+        assert!(console.prefetched.len() > 20);
+
+        for p in console.prefetched.iter().take(5) {
+            console.ready.insert(p.clone());
+        }
+        s.load_post_tick_files(&mut console);
+        assert_eq!(console.file_calls.len(), 2);
+
+        s.game.sound_test.data.get_mut(&0x2000).unwrap().view = 2;
+        s.load_post_tick_files(&mut console);
+        let us = s.game.audio.lb.ssm_stem_pos == 10;
+        for slot in 0..crate::lb::audio::SSM_NAMES.len() {
+            assert!(
+                s.has_ssm_slot(slot, us),
+                "Sound Test view==2 barrier must load slot {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn trophy_gallery_defers_non_initial_models_and_honors_neighbor_barrier() {
+        let Ok(disc_path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
+        let mut console = AsyncMockDisc::new(&disc);
+        let mut s = Session::new(Setup::default());
+        s.boot(&mut console);
+
+        // Give the save 15 owned trophies (indices 0..15).
+        for i in 0..15 {
+            s.game.game_data.card.save_data.trophy_flags[i] = 1;
+        }
+        s.game.game_data.card.save_data.trophy_count = 15;
+        s.game.toys.table.selected = 0;
+        s.game.toys.table.selected_trophy = 0;
+        console.file_calls.clear();
+        console.prefetched.clear();
+
+        let owned = owned_trophy_model_names(&s.game, &s.data);
+        assert_eq!(owned.len(), 15);
+
+        s.ensure_scene_files(
+            GameMode::TrophyGallery.id(),
+            GameScene::TrophyGallery,
+            &mut console,
+        );
+        let loaded_on_entry = owned
+            .iter()
+            .filter(|n| s.game.ft.data.files.archive_id(n).is_some())
+            .count();
+        assert_eq!(
+            loaded_on_entry, 1,
+            "Trophy Gallery entry must synchronously load only the initial trophy model"
+        );
+        assert_eq!(console.prefetched.len(), 14);
+
+        // Simulate being inside TrophyGallery with cooldown == 1 and an order of trophies 0..15.
+        let gal_state = crate::game::gm::registry::states(GameMode::TrophyGallery.id())
+            .iter()
+            .position(|st| st.scene == GameScene::TrophyGallery)
+            .expect("gallery state") as u8;
+        s.game.machine.scene_info = Some((GameMode::TrophyGallery.id(), gal_state));
+        s.game.toys.gallery.order = (0..15i16).collect();
+        s.game.toys.gallery.selected = 0;
+        s.game.toys.gallery.cooldown = 1;
+        s.load_post_tick_files(&mut console);
+        for trophy in [13, 14, 0, 1, 2] {
+            let name = trophy_model_name(&s.game, &s.data, trophy).expect("model");
+            assert!(
+                s.game.ft.data.files.archive_id(&name).is_some(),
+                "neighbor barrier must load ±2 trophy {trophy} ({name})"
+            );
+        }
+        let still_deferred = owned
+            .iter()
+            .filter(|n| s.game.ft.data.files.archive_id(n).is_none())
+            .count();
+        assert!(still_deferred >= 9, "non-neighbor trophies remain deferred");
     }
 }

@@ -765,3 +765,134 @@ fn profile_loads() {
         );
     });
 }
+
+/// First-entry audio dry-gap regression test for Language Options and Trophy Lottery: verifies
+/// that async background prefetch eliminates the synchronous bulk-load stalls that previously
+/// starved the audio ring on first entry into either screen.
+#[test]
+fn language_options_and_trophy_lottery_first_entry_have_no_audio_dry_gap() {
+    crate::on_game_stack(|| {
+        let Some(mut s) = console(None) else {
+            melee_local_data::skip!("skipped: no disc");
+            return;
+        };
+        let mut out = Simulated::new(48_000);
+        let t0 = Instant::now();
+        let tick = Duration::from_secs_f64(1.0 / crate::TICK_RATE);
+        let mut jit = jit::Scheduler::new(tick, jit::DEFAULT_MARGIN, t0);
+        let (mut clock, mut device) = (t0, t0);
+        let callback = Duration::from_secs_f64(128.0 / 48_000.0);
+        let mut menu_tick: Option<u64> = None;
+        let mut reached_language = false;
+        let mut reached_lottery = false;
+        let mut dry_after_menu = Duration::ZERO;
+        let mut underruns_after_menu = 0u32;
+
+        // From main menu first tick:
+        // - Down x3 -> Options (index 3), A -> Options list (cur_menu 4)
+        // - Down x3 -> Language (index 4; Deflicker at index 3 is skipped without progressive scan),
+        //   A -> Language Options (cur_menu 0x17)
+        // - Wait 90 ticks, B -> Options, B -> Main Menu (hovered Options = 3)
+        // - Up x1 -> Trophies (index 2), A -> Trophies list (cur_menu 3),
+        //   Down x1 -> Lottery (index 1), A -> GameScene::TrophyLottery
+        const SCRIPT: &str = concat!(
+            "down@100-102,down@120-122,down@140-142,a@170-172,",
+            "down@240-242,down@260-262,down@280-282,a@310-312,",
+            "b@400-402,b@470-472,",
+            "up@540-542,a@570-572,down@640-642,a@670-672"
+        );
+        let holds = Holds::parse(SCRIPT).unwrap();
+
+        for t in 0..1800u64 {
+            let plan = jit.plan(clock, jit::Policy::Timer, None);
+            clock = clock.max(plan.start);
+            while device + callback <= clock {
+                out.fill(128, |_| {});
+                device += callback;
+            }
+            if menu_tick.is_none() && mode(&s) == Some(GameMode::Menu.id()) {
+                menu_tick = Some(t);
+            }
+            let pads = match menu_tick {
+                Some(m) => holds.at(t - m),
+                None if t % 30 < 3 => Holds::parse("start@0-0").unwrap().at(0),
+                None => Holds::default().at(0),
+            };
+            let dry_before = out.silent_total();
+            let underruns_before = out.stats().underruns;
+            let tick_base = clock;
+            let t_start = Instant::now();
+            let mut streamed_samples = 0usize;
+            let mut sink = |chunk: &[[i16; 2]]| {
+                let now_clock = tick_base + t_start.elapsed();
+                while device + callback <= now_clock {
+                    out.fill(128, |_| {});
+                    device += callback;
+                }
+                out.push_long(chunk);
+                streamed_samples += chunk.len();
+            };
+            let f = s.tick_with_sink(pads, Some(&mut sink));
+            let total_host = t_start.elapsed();
+            s.recycle(f);
+            clock = tick_base + total_host;
+            while device + callback <= clock {
+                out.fill(128, |_| {});
+                device += callback;
+            }
+            let length = s.length.expect("a timeline");
+            let long = jit::is_long(length, tick);
+            let samples = s.sound.as_ref().expect("sound").samples();
+            let streamed = s.sound.as_ref().expect("sound").streamed_last_tick();
+            let tail = &samples[streamed_samples..];
+            if !tail.is_empty() {
+                if long || streamed {
+                    out.push_long(tail);
+                } else {
+                    out.push(tail);
+                }
+            }
+            let dry = out.silent_total().saturating_sub(dry_before);
+            let new_underruns = out.stats().underruns - underruns_before;
+            jit.ran(&plan);
+            jit.took(length, dry);
+
+            if menu_tick.is_some_and(|m| t > m + 30) {
+                dry_after_menu += dry;
+                underruns_after_menu += new_underruns;
+                if !dry.is_zero() {
+                    eprintln!(
+                        "dry gap at tick {t} (menu+{}): {:.1}ms host={:.1}ms mode={:?} cur_menu={}",
+                        t - menu_tick.unwrap(),
+                        dry.as_secs_f64() * 1000.0,
+                        total_host.as_secs_f64() * 1000.0,
+                        mode(&s),
+                        s.game().menu.flow.cur_menu,
+                    );
+                }
+            }
+            if mode(&s) == Some(GameMode::Menu.id())
+                && s.game().menu.flow.cur_menu == melee_sim::game::mn::options::LANGUAGE
+            {
+                reached_language = true;
+            }
+            if mode(&s) == Some(GameMode::TrophyLottery.id()) {
+                reached_lottery = true;
+                if menu_tick.is_some_and(|m| t > m + 820) {
+                    break;
+                }
+            }
+        }
+        assert!(reached_language, "script did not reach Language Options");
+        assert!(reached_lottery, "script did not reach Trophy Lottery");
+        assert!(
+            s.game().audio.lang_banks[0].is_some(),
+            "background prefetch should have ingested the opposite language bank while on Language Options"
+        );
+        assert_eq!(
+            (dry_after_menu, underruns_after_menu),
+            (Duration::ZERO, 0),
+            "first entry into Language Options or Trophy Lottery caused an audio dry gap"
+        );
+    });
+}

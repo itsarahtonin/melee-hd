@@ -194,20 +194,175 @@ pub enum Source<'a> {
     Reads { reads: &'a [PadData], next: usize },
 }
 
+/// A disc file prefetched on the background thread, awaiting consumption by the simulation tick.
+struct Prefetched {
+    entrynum: i32,
+    bytes: Option<Vec<u8>>,
+    tail: Option<Vec<u8>>,
+}
+
+/// Off-thread disc file prefetcher for live player sessions. Lazily spawns a single worker thread
+/// with an independent [`melee_data::disc::BackgroundReader`] on the first [`Prefetch::request`],
+/// so bulk submenu and trophy loads never block the simulation tick or starve the audio ring.
+pub struct Prefetch {
+    queued: std::collections::HashSet<String>,
+    ready: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Prefetched>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: Option<std::sync::mpsc::Sender<String>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for Prefetch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Prefetch {
+    pub fn new() -> Self {
+        Self {
+            queued: std::collections::HashSet::new(),
+            ready: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tx: None,
+            worker: None,
+        }
+    }
+
+    fn start(&mut self, disc: &Disc) {
+        if self.tx.is_some() {
+            return;
+        }
+        let Ok(mut reader) = disc.background_reader() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let ready = std::sync::Arc::clone(&self.ready);
+        let stop = std::sync::Arc::clone(&self.stop);
+        match std::thread::Builder::new()
+            .name("melee-prefetch".into())
+            .spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok(path) = rx.recv() else {
+                        break;
+                    };
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok((entrynum, bytes, tail)) = reader.read_file_with_tail(&path) {
+                        let mut map = ready.lock().unwrap_or_else(|e| e.into_inner());
+                        map.insert(
+                            path,
+                            Prefetched {
+                                entrynum,
+                                bytes: Some(bytes),
+                                tail: Some(tail),
+                            },
+                        );
+                    }
+                }
+            }) {
+            Ok(handle) => {
+                self.tx = Some(tx);
+                self.worker = Some(handle);
+            }
+            Err(_) => {
+                // Fall back to synchronous reads on barrier if thread creation fails.
+            }
+        }
+    }
+
+    /// Queues `path` for background reading if not already queued.
+    pub fn request(&mut self, disc: &Disc, path: &str) {
+        let path = path.trim_start_matches('/');
+        if !self.queued.insert(path.to_owned()) {
+            return;
+        }
+        self.start(disc);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(path.to_owned());
+        }
+    }
+
+    /// Non-blocking check whether `path`'s bytes are ready in memory. Uses `try_lock` so the
+    /// simulation tick never stalls behind the worker's brief map insert.
+    pub fn is_ready(&self, path: &str) -> bool {
+        let path = path.trim_start_matches('/');
+        self.ready
+            .try_lock()
+            .ok()
+            .is_some_and(|map| map.get(path).is_some_and(|e| e.bytes.is_some()))
+    }
+
+    /// Consumes a prefetched file's bytes, retaining only a non-empty 32-byte disc tail (<= 31 B)
+    /// for an immediate [`Prefetch::take_tail`] call.
+    pub fn take_file(&mut self, path: &str) -> Option<DiscFile> {
+        let path = path.trim_start_matches('/');
+        let mut map = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get_mut(path)?;
+        let bytes = entry.bytes.take()?;
+        let entrynum = entry.entrynum;
+        let remove = entry.tail.as_ref().is_none_or(Vec::is_empty);
+        if remove {
+            map.remove(path);
+        }
+        self.queued.remove(path);
+        Some(DiscFile { entrynum, bytes })
+    }
+
+    /// Consumes a prefetched file's 32-byte-aligned disc tail, removing the map entry.
+    pub fn take_tail(&mut self, path: &str) -> Option<Vec<u8>> {
+        let path = path.trim_start_matches('/');
+        let mut map = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get_mut(path)?;
+        let tail = entry.tail.take()?;
+        if entry.bytes.is_none() {
+            map.remove(path);
+        }
+        Some(tail)
+    }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// The console's platform while a step runs: every read takes the controllers from its
 /// source, each read the game keeps recorded; the disc's files read as the game asks.
 pub struct Live<'a> {
     source: Source<'a>,
     pub disc: &'a Disc,
+    prefetch: Option<&'a mut Prefetch>,
     /// The reads handed out since the last record, of which the game may give some back.
     handed: usize,
 }
 
 impl<'a> Live<'a> {
+    #[cfg(test)]
     pub fn new(disc: &'a Disc, source: Source<'a>) -> Live<'a> {
         Live {
             source,
             disc,
+            prefetch: None,
+            handed: 0,
+        }
+    }
+
+    pub fn with_prefetch(
+        disc: &'a Disc,
+        prefetch: &'a mut Prefetch,
+        source: Source<'a>,
+    ) -> Live<'a> {
+        Live {
+            source,
+            disc,
+            prefetch: Some(prefetch),
             handed: 0,
         }
     }
@@ -269,8 +424,23 @@ impl session::Console for Live<'_> {
             .unwrap_or_else(|e| panic!("{path}: {e}"))
     }
 
+    fn prefetch(&mut self, path: &str) {
+        if let Some(p) = self.prefetch.as_deref_mut() {
+            p.request(self.disc, path);
+        }
+    }
+
+    fn is_ready(&self, path: &str) -> bool {
+        self.prefetch.as_deref().is_none_or(|p| p.is_ready(path))
+    }
+
     fn file_after(&mut self, path: &str) -> Vec<u8> {
         let path = path.trim_start_matches('/');
+        if let Some(p) = self.prefetch.as_deref_mut()
+            && let Some(tail) = p.take_tail(path)
+        {
+            return tail;
+        }
         self.disc
             .read_after(path)
             .unwrap_or_else(|e| panic!("{path}: {e}"))
@@ -278,6 +448,11 @@ impl session::Console for Live<'_> {
 
     fn file(&mut self, path: &str) -> DiscFile {
         let path = path.trim_start_matches('/');
+        if let Some(p) = self.prefetch.as_deref_mut()
+            && let Some(file) = p.take_file(path)
+        {
+            return file;
+        }
         DiscFile {
             entrynum: self
                 .disc
@@ -613,5 +788,62 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn prefetch_fetches_file_and_tail_off_thread_and_joins_promptly_on_drop() {
+        let Ok(path) = std::env::var("SSBM_DISC") else {
+            melee_local_data::skip!("no SSBM_DISC: skipping");
+            return;
+        };
+        let disc = Disc::open(&path).expect("disc");
+        let aligned = disc
+            .files()
+            .unwrap()
+            .into_iter()
+            .find(|f| disc.read_after(f).unwrap().is_empty())
+            .expect("at least one 32-byte-aligned disc file");
+        let mut prefetch = Prefetch::new();
+        // `SdRst.usd` has a non-empty 21-byte 32-byte disc tail; `aligned` has an empty tail.
+        prefetch.request(&disc, "SdRst.usd");
+        prefetch.request(&disc, &aligned);
+        // Duplicate request is a no-op.
+        prefetch.request(&disc, "/SdRst.usd");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(prefetch.is_ready("SdRst.usd") && prefetch.is_ready(&aligned)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "prefetch worker did not complete within 5s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let sd_file = prefetch.take_file("SdRst.usd").expect("SdRst.usd bytes");
+        assert_eq!(sd_file.entrynum, disc.entrynum("SdRst.usd").unwrap());
+        assert_eq!(sd_file.bytes, disc.read_file("SdRst.usd").unwrap());
+        let sd_tail = prefetch.take_tail("SdRst.usd").expect("SdRst.usd tail");
+        assert!(!sd_tail.is_empty());
+        assert_eq!(sd_tail, disc.read_after("SdRst.usd").unwrap());
+        assert!(!prefetch.is_ready("SdRst.usd"));
+        assert!(prefetch.take_tail("SdRst.usd").is_none());
+
+        let aligned_file = prefetch.take_file(&aligned).expect("aligned file bytes");
+        assert_eq!(aligned_file.entrynum, disc.entrynum(&aligned).unwrap());
+        assert_eq!(aligned_file.bytes, disc.read_file(&aligned).unwrap());
+        // 32-byte aligned file removes map entry immediately on take_file.
+        assert!(prefetch.take_tail(&aligned).is_none());
+
+        // Queue many files then drop immediately; `stop` flag must prevent hanging until queue drains.
+        for file in disc.files().unwrap().into_iter().take(100) {
+            prefetch.request(&disc, &file);
+        }
+        let drop_start = std::time::Instant::now();
+        drop(prefetch);
+        assert!(
+            drop_start.elapsed() < std::time::Duration::from_secs(2),
+            "Prefetch::drop waited too long ({:?})",
+            drop_start.elapsed()
+        );
     }
 }
