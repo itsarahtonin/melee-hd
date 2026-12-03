@@ -502,19 +502,42 @@ fn fixed(uv: vec2<f32>) -> vec2<i32> {
     return vec2<i32>(uv * 128.0);
 }
 
-/// Indirect stage `i`'s lookup of its texture.
-fn indirect_lookup(i: u32, iref: u32, ntex: u32, dx: array<vec2<f32>, 8>, dy: array<vec2<f32>, 8>, fixed_uv: array<vec2<i32>, 8>) -> vec4<i32> {
-    var coord = bits(iref, 6u * i + 3u, 3u);
-    let map = bits(iref, 6u * i, 3u);
-    let lod = lod_of(map, dx[coord], dy[coord]);
-    if coord >= ntex {
-        coord = 0u;
+/// Constant-indexed array lookups so NVIDIA's OpenGL GLSL compiler and DX12 FXC never emit
+/// dynamic indexing into by-value array parameters.
+fn pick_vec2f(a: array<vec2<f32>, 8>, i: u32) -> vec2<f32> {
+    switch i {
+        case 0u: { return a[0]; }
+        case 1u: { return a[1]; }
+        case 2u: { return a[2]; }
+        case 3u: { return a[3]; }
+        case 4u: { return a[4]; }
+        case 5u: { return a[5]; }
+        case 6u: { return a[6]; }
+        default: { return a[7]; }
     }
+}
+
+fn pick_vec2i(a: array<vec2<i32>, 8>, i: u32) -> vec2<i32> {
+    switch i {
+        case 0u: { return a[0]; }
+        case 1u: { return a[1]; }
+        case 2u: { return a[2]; }
+        case 3u: { return a[3]; }
+        case 4u: { return a[4]; }
+        case 5u: { return a[5]; }
+        case 6u: { return a[6]; }
+        default: { return a[7]; }
+    }
+}
+
+/// Indirect stage `i`'s lookup of its texture.
+fn indirect_lookup(i: u32, map: u32, dx: vec2<f32>, dy: vec2<f32>, fuv: vec2<i32>) -> vec4<i32> {
+    let lod = lod_of(map, dx, dy);
     let scale = bp(0x25u + (i >> 1u));
     let odd = (i & 1u) * 8u;
     let ss = bits(scale, odd, 4u);
     let tsc = bits(scale, odd + 4u, 4u);
-    return sample(map, fixed_uv[coord].x >> ss, fixed_uv[coord].y >> tsc, lod.lod, lod.linear);
+    return sample(map, fuv.x >> ss, fuv.y >> tsc, lod.lod, lod.linear);
 }
 
 @fragment
@@ -569,16 +592,24 @@ fn fs_main(in: Varyings) -> Out {
     var ind: array<vec4<i32>, 4>;
     let iref = bp(0x27u);
     if nind > 0u {
-        ind[0] = indirect_lookup(0u, iref, ntex, dx, dy, fixed_uv);
+        let cr = bits(iref, 3u, 3u);
+        let c = select(cr, 0u, cr >= ntex);
+        ind[0] = indirect_lookup(0u, bits(iref, 0u, 3u), pick_vec2f(dx, cr), pick_vec2f(dy, cr), pick_vec2i(fixed_uv, c));
     }
     if nind > 1u {
-        ind[1] = indirect_lookup(1u, iref, ntex, dx, dy, fixed_uv);
+        let cr = bits(iref, 9u, 3u);
+        let c = select(cr, 0u, cr >= ntex);
+        ind[1] = indirect_lookup(1u, bits(iref, 6u, 3u), pick_vec2f(dx, cr), pick_vec2f(dy, cr), pick_vec2i(fixed_uv, c));
     }
     if nind > 2u {
-        ind[2] = indirect_lookup(2u, iref, ntex, dx, dy, fixed_uv);
+        let cr = bits(iref, 15u, 3u);
+        let c = select(cr, 0u, cr >= ntex);
+        ind[2] = indirect_lookup(2u, bits(iref, 12u, 3u), pick_vec2f(dx, cr), pick_vec2f(dy, cr), pick_vec2i(fixed_uv, c));
     }
     if nind > 3u {
-        ind[3] = indirect_lookup(3u, iref, ntex, dx, dy, fixed_uv);
+        let cr = bits(iref, 21u, 3u);
+        let c = select(cr, 0u, cr >= ntex);
+        ind[3] = indirect_lookup(3u, bits(iref, 18u, 3u), pick_vec2f(dx, cr), pick_vec2f(dy, cr), pick_vec2i(fixed_uv, c));
     }
 
     var regs = st.colors;
@@ -628,7 +659,7 @@ fn fs_main(in: Varyings) -> Out {
             let ma = bp(base);
             let mb = bp(base + 1u);
             let mc = bp(base + 2u);
-            let scale = i32(bits(ma, 22u, 2u) | (bits(mb, 22u, 2u) << 2u) | (bits(mc, 22u, 1u) << 4u));
+            let scale = i32(bits(ma, 22u, 2u) | (bits(mb, 22u, 2u) << 2u) | (bits(mc, 22u, 2u) << 4u));
             let sh = 17 - scale;
             switch bits(tind, 11u, 2u) {
                 case 1u: { trans = vec2<i32>(s * ic.x / 256, t * ic.x / 256); }
@@ -640,8 +671,10 @@ fn fs_main(in: Varyings) -> Out {
             }
             if sh >= 0 {
                 trans = trans >> vec2<u32>(u32(sh));
-            } else {
+            } else if -sh < 32 {
                 trans = trans << vec2<u32>(u32(-sh));
+            } else {
+                trans = vec2<i32>(0);
             }
         }
         let wrapped = vec2<i32>(wrap_ind(s, bits(tind, 13u, 3u)), wrap_ind(t, bits(tind, 16u, 3u)));
@@ -772,24 +805,34 @@ fn fs_main(in: Varyings) -> Out {
         var ze: f32;
         if bits(fog3, 20u, 1u) == 0u {
             let denom = i32(bits(bp(0xEFu), 0u, 24u)) - (z >> bits(bp(0xF0u), 0u, 5u));
-            ze = opaque(st.fog.x * 16777215.0) / f32(denom);
+            if denom == 0 {
+                ze = 0.0;
+            } else {
+                ze = opaque(st.fog.x * 16777215.0) / f32(denom);
+            }
         } else {
             ze = st.fog.x * opaque(f32(z) / 16777215.0);
         }
         let range = bp(0xE8u);
-        if bits(range, 10u, 1u) != 0u {
+        if bits(range, 10u, 1u) != 0u && st.fog.z != 0.0 {
             let offset = opaque(f32(ex) - f32(i32(bits(range, 0u, 10u)) - 342)) / st.fog.z;
             let index = clamp(9.0 - opaque(abs(offset) * 9.0), 0.0, 9.0);
             let lower = i32(index);
-            let upper = lower + 1;
+            let upper = min(lower + 1, 9);
             let kl = fog_k(lower) * 4.0;
             let ku = fog_k(upper) * 4.0;
             let factor = opaque(f32(upper) - index);
             let kk = opaque(kl * factor) + opaque(ku * (1.0 - factor));
-            ze = opaque(ze) * opaque(sqrt(opaque(offset * offset) + opaque(kk * kk)) / kk);
+            if kk != 0.0 {
+                ze = opaque(ze) * opaque(sqrt(opaque(offset * offset) + opaque(kk * kk)) / kk);
+            }
         }
         // Not fused with the multiply or divide before (see `opaque`).
         ze = opaque(ze) - st.fog.y;
+        let ze_bits = bitcast<u32>(ze);
+        if (ze_bits & 0x7FFFFFFFu) >= 0x7F800000u {
+            ze = select(0.0, 1.0, ze_bits == 0x7F800000u);
+        }
         var fog = opaque(clamp(ze, 0.0, 1.0));
         switch fsel {
             case 4u: { fog = 1.0 - opaque(exp2(-8.0 * fog)); }
@@ -838,7 +881,7 @@ fn fs_main(in: Varyings) -> Out {
 fn fog_k(i: i32) -> f32 {
     let reg = bp(0xE9u + u32(i / 2));
     var v: u32;
-    if (i % 2) != 0 {
+    if (i % 2) == 0 {
         v = bits(reg, 0u, 12u);
     } else {
         v = bits(reg, 12u, 12u);

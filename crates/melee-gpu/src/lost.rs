@@ -363,7 +363,7 @@ impl Watchdog {
             .spawn(move || {
                 let mut monitor = Monitor::new(timeout);
                 let mut last = Instant::now();
-                let mut stopped = stop_bg.0.lock().unwrap();
+                let mut stopped = stop_bg.0.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if *stopped {
                         return;
@@ -371,7 +371,7 @@ impl Watchdog {
                     let (guard, _) = stop_bg
                         .1
                         .wait_timeout(stopped, monitor.poll_interval)
-                        .unwrap();
+                        .unwrap_or_else(|e| e.into_inner());
                     stopped = guard;
                     if *stopped {
                         return;
@@ -396,7 +396,7 @@ impl Watchdog {
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        *self.stop.0.lock().unwrap() = true;
+        *self.stop.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.stop.1.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();

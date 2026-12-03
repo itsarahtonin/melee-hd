@@ -640,13 +640,47 @@ fn write(k: u32, pos: vec4<f32>, v: Output) {
     out[at + 3u] = bitcast<u32>(pos.w);
     out[at + 4u] = le_word(v.color[0]);
     out[at + 5u] = le_word(v.color[1]);
-    for (var n = 0u; n < 8u; n++) {
-        if n < tg {
-            let b = at + 6u + 3u * n;
-            out[b] = bitcast<u32>(v.tex[n].x);
-            out[b + 1u] = bitcast<u32>(v.tex[n].y);
-            out[b + 2u] = bitcast<u32>(v.tex[n].z);
-        }
+    // Unrolled with constant indices: NVIDIA's OpenGL GLSL compiler miscompiles dynamic indexing
+    // into by-value struct array fields.
+    if tg > 0u {
+        out[at + 6u] = bitcast<u32>(v.tex[0].x);
+        out[at + 7u] = bitcast<u32>(v.tex[0].y);
+        out[at + 8u] = bitcast<u32>(v.tex[0].z);
+    }
+    if tg > 1u {
+        out[at + 9u] = bitcast<u32>(v.tex[1].x);
+        out[at + 10u] = bitcast<u32>(v.tex[1].y);
+        out[at + 11u] = bitcast<u32>(v.tex[1].z);
+    }
+    if tg > 2u {
+        out[at + 12u] = bitcast<u32>(v.tex[2].x);
+        out[at + 13u] = bitcast<u32>(v.tex[2].y);
+        out[at + 14u] = bitcast<u32>(v.tex[2].z);
+    }
+    if tg > 3u {
+        out[at + 15u] = bitcast<u32>(v.tex[3].x);
+        out[at + 16u] = bitcast<u32>(v.tex[3].y);
+        out[at + 17u] = bitcast<u32>(v.tex[3].z);
+    }
+    if tg > 4u {
+        out[at + 18u] = bitcast<u32>(v.tex[4].x);
+        out[at + 19u] = bitcast<u32>(v.tex[4].y);
+        out[at + 20u] = bitcast<u32>(v.tex[4].z);
+    }
+    if tg > 5u {
+        out[at + 21u] = bitcast<u32>(v.tex[5].x);
+        out[at + 22u] = bitcast<u32>(v.tex[5].y);
+        out[at + 23u] = bitcast<u32>(v.tex[5].z);
+    }
+    if tg > 6u {
+        out[at + 24u] = bitcast<u32>(v.tex[6].x);
+        out[at + 25u] = bitcast<u32>(v.tex[6].y);
+        out[at + 26u] = bitcast<u32>(v.tex[6].z);
+    }
+    if tg > 7u {
+        out[at + 27u] = bitcast<u32>(v.tex[7].x);
+        out[at + 28u] = bitcast<u32>(v.tex[7].y);
+        out[at + 29u] = bitcast<u32>(v.tex[7].z);
     }
 }
 

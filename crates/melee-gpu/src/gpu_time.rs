@@ -172,7 +172,7 @@ impl RenderSlot {
     /// Allocates timestamp queries for a pass in this render frame.
     pub(crate) fn pass(&mut self, stage: Stage) -> Option<PassTime> {
         let i = self.slot?;
-        let mut inner = self.timer.0.lock().unwrap();
+        let mut inner = self.timer.0.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots[i].alloc_pass(stage)
     }
 
@@ -180,7 +180,7 @@ impl RenderSlot {
     /// submitted (`Ordered::drain`).
     pub(crate) fn finish(mut self) {
         self.finished = true;
-        let mut inner = self.timer.0.lock().unwrap();
+        let mut inner = self.timer.0.lock().unwrap_or_else(|e| e.into_inner());
         let entry = match self.slot.take() {
             Some(i) if inner.slots[i].passes.is_empty() => {
                 inner.slots[i].reset();
@@ -206,7 +206,7 @@ impl Drop for RenderSlot {
         if !self.finished
             && let Some(i) = self.slot.take()
         {
-            let mut inner = self.timer.0.lock().unwrap();
+            let mut inner = self.timer.0.lock().unwrap_or_else(|e| e.into_inner());
             inner.slots[i].reset();
         }
     }
@@ -282,7 +282,7 @@ impl FrameResolve {
         if !self.has_work() {
             return;
         }
-        let mut inner = self.timer.0.lock().unwrap();
+        let mut inner = self.timer.0.lock().unwrap_or_else(|e| e.into_inner());
         for (i, bytes) in self.to_map.into_iter().flatten() {
             let slot = &mut inner.slots[i];
             let state = slot.state.clone();
@@ -302,7 +302,7 @@ impl FrameResolve {
 impl Drop for FrameResolve {
     fn drop(&mut self) {
         if !self.mapped && self.has_work() {
-            let mut inner = self.timer.0.lock().unwrap();
+            let mut inner = self.timer.0.lock().unwrap_or_else(|e| e.into_inner());
             for (i, _) in self.to_map.into_iter().flatten() {
                 inner.slots[i].reset();
             }
@@ -356,7 +356,7 @@ impl GpuTimer {
     /// Claims an isolated query slot for a renderer's in-progress frame so concurrent `end_frame`
     /// calls on the presenting thread cannot resolve unwritten queries.
     pub(crate) fn begin_render_slot(&self) -> RenderSlot {
-        let slot = self.0.lock().unwrap().take_free();
+        let slot = self.0.lock().unwrap_or_else(|e| e.into_inner()).take_free();
         RenderSlot {
             timer: self.clone(),
             slot,
@@ -366,7 +366,7 @@ impl GpuTimer {
 
     /// Queries for a pass of `stage` in the presenting frame; none if the frame isn't timed.
     pub fn pass(&self, stage: Stage) -> Option<PassTime> {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let i = inner.present_current?;
         inner.slots[i].alloc_pass(stage)
     }
@@ -397,7 +397,7 @@ impl GpuTimer {
             to_map: [None; 2],
             mapped: true,
         };
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let render = inner.ready_render.pop_front();
         let present_has_passes = inner
             .present_current
@@ -455,7 +455,7 @@ impl GpuTimer {
     /// The frames read back since the last call, oldest first. Doesn't wait: the readbacks
     /// arrive as the device is polled (each submission polls it).
     pub fn collect(&self) -> Vec<FrameGpu> {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while let Some(front) = inner.pending.front() {
             let ready = [front.render, front.present]
@@ -507,7 +507,7 @@ impl GpuTimer {
 
     /// Frames not timed so far.
     pub fn untimed(&self) -> u64 {
-        self.0.lock().unwrap().untimed
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).untimed
     }
 }
 

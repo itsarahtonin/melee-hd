@@ -392,6 +392,11 @@ struct Made {
     time: Duration,
 }
 
+enum WorkResult {
+    Made(Made),
+    Failed { key: PipelineKey, id: u32 },
+}
+
 /// Jobs waiting: the specialized pipelines draws asked for first; then, on no more than
 /// [`uber_threads`] at once, the uber shader's that draws asked for and then those from a list;
 /// then the specialized ones warming from a list. A draw is drawn meanwhile with whichever of
@@ -504,7 +509,7 @@ impl Queue {
     /// Holds a job just taken while [`Jobs::hold`] says so, [`HELD_AT_MOST`] at most.
     fn hold(&self, job: &Job) {
         let held = (job.key, job.id);
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if !jobs.hold.holds(job.id) {
             return;
         }
@@ -512,8 +517,40 @@ impl Queue {
         let (mut jobs, _) = self
             .cond
             .wait_timeout_while(jobs, HELD_AT_MOST, |j| j.hold.holds(held.1) && !j.closed)
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         jobs.held_jobs.retain(|&h| h != held);
+    }
+}
+
+/// Releases a shader worker's `active` (and `making_uber`) slot on normal completion or unwind.
+struct ActiveJob<'a> {
+    queue: &'a Queue,
+    is_uber: bool,
+    released: bool,
+}
+
+impl ActiveJob<'_> {
+    fn finish(mut self) -> bool {
+        self.released = true;
+        self.release()
+    }
+
+    fn release(&mut self) -> bool {
+        let mut jobs = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.active = jobs.active.saturating_sub(1);
+        if self.is_uber {
+            jobs.making_uber = jobs.making_uber.saturating_sub(1);
+            self.queue.cond.notify_all();
+        }
+        jobs.drained()
+    }
+}
+
+impl Drop for ActiveJob<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self.release();
+        }
     }
 }
 
@@ -527,7 +564,7 @@ pub struct ListsHeld(Arc<Queue>);
 
 impl ListsHeld {
     fn new(queue: Arc<Queue>) -> ListsHeld {
-        queue.jobs.lock().unwrap().held += 1;
+        queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).held += 1;
         ListsHeld(queue)
     }
 
@@ -535,7 +572,7 @@ impl ListsHeld {
     /// meanwhile (the transforms' too).
     fn after(queue: Arc<Queue>, n: usize) -> ListsHeld {
         {
-            let mut jobs = queue.jobs.lock().unwrap();
+            let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
             jobs.through = jobs.through.max(n);
             jobs.held += 1;
         }
@@ -548,7 +585,7 @@ impl ListsHeld {
 
 impl Drop for ListsHeld {
     fn drop(&mut self) {
-        self.0.jobs.lock().unwrap().held -= 1;
+        self.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).held -= 1;
         self.0.cond.notify_all();
     }
 }
@@ -556,7 +593,7 @@ impl Drop for ListsHeld {
 /// The threads that make the pipelines.
 struct Workers {
     queue: Arc<Queue>,
-    made: mpsc::Receiver<Made>,
+    made: mpsc::Receiver<WorkResult>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -565,7 +602,11 @@ impl Drop for Workers {
     /// device, and one left running could drop its last reference while the process exits. On
     /// Linux NVIDIA's driver then crashed in `vkDestroyDevice`, racing its own exit handlers.
     fn drop(&mut self) {
-        self.queue.jobs.lock().unwrap().closed = true;
+        self.queue
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
         self.queue.cond.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -622,14 +663,14 @@ impl SharedSpecialized {
         samples: u32,
         aniso: bool,
     ) -> Option<wgpu::RenderPipeline> {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let p = s.specialized.get(&(key, uid, samples, aniso)).cloned()?;
         s.touch((samples, aniso));
         Some(p)
     }
 
     fn put(&self, key: PipelineKey, uid: Uid, samples: u32, aniso: bool, p: &wgpu::RenderPipeline) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.touch((samples, aniso));
         s.specialized
             .entry((key, uid, samples, aniso))
@@ -637,17 +678,26 @@ impl SharedSpecialized {
     }
 
     fn get_uber(&self, key: PipelineKey, samples: u32) -> Option<wgpu::RenderPipeline> {
-        self.0.lock().unwrap().uber.get(&(key, samples)).cloned()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .uber
+            .get(&(key, samples))
+            .cloned()
     }
 
     fn put_uber(&self, key: PipelineKey, samples: u32, p: &wgpu::RenderPipeline) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.uber.entry((key, samples)).or_insert_with(|| p.clone());
     }
 
     /// The specialized pipelines held.
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap().specialized.len()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .specialized
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -739,6 +789,24 @@ impl ModuleCache {
 /// Modules shared across the shader threads while queued jobs still need them.
 type Modules = Arc<Mutex<ModuleCache>>;
 
+/// Cancels a queued module use count if building the shader module unwinds before [`ModuleCache::finish`].
+struct QueuedUse<'a> {
+    modules: &'a Modules,
+    key: ModuleKey,
+    consumed: bool,
+}
+
+impl Drop for QueuedUse<'_> {
+    fn drop(&mut self) {
+        if !self.consumed {
+            self.modules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel_queued(self.key);
+        }
+    }
+}
+
 fn make_pipeline_dedup(
     maker: &Maker,
     key: PipelineKey,
@@ -746,7 +814,7 @@ fn make_pipeline_dedup(
     primed: &Mutex<bool>,
 ) -> wgpu::RenderPipeline {
     if maker.dedup_shader_compile {
-        let mut done = primed.lock().unwrap();
+        let mut done = primed.lock().unwrap_or_else(|e| e.into_inner());
         if !*done {
             let p = crate::make_pipeline(
                 &maker.device,
@@ -782,7 +850,11 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
             _ => &maker.uber,
         };
         if maker.dedup_shader_compile {
-            let primed = modules.lock().unwrap().uber_primed[usize::from(early)].clone();
+            let primed = modules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .uber_primed[usize::from(early)]
+            .clone();
             make_pipeline_dedup(maker, job.key, fragment, &primed)
         } else {
             crate::make_pipeline(
@@ -798,13 +870,25 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
     } else {
         let mkey = (job.uid, job.key.early_z, job.aniso);
         let entry = {
-            let found = modules.lock().unwrap().take_cached(mkey);
+            let found = modules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_cached(mkey);
             found.unwrap_or_else(|| {
+                let mut queued = QueuedUse {
+                    modules,
+                    key: mkey,
+                    consumed: false,
+                };
                 let m = Arc::new(SharedModule {
                     module: maker.module(&job.uid, job.key.early_z, job.aniso),
                     primed: Mutex::new(false),
                 });
-                modules.lock().unwrap().finish(mkey, m)
+                queued.consumed = true;
+                modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finish(mkey, m)
             })
         };
         make_pipeline_dedup(maker, job.key, &entry.module, &entry.primed)
@@ -930,10 +1014,10 @@ impl Drop for Specializer {
         self.workers.take();
         self.pipelines.clear();
         self.uber.clear();
-        if let Ok(mut m) = self.modules.lock() {
-            m.cached.clear();
-            m.uses.clear();
-        }
+        let mut m = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+        m.cached.clear();
+        m.uses.clear();
+        drop(m);
         trim_heap();
     }
 }
@@ -1024,7 +1108,7 @@ impl Specializer {
                     .spawn(move || {
                         loop {
                             let job = {
-                                let mut jobs = queue.jobs.lock().unwrap();
+                                let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
                                 loop {
                                     if jobs.closed {
                                         return;
@@ -1035,22 +1119,28 @@ impl Specializer {
                                         jobs.active += 1;
                                         break j;
                                     }
-                                    jobs = queue.cond.wait(jobs).unwrap();
+                                    jobs = queue.cond.wait(jobs).unwrap_or_else(|e| e.into_inner());
                                 }
+                            };
+                            let active = ActiveJob {
+                                queue: &queue,
+                                is_uber: job.id == UBER,
+                                released: false,
                             };
                             #[cfg(test)]
                             queue.hold(&job);
-                            let made = make(&maker, &modules, &job);
-                            let drained = {
-                                let mut jobs = queue.jobs.lock().unwrap();
-                                jobs.active -= 1;
-                                if job.id == UBER {
-                                    jobs.making_uber -= 1;
-                                    queue.cond.notify_all();
-                                }
-                                jobs.drained()
-                            };
-                            if tx.send(made).is_err() {
+                            let result =
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    make(&maker, &modules, &job)
+                                })) {
+                                    Ok(made) => WorkResult::Made(made),
+                                    Err(_) => WorkResult::Failed {
+                                        key: job.key,
+                                        id: job.id,
+                                    },
+                                };
+                            let drained = active.finish();
+                            if tx.send(result).is_err() {
                                 return;
                             }
                             if drained {
@@ -1074,6 +1164,28 @@ impl Specializer {
             self.uids.push((uid, aniso));
             self.uids.len() as u32 - 1
         })
+    }
+
+    fn note_result(&mut self, res: WorkResult) {
+        match res {
+            WorkResult::Made(made) => self.note(made),
+            WorkResult::Failed { key, id } => self.note_failed(key, id),
+        }
+    }
+
+    /// Clears a pending pipeline entry whose background compilation panicked so `finish` and
+    /// `make_now` cannot deadlock waiting for a completion that will never arrive.
+    fn note_failed(&mut self, key: PipelineKey, id: u32) {
+        if id == UBER {
+            if self.uber.get(&key).is_some_and(|u| u.pipeline.is_none()) {
+                self.uber.remove(&key);
+                self.uber_pending = self.uber_pending.saturating_sub(1);
+            }
+            return;
+        }
+        if matches!(self.pipelines.get(&(key, id)), Some(None)) {
+            self.pipelines.remove(&(key, id));
+        }
     }
 
     /// Keeps a pipeline made, here or on a thread; one made twice (on the spot while a thread
@@ -1161,10 +1273,10 @@ impl Specializer {
         }
         self.modules
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .note_queued((uid, key.early_z, aniso));
         let w = self.workers();
-        let mut jobs = w.queue.jobs.lock().unwrap();
+        let mut jobs = w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
         match ask {
             Ask::Draw => jobs.needed.push_back(job),
             Ask::Saved | Ask::Shipped => jobs.warming.push_back(job),
@@ -1192,7 +1304,7 @@ impl Specializer {
             if needed && !u.needed && u.pipeline.is_none() {
                 u.needed = true;
                 if let Some(w) = &self.workers {
-                    let mut jobs = w.queue.jobs.lock().unwrap();
+                    let mut jobs = w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(at) = jobs.later.iter().position(|j| j.key == key) {
                         let job = jobs.later.remove(at).expect("the job");
                         jobs.uber.push_back(job);
@@ -1244,7 +1356,7 @@ impl Specializer {
             aniso: false,
         };
         let w = self.workers();
-        let mut jobs = w.queue.jobs.lock().unwrap();
+        let mut jobs = w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if needed {
             jobs.uber.push_back(job);
         } else {
@@ -1352,7 +1464,7 @@ impl Specializer {
             // Their jobs go: made already.
             let mut dropped = Vec::new();
             if let Some(q) = &queue {
-                let mut guard = q.jobs.lock().unwrap();
+                let mut guard = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
                 let jobs = &mut *guard;
                 for list in [&mut jobs.needed, &mut jobs.warming] {
                     list.retain(|j| {
@@ -1366,7 +1478,7 @@ impl Specializer {
                 }
             }
             if !dropped.is_empty() {
-                let mut m = self.modules.lock().unwrap();
+                let mut m = self.modules.lock().unwrap_or_else(|e| e.into_inner());
                 for k in dropped {
                     m.cancel_queued(k);
                 }
@@ -1378,7 +1490,7 @@ impl Specializer {
         self.stats.on_the_spot += n as u32;
         if let Some(q) = &queue {
             let mut dropped = Vec::new();
-            let mut guard = q.jobs.lock().unwrap();
+            let mut guard = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let jobs = &mut *guard;
             let mut ours = Vec::new();
             for list in [&mut jobs.needed, &mut jobs.warming] {
@@ -1400,7 +1512,7 @@ impl Specializer {
             }
             drop(guard);
             if !dropped.is_empty() {
-                let mut m = self.modules.lock().unwrap();
+                let mut m = self.modules.lock().unwrap_or_else(|e| e.into_inner());
                 for k in dropped {
                     m.cancel_queued(k);
                 }
@@ -1417,7 +1529,7 @@ impl Specializer {
             }
             // One still waiting is made here; with none, the threads are making them.
             let job = queue.as_ref().and_then(|q| {
-                let mut jobs = q.jobs.lock().unwrap();
+                let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
                 let at = jobs
                     .needed
                     .iter()
@@ -1425,7 +1537,7 @@ impl Specializer {
                 jobs.needed.remove(at)
             });
             let made = match job {
-                Some(j) => Some(make(&self.maker, &self.modules, &j)),
+                Some(j) => Some(WorkResult::Made(make(&self.maker, &self.modules, &j))),
                 None => match (&self.workers, &mut patience) {
                     (Some(w), Some(until)) => {
                         let until = *until.get_or_insert_with(|| Instant::now() + THREAD_PATIENCE);
@@ -1444,7 +1556,7 @@ impl Specializer {
                 },
             };
             match made {
-                Some(m) => self.note(m),
+                Some(m) => self.note_result(m),
                 None => {
                     // No threads (none were asked for), or those making the rest have taken
                     // longer than a draw waits for them: each made here too, the first made
@@ -1480,16 +1592,20 @@ impl Specializer {
     /// How many shader modules and pending module uses remain in the cache (tests).
     #[cfg(test)]
     pub(crate) fn module_cache_counts(&self) -> (usize, usize) {
-        let m = self.modules.lock().unwrap();
+        let m = self.modules.lock().unwrap_or_else(|e| e.into_inner());
         (m.cached_len(), m.uses.len())
     }
 
     /// How many uber pipelines the threads are making (tests).
     #[cfg(test)]
     pub(crate) fn making_uber(&self) -> usize {
-        self.workers
-            .as_ref()
-            .map_or(0, |w| w.queue.jobs.lock().unwrap().making_uber)
+        self.workers.as_ref().map_or(0, |w| {
+            w.queue
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .making_uber
+        })
     }
 
     /// Holds the lists' pipelines back until what it returns is dropped ([`ListsHeld`]).
@@ -1504,14 +1620,15 @@ impl Specializer {
 
     /// Whether the lists' pipelines are held back.
     pub(crate) fn lists_held(&self) -> bool {
-        (self.workers.as_ref()).is_some_and(|w| w.queue.jobs.lock().unwrap().held > 0)
+        (self.workers.as_ref())
+            .is_some_and(|w| w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).held > 0)
     }
 
     /// The jobs waiting: specialized pipelines, and uber ones (tests).
     #[cfg(test)]
     pub(crate) fn queued(&self) -> (usize, usize) {
         self.workers.as_ref().map_or((0, 0), |w| {
-            let j = w.queue.jobs.lock().unwrap();
+            let j = w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
             (
                 j.needed.len() + j.warming.len(),
                 j.uber.len() + j.later.len(),
@@ -1523,7 +1640,11 @@ impl Specializer {
     #[cfg(test)]
     pub(crate) fn pause(&mut self, paused: bool) {
         let w = self.workers();
-        w.queue.jobs.lock().unwrap().paused = paused;
+        w.queue
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused = paused;
         w.queue.cond.notify_all();
     }
 
@@ -1531,7 +1652,7 @@ impl Specializer {
     #[cfg(test)]
     pub(crate) fn hold(&mut self, hold: Hold) {
         let w = self.workers();
-        w.queue.jobs.lock().unwrap().hold = hold;
+        w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).hold = hold;
         w.queue.cond.notify_all();
     }
 
@@ -1539,7 +1660,7 @@ impl Specializer {
     #[cfg(test)]
     pub(crate) fn holds(&self, key: PipelineKey, id: u32) -> bool {
         self.workers.as_ref().is_some_and(|w| {
-            let jobs = w.queue.jobs.lock().unwrap();
+            let jobs = w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
             jobs.held_jobs.contains(&(key, id))
         })
     }
@@ -1547,9 +1668,9 @@ impl Specializer {
     /// Takes the pipelines the threads have made since.
     pub(crate) fn collect(&mut self) {
         let Some(w) = &self.workers else { return };
-        let made: Vec<Made> = w.made.try_iter().collect();
+        let made: Vec<WorkResult> = w.made.try_iter().collect();
         for m in made {
-            self.note(m);
+            self.note_result(m);
         }
     }
 
@@ -1587,7 +1708,7 @@ impl Specializer {
                 }
             };
             match made {
-                Some(m) => self.note(m),
+                Some(m) => self.note_result(m),
                 None => break,
             }
         }
@@ -1932,5 +2053,53 @@ mod tests {
         assert_eq!(s.buckets, [(4, false), (1, true)]);
         s.touch((4, true));
         assert_eq!(s.buckets, [(1, true), (4, true)]);
+    }
+
+    /// An unwinding worker job releases `active` and `making_uber` via [`ActiveJob`], and a
+    /// poisoned `Queue::jobs` mutex does not panic [`ListsHeld::drop`] or [`Workers::drop`].
+    #[test]
+    fn active_job_and_poisoned_queue_recover_cleanly() {
+        let queue = Arc::new(Queue::default());
+        {
+            let mut jobs = queue.jobs.lock().unwrap();
+            jobs.active = 1;
+            jobs.making_uber = 1;
+        }
+        let q = queue.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = ActiveJob {
+                queue: &q,
+                is_uber: true,
+                released: false,
+            };
+            panic!("simulated shader compile panic");
+        }));
+        assert!(res.is_err());
+        {
+            let jobs = queue.jobs.lock().unwrap();
+            assert_eq!(jobs.active, 0);
+            assert_eq!(jobs.making_uber, 0);
+            assert!(jobs.drained());
+        }
+
+        // Poison queue.jobs and verify ListsHeld::drop and Workers::drop recover without panicking.
+        let hold = ListsHeld::new(queue.clone());
+        let q = queue.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = q.jobs.lock().unwrap();
+            panic!("poison queue mutex");
+        })
+        .join();
+        assert!(queue.jobs.is_poisoned());
+        drop(hold);
+        assert_eq!(queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).held, 0);
+        let (_tx, rx) = mpsc::channel();
+        let workers = Workers {
+            queue: queue.clone(),
+            made: rx,
+            threads: Vec::new(),
+        };
+        drop(workers);
+        assert!(queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).closed);
     }
 }

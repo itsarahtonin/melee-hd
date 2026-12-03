@@ -726,7 +726,7 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
         s.push_str("    let reg = bp(0xE9u + u32(i / 2));\n");
         s.push_str("    var v: u32;\n");
         s.push_str(
-            "    if (i % 2) != 0 { v = bits(reg, 0u, 12u); } else { v = bits(reg, 12u, 12u); }\n",
+            "    if (i % 2) == 0 { v = bits(reg, 0u, 12u); } else { v = bits(reg, 12u, 12u); }\n",
         );
         s.push_str("    return f32(v) / 256.0;\n}\n");
     }
@@ -910,7 +910,7 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
                     let _ = writeln!(s, "        let ma = {};", bp_expr(base));
                     let _ = writeln!(s, "        let mb = {};", bp_expr(base + 1));
                     let _ = writeln!(s, "        let mc = {};", bp_expr(base + 2));
-                    s.push_str("        let sc_ = i32(bits(ma, 22u, 2u) | (bits(mb, 22u, 2u) << 2u) | (bits(mc, 22u, 1u) << 4u));\n");
+                    s.push_str("        let sc_ = i32(bits(ma, 22u, 2u) | (bits(mb, 22u, 2u) << 2u) | (bits(mc, 22u, 2u) << 4u));\n");
                     s.push_str("        let sh_ = 17 - sc_;\n");
                     match bits(tind, 11, 2) {
                         1 => {
@@ -932,7 +932,7 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
                             s.push_str("        );\n");
                         }
                     }
-                    s.push_str("        if sh_ >= 0 { trans = trans >> vec2<u32>(u32(sh_)); } else { trans = trans << vec2<u32>(u32(-sh_)); }\n");
+                    s.push_str("        if sh_ >= 0 { trans = trans >> vec2<u32>(u32(sh_)); } else if -sh_ < 32 { trans = trans << vec2<u32>(u32(-sh_)); } else { trans = vec2<i32>(0); }\n");
                     if ind_add {
                         let _ = writeln!(s, "        tex_coord += {wrapped} + trans;");
                     } else {
@@ -1306,26 +1306,39 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
                 bp_expr(0xEF),
                 bp_expr(0xF0)
             );
-            s.push_str("    var ze = opaque(st.fog.x * 16777215.0) / f32(denom);\n");
+            s.push_str("    var ze: f32;\n");
+            s.push_str("    if denom == 0 {\n");
+            s.push_str("        ze = 0.0;\n");
+            s.push_str("    } else {\n");
+            s.push_str("        ze = opaque(st.fog.x * 16777215.0) / f32(denom);\n");
+            s.push_str("    }\n");
         } else {
             s.push_str("    var ze = st.fog.x * opaque(f32(z) / 16777215.0);\n");
         }
         if fog_range {
+            s.push_str("    if st.fog.z != 0.0 {\n");
             let _ = writeln!(
                 s,
-                "    let offset = opaque(f32(ex) - f32(i32({} & 0x3FFu) - 342)) / st.fog.z;",
+                "        let offset = opaque(f32(ex) - f32(i32({} & 0x3FFu) - 342)) / st.fog.z;",
                 bp_expr(0xE8)
             );
-            s.push_str("    let index = clamp(9.0 - opaque(abs(offset) * 9.0), 0.0, 9.0);\n");
-            s.push_str("    let lower = i32(index);\n");
-            s.push_str("    let upper = lower + 1;\n");
-            s.push_str("    let kl = fog_k(lower) * 4.0;\n");
-            s.push_str("    let ku = fog_k(upper) * 4.0;\n");
-            s.push_str("    let factor = opaque(f32(upper) - index);\n");
-            s.push_str("    let kk = opaque(kl * factor) + opaque(ku * (1.0 - factor));\n");
-            s.push_str("    ze = opaque(ze) * opaque(sqrt(opaque(offset * offset) + opaque(kk * kk)) / kk);\n");
+            s.push_str("        let index = clamp(9.0 - opaque(abs(offset) * 9.0), 0.0, 9.0);\n");
+            s.push_str("        let lower = i32(index);\n");
+            s.push_str("        let upper = min(lower + 1, 9);\n");
+            s.push_str("        let kl = fog_k(lower) * 4.0;\n");
+            s.push_str("        let ku = fog_k(upper) * 4.0;\n");
+            s.push_str("        let factor = opaque(f32(upper) - index);\n");
+            s.push_str("        let kk = opaque(kl * factor) + opaque(ku * (1.0 - factor));\n");
+            s.push_str("        if kk != 0.0 {\n");
+            s.push_str("            ze = opaque(ze) * opaque(sqrt(opaque(offset * offset) + opaque(kk * kk)) / kk);\n");
+            s.push_str("        }\n");
+            s.push_str("    }\n");
         }
         s.push_str("    ze = opaque(ze) - st.fog.y;\n");
+        s.push_str("    let ze_bits = bitcast<u32>(ze);\n");
+        s.push_str("    if (ze_bits & 0x7FFFFFFFu) >= 0x7F800000u {\n");
+        s.push_str("        ze = select(0.0, 1.0, ze_bits == 0x7F800000u);\n");
+        s.push_str("    }\n");
         s.push_str("    var fog = opaque(clamp(ze, 0.0, 1.0));\n");
         match fsel {
             4 => s.push_str("    fog = 1.0 - opaque(exp2(-8.0 * fog));\n"),

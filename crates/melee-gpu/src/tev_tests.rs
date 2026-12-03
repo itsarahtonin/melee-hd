@@ -444,6 +444,145 @@ fn fog_range_configs_draw_as_the_uber_shader() {
     assert_eq!(checked, 2);
 }
 
+/// Fog-range packing (`GXSetFogRangeAdj`: even in bits 0..12, odd in bits 12..24), screen-center
+/// `upper = min(lower + 1, 9)` clamping, and `denom == 0` / `kk == 0.0` / `st.fog.z == 0.0` guards
+/// match between the uber shader (`gx.wgsl`) and specialized shaders (`tev_gen.rs`).
+#[test]
+fn fog_range_packing_and_zero_denom_parity() {
+    let Some(mut r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    let (ids, levels) = textures(&mut r, &mut Rng(0x1234_5678_9ABC_DEF0));
+
+    let full_quad = |z: f32| {
+        let corner = |x: f32, y: f32| {
+            let mut v = GpuVertex::zeroed();
+            v.pos = [x, y, z, 1.0];
+            v.c0 = [0, 0, 0, 255];
+            v
+        };
+        let (a, b, c, d) = (
+            corner(-1.0, 1.0),
+            corner(1.0, 1.0),
+            corner(1.0, -1.0),
+            corner(-1.0, -1.0),
+        );
+        [a, b, c, a, c, d]
+    };
+
+    let base_fog_state = || {
+        let mut s = State::new();
+        s.bp[0x00] = 0; // 1 TEV stage, 0 texgens, 0 indirect
+        s.bp[0x28] = 0; // stage 0: ras0, no texture
+        // Output ras0 (black) so fog blends cleanly toward white fog color.
+        s.bp[0xC0] = 15 << 12 | 15 << 8 | 15 << 4 | 10 | 1 << 19;
+        s.bp[0xC1] = 7 << 13 | 7 << 10 | 7 << 7 | 5 << 4 | 1 << 19;
+        s.bp[0xF3] = 7 << 16 | 7 << 19; // alpha test always pass
+        s.bp[0xF2] = 0xFF_FFFF; // white fog color
+        s
+    };
+
+    // Case 1: Ortho linear fog with range adjustment; even table entries small (0x040 -> k=0.25),
+    // odd entries large (0x400 -> k=4.0), packed per GXSetFogRangeAdj (even in bits 0..12, odd in
+    // bits 12..24). At ex=0 (index=0, lower=0), fixed packing uses even entry 0x040 (kk=1.0 ->
+    // scale sqrt(2) -> fi ~ 90), whereas swapped packing would read 0x400 (kk=16.0 -> fi ~ 64).
+    // At screen center ex=320 (index=9, lower=9), upper clamps to 9 instead of reading BP 0xEE.
+    let mut s = base_fog_state();
+    // A = 0.5 (f32 bits 0x3F00_0000 -> exp 126, mant 0), C = 0.0, ortho (bit 20 = 1), linear (fsel = 2).
+    s.bp[0xEE] = 126 << 11;
+    s.bp[0xF1] = (2 << 21) | (1 << 20);
+    s.bp[0xE8] = (1 << 10) | (320 + 342);
+    for reg in 0xE9..=0xED {
+        s.bp[reg] = 0x040 | (0x400 << 12);
+    }
+    let vs = full_quad(0.5); // screen_z = 16777215 * 0.5 -> ze before range = 0.25
+    let uber = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Off);
+    let edge_r = uber.0[0];
+    let center_r = uber.0[320 * 4];
+    assert!(
+        edge_r > 80,
+        "expected even fog_k(0)=0x040 at ex=0 (fi~90), got {edge_r}"
+    );
+    assert!(
+        (60..=68).contains(&center_r),
+        "expected clamped fog_k(9)=0x400 at screen center (fi~64), got {center_r}"
+    );
+    if !crate::needs::serial(&r.device) {
+        let special = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Sync);
+        assert_eq!(uber, special, "fog-range packing uber vs specialized");
+    }
+
+    // Case 2: Perspective fog with denom == 0 and all-zero fog_k table (kk == 0.0).
+    // Must not produce NaN or diverge between uber and specialized.
+    let mut s2 = base_fog_state();
+    // z at pos.z=0.5 is i32(16777215.0 * 0.5) = 8388607; with b_shift=0, b_m=8388607 makes denom=0.
+    s2.bp[0xEE] = 127 << 11; // A = 1.0
+    s2.bp[0xEF] = 8_388_607;
+    s2.bp[0xF0] = 0;
+    s2.bp[0xF1] = 2 << 21; // perspective linear fog, C = 0.0
+    s2.bp[0xE8] = (1 << 10) | (320 + 342);
+    for reg in 0xE9..=0xED {
+        s2.bp[reg] = 0; // kk == 0.0 everywhere
+    }
+    let uber2 = draw(&mut r, &s2, &vs, ids, levels, MODE_DRAW, TevMode::Off);
+    assert_eq!(uber2.0[0], 0, "denom == 0 should yield zero fog");
+    if !crate::needs::serial(&r.device) {
+        let special2 = draw(&mut r, &s2, &vs, ids, levels, MODE_DRAW, TevMode::Sync);
+        assert_eq!(uber2, special2, "zero-denom / zero-kk uber vs specialized");
+    }
+
+    // Case 3: st.fog.z == 0.0 (uninitialized viewport width) with range adjustment enabled.
+    let draw_zero_fog_z = |r: &mut Renderer, s: &State, tev_mode: TevMode| {
+        r.tev.mode = tev_mode;
+        r.pending_clear = PendingClear {
+            color: Some([10, 200, 30, 140]),
+            depth: Some(0x80_0000),
+        };
+        let key = PipelineKey {
+            blend: None,
+            const_alpha: false,
+            write_color: true,
+            write_alpha: true,
+            depth_compare: Some(7),
+            depth_write: true,
+            early_z: false,
+            vertices: Default::default(),
+        };
+        let first = r.indices.len() as u32;
+        r.push_in_order(&vs, 0);
+        let mut u = Renderer::uniforms_of(s, levels, [MODE_DRAW, 0, 0, 0]);
+        u.depth = [16_777_215.0, 16_777_215.0, 0.0, 0.0];
+        u.fog[2] = 0.0;
+        let uniform = r.push_uniforms(&u);
+        r.pipeline(key);
+        r.bind_group(ids);
+        let tev = r.specialized(s, key, MODE_DRAW);
+        r.push_command(crate::Command {
+            pipeline: key,
+            tev,
+            uniform,
+            textures: ids,
+            texgens: 0,
+            first,
+            count: vs.len() as u32,
+            scissor: [0, 0, EFB_WIDTH, EFB_HEIGHT],
+        });
+        r.flush();
+        r.read_efb()
+    };
+    let uber3 = draw_zero_fog_z(&mut r, &s, TevMode::Off);
+    assert!(
+        (60..=68).contains(&uber3[0]),
+        "st.fog.z == 0.0 should skip range adjustment cleanly (fi~64), got {}",
+        uber3[0]
+    );
+    if !crate::needs::serial(&r.device) {
+        let special3 = draw_zero_fog_z(&mut r, &s, TevMode::Sync);
+        assert_eq!(uber3, special3, "st.fog.z == 0.0 uber vs specialized");
+    }
+}
+
 /// Specialized WGSL emits only the configuration's active stages, maps and modes — never the
 /// full uber `bp` switch or dead helpers (which made FXC take tens of seconds per shader on
 /// DX12) — and omits anisotropic sampling when anisotropic filtering is off or the texture
