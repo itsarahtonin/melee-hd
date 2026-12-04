@@ -506,16 +506,66 @@ mod chain {
                 enable_cache: false,
                 adapter_info: None,
             };
+            let mut cmd = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("librashader load cmd"),
+            });
             let chain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                FilterChainWgpu::load_from_path(
+                let parsed = librashader_presets::ShaderPreset::try_parse(
                     path,
                     librashader_presets::ShaderFeatures::NONE,
+                )
+                .map_err(|e| message(&e))?;
+                FilterChainWgpu::load_from_preset_deferred(
+                    parsed,
                     device,
                     queue,
+                    &mut cmd,
                     Some(&options),
                 )
                 .map_err(|e| message(&e))
             }));
+            let chain = match chain {
+                Ok(Ok(chain)) => {
+                    if cancelled.load(Ordering::Acquire) {
+                        Ok(Err("cancelled".to_owned()))
+                    } else {
+                        let submission = {
+                            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+                            queue.submit([cmd.finish()])
+                        };
+                        let _g = crate::lost::guard(crate::lost::Op::DevicePoll);
+                        let mut waited = Ok(());
+                        loop {
+                            if cancelled.load(Ordering::Acquire) {
+                                waited = Err("cancelled".to_owned());
+                                break;
+                            }
+                            match crate::lost::poll(
+                                device,
+                                wgpu::PollType::Wait {
+                                    submission_index: Some(submission.clone()),
+                                    timeout: Some(std::time::Duration::from_secs(1)),
+                                },
+                            ) {
+                                Ok(_) => break,
+                                Err(crate::lost::Failed::Poll(wgpu::PollError::Timeout)) => {
+                                    continue;
+                                }
+                                Err(crate::lost::Failed::Lost) => {
+                                    waited = Err("the GPU device was lost".to_owned());
+                                    break;
+                                }
+                                Err(crate::lost::Failed::Poll(e)) => {
+                                    waited = Err(message(&e));
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(waited.map(|()| chain))
+                    }
+                }
+                other => other,
+            };
             let oom_err = pollster::block_on(oom_scope.pop());
             let val_err = pollster::block_on(val_scope.pop());
             (chain, val_err.or(oom_err))
@@ -543,6 +593,17 @@ mod chain {
                 } else {
                     i += 1;
                 }
+            }
+        }
+
+        /// Returns true when the currently tracked preset source matches `screen` without
+        /// allocating a `PathBuf`.
+        pub(crate) fn matches_screen(&self, screen: &crate::post::Screen) -> bool {
+            match (&self.source, screen) {
+                (None, crate::post::Screen::None | crate::post::Screen::Crt) => true,
+                (Some(Source::File(a)), crate::post::Screen::Preset(b)) => a == b,
+                (Some(Source::Royale(a)), crate::post::Screen::Royale(b)) => a == b,
+                _ => false,
             }
         }
 
@@ -624,7 +685,8 @@ mod chain {
 
         /// Since when the preset asked for has been loading, while it is.
         pub fn loading_since(&mut self) -> Option<Instant> {
-            (self.state() == State::Loading)
+            self.poll(false);
+            (self.source.is_some() && self.chain.is_none() && self.failed.is_none())
                 .then_some(self.since)
                 .flatten()
         }
@@ -721,6 +783,15 @@ mod chain {
     }
 
     impl Preset {
+        pub(crate) fn matches_screen(&self, screen: &crate::post::Screen) -> bool {
+            match (&self.source, screen) {
+                (None, crate::post::Screen::None | crate::post::Screen::Crt) => true,
+                (Some(Source::File(a)), crate::post::Screen::Preset(b)) => a == b,
+                (Some(Source::Royale(a)), crate::post::Screen::Royale(b)) => a == b,
+                _ => false,
+            }
+        }
+
         pub fn want(&mut self, source: Option<&Source>, _: &wgpu::Device, _: &wgpu::Queue) {
             self.source = source.cloned();
         }

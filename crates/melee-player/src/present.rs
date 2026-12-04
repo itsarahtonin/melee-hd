@@ -156,9 +156,9 @@ static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Fi
 /// Monotonic generation bumped on every [`set_filters`] call so [`Blit`] only clones `FILTERS`
 /// when it actually changes.
 static FILTERS_VER: AtomicU64 = AtomicU64::new(0);
-/// The Screen filter's preset as the window's present last found it, and the filters it was
-/// asked for in ([`preset_state`]).
-static PRESET: Mutex<Option<(melee_gpu::post::Filters, melee_gpu::preset::State)>> =
+/// The Screen filter's preset as the window's present last found it, with the [`FILTERS_VER`]
+/// generation and filters it was asked for in ([`preset_state`]).
+static PRESET: Mutex<Option<(u64, melee_gpu::post::Filters, melee_gpu::preset::State)>> =
     Mutex::new(None);
 /// Since when the Screen filter's preset has been loading, as the window's present last found
 /// it ([`preset_loading_since`]).
@@ -343,8 +343,9 @@ pub fn set_filters(anisotropy: melee_gpu::Anisotropy, filters: melee_gpu::post::
 /// The preset `screen` draws through as the present last found it: loading, ready, or why it
 /// can't draw (the settings panel says so); none while the present hasn't been asked for it.
 pub fn preset_state(screen: &melee_gpu::post::Screen) -> Option<melee_gpu::preset::State> {
+    let ver = FILTERS_VER.load(Ordering::Acquire);
     match &*PRESET.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((filters, state)) if filters.screen == *screen => Some(state.clone()),
+        Some((v, filters, state)) if *v == ver && filters.screen == *screen => Some(state.clone()),
         _ => None,
     }
 }
@@ -727,6 +728,7 @@ impl PresetNotice {
             }
         } else {
             self.seen = None;
+            self.shown = None;
         }
     }
 
@@ -986,9 +988,9 @@ impl Blit {
         }
     }
 
-    /// Runs `f` with the current [`FILTERS`], refreshing the per-`Blit` cache only when
-    /// [`FILTERS_VER`] advances.
-    fn with_filters<R>(&self, f: impl FnOnce(&melee_gpu::post::Filters) -> R) -> R {
+    /// Runs `f` with the current [`FILTERS`] and its [`FILTERS_VER`], refreshing the per-`Blit`
+    /// cache only when [`FILTERS_VER`] advances.
+    fn with_filters<R>(&self, f: impl FnOnce(u64, &melee_gpu::post::Filters) -> R) -> R {
         let mut cache = self.filters_cache.lock().unwrap_or_else(|e| e.into_inner());
         let ver = FILTERS_VER.load(Ordering::Acquire);
         if cache.0 != ver {
@@ -996,7 +998,7 @@ impl Blit {
             cache.1.clone_from(&guard);
             cache.0 = FILTERS_VER.load(Ordering::Acquire);
         }
-        f(&cache.1)
+        f(cache.0, &cache.1)
     }
 
     /// The notice of a preset that failed, at `now`, while it's shown.
@@ -1020,7 +1022,9 @@ impl Blit {
         w: u32,
         h: u32,
     ) -> Option<wgpu::SubmissionIndex> {
-        self.with_filters(|filters| self.draw_filtered(gpu, frame, view, w, h, filters))
+        self.with_filters(|ver, filters| {
+            self.draw_filtered_ver(gpu, frame, view, w, h, ver, filters)
+        })
     }
 
     /// Encodes [`Blit::draw`] into `encoder` without submitting it so the caller can fold
@@ -1034,12 +1038,13 @@ impl Blit {
         w: u32,
         h: u32,
     ) {
-        self.with_filters(|filters| {
-            self.encode_filtered(gpu, encoder, frame, view, (w, h), filters)
+        self.with_filters(|ver, filters| {
+            self.encode_filtered(gpu, encoder, frame, view, (w, h), ver, filters)
         });
     }
 
     /// [`Blit::draw`] through `filters`.
+    #[cfg(test)]
     fn draw_filtered(
         &self,
         gpu: &Gpu,
@@ -1049,8 +1054,23 @@ impl Blit {
         h: u32,
         filters: &melee_gpu::post::Filters,
     ) -> Option<wgpu::SubmissionIndex> {
+        let ver = FILTERS_VER.load(Ordering::Acquire);
+        self.draw_filtered_ver(gpu, frame, view, w, h, ver, filters)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_filtered_ver(
+        &self,
+        gpu: &Gpu,
+        frame: Option<&wgpu::Texture>,
+        view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        ver: u64,
+        filters: &melee_gpu::post::Filters,
+    ) -> Option<wgpu::SubmissionIndex> {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        self.encode_filtered(gpu, &mut encoder, frame, view, (w, h), filters);
+        self.encode_filtered(gpu, &mut encoder, frame, view, (w, h), ver, filters);
         let submission = {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
             gpu.queue.submit([encoder.finish()])
@@ -1059,6 +1079,7 @@ impl Blit {
     }
 
     /// Encodes [`Blit::draw`] through `filters` into `encoder`.
+    #[allow(clippy::too_many_arguments)]
     fn encode_filtered(
         &self,
         gpu: &Gpu,
@@ -1066,6 +1087,7 @@ impl Blit {
         frame: Option<&wgpu::Texture>,
         view: &wgpu::TextureView,
         (w, h): (u32, u32),
+        ver: u64,
         filters: &melee_gpu::post::Filters,
     ) {
         let device = &gpu.device;
@@ -1092,18 +1114,21 @@ impl Blit {
                 gpu.timer.as_ref(),
             );
             let state = post.preset_state();
-            *PRESET_LOADING.lock().unwrap_or_else(|e| e.into_inner()) = post.preset_loading_since();
-            (self.notice.lock().unwrap_or_else(|e| e.into_inner())).found(
-                &filters.screen,
-                &state,
-                Instant::now(),
-            );
-            let mut preset = PRESET.lock().unwrap_or_else(|e| e.into_inner());
-            if preset
-                .as_ref()
-                .is_none_or(|(f, s)| f != filters || s != &state)
-            {
-                *preset = Some((filters.clone(), state));
+            if FILTERS_VER.load(Ordering::Acquire) == ver {
+                *PRESET_LOADING.lock().unwrap_or_else(|e| e.into_inner()) =
+                    post.preset_loading_since();
+                (self.notice.lock().unwrap_or_else(|e| e.into_inner())).found(
+                    &filters.screen,
+                    &state,
+                    Instant::now(),
+                );
+                let mut preset = PRESET.lock().unwrap_or_else(|e| e.into_inner());
+                if preset
+                    .as_ref()
+                    .is_none_or(|(v, f, s)| *v != ver || f != filters || s != &state)
+                {
+                    *preset = Some((ver, filters.clone(), state));
+                }
             }
             return;
         }
@@ -1112,6 +1137,7 @@ impl Blit {
             post.forget_preset(device, &gpu.queue);
             post.release_unused(&melee_gpu::post::Filters::OFF);
             *PRESET_LOADING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *PRESET.lock().unwrap_or_else(|e| e.into_inner()) = None;
             (self.notice.lock().unwrap_or_else(|e| e.into_inner())).found(
                 &melee_gpu::post::Screen::None,
                 &melee_gpu::preset::State::Off,
@@ -1193,6 +1219,10 @@ pub struct Shown {
     presents: u64,
     displayed: Vec<crate::feedback::Displayed>,
     fixed_period: Option<Duration>,
+    /// Next retry time when surface recreation failed transiently, plus backoff & once-log state.
+    surface_retry_at: Option<Instant>,
+    surface_backoff: Duration,
+    surface_failed_logged: bool,
 }
 
 /// The window's icon (icon/window.rgba, 64 by 64 RGBA pixels, which icon/make.py draws).
@@ -1294,7 +1324,15 @@ impl Shown {
             presents: 0,
             displayed: Vec::new(),
             fixed_period: None,
+            surface_retry_at: None,
+            surface_backoff: Duration::from_millis(50),
+            surface_failed_logged: false,
         }
+    }
+
+    /// Next deadline to retry recreating a lost surface while paused/idle, if recreation failed.
+    pub fn surface_retry_at(&self) -> Option<Instant> {
+        self.surface_retry_at
     }
 
     /// The window's presentation feedback.
@@ -1358,6 +1396,16 @@ impl Shown {
         surface.configure(&gpu.device, &self.config);
     }
 
+    fn record_surface_retry(&mut self, why: &str) {
+        if !self.surface_failed_logged {
+            eprintln!("window surface lost and could not be recreated yet: {why}");
+            self.surface_failed_logged = true;
+        }
+        let now = Instant::now();
+        self.surface_retry_at = Some(now + self.surface_backoff);
+        self.surface_backoff = (self.surface_backoff * 2).min(Duration::from_millis(500));
+    }
+
     /// Recreates the window's swap-chain surface after `CurrentSurfaceTexture::Lost`, dropping
     /// the old surface first so Vulkan/DXGI never report the window in use, preserving the
     /// surface format when still supported (or rebuilding `Blit` if it changed), and rebinding
@@ -1368,11 +1416,16 @@ impl Shown {
         }
         self.feedback.end();
         self.surface = None;
-        let Ok(surface) = gpu.instance.create_surface(self.window.clone()) else {
-            return;
+        let surface = match gpu.instance.create_surface(self.window.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.record_surface_retry(&e.to_string());
+                return;
+            }
         };
         let caps = surface.get_capabilities(&gpu.adapter);
         if caps.formats.is_empty() {
+            self.record_surface_retry("no supported surface formats");
             return;
         }
         let format = if caps.formats.contains(&self.config.format) {
@@ -1419,6 +1472,9 @@ impl Shown {
         self.feedback = crate::feedback::Feedback::new(&gpu.adapter, &surface, &self.window);
         self.displayed.clear();
         self.surface = Some(surface);
+        self.surface_retry_at = None;
+        self.surface_backoff = Duration::from_millis(50);
+        self.surface_failed_logged = false;
         self.window.request_redraw();
     }
 
@@ -1429,7 +1485,9 @@ impl Shown {
     /// on a hidden Wayland window).
     fn acquire(&mut self, gpu: &Gpu) -> Option<wgpu::SurfaceTexture> {
         let Some(surface) = &self.surface else {
-            self.recreate_surface(gpu);
+            if self.surface_retry_at.is_none_or(|at| Instant::now() >= at) {
+                self.recreate_surface(gpu);
+            }
             return None;
         };
         let tex = {

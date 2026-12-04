@@ -505,9 +505,14 @@ struct App {
     /// allocations.
     pacing_buf: latency::PacingSnapshot,
     /// Consecutive `sync()` ticks whose OS/window refresh grid disagreed with `monitor_hz`, plus
-    /// rate limit for re-querying the monitor refresh rate.
+    /// backoff and last seen mismatched period so mixed-refresh multi-monitor setups don't
+    /// re-query the monitor every 500 ms on the tick thread.
     grid_mismatch_streak: u8,
     last_refresh_probe: Option<Instant>,
+    last_mismatch_period: Option<Duration>,
+    mismatch_backoff: Duration,
+    /// Swap-chain format the cached UI/overlay painters were built for.
+    surface_format: Option<wgpu::TextureFormat>,
     /// When the GPU finishes frames, and the frames it hasn't yet.
     gpu_done: Option<present::GpuDone>,
     inflight: VecDeque<InFlight>,
@@ -830,22 +835,40 @@ impl App {
     fn sync(&mut self) -> (jit::Policy, Option<jit::Grid>) {
         let mut expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
         let window = self.shown.as_ref().and_then(|s| s.feedback().grid());
-        let (mut grid, mismatched) = timing::refresh_grid_checked(expected, window);
-        if mismatched && self.args.refresh.is_none() {
+        let (mut grid, mismatched_period) = timing::refresh_grid_checked(expected, window);
+        if let Some(period) = mismatched_period
+            && self.args.refresh.is_none()
+        {
             self.grid_mismatch_streak = self.grid_mismatch_streak.saturating_add(1);
-            if self.grid_mismatch_streak >= 8
-                && self
-                    .last_refresh_probe
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
-            {
+            let period_changed = self.last_mismatch_period.is_none_or(|prev| {
+                let r = period.as_secs_f64() / prev.as_secs_f64();
+                !(0.99..=1.01).contains(&r)
+            });
+            let ready = if period_changed {
+                true
+            } else {
+                self.last_refresh_probe
+                    .is_none_or(|t| t.elapsed() >= self.mismatch_backoff)
+            };
+            if self.grid_mismatch_streak >= 8 && ready {
                 self.grid_mismatch_streak = 0;
                 self.last_refresh_probe = Some(Instant::now());
+                self.last_mismatch_period = Some(period);
+                let prev_hz = self.monitor_hz;
                 self.update_refresh();
+                if self.monitor_hz != prev_hz {
+                    self.mismatch_backoff = Duration::from_millis(500);
+                } else {
+                    self.mismatch_backoff =
+                        (self.mismatch_backoff * 2).min(Duration::from_secs(30));
+                }
                 expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
                 grid = timing::refresh_grid(expected, window);
             }
         } else {
             self.grid_mismatch_streak = 0;
+            self.last_mismatch_period = None;
+            self.mismatch_backoff = Duration::from_millis(500);
         }
         let immediate = self
             .shown
@@ -1058,7 +1081,8 @@ impl App {
     }
 
     /// Blocks until any in-flight scene load finishes and restores `self.session` without running
-    /// `after_tick`, for teardown and power-off paths where issuing new GPU work is unsafe.
+    /// `after_tick`, for teardown and power-off paths where issuing new GPU work or reopening
+    /// audio devices is unsafe/wasteful.
     fn drain_loading(&mut self) {
         let Some(pending) = self.loading.take() else {
             return;
@@ -1068,14 +1092,14 @@ impl App {
         self.snap = state.snap;
         self.paced.back = state.back;
         // Flush deferred console recording-setting and controller-handback state (pure CPU state,
-        // no GPU work) so `play_replay` / `set_aside` does not lose pending panel changes.
+        // no GPU or audio device work).
         self.flush_pending_panel_sync();
-        self.reconcile_session_after_load();
     }
 
     /// Runs the ticks that are due: controllers read, tick, and with Off its frame drawn and
-    /// presented. Returns when the next tick starts.
-    fn run_due(&mut self) -> Instant {
+    /// presented. Returns `(next_start, yielded)` where `yielded` is true when the per-turn
+    /// catch-up budget tripped and `about_to_wait` must yield back to winit.
+    fn run_due(&mut self) -> (Instant, bool) {
         const MAX_TICKS_PER_TURN: u32 = 4;
         const MAX_TURN_BUDGET: Duration = Duration::from_millis(50);
         let turn_start = Instant::now();
@@ -1086,18 +1110,19 @@ impl App {
             self.poll_loading(now);
             if let Some(pending) = &self.loading {
                 let poll = now + load::POLL;
-                return if pending.start() > now {
+                let next = if pending.start() > now {
                     poll.min(pending.start())
                 } else {
                     poll
                 };
+                return (next, false);
             }
             let held = self.hold.end(now);
             self.show_held(held);
             if self.can_start_early_load(now) {
                 let plan = self.plan_tick(now);
                 self.start_async_load(plan);
-                return now + load::POLL;
+                return (now + load::POLL, false);
             }
             let plan = self.plan_tick(now);
             if !self.sim_delay.is_zero() && !self.ended() {
@@ -1105,7 +1130,7 @@ impl App {
                 let have = self.pending_sample.is_some_and(|(t, _)| t == self.ticks);
                 if !have {
                     if now < poll_at {
-                        return poll_at;
+                        return (poll_at, false);
                     }
                     let pads = if self.panel_open() {
                         self.neutral_pads()
@@ -1116,12 +1141,12 @@ impl App {
                 }
             }
             if self.ended() || now < plan.start {
-                return plan.start;
+                return (plan.start, false);
             }
             if let Some(s) = &mut self.session
                 && !s.comm_wait_ready(now)
             {
-                return now + comm::WAIT_POLL;
+                return (now + comm::WAIT_POLL, false);
             }
             if self.ticks == 0
                 && self.viewer.is_none()
@@ -1137,13 +1162,13 @@ impl App {
                 self.run_tick(plan)
             };
             if !ran {
-                return plan.start;
+                return (plan.start, false);
             }
             // Yield back to the winit event loop between bursts on slow machines so window
             // close, resize, Settings, focus, and device-loss events are never starved.
             ran_ticks += 1;
             if ran_ticks >= MAX_TICKS_PER_TURN || turn_start.elapsed() >= MAX_TURN_BUDGET {
-                return Instant::now();
+                return (Instant::now(), true);
             }
         }
     }
@@ -2162,6 +2187,35 @@ impl App {
         saved
     }
 
+    /// Rebuilds cached UI/overlay painters if `Shown::recreate_surface` changed the swap-chain
+    /// pixel format after a `SurfaceError::Lost` event.
+    fn sync_surface_format(&mut self) {
+        let Some(shown) = &self.shown else {
+            return;
+        };
+        let format = shown.format();
+        if self.surface_format == Some(format) {
+            return;
+        }
+        self.surface_format = Some(format);
+        self.note_painter = None;
+        self.bar_painter = None;
+        if self.overlay.is_some() {
+            self.overlay = None;
+            self.set_overlay_mode(self.overlay_mode);
+        }
+        if let Some(shown) = &self.shown {
+            if let Some(f) = &mut self.front
+                && f.window.is_some()
+            {
+                f.window = Some(ui::Window::new(&self.gpu, shown));
+            }
+            if self.meter.is_some() {
+                self.meter = Some(ui::Window::new(&self.gpu, shown));
+            }
+        }
+    }
+
     /// [`App::draw_frame`] of `m`: the session's state, or the paced frames' copy of it while
     /// the session is the next tick's.
     fn draw_frame_of(
@@ -2172,6 +2226,7 @@ impl App {
         blend: Option<Blend<'_>>,
     ) -> Option<(latency::FrameTimes, present::Presented)> {
         let entered = Instant::now();
+        self.sync_surface_format();
         self.follow_scale();
         let last = self.frames.hsd.perf_host.take();
         self.frames.hsd.perf_host = Some(self.host_times.host(last));
@@ -3338,6 +3393,7 @@ impl App {
         if self.front.is_none() || self.shown.is_none() {
             return;
         }
+        self.sync_surface_format();
         self.sync_panel_state(false);
         let (Some(f), Some(shown)) = (&mut self.front, &mut self.shown) else {
             return;
@@ -3519,8 +3575,17 @@ impl App {
         } else {
             // Land the in-flight scene load through `after_tick` so Melee's parked `ticks`,
             // `still`, `hold`, and renderer handoff match the loaded scene when it returns.
+            // If that landing stopped or ended Melee, drop it instead of parking a dead session
+            // or leaking Melee's `self.stopped` onto the replay.
             self.finish_loading();
-            self.set_aside();
+            if self.stopped.is_some() || self.ended() {
+                if let Some(stop) = self.stopped.take() {
+                    self.last_stop = Some(stop);
+                }
+                self.power_off();
+            } else {
+                self.set_aside();
+            }
         }
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
@@ -3675,6 +3740,11 @@ impl App {
         self.inputs.rumble(self.motors);
         let aspect = self.aspect;
         self.set_aspect(aspect);
+        if std::mem::take(&mut self.audio_dirty_during_load)
+            && let Some(snd) = self.session.as_mut().and_then(|s| s.sound.as_mut())
+        {
+            snd.configure();
+        }
         // Melee's frame builder and renderer take the display settings as the panel shows them.
         self.displayed = None;
         if let Some(f) = &mut self.front {
@@ -3816,6 +3886,7 @@ impl App {
 
     /// The replay's frame shown again, with the viewer's bar over it, while it doesn't play.
     fn show_still(&mut self) {
+        self.sync_surface_format();
         let (Some(shown), Some(image)) = (&mut self.shown, &self.last_image) else {
             return;
         };
@@ -4322,6 +4393,7 @@ impl App {
     /// with it).
     fn restart(&mut self, _said: Option<String>) {
         self.power_off();
+        self.stopped = None;
         self.replay = None;
         self.drop_aside();
         if let Some(f) = &mut self.front {
@@ -4367,6 +4439,7 @@ impl ApplicationHandler for App {
                 self.meter = Some(ui::Window::new(&self.gpu, &shown));
             }
             progress::mark("the window shown");
+            self.surface_format = Some(shown.format());
             self.cursor.on_focus(shown.window.has_focus());
             self.shown = Some(shown);
             self.start_clock();
@@ -4576,6 +4649,7 @@ impl ApplicationHandler for App {
                 self.redraw_panel(event_loop);
             }
             WindowEvent::RedrawRequested if !self.has_session() => {
+                self.sync_surface_format();
                 let wait = self.meter(Instant::now());
                 if let (Some(w), Some(shown)) = (&mut self.meter, &mut self.shown) {
                     w.set_wait(wait.clone());
@@ -4596,6 +4670,16 @@ impl ApplicationHandler for App {
                         r.wait.cancel();
                     }
                 }
+            }
+            WindowEvent::RedrawRequested
+                if !paneled && self.viewer.as_ref().is_some_and(|v| !v.plays()) =>
+            {
+                self.show_still();
+            }
+            WindowEvent::RedrawRequested
+                if !paneled && (self.hold.holds(Instant::now()) || self.loading.is_some()) =>
+            {
+                self.show_again();
             }
             WindowEvent::KeyboardInput {
                 event:
@@ -4847,7 +4931,7 @@ impl ApplicationHandler for App {
             // next (it wakes for window events too), and a precise wait takes it the rest of the
             // way. The fixed timer only sleeps.
             for _ in 0..32 {
-                let next_tick = self.run_due();
+                let (next_tick, yielded) = self.run_due();
                 if self.ended()
                     || self.panel_asked()
                     || !self.pending_panel_actions.is_empty()
@@ -4857,7 +4941,8 @@ impl ApplicationHandler for App {
                     break;
                 }
                 let next = self.draw_due().map_or(next_tick, |f| f.min(next_tick));
-                if !self.pending_panel_actions.is_empty()
+                if yielded
+                    || !self.pending_panel_actions.is_empty()
                     || self.panel_settings_dirty
                     || self.panel_pauses()
                 {
@@ -4999,10 +5084,20 @@ impl ApplicationHandler for App {
                 return;
             }
         }
-        let poll = Instant::now() + pad_nav::POLL;
+        let now = Instant::now();
+        let retry_at = self
+            .shown
+            .as_ref()
+            .and_then(present::Shown::surface_retry_at);
+        if let (Some(at), Some(s)) = (retry_at, &self.shown)
+            && at <= now
+        {
+            s.window.request_redraw();
+        }
+        let poll = now + pad_nav::POLL;
         let flow = match self.front.as_mut().and_then(|f| f.window.as_mut()) {
             Some(w) if paneled => match w.repaint_at {
-                Some(t) if t <= Instant::now() => {
+                Some(t) if t <= now => {
                     w.repaint_at = None;
                     if let Some(s) = &self.shown {
                         s.window.request_redraw();
@@ -5013,6 +5108,15 @@ impl ApplicationHandler for App {
                 None => ControlFlow::WaitUntil(poll),
             },
             _ => ControlFlow::Wait,
+        };
+        let flow = match retry_at {
+            Some(at) if at > now => match flow {
+                ControlFlow::Wait => ControlFlow::WaitUntil(at),
+                ControlFlow::WaitUntil(t) => ControlFlow::WaitUntil(t.min(at)),
+                ControlFlow::Poll => ControlFlow::Poll,
+            },
+            Some(_) => ControlFlow::WaitUntil(now + Duration::from_millis(50)),
+            None => flow,
         };
         event_loop.set_control_flow(flow);
     }
@@ -5456,6 +5560,9 @@ fn run(
         pacing_buf: latency::PacingSnapshot::default(),
         grid_mismatch_streak: 0,
         last_refresh_probe: None,
+        last_mismatch_period: None,
+        mismatch_backoff: Duration::from_millis(500),
+        surface_format: None,
         gpu_done: None,
         inflight: VecDeque::new(),
         frame_lead: jit::Lead::new(args.jit_margin, Duration::from_secs_f64(0.5 / TICK_RATE)),

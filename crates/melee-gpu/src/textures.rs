@@ -775,7 +775,9 @@ impl Renderer {
 
     /// Drops textures unused for a while ([`to_evict`]).
     pub(crate) fn evict(&mut self) {
-        if self.decoded_bytes > TEXTURE_BUDGET || self.frame.is_multiple_of(60) {
+        let over_budget =
+            self.decoded_bytes > TEXTURE_BUDGET && self.decoded_bytes != self.evict_stalled_bytes;
+        if over_budget || self.frame.is_multiple_of(60) {
             // Keep paired native/scaled copy slots' `last_used` in lockstep (e.g. when the fast
             // material cache touches only `c.scaled`) so a live copy is never evicted.
             for c in self.gpu_copies.values() {
@@ -806,6 +808,7 @@ impl Renderer {
                 }
             }
             if !gone.is_empty() {
+                self.evict_stalled_bytes = 0;
                 let textures = &self.textures;
                 self.gpu_copies.retain(|_, c| {
                     c.id.is_none_or(|id| textures[id as usize].is_some())
@@ -818,6 +821,10 @@ impl Renderer {
                 self.bind_groups
                     .retain(|ids, _| ids.iter().all(|&id| textures[id as usize].is_some()));
                 self.materials_forget_dropped();
+            } else if self.decoded_bytes > TEXTURE_BUDGET {
+                self.evict_stalled_bytes = self.decoded_bytes;
+            } else {
+                self.evict_stalled_bytes = 0;
             }
         }
         // Prune stale texture bind groups even while decoded textures stay under budget.

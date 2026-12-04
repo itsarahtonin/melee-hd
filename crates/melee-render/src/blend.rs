@@ -1121,7 +1121,8 @@ pub fn blend_camera(a: &CameraView, b: &CameraView, t: f32) -> Option<CameraView
     let (da, db) = (Decomposed::of(&a.view_mtx), Decomposed::of(&b.view_mtx));
     let mut v = *b;
     match (da, db) {
-        (Some(da), Some(db)) if da.mirrored == db.mirrored => {
+        (Some(da), Some(db)) if da.mirrored != db.mirrored => return None,
+        (Some(da), Some(db)) => {
             let (ea, eb) = (da.eye(&a.view_mtx)?, db.eye(&b.view_mtx)?);
             let dot = quat_dot(da.q, db.q).abs().min(1.0);
             if exceeds(distance(ea, eb), CUT_DISTANCE) || exceeds(2.0 * dot.acos(), CUT_ANGLE) {
@@ -2309,5 +2310,29 @@ mod tests {
             .expect("the test's thread")
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn blend_camera_cuts_on_handedness_flip() {
+        let mut a = CameraView {
+            view_mtx: trs(0.0, 0.0, [1.0, 1.0, 1.0]),
+            projection: [1.0, 0.0, 1.0, 0.0],
+            projection_type: 0,
+            near: 1.0,
+            far: 100.0,
+            viewport: [0.0, 0.0, 640.0, 480.0],
+            scissor: [0, 0, 640, 480],
+        };
+        let mut b = a;
+        b.view_mtx = trs(0.0, 0.0, [-1.0, 1.0, 1.0]);
+        assert!(
+            blend_camera(&a, &b, 0.5).is_none(),
+            "handedness flip must cut instead of blending determinant through zero"
+        );
+        a.view_mtx = trs(0.0, 0.0, [-1.0, 1.0, 1.0]);
+        assert!(
+            blend_camera(&a, &b, 0.5).is_some(),
+            "same handedness should still blend cleanly"
+        );
     }
 }

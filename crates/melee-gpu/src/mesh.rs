@@ -72,6 +72,9 @@ pub struct Mesh {
     pub elements: Vec<u32>,
     /// The runs of `elements` each primitive (or several of a kind in a row) makes.
     pub runs: Vec<(Kind, Range<u32>)>,
+    /// Unmerged per-primitive runs of `elements`, populated only when `runs` merged adjacent
+    /// primitives of the same kind so two-pass early-Z draws can preserve FIFO primitive order.
+    pub(crate) prim_runs: Vec<(Kind, Range<u32>)>,
     /// The normals the list's last vertex leaves (the first `normal_count`), if it sends any.
     last_normals: Option<NormalCache>,
     /// The vertices the list sends, before sharing.
@@ -173,14 +176,29 @@ impl Mesh {
                 els.extend(e.iter().map(|&i| numbers[i]));
             });
             let end = mesh.elements.len() as u32;
-            match mesh.runs.last_mut() {
-                Some((k, r)) if *k == kind && r.end == start => r.end = end,
-                _ if start == end => {}
-                _ => mesh.runs.push((kind, start..end)),
+            if start < end {
+                mesh.prim_runs.push((kind, start..end));
+                match mesh.runs.last_mut() {
+                    Some((k, r)) if *k == kind && r.end == start => r.end = end,
+                    _ => mesh.runs.push((kind, start..end)),
+                }
             }
             at += len;
         }
+        if mesh.prim_runs.len() == mesh.runs.len() {
+            mesh.prim_runs.clear();
+        }
         Some(mesh)
+    }
+
+    /// Returns per-primitive runs when `per_primitive` is requested and the mesh merged adjacent
+    /// primitives; otherwise returns the coalesced `runs`.
+    pub(crate) fn runs_for(&self, per_primitive: bool) -> &[(Kind, Range<u32>)] {
+        if per_primitive && !self.prim_runs.is_empty() {
+            &self.prim_runs
+        } else {
+            &self.runs
+        }
     }
 
     /// The mesh in parts of about `limit` vertices each, whole elements in the list's order, so
@@ -202,16 +220,22 @@ impl Mesh {
         let mut local = vec![u32::MAX; self.len()];
         // The vertices of the whole mesh the part being made has.
         let mut taken: Vec<usize> = Vec::new();
-        for (kind, run) in &self.runs {
+        for (kind, run) in self.runs_for(true) {
             let per = kind.per();
+            let mut prim_start = parts.last().expect("a part").elements.len() as u32;
             for e in self.elements[run.start as usize..run.end as usize].chunks_exact(per) {
                 let mut part = parts.last_mut().expect("a part");
                 if part.len() + per > limit && !part.elements.is_empty() {
+                    let prim_end = part.elements.len() as u32;
+                    if prim_start < prim_end {
+                        part.prim_runs.push((*kind, prim_start..prim_end));
+                    }
                     for v in taken.drain(..) {
                         local[v] = u32::MAX;
                     }
                     parts.push(empty());
                     part = parts.last_mut().expect("a part");
+                    prim_start = 0;
                 }
                 let start = part.elements.len() as u32;
                 for &v in e {
@@ -229,6 +253,11 @@ impl Mesh {
                     _ => part.runs.push((*kind, start..end)),
                 }
             }
+            let part = parts.last_mut().expect("a part");
+            let prim_end = part.elements.len() as u32;
+            if prim_start < prim_end {
+                part.prim_runs.push((*kind, prim_start..prim_end));
+            }
         }
         // Each part's own vertices and reach: the stream's count and the arrays' reach stay
         // the whole list's, for the first part.
@@ -236,6 +265,9 @@ impl Mesh {
         parts[0].stream_vertices = stream;
         for p in &mut parts {
             p.reach = reach;
+            if p.prim_runs.len() == p.runs.len() {
+                p.prim_runs.clear();
+            }
         }
         parts
     }
@@ -443,6 +475,18 @@ pub(crate) fn build(
     scratch: &mut Scratch,
     built: &mut crate::Built,
 ) -> Option<BuiltDraw> {
+    build_runs(state, mesh, scratch, built, false)
+}
+
+/// [`build`], optionally keeping each original display-list primitive as its own run in
+/// `scratch.runs` so two-pass early-Z draws preserve FIFO primitive order.
+pub(crate) fn build_runs(
+    state: &State,
+    mesh: &Mesh,
+    scratch: &mut Scratch,
+    built: &mut crate::Built,
+    per_primitive: bool,
+) -> Option<BuiltDraw> {
     let vp = Viewport::of(&state.xf);
     let (scissor, off) = Renderer::scissor(state, &vp);
     if scissor[2] == 0 || scissor[3] == 0 {
@@ -482,7 +526,7 @@ pub(crate) fn build(
     let (outs, screens, clips) = (&s.outs, &s.screens, &s.clips);
     let mut note: Option<(&'static str, u64)> = None;
     s.runs.clear();
-    for (kind, run) in &mesh.runs {
+    for (kind, run) in mesh.runs_for(per_primitive) {
         let els = &mesh.elements[run.start as usize..run.end as usize];
         match kind {
             Kind::Triangles => {

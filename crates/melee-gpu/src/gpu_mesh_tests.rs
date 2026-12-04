@@ -391,3 +391,173 @@ fn emboss_texgens_read_the_named_slot() {
     assert_eq!(c.colors, 0);
     assert_eq!(c.tex, 0);
 }
+
+/// Two overlapping triangle primitives in one display list under two-pass early-Z + alpha test:
+/// the far primitive passes alpha (draws red), while the near primitive fails alpha (writes early
+/// depth only). Both exact FIFO and fast `draw_gpu_mesh` must draw red (not erase it by batching
+/// both depth passes ahead of both color passes). Also checks GPU-to-GPU pool compaction keeps
+/// surviving meshes intact without re-uploading.
+#[test]
+fn two_pass_early_z_preserves_primitive_order_and_pool_compaction_keeps_survivors() {
+    use melee_gx::vertex;
+
+    let Some(mut exact) = crate::testing::renderer() else {
+        return;
+    };
+    let Some(mut fast) = crate::testing::renderer() else {
+        return;
+    };
+    fast.gpu_transforms = true;
+
+    // Build a display list with two GX_DRAW_TRIANGLES (0x90) primitives:
+    // direct float3 positions + direct RGBA8 color0.
+    let mut state = melee_gx::State::new();
+    // Clear color = opaque black, clear Z = 0xFF_FFFF.
+    state.bp[0x4F] = 0xFF00;
+    state.bp[0x50] = 0x0000;
+    state.bp[0x51] = 0xFF_FFFF;
+    // VCD_LO: pos=direct (1 << 9), clr0=direct (1 << 13).
+    state.cp[vertex::VCD_LO as usize] = (1 << 9) | (1 << 13);
+    // VAT_A: poscnt=XYZ (1<<0), posfmt=f32 (4<<1), clrcnt=RGBA (1<<13), clrfmt=RGBA8 (5<<14).
+    state.cp[vertex::VAT_A as usize] = 1 | (4 << 1) | (1 << 13) | (5 << 14);
+    // Identity modelview (mat 0) and orthographic projection [-1..1]x[-1..1], z in [-1..0].
+    state.xf[0] = 1.0f32.to_bits();
+    state.xf[5] = 1.0f32.to_bits();
+    state.xf[10] = 1.0f32.to_bits();
+    state.xf[0x1020] = 1.0f32.to_bits(); // ortho p[0] = 1
+    state.xf[0x1022] = 1.0f32.to_bits(); // ortho p[2] = 1
+    state.xf[0x1024] = 1.0f32.to_bits(); // ortho p[4] = 1 (z_clip = z)
+    state.xf[0x1025] = 0.0f32.to_bits(); // ortho p[5] = 0
+    state.xf[0x1026] = 1; // ortho
+    // Viewport: full 640x480, z range 0..0xFF_FFFF.
+    state.xf[0x101A] = 320.0f32.to_bits();
+    state.xf[0x101B] = (-240.0f32).to_bits();
+    state.xf[0x101C] = 16_777_215.0f32.to_bits();
+    state.xf[0x101D] = (320.0f32 + 342.0).to_bits();
+    state.xf[0x101E] = (240.0f32 + 342.0).to_bits();
+    state.xf[0x101F] = 16_777_215.0f32.to_bits();
+    // 1 color channel, vertex color directly (no lighting).
+    state.xf[0x1009] = 1;
+    state.xf[0x100E] = 1; // matsrc = vertex
+    state.xf[0x1010] = 1; // alpha matsrc = vertex
+    // Scissor full EFB, no culling, 1 color channel, 1 TEV stage.
+    state.bp[0x00] = 1 << 4;
+    state.bp[0x20] = 342 | (342 << 12);
+    state.bp[0x21] = (342 + 479) | ((342 + 639) << 12);
+    state.bp[0x59] = (342 >> 1) | ((342 >> 1) << 10);
+    // TEV stage 0: pass RASC (d=10) and RASA (d=5) directly to PREV, identity swap table 0.
+    state.bp[0xC0] = (15 << 12) | (15 << 8) | (15 << 4) | 10 | (1 << 19);
+    state.bp[0xC1] = (7 << 13) | (7 << 10) | (7 << 7) | (5 << 4) | (1 << 19);
+    state.bp[0x28] = 0; // stage 0 RASC = COLOR0A0
+    state.bp[0xF6] = 1 << 2;
+    state.bp[0xF7] = 2 | (3 << 2);
+    // Depth test LEQUAL (3), depth enable (1), depth update (1).
+    state.bp[0x40] = 1 | (3 << 1) | (1 << 4);
+    // Blend off, color + alpha writes on.
+    state.bp[0x41] = (1 << 3) | (1 << 4);
+    // Early-Z before texture (bit 6 = 1).
+    state.bp[0x43] = 1 << 6;
+    // Alpha compare: alpha >= 128 AND alpha >= 128 (comp0=6 GEQUAL, comp1=6 GEQUAL, op=0 AND).
+    state.bp[0xF3] = 128 | (128 << 8) | (6 << 16) | (6 << 19);
+
+    let mut list = Vec::new();
+    let push_tri = |buf: &mut Vec<u8>, z: f32, rgba: [u8; 4]| {
+        buf.push(0x90); // GX_DRAW_TRIANGLES, VAT 0
+        buf.extend(3u16.to_be_bytes());
+        for [x, y] in [[-0.5f32, -0.5], [0.5, -0.5], [0.0, 0.5]] {
+            buf.extend(x.to_be_bytes());
+            buf.extend(y.to_be_bytes());
+            buf.extend(z.to_be_bytes());
+            buf.extend(rgba);
+        }
+    };
+    // In GX clip space z in [-1, 0], -1 is near (screen z = 0) and 0 is far (screen z = max).
+    // Prim 1 (far, z = -0.2): red, alpha = 255 (passes alpha test).
+    push_tri(&mut list, -0.2, [255, 0, 0, 255]);
+    // Prim 2 (near, z = -0.8): blue, alpha = 0 (fails alpha test, writes early depth).
+    push_tri(&mut list, -0.8, [0, 0, 255, 0]);
+    list.resize(list.len().next_multiple_of(32), 0);
+
+    let mem = Flat(Vec::new());
+    let mesh = Arc::new(Mesh::decode(&state.cp, &list, &mem).expect("decoded mesh"));
+    assert_eq!(mesh.runs.len(), 1, "merged runs should coalesce");
+    assert_eq!(
+        mesh.prim_runs.len(),
+        2,
+        "prim_runs should keep both primitives"
+    );
+
+    // Draw via exact FIFO (two separate primitives).
+    exact.clear_efb(&state);
+    let mut fifo = Vec::new();
+    fifo.extend_from_slice(&list);
+    // Feed each primitive directly through draw_timed via Sink/Decoder.
+    let layout = vertex::layout(&state.cp, 0);
+    let mut at = 0;
+    while at < list.len() && list[at] == 0x90 {
+        let count = u16::from_be_bytes([list[at + 1], list[at + 2]]);
+        let len = 3 + usize::from(count) * vertex::stream_size(&layout) as usize;
+        let d = melee_gx::Draw {
+            primitive: 0x90,
+            vat: 0,
+            count,
+            layout: &layout,
+            data: &list[at + 3..at + len],
+            fetched: false,
+        };
+        exact.draw_timed(&state, &d, &mem);
+        at += len;
+    }
+    exact.flush();
+    let exact_px = exact.read_efb();
+
+    // Draw via fast GPU mesh path.
+    fast.clear_efb(&state);
+    fast.draw_mesh(&state, &mesh, &mem);
+    fast.flush();
+    let fast_px = fast.read_efb();
+
+    let center = ((240 * crate::EFB_WIDTH + 320) * 4) as usize;
+    assert_eq!(
+        &exact_px[center..center + 3],
+        &[255, 0, 0],
+        "exact FIFO must keep far red primitive"
+    );
+    assert_eq!(
+        &fast_px[center..center + 3],
+        &exact_px[center..center + 3],
+        "fast GPU mesh must match exact FIFO on two-pass early-Z overlapping primitives"
+    );
+
+    // Trigger GPU-to-GPU pool compaction by uploading temporary meshes, dropping them, and
+    // advancing to frame 60: `uploaded` must not increase and `mesh` must still render identically.
+    let mut temps = Vec::new();
+    for _ in 0..4 {
+        let temp = Arc::new((*mesh).clone());
+        fast.draw_mesh(&state, &temp, &mem);
+        temps.push(temp);
+    }
+    fast.flush_unresolved();
+    let uploaded_before = fast.gpu_meshes.as_ref().unwrap().uploaded;
+    drop(temps);
+    fast.frame = 60;
+    fast.gpu_meshes
+        .as_mut()
+        .unwrap()
+        .end_frame(&fast.device, &fast.queue, 60);
+    let gm = fast.gpu_meshes.as_ref().unwrap();
+    assert_eq!(
+        gm.uploaded, uploaded_before,
+        "GPU-to-GPU compaction must not re-upload surviving meshes"
+    );
+    assert_eq!(gm.resident_count(), 1);
+    fast.clear_efb(&state);
+    fast.draw_mesh(&state, &mesh, &mem);
+    fast.flush();
+    let after_compact = fast.read_efb();
+    assert_eq!(
+        &after_compact[center..center + 3],
+        &[255, 0, 0],
+        "surviving mesh must render identically after GPU-to-GPU pool compaction"
+    );
+}

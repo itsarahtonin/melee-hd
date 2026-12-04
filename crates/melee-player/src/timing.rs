@@ -96,19 +96,21 @@ pub fn refresh_grid(expected: Option<Duration>, window: Option<Grid>) -> Option<
     refresh_grid_checked(expected, window).0
 }
 
-/// [`refresh_grid`], plus whether the OS/window reported a grid whose period disagreed with
-/// `expected` by more than 1% (used to detect runtime display refresh-rate switches).
+/// [`refresh_grid`], plus the raw mismatched period when both OS and window candidates disagreed
+/// with `expected` by more than 1% (used to detect runtime display refresh-rate switches without
+/// letting a wrong-monitor compositor grid mask a valid window grid).
 pub fn refresh_grid_checked(
     expected: Option<Duration>,
     window: Option<Grid>,
-) -> (Option<Grid>, bool) {
-    let Some(raw) = os::refresh_grid().or(window) else {
-        return (None, false);
-    };
-    match of_monitor(raw, expected) {
-        Some(g) => (Some(g), false),
-        None => (None, true),
+) -> (Option<Grid>, Option<Duration>) {
+    let os_grid = os::refresh_grid();
+    if let Some(g) = os_grid.and_then(|g| of_monitor(g, expected)) {
+        return (Some(g), None);
     }
+    if let Some(g) = window.and_then(|g| of_monitor(g, expected)) {
+        return (Some(g), None);
+    }
+    (None, os_grid.or(window).map(|g| g.period))
 }
 
 /// `g`, if its period matches `expected` within 1%.
@@ -317,5 +319,18 @@ mod tests {
         if os::refresh_grid().is_none() {
             assert_eq!(refresh_grid(sixty, Some(window)), Some(window));
         }
+        // When the window grid matches `expected`, it must not be masked by a wrong-monitor OS
+        // grid; when neither matches, `refresh_grid_checked` reports the mismatched period.
+        let one_forty_four = Duration::from_secs_f64(1.0 / 144.0);
+        let win_144 = Grid {
+            phase: before,
+            period: one_forty_four,
+        };
+        let (matched, mismatch) = refresh_grid_checked(Some(one_forty_four), Some(win_144));
+        assert!(matched.is_some());
+        assert_eq!(mismatch, None);
+        let (none, mismatch) = refresh_grid_checked(Some(Duration::from_secs(1)), Some(win_144));
+        assert_eq!(none, None);
+        assert!(mismatch.is_some());
     }
 }

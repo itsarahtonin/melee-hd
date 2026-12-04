@@ -390,6 +390,10 @@ pub struct Renderer {
     gpu_copies: FxHashMap<u32, copy::Copied>,
     /// Total decoded texel bytes currently held in `self.textures` (excluding EFB copies).
     decoded_bytes: u64,
+    /// `decoded_bytes` at the last over-budget eviction attempt that freed nothing, so
+    /// `evict()` does not rebuild and sort the texture list every frame when the active working
+    /// set exceeds `TEXTURE_BUDGET`.
+    evict_stalled_bytes: u64,
     /// Reads the EFB's depth back for a depth copy, made at the first.
     depth_reader: Option<copy::DepthReader>,
     /// Where copies went, to forget those the game writes over (copy::Footprints), when this
@@ -691,6 +695,7 @@ impl Renderer {
             copier: None,
             gpu_copies: FxHashMap::default(),
             decoded_bytes: 0,
+            evict_stalled_bytes: 0,
             depth_reader: None,
             footprints: copy::Footprints::default(),
             track_copies: true,

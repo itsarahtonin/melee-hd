@@ -900,14 +900,37 @@ impl Renderer {
         }
         let t = self.profile.is_some().then(std::time::Instant::now);
         self.draws_this_frame += 1;
+        let two_passes = !mesh.prim_runs.is_empty()
+            && DrawPlan::is_two_pass(state, |at| self.alpha_can_fail(at));
         let mut built = std::mem::take(&mut self.built);
         built.clear();
-        let d = mesh::build(state, mesh, &mut self.scratch, &mut built);
+        let d = mesh::build_runs(state, mesh, &mut self.scratch, &mut built, two_passes);
         if let (Some(p), Some(t)) = (&mut self.profile, t) {
             p.xform += t.elapsed();
         }
         if let Some(d) = &d {
-            self.draw_outs(state, 0x90, &built, d, mem);
+            if two_passes && self.scratch.runs.len() > 1 {
+                let mut from = d.indices.start;
+                let runs = std::mem::take(&mut self.scratch.runs);
+                for &(_, end) in &runs {
+                    if end > from {
+                        let first_sub = from == d.indices.start;
+                        let sub = BuiltDraw {
+                            words: d.words.clone(),
+                            indices: from..end,
+                            vertices: if first_sub { d.vertices } else { 0 },
+                            texgens: d.texgens,
+                            note: if first_sub { d.note } else { None },
+                            first: d.first,
+                        };
+                        self.draw_outs(state, 0x90, &built, &sub, mem);
+                    }
+                    from = end;
+                }
+                self.scratch.runs = runs;
+            } else {
+                self.draw_outs(state, 0x90, &built, d, mem);
+            }
         }
         self.built = built;
     }
@@ -955,6 +978,8 @@ impl Renderer {
         }
         let tg = texgens(state) as u32;
         let frame = self.frame;
+        let two_passes = !mesh.prim_runs.is_empty()
+            && DrawPlan::is_two_pass(state, |at| self.alpha_can_fail(at));
         let mut runs = std::mem::take(&mut self.mesh_runs);
         self.take_made_ahead();
         let (device, checks) = (&self.device, self.checks);
@@ -974,6 +999,7 @@ impl Renderer {
             tg,
             frame,
             cull != 3,
+            two_passes,
             &mut runs,
         );
         if let (Some(p), Some(t)) = (&mut self.profile, t) {
@@ -1036,9 +1062,11 @@ impl Renderer {
         if self.flush_at.is_some_and(|n| self.commands.len() >= n) {
             self.flush_unresolved();
         }
+        let two_passes = !mesh.prim_runs.is_empty()
+            && DrawPlan::is_two_pass(state, |at| self.alpha_can_fail(at));
         let mut built = std::mem::take(&mut self.built);
         built.clear();
-        let d = mesh::build(state, mesh, &mut self.scratch, &mut built);
+        let d = mesh::build_runs(state, mesh, &mut self.scratch, &mut built, two_passes);
         if let (Some(p), Some(t)) = (&mut self.profile, t) {
             p.xform += t.elapsed();
         }

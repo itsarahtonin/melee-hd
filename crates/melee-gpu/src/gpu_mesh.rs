@@ -69,12 +69,34 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    const MIN_BYTES: u64 = 1 << 20;
+
     fn new(device: &wgpu::Device, label: &'static str, usage: wgpu::BufferUsages) -> Pool {
+        Self::with_capacity(device, label, usage, 0)
+    }
+
+    fn with_capacity(
+        device: &wgpu::Device,
+        label: &'static str,
+        usage: wgpu::BufferUsages,
+        min_words: u64,
+    ) -> Pool {
         let usage = usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+        let limits = device.limits();
+        let max_size = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let need = (min_words * 4).max(Self::MIN_BYTES);
+        let rounded = need.next_power_of_two();
+        let size = if need <= max_size && rounded > max_size {
+            max_size
+        } else {
+            rounded
+        };
         Pool {
             buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: 1 << 20,
+                size,
                 usage,
                 mapped_at_creation: false,
             }),
@@ -133,6 +155,11 @@ struct Resident {
     /// Each run's indices in the index pool: triangles name their vertices, lines' and points'
     /// quads the four vertices after them (`tri + 4e` on) each element makes.
     runs: Vec<(Kind, Range<u32>)>,
+    /// Unmerged per-primitive index ranges in the index pool (non-empty only when `runs` merged
+    /// adjacent primitives of the same kind, for two-pass early-Z draws).
+    prim_runs: Vec<(Kind, Range<u32>)>,
+    /// Starting word offset of this mesh's contiguous index slice in the index pool.
+    index_first: u32,
     /// Words it takes in the arena and the index pool.
     words: u64,
     indices: u64,
@@ -142,7 +169,17 @@ struct Resident {
 impl Resident {
     /// Its vertices' words and its indices.
     #[allow(clippy::type_complexity)]
-    fn encode(mesh: &Mesh) -> (u32, u32, u32, Vec<u32>, Vec<u32>, Vec<(Kind, Range<u32>)>) {
+    fn encode(
+        mesh: &Mesh,
+    ) -> (
+        u32,
+        u32,
+        u32,
+        Vec<u32>,
+        Vec<u32>,
+        Vec<(Kind, Range<u32>)>,
+        Vec<(Kind, Range<u32>)>,
+    ) {
         let (nc, tc) = (mesh.normal_count, mesh.tex_count);
         let carries = !mesh.matrices.is_empty();
         let stride = 5 + 3 * nc + 2 * tc + if carries { 3 } else { 0 };
@@ -167,9 +204,10 @@ impl Resident {
         }
         let tri = if triangles { mesh.len() as u32 } else { 0 };
         let mut indices = Vec::new();
-        let mut runs = Vec::new();
+        let mut runs: Vec<(Kind, Range<u32>)> = Vec::new();
+        let mut prim_runs: Vec<(Kind, Range<u32>)> = Vec::new();
         let mut e = 0u32;
-        for (kind, run) in &mesh.runs {
+        for (kind, run) in mesh.runs_for(true) {
             let start = indices.len() as u32;
             let els = &mesh.elements[run.start as usize..run.end as usize];
             match kind {
@@ -194,9 +232,17 @@ impl Resident {
                     }
                 }
             }
-            runs.push((*kind, start..indices.len() as u32));
+            let end = indices.len() as u32;
+            prim_runs.push((*kind, start..end));
+            match runs.last_mut() {
+                Some((k, r)) if *k == *kind && r.end == start => r.end = end,
+                _ => runs.push((*kind, start..end)),
+            }
         }
-        (stride as u32, tri, e, words, indices, runs)
+        if prim_runs.len() == runs.len() {
+            prim_runs.clear();
+        }
+        (stride as u32, tri, e, words, indices, runs, prim_runs)
     }
 }
 
@@ -588,7 +634,8 @@ impl GpuMeshes {
         index: &mut Pool,
         mesh: Arc<Mesh>,
     ) -> Resident {
-        let (stride, tri, lp_count, words, indices, mut runs) = Resident::encode(&mesh);
+        let (stride, tri, lp_count, words, indices, mut runs, mut prim_runs) =
+            Resident::encode(&mesh);
         let data = arena.alloc(device, queue, words.len() as u64);
         if !words.is_empty() {
             queue.write_buffer(&arena.buffer, data * 4, bytemuck::cast_slice(&words));
@@ -597,8 +644,12 @@ impl GpuMeshes {
         if !indices.is_empty() {
             queue.write_buffer(&index.buffer, first * 4, bytemuck::cast_slice(&indices));
         }
+        let first_u32 = first as u32;
         for (_, r) in &mut runs {
-            *r = r.start + first as u32..r.end + first as u32;
+            *r = r.start + first_u32..r.end + first_u32;
+        }
+        for (_, r) in &mut prim_runs {
+            *r = r.start + first_u32..r.end + first_u32;
         }
         Resident {
             mesh,
@@ -607,6 +658,8 @@ impl GpuMeshes {
             tri,
             lp_count,
             runs,
+            prim_runs,
+            index_first: first_u32,
             words: words.len() as u64,
             indices: indices.len() as u64,
             used: 0,
@@ -615,8 +668,9 @@ impl GpuMeshes {
 
     /// Adds a draw of `mesh` with `state` (the draws before having left `normals`, its scissor's
     /// offset `off`, `texgens` texture coordinates) to the flush; puts its runs' indices in the
-    /// flush's (`indices`) in `runs`, the triangles' unless `triangles` is false. They name its
-    /// vertices' words, which come out from the vertex this returns.
+    /// flush's (`indices`) in `runs`, the triangles' unless `triangles` is false. When
+    /// `per_primitive` is true (two-pass early-Z draws), preserves original FIFO primitive
+    /// boundaries. They name its vertices' words, which come out from the vertex this returns.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &mut self,
@@ -629,6 +683,7 @@ impl GpuMeshes {
         texgens: u32,
         frame: u64,
         triangles: bool,
+        per_primitive: bool,
         runs: &mut Vec<(Kind, Range<u32>)>,
     ) -> u32 {
         let stride = u64::from(6 + 3 * texgens);
@@ -638,7 +693,12 @@ impl GpuMeshes {
         let batch = &mut self.batch;
         let count = u64::from(res.tri + 4 * res.lp_count);
         runs.clear();
-        for (kind, r) in &res.runs {
+        let src_runs = if per_primitive && !res.prim_runs.is_empty() {
+            &res.prim_runs
+        } else {
+            &res.runs
+        };
+        for (kind, r) in src_runs {
             if triangles || *kind != Kind::Triangles {
                 runs.push((*kind, batch.copy(r.clone(), first as u32)));
             }
@@ -812,8 +872,9 @@ impl GpuMeshes {
     }
 
     /// Between frames: meshes nothing else holds go (the mesh cache dropped them, and no draw
-    /// sent holds them, so none can be drawn again: a mesh decoded again is another), and the
-    /// pools close their gaps once they're half gaps, every mesh kept uploaded again in order.
+    /// sent holds them, so none can be drawn again: a mesh decoded again is another), and once
+    /// either pool is more than half gaps, surviving slices are compacted GPU-to-GPU into
+    /// right-sized replacement buffers without CPU re-encoding or staging uploads.
     pub(crate) fn end_frame(&mut self, device: &wgpu::Device, queue: &Ordered, frame: u64) {
         if !self.batch.records.is_empty() || !frame.is_multiple_of(60) {
             return;
@@ -831,15 +892,68 @@ impl GpuMeshes {
             return;
         }
         let made = std::time::Instant::now();
-        self.arena.used = 0;
-        self.index.used = 0;
-        self.dead = (0, 0);
-        let old: Vec<(usize, Resident)> = self.resident.drain().collect();
-        for (key, r) in old {
-            let mut new = Self::upload(device, queue, &mut self.arena, &mut self.index, r.mesh);
-            new.used = r.used;
-            self.resident.insert(key, new);
+        let (live_arena, live_index) = self
+            .resident
+            .values()
+            .fold((0u64, 0u64), |(a, i), r| (a + r.words, i + r.indices));
+        let mut new_arena = Pool::with_capacity(
+            device,
+            self.arena.label,
+            wgpu::BufferUsages::STORAGE,
+            live_arena,
+        );
+        let mut new_index = Pool::with_capacity(
+            device,
+            self.index.label,
+            wgpu::BufferUsages::STORAGE,
+            live_index,
+        );
+        let mut copied = false;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mesh pool compact"),
+        });
+        for r in self.resident.values_mut() {
+            let new_data = new_arena.used;
+            if r.words > 0 {
+                encoder.copy_buffer_to_buffer(
+                    &self.arena.buffer,
+                    u64::from(r.data) * 4,
+                    &new_arena.buffer,
+                    new_data * 4,
+                    r.words * 4,
+                );
+                copied = true;
+            }
+            new_arena.used += r.words;
+            r.data = new_data as u32;
+
+            let old_first = r.index_first;
+            let new_first = new_index.used as u32;
+            if r.indices > 0 {
+                encoder.copy_buffer_to_buffer(
+                    &self.index.buffer,
+                    u64::from(old_first) * 4,
+                    &new_index.buffer,
+                    u64::from(new_first) * 4,
+                    r.indices * 4,
+                );
+                copied = true;
+            }
+            new_index.used += r.indices;
+            r.index_first = new_first;
+            for (_, run) in &mut r.runs {
+                *run = (run.start - old_first + new_first)..(run.end - old_first + new_first);
+            }
+            for (_, run) in &mut r.prim_runs {
+                *run = (run.start - old_first + new_first)..(run.end - old_first + new_first);
+            }
         }
+        if copied {
+            queue.submit(encoder);
+        }
+        self.arena = new_arena;
+        self.index = new_index;
+        self.dead = (0, 0);
         crate::made::add(crate::made::What::Pool, made);
     }
 
@@ -941,7 +1055,7 @@ impl GpuMeshes {
         let tg = crate::texgens(state) as u32;
         let mut runs = Vec::new();
         let first = self.draw(
-            device, queue, state, mesh, normals, off, tg, 0, true, &mut runs,
+            device, queue, state, mesh, normals, off, tg, 0, true, false, &mut runs,
         );
         let start = u64::from(first) * u64::from(6 + 3 * tg) * 4;
         let size = self.batch.out_words * 4 - start;

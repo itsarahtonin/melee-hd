@@ -383,6 +383,9 @@ impl Post {
     }
 
     fn want(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, filters: &Filters) {
+        if self.preset.matches_screen(&filters.screen) {
+            return;
+        }
         self.preset
             .want(filters.screen.preset().as_ref(), device, queue);
     }

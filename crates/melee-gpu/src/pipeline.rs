@@ -401,6 +401,15 @@ impl DrawPlan {
         }
     }
 
+    /// Returns true when `state` requires a two-pass early-Z split (depth pass then color pass)
+    /// under [`DrawPlan::of`].
+    pub(crate) fn is_two_pass(state: &State, alpha_can_fail: impl FnOnce(u32) -> bool) -> bool {
+        let early = bits(state.bp[0x43], 6, 1) != 0;
+        let zmode = state.bp[0x40];
+        let depth_write = bits(zmode, 0, 1) != 0 && bits(zmode, 4, 1) != 0;
+        early && depth_write && alpha_can_fail(state.bp[0xF3])
+    }
+
     pub(crate) fn passes(&self) -> &[PassPlan] {
         &self.passes[..if self.two_passes { 2 } else { 1 }]
     }
