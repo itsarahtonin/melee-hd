@@ -572,7 +572,10 @@ impl Card {
     /// saves or crashes never leave a half-written card image.
     pub fn save_atomic(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
-        let _lock = acquire_best_effort(path)?;
+        let lock = acquire_best_effort(path)?;
+        if lock.is_some() {
+            sweep_stale_temps(path);
+        }
         write_atomic(path, &self.image)
     }
 }
@@ -649,6 +652,62 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// Removes orphaned `.{file_name}.{other_pid}.{seq}.tmp` files left behind by crashed processes
+/// while holding the exclusive [`CardLock`] for `path`.
+fn sweep_stale_temps(path: &Path) {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!(".{file_name}.");
+    let pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir(parent_dir(path)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(rest) = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let Some((pid_str, seq_str)) = rest.split_once('.') else {
+            continue;
+        };
+        if let (Ok(other_pid), Ok(_)) = (pid_str.parse::<u32>(), seq_str.parse::<u64>())
+            && other_pid != pid
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Renames `from` over `to`, retrying briefly on Windows `PermissionDenied` (transient AV or
+/// search-indexer handle locks on a newly written file).
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for delay_ms in [0u64, 20, 40, 80, 160] {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.expect("loop ran at least once"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
 /// Removes the temp file on drop unless disarmed after a successful rename.
 struct TempGuard {
     path: PathBuf,
@@ -708,7 +767,7 @@ pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    std::fs::rename(&guard.path, path)?;
+    rename_with_retry(&guard.path, path)?;
     guard.disarm();
     #[cfg(unix)]
     if let Ok(d) = File::open(dir) {
@@ -1799,5 +1858,29 @@ mod tests {
         let reloaded = Card::from_image(card.image().to_vec()).unwrap();
         assert_ne!(reloaded.write_gen(), card.write_gen());
         assert_eq!(reloaded, card);
+    }
+
+    #[test]
+    fn save_atomic_sweeps_stale_other_pid_temps_only() {
+        let dir = std::env::temp_dir().join(format!("melee-save-sweep-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("card.raw");
+        let own_pid = std::process::id();
+        let other_pid = own_pid.wrapping_add(1).max(1);
+        let stale = dir.join(format!(".card.raw.{other_pid}.0.tmp"));
+        let own = dir.join(format!(".card.raw.{own_pid}.999.tmp"));
+        std::fs::write(&stale, b"orphaned").unwrap();
+        std::fs::write(&own, b"in-flight").unwrap();
+
+        let card = Card::blank();
+        card.save_atomic(&path).unwrap();
+
+        assert!(
+            !stale.exists(),
+            "stale temp from dead/other PID should be swept"
+        );
+        assert!(own.exists(), "current-PID temp must not be swept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

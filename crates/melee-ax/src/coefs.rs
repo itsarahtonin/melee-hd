@@ -187,6 +187,33 @@ pub fn table() -> Vec<i16> {
 
 #[cfg(test)]
 mod tests {
+    /// IEEE CRC32 of Dolphin's `Sys/GC/dsp_coef.bin` (4096 bytes, big-endian `i16`s).
+    const DOLPHIN_DSP_COEF_CRC32: u32 = 0x8209_B868;
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Always-on check that `table()` reproduces Dolphin's `dsp_coef.bin` bit-for-bit across
+    /// platforms and libm implementations.
+    #[test]
+    fn table_matches_dolphin_crc32() {
+        let ours: Vec<u8> = super::table()
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        assert_eq!(ours.len(), 0x1000);
+        assert_eq!(crc32(&ours), DOLPHIN_DSP_COEF_CRC32);
+    }
+
     /// DSP_COEF names Dolphin's Sys/GC/dsp_coef.bin to check the table against.
     #[test]
     fn matches_dolphins_table() {

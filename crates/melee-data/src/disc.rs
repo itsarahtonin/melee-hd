@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nod::common::PartitionKind;
+use nod::disc::fst::{Fst, Node};
 
 use crate::nkit::NKitError;
 use nod::read::{DiscOptions, DiscReader, PartitionMeta, PartitionOptions, PartitionReader};
@@ -50,6 +51,131 @@ pub struct BackgroundReader {
     meta: Arc<PartitionMeta>,
 }
 
+/// Bounded FST lookup that validates directory bounds and respects each directory's absolute
+/// end index (working around `nod::Fst::find`, which hangs when `dir.end <= cursor` and adds
+/// `cursor` to an already-absolute directory end).
+fn find_fst_node(fst: &Fst<'_>, path: &str) -> Result<Option<(usize, Node)>, DiscError> {
+    if fst.nodes.is_empty() {
+        return Err(DiscError::InvalidFst("empty FST"));
+    }
+    let mut parts = path.split('/').filter(|s| !s.is_empty());
+    let Some(mut target) = parts.next() else {
+        return Ok(Some((0, fst.nodes[0])));
+    };
+    let mut idx = 1usize;
+    let mut dir_end = fst.nodes.len();
+    while idx < dir_end {
+        let node = fst.nodes[idx];
+        let matched = fst
+            .get_name(node)
+            .is_ok_and(|name| name.eq_ignore_ascii_case(target));
+        if matched {
+            let Some(next_target) = parts.next() else {
+                return Ok(Some((idx, node)));
+            };
+            if !node.is_dir() {
+                return Ok(None);
+            }
+            let end = node.length() as usize;
+            if end <= idx || end > dir_end {
+                return Err(DiscError::InvalidFst("corrupt directory bounds"));
+            }
+            target = next_target;
+            idx += 1;
+            dir_end = end;
+        } else if node.is_dir() {
+            let end = node.length() as usize;
+            if end <= idx || end > dir_end {
+                return Err(DiscError::InvalidFst("corrupt directory bounds"));
+            }
+            idx = end;
+        } else {
+            idx += 1;
+        }
+    }
+    Ok(None)
+}
+
+/// Validates boot/apploader/FST/DOL spans before delegating to `nod`'s `PartitionReader::meta`,
+/// preventing panics on zeroed/overflowing DOL headers and gigabyte allocations on corrupt lengths.
+fn preflight_meta(partition: &mut dyn PartitionReader) -> Result<(), DiscError> {
+    const BOOT_SIZE: usize = 0x440;
+    const APPLOADER_OFF: u64 = 0x2440;
+    const APPLOADER_HDR: usize = 0x20;
+    const DOL_HDR: usize = 0x100;
+    const MAX_APPLOADER: u64 = 4 * 1024 * 1024;
+    const MAX_FST: u64 = 64 * 1024 * 1024;
+    const MAX_DOL: u64 = 64 * 1024 * 1024;
+
+    let be32 = |buf: &[u8], at: usize| u32::from_be_bytes(buf[at..at + 4].try_into().unwrap());
+    let invalid = |msg: &'static str| {
+        DiscError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+    };
+
+    let disc_len = partition.seek(SeekFrom::End(0))?;
+    partition.seek(SeekFrom::Start(0))?;
+    let mut boot = [0u8; BOOT_SIZE];
+    partition.read_exact(&mut boot)?;
+    let shift = u32::from(partition.is_wii()) * 2;
+    let dol_off = u64::from(be32(&boot, 0x420)) << shift;
+    let fst_off = u64::from(be32(&boot, 0x424)) << shift;
+    let fst_size = u64::from(be32(&boot, 0x428)) << shift;
+    if fst_size > MAX_FST || fst_off.checked_add(fst_size).is_none_or(|e| e > disc_len) {
+        return Err(invalid("corrupt FST bounds"));
+    }
+
+    if APPLOADER_OFF
+        .checked_add(APPLOADER_HDR as u64)
+        .is_none_or(|e| e > disc_len)
+    {
+        return Err(invalid("truncated apploader header"));
+    }
+    partition.seek(SeekFrom::Start(APPLOADER_OFF))?;
+    let mut app_hdr = [0u8; APPLOADER_HDR];
+    partition.read_exact(&mut app_hdr)?;
+    let app_size = (APPLOADER_HDR as u64)
+        .checked_add(u64::from(be32(&app_hdr, 0x14)))
+        .and_then(|n| n.checked_add(u64::from(be32(&app_hdr, 0x18))))
+        .ok_or_else(|| invalid("apploader size overflow"))?;
+    if app_size > MAX_APPLOADER
+        || APPLOADER_OFF
+            .checked_add(app_size)
+            .is_none_or(|e| e > disc_len)
+    {
+        return Err(invalid("corrupt apploader bounds"));
+    }
+
+    if dol_off
+        .checked_add(DOL_HDR as u64)
+        .is_none_or(|e| e > disc_len)
+    {
+        return Err(invalid("truncated DOL header"));
+    }
+    partition.seek(SeekFrom::Start(dol_off))?;
+    let mut dol_hdr = [0u8; DOL_HDR];
+    partition.read_exact(&mut dol_hdr)?;
+    let mut dol_size = 0u32;
+    for i in 0..18 {
+        let off = be32(&dol_hdr, i * 4);
+        let size = be32(&dol_hdr, 0x90 + i * 4);
+        let end = off
+            .checked_add(size)
+            .ok_or_else(|| invalid("DOL section overflow"))?;
+        dol_size = dol_size.max(end);
+    }
+    if (dol_size as usize) < DOL_HDR
+        || u64::from(dol_size) > MAX_DOL
+        || dol_off
+            .checked_add(u64::from(dol_size))
+            .is_none_or(|e| e > disc_len)
+    {
+        return Err(invalid("corrupt DOL bounds"));
+    }
+
+    partition.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
 impl BackgroundReader {
     /// Reads `path`'s entry number, file bytes, and the 0..31-byte 32-byte-aligned disc tail past
     /// its end ([`Disc::entrynum`], [`Disc::read_file`], [`Disc::read_after`]).
@@ -58,13 +184,21 @@ impl BackgroundReader {
         path: &str,
     ) -> Result<(i32, Vec<u8>, Vec<u8>), DiscError> {
         let fst = self.meta.fst().map_err(DiscError::InvalidFst)?;
-        let (idx, node) = fst
-            .find(path)
+        let (idx, node) = find_fst_node(&fst, path)?
             .filter(|(_, node)| node.is_file())
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))?;
         let len = node.length();
         let mut data = Vec::with_capacity((len as usize).min(64 * 1024 * 1024));
         self.partition.open_file(node)?.read_to_end(&mut data)?;
+        if data.len() != len as usize {
+            return Err(DiscError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated disc file {path}: read {} of {len} bytes",
+                    data.len()
+                ),
+            )));
+        }
         let offset = node.offset(self.partition.is_wii());
         let tail = read_tail_from(self.partition.as_mut(), offset, len)?;
         Ok((idx as i32, data, tail))
@@ -158,7 +292,10 @@ impl Disc {
         if let Some(meta) = self.meta.get() {
             return Ok(meta);
         }
-        let meta = Arc::new(self.with_partition(|p| Ok(p.meta()?))?);
+        let meta = Arc::new(self.with_partition(|p| {
+            preflight_meta(p)?;
+            Ok(p.meta()?)
+        })?);
         Ok(self.meta.get_or_init(|| meta))
     }
 
@@ -175,15 +312,24 @@ impl Disc {
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, DiscError> {
         let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
-        let (_, node) = fst
-            .find(path)
+        let (_, node) = find_fst_node(&fst, path)?
             .filter(|(_, node)| node.is_file())
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))?;
-        let mut data = Vec::with_capacity((node.length() as usize).min(64 * 1024 * 1024));
+        let len = node.length();
+        let mut data = Vec::with_capacity((len as usize).min(64 * 1024 * 1024));
         self.with_partition(|partition| {
             partition.open_file(node)?.read_to_end(&mut data)?;
             Ok(())
         })?;
+        if data.len() != len as usize {
+            return Err(DiscError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated disc file {path}: read {} of {len} bytes",
+                    data.len()
+                ),
+            )));
+        }
         Ok(data)
     }
 
@@ -192,8 +338,7 @@ impl Disc {
     pub fn read_after(&self, path: &str) -> Result<Vec<u8>, DiscError> {
         let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
-        let (_, node) = fst
-            .find(path)
+        let (_, node) = find_fst_node(&fst, path)?
             .filter(|(_, node)| node.is_file())
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))?;
         let len = node.length();
@@ -223,7 +368,7 @@ impl Disc {
     pub fn entrynum(&self, path: &str) -> Result<i32, DiscError> {
         let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
-        fst.find(path)
+        find_fst_node(&fst, path)?
             .map(|(i, _)| i as i32)
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))
     }
@@ -232,7 +377,7 @@ impl Disc {
     pub fn file_info(&self, path: &str) -> Result<(i32, u32), DiscError> {
         let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
-        fst.find(path)
+        find_fst_node(&fst, path)?
             .filter(|(_, node)| node.is_file())
             .map(|(i, node)| (i as i32, node.length()))
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))
@@ -243,7 +388,7 @@ impl Disc {
     pub fn file_offset(&self, path: &str) -> Result<u32, DiscError> {
         let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
-        fst.find(path)
+        find_fst_node(&fst, path)?
             .filter(|(_, node)| node.is_file())
             .map(|(_, node)| node.offset(false) as u32)
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))
@@ -318,5 +463,113 @@ mod tests {
             assert_eq!(tail, disc.read_after(p).expect("read_after"), "{p}");
         }
         assert!(disc.is_retail().expect("is_retail"));
+    }
+
+    fn fst_entry(is_dir: bool, name_off: u32, offset: u32, length: u32) -> [u8; 12] {
+        let mut e = [0u8; 12];
+        let kind_and_name = (u32::from(is_dir) << 24) | (name_off & 0x00FF_FFFF);
+        e[0..4].copy_from_slice(&kind_and_name.to_be_bytes());
+        e[4..8].copy_from_slice(&offset.to_be_bytes());
+        e[8..12].copy_from_slice(&length.to_be_bytes());
+        e
+    }
+
+    #[test]
+    fn find_fst_node_rejects_corrupt_dir_bounds_and_does_not_leak_siblings() {
+        // 1. Damaged FST: dir 1 has end == 1 (would hang nod::Fst::find forever).
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&fst_entry(true, 0, 0, 2)); // root: 2 nodes
+        bad.extend_from_slice(&fst_entry(true, 0, 0, 1)); // dir "a" with end=1 <= idx=1
+        bad.extend_from_slice(b"a\0");
+        let fst = Fst::new(&bad).unwrap();
+        assert!(matches!(
+            find_fst_node(&fst, "other"),
+            Err(DiscError::InvalidFst(_))
+        ));
+        assert!(matches!(
+            find_fst_node(&fst, "a/child"),
+            Err(DiscError::InvalidFst(_))
+        ));
+
+        // 2. Valid FST: dir "audio" (nodes 1..3, containing "hit.ssm") and root sibling "root.dat".
+        let mut good = Vec::new();
+        good.extend_from_slice(&fst_entry(true, 0, 0, 4)); // root: 4 nodes
+        good.extend_from_slice(&fst_entry(true, 0, 0, 3)); // 1: dir "audio" (ends at 3)
+        good.extend_from_slice(&fst_entry(false, 6, 0x3000, 16)); // 2: file "hit.ssm"
+        good.extend_from_slice(&fst_entry(false, 14, 0x3100, 16)); // 3: root file "root.dat"
+        good.extend_from_slice(b"audio\0hit.ssm\0root.dat\0");
+        let fst = Fst::new(&good).unwrap();
+        assert_eq!(
+            find_fst_node(&fst, "audio/hit.ssm")
+                .unwrap()
+                .map(|(i, _)| i),
+            Some(2)
+        );
+        assert_eq!(
+            find_fst_node(&fst, "root.dat").unwrap().map(|(i, _)| i),
+            Some(3)
+        );
+        // Missing child inside "audio" must NOT match root sibling "root.dat".
+        assert_eq!(find_fst_node(&fst, "audio/root.dat").unwrap(), None);
+        // Descending through a file must return None.
+        assert_eq!(find_fst_node(&fst, "root.dat/sub").unwrap(), None);
+    }
+
+    #[test]
+    fn preflight_meta_and_truncated_file_reads_return_errors_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("melee-data-disc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_iso = |fst_bytes: &[u8], dol_size: u32, total_len: usize| -> Vec<u8> {
+            let mut img = vec![0u8; total_len];
+            img[0..6].copy_from_slice(b"GALE01");
+            img[7] = 2; // rev 2
+            img[0x1C..0x20].copy_from_slice(&0xC233_9F3Du32.to_be_bytes()); // GCN magic
+            let dol_off = 0x2500u32;
+            let fst_off = 0x2800u32;
+            img[0x420..0x424].copy_from_slice(&dol_off.to_be_bytes());
+            img[0x424..0x428].copy_from_slice(&fst_off.to_be_bytes());
+            img[0x428..0x42C].copy_from_slice(&(fst_bytes.len() as u32).to_be_bytes());
+            // Apploader at 0x2440: size=0x20, trailer=0.
+            img[0x2454..0x2458].copy_from_slice(&0x20u32.to_be_bytes());
+            // DOL at 0x2500: text0 offset=0x100, size=dol_size.saturating_sub(0x100).
+            if dol_size >= 0x100 {
+                img[dol_off as usize..dol_off as usize + 4]
+                    .copy_from_slice(&0x100u32.to_be_bytes());
+                img[dol_off as usize + 0x90..dol_off as usize + 0x94]
+                    .copy_from_slice(&(dol_size - 0x100).to_be_bytes());
+            }
+            img[fst_off as usize..fst_off as usize + fst_bytes.len()].copy_from_slice(fst_bytes);
+            img
+        };
+
+        // 1. Zeroed DOL header (dol_size = 0) would panic inside nod::read_dol without preflight.
+        let mut fst = Vec::new();
+        fst.extend_from_slice(&fst_entry(true, 0, 0, 2));
+        fst.extend_from_slice(&fst_entry(false, 0, 0x3000, 64));
+        fst.extend_from_slice(b"test.bin\0");
+        let bad_dol_path = dir.join("zero-dol.iso");
+        std::fs::write(&bad_dol_path, make_iso(&fst, 0, 0x3040)).unwrap();
+        let disc = Disc::open(&bad_dol_path).unwrap();
+        assert!(disc.dol().is_err(), "zeroed DOL header must fail cleanly");
+
+        // 2. Valid metadata, but file data at 0x3000..0x3040 is truncated to 16 bytes on disc.
+        let trunc_path = dir.join("trunc.iso");
+        std::fs::write(&trunc_path, make_iso(&fst, 0x120, 0x3010)).unwrap();
+        let disc = Disc::open(&trunc_path).unwrap();
+        let err = disc.read_file("test.bin").unwrap_err();
+        assert!(
+            matches!(err, DiscError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got {err:?}"
+        );
+        let mut bg = disc.background_reader().unwrap();
+        let bg_err = bg.read_file_with_tail("test.bin").unwrap_err();
+        assert!(
+            matches!(bg_err, DiscError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof from BackgroundReader, got {bg_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

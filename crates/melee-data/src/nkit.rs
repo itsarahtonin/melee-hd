@@ -51,12 +51,14 @@
 //! starts with are kept exactly.
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::time::Duration;
 
 use nod::common::{Compression, Format};
 use nod::read::{DiscOptions, DiscReader, DiscStream};
@@ -489,7 +491,11 @@ impl Layout {
             let at = fst_at + f.entry + 4;
             head[at..at + 4].copy_from_slice(&(w.dst as u32).to_be_bytes());
             if f.size > 0 {
-                let aligned = align4(f.size).min(header.size.saturating_sub(w.dst));
+                let remaining = header.size.saturating_sub(w.dst);
+                if f.size > remaining {
+                    return Err(NKitError::Damaged("file extends past disc size"));
+                }
+                let aligned = align4(f.size).min(remaining);
                 if w.src + aligned > len {
                     return Err(NKitError::Truncated);
                 }
@@ -785,6 +791,7 @@ impl Restored {
         };
         let writer = DiscWriter::new(disc, &options)?;
         let pid = std::process::id();
+        sweep_stale_parts(dir, file_name, pid);
         let (part, file) = loop {
             let seq = NEXT_PART.fetch_add(1, Ordering::Relaxed);
             let mut name = OsString::from(".");
@@ -792,6 +799,7 @@ impl Restored {
             name.push(format!(".{pid}.{seq}.part"));
             let candidate = dir.join(name);
             match OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&candidate)
@@ -807,6 +815,8 @@ impl Restored {
         };
         {
             let mut file = file;
+            // Hold an exclusive advisory lock during write so concurrent processes won't sweep it.
+            let _ = file.try_lock();
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
             let mut cancelled = false;
             let of = writer.progress_bound();
@@ -848,14 +858,89 @@ impl Restored {
             file.sync_all()?;
         }
         between(&guard.path);
-        verify_file_with(&guard.path, recorded, &mut progress)?;
-        std::fs::rename(&guard.path, out)?;
+        {
+            // Hold a shared advisory lock during read-back verification so concurrent sweepers
+            // skip our in-flight `.part` file while `verify_file_with` can still read it.
+            let _verify_lock = std::fs::File::open(&guard.path)
+                .ok()
+                .and_then(|f| f.try_lock_shared().ok().map(|()| f));
+            verify_file_with(&guard.path, recorded, &mut progress)?;
+        }
+        rename_with_retry(&guard.path, out)?;
         guard.active = false;
         #[cfg(unix)]
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
         Ok(())
+    }
+}
+
+/// Removes orphaned `.{file_name}.{other_pid}.{seq}.part` files left by crashed/killed restores,
+/// skipping any file owned by the current process or still locked by an active concurrent restore.
+fn sweep_stale_parts(dir: &Path, file_name: &std::ffi::OsStr, current_pid: u32) {
+    let Some(file_name) = file_name.to_str() else {
+        return;
+    };
+    let prefix = format!(".{file_name}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(rest) = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".part"))
+        else {
+            continue;
+        };
+        let Some((pid_str, seq_str)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(other_pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if other_pid == current_pid || seq_str.parse::<u64>().is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let locked = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => {
+                    let _ = f.unlock();
+                    true
+                }
+                Err(TryLockError::WouldBlock) | Err(TryLockError::Error(_)) => false,
+            },
+            Err(_) => false,
+        };
+        if locked {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for delay_ms in [0u64, 20, 40, 80, 160] {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.expect("loop ran at least once"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
     }
 }
 
@@ -1293,6 +1378,38 @@ mod tests {
             .collect();
         assert!(parts.is_empty(), "leftover part files: {parts:?}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_file_extending_past_recorded_disc_size_and_sweeps_stale_parts() {
+        // 1. If header.size cuts through a file's declared payload, Restored::open must reject it
+        // instead of silently clipping the payload while keeping the original FST length.
+        let (_, mut bad) = pair();
+        // Recorded retail disc size lives at 0x210..0x214; shrink it inside the first file.
+        bad[0x210..0x214].copy_from_slice(&0x504u32.to_be_bytes());
+        assert!(matches!(restored(bad), Err(NKitError::Damaged(_))));
+
+        // 2. Stale unlocked `.part` file from another PID is swept, while an own-PID `.part` file
+        // is untouched.
+        let (_, nkit) = pair();
+        let dir = std::env::temp_dir().join(format!("melee-data-rvz-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("disc.rvz");
+        let own_pid = std::process::id();
+        let other_pid = own_pid.wrapping_add(1).max(1);
+        let stale = dir.join(format!(".disc.rvz.{other_pid}.0.part"));
+        let own = dir.join(format!(".disc.rvz.{own_pid}.999.part"));
+        std::fs::write(&stale, b"crashed restore").unwrap();
+        std::fs::write(&own, b"same process").unwrap();
+
+        restored(nkit)
+            .unwrap()
+            .write_rvz(&out, |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert!(!stale.exists(), "stale unlocked part file should be swept");
+        assert!(own.exists(), "same-PID part file must not be swept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

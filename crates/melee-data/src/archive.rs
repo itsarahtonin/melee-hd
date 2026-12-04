@@ -40,11 +40,35 @@ pub struct Archives {
 /// Whether archives holding the same data share one block of it ([`share_data`]).
 static SHARE_DATA: AtomicBool = AtomicBool::new(false);
 /// Shared data blocks bucketed by `(len, fingerprint)` as long as an archive holds them.
-type SharedMap = HashMap<(usize, u64), Vec<Weak<Vec<u8>>>>;
+struct SharedBlocks {
+    map: HashMap<(usize, u64), Vec<Weak<Vec<u8>>>>,
+    sweep_at: usize,
+}
 
-fn shared_blocks() -> &'static Mutex<SharedMap> {
-    static SHARED: OnceLock<Mutex<SharedMap>> = OnceLock::new();
-    SHARED.get_or_init(|| Mutex::new(HashMap::new()))
+impl SharedBlocks {
+    const INITIAL_SWEEP_AT: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            sweep_at: Self::INITIAL_SWEEP_AT,
+        }
+    }
+
+    fn maybe_sweep(&mut self) {
+        if self.map.len() > self.sweep_at {
+            self.map.retain(|_, list| {
+                list.retain(|w| w.strong_count() > 0);
+                !list.is_empty()
+            });
+            self.sweep_at = (self.map.len().saturating_mul(2)).max(Self::INITIAL_SWEEP_AT);
+        }
+    }
+}
+
+fn shared_blocks() -> &'static Mutex<SharedBlocks> {
+    static SHARED: OnceLock<Mutex<SharedBlocks>> = OnceLock::new();
+    SHARED.get_or_init(|| Mutex::new(SharedBlocks::new()))
 }
 
 /// Fast O(1) bucket fingerprint over the ends and middle of `b` (exact byte equality is still
@@ -83,14 +107,8 @@ fn data_block(b: &[u8]) -> Arc<Vec<u8>> {
     }
     let key = (b.len(), fingerprint(b));
     let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
-    // Prune dead entries across the map periodically so dropped blocks leave no empty buckets.
-    if shared.len() > 256 {
-        shared.retain(|_, list| {
-            list.retain(|w| w.strong_count() > 0);
-            !list.is_empty()
-        });
-    }
-    let bucket = shared.entry(key).or_default();
+    shared.maybe_sweep();
+    let bucket = shared.map.entry(key).or_default();
     bucket.retain(|w| w.strong_count() > 0);
     if let Some(found) = bucket
         .iter()
@@ -111,13 +129,8 @@ fn data_block_owned(b: Vec<u8>) -> Arc<Vec<u8>> {
     }
     let key = (b.len(), fingerprint(&b));
     let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
-    if shared.len() > 256 {
-        shared.retain(|_, list| {
-            list.retain(|w| w.strong_count() > 0);
-            !list.is_empty()
-        });
-    }
-    let bucket = shared.entry(key).or_default();
+    shared.maybe_sweep();
+    let bucket = shared.map.entry(key).or_default();
     bucket.retain(|w| w.strong_count() > 0);
     if let Some(found) = bucket
         .iter()
@@ -321,25 +334,32 @@ impl Archive {
         };
         let publics = table(nb_public)?;
         let externs = table(nb_extern)?;
-        let symbols = file.get(at..).unwrap_or(&[]);
-        // Precompute the next NUL byte for every symbol-table offset in one linear pass so
-        // overlapping suffix references never do O(N^2) scans, and cap total decoded symbol bytes.
-        const MAX_SYMBOL_BYTES: usize = 16 * 1024 * 1024;
-        let mut next_nul = vec![symbols.len(); symbols.len()];
-        let mut nul = symbols.len();
-        for i in (0..symbols.len()).rev() {
-            if symbols[i] == 0 {
-                nul = i;
-            }
-            next_nul[i] = nul;
-        }
-        let mut total_sym_bytes = 0usize;
-        let mut decode_symbols =
-            |entries: &[(u32, u32)]| -> Result<Box<[(String, u32)]>, ArchiveError> {
+        let (publics, externs) = if publics.is_empty() && externs.is_empty() {
+            (Box::default(), Box::default())
+        } else {
+            let symbols = file.get(at..).unwrap_or(&[]);
+            // Scan only referenced symbol offsets bounded by the remaining cumulative decoded
+            // symbol budget, avoiding an O(tail_len) scratch allocation on padded tails.
+            const MAX_SYMBOL_BYTES: usize = 16 * 1024 * 1024;
+            let mut total_sym_bytes = 0usize;
+            let mut decode_symbols = |entries: &[(u32, u32)],
+                                      check_data_bounds: bool|
+             -> Result<Box<[(String, u32)]>, ArchiveError> {
                 let mut out = Vec::with_capacity(entries.len());
                 for &(off, sym) in entries {
-                    let s = if let Some(&end) = next_nul.get(sym as usize) {
-                        &symbols[sym as usize..end]
+                    if check_data_bounds && (off as usize) > data.len() {
+                        return Err(ArchiveError::Truncated);
+                    }
+                    let remaining = MAX_SYMBOL_BYTES - total_sym_bytes;
+                    let s = if let Some(tail) = symbols.get(sym as usize..) {
+                        let limit = tail.len().min(remaining.saturating_add(1));
+                        match tail[..limit].iter().position(|&b| b == 0) {
+                            Some(len) => &tail[..len],
+                            None if tail.len() > remaining => {
+                                return Err(ArchiveError::Truncated);
+                            }
+                            None => tail,
+                        }
                     } else {
                         &[]
                     };
@@ -351,8 +371,10 @@ impl Archive {
                 }
                 Ok(out.into_boxed_slice())
             };
-        let publics = decode_symbols(&publics)?;
-        let externs = decode_symbols(&externs)?;
+            let publics = decode_symbols(&publics, true)?;
+            let externs = decode_symbols(&externs, false)?;
+            (publics, externs)
+        };
         relocs.sort_unstable();
         Ok(Archive {
             header: file[..HEADER].try_into().unwrap(),
@@ -619,5 +641,31 @@ mod tests {
         let mut other = Archives::default();
         let b = other.add(Archive::raw(&[1, 2, 3, 4]));
         assert_eq!(dst.share(&other, b), first);
+    }
+
+    #[test]
+    fn parse_rejects_out_of_range_public_offset_and_skips_padded_tail_without_symbols() {
+        // 1. Archive with 1 public symbol whose data offset exceeds the 4-byte data block.
+        let mut bad = vec![0u8; HEADER + 4 + 8 + 4];
+        let bad_len = bad.len() as u32;
+        bad[0..4].copy_from_slice(&bad_len.to_be_bytes());
+        bad[4..8].copy_from_slice(&4u32.to_be_bytes()); // data_size = 4
+        bad[8..12].copy_from_slice(&0u32.to_be_bytes()); // nb_reloc = 0
+        bad[12..16].copy_from_slice(&1u32.to_be_bytes()); // nb_public = 1
+        bad[16..20].copy_from_slice(&0u32.to_be_bytes()); // nb_extern = 0
+        // Public entry at HEADER + 4: offset = 8 (> data.len() = 4), sym = 0.
+        bad[HEADER + 4..HEADER + 8].copy_from_slice(&8u32.to_be_bytes());
+        bad[HEADER + 8..HEADER + 12].copy_from_slice(&0u32.to_be_bytes());
+        bad[HEADER + 12..HEADER + 15].copy_from_slice(b"foo");
+        assert!(matches!(Archive::parse(&bad), Err(ArchiveError::Truncated)));
+
+        // 2. Archive with 0 publics/externs and a large zero-padded tail parses cleanly.
+        let mut padded = vec![0u8; HEADER + 4 + 65_536];
+        let padded_len = padded.len() as u32;
+        padded[0..4].copy_from_slice(&padded_len.to_be_bytes());
+        padded[4..8].copy_from_slice(&4u32.to_be_bytes());
+        let parsed = Archive::parse(&padded).expect("padded archive without symbols");
+        assert_eq!(parsed.data().len(), 4);
+        assert_eq!(parsed.publics().count(), 0);
     }
 }

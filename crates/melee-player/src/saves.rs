@@ -100,11 +100,23 @@ fn files_of_import_card(image: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Strin
     if let Err(e) = m.check() {
         return Err(format!("the card is damaged ({e:?})"));
     }
-    Ok(m.files()
-        .into_iter()
-        .filter_map(|(n, _)| Gci::from_card(&m, n).ok())
-        .map(|g| (g.folder_name(), g.to_bytes()))
-        .collect())
+    let mut files = BTreeMap::new();
+    let mut seen_lower: BTreeMap<String, String> = BTreeMap::new();
+    for (n, _) in m.files() {
+        let Ok(g) = Gci::from_card(&m, n) else {
+            continue;
+        };
+        let folder = g.folder_name();
+        let lower = folder.to_ascii_lowercase();
+        let raw_name = String::from_utf8_lossy(g.entry.file_name()).into_owned();
+        if let Some(prev) = seen_lower.insert(lower, raw_name.clone()) {
+            return Err(format!(
+                "two files on the card ({prev} and {raw_name}) map to the same file name ({folder})"
+            ));
+        }
+        files.insert(folder, g.to_bytes());
+    }
+    Ok(files)
 }
 
 /// Melee's `.gci`s in a folder, by name; unreadable ones and other games' are skipped, so
@@ -536,7 +548,9 @@ pub fn unlocked(dir: &Path) -> Option<bool> {
 /// writes it, at `now` (seconds since 2000-01-01, the clock's); the old save kept in the
 /// backups. Records stay.
 pub fn unlock_all(dir: &Path, now: u32) -> Result<(), String> {
-    let (mut card, _) = card_of(&read_dir(dir));
+    let existing = read_dir(dir);
+    judge(&existing).map_err(|why| format!("the save {why}"))?;
+    let (mut card, _) = card_of(&existing);
     let console = console();
     let mut clock = Clock::at(now);
     let l = melee::load(Some(&mut card), &console, &mut clock);
@@ -741,6 +755,77 @@ mod tests {
             std::fs::read(dir.join(snap_name)).unwrap(),
             snap,
             "failed backup promotion must restore omitted snapshot instead of losing it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_card_rejects_sanitized_and_case_folded_filename_collisions() {
+        let make_card = |name_a: &[u8], name_b: &[u8]| -> Vec<u8> {
+            let console = console();
+            let mut clock = Clock::at(0);
+            let mut card = Card::blank();
+            card.format(&console, 0);
+            {
+                let (mut m, res) = card.mount(&console, &mut clock);
+                assert_eq!(res, 0);
+                let _ = m.create(name_a, 0x2000).expect("create a");
+                let _ = m.create(name_b, 0x2000).expect("create b");
+            }
+            card.into_image()
+        };
+
+        // Sanitization collision: ':' and '_' both map to '_'.
+        let img1 = make_card(b"123:4", b"123_4");
+        let err1 = files_of_import_card(&img1).unwrap_err();
+        assert!(err1.contains("123:4") && err1.contains("123_4"), "{err1}");
+
+        // Case-only collision on Windows/macOS filesystems.
+        let img2 = make_card(b"SnapShot", b"snapshot");
+        let err2 = files_of_import_card(&img2).unwrap_err();
+        assert!(
+            err2.contains("SnapShot") && err2.contains("snapshot"),
+            "{err2}"
+        );
+    }
+
+    #[test]
+    fn unlock_all_rejects_one_sector_header_only_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-saves-unlock-damaged-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a valid Melee save, then truncate it to a 1-sector GCI containing only sector 0
+        // (intact header, zero logical blocks): generic HSD open succeeds with empty buffers, but
+        // strict completeness check must reject it before mutating or reporting success.
+        let mut card = Card::blank();
+        let console = console();
+        let mut clock = Clock::at(100);
+        card.format(&console, 100);
+        let save = melee::SaveData::default();
+        let header = melee::Header {
+            comment: [0; 0x40],
+            banner: vec![0; melee::BANNER],
+            icons: vec![0; melee::ICONS],
+        };
+        let (r, _) = melee::create(&mut card, &save, &header, &console, &mut clock);
+        assert_eq!(r, 0);
+        let full = files_of(card.image());
+        let mut gci = full.get(SAVE_FILE).unwrap().clone();
+        // Truncate to 0x40 GCI header + 1 sector (0x2000) and update dir-entry block count (0x38..0x3A) = 1.
+        gci.truncate(0x40 + 0x2000);
+        gci[0x38..0x3A].copy_from_slice(&1u16.to_be_bytes());
+        std::fs::write(dir.join(SAVE_FILE), &gci).unwrap();
+
+        let err = unlock_all(&dir, 200).unwrap_err();
+        assert!(err.contains("the save"), "{err}");
+        assert_eq!(
+            std::fs::read(dir.join(SAVE_FILE)).unwrap(),
+            gci,
+            "rejected save must not be overwritten"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

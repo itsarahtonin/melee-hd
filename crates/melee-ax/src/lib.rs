@@ -147,6 +147,7 @@ impl Ax {
 
     /// Runs the command list of `size` words at `addr`.
     pub fn run(&mut self, bus: &mut dyn Bus, addr: u32, size: u16) {
+        const MAX_LIST_LINKS: usize = 64;
         let mut inline_list = [0u16; 64];
         let mut heap_list = Vec::new();
         let mut list_len = usize::from(size);
@@ -158,85 +159,101 @@ impl Ax {
         }
         let mut at = 0usize;
         let mut pb_addr = 0;
+        let mut links = 0usize;
         loop {
-            let next = |at: &mut usize, inline: &[u16; 64], heap: &[u16], len: usize| {
-                let slice = if len <= inline.len() {
-                    &inline[..len]
-                } else {
-                    heap
+            let next =
+                |at: &mut usize, inline: &[u16; 64], heap: &[u16], len: usize| -> Option<u16> {
+                    let slice = if len <= inline.len() {
+                        &inline[..len]
+                    } else {
+                        heap
+                    };
+                    let v = *slice.get(*at)?;
+                    *at += 1;
+                    Some(v)
                 };
-                let v = slice.get(*at).copied().unwrap_or(0);
-                *at += 1;
-                v
+            let Some(cmd) = next(&mut at, &inline_list, &heap_list, list_len) else {
+                break;
             };
-            let cmd = next(&mut at, &inline_list, &heap_list, list_len);
+            let next_u32 =
+                |at: &mut usize, inline: &[u16; 64], heap: &[u16], len: usize| -> Option<u32> {
+                    let hi = next(at, inline, heap, len)?;
+                    let lo = next(at, inline, heap, len)?;
+                    Some(hilo(hi, lo))
+                };
             match cmd {
                 0x00 => {
-                    let a = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                    let Some(a) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
                     self.setup(bus, a);
                 }
                 0x01 => {
-                    let a = hilo(
+                    let Some(a) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
+                    let (Some(v0), Some(v1), Some(v2)) = (
                         next(&mut at, &inline_list, &heap_list, list_len),
                         next(&mut at, &inline_list, &heap_list, list_len),
-                    );
-                    let vols = [
                         next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    ];
-                    self.download_and_mix(bus, a, vols);
+                    ) else {
+                        break;
+                    };
+                    self.download_and_mix(bus, a, [v0, v1, v2]);
                 }
                 0x02 => {
-                    pb_addr = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                    let Some(a) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
+                    pb_addr = a;
                 }
                 0x03 => self.process_pbs(bus, pb_addr),
                 0x04 | 0x05 => {
-                    let write = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
-                    let read = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                    let Some(write) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
+                    let Some(read) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
                     self.mix_aux(bus, usize::from(cmd - 0x04), write, read);
                 }
                 0x06 => {
-                    let a = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                    let Some(a) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
                     self.upload_lrs(bus, a);
                 }
                 0x07 => {
-                    let a = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                    let Some(a) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
                     self.set_main_lr(bus, a);
                 }
-                0x08 => at += 10,
+                0x08 => {
+                    if at.checked_add(10).is_none_or(|end| end > list_len) {
+                        break;
+                    }
+                    at += 10;
+                }
                 0x09 => {
-                    let read = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                    let Some(read) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
                     self.mix_aux(bus, 1, 0, read);
                 }
                 0x0A..=0x0C => {}
                 0x0D => {
-                    let a = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
-                    list_len = usize::from(next(&mut at, &inline_list, &heap_list, list_len));
+                    if links >= MAX_LIST_LINKS {
+                        break;
+                    }
+                    links += 1;
+                    let Some(a) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
+                    let Some(next_len) = next(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
+                    list_len = usize::from(next_len);
                     if list_len <= inline_list.len() {
                         Self::read_words_into(bus, a, &mut inline_list[..list_len]);
                     } else {
@@ -246,50 +263,52 @@ impl Ax {
                     at = 0;
                 }
                 0x0E => {
-                    let surround = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
-                    let lr = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                    let Some(surround) = next_u32(&mut at, &inline_list, &heap_list, list_len)
+                    else {
+                        break;
+                    };
+                    let Some(lr) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
                     self.output(bus, lr, surround);
                 }
                 0x10 => {
-                    let up = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
-                    let down = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                    let Some(up) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
+                    let Some(down) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
                     self.mix_auxb_lr(bus, up, down);
                 }
                 0x11 => {
-                    let a = hilo(
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                        next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                    let Some(a) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                        break;
+                    };
                     self.set_opposite_lr(bus, a);
                 }
                 0x12 => {
-                    let threshold = next(&mut at, &inline_list, &heap_list, list_len);
-                    let frames = next(&mut at, &inline_list, &heap_list, list_len);
-                    let table = hilo(
+                    let (Some(threshold), Some(frames), Some(table)) = (
                         next(&mut at, &inline_list, &heap_list, list_len),
                         next(&mut at, &inline_list, &heap_list, list_len),
-                    );
+                        next_u32(&mut at, &inline_list, &heap_list, list_len),
+                    ) else {
+                        break;
+                    };
                     self.compressor(bus, threshold, u32::from(frames), table);
                 }
                 0x13 => {
                     let mut a = [0u32; 6];
+                    let mut ok = true;
                     for slot in &mut a {
-                        *slot = hilo(
-                            next(&mut at, &inline_list, &heap_list, list_len),
-                            next(&mut at, &inline_list, &heap_list, list_len),
-                        );
+                        let Some(v) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
+                            ok = false;
+                            break;
+                        };
+                        *slot = v;
+                    }
+                    if !ok {
+                        break;
                     }
                     self.send_aux_and_mix(bus, &a);
                 }
@@ -318,8 +337,8 @@ impl Ax {
     fn download_and_mix(&mut self, bus: &dyn Bus, addr: u32, vols: [u16; 3]) {
         // Three groups (main, aux A, aux B) of three buses, all from the same samples.
         let mut samples = [0i32; 3 * SAMPLES];
+        Self::read_samples_into(bus, addr, &mut samples);
         for (group, &vol) in vols.iter().enumerate() {
-            Self::read_samples_into(bus, addr, &mut samples);
             for ch in 0..3 {
                 for k in 0..SAMPLES {
                     let s = (i64::from(samples[ch * SAMPLES + k]) * i64::from(vol)) >> 15;
@@ -392,9 +411,12 @@ impl Ax {
     }
 
     fn process_pbs(&mut self, bus: &mut dyn Bus, mut addr: u32) {
+        const MAX_PBS: usize = 4096;
         let has_lpf = self.crc != CRC_EARLY;
         let mut updates = [0u16; 64];
-        while addr != 0 {
+        let mut count = 0usize;
+        while addr != 0 && count < MAX_PBS {
+            count += 1;
             let mut pb = Pb::read(bus, addr, has_lpf);
             let has_updates = pb.w[pb::UPDATES_NUM..pb::UPDATES_NUM + 5]
                 .iter()
@@ -709,5 +731,56 @@ mod tests {
         let mut out = [0i16; 32];
         ax.input_samples(&ZeroBus, &mut pb, &mut out);
         assert_eq!(out, [0i16; 32]);
+    }
+
+    struct MemBus(Vec<u8>);
+    impl Bus for MemBus {
+        fn read(&self, addr: u32, out: &mut [u8]) {
+            let start = addr as usize;
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = self.0.get(start + i).copied().unwrap_or(0);
+            }
+        }
+        fn write(&mut self, addr: u32, data: &[u8]) {
+            let start = addr as usize;
+            for (i, &b) in data.iter().enumerate() {
+                if let Some(slot) = self.0.get_mut(start + i) {
+                    *slot = b;
+                }
+            }
+        }
+        fn aram(&self, _: u32) -> u8 {
+            0
+        }
+    }
+
+    #[test]
+    fn malformed_lists_and_cyclic_chains_terminate() {
+        // 1. Unterminated list (missing 0x0F) and truncated opcode operands stop cleanly.
+        let mut ax = Ax::new(CRC_EARLY, None);
+        ax.run(&mut ZeroBus, 0, 0);
+        ax.run(&mut ZeroBus, 0, 1);
+        ax.run(&mut ZeroBus, 0, 4);
+
+        // 2. Cyclic 0x0D list link terminates at MAX_LIST_LINKS.
+        let mut mem = MemBus(vec![0u8; 0x200]);
+        // At 0x00: opcode 0x0D, addr 0x0000_0000, len 4.
+        for (i, w) in [0x000Du16, 0x0000, 0x0000, 0x0004].iter().enumerate() {
+            mem.0[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
+        }
+        ax.run(&mut mem, 0, 4);
+
+        // 3. Self-linked PB chain terminates at MAX_PBS.
+        let mut mem = MemBus(vec![0u8; 0x400]);
+        // Command list at 0x00: 0x02 (set pb_addr = 0x100), 0x03 (process_pbs), 0x0F (end).
+        for (i, w) in [0x0002u16, 0x0000, 0x0100, 0x0003, 0x000F]
+            .iter()
+            .enumerate()
+        {
+            mem.0[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
+        }
+        // PB at 0x100: NEXT_PB points back to 0x100 (words 0..2).
+        mem.0[0x100..0x104].copy_from_slice(&0x0000_0100u32.to_be_bytes());
+        ax.run(&mut mem, 0, 5);
     }
 }

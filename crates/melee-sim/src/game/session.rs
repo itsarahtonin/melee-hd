@@ -2871,9 +2871,13 @@ fn all_trophy_model_names(game: &Game, data: &Archives) -> Vec<String> {
         ("tyModelFileTbl", super::ty::TROPHY_COUNT),
         ("tyModelFileUsTbl", 5),
     ] {
-        let at = a.public(table).expect("TyDataf.dat's tables") as usize;
+        let Some(at) = a.public(table).map(|o| o as usize) else {
+            continue;
+        };
         for i in 0..n {
-            let name = &a.data()[at + 0x54 * i + 4..at + 0x54 * i + 0x24];
+            let Some(name) = a.data().get(at + 0x54 * i + 4..at + 0x54 * i + 0x24) else {
+                break;
+            };
             let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
             let name = String::from_utf8_lossy(&name[..len]).into_owned();
             if !models.contains(&name) {

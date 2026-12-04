@@ -292,17 +292,27 @@ impl Layer {
                 } else {
                     0
                 };
-                if !crypt::decrypt(&mut self.sector[hdr..]) {
+                let sector = self.state.sector_size() as usize;
+                let size_u = size.max(0) as usize;
+                if hdr
+                    .checked_add(0x20)
+                    .and_then(|n| n.checked_add(size_u))
+                    .is_none_or(|end| end > sector)
+                {
                     self.result = 2;
                     return;
                 }
-                let b = &self.sector[hdr..];
+                if !crypt::decrypt(&mut self.sector[hdr..sector]) {
+                    self.result = 2;
+                    return;
+                }
+                let b = &self.sector[hdr..sector];
                 let id = i32::from(b[0x10]) << 8 | i32::from(b[0x11]);
-                let want = data.map(|p| self.take(bufs, p, size.max(0) as usize));
-                let b = &self.sector[hdr..];
+                let want = data.map(|p| self.take(bufs, p, size_u));
+                let b = &self.sector[hdr..sector];
                 if id != block_id
                     || i32::from(b[0x12]) != seq
-                    || (size > 0 && want.is_some_and(|w| b[0x20..0x20 + size as usize] != w[..]))
+                    || (size > 0 && want.is_some_and(|w| b[0x20..0x20 + size_u] != w[..]))
                 {
                     self.result = 2;
                 }
@@ -419,6 +429,14 @@ impl Layer {
                 };
                 let sector = self.state.sector_size() as usize;
                 let size = size.max(0) as usize;
+                if hdr
+                    .checked_add(0x20)
+                    .and_then(|n| n.checked_add(size))
+                    .is_none_or(|end| end > sector)
+                {
+                    self.result = -0x101;
+                    return;
+                }
                 if size > 0
                     && let Some(p) = data
                 {
@@ -432,7 +450,7 @@ impl Layer {
                 self.sector[hdr + 0x12] = seq as u8;
                 let table = self.state.pack_table(file_idx);
                 self.sector[hdr + 0x13..hdr + 0x1F].copy_from_slice(&table);
-                crypt::encrypt(&mut self.sector[hdr..]);
+                crypt::encrypt(&mut self.sector[hdr..sector]);
                 let p = phys as usize;
                 if let Err(e) = self.store(card, offset) {
                     self.state.set_block_id(p, FREE);
@@ -799,4 +817,63 @@ pub fn encode_block(out: &mut [u8], id: i32, seq: i32, table: &[u8; 12], data: &
     out[0x13..0x1F].copy_from_slice(table);
     crypt::encrypt(out);
     let _ = BLOCK_HEADER;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{Card, Clock, Console};
+    use crate::hsd::Cmd;
+
+    #[test]
+    fn oversize_block0_write_and_verify_fail_cleanly_without_panicking() {
+        let console = Console::ssbm_rs();
+        let mut clock = Clock::at(0);
+        let mut card = Card::blank();
+        card.format(&console, 0);
+        let (mut mounted, res) = card.mount(&console, &mut clock);
+        assert_eq!(res, 0);
+        let file_no = mounted
+            .create(b"OversizeBlock0", 2 * 0x2000)
+            .expect("create");
+
+        let mut layer = Layer::new(0);
+        layer.state.set_file_no(file_no);
+        layer.state.set_header_size(0x1E40);
+        // Block 0 begins at first_block_offset (0x1E70), so a 0x1FE0-byte WriteBlock or
+        // VerifyBlock (from a hand-made file-0 table entry using write_twice/write_alternating)
+        // must fail cleanly instead of panicking on out-of-bounds sector slicing.
+
+        let mut bufs = Bufs::default();
+        bufs.files[0] = vec![0xAA; 0x1FE0];
+
+        layer.step(
+            &mut mounted,
+            &mut bufs,
+            Cmd::WriteBlock {
+                file_idx: 0,
+                phys: 1,
+                block_id: 0,
+                seq: 1,
+                data: Some(Ptr::at(Buf::File(0), 0)),
+                offset: 0,
+                size: 0x1FE0,
+            },
+        );
+        assert_eq!(layer.result, -0x101);
+
+        layer.result = 0;
+        layer.step(
+            &mut mounted,
+            &mut bufs,
+            Cmd::VerifyBlock {
+                block_id: 0,
+                seq: 1,
+                data: Some(Ptr::at(Buf::File(0), 0)),
+                offset: 0,
+                size: 0x1FE0,
+            },
+        );
+        assert_eq!(layer.result, 2);
+    }
 }
