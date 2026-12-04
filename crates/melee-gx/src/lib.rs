@@ -601,6 +601,13 @@ impl State {
     /// Feeds bytes from the FIFO and runs every command they complete, appending what they
     /// produce to `out`, digested if `digests`.
     pub fn feed(&mut self, mem: &dyn Memory, data: &[u8], out: &mut Vec<Produced>, digests: bool) {
+        if self.buf.is_empty() {
+            let used = self.run(mem, data, out, digests);
+            if used < data.len() {
+                self.buf.extend_from_slice(&data[used..]);
+            }
+            return;
+        }
         self.buf.extend_from_slice(data);
         let mut buf = std::mem::take(&mut self.buf);
         let used = self.run(mem, &buf, out, digests);
@@ -796,7 +803,7 @@ impl State {
         }
     }
 
-    /// The texture maps the active stages sample.
+    /// The texture maps the active direct and indirect stages sample.
     pub fn textures_used(&self) -> Vec<usize> {
         let stages = bits(self.bp[GENMODE], 10, 4) as usize + 1;
         let mut maps = Vec::new();
@@ -807,6 +814,14 @@ impl State {
                 if !maps.contains(&map) {
                     maps.push(map);
                 }
+            }
+        }
+        let ind_stages = (bits(self.bp[GENMODE], 16, 3) as usize).min(4);
+        let iref = self.bp[0x27];
+        for s in 0..ind_stages {
+            let map = bits(iref, (6 * s) as u32, 3) as usize;
+            if !maps.contains(&map) {
+                maps.push(map);
             }
         }
         maps
@@ -1073,5 +1088,35 @@ mod tests {
         let d4 = s.take_delta();
         assert!(d4.bp.contains(&(0x40, 0x0001_0017)));
         assert!(d4.bp.contains(&(PE_TOKEN as u8, 0)));
+    }
+
+    #[test]
+    fn textures_used_includes_active_indirect_stages_and_feed_matches_split_chunks() {
+        let mut s = State::new();
+        // 1 direct TEV stage sampling map 1; 2 indirect stages sampling maps 0 and 1 (deduped).
+        s.bp[GENMODE] = 2 << 16; // nind = 2, ntev = 0 (1 direct stage)
+        s.bp[TREF] = (1 << 6) | 1; // stage 0 enabled, map 1
+        s.bp[0x27] = 1 << 6; // ind0 -> map 0, ind1 -> map 1
+        assert_eq!(s.textures_used(), vec![1, 0]);
+
+        // Zero-copy direct `feed` produces the exact same state as byte-by-byte split chunks.
+        let mut fifo = Vec::new();
+        let push_bp = |dst: &mut Vec<u8>, reg: u8, val: u32| {
+            dst.push(0x61);
+            dst.extend_from_slice(&((u32::from(reg) << 24) | (val & 0x00FF_FFFF)).to_be_bytes());
+        };
+        push_bp(&mut fifo, 0x00, 0x0001_0400);
+        push_bp(&mut fifo, 0x27, 0x0000_0040);
+        push_bp(&mut fifo, 0x40, 0x0012_3456);
+        let mut whole = State::new();
+        let mut split = State::new();
+        let (mut out_w, mut out_s) = (Vec::new(), Vec::new());
+        whole.feed(&NoMemory, &fifo, &mut out_w, false);
+        for chunk in fifo.chunks(2) {
+            split.feed(&NoMemory, chunk, &mut out_s, false);
+        }
+        assert_eq!(whole.bp[0x00], split.bp[0x00]);
+        assert_eq!(whole.bp[0x27], split.bp[0x27]);
+        assert_eq!(whole.bp[0x40], split.bp[0x40]);
     }
 }

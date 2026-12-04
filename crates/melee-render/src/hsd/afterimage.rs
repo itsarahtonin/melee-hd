@@ -94,7 +94,7 @@ impl Ctx<'_> {
         // `ftCo_800C2600_get_params`: a held Beam Sword's (`it_80285300`), or the sword
         // attributes in the character's (Link's and Young Link's at x64, Marth's and Roy's at
         // x78).
-        let held;
+        let held: [u8; 0x14];
         let b: &[u8] = if fp.item_afterimage {
             let item = fp
                 .item_gobj
@@ -105,9 +105,7 @@ impl Ctx<'_> {
                 "ftCo_800C2600: no afterimage item!"
             );
             let at = melee_sim::game::it::kinds::sword::trail_params(game, self.data, item);
-            held = (0..0x14u32)
-                .map(|i| self.data.u8(at.at(i)))
-                .collect::<Vec<u8>>();
+            held = std::array::from_fn(|i| self.data.u8(at.at(i as u32)));
             &held
         } else {
             let base = match fp.fighter_kind() {
@@ -133,7 +131,9 @@ impl Ctx<'_> {
         let n = i32::from(fp.afterimage_mode);
         let start = prev_slot(usize::from(fp.afterimage_slot));
         // The distances along the sword's outer end, newest first, summed.
-        let mut cum = vec![0.0f32];
+        let mut cum = std::mem::take(&mut self.hsd.afterimage_cum);
+        cum.clear();
+        cum.push(0.0f32);
         let mut total = 0.0f32;
         let mut prev = Vec3::new(0.0, 0.0, 0.0);
         let mut cur = start;
@@ -166,7 +166,8 @@ impl Ctx<'_> {
         // `(f32) (x8 - x9)` and `(f32) x9`.
         let alpha_span = (i32::from(p.alpha_new) - i32::from(p.alpha_old)) as f32;
         let alpha_old = f32::from(p.alpha_old);
-        let mut verts: Vec<(Vec3, [u8; 4])> = Vec::new();
+        let mut verts = std::mem::take(&mut self.hsd.afterimage_verts);
+        verts.clear();
         let mut push = |pos: Vec3, inner: f32, outer: f32, dir: Vec3, alpha: i32| {
             let at = |s: f32| {
                 Vec3::new(
@@ -249,6 +250,8 @@ impl Ctx<'_> {
             gx.color4u8(r, g, b, a);
         }
         gx.end();
+        self.hsd.afterimage_cum = cum;
+        self.hsd.afterimage_verts = verts;
         self.invalidate(STATE_ALL);
     }
 }

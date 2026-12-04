@@ -180,6 +180,13 @@ impl Frames {
         }
     }
 
+    /// Gives a GX FIFO byte buffer returned by [`Frames::frame`] / [`Frames::frame_blended`] back
+    /// so the next frame reuses its allocation instead of growing from zero.
+    pub fn give_back_fifo(&mut self, mut fifo: Vec<u8>) {
+        fifo.clear();
+        self.gx.fifo = fifo;
+    }
+
     /// The stream for one frame's draws, the copy to the XFB at its end.
     pub fn frame(&mut self, game: &Game, data: &Archives, draws: &[Draw]) -> Vec<u8> {
         self.frame_blended(game, data, draws, None)
@@ -555,7 +562,7 @@ fn build_rest(
         space.pin_at(at);
     }
     if gx.unset_reads != 0 {
-        *hsd.notes.entry(UNSET_READ.to_owned()).or_default() += gx.unset_reads;
+        hsd.note_n(UNSET_READ, gx.unset_reads);
         gx.unset_reads = 0;
     }
     gx.take_fifo()
@@ -633,6 +640,7 @@ impl Ctx<'_> {
                 if let Some(fov) = drawn_fov {
                     v.projection[0] = fov;
                 }
+                let mut camera_blended = false;
                 if let Some(b) = self.blend {
                     let m = &mut self.hsd.motion;
                     let n = m.next_camera(*c);
@@ -655,14 +663,30 @@ impl Ctx<'_> {
                         )
                     {
                         v = x;
+                        camera_blended = true;
                         self.hsd.rollback_camera.record_rendered(*c, &v);
+                    } else if !m.cut_cameras.contains(c) {
+                        m.cut_cameras.push(*c);
                     }
                 }
                 // Fountain of Dreams' reflection: widens in widescreen and enlarges inside the
-                // EFB when `fod_reflection_ratio` is set (`Ctx::reflection_rect`).
-                if (self.is_reflection_camera(*c) || camera_copies_reflection(&draws[i + 1..]))
-                    && let Some((width, height, k)) = self.reflection_rect()
-                {
+                // EFB when `fod_reflection_ratio` is set (`Ctx::reflection_rect`). When the
+                // reflection camera blended between ticks, keep its pre-widescreen projection+view
+                // matrix so the water samples the reflected copy from the same camera.
+                let is_reflection =
+                    self.is_reflection_camera(*c) || camera_copies_reflection(&draws[i + 1..]);
+                if is_reflection && camera_blended {
+                    let proj = melee_sim::mtx::Mtx34::light_perspective(
+                        v.projection[0],
+                        v.projection[1],
+                        0.49,
+                        -0.49,
+                        0.5,
+                        0.5,
+                    );
+                    self.hsd.motion.reflection_mtx = Some(proj.concat(&v.view_mtx));
+                }
+                if is_reflection && let Some((width, height, k)) = self.reflection_rect() {
                     v.viewport[1] = v.viewport[0] + f32::from(width);
                     v.viewport[3] = v.viewport[2] + f32::from(height);
                     v.scissor[1] = v.scissor[0] + width;

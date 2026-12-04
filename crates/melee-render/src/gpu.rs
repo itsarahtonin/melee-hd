@@ -402,7 +402,9 @@ impl Gpu {
             images
         } else {
             let fifo = frames.frame_blended(game, data, draws, blend);
-            self.run(&frames.space, data, &fifo, None)
+            let images = self.run(&frames.space, data, &fifo, None);
+            frames.give_back_fifo(fifo);
+            images
         }
     }
 

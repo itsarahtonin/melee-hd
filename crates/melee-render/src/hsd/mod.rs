@@ -73,7 +73,7 @@ pub struct Hsd {
     /// last `Draw::Shadows` named them.
     pub shadows: Vec<TObjId>,
     /// Each app-SRT's view matrix and screen scales, as the last `Draw::AppSrt` named them.
-    pub app_srts: std::collections::HashMap<melee_sim::hsd::appsrt::AppSrtId, (Mtx34, [f32; 2])>,
+    pub app_srts: rustc_hash::FxHashMap<melee_sim::hsd::appsrt::AppSrtId, (Mtx34, [f32; 2])>,
     /// The light vector highlight textures take, as the last `Draw::Hilight` named it (none
     /// without an infinite light).
     pub hilight: Option<melee_sim::vec::Vec3>,
@@ -153,6 +153,9 @@ pub struct Hsd {
     pub shape_descs: Vec<(u32, u32, u32)>,
     pub shape_verts: Vec<[f32; 3]>,
     pub shape_norms: Vec<[f32; 3]>,
+    /// Reusable scratch buffers for sword afterimage rendering (`afterimage.rs`).
+    pub afterimage_cum: Vec<f32>,
+    pub afterimage_verts: Vec<(melee_sim::vec::Vec3, [u8; 4])>,
     /// `lbl_804D6070`, `lbl_804D6074`: the debug text's glyph scale, as the last screen set it.
     pub text_scale: (f64, f64),
     /// The host's times for the performance monitor, which the player sets before each frame
@@ -192,10 +195,25 @@ pub struct Motion {
     pub camera_blends: bool,
     /// The joints being drawn blend: A drew the shape too.
     pub joints: bool,
+    /// Cameras whose view did not blend this frame (e.g. shadow camera cut on respawn/teleport),
+    /// so shadow texture projection snaps to B instead of lerping across the cut.
+    pub cut_cameras: Vec<melee_sim::hsd::cobj::CObjId>,
+    /// Blended Fountain of Dreams reflection projection+view matrix (pre-widescreen) when the
+    /// reflection camera blended this frame.
+    pub reflection_mtx: Option<Mtx34>,
+    /// Presentation-only FOV ratio (`tan(b_fov/2) / tan(drawn_fov/2)`) captured when
+    /// `RefractCopy` runs under a blended perspective camera whose FOV differs from B's.
+    pub refract_fov_scale: Option<f32>,
+    /// Per-frame memo of `Blend::joint_and_turn` keyed by base-relative `JObjId` slot and
+    /// `joint_memo_gen` so enveloped shapes don't re-decompose/slerp the same joint dozens of
+    /// times per blended frame.
+    joint_memo_gen: u32,
+    joint_memo_base: u32,
+    joint_memo: Vec<(u32, Mtx34, f32)>,
     /// How many times each camera has drawn this frame, each app-SRT's view been named,
     /// each shape drawn, and each SisText drawn.
     cameras: Vec<(melee_sim::hsd::cobj::CObjId, u16)>,
-    app_srts: Vec<(melee_sim::hsd::appsrt::AppSrtId, u16)>,
+    app_srts: rustc_hash::FxHashMap<melee_sim::hsd::appsrt::AppSrtId, u16>,
     shapes: rustc_hash::FxHashMap<crate::blend::ShapeKey, u16>,
     sis_texts: Vec<(melee_sim::hsd::sis::TextId, u16)>,
 }
@@ -206,10 +224,58 @@ impl Motion {
         self.camera_b = None;
         self.camera_blends = false;
         self.joints = false;
+        self.cut_cameras.clear();
+        self.reflection_mtx = None;
+        self.refract_fov_scale = None;
+        self.joint_memo_gen = self.joint_memo_gen.wrapping_add(1);
+        if self.joint_memo_gen == 0 {
+            self.joint_memo.iter_mut().for_each(|e| e.0 = 0);
+            self.joint_memo_gen = 1;
+        }
         self.cameras.clear();
         self.app_srts.clear();
         self.shapes.clear();
         self.sis_texts.clear();
+    }
+
+    /// Memoized `Blend::joint_and_turn` for the current blended frame, bit-identical to calling
+    /// `b.joint_and_turn(objs, j)` directly.
+    pub fn joint_and_turn(
+        &mut self,
+        b: crate::blend::Blend<'_>,
+        objs: &Objects,
+        j: melee_sim::hsd::jobj::JObjId,
+    ) -> (Mtx34, f32) {
+        let base = objs.jobjs.pool.base();
+        if base != self.joint_memo_base {
+            self.joint_memo.clear();
+            self.joint_memo_base = base;
+        }
+        let Some(slot) = j.0.checked_sub(base).map(|i| i as usize) else {
+            return b.joint_and_turn(objs, j);
+        };
+        if let Some(&(g, m, rz)) = self.joint_memo.get(slot)
+            && g == self.joint_memo_gen
+        {
+            return (m, rz);
+        }
+        let (m, rz) = b.joint_and_turn(objs, j);
+        if self.joint_memo.len() <= slot {
+            self.joint_memo.resize(slot + 1, (0, Mtx34::IDENTITY, 0.0));
+        }
+        self.joint_memo[slot] = (self.joint_memo_gen, m, rz);
+        (m, rz)
+    }
+
+    /// Memoized `Blend::joint` for the current blended frame.
+    #[inline]
+    pub fn joint(
+        &mut self,
+        b: crate::blend::Blend<'_>,
+        objs: &Objects,
+        j: melee_sim::hsd::jobj::JObjId,
+    ) -> Mtx34 {
+        self.joint_and_turn(b, objs, j).0
     }
 
     /// How many times shape `key` was drawn before this time in the frame.
@@ -226,7 +292,9 @@ impl Motion {
 
     /// How many times app-SRT `s`'s view was named before this time in the frame.
     pub fn next_app_srt(&mut self, s: melee_sim::hsd::appsrt::AppSrtId) -> u16 {
-        next(&mut self.app_srts, s)
+        let n = self.app_srts.entry(s).or_default();
+        *n += 1;
+        *n - 1
     }
 
     /// How many times text `t` drew before this time in the frame.
@@ -290,7 +358,15 @@ impl Hsd {
     }
 
     pub fn note_once(&mut self, what: &str) {
-        *self.notes.entry(what.to_owned()).or_default() += 1;
+        self.note_n(what, 1);
+    }
+
+    pub fn note_n(&mut self, what: &str, count: u32) {
+        if let Some(n) = self.notes.get_mut(what) {
+            *n += count;
+        } else {
+            self.notes.insert(what.to_owned(), count);
+        }
     }
 }
 
@@ -310,6 +386,10 @@ pub struct TexRes {
 pub struct Assigned(Vec<(TObjId, TexRes)>);
 
 impl Assigned {
+    /// Empties the current texture-assignment list while keeping its backing allocation.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
     /// A texture's resources: as assigned for the chain, or as the simulation left them.
     pub fn get(&self, objs: &Objects, t: TObjId) -> TexRes {
         self.0

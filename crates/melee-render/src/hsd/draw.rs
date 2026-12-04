@@ -218,21 +218,6 @@ pub fn fill_material_chain(
     }
 }
 
-/// The texture chain a material draws with: the toon texture first for a toon material while
-/// it has an image (`toon`, as the display pass had it at the draw), the shadow textures
-/// (`shadows`, likewise) after its own for a shadowed one (`HSD_MObjSetup`).
-pub fn material_chain(
-    objs: &Objects,
-    m: MObjId,
-    rendermode: u32,
-    shadows: &[TObjId],
-    toon: Option<ImageRef>,
-) -> Vec<TObjId> {
-    let mut chain = Vec::new();
-    fill_material_chain(&mut chain, objs, m, rendermode, shadows, toon);
-    chain
-}
-
 /// An image a texture shows: where its texels are, its size, format, mipmapping and levels
 /// (`HSD_ImageDesc`).
 #[derive(Clone, Copy, Debug)]
@@ -252,24 +237,27 @@ impl<'a> Ctx<'a> {
     }
 
     /// A joint's world matrix: blended toward the state drawn while the joints being drawn
-    /// blend (`hsd::Motion::joints`), else as the display pass left it.
-    fn jmtx(&self, j: JObjId) -> Mtx34 {
+    /// blend (`hsd::Motion::joints`), memoized per blended frame, else as the display pass left it.
+    fn jmtx(&mut self, j: JObjId) -> Mtx34 {
         match self.blend {
-            Some(b) if self.hsd.motion.joints => b.joint(&self.game.objs, j),
+            Some(b) if self.hsd.motion.joints => self.hsd.motion.joint(b, &self.game.objs, j),
             _ => self.game.objs.jobjs[j].mtx,
         }
     }
 
     /// The matrix a joint's shapes draw with in the view `vmtx` (`position_mtx`), its world
     /// matrix and billboard turn blended as [`Ctx::jmtx`] blends.
-    fn joint_position_mtx(&self, j: JObjId, vmtx: &Mtx34) -> Mtx34 {
-        let o = &self.game.objs.jobjs[j];
+    fn joint_position_mtx(&mut self, j: JObjId, vmtx: &Mtx34) -> Mtx34 {
+        let flags = self.game.objs.jobjs[j].flags;
         match self.blend {
             Some(b) if self.hsd.motion.joints => {
-                let (m, rz) = b.joint_and_turn(&self.game.objs, j);
-                position_mtx_of(o.flags, &m, rz, vmtx)
+                let (m, rz) = self.hsd.motion.joint_and_turn(b, &self.game.objs, j);
+                position_mtx_of(flags, &m, rz, vmtx)
             }
-            _ => position_mtx_of(o.flags, &o.mtx, o.rotate.z, vmtx),
+            _ => {
+                let o = &self.game.objs.jobjs[j];
+                position_mtx_of(flags, &o.mtx, o.rotate.z, vmtx)
+            }
         }
     }
 
@@ -379,15 +367,28 @@ impl<'a> Ctx<'a> {
                 }
             },
             tobj::COORD_SHADOW => {
-                let mut m = match self.blend {
-                    Some(b) => b.shadow_tobj(t, &m),
-                    None => m,
+                let is_reflection = matches!(o.imagedesc, Some(ImageRef::Data(d)) if self.reflection_image(d).is_some());
+                let shadow_camera_cut = matches!(
+                    o.imagedesc,
+                    Some(ImageRef::Shadow(s))
+                        if objs.shadows[s.0]
+                            .camera
+                            .is_some_and(|c| self.hsd.motion.cut_cameras.contains(&c))
+                );
+                let mut m = if is_reflection {
+                    self.hsd.motion.reflection_mtx.unwrap_or(m)
+                } else if shadow_camera_cut {
+                    m
+                } else {
+                    match self.blend {
+                        Some(b) => b.shadow_tobj(objs, t, &m),
+                        None => m,
+                    }
                 };
                 // Fountain of Dreams' reflection, its camera widened in widescreen.
-                if let Some(ImageRef::Data(d)) = o.imagedesc
+                if is_reflection
                     && let Some((_, _, k)) = self.reflection_rect()
                     && k != 1.0
-                    && self.reflection_image(d).is_some()
                 {
                     m = super::magnify::widen_projection(&m, k);
                 }
@@ -409,7 +410,7 @@ impl<'a> Ctx<'a> {
     /// between textures whose entry counts match (as the original's comparison does).
     pub fn tobj_setup(&mut self, chain: &[TObjId]) {
         if chain.is_empty() {
-            self.hsd.assigned = Default::default();
+            self.hsd.assigned.clear();
             return;
         }
         let num = self.hsd.assigned.assign(&self.game.objs, chain);
@@ -1054,24 +1055,26 @@ impl<'a> Ctx<'a> {
     /// `_HSD_mkEnvelopeModelNodeMtx`: for joint `j` under a skeleton, the matrix from its
     /// skeleton's space to its own.
     #[doc(alias = "_HSD_mkEnvelopeModelNodeMtx")]
-    fn envelope_model_node_mtx(&self, j: JObjId) -> Mtx34 {
+    fn envelope_model_node_mtx(&mut self, j: JObjId) -> Mtx34 {
         let objs = &self.game.objs;
         let x = std::iter::successors(Some(j), |&x| objs.jobjs[x].parent)
             .find(|&x| objs.jobjs[x].flags & (jobj::SKELETON | jobj::SKELETON_ROOT) != 0)
             .expect("an enveloped shape's joint without a skeleton");
-        let xo = &objs.jobjs[x];
+        let x_flags = objs.jobjs[x].flags;
+        let x_env = objs.jobjs[x].envelopemtx;
         let mut m = if x == j {
-            xo.envelopemtx
+            x_env
                 .expect("a skeleton without an envelope matrix")
                 .inverse()
                 .unwrap_or_default()
-        } else if xo.flags & jobj::SKELETON_ROOT != 0 {
-            self.jmtx(x).hsd_inverse_concat(&self.jmtx(j))
+        } else if x_flags & jobj::SKELETON_ROOT != 0 {
+            let mx = self.jmtx(x);
+            let mj = self.jmtx(j);
+            mx.hsd_inverse_concat(&mj)
         } else {
-            let n = self
-                .jmtx(x)
-                .concat(&xo.envelopemtx.expect("no envelope matrix"));
-            n.hsd_inverse_concat(&self.jmtx(j))
+            let n = self.jmtx(x).concat(&x_env.expect("no envelope matrix"));
+            let mj = self.jmtx(j);
+            n.hsd_inverse_concat(&mj)
         };
         if crate::mutation::on("_HSD_mkEnvelopeModelNodeMtx") {
             m.m[0][3] += 1.0;
@@ -1096,34 +1099,38 @@ impl<'a> Ctx<'a> {
         let whole = if z.is_some() { 1.0 } else { 1.0 - FLT_EPSILON };
         self.clear_mtx_mark(MTX_ENVELOPE);
         let (normal, proj) = self.setup_flags(j, rendermode);
+        let jo_flags = self.game.objs.jobjs[j].flags;
+        let lighting = jo_flags & jobj::LIGHTING != 0;
+        let right = (jo_flags & jobj::SKELETON_ROOT == 0).then(|| self.envelope_model_node_mtx(j));
         let objs = &self.game.objs;
-        let jo = &objs.jobjs[j];
-        let lighting = jo.flags & jobj::LIGHTING != 0;
-        let right = (jo.flags & jobj::SKELETON_ROOT == 0).then(|| self.envelope_model_node_mtx(j));
         let Binding::Envelopes(envs) = &objs.pobjs[p].u else {
             return;
         };
         let mut loads = [(0u32, Mtx34::default()); 10];
         let mut count = 0usize;
+        let blend = self.blend;
+        let motion = &mut self.hsd.motion;
+        let mut jmtx_of = |ej: JObjId| -> Mtx34 {
+            match blend {
+                Some(b) if motion.joints => motion.joint(b, objs, ej),
+                _ => objs.jobjs[ej].mtx,
+            }
+        };
         for (i, env) in envs.iter().take(10).enumerate() {
             let first = env.first().expect("an empty envelope");
             let m = if first.weight >= whole {
                 let ej = first.jobj.expect("an envelope without its joint");
                 let e = &objs.jobjs[ej];
                 match right {
-                    Some(_) => self
-                        .jmtx(ej)
-                        .concat(&e.envelopemtx.unwrap_or(Mtx34::IDENTITY)),
-                    None => self.jmtx(ej),
+                    Some(_) => jmtx_of(ej).concat(&e.envelopemtx.unwrap_or(Mtx34::IDENTITY)),
+                    None => jmtx_of(ej),
                 }
             } else {
                 let mut acc = Mtx34::default();
                 for e in env {
                     let ej = e.jobj.expect("an envelope without its joint");
                     let jp = &objs.jobjs[ej];
-                    let t = self
-                        .jmtx(ej)
-                        .concat(&jp.envelopemtx.unwrap_or(Mtx34::IDENTITY));
+                    let t = jmtx_of(ej).concat(&jp.envelopemtx.unwrap_or(Mtx34::IDENTITY));
                     acc = t.scaled_add(&acc, e.weight);
                 }
                 acc
@@ -1274,61 +1281,96 @@ impl<'a> Ctx<'a> {
     pub fn joint_shapes(&mut self, run: &[Draw]) {
         let Some(&Draw::Shape {
             jobj: j,
-            dobj,
-            pobj,
             trsp: _,
             rendermode,
             vmtx,
+            ..
         }) = run.first()
         else {
             return;
         };
-        // Between two ticks, a shape A drew too blends its joints; the run's shapes share
-        // the joint and pass, so the first's decides.
-        let key = (j, dobj, pobj);
-        let mut n = 0;
-        if self.blend.is_some() {
-            // Each shape's drawings counted; the run's first's decides.
-            for (i, s) in run.iter().enumerate() {
-                if let &Draw::Shape {
-                    jobj, dobj, pobj, ..
-                } = s
-                {
-                    let m = self.hsd.motion.next_shape((jobj, dobj, pobj));
-                    if i == 0 {
-                        n = m;
-                    }
-                }
-            }
-        }
-        self.hsd.motion.joints = self
-            .blend
-            .is_some_and(|b| self.hsd.motion.camera_blends && b.has_shape(key, n));
         // A view the pass named (inside an instance joint) was derived from the camera's.
-        let vmtx = vmtx.map(|m| self.hsd.unshaken(&m));
-        let vmtx = match self.blend {
-            Some(b) if self.hsd.motion.joints => {
-                let current_b = self
-                    .hsd
-                    .motion
-                    .camera_b
-                    .map_or(Mtx34::IDENTITY, |c| c.view_mtx);
-                let unshake = self.hsd.no_screen_shake;
+        let named_unshaken = vmtx.map(|m| self.hsd.unshaken(&m));
+        let default_vmtx = named_unshaken.unwrap_or_else(|| self.hsd.view_mtx());
+        let Some(b) = self.blend else {
+            self.hsd.motion.joints = false;
+            let vmtx = self.hsd.posed(default_vmtx);
+            let pmtx = self.joint_position_mtx(j, &vmtx);
+            self.clear_mtx_mark(0);
+            self.dispatch_dobj_run(j, run, &vmtx, &pmtx, rendermode);
+            return;
+        };
+
+        let current_view = self.hsd.view_mtx();
+        let current_b = self
+            .hsd
+            .motion
+            .camera_b
+            .map_or(Mtx34::IDENTITY, |c| c.view_mtx);
+        let unshake = self.hsd.no_screen_shake;
+        let camera_blends = self.hsd.motion.camera_blends;
+
+        let shape_decision = |ctx: &mut Ctx<'_>, s: &Draw| -> (bool, Mtx34) {
+            let &Draw::Shape {
+                jobj, dobj, pobj, ..
+            } = s
+            else {
+                return (false, default_vmtx);
+            };
+            let key = (jobj, dobj, pobj);
+            let occ = ctx.hsd.motion.next_shape(key);
+            let blends = camera_blends && b.has_shape(&ctx.game.objs, key, occ);
+            let shape_vmtx = if blends {
                 b.shape_view(
                     key,
-                    n,
-                    vmtx,
-                    &self.hsd.view_mtx(),
+                    occ,
+                    named_unshaken,
+                    &current_view,
                     &current_b,
                     unshake,
-                    Some(&self.hsd.pass_cameras),
+                    Some(&ctx.hsd.pass_cameras),
                 )
-            }
-            _ => vmtx.unwrap_or_else(|| self.hsd.view_mtx()),
+            } else {
+                default_vmtx
+            };
+            (blends, shape_vmtx)
         };
-        let vmtx = self.hsd.posed(vmtx);
-        let pmtx = self.joint_position_mtx(j, &vmtx);
-        self.clear_mtx_mark(0);
+
+        let mut seg_start = 0;
+        let mut cur = shape_decision(self, &run[0]);
+        while seg_start < run.len() {
+            let mut seg_end = seg_start + 1;
+            let mut next = None;
+            while seg_end < run.len() {
+                let d = shape_decision(self, &run[seg_end]);
+                if d == cur {
+                    seg_end += 1;
+                } else {
+                    next = Some(d);
+                    break;
+                }
+            }
+            self.hsd.motion.joints = cur.0;
+            let posed_vmtx = self.hsd.posed(cur.1);
+            let pmtx = self.joint_position_mtx(j, &posed_vmtx);
+            self.clear_mtx_mark(0);
+            self.dispatch_dobj_run(j, &run[seg_start..seg_end], &posed_vmtx, &pmtx, rendermode);
+            seg_start = seg_end;
+            if let Some(d) = next {
+                cur = d;
+            }
+        }
+        self.hsd.motion.joints = false;
+    }
+
+    fn dispatch_dobj_run(
+        &mut self,
+        j: JObjId,
+        run: &[Draw],
+        vmtx: &Mtx34,
+        pmtx: &Mtx34,
+        rendermode: u32,
+    ) {
         let mut i = 0;
         while i < run.len() {
             let Draw::Shape { dobj: d, .. } = run[i] else {
@@ -1338,10 +1380,9 @@ impl<'a> Ctx<'a> {
                 .iter()
                 .position(|x| !matches!(x, Draw::Shape { dobj, .. } if *dobj == d))
                 .map_or(run.len(), |n| i + n);
-            self.dobj_disp(j, d, &run[i..end], &vmtx, &pmtx, rendermode);
+            self.dobj_disp(j, d, &run[i..end], vmtx, pmtx, rendermode);
             i = end;
         }
-        self.hsd.motion.joints = false;
     }
 
     /// `HSD_DObjDisp` for the shapes the pass drew of a display object.

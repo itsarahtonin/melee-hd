@@ -287,7 +287,7 @@ impl Ctx<'_> {
         // `GXGetTexObjFmt`, as the original reads the format back.
         let fmt = self.gx.get_tex_obj_fmt(&texobj);
         let (x, y, rot, sx, sy) = match self.blend {
-            Some(b) if self.hsd.motion.camera_blends => b.sobj(s, o),
+            Some(b) if self.hsd.motion.camera_blends => b.sobj(&self.game.objs, s, o),
             _ => (o.x, o.y, o.rotation, o.scale_x, o.scale_y),
         };
         let (s0, t0, s1, t1) = (o.s0, o.t0, o.s1, o.t1);

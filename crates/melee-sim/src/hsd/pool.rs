@@ -61,12 +61,15 @@ pub struct Pool<T, const K: u8 = 0> {
 }
 
 /// A slot's address in the original (0 where the model doesn't know it), its place on the
-/// free list ([`NOT_FREE`] off it), and whether it has been freed since it was made, for
-/// checks where a handle's pairing with an address no longer holds.
+/// free list ([`NOT_FREE`] off it), a monotonic per-slot allocation generation (fitting in the
+/// struct's padding so presentation blending never mistakes a reallocated slot for its previous
+/// occupant), and whether it has been freed since it was made, for checks where a handle's
+/// pairing with an address no longer holds.
 #[derive(Clone, Copy, Debug)]
 struct Meta {
     addr: u32,
     free_at: u32,
+    alloc_gen: u16,
     ever_freed: bool,
 }
 
@@ -215,6 +218,7 @@ impl<T, const K: u8> Pool<T, K> {
         self.meta.push(Meta {
             addr: 0,
             free_at: NOT_FREE,
+            alloc_gen: 0,
             ever_freed: false,
         });
         self.store.push(value);
@@ -234,8 +238,18 @@ impl<T, const K: u8> Pool<T, K> {
     fn count_alloc(&mut self, slot: u32, addr: u32) {
         self.used += 1;
         self.peak = self.peak.max(self.used);
+        let m = self.meta_mut(slot);
+        m.alloc_gen = m.alloc_gen.wrapping_add(1);
         Self::note(slot);
         self.set_addr(slot, addr);
+    }
+
+    /// Monotonic allocation generation for `slot` (0 if retired or out of range).
+    #[inline]
+    pub fn alloc_gen(&self, slot: u32) -> u16 {
+        slot.checked_sub(self.base)
+            .and_then(|i| self.meta.get(i as usize))
+            .map_or(0, |m| m.alloc_gen)
     }
 
     #[inline]

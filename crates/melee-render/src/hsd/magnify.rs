@@ -531,9 +531,10 @@ pub fn enlarged_reflection(
     if ew <= w && eh <= h {
         return (base_w, h, base_k);
     }
-    let side = (f32::from(ew) * (k_want - 1.0) / 2.0).ceil().max(0.0) as u16;
-    let wide = ew.saturating_add(2 * side);
+    let side = (f32::from(ew) * (k_want - 1.0) / 2.0).ceil().max(0.0) as u32;
+    let wide = u32::from(ew).saturating_add(side.saturating_mul(2));
     if wide <= 640 {
+        let wide = wide as u16;
         (wide, eh, f32::from(wide) / f32::from(ew))
     } else {
         (640, eh, k_want)
@@ -545,9 +546,10 @@ pub fn enlarged_reflection(
 /// are the unwidened copy's), and how many times as wide the camera sees for it, at least `k`.
 /// A copy that would outgrow the 640 columns keeps its width, its camera widened by `k`.
 pub fn widened_copy(w: u16, k: f32) -> (u16, f32) {
-    let side = (f32::from(w) * (k - 1.0) / 2.0).ceil().max(0.0) as u16;
-    let wide = w.saturating_add(2 * side);
+    let side = (f32::from(w) * (k - 1.0) / 2.0).ceil().max(0.0) as u32;
+    let wide = u32::from(w).saturating_add(side.saturating_mul(2));
     if wide <= 640 {
+        let wide = wide as u16;
         (wide, f32::from(wide) / f32::from(w))
     } else {
         (w, k)
@@ -736,5 +738,17 @@ mod tests {
                 assert!((k - k_want).abs() < 1e-5);
             }
         }
+        // Extreme custom aspect ratios must not overflow u16 width arithmetic.
+        let extreme = 998.0f32;
+        let k_ext = extreme / crate::frame::GAME_ASPECT;
+        assert_eq!(widened_copy(80, k_ext), (80, k_ext));
+        assert_eq!(
+            enlarged_reflection(80, 60, None, Some(extreme)),
+            (80, 60, k_ext)
+        );
+        assert_eq!(
+            enlarged_reflection(80, 60, Some(0.5), Some(extreme)),
+            (640, 240, k_ext)
+        );
     }
 }

@@ -2095,6 +2095,7 @@ impl App {
                 {
                     saved = self.save_capture(&dir, tex, &m, draws, None, before, after, &fifo);
                 }
+                self.frames.give_back_fifo(fifo);
             }
         }
         self.session = Some(session);
@@ -2144,6 +2145,9 @@ impl App {
         ) && let Some(dir) = self.capture_next.take()
         {
             self.save_capture(&dir, tex, m, draws, blend, before, after, &fifo);
+        }
+        if !fifo.is_empty() {
+            self.frames.give_back_fifo(fifo);
         }
         let rendered = start.elapsed();
         let built = Instant::now();

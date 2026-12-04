@@ -93,6 +93,9 @@ struct ShapeView {
     view: Mtx34,
     /// The current camera's place in [`Capture::cameras`] ([`NO_CAMERA`] before the first).
     camera: u16,
+    /// Allocation generations of `(jobj, dobj, pobj)` when A was captured so a replacement model
+    /// allocated into freed slots with the same descriptor never inherits stale blend history.
+    gens: [u16; 3],
 }
 
 /// No camera drew yet.
@@ -103,6 +106,8 @@ const NO_CAMERA: u16 = u16::MAX;
 struct Joint {
     /// The capture this entry belongs to (entries of older captures are stale).
     stamp: u32,
+    /// Allocation generation of the joint's pool slot when A was captured.
+    alloc_gen: u16,
     /// The descriptor the joint was loaded from, which a reused handle rarely shares.
     id: Option<DataRef>,
     mtx: Mtx34,
@@ -145,6 +150,7 @@ impl ParticleMotion {
 #[derive(Clone, Copy, Default)]
 struct TexObj {
     stamp: u32,
+    alloc_gen: u16,
     imagedesc: Option<ImageRef>,
     imagetbl: Option<DataRef>,
     wrap_s: u32,
@@ -156,6 +162,7 @@ struct TexObj {
 #[derive(Clone, Copy, Default)]
 struct Sprite {
     stamp: u32,
+    alloc_gen: u16,
     image: sobj::Image,
     width: u16,
     height: u16,
@@ -168,6 +175,14 @@ struct Sprite {
 }
 
 /// A laid-out `SisText`'s transform and glyph span as A had it.
+#[derive(Clone, Copy)]
+struct CapturedAppSrt {
+    idnum: u16,
+    view: Mtx34,
+    scale: [f32; 2],
+    camera: u16,
+}
+
 #[derive(Clone, Copy)]
 struct SisText {
     view: Option<Mtx34>,
@@ -194,6 +209,9 @@ pub struct BlendedSisText<'a> {
 #[derive(Default)]
 pub struct Capture {
     stamp: u32,
+    jobj_base: u32,
+    tobj_base: u32,
+    sobj_base: u32,
     joints: Vec<Joint>,
     particles: Vec<Particle>,
     tobjs: Vec<TexObj>,
@@ -207,11 +225,13 @@ pub struct Capture {
     /// Each camera's views in the order the pass drew them, with the shake no screen shake
     /// leaves out of them (`crate::cosmetic`), kept whether or not it's on.
     cameras: Vec<(CObjId, CameraView, Option<Unshake>)>,
-    /// Each app-SRT view named, in order, with its app-SRT's ID number and the current
-    /// camera's place in `cameras`.
-    app_srts: Vec<(AppSrtId, u16, Mtx34, [f32; 2], u16)>,
-    /// The shadow textures' matrices (each shadow camera's projection onto the stage).
-    shadow_tobjs: Vec<(TObjId, Mtx34)>,
+    /// Each app-SRT view named, keyed by `(AppSrtId, occurrence)`, for O(1) lookup on blended
+    /// frames.
+    app_srts: FxHashMap<(AppSrtId, u16), CapturedAppSrt>,
+    app_srt_drawn: FxHashMap<AppSrtId, u16>,
+    /// The shadow textures' matrices (each shadow camera's projection onto the stage), together
+    /// with their image descriptor and pool allocation generation so reused slots never blend.
+    shadow_tobjs: Vec<(TObjId, Option<ImageRef>, u16, Mtx34)>,
     /// Laid-out texts drawn in A, keyed by text handle and occurrence count, with their glyph
     /// rectangles packed into `sis_rects`.
     sis_texts: FxHashMap<(TextId, u16), SisText>,
@@ -227,6 +247,22 @@ impl Capture {
     /// Keeps what blending needs of a tick's display pass: `draws` as `game` was left by it.
     pub fn fill(&mut self, game: &Game, draws: &[Draw]) {
         self.pass = game.scene.frames_drawn;
+        let objs = &game.objs;
+        let jobj_base = objs.jobjs.pool.base();
+        if jobj_base != self.jobj_base {
+            self.joints.clear();
+            self.jobj_base = jobj_base;
+        }
+        let tobj_base = objs.tobjs.pool.base();
+        if tobj_base != self.tobj_base {
+            self.tobjs.clear();
+            self.tobj_base = tobj_base;
+        }
+        let sobj_base = objs.sobjs.base();
+        if sobj_base != self.sobj_base {
+            self.sobjs.clear();
+            self.sobj_base = sobj_base;
+        }
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
             // Wrapped: forget every entry rather than mistake an old one for new.
@@ -240,11 +276,11 @@ impl Capture {
         self.drawn.clear();
         self.cameras.clear();
         self.app_srts.clear();
+        self.app_srt_drawn.clear();
         self.shadow_tobjs.clear();
         self.sis_texts.clear();
         self.sis_drawn.clear();
         self.sis_rects.clear();
-        let objs = &game.objs;
         let mut current = Mtx34::IDENTITY;
         let mut camera = NO_CAMERA;
         for d in draws {
@@ -269,6 +305,11 @@ impl Capture {
                         named: vmtx.is_some(),
                         view: vmtx.unwrap_or(current),
                         camera,
+                        gens: [
+                            objs.jobjs.pool.alloc_gen(jobj.0),
+                            objs.dobjs.pool.alloc_gen(dobj.0),
+                            objs.pobjs.pool.alloc_gen(pobj.0),
+                        ],
                     };
                     self.shapes.insert((key, *n), view);
                     *n += 1;
@@ -308,8 +349,18 @@ impl Capture {
                     self.joint(objs, *jobj)
                 }
                 Draw::AppSrt { srt, view, scale } => {
-                    self.app_srts
-                        .push((*srt, objs.app_srts[*srt].idnum, *view, *scale, camera));
+                    let n = self.app_srt_drawn.entry(*srt).or_default();
+                    let occ = *n;
+                    *n += 1;
+                    self.app_srts.insert(
+                        (*srt, occ),
+                        CapturedAppSrt {
+                            idnum: objs.app_srts[*srt].idnum,
+                            view: *view,
+                            scale: *scale,
+                            camera,
+                        },
+                    );
                 }
                 Draw::Particles { first, .. } => {
                     let mut cur = *first;
@@ -336,21 +387,30 @@ impl Capture {
                 Draw::Shadows { start, len } => {
                     let start = usize::from(*start);
                     for &t in &objs.display.shadow_tobjs[start..start + usize::from(*len)] {
-                        if !self.shadow_tobjs.iter().any(|(x, _)| *x == t) {
-                            self.shadow_tobjs.push((t, objs.tobjs[t].mtx));
+                        if !self.shadow_tobjs.iter().any(|(x, _, _, _)| *x == t) {
+                            let o = &objs.tobjs[t];
+                            self.shadow_tobjs.push((
+                                t,
+                                o.imagedesc,
+                                objs.tobjs.pool.alloc_gen(t.0),
+                                o.mtx,
+                            ));
                         }
                     }
                 }
                 Draw::SObj(s) => {
                     let o = &objs.sobjs[s.0];
                     // Hidden sprites and movie/still planes do not blend.
-                    if o.flags & 1 == 0 && o.flags & 0x10 == 0 {
-                        let slot = s.0 as usize;
+                    if o.flags & 1 == 0
+                        && o.flags & 0x10 == 0
+                        && let Some(slot) = s.0.checked_sub(self.sobj_base).map(|i| i as usize)
+                    {
                         if self.sobjs.len() <= slot {
                             self.sobjs.resize(slot + 1, Sprite::default());
                         }
                         self.sobjs[slot] = Sprite {
                             stamp: self.stamp,
+                            alloc_gen: objs.sobjs.alloc_gen(s.0),
                             image: o.image,
                             width: o.width,
                             height: o.height,
@@ -422,7 +482,9 @@ impl Capture {
     }
 
     fn joint(&mut self, objs: &Objects, j: JObjId) {
-        let slot = j.0 as usize;
+        let Some(slot) = j.0.checked_sub(self.jobj_base).map(|i| i as usize) else {
+            return;
+        };
         if self.joints.len() <= slot {
             self.joints.resize(slot + 1, Joint::default());
         }
@@ -432,6 +494,7 @@ impl Capture {
         let o = &objs.jobjs[j];
         self.joints[slot] = Joint {
             stamp: self.stamp,
+            alloc_gen: objs.jobjs.pool.alloc_gen(j.0),
             id: o.id,
             mtx: o.mtx,
             rotate_z: o.rotate.z,
@@ -439,9 +502,8 @@ impl Capture {
     }
 
     fn joint_of(&self, j: JObjId) -> Option<&Joint> {
-        self.joints
-            .get(j.0 as usize)
-            .filter(|x| x.stamp == self.stamp)
+        let slot = j.0.checked_sub(self.jobj_base)? as usize;
+        self.joints.get(slot).filter(|x| x.stamp == self.stamp)
     }
 
     fn tobj(&mut self, objs: &Objects, t: TObjId) {
@@ -450,7 +512,9 @@ impl Capture {
         if coord == tobj::COORD_TOON || coord == tobj::COORD_SHADOW {
             return;
         }
-        let slot = t.0 as usize;
+        let Some(slot) = t.0.checked_sub(self.tobj_base).map(|i| i as usize) else {
+            return;
+        };
         if self.tobjs.len() <= slot {
             self.tobjs.resize(slot + 1, TexObj::default());
         }
@@ -459,6 +523,7 @@ impl Capture {
         }
         self.tobjs[slot] = TexObj {
             stamp: self.stamp,
+            alloc_gen: objs.tobjs.pool.alloc_gen(t.0),
             imagedesc: o.imagedesc,
             imagetbl: o.imagetbl,
             wrap_s: o.wrap_s,
@@ -468,15 +533,13 @@ impl Capture {
     }
 
     fn tobj_of(&self, t: TObjId) -> Option<&TexObj> {
-        self.tobjs
-            .get(t.0 as usize)
-            .filter(|x| x.stamp == self.stamp)
+        let slot = t.0.checked_sub(self.tobj_base)? as usize;
+        self.tobjs.get(slot).filter(|x| x.stamp == self.stamp)
     }
 
     fn sobj_of(&self, s: SObjId) -> Option<&Sprite> {
-        self.sobjs
-            .get(s.0 as usize)
-            .filter(|x| x.stamp == self.stamp)
+        let slot = s.0.checked_sub(self.sobj_base)? as usize;
+        self.sobjs.get(slot).filter(|x| x.stamp == self.stamp)
     }
 }
 
@@ -489,18 +552,26 @@ pub struct Blend<'a> {
 }
 
 impl<'a> Blend<'a> {
-    /// Whether a shape B draws for the `n`th time this frame (from 0) blends: A drew it that
-    /// many times too.
-    pub fn has_shape(&self, key: ShapeKey, n: u16) -> bool {
-        self.from.shapes.contains_key(&(key, n))
+    /// Whether a shape B draws for the `n`th time this frame (from 0) blends: A drew the same
+    /// allocated `(jobj, dobj, pobj)` instance that many times too.
+    pub fn has_shape(&self, objs: &Objects, key: ShapeKey, n: u16) -> bool {
+        let gens = [
+            objs.jobjs.pool.alloc_gen(key.0.0),
+            objs.dobjs.pool.alloc_gen(key.1.0),
+            objs.pobjs.pool.alloc_gen(key.2.0),
+        ];
+        self.from
+            .shapes
+            .get(&(key, n))
+            .is_some_and(|v| v.gens == gens)
     }
 
     /// Whether a joint has A's matrix for blending: A drew something of it or through it, and
-    /// it's still the joint loaded from the same descriptor.
+    /// it's still the same allocated joint loaded from the same descriptor.
     pub fn has_joint(&self, objs: &Objects, j: JObjId) -> bool {
-        self.from
-            .joint_of(j)
-            .is_some_and(|a| a.id == objs.jobjs[j].id)
+        self.from.joint_of(j).is_some_and(|a| {
+            a.alloc_gen == objs.jobjs.pool.alloc_gen(j.0) && a.id == objs.jobjs[j].id
+        })
     }
 
     /// A joint's world matrix at t: blended with A's, or B's where A has none or it jumped.
@@ -513,7 +584,9 @@ impl<'a> Blend<'a> {
         let b = &objs.jobjs[j];
         match self.from.joint_of(j) {
             Some(a)
-                if a.id == b.id && distance(translation(&a.mtx), translation(&b.mtx)) <= JUMP =>
+                if a.alloc_gen == objs.jobjs.pool.alloc_gen(j.0)
+                    && a.id == b.id
+                    && distance(translation(&a.mtx), translation(&b.mtx)) <= JUMP =>
             {
                 (
                     blend_mtx(&a.mtx, &b.mtx, self.t),
@@ -628,18 +701,16 @@ impl<'a> Blend<'a> {
         unshake: bool,
         passes: Option<&PassCameras>,
     ) -> (Mtx34, [f32; 2]) {
-        let a = self
-            .from
-            .app_srts
-            .iter()
-            .filter(|x| x.0 == srt)
-            .nth(usize::from(n));
-        match a {
-            Some(&(_, id, av, asc, camera)) if id == idnum => (
-                moving_mtx(&self.unshaken(av, camera, unshake, passes), view, self.t),
+        match self.from.app_srts.get(&(srt, n)) {
+            Some(&a) if a.idnum == idnum => (
+                moving_mtx(
+                    &self.unshaken(a.view, a.camera, unshake, passes),
+                    view,
+                    self.t,
+                ),
                 [
-                    lerp(asc[0], scale[0], self.t),
-                    lerp(asc[1], scale[1], self.t),
+                    lerp(a.scale[0], scale[0], self.t),
+                    lerp(a.scale[1], scale[1], self.t),
                 ],
             ),
             _ => (*view, scale),
@@ -676,10 +747,18 @@ impl<'a> Blend<'a> {
         }
     }
 
-    /// A shadow texture's matrix at t (its camera's projection onto the stage).
-    pub fn shadow_tobj(&self, t: TObjId, b: &Mtx34) -> Mtx34 {
-        match self.from.shadow_tobjs.iter().find(|(x, _)| *x == t) {
-            Some((_, a)) => lerp_mtx(a, b, self.t),
+    /// A shadow texture's matrix at t (its camera's projection onto the stage), snapping to B if
+    /// the shadow's TObj slot was reallocated or its image changed.
+    pub fn shadow_tobj(&self, objs: &Objects, t: TObjId, b: &Mtx34) -> Mtx34 {
+        let cur_img = objs.tobjs[t].imagedesc;
+        let cur_gen = objs.tobjs.pool.alloc_gen(t.0);
+        match self
+            .from
+            .shadow_tobjs
+            .iter()
+            .find(|(x, img, alloc_gen, _)| *x == t && *img == cur_img && *alloc_gen == cur_gen)
+        {
+            Some((_, _, _, a)) => lerp_mtx(a, b, self.t),
             None => *b,
         }
     }
@@ -695,6 +774,9 @@ impl<'a> Blend<'a> {
         let Some(a) = self.from.tobj_of(t) else {
             return b.mtx;
         };
+        if a.alloc_gen != objs.tobjs.pool.alloc_gen(t.0) {
+            return b.mtx;
+        }
         let same_tex =
             a.imagedesc == b.imagedesc || (a.imagetbl.is_some() && a.imagetbl == b.imagetbl);
         if !same_tex || a.wrap_s != b.wrap_s || a.wrap_t != b.wrap_t {
@@ -708,7 +790,7 @@ impl<'a> Blend<'a> {
 
     /// A 2D sprite's `(x, y, rotation, scale_x, scale_y)` at t: blended when A drew the same
     /// `SObj` with the same image, size, and origin mode and its motion is continuous, else B's.
-    pub fn sobj(&self, s: SObjId, b: &SObj) -> (f32, f32, f32, f32, f32) {
+    pub fn sobj(&self, objs: &Objects, s: SObjId, b: &SObj) -> (f32, f32, f32, f32, f32) {
         let own = (b.x, b.y, b.rotation, b.scale_x, b.scale_y);
         if self.t >= 1.0 || b.flags & 0x10 != 0 {
             return own;
@@ -716,7 +798,8 @@ impl<'a> Blend<'a> {
         let Some(a) = self.from.sobj_of(s) else {
             return own;
         };
-        if a.image != b.image
+        if a.alloc_gen != objs.sobjs.alloc_gen(s.0)
+            || a.image != b.image
             || a.width != b.width
             || a.height != b.height
             || a.center_origin != (b.flags & 2 != 0)
@@ -1455,10 +1538,10 @@ mod tests {
         };
         let objs = &game.objs;
         let key = |j| (j, DObjId(0), pobj);
-        assert!(blend.has_shape(key(moving), 0));
-        assert!(blend.has_shape(key(jumping), 0));
-        assert!(!blend.has_shape(key(moving), 1));
-        assert!(!blend.has_shape(key(spawned), 0));
+        assert!(blend.has_shape(objs, key(moving), 0));
+        assert!(blend.has_shape(objs, key(jumping), 0));
+        assert!(!blend.has_shape(objs, key(moving), 1));
+        assert!(!blend.has_shape(objs, key(spawned), 0));
         assert!(blend.has_joint(objs, moving));
         assert!(!blend.has_joint(objs, reused));
         assert!(!blend.has_joint(objs, spawned));
@@ -1809,7 +1892,7 @@ mod tests {
         b.rotation = -3.10;
         b.scale_x = 1.5;
         b.scale_y = 0.5;
-        let at = |t| Blend { from: &capture, t }.sobj(s, &b);
+        let at = |t| Blend { from: &capture, t }.sobj(&game.objs, s, &b);
         assert_eq!(at(0.0), (100.0, 200.0, 3.10, 1.0, 1.0));
         assert_eq!(at(1.0), (120.0, 210.0, -3.10, 1.5, 0.5));
         let (mx, my, mrot, msx, msy) = at(0.5);
@@ -1827,7 +1910,7 @@ mod tests {
                 from: &capture,
                 t: 0.5
             }
-            .sobj(s, &swapped),
+            .sobj(&game.objs, s, &swapped),
             (120.0, 210.0, -3.10, 1.5, 0.5)
         );
 
@@ -1839,7 +1922,7 @@ mod tests {
                 from: &capture,
                 t: 0.5
             }
-            .sobj(s, &jumped),
+            .sobj(&game.objs, s, &jumped),
             (
                 jumped.x,
                 jumped.y,
@@ -1857,7 +1940,7 @@ mod tests {
                 from: &capture,
                 t: 0.5
             }
-            .sobj(s, &movie),
+            .sobj(&game.objs, s, &movie),
             (
                 movie.x,
                 movie.y,
@@ -2115,6 +2198,113 @@ mod tests {
                 let (last_eye, _, last_fov) = rc.last_drawn().expect("recorded");
                 assert!((last_eye.x - xb).abs() < 1e-3);
                 assert!((last_fov - blended.projection[0]).abs() < 1e-3);
+            })
+            .expect("the test's thread")
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn capture_stays_bounded_across_scene_retirements_and_rejects_reallocated_slots() {
+        use melee_data::archive::ArchiveId;
+        use melee_sim::hsd::jobj::JObj;
+        use melee_sim::hsd::pobj::PObj;
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut game = Game::default();
+                let mut capture = Capture::default();
+                let desc = |offset| {
+                    Some(DataRef {
+                        archive: ArchiveId(0),
+                        offset,
+                    })
+                };
+                let joint = |objs: &mut Objects, x: f32, id| {
+                    JObjId(objs.jobjs.pool.alloc(JObj {
+                        mtx: trs(x, 0.0, [1.0; 3]),
+                        id: desc(id),
+                        ..JObj::default()
+                    }))
+                };
+                let new_pobj = |objs: &mut Objects| {
+                    PObjId(objs.pobjs.pool.alloc(PObj {
+                        next: None,
+                        verts: None,
+                        flags: 0,
+                        n_display: 0,
+                        display: None,
+                        u: Binding::Skin(None),
+                        class: Default::default(),
+                    }))
+                };
+                let d0 = desc(0x10);
+                // Allocate and capture across several retired scenes: Capture's vectors must stay
+                // indexed relative to pool.base(), never growing proportionally to retired slots.
+                for _ in 0..5 {
+                    let objs = &mut game.objs;
+                    let j = joint(objs, 0.0, 0x10);
+                    let dobj = DObjId(objs.dobjs.pool.alloc(Default::default()));
+                    let pobj = new_pobj(objs);
+                    let draws = [Draw::Shape {
+                        jobj: j,
+                        dobj,
+                        pobj,
+                        trsp: 0,
+                        rendermode: 0,
+                        vmtx: None,
+                    }];
+                    capture.fill(&game, &draws);
+                    assert!(
+                        capture.joints.len() <= 2,
+                        "joints grew across scenes: {}",
+                        capture.joints.len()
+                    );
+                    game.objs.jobjs.pool.retire();
+                    game.objs.dobjs.pool.retire();
+                    game.objs.pobjs.pool.retire();
+                    game.objs.tobjs.pool.retire();
+                    game.objs.sobjs.retire();
+                }
+
+                // Free and reallocate the same joint/dobj/pobj slots with the SAME descriptor:
+                // alloc_gen bumped, so has_shape / has_joint must reject blending from the old
+                // model's pose.
+                let objs = &mut game.objs;
+                let j = joint(objs, 0.0, 0x10);
+                let dobj = DObjId(objs.dobjs.pool.alloc(Default::default()));
+                let pobj = new_pobj(objs);
+                let draws = [Draw::Shape {
+                    jobj: j,
+                    dobj,
+                    pobj,
+                    trsp: 0,
+                    rendermode: 0,
+                    vmtx: None,
+                }];
+                capture.fill(&game, &draws);
+                let blend = Blend {
+                    from: &capture,
+                    t: 0.5,
+                };
+                assert!(blend.has_joint(&game.objs, j));
+                assert!(blend.has_shape(&game.objs, (j, dobj, pobj), 0));
+
+                // Free and reallocate the exact same JObj slot with the same descriptor `d0`.
+                game.objs.jobjs.pool.free(j.0);
+                let j2 = JObjId(game.objs.jobjs.pool.alloc(JObj {
+                    id: d0,
+                    mtx: trs(1.0, 0.0, [1.0; 3]),
+                    ..Default::default()
+                }));
+                assert_eq!(j2, j, "pool reuses freed slot");
+                let blend = Blend {
+                    from: &capture,
+                    t: 0.5,
+                };
+                assert!(!blend.has_joint(&game.objs, j2));
+                assert!(!blend.has_shape(&game.objs, (j2, dobj, pobj), 0));
+                assert_eq!(blend.joint(&game.objs, j2), trs(1.0, 0.0, [1.0; 3]));
             })
             .expect("the test's thread")
             .join()

@@ -212,6 +212,23 @@ impl Ctx<'_> {
     ///
     /// [`Draw::RefractCopy`]: melee_sim::hsd::display::Draw::RefractCopy
     pub fn refract_copy(&mut self) {
+        self.hsd.motion.refract_fov_scale = None;
+        if self.blend.is_some()
+            && self.hsd.motion.camera_blends
+            && let (Some(drawn), Some(orig)) = (self.hsd.camera, self.hsd.motion.camera_b)
+            && drawn.projection_type == melee_sim::hsd::cobj::PERSPECTIVE
+            && orig.projection_type == melee_sim::hsd::cobj::PERSPECTIVE
+            && drawn.projection[0] != orig.projection[0]
+        {
+            let drawn_tan = (drawn.projection[0] * 0.5).to_radians().tan();
+            let orig_tan = (orig.projection[0] * 0.5).to_radians().tan();
+            if drawn_tan.is_finite() && orig_tan.is_finite() && drawn_tan > 0.0 && orig_tan > 0.0 {
+                let s = orig_tan / drawn_tan;
+                if s.is_finite() && s > 0.0 {
+                    self.hsd.motion.refract_fov_scale = Some(s);
+                }
+            }
+        }
         let img = self.refract_frame_image();
         self.gx.set_tex_copy_src(0, 0, 640, 480);
         self.gx
@@ -222,9 +239,14 @@ impl Ctx<'_> {
     }
 
     /// The screen copy's projection as refraction's material loads it: the simulation's
-    /// (`texture_mtx`), widened with the camera in widescreen.
+    /// (`texture_mtx`), adjusted for a blended camera's FOV delta and widened with the camera in
+    /// widescreen.
     pub fn refract_texture_mtx(&self) -> Mtx34 {
-        let m = self.game.refract.texture_mtx;
+        let mut m = self.game.refract.texture_mtx;
+        if let Some(s) = self.hsd.motion.refract_fov_scale {
+            m.m[0][0] *= s;
+            m.m[1][1] *= s;
+        }
         match self.hsd.widescreen {
             Some(aspect) => widen_texture_mtx(&m, aspect / crate::frame::GAME_ASPECT),
             None => m,
