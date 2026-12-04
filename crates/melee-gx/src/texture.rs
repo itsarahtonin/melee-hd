@@ -257,6 +257,313 @@ fn nibbles(format: u32) -> u32 {
     }
 }
 
+/// Decodes one mip level of `format` into RGBA rows (`w * h * 4` bytes), bit-identical to calling
+/// [`texel`] for every `(s, t)` while dispatching format and tile math once per block.
+fn decode_level(
+    src: &[u8],
+    wm1: u32,
+    hm1: u32,
+    format: u32,
+    tlut: &[u8],
+    tlut_format: u32,
+) -> Vec<u8> {
+    let w = (wm1 + 1) as usize;
+    let h = (hm1 + 1) as usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    let row_bytes = w * 4;
+
+    match format {
+        // I4: 8x8 tiles, 32 bytes/tile
+        0 => {
+            let tiles_x = w.div_ceil(8);
+            let tiles_y = h.div_ceil(8);
+            for by in 0..tiles_y {
+                let ty0 = by * 8;
+                let rows = 8.min(h - ty0);
+                for bx in 0..tiles_x {
+                    let tx0 = bx * 8;
+                    let cols = 8.min(w - tx0);
+                    let base = (by * tiles_x + bx) * 32;
+                    for dy in 0..rows {
+                        let dst_row = (ty0 + dy) * row_bytes + tx0 * 4;
+                        let src_row = base + dy * 4;
+                        for dx in 0..cols {
+                            let b = read8(src, src_row + (dx >> 1));
+                            let nib = if dx & 1 != 0 { b & 0xF } else { b >> 4 };
+                            let v = c4(u16::from(nib));
+                            let at = dst_row + dx * 4;
+                            rgba[at..at + 4].copy_from_slice(&[v, v, v, v]);
+                        }
+                    }
+                }
+            }
+        }
+        // I8: 8x4 tiles, 32 bytes/tile (also used by THP movie Y/U/V planes)
+        1 => {
+            let tiles_x = w.div_ceil(8);
+            let tiles_y = h.div_ceil(4);
+            for by in 0..tiles_y {
+                let ty0 = by * 4;
+                let rows = 4.min(h - ty0);
+                for bx in 0..tiles_x {
+                    let tx0 = bx * 8;
+                    let cols = 8.min(w - tx0);
+                    let base = (by * tiles_x + bx) * 32;
+                    for dy in 0..rows {
+                        let dst_row = (ty0 + dy) * row_bytes + tx0 * 4;
+                        let src_row = base + dy * 8;
+                        if cols == 8 && src_row + 8 <= src.len() {
+                            let s = &src[src_row..src_row + 8];
+                            let d = &mut rgba[dst_row..dst_row + 32];
+                            for (&v, px) in s.iter().zip(d.as_chunks_mut::<4>().0) {
+                                *px = [v; 4];
+                            }
+                        } else {
+                            for dx in 0..cols {
+                                let v = read8(src, src_row + dx);
+                                let at = dst_row + dx * 4;
+                                rgba[at..at + 4].copy_from_slice(&[v, v, v, v]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // IA4: 8x4 tiles, 32 bytes/tile
+        2 => {
+            let tiles_x = w.div_ceil(8);
+            let tiles_y = h.div_ceil(4);
+            for by in 0..tiles_y {
+                let ty0 = by * 4;
+                let rows = 4.min(h - ty0);
+                for bx in 0..tiles_x {
+                    let tx0 = bx * 8;
+                    let cols = 8.min(w - tx0);
+                    let base = (by * tiles_x + bx) * 32;
+                    for dy in 0..rows {
+                        let dst_row = (ty0 + dy) * row_bytes + tx0 * 4;
+                        let src_row = base + dy * 8;
+                        for dx in 0..cols {
+                            let v = u16::from(read8(src, src_row + dx));
+                            let l = c4(v & 0xF);
+                            let a = c4(v >> 4);
+                            let at = dst_row + dx * 4;
+                            rgba[at..at + 4].copy_from_slice(&[l, l, l, a]);
+                        }
+                    }
+                }
+            }
+        }
+        // IA8 / RGB565 / RGB5A3: 4x4 tiles, 32 bytes/tile
+        3..=5 => {
+            let tiles_x = w.div_ceil(4);
+            let tiles_y = h.div_ceil(4);
+            let convert: fn(u16) -> [u8; 4] = match format {
+                3 => ia8,
+                4 => rgb565,
+                _ => rgb5a3,
+            };
+            for by in 0..tiles_y {
+                let ty0 = by * 4;
+                let rows = 4.min(h - ty0);
+                for bx in 0..tiles_x {
+                    let tx0 = bx * 4;
+                    let cols = 4.min(w - tx0);
+                    let base = (by * tiles_x + bx) * 32;
+                    for dy in 0..rows {
+                        let dst_row = (ty0 + dy) * row_bytes + tx0 * 4;
+                        let src_row = base + dy * 8;
+                        for dx in 0..cols {
+                            let half = read16(src, src_row + dx * 2);
+                            let at = dst_row + dx * 4;
+                            rgba[at..at + 4].copy_from_slice(&convert(half));
+                        }
+                    }
+                }
+            }
+        }
+        // RGBA8: 4x4 tiles, 64 bytes/tile (32 B AR + 32 B GB)
+        6 => {
+            let tiles_x = w.div_ceil(4);
+            let tiles_y = h.div_ceil(4);
+            for by in 0..tiles_y {
+                let ty0 = by * 4;
+                let rows = 4.min(h - ty0);
+                for bx in 0..tiles_x {
+                    let tx0 = bx * 4;
+                    let cols = 4.min(w - tx0);
+                    let base = (by * tiles_x + bx) * 64;
+                    for dy in 0..rows {
+                        let dst_row = (ty0 + dy) * row_bytes + tx0 * 4;
+                        let src_row = base + dy * 8;
+                        for dx in 0..cols {
+                            let off = src_row + dx * 2;
+                            let at = dst_row + dx * 4;
+                            rgba[at..at + 4].copy_from_slice(&[
+                                read8(src, off + 1),
+                                read8(src, off + 32),
+                                read8(src, off + 33),
+                                read8(src, off),
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        // CI4: 8x8 tiles, 32 bytes/tile, 16-entry palette
+        8 => {
+            let mut pal = [[0u8; 4]; 16];
+            for (i, p) in pal.iter_mut().enumerate() {
+                *p = paletted(tlut, i, tlut_format);
+            }
+            let tiles_x = w.div_ceil(8);
+            let tiles_y = h.div_ceil(8);
+            for by in 0..tiles_y {
+                let ty0 = by * 8;
+                let rows = 8.min(h - ty0);
+                for bx in 0..tiles_x {
+                    let tx0 = bx * 8;
+                    let cols = 8.min(w - tx0);
+                    let base = (by * tiles_x + bx) * 32;
+                    for dy in 0..rows {
+                        let dst_row = (ty0 + dy) * row_bytes + tx0 * 4;
+                        let src_row = base + dy * 4;
+                        for dx in 0..cols {
+                            let b = read8(src, src_row + (dx >> 1));
+                            let nib = if dx & 1 != 0 { b & 0xF } else { b >> 4 };
+                            let at = dst_row + dx * 4;
+                            rgba[at..at + 4].copy_from_slice(&pal[usize::from(nib)]);
+                        }
+                    }
+                }
+            }
+        }
+        // CI8: 8x4 tiles, 32 bytes/tile, 256-entry palette
+        9 => {
+            let mut pal = [[0u8; 4]; 256];
+            for (i, p) in pal.iter_mut().enumerate() {
+                *p = paletted(tlut, i, tlut_format);
+            }
+            let tiles_x = w.div_ceil(8);
+            let tiles_y = h.div_ceil(4);
+            for by in 0..tiles_y {
+                let ty0 = by * 4;
+                let rows = 4.min(h - ty0);
+                for bx in 0..tiles_x {
+                    let tx0 = bx * 8;
+                    let cols = 8.min(w - tx0);
+                    let base = (by * tiles_x + bx) * 32;
+                    for dy in 0..rows {
+                        let dst_row = (ty0 + dy) * row_bytes + tx0 * 4;
+                        let src_row = base + dy * 8;
+                        for dx in 0..cols {
+                            let idx = usize::from(read8(src, src_row + dx));
+                            let at = dst_row + dx * 4;
+                            rgba[at..at + 4].copy_from_slice(&pal[idx]);
+                        }
+                    }
+                }
+            }
+        }
+        // CI14X2: 4x4 tiles, 32 bytes/tile
+        10 => {
+            let tiles_x = w.div_ceil(4);
+            let tiles_y = h.div_ceil(4);
+            for by in 0..tiles_y {
+                let ty0 = by * 4;
+                let rows = 4.min(h - ty0);
+                for bx in 0..tiles_x {
+                    let tx0 = bx * 4;
+                    let cols = 4.min(w - tx0);
+                    let base = (by * tiles_x + bx) * 32;
+                    for dy in 0..rows {
+                        let dst_row = (ty0 + dy) * row_bytes + tx0 * 4;
+                        let src_row = base + dy * 8;
+                        for dx in 0..cols {
+                            let idx = usize::from(read16(src, src_row + dx * 2) & 0x3FFF);
+                            let at = dst_row + dx * 4;
+                            rgba[at..at + 4].copy_from_slice(&paletted(tlut, idx, tlut_format));
+                        }
+                    }
+                }
+            }
+        }
+        // CMPR: 8x8 blocks of four 4x4 DXT1 subblocks, 32 bytes/block
+        14 => {
+            let tiles_x = w.div_ceil(8);
+            let tiles_y = h.div_ceil(8);
+            for by in 0..tiles_y {
+                for bx in 0..tiles_x {
+                    let block_base = (by * tiles_x + bx) * 4;
+                    for sub_y in 0..2 {
+                        let ty0 = by * 8 + sub_y * 4;
+                        if ty0 >= h {
+                            continue;
+                        }
+                        let rows = 4.min(h - ty0);
+                        for sub_x in 0..2 {
+                            let tx0 = bx * 8 + sub_x * 4;
+                            if tx0 >= w {
+                                continue;
+                            }
+                            let cols = 4.min(w - tx0);
+                            let off = (block_base + sub_y * 2 + sub_x) * 8;
+                            let c1 = read16(src, off);
+                            let c2 = read16(src, off + 2);
+                            let (r1, g1, b1) = (
+                                u32::from(c5(c1 >> 11 & 31)),
+                                u32::from(c6(c1 >> 5 & 63)),
+                                u32::from(c5(c1 & 31)),
+                            );
+                            let (r2, g2, b2) = (
+                                u32::from(c5(c2 >> 11 & 31)),
+                                u32::from(c6(c2 >> 5 & 63)),
+                                u32::from(c5(c2 & 31)),
+                            );
+                            let pal = if c1 > c2 {
+                                [
+                                    [r1 as u8, g1 as u8, b1 as u8, 255],
+                                    [r2 as u8, g2 as u8, b2 as u8, 255],
+                                    [dxt_blend(r2, r1), dxt_blend(g2, g1), dxt_blend(b2, b1), 255],
+                                    [dxt_blend(r1, r2), dxt_blend(g1, g2), dxt_blend(b1, b2), 255],
+                                ]
+                            } else {
+                                [
+                                    [r1 as u8, g1 as u8, b1 as u8, 255],
+                                    [r2 as u8, g2 as u8, b2 as u8, 255],
+                                    [
+                                        ((r1 + r2) / 2) as u8,
+                                        ((g1 + g2) / 2) as u8,
+                                        ((b1 + b2) / 2) as u8,
+                                        255,
+                                    ],
+                                    [
+                                        ((r1 + r2) / 2) as u8,
+                                        ((g1 + g2) / 2) as u8,
+                                        ((b1 + b2) / 2) as u8,
+                                        0,
+                                    ],
+                                ]
+                            };
+                            for dy in 0..rows {
+                                let line = read8(src, off + 4 + dy);
+                                let dst_row = (ty0 + dy) * row_bytes + tx0 * 4;
+                                for dx in 0..cols {
+                                    let sel = usize::from((line >> (6 - 2 * dx)) & 3);
+                                    let at = dst_row + dx * 4;
+                                    rgba[at..at + 4].copy_from_slice(&pal[sel]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    rgba
+}
+
 /// Decodes `levels` levels of an image as RGBA rows, each level `((width - 1) >> level) + 1`
 /// wide, found where Dolphin's software renderer finds them.
 pub fn decode(
@@ -269,19 +576,13 @@ pub fn decode(
     tlut_format: u32,
 ) -> Vec<Vec<u8>> {
     let (bw, bh, _) = block(format).unwrap_or((8, 8, 32));
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(levels as usize);
     let mut offset = 0usize;
     let (mut mw, mut mh) = (width, height);
     for level in 0..levels {
         let (wm1, hm1) = ((width - 1) >> level, (height - 1) >> level);
         let data = src.get(offset..).unwrap_or(&[]);
-        let mut rgba = Vec::with_capacity(((wm1 + 1) * (hm1 + 1) * 4) as usize);
-        for t in 0..=hm1 {
-            for s in 0..=wm1 {
-                rgba.extend_from_slice(&texel(data, s, t, wm1, format, tlut, tlut_format));
-            }
-        }
-        out.push(rgba);
+        out.push(decode_level(data, wm1, hm1, format, tlut, tlut_format));
         mw = mw.max(bw);
         mh = mh.max(bh);
         offset += (mw * mh * nibbles(format) / 2) as usize;
@@ -300,5 +601,70 @@ mod tests {
         assert_eq!(level_size(6, 4, 4), 64);
         assert_eq!(level_size(0, 9, 8), 64);
         assert_eq!(level_size(14, 64, 64), 2048);
+    }
+
+    #[test]
+    fn specialized_decode_matches_texel_across_all_formats_and_edges() {
+        // Deterministic pseudo-random source and TLUT bytes covering all value classes.
+        let mut src = vec![0u8; 4096];
+        let mut s = 0x1234_5678u32;
+        for b in &mut src {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (s >> 24) as u8;
+        }
+        let mut tlut = vec![0u8; 640];
+        for b in &mut tlut {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (s >> 24) as u8;
+        }
+        let formats = [0u32, 1, 2, 3, 4, 5, 6, 8, 9, 10, 14, 15];
+        let dims = [
+            (1u32, 1u32),
+            (3, 5),
+            (7, 4),
+            (8, 4),
+            (9, 8),
+            (13, 11),
+            (16, 12),
+        ];
+        for &format in &formats {
+            for &tlut_fmt in &[0u32, 1, 2, 3] {
+                if palette_entries(format).is_none() && tlut_fmt != 0 {
+                    continue;
+                }
+                for &(w, h) in &dims {
+                    let levels = if w >= 8 && h >= 8 { 3 } else { 1 };
+                    for &slice in &[&src[..], &src[..17], &src[..0]] {
+                        let got = decode(slice, w, h, levels, format, &tlut, tlut_fmt);
+                        let (bw, bh, _) = block(format).unwrap_or((8, 8, 32));
+                        let mut offset = 0usize;
+                        let (mut mw, mut mh) = (w, h);
+                        for (level, got_level) in got.iter().enumerate() {
+                            let (wm1, hm1) = ((w - 1) >> level, (h - 1) >> level);
+                            let data = slice.get(offset..).unwrap_or(&[]);
+                            let mut want = Vec::with_capacity(((wm1 + 1) * (hm1 + 1) * 4) as usize);
+                            for t in 0..=hm1 {
+                                for x in 0..=wm1 {
+                                    want.extend_from_slice(&texel(
+                                        data, x, t, wm1, format, &tlut, tlut_fmt,
+                                    ));
+                                }
+                            }
+                            assert_eq!(
+                                *got_level,
+                                want,
+                                "mismatch format={format} tlut_fmt={tlut_fmt} {w}x{h} level={level} len={}",
+                                slice.len()
+                            );
+                            mw = mw.max(bw);
+                            mh = mh.max(bh);
+                            offset += (mw * mh * nibbles(format) / 2) as usize;
+                            mw >>= 1;
+                            mh >>= 1;
+                        }
+                    }
+                }
+            }
+        }
     }
 }

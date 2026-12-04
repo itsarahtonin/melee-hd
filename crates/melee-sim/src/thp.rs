@@ -592,17 +592,19 @@ fn slw(x: u32, n: u32) -> u32 {
 struct Scan<'a> {
     info: &'a mut FileInfo,
     data: &'a [u8],
+    pos: u32,
 }
 
-impl Scan<'_> {
-    /// The bits read so far from the record's start: `file`'s word and `cnt`.
-    fn bit_pos(&self) -> u32 {
-        self.info.file * 8 + self.info.cnt - 1
+impl<'a> Scan<'a> {
+    fn new(info: &'a mut FileInfo, data: &'a [u8]) -> Self {
+        let pos = info.file * 8 + info.cnt - 1;
+        Self { info, data, pos }
     }
 
-    /// Puts the stream at bit `pos`, as the original leaves `file`, `currByte` and `cnt`: a
-    /// word wholly read stays current with `cnt` 33.
-    fn set_bit_pos(&mut self, pos: u32) {
+    /// Writes `self.pos` back into `info.file`, `info.cnt` and `info.curr_byte`, as the original
+    /// leaves them: a word wholly read stays current with `cnt` 33.
+    fn sync(&mut self) {
+        let pos = self.pos;
         let (w, b) = if pos > 0 && pos.is_multiple_of(32) {
             (pos / 32 - 1, 32)
         } else {
@@ -613,36 +615,71 @@ impl Scan<'_> {
         self.info.curr_byte = word(self.data, self.info.file);
     }
 
-    fn bit(&self, pos: u32) -> u32 {
-        let w = word(self.data, 4 * (pos / 32));
-        (w >> (31 - pos % 32)) & 1
+    /// Peeks the next 32 MSB-first bits starting at `pos` without advancing.
+    #[inline(always)]
+    fn peek32(&self, pos: u32) -> u32 {
+        let word_at = (pos >> 5) << 2;
+        let bit_off = pos & 31;
+        let byte_at = word_at as usize;
+        if byte_at + 8 <= self.data.len() {
+            let w0 = u32::from_be_bytes([
+                self.data[byte_at],
+                self.data[byte_at + 1],
+                self.data[byte_at + 2],
+                self.data[byte_at + 3],
+            ]);
+            if bit_off == 0 {
+                return w0;
+            }
+            let w1 = u32::from_be_bytes([
+                self.data[byte_at + 4],
+                self.data[byte_at + 5],
+                self.data[byte_at + 6],
+                self.data[byte_at + 7],
+            ]);
+            (w0 << bit_off) | (w1 >> (32 - bit_off))
+        } else {
+            let w0 = word(self.data, word_at);
+            if bit_off == 0 {
+                return w0;
+            }
+            let w1 = word(self.data, word_at.wrapping_add(4));
+            (w0 << bit_off) | (w1 >> (32 - bit_off))
+        }
     }
 
-    /// `n` bits as a number, MSB first.
+    /// `n` bits as a number, MSB first (`n <= 32`).
+    #[inline(always)]
     fn bits(&mut self, n: u32) -> u32 {
-        let mut pos = self.bit_pos();
-        let mut v = 0;
-        for _ in 0..n {
-            v = (v << 1) | self.bit(pos);
-            pos += 1;
+        if n == 0 {
+            return 0;
         }
-        self.set_bit_pos(pos);
+        debug_assert!(n <= 32);
+        let v = self.peek32(self.pos) >> (32 - n);
+        self.pos += n;
         v
     }
 
     /// `__THPHuffDecodeTab`: a code of table `t`, MSB first, checked against each length's
-    /// largest code.
+    /// largest code, using the 5-bit `quick` table built by `__THPPrepBitStream` when valid.
+    #[inline(always)]
     fn decode(&mut self, t: usize) -> i32 {
         let h = &self.info.huffman_tabs[t];
-        let mut pos = self.bit_pos();
-        let mut code: i32 = 0;
+        let bits = self.peek32(self.pos);
+        if u32::from(self.info.valid_huffman_tabs) & (1 << t) != 0 {
+            let q = (bits >> 27) as usize;
+            let quick = h.quick[q];
+            if quick != 0xFF {
+                self.pos += u32::from(h.increment[q]);
+                return i32::from(quick);
+            }
+        }
         for l in 1..=17usize {
-            code = (code << 1) | self.bit(pos) as i32;
-            pos += 1;
+            let code = (bits >> (32 - l)) as i32;
             if code <= h.max_code[l] {
                 let at = (code + h.val_ptr[l]) as u32;
                 let v = byte(self.data, h.vij.wrapping_add(at));
-                self.set_bit_pos(pos);
+                self.pos += l as u32;
                 return i32::from(v);
             }
         }
@@ -961,35 +998,43 @@ pub fn decompress(
     } else {
         (256 * (width / 16), 64 * (width / 16))
     };
-    let mut row_y = vec![0u8; 0x2800.max(y_len as usize)];
-    let mut row_u = vec![0u8; 0xA00.max(c_len as usize)];
-    let mut row_v = vec![0u8; 0xA00.max(c_len as usize)];
+    let max_x = u32::from(info.mcus_per_row.saturating_sub(1)) * 16;
+    let y_need = if info.mcus_per_row > 0 {
+        (max_x * 4 + yw * 12 + 64) as usize
+    } else {
+        0
+    };
+    let c_need = if info.mcus_per_row > 0 {
+        ((max_x / 2) * 4 + cw * 4 + 64) as usize
+    } else {
+        0
+    };
+    let mut row_y = vec![0u8; 0x2800.max(y_len as usize).max(y_need)];
+    let mut row_u = vec![0u8; 0xA00.max(c_len as usize).max(c_need)];
+    let mut row_v = vec![0u8; 0xA00.max(c_len as usize).max(c_need)];
     let mut blocks = [[0i16; 64]; 6];
     let mut any = false;
     while u32::from(info.rows_done) < u32::from(info.first_row) + u32::from(info.decompressed_y) {
+        let qy = info.quant_tabs.0[usize::from(info.components[0].quant_selector)];
+        let qu = info.quant_tabs.0[usize::from(info.components[1].quant_selector)];
+        let qv = info.quant_tabs.0[usize::from(info.components[2].quant_selector)];
         for cl in 0..u32::from(info.mcus_per_row) {
             any = true;
             {
-                let mut s = Scan { info, data };
+                let mut s = Scan::new(info, data);
                 for (b, comp) in blocks.iter_mut().zip([0, 0, 0, 0, 1, 2]) {
                     s.block(comp, b);
                 }
+                s.sync();
             }
-            let q = |c: usize| info.quant_tabs.0[usize::from(info.components[c].quant_selector)];
             let x = cl * 16;
-            let qy = q(0);
-            // Wider than the row buffer: what the original writes past the locked cache's
-            // buffer is lost.
-            ensure(&mut row_y, (x * 4 + yw * 12 + 64) as usize);
             inverse_dct(&blocks[0], &qy, x, false, &mut row_y, yw);
             inverse_dct(&blocks[1], &qy, x + 8, false, &mut row_y, yw);
             inverse_dct(&blocks[2], &qy, x, true, &mut row_y, yw);
             inverse_dct(&blocks[3], &qy, x + 8, true, &mut row_y, yw);
-            let x = x / 2;
-            ensure(&mut row_u, (x * 4 + cw * 4 + 64) as usize);
-            ensure(&mut row_v, (x * 4 + cw * 4 + 64) as usize);
-            inverse_dct(&blocks[4], &q(1), x, false, &mut row_u, cw);
-            inverse_dct(&blocks[5], &q(2), x, false, &mut row_v, cw);
+            let cx = x / 2;
+            inverse_dct(&blocks[4], &qu, cx, false, &mut row_u, cw);
+            inverse_dct(&blocks[5], &qv, cx, false, &mut row_v, cw);
             if info.rst != 0 {
                 info.curr_mcu = info.curr_mcu.wrapping_sub(1);
                 if info.curr_mcu == 0 {
@@ -1021,12 +1066,6 @@ pub fn decompress(
         info.rows_done = info.rows_done.wrapping_add(info.rows_per_mcu);
     }
     any.then_some(blocks)
-}
-
-fn ensure(v: &mut Vec<u8>, n: usize) {
-    if v.len() < n {
-        v.resize(n, 0);
-    }
 }
 
 /// `__THPPrepBitStream`: the stream at the scan's first aligned word, and each table's
@@ -1065,6 +1104,28 @@ fn prep_bit_stream(info: &mut FileInfo, data: &[u8]) {
 /// the frame's record as the file holds it (its next frame's size, then its data).
 pub fn decode_frame(frame: &[u8], width: u16, height: u16) -> Result<Planes, u8> {
     decode_frame_work(frame, width, height).map(|d| d.planes)
+}
+
+/// Decodes a frame into existing plane storage, avoiding per-frame plane allocations.
+pub fn decode_frame_into(
+    frame: &[u8],
+    width: u16,
+    height: u16,
+    planes: &mut Planes,
+) -> Result<(), u8> {
+    let mut info = video_decode(width, height, frame)?;
+    let w = u32::from(width);
+    let h = u32::from(height);
+    let y_len = (w * h) as usize;
+    let c_len = (w * h / 4) as usize;
+    planes.y.clear();
+    planes.y.resize(y_len, 0);
+    planes.u.clear();
+    planes.u.resize(c_len, 0);
+    planes.v.clear();
+    planes.v.resize(c_len, 0);
+    decompress(&mut info, frame, w, planes);
+    Ok(())
 }
 
 /// A frame decoded as [`decode_frame`] decodes it, with what the decode leaves in its work

@@ -299,14 +299,21 @@ impl Renderer {
         })
     }
 
-    fn hash_memory(&mut self, mem: &dyn Memory, address: u32, len: u32) -> u64 {
+    fn hash_memory(&mut self, mem: &dyn Memory, address: u32, len: u32) -> (u64, Option<Vec<u8>>) {
         if let Some(&h) = self.hashes.get(&(address, len)) {
-            return h;
+            return (h, None);
+        }
+        if !self.copied_over(address, len)
+            && let Some(bytes) = mem.borrowed(address, len as usize)
+        {
+            let h = hash_bytes(bytes);
+            self.hashes.insert((address, len), h);
+            return (h, None);
         }
         let buf = self.read_memory(mem, address, len);
         let h = hash_bytes(&buf);
         self.hashes.insert((address, len), h);
-        h
+        (h, Some(buf))
     }
 
     /// The texture texture map `map` samples, made if new.
@@ -375,10 +382,10 @@ impl Renderer {
         }
         // Bytes the host holds as they are and no copy lies over never change: their hash
         // is kept.
-        let stable = mem
-            .view(image.address, size as usize)
-            .filter(|_| !self.copied_over(image.address, size));
+        let copied = self.copied_over(image.address, size);
+        let stable = mem.view(image.address, size as usize).filter(|_| !copied);
         let mut per_frame = false;
+        let mut prefetched: Option<Vec<u8>> = None;
         let mut hash = match stable {
             Some(bytes) => *self
                 .stable_hashes
@@ -386,10 +393,12 @@ impl Renderer {
                 .or_insert_with(|| hash_bytes(bytes)),
             // The hash the game thread sent with the bytes, unless a copy lies over them.
             None => match self.held_hashes.get(&(image.address, size)) {
-                Some(&h) if !self.copied_over(image.address, size) => h,
+                Some(&h) if !copied => h,
                 _ => {
                     per_frame = true;
-                    self.hash_memory(mem, image.address, size)
+                    let (h, buf) = self.hash_memory(mem, image.address, size);
+                    prefetched = buf;
+                    h
                 }
             },
         };
@@ -436,10 +445,20 @@ impl Renderer {
         let read;
         let data = match stable {
             Some(bytes) => bytes,
-            None => {
-                read = self.read_memory(mem, image.address, size);
-                &read
-            }
+            None => match prefetched.as_deref() {
+                Some(bytes) => bytes,
+                None if !copied => match mem.borrowed(image.address, size as usize) {
+                    Some(bytes) => bytes,
+                    None => {
+                        read = self.read_memory(mem, image.address, size);
+                        &read
+                    }
+                },
+                None => {
+                    read = self.read_memory(mem, image.address, size);
+                    &read
+                }
+            },
         };
         let levels = texture::decode(
             data,
@@ -463,23 +482,16 @@ impl Renderer {
             return;
         }
         let made = std::time::Instant::now();
-        let views: Vec<_> = ids
-            .iter()
-            .map(|&id| {
-                &self.textures[id as usize]
-                    .as_ref()
-                    .expect("bound texture")
-                    .view
-            })
-            .collect();
-        let entries: Vec<_> = views
-            .iter()
-            .enumerate()
-            .map(|(i, v)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: wgpu::BindingResource::TextureView(v),
-            })
-            .collect();
+        let views = ids.map(|id| {
+            &self.textures[id as usize]
+                .as_ref()
+                .expect("bound texture")
+                .view
+        });
+        let entries = std::array::from_fn::<_, 8, _>(|i| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: wgpu::BindingResource::TextureView(views[i]),
+        });
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.texture_layout,

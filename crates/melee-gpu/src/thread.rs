@@ -887,6 +887,10 @@ impl Memory for Held {
             None => out.fill(0),
         }
     }
+
+    fn borrowed(&self, phys: u32, len: usize) -> Option<&[u8]> {
+        self.0.get(&(phys, len as u32)).map(Arc::as_ref)
+    }
 }
 
 /// Transform thread `k`: builds its draws of each batch ahead of the render thread, with a

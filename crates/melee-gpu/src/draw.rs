@@ -743,36 +743,62 @@ impl Renderer {
             let mut pass = self.efb_pass(&mut encoder, clear, do_resolve, &time);
             pass.set_bind_group(2, vgroup, &[]);
             pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            // Each state set only when it changes.
+            // Each state set only when it changes. Also remember the last requested
+            // `(PipelineKey, tev)` resolution within this flush so adjacent draws skip
+            // redundant HashMap lookups while preserving exact counters.
             let mut last: Option<(PipelineKey, u32)> = None;
+            let mut last_req: Option<(PipelineKey, u32, Option<bool>)> = None;
             let mut uniform = None;
             let mut textures = None;
             let mut scissor = None;
             for c in &self.commands {
-                // The specialized shader where it's made, else the uber shader, which draws the
-                // same (`ready` made one of them).
-                let (tev, pipeline) = match self.tev.pipeline(c.pipeline, c.tev) {
-                    Some(p) => {
+                match last_req {
+                    Some((k, t, Some(true))) if k == c.pipeline && t == c.tev => {
                         specialized_calls += 1;
-                        (c.tev, p)
                     }
-                    None => {
+                    Some((k, t, Some(false))) if k == c.pipeline && t == c.tev => {
                         if c.tev != tev::UBER {
                             uber_calls += 1;
                             made::count(made::What::UberDraw);
                         }
-                        let Some(p) = self.tev.uber(c.pipeline) else {
-                            // Both specialized and uber pipelines failed to compile; skip this draw
-                            // rather than panicking the renderer loop.
-                            continue;
-                        };
-                        (tev::UBER, p)
                     }
-                };
-                if last != Some((c.pipeline, tev)) {
-                    pass.set_pipeline(pipeline);
-                    last = Some((c.pipeline, tev));
-                    changes[0] += 1;
+                    Some((k, t, None)) if k == c.pipeline && t == c.tev => {
+                        if c.tev != tev::UBER {
+                            uber_calls += 1;
+                            made::count(made::What::UberDraw);
+                        }
+                        continue;
+                    }
+                    _ => {
+                        // The specialized shader where it's made, else the uber shader, which
+                        // draws the same (`ready` made one of them).
+                        let (tev, pipeline, hit_specialized) =
+                            match self.tev.pipeline(c.pipeline, c.tev) {
+                                Some(p) => {
+                                    specialized_calls += 1;
+                                    (c.tev, p, true)
+                                }
+                                None => {
+                                    if c.tev != tev::UBER {
+                                        uber_calls += 1;
+                                        made::count(made::What::UberDraw);
+                                    }
+                                    let Some(p) = self.tev.uber(c.pipeline) else {
+                                        // Both specialized and uber pipelines failed to compile;
+                                        // skip this draw rather than panicking the renderer loop.
+                                        last_req = Some((c.pipeline, c.tev, None));
+                                        continue;
+                                    };
+                                    (tev::UBER, p, false)
+                                }
+                            };
+                        last_req = Some((c.pipeline, c.tev, Some(hit_specialized)));
+                        if last != Some((c.pipeline, tev)) {
+                            pass.set_pipeline(pipeline);
+                            last = Some((c.pipeline, tev));
+                            changes[0] += 1;
+                        }
+                    }
                 }
                 if uniform != Some(c.uniform) {
                     pass.set_bind_group(0, ugroup, &[c.uniform]);

@@ -141,6 +141,8 @@ pub struct Hsd {
     pub motion: Motion,
     /// The movie frame the planes' images hold (its file and record's place), decoded once.
     pub movie: Option<(melee_data::archive::ArchiveId, u32)>,
+    /// Reusable decoded Y/U/V plane storage for [`Self::movie`].
+    pub movie_planes: melee_sim::thp::Planes,
     /// The album's images' bytes the display holds, by image: each one's buffer and decode.
     pub album: Vec<(u32, u32)>,
     /// Refraction's indirect maps whose texels are made, by `LbRf.dat`'s table and entry.

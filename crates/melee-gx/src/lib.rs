@@ -28,8 +28,15 @@ use texture::Image;
 pub trait Memory {
     fn read(&self, phys: u32, out: &mut [u8]);
     /// The `len` bytes at `phys` as they are, without copying, where the host holds them in
-    /// one piece; `None` sends the read through [`Memory::read`].
+    /// one piece and guarantees they are immutable across frames; `None` sends the read through
+    /// [`Memory::read`].
     fn view(&self, _phys: u32, _len: usize) -> Option<&[u8]> {
+        None
+    }
+    /// Borrows `len` already-buffered bytes at `phys` for the current read without promising
+    /// stability across frames (so callers may decode directly from the slice without caching its
+    /// hash as permanent).
+    fn borrowed(&self, _phys: u32, _len: usize) -> Option<&[u8]> {
         None
     }
     /// Monotonic counter bumped whenever bytes visible through [`Memory::read`] or

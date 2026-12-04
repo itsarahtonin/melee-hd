@@ -101,8 +101,14 @@ impl Ctx<'_> {
         if self.hsd.movie != Some((m.file, m.at)) {
             let bytes = self.data.get(m.file).data();
             let end = (m.at as usize + m.len as usize).min(bytes.len());
-            match melee_sim::thp::decode_frame(&bytes[m.at as usize..end], m.width, m.height) {
-                Ok(p) => {
+            match melee_sim::thp::decode_frame_into(
+                &bytes[m.at as usize..end],
+                m.width,
+                m.height,
+                &mut self.hsd.movie_planes,
+            ) {
+                Ok(()) => {
+                    let p = &self.hsd.movie_planes;
                     for (at, plane) in addrs.iter().zip([&p.y, &p.u, &p.v]) {
                         self.space.write(*at, plane);
                     }
@@ -144,8 +150,14 @@ impl Ctx<'_> {
             // `decode_frame` takes a record: the frame from its fourth byte.
             let mut frame = vec![0u8; 4];
             frame.extend_from_slice(self.data.get(s.file).data());
-            match melee_sim::thp::decode_frame(&frame, s.width, s.height) {
-                Ok(p) => {
+            match melee_sim::thp::decode_frame_into(
+                &frame,
+                s.width,
+                s.height,
+                &mut self.hsd.movie_planes,
+            ) {
+                Ok(()) => {
+                    let p = &self.hsd.movie_planes;
                     for (at, plane) in addrs.iter().zip([&p.y, &p.u, &p.v]) {
                         self.space.write(*at, plane);
                     }
