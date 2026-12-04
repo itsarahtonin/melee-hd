@@ -782,6 +782,51 @@ impl Restored {
             _ => Path::new("."),
         };
 
+        struct RestoreLock {
+            file: Option<std::fs::File>,
+            path: PathBuf,
+        }
+        impl Drop for RestoreLock {
+            fn drop(&mut self) {
+                if let Some(f) = self.file.take() {
+                    let _ = f.unlock();
+                    drop(f);
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+        let mut lock_name = OsString::from(".");
+        lock_name.push(file_name);
+        lock_name.push(".lock");
+        let lock_path = dir.join(lock_name);
+        let _restore_lock = {
+            let lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            match lock_file.try_lock() {
+                Ok(()) => Some(RestoreLock {
+                    file: Some(lock_file),
+                    path: lock_path,
+                }),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "another restore is already writing this file",
+                    )
+                    .into());
+                }
+                Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
+                    drop(lock_file);
+                    let _ = std::fs::remove_file(&lock_path);
+                    None
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        };
+
         let recorded = self.header().crc32;
         let disc = self.into_disc()?;
         let options = FormatOptions {
@@ -791,7 +836,9 @@ impl Restored {
         };
         let writer = DiscWriter::new(disc, &options)?;
         let pid = std::process::id();
-        sweep_stale_parts(dir, file_name, pid);
+        if _restore_lock.is_some() {
+            sweep_stale_parts(dir, file_name, pid);
+        }
         let (part, file) = loop {
             let seq = NEXT_PART.fetch_add(1, Ordering::Relaxed);
             let mut name = OsString::from(".");
@@ -815,8 +862,6 @@ impl Restored {
         };
         {
             let mut file = file;
-            // Hold an exclusive advisory lock during write so concurrent processes won't sweep it.
-            let _ = file.try_lock();
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
             let mut cancelled = false;
             let of = writer.progress_bound();
@@ -858,14 +903,7 @@ impl Restored {
             file.sync_all()?;
         }
         between(&guard.path);
-        {
-            // Hold a shared advisory lock during read-back verification so concurrent sweepers
-            // skip our in-flight `.part` file while `verify_file_with` can still read it.
-            let _verify_lock = std::fs::File::open(&guard.path)
-                .ok()
-                .and_then(|f| f.try_lock_shared().ok().map(|()| f));
-            verify_file_with(&guard.path, recorded, &mut progress)?;
-        }
+        verify_file_with(&guard.path, recorded, &mut progress)?;
         rename_with_retry(&guard.path, out)?;
         guard.active = false;
         #[cfg(unix)]
@@ -876,8 +914,8 @@ impl Restored {
     }
 }
 
-/// Removes orphaned `.{file_name}.{other_pid}.{seq}.part` files left by crashed/killed restores,
-/// skipping any file owned by the current process or still locked by an active concurrent restore.
+/// Removes orphaned `.{file_name}.{other_pid}.{seq}.part` files left by crashed/killed restores.
+/// Called only while holding the exclusive per-output restore lock.
 fn sweep_stale_parts(dir: &Path, file_name: &std::ffi::OsStr, current_pid: u32) {
     let Some(file_name) = file_name.to_str() else {
         return;
@@ -905,26 +943,22 @@ fn sweep_stale_parts(dir: &Path, file_name: &std::ffi::OsStr, current_pid: u32) 
         if other_pid == current_pid || seq_str.parse::<u64>().is_err() {
             continue;
         }
-        let path = entry.path();
-        let locked = match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(f) => match f.try_lock() {
-                Ok(()) => {
-                    let _ = f.unlock();
-                    true
-                }
-                Err(TryLockError::WouldBlock) | Err(TryLockError::Error(_)) => false,
-            },
-            Err(_) => false,
-        };
-        if locked {
-            let _ = std::fs::remove_file(&path);
-        }
+        let _ = std::fs::remove_file(entry.path());
     }
 }
 
 fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let retryable = |e: &io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                || matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                )
+        };
         let mut last_err = None;
         for delay_ms in [0u64, 20, 40, 80, 160] {
             if delay_ms > 0 {
@@ -932,7 +966,7 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
             }
             match std::fs::rename(from, to) {
                 Ok(()) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => last_err = Some(e),
+                Err(e) if retryable(&e) => last_err = Some(e),
                 Err(e) => return Err(e),
             }
         }

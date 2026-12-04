@@ -74,7 +74,15 @@ impl CodeListHeap {
     /// or `C2` code takes its lines, a `06` its bytes rounded to 8, an `08` 16 bytes and
     /// anything else 8, up to the `F0000000 00000000` that ends it; a `C2` and an `04`
     /// replace 4 bytes, an `06` its length.
-    pub fn of(codes: &[u8]) -> CodeListHeap {
+    ///
+    /// Returns `None` if a record is truncated past `codes.len()` or the total code-list / backup
+    /// allocation exceeds GameCube MEM1 bounds (16 MiB).
+    pub fn try_of(codes: &[u8]) -> Option<CodeListHeap> {
+        const MAX_ALLOC: u32 = 16 * 1024 * 1024;
+        let list = u32::try_from(codes.len()).ok()?;
+        if list > MAX_ALLOC {
+            return None;
+        }
         let word = |at: usize| u32::from_be_bytes(codes[at..at + 4].try_into().unwrap());
         let (mut at, mut backup) = (0usize, 4u32);
         while at + 8 <= codes.len() {
@@ -88,21 +96,28 @@ impl CodeListHeap {
                 _ if w0.rotate_left(4) & 0x0FFF_FFFF == 0xF && w1 == 0 => break,
                 _ => (8, 0),
             };
-            if replaced != 0 {
-                backup = backup.saturating_add(8u32.saturating_add(replaced));
+            let step = usize::try_from(len).ok()?;
+            let next = at.checked_add(step)?;
+            if next > codes.len() {
+                return None;
             }
-            let Ok(step) = usize::try_from(len) else {
-                break;
-            };
-            let Some(next) = at.checked_add(step) else {
-                break;
-            };
+            if replaced != 0 {
+                let add = 8u32.checked_add(replaced)?;
+                backup = backup.checked_add(add)?;
+                if backup > MAX_ALLOC {
+                    return None;
+                }
+            }
             at = next;
         }
-        CodeListHeap {
-            list: codes.len() as u32,
-            backup,
-        }
+        Some(CodeListHeap { list, backup })
+    }
+
+    pub fn of(codes: &[u8]) -> CodeListHeap {
+        Self::try_of(codes).unwrap_or(CodeListHeap {
+            list: codes.len().min(16 * 1024 * 1024) as u32,
+            backup: 4,
+        })
     }
 }
 
@@ -773,16 +788,29 @@ mod tests {
 
     #[test]
     fn code_list_heap_handles_overflowing_line_counts_without_hanging() {
-        // C2 with w1 = 0x1FFF_FFFF previously wrapped `8 + w1 * 8` to 0 in u32 and looped forever.
+        // Truncated C2 with w1 = 0x1FFF_FFFF must be rejected by try_of and never hang or
+        // produce an unallocatable backup size.
         let c2_wrap = [0xC2, 0x1C, 0x15, 0x4C, 0x1F, 0xFF, 0xFF, 0xFF];
-        let heap = CodeListHeap::of(&c2_wrap);
-        assert_eq!(heap.list, 8);
-        assert_eq!(heap.backup, 4 + 8 + 4);
+        assert_eq!(CodeListHeap::try_of(&c2_wrap), None);
+        assert_eq!(CodeListHeap::of(&c2_wrap).backup, 4);
 
-        // 06 with w1 = 0xFFFF_FFF8 previously wrapped `8 + ((w1 + 7) & !7)` to 0 in u32.
+        // Truncated 06 with w1 = 0xFFFF_FFF8 must be rejected by try_of instead of saturating
+        // backup to u32::MAX and panicking inside mem_alloc.
         let write_wrap = [0x06, 0x1C, 0x15, 0x4C, 0xFF, 0xFF, 0xFF, 0xF8];
-        let heap = CodeListHeap::of(&write_wrap);
-        assert_eq!(heap.list, 8);
-        assert_eq!(heap.backup, u32::MAX);
+        assert_eq!(CodeListHeap::try_of(&write_wrap), None);
+        assert_eq!(CodeListHeap::of(&write_wrap).backup, 4);
+
+        // Valid 04 record followed by terminator computes exact list and backup sizes.
+        let valid = [
+            0x04, 0x1C, 0x15, 0x4C, 0x60, 0x00, 0x00, 0x00, // 04 write (4 bytes replaced)
+            0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // terminator
+        ];
+        assert_eq!(
+            CodeListHeap::try_of(&valid),
+            Some(CodeListHeap {
+                list: 16,
+                backup: 4 + 8 + 4,
+            })
+        );
     }
 }

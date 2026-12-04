@@ -294,7 +294,8 @@ impl Settings {
         // The allocator model as the rules choose (`docs/refactor.md`, task 6).
         s.heap = Settings::playback_needs_model(&s.rules, &s.start)
             .then(crate::hsd::heap::Layout::slippi_playback);
-        s.playback_heap = Some(playback::CodeListHeap::of(&r.codes));
+        s.playback_heap =
+            Some(playback::CodeListHeap::try_of(&r.codes).ok_or(CodeError::Changed { addr: 0 })?);
         s.playback_response = r.response.clone();
         if let Some(u) = r.unlocks {
             s.unlocks = u;

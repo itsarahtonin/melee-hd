@@ -540,7 +540,10 @@ impl Rules {
         // Playback's own set has the fighter and stage data zeroing, which a game runs from
         // boot, before a replay's codes (with the rest of the determinism fixes) join them; a
         // list of only those (the benchmark matches', which record no ruleset) makes none.
-        if codes.iter().all(|c| PLAYBACK_INIT.contains(&c.addr)) {
+        if codes.iter().all(|c| {
+            PLAYBACK_INIT.contains(&c.addr)
+                && KNOWN.iter().any(|k| k.addr == c.addr && matches(k, c))
+        }) {
             return Ok(Rules::default());
         }
         let mut seen = Vec::new();

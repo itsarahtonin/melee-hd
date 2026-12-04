@@ -684,11 +684,21 @@ fn sweep_stale_temps(path: &Path) {
     }
 }
 
-/// Renames `from` over `to`, retrying briefly on Windows `PermissionDenied` (transient AV or
-/// search-indexer handle locks on a newly written file).
+/// Renames `from` over `to`, retrying briefly on Windows `PermissionDenied` or sharing/lock
+/// violations (`ERROR_SHARING_VIOLATION` = 32, `ERROR_LOCK_VIOLATION` = 33, which Rust std maps
+/// to `Uncategorized`) caused by transient AV or search-indexer handle locks.
 fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let retryable = |e: &io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                || matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                )
+        };
         let mut last_err = None;
         for delay_ms in [0u64, 20, 40, 80, 160] {
             if delay_ms > 0 {
@@ -696,7 +706,7 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
             }
             match std::fs::rename(from, to) {
                 Ok(()) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => last_err = Some(e),
+                Err(e) if retryable(&e) => last_err = Some(e),
                 Err(e) => return Err(e),
             }
         }

@@ -799,6 +799,7 @@ impl Player {
     /// Incrementally reads newly appended bytes of the active live replay into `replay`, falling
     /// back to a full re-parse only if the file shrank, was replaced, or isn't uncompressed `.slp`.
     fn refresh_live(&mut self, replay: &mut Arc<Replay>, path: &Path) -> bool {
+        let mut was_reset = false;
         if let Some(parser) = &mut self.live_parser
             && let Ok(mut file) = std::fs::File::open(path)
         {
@@ -808,15 +809,21 @@ impl Player {
                     return progressed;
                 }
                 Err(melee_slippi::replay::LiveError::Io(_)) => return false,
-                Err(
-                    melee_slippi::replay::LiveError::Reset
-                    | melee_slippi::replay::LiveError::Replay(_),
-                ) => {
+                Err(melee_slippi::replay::LiveError::Reset) => {
+                    self.live_parser = None;
+                    was_reset = true;
+                }
+                Err(melee_slippi::replay::LiveError::Replay(_)) => {
                     self.live_parser = None;
                 }
             }
         }
         if let Ok((r, parser)) = read_replay_live(path) {
+            // If the file at the same path was replaced by a different match (different header or
+            // seed), do not splice it under the active simulation state; let the match end cleanly.
+            if was_reset && (r.header != replay.header || r.random_seed != replay.random_seed) {
+                return false;
+            }
             *replay = Arc::new(r);
             self.live_parser = parser;
             self.latest = latest_index(replay);

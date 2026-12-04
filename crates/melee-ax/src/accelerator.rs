@@ -112,6 +112,8 @@ impl Accelerator {
                         .wrapping_add(coef2.wrapping_mul(i32::from(self.yn2)))
                         >> 11,
                 );
+                // Matches Dolphin 13e41434, upstream Dolphin master, and DSP LLE (fixed from
+                // -0x7FFF in Dolphin PR #14813).
                 val = v.clamp(-0x8000, 0x7FFF) as i16 as u16;
                 step = 2;
                 self.yn2 = self.yn1;

@@ -431,23 +431,23 @@ impl Running<'_> {
             return;
         }
         let mut valid = [false; SLOTS];
-        let mut decoded = [([0u8; 12], 0usize); SLOTS];
-        for slot in 0..SLOTS {
-            let v = self.name_valid(slot as u8);
-            valid[slot] = v;
-            if v {
-                decoded[slot] = name_of_buf(self.name_tag(slot as u8));
-            }
+        for (slot, v) in valid.iter_mut().enumerate() {
+            *v = self.name_valid(slot as u8);
         }
+        // Decode valid names lazily into a stack cache on first (valid, valid) comparison so a
+        // lone valid name is never decoded up front (matching Melee's exact lazy read order).
+        let mut decoded: [Option<([u8; 12], usize)>; SLOTS] = [None; SLOTS];
         for i in 0..SLOTS {
             for j in i + 1..SLOTS {
                 let o = self.names().display_order;
                 let (a, b) = (usize::from(o[i]), usize::from(o[j]));
                 let result = match (valid[a], valid[b]) {
                     (true, true) => {
-                        let (ba, la) = &decoded[a];
-                        let (bb, lb) = &decoded[b];
-                        compare_names(&ba[..*la], &bb[..*lb])
+                        let (ba, la) =
+                            *decoded[a].get_or_insert_with(|| name_of_buf(self.name_tag(a as u8)));
+                        let (bb, lb) =
+                            *decoded[b].get_or_insert_with(|| name_of_buf(self.name_tag(b as u8)));
+                        compare_names(&ba[..la], &bb[..lb])
                     }
                     (false, false) => 0,
                     (false, true) => 1,

@@ -96,6 +96,45 @@ fn find_fst_node(fst: &Fst<'_>, path: &str) -> Result<Option<(usize, Node)>, Dis
     Ok(None)
 }
 
+/// Iterates all file nodes in `fst` using a validated directory-bound stack (matching
+/// [`find_fst_node`]), rejecting corrupt directory ends instead of delegating to `nod::Fst::iter`
+/// which can leak stale directory prefixes on corrupt bounds.
+fn walk_fst_files(fst: &Fst<'_>) -> Result<Vec<(i32, String)>, DiscError> {
+    if fst.nodes.is_empty() {
+        return Err(DiscError::InvalidFst("empty FST"));
+    }
+    let total = fst.nodes.len();
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    for (idx, &node) in fst.nodes.iter().enumerate().skip(1) {
+        while stack.last().is_some_and(|&(_, end)| idx >= end) {
+            stack.pop();
+        }
+        let parent_end = stack.last().map_or(total, |&(_, end)| end);
+        let name = fst
+            .get_name(node)
+            .map_err(|_| DiscError::InvalidFst("corrupt FST string table"))?;
+        if node.is_dir() {
+            let end = node.length() as usize;
+            if end <= idx || end > parent_end {
+                return Err(DiscError::InvalidFst("corrupt directory bounds"));
+            }
+            let prefix = match stack.last() {
+                Some((parent, _)) => format!("{parent}/{name}"),
+                None => name.into_owned(),
+            };
+            stack.push((prefix, end));
+        } else {
+            let path = match stack.last() {
+                Some((parent, _)) => format!("{parent}/{name}"),
+                None => name.into_owned(),
+            };
+            out.push((idx as i32, path));
+        }
+    }
+    Ok(out)
+}
+
 /// Validates boot/apploader/FST/DOL spans before delegating to `nod`'s `PartitionReader::meta`,
 /// preventing panics on zeroed/overflowing DOL headers and gigabyte allocations on corrupt lengths.
 fn preflight_meta(partition: &mut dyn PartitionReader) -> Result<(), DiscError> {
@@ -398,9 +437,10 @@ impl Disc {
     pub fn path_of(&self, entrynum: i32) -> Result<String, DiscError> {
         let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
-        fst.iter()
-            .find(|(i, node, _)| *i as i32 == entrynum && node.is_file())
-            .map(|(_, _, path)| path)
+        walk_fst_files(&fst)?
+            .into_iter()
+            .find(|(i, _)| *i == entrynum)
+            .map(|(_, path)| path)
             .ok_or_else(|| DiscError::FileNotFound(format!("entry {entrynum}")))
     }
 
@@ -409,22 +449,16 @@ impl Disc {
     pub fn entries(&self) -> Result<Vec<(i32, String)>, DiscError> {
         let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
-        Ok(fst
-            .iter()
-            .filter(|(_, node, _)| node.is_file())
-            .map(|(i, _, path)| (i as i32, path))
-            .collect())
+        walk_fst_files(&fst)
     }
 
     /// The paths of every file on the disc, in file-system order.
     pub fn files(&self) -> Result<Vec<String>, DiscError> {
         let meta = self.meta()?;
         let fst = meta.fst().map_err(DiscError::InvalidFst)?;
-        // The iterator gives each node's whole path.
-        Ok(fst
-            .iter()
-            .filter(|(_, node, _)| node.is_file())
-            .map(|(_, _, path)| path)
+        Ok(walk_fst_files(&fst)?
+            .into_iter()
+            .map(|(_, path)| path)
             .collect())
     }
 }
@@ -490,6 +524,10 @@ mod tests {
             find_fst_node(&fst, "a/child"),
             Err(DiscError::InvalidFst(_))
         ));
+        assert!(matches!(
+            walk_fst_files(&fst),
+            Err(DiscError::InvalidFst(_))
+        ));
 
         // 2. Valid FST: dir "audio" (nodes 1..3, containing "hit.ssm") and root sibling "root.dat".
         let mut good = Vec::new();
@@ -499,6 +537,10 @@ mod tests {
         good.extend_from_slice(&fst_entry(false, 14, 0x3100, 16)); // 3: root file "root.dat"
         good.extend_from_slice(b"audio\0hit.ssm\0root.dat\0");
         let fst = Fst::new(&good).unwrap();
+        assert_eq!(
+            walk_fst_files(&fst).unwrap(),
+            vec![(2, "audio/hit.ssm".to_owned()), (3, "root.dat".to_owned())]
+        );
         assert_eq!(
             find_fst_node(&fst, "audio/hit.ssm")
                 .unwrap()

@@ -106,6 +106,12 @@ fn files_of_import_card(image: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Strin
         let Ok(g) = Gci::from_card(&m, n) else {
             continue;
         };
+        let bytes = g.to_bytes();
+        // Skip non-Melee files before collision checking so colliding files from other games on
+        // the same card never block importing a valid Melee save.
+        if !melee_file(&bytes) {
+            continue;
+        }
         let folder = g.folder_name();
         let lower = folder.to_ascii_lowercase();
         let raw_name = String::from_utf8_lossy(g.entry.file_name()).into_owned();
@@ -114,7 +120,7 @@ fn files_of_import_card(image: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Strin
                 "two files on the card ({prev} and {raw_name}) map to the same file name ({folder})"
             ));
         }
-        files.insert(folder, g.to_bytes());
+        files.insert(folder, bytes);
     }
     Ok(files)
 }
@@ -438,6 +444,15 @@ fn verdict_words(v: &Verdict) -> &'static str {
 /// untouched.
 pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     let previous = read_dir(dir);
+    let previous_lower: BTreeMap<String, String> = previous
+        .keys()
+        .map(|k| (k.to_ascii_lowercase(), k.clone()))
+        .collect();
+    let import_lower: std::collections::BTreeSet<String> = import
+        .files
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
     let active_save_damaged = previous.contains_key(SAVE_FILE) && judge(&previous).is_err();
     let backup_dir = backups(dir);
     let mut staged_baks: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -459,19 +474,24 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         if active_save_damaged {
             let _ = quarantine_damaged(dir, SAVE_FILE);
         }
-        for (name, bytes) in &import.files {
-            write_without_backup(dir, name, bytes)?;
-            if !previous.contains_key(name) {
-                written_new.push(name.clone());
-            }
-        }
+        // Remove omitted old files (matching case-insensitively so case-only replacements on
+        // Windows/macOS never delete the newly written file afterward).
         for name in previous.keys() {
-            if !import.files.contains_key(name) {
+            let lower = name.to_ascii_lowercase();
+            let case_only_rename =
+                import_lower.contains(&lower) && !import.files.contains_key(name);
+            if !import_lower.contains(&lower) || case_only_rename {
                 let p = dir.join(name);
                 if p.exists() {
                     std::fs::remove_file(&p)?;
                     removed_old.push(name.clone());
                 }
+            }
+        }
+        for (name, bytes) in &import.files {
+            write_without_backup(dir, name, bytes)?;
+            if !previous_lower.contains_key(&name.to_ascii_lowercase()) {
+                written_new.push(name.clone());
             }
         }
         Ok(())
@@ -489,14 +509,36 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         return Err(err);
     }
     let _ = removed_old;
-    // Commit staged backups now that the new primary files are in place. If any backup promotion
-    // fails (e.g. `.bak` is locked or a directory), roll back the import so omitted files are
-    // restored and never discarded, and keep any staged `.bak.new` whose restore failed.
+    // Commit staged backups now that the new primary files are in place. Displace any existing
+    // `.bak` to `.bak.prev` before promoting so a later promotion failure restores every older
+    // `.bak` intact as well as rolling back the primary files.
     let mut promote_err: Option<std::io::Error> = None;
-    let mut promoted: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut displaced_baks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut created_baks: Vec<PathBuf> = Vec::new();
     for (tmp_bak, final_bak) in &staged_baks {
+        let prev_bak = if final_bak.is_file() {
+            let mut p = final_bak.as_os_str().to_os_string();
+            p.push(".prev");
+            let prev = PathBuf::from(p);
+            if let Err(e) = std::fs::rename(final_bak, &prev) {
+                eprintln!(
+                    "couldn't preserve prior backup {}: {e}",
+                    final_bak.display()
+                );
+                promote_err = Some(e);
+                break;
+            }
+            displaced_baks.push((prev.clone(), final_bak.clone()));
+            Some(prev)
+        } else {
+            None
+        };
         match std::fs::rename(tmp_bak, final_bak) {
-            Ok(()) => promoted.push((tmp_bak.clone(), final_bak.clone())),
+            Ok(()) => {
+                if prev_bak.is_none() {
+                    created_baks.push(final_bak.clone());
+                }
+            }
             Err(e) => {
                 eprintln!("couldn't promote backup {}: {e}", final_bak.display());
                 promote_err = Some(e);
@@ -508,11 +550,24 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         for name in written_new {
             let _ = std::fs::remove_file(dir.join(name));
         }
+        for name in import.files.keys() {
+            if !previous.contains_key(name) {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
         let mut all_restored = true;
         for (name, bytes) in &previous {
             if melee_save::card::write_atomic(dir.join(name), bytes).is_err() {
                 all_restored = false;
             }
+        }
+        // Restore any `.bak` files displaced before the failing promotion, and remove brand-new
+        // `.bak` files created during the aborted promotion.
+        for created in created_baks {
+            let _ = std::fs::remove_file(created);
+        }
+        for (prev_bak, final_bak) in displaced_baks {
+            let _ = std::fs::rename(&prev_bak, &final_bak);
         }
         if all_restored {
             for (tmp_bak, _) in &staged_baks {
@@ -521,8 +576,10 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
                 }
             }
         }
-        let _ = promoted;
         return Err(err);
+    }
+    for (prev_bak, _) in displaced_baks {
+        let _ = std::fs::remove_file(prev_bak);
     }
     Ok(())
 }
@@ -827,6 +884,68 @@ mod tests {
             gci,
             "rejected save must not be overwritten"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_preserves_case_only_renamed_file_and_restores_prior_backups_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-saves-case-and-bak-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(backups(&dir)).unwrap();
+
+        let make_gci = |name: &[u8], marker: &[u8; 4]| {
+            let mut b = vec![0u8; 0x40 + 0x2000];
+            b[0..4].copy_from_slice(b"GALE");
+            b[4..6].copy_from_slice(b"01");
+            b[8..8 + name.len()].copy_from_slice(name);
+            b[0x40..0x44].copy_from_slice(marker);
+            b
+        };
+
+        // 1. Case-only rename (`SnapShot` -> `snapshot`) must not delete the newly imported file
+        // on case-insensitive volumes (Windows/macOS).
+        let old_snap = make_gci(b"SnapShot", b"OLD1");
+        let new_snap = make_gci(b"snapshot", b"NEW1");
+        std::fs::write(dir.join("01-GALE-SnapShot.gci"), &old_snap).unwrap();
+        let mut imp_files = BTreeMap::new();
+        imp_files.insert("01-GALE-snapshot.gci".to_owned(), new_snap.clone());
+        replace(&dir, &Import { files: imp_files }).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("01-GALE-snapshot.gci")).unwrap(),
+            new_snap,
+            "case-only replacement must remain on disk with the new contents"
+        );
+
+        // 2. Two backup promotions where the second fails must restore the first file's original
+        // prior `.bak` bytes instead of leaving it overwritten.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(backups(&dir)).unwrap();
+        let a_name = "01-GALE-Alpha.gci";
+        let b_name = "01-GALE-Beta.gci";
+        let a_active = make_gci(b"Alpha", b"ACTA");
+        let b_active = make_gci(b"Beta", b"ACTB");
+        let a_older_bak = b"OLDER_ALPHA_BACKUP".to_vec();
+        std::fs::write(dir.join(a_name), &a_active).unwrap();
+        std::fs::write(dir.join(b_name), &b_active).unwrap();
+        std::fs::write(backups(&dir).join(format!("{a_name}.bak")), &a_older_bak).unwrap();
+        // Force the second promotion (`Beta.gci.bak`) to fail with a non-empty directory.
+        let blocking = backups(&dir).join(format!("{b_name}.bak"));
+        std::fs::create_dir_all(&blocking).unwrap();
+        std::fs::write(blocking.join("lock"), b"busy").unwrap();
+
+        let mut imp2 = BTreeMap::new();
+        imp2.insert(SAVE_FILE.to_owned(), make_gci(FILENAME, b"NEW2"));
+        assert!(replace(&dir, &Import { files: imp2 }).is_err());
+        assert_eq!(
+            std::fs::read(backups(&dir).join(format!("{a_name}.bak"))).unwrap(),
+            a_older_bak,
+            "failed second promotion must restore the first file's older .bak"
+        );
+        assert_eq!(std::fs::read(dir.join(a_name)).unwrap(), a_active);
+        assert_eq!(std::fs::read(dir.join(b_name)).unwrap(), b_active);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -412,7 +412,7 @@ type NextRenderer = (
 /// `self.session`.
 struct PendingPanelSync {
     replays: Option<(Option<Option<String>>, bool)>,
-    after_panel: (melee_sim::input::controller::PadData, [bool; 4]),
+    after_panel: Vec<(melee_sim::input::controller::PadData, [bool; 4])>,
 }
 
 struct App {
@@ -551,6 +551,8 @@ struct App {
     /// Deferred console handback and recording-setting sync when unpaused Settings closes while
     /// `self.session` is temporarily lent to an in-flight async scene load.
     pending_panel_sync: Option<PendingPanelSync>,
+    /// Deferred single-frame step waiting on a live replay's next frame at the live edge.
+    pending_step: bool,
     /// Last audio config applied live while Settings is open, to avoid resetting audio when unchanged.
     last_live_audio: Option<(u32, u32, bool, String, bool)>,
     /// `--probe-flash`'s square and the probe key's events.
@@ -957,7 +959,9 @@ impl App {
             p.replays = replays;
             p.compress_replays = compress;
         }
-        p.hooks.after_panel(&sync.after_panel.0, sync.after_panel.1);
+        for (pads, drove) in sync.after_panel {
+            p.hooks.after_panel(&pads, drove);
+        }
     }
 
     /// Lands an in-flight scene load once the worker finishes and `now >= plan.start`.
@@ -2732,7 +2736,7 @@ impl App {
                 p.compress_replays = s.compress_replays;
             }
         }
-        let mut deferred_replays = (self.session.is_none() && self.loading.is_some()).then(|| {
+        let deferred_replays = (self.session.is_none() && self.loading.is_some()).then(|| {
             (
                 s.record.then(|| self.args.replays.clone()),
                 s.compress_replays,
@@ -2748,25 +2752,16 @@ impl App {
             p.hooks.after_panel(&pads, self.pad_nav.drove);
             self.pending_panel_sync = None;
         } else if self.loading.is_some() {
-            let (merged_pads, merged_drove) = match self.pending_panel_sync.take() {
-                Some(prev) => {
-                    let mut merged_pads = pads;
-                    let mut merged_drove = self.pad_nav.drove;
-                    for i in 0..4 {
-                        if prev.after_panel.1[i] && !merged_drove[i] {
-                            merged_pads[i] = prev.after_panel.0[i];
-                        }
-                        merged_drove[i] |= prev.after_panel.1[i];
-                    }
-                    deferred_replays = deferred_replays.or(prev.replays);
-                    (merged_pads, merged_drove)
-                }
-                None => (pads, self.pad_nav.drove),
-            };
-            self.pending_panel_sync = Some(PendingPanelSync {
-                replays: deferred_replays,
-                after_panel: (merged_pads, merged_drove),
-            });
+            let sync = self
+                .pending_panel_sync
+                .get_or_insert_with(|| PendingPanelSync {
+                    replays: None,
+                    after_panel: Vec::new(),
+                });
+            if let Some(replays) = deferred_replays {
+                sync.replays = Some(replays);
+            }
+            sync.after_panel.push((pads, self.pad_nav.drove));
         }
         self.viewer_pads.reset(&pads);
         self.inputs.rumble(self.motors);
@@ -3784,6 +3779,7 @@ impl App {
         let at = v.seek.map_or(self.ticks, |s| s.target);
         match c {
             Control::PlayPause | Control::Pause | Control::Play => {
+                self.pending_step = false;
                 // At the replay's end there's nothing to play: it stays paused.
                 v.paused = v.finished
                     || match c {
@@ -3796,35 +3792,46 @@ impl App {
                 v.paused = true;
                 if v.seek.is_none() && v.rewinding.is_none() {
                     self.viewer_hold(true);
-                    self.step_frame();
+                    self.pending_step = !self.step_frame();
                 }
             }
             Control::Back => {
+                self.pending_step = false;
                 v.paused = true;
                 self.viewer_seek(at.saturating_sub(1));
             }
             Control::Rewind(true) => {
+                self.pending_step = false;
                 if v.rewinding.is_none() {
                     v.rewinding = Some(Instant::now());
                     v.seek = None;
                 }
             }
             Control::Rewind(false) => {
+                self.pending_step = false;
                 if v.rewinding.take().is_some() {
                     // Where it stopped, exact again: the seek restores the mix too.
                     self.viewer_seek(self.ticks);
                 }
             }
-            Control::SeekBy(d) => self.viewer_seek(at.saturating_add_signed(d)),
-            Control::SeekTo(t) => self.viewer_seek(t),
+            Control::SeekBy(d) => {
+                self.pending_step = false;
+                self.viewer_seek(at.saturating_add_signed(d));
+            }
+            Control::SeekTo(t) => {
+                self.pending_step = false;
+                self.viewer_seek(t);
+            }
             Control::Speed(sp) => v.speed = sp,
             Control::Faster => v.speed = v.speed.step(1),
             Control::Slower => v.speed = v.speed.step(-1),
             Control::Settings => {
+                self.pending_step = false;
                 self.open_panel();
                 return;
             }
             Control::Leave => {
+                self.pending_step = false;
                 self.leave_asked = true;
                 return;
             }
@@ -3911,11 +3918,17 @@ impl App {
         self.viewer_hold(false);
     }
 
-    /// Frame advance: the next tick, drawn and shown.
-    fn step_frame(&mut self) {
-        let Some(s) = &mut self.session else { return };
-        if s.ended || !s.comm_wait_ready(Instant::now()) {
-            return;
+    /// Frame advance: the next tick, drawn and shown. Returns `true` once completed or no longer
+    /// waiting (ended/stopped), and `false` if waiting on the live replay's next frame.
+    fn step_frame(&mut self) -> bool {
+        let Some(s) = &mut self.session else {
+            return true;
+        };
+        if s.ended {
+            return true;
+        }
+        if !s.comm_wait_ready(Instant::now()) {
+            return false;
         }
         let f = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             s.tick([melee_sim::input::pad::PadStatus::default(); 4])
@@ -3923,7 +3936,7 @@ impl App {
             Ok(f) => f,
             Err(p) => {
                 self.record_stop(panic_text(&p), report::take_last());
-                return;
+                return true;
             }
         };
         self.ticks += 1;
@@ -3934,6 +3947,7 @@ impl App {
             self.draw_frame(&f.draws, Instant::now(), None);
         }
         self.keep_still(f);
+        true
     }
 
     /// The replay viewer's part of the loop, outside the panel and in it: the controllers read
@@ -3972,6 +3986,16 @@ impl App {
                 return Some(ControlFlow::WaitUntil(now + comm::WAIT_POLL));
             }
             return Some(ControlFlow::Poll);
+        }
+        if self.pending_step {
+            if self.step_frame() {
+                self.pending_step = false;
+                if let Some(s) = &self.shown {
+                    s.window.request_redraw();
+                }
+            } else {
+                return Some(ControlFlow::WaitUntil(now + comm::WAIT_POLL));
+            }
         }
         if paneled {
             return None;
@@ -5325,6 +5349,7 @@ fn run(
         last_controllers_look: Instant::now(),
         panel_was_paused: false,
         pending_panel_sync: None,
+        pending_step: false,
         last_live_audio: None,
         probe: args.probe_flash.then(probe::Flash::new),
         capture_next: None,
