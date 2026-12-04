@@ -115,16 +115,24 @@ pub fn run(args: &Args) -> ExitCode {
         }
     };
     let scale = if args.given.scale {
-        args.scale
+        crate::scale_for(
+            args.scale,
+            args.size,
+            args.aspect,
+            args.filters.supersampling,
+        )
     } else {
-        config.scale.unwrap_or_else(|| {
-            crate::scale_for(
-                args.scale,
-                args.size,
-                args.aspect,
-                args.filters.supersampling,
-            )
-        })
+        config
+            .scale
+            .map(|s| s.clamp(1, args.aspect.max_scale()))
+            .unwrap_or_else(|| {
+                crate::scale_for(
+                    args.scale,
+                    args.size,
+                    args.aspect,
+                    args.filters.supersampling,
+                )
+            })
     };
     let gpu = dump
         .as_ref()

@@ -6,6 +6,7 @@
 //! playback feeds the game.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 
 /// Event command bytes.
 pub mod event {
@@ -234,6 +235,188 @@ pub fn parse_events(raw: &[u8]) -> Result<Vec<Event>, ReplayError> {
         Ok(())
     })?;
     Ok(events)
+}
+
+/// Why [`LiveParser::extend_file`] could not incrementally advance the stream.
+#[derive(Debug)]
+pub enum LiveError {
+    /// The file shrank, changed format, or needs a full re-parse.
+    Reset,
+    Io(std::io::Error),
+    Replay(ReplayError),
+}
+
+impl From<std::io::Error> for LiveError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<ReplayError> for LiveError {
+    fn from(e: ReplayError) -> Self {
+        Self::Replay(e)
+    }
+}
+
+/// Incremental tail parser for a live, growing uncompressed `.slp` file.
+///
+/// Tracks the `PAYLOAD_SIZES` table, current byte offset into the raw event stream, and any
+/// in-progress split-message buffer so live mirror playback parses only newly appended bytes
+/// in O(delta) time instead of re-reading and re-parsing the whole file on every poll.
+pub struct LiveParser {
+    raw_offset: usize,
+    raw_end: Option<usize>,
+    raw_at: usize,
+    sizes: [Option<usize>; 256],
+    split: Vec<u8>,
+    has_game_start: bool,
+    buf: Vec<u8>,
+}
+
+impl LiveParser {
+    /// Parses the initial bytes of an uncompressed `.slp` file and returns the replay along with
+    /// an incremental parser positioned at the first incomplete trailing event.
+    pub fn start(file: &[u8]) -> Result<(Replay, Self), ReplayError> {
+        let (raw_offset, raw_end) = if file.first() == Some(&event::PAYLOAD_SIZES) {
+            (0usize, None)
+        } else {
+            if file.len() < 15 || file[0] != b'{' || &file[3..6] != b"raw" {
+                return Err(ReplayError::NotSlippi);
+            }
+            let len = u32::from_be_bytes(file[11..15].try_into().unwrap()) as usize;
+            let raw_end = (len != 0).then(|| 15usize.saturating_add(len));
+            (15, raw_end)
+        };
+        let end = raw_end.map_or(file.len(), |e| e.min(file.len()));
+        let raw = &file[raw_offset..end];
+        if raw.first() != Some(&event::PAYLOAD_SIZES) || raw.len() < 2 {
+            return Err(ReplayError::NotSlippi);
+        }
+        let mut sizes = [None::<usize>; 256];
+        let n = usize::from(raw[1]);
+        sizes[usize::from(event::PAYLOAD_SIZES)] = Some(n);
+        let table = raw.get(2..1 + n).ok_or(ReplayError::Truncated)?;
+        for entry in table.as_chunks::<3>().0 {
+            sizes[usize::from(entry[0])] =
+                Some(usize::from(u16::from_be_bytes([entry[1], entry[2]])));
+        }
+        let mut parser = Self {
+            raw_offset,
+            raw_end,
+            raw_at: 0,
+            sizes,
+            split: Vec::new(),
+            has_game_start: false,
+            buf: Vec::new(),
+        };
+        let mut replay = Replay {
+            header: vec![0; GAME_INFO_HEADER_WORDS],
+            language: 1,
+            ..Replay::default()
+        };
+        parser.consume_raw(&mut replay, raw)?;
+        if !parser.has_game_start {
+            return Err(ReplayError::Truncated);
+        }
+        let (unlocks, played_on) = crate::metadata::unlocks_and_played_on(file);
+        replay.unlocks = unlocks;
+        replay.played_on = played_on;
+        Ok((replay, parser))
+    }
+
+    /// Current byte offset in the `.slp` file where the next unparsed event starts.
+    pub fn file_offset(&self) -> u64 {
+        (self.raw_offset + self.raw_at) as u64
+    }
+
+    /// Reads and parses only newly appended event bytes from `file` into `replay`.
+    /// Returns `Ok(true)` if at least one complete event was consumed.
+    pub fn extend_file(
+        &mut self,
+        replay: &mut Replay,
+        file: &mut std::fs::File,
+    ) -> Result<bool, LiveError> {
+        let file_len = file.metadata()?.len();
+        let offset = self.file_offset();
+        if file_len < offset {
+            return Err(LiveError::Reset);
+        }
+        if self.raw_offset == 15 && self.raw_end.is_none() && file_len >= 15 {
+            file.seek(SeekFrom::Start(0))?;
+            let mut hdr = [0u8; 15];
+            file.read_exact(&mut hdr)?;
+            if hdr[0] != b'{' || &hdr[3..6] != b"raw" {
+                return Err(LiveError::Reset);
+            }
+            let len = u32::from_be_bytes(hdr[11..15].try_into().unwrap()) as usize;
+            if len != 0 {
+                self.raw_end = Some(15usize.saturating_add(len));
+            }
+        }
+        let limit = self.raw_end.map_or(file_len, |e| (e as u64).min(file_len));
+        if limit <= offset {
+            return Ok(false);
+        }
+        let to_read = usize::try_from(limit - offset).map_err(|_| LiveError::Reset)?;
+        self.buf.resize(to_read, 0);
+        file.seek(SeekFrom::Start(offset))?;
+        let mut filled = 0;
+        while filled < to_read {
+            let n = file.read(&mut self.buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            return Ok(false);
+        }
+        let before = self.raw_at;
+        let data = std::mem::take(&mut self.buf);
+        let res = self.consume_raw(replay, &data[..filled]);
+        self.buf = data;
+        res?;
+        Ok(self.raw_at > before)
+    }
+
+    fn consume_raw(&mut self, replay: &mut Replay, chunk: &[u8]) -> Result<(), ReplayError> {
+        let mut at = 0;
+        while at < chunk.len() {
+            let command = chunk[at];
+            let Some(size) = self.sizes[usize::from(command)] else {
+                break;
+            };
+            let Some(payload) = chunk.get(at + 1..at + 1 + size) else {
+                break;
+            };
+            at += 1 + size;
+            if command == event::SPLIT_MESSAGE {
+                if payload.len() < SPLIT_MESSAGE_DATA_LEN + 4 {
+                    return Err(ReplayError::Truncated);
+                }
+                let block = usize::from(u16::from_be_bytes([
+                    payload[SPLIT_MESSAGE_DATA_LEN],
+                    payload[SPLIT_MESSAGE_DATA_LEN + 1],
+                ]));
+                if block > SPLIT_MESSAGE_DATA_LEN {
+                    return Err(ReplayError::Truncated);
+                }
+                self.split.extend_from_slice(&payload[..block]);
+                if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
+                    replay.apply_event(
+                        payload[SPLIT_MESSAGE_DATA_LEN + 2],
+                        &self.split,
+                        &mut self.has_game_start,
+                    )?;
+                    self.split.clear();
+                }
+                continue;
+            }
+            replay.apply_event(command, payload, &mut self.has_game_start)?;
+        }
+        self.raw_at += at;
+        Ok(())
+    }
 }
 
 impl Replay {
@@ -620,5 +803,65 @@ mod tests {
         assert_eq!(full.game_end_method, Some(7));
         assert_eq!(full.unlocks, Some(unlocks));
         assert_eq!(full.played_on.as_deref(), Some("melee-hd"));
+    }
+
+    #[test]
+    fn live_parser_matches_full_parse_across_partial_writes_and_finalization() {
+        let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench/fox-fox-fd.slp");
+        let full_bytes = std::fs::read(&bench).expect("bench replay");
+        let expected = Replay::parse_playback(&full_bytes).expect("full parse");
+        let raw_len = u32::from_be_bytes(full_bytes[11..15].try_into().unwrap()) as usize;
+        let raw_end = 15 + raw_len;
+
+        // Simulate a live recording: UBJSON raw length starts at 0 and bytes trickle in across
+        // partial event boundaries, then the writer patches the raw length and appends metadata.
+        let mut live_bytes = full_bytes[..raw_end].to_vec();
+        live_bytes[11..15].copy_from_slice(&0u32.to_be_bytes());
+
+        let tmp =
+            std::env::temp_dir().join(format!("melee_slippi_live_test_{}.slp", std::process::id()));
+        // Start with the first ~4 KiB (past PAYLOAD_SIZES + GAME_START, mid-event).
+        let mut written = 4096.min(live_bytes.len());
+        std::fs::write(&tmp, &live_bytes[..written]).unwrap();
+        let (mut replay, mut parser) =
+            LiveParser::start(&std::fs::read(&tmp).unwrap()).expect("live start");
+
+        // Append uneven chunks (137, 251, 997, 8192 bytes...) to cut right through events.
+        let mut step = 137usize;
+        while written < live_bytes.len() {
+            let next = (written + step).min(live_bytes.len());
+            {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().append(true).open(&tmp).unwrap();
+                f.write_all(&live_bytes[written..next]).unwrap();
+            }
+            written = next;
+            let mut f = std::fs::File::open(&tmp).unwrap();
+            let _ = parser.extend_file(&mut replay, &mut f).unwrap();
+            step = (step * 3 + 17).min(16384);
+        }
+
+        // Finalize file: patch raw length and append UBJSON metadata after raw_end.
+        std::fs::write(&tmp, &full_bytes).unwrap();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        assert!(!parser.extend_file(&mut replay, &mut f).unwrap());
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(replay.frames.len(), expected.frames.len());
+        assert_eq!(replay.latest_index, expected.latest_index);
+        assert_eq!(replay.game_ended, expected.game_ended);
+        assert_eq!(replay.game_end_method, expected.game_end_method);
+        assert_eq!(replay.sheik_start, expected.sheik_start);
+        assert_eq!(replay.gecko_codes, expected.gecko_codes);
+        for (&idx, exp) in &expected.frames {
+            let got = replay.frames.get(&idx).expect("frame present");
+            assert_eq!(got.complete, exp.complete, "frame {idx}");
+            assert_eq!(got.random_seed, exp.random_seed, "frame {idx}");
+            for p in 0..4 {
+                assert_eq!(got.players[p].is_some(), exp.players[p].is_some());
+                assert_eq!(got.followers[p].is_some(), exp.followers[p].is_some());
+            }
+        }
     }
 }

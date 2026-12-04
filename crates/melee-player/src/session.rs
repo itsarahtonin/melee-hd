@@ -58,9 +58,17 @@ pub(crate) struct Session {
     /// and the frame the last tick read with whether it's fast-forwarded (not shown).
     pub(crate) cli: Option<Box<comm::Player>>,
     pub(crate) cli_read: Option<(i32, bool)>,
+    /// True when driven by the windowed event loop (which polls live comm growth non-blockingly
+    /// via [`Session::comm_wait_ready`]) rather than headless `dolphin::play`.
+    pub(crate) nonblocking_comm: bool,
     /// True when the disc's DOL or FST differs from retail NTSC 1.02 (modded ISO), so the player
     /// can show a non-blocking boot warning without refusing the image.
     pub(crate) modified_disc: bool,
+}
+
+enum SessionRecTarget<'a> {
+    Explicit(&'a std::path::Path),
+    Auto(&'a std::path::Path),
 }
 
 /// What the console from power-on reads from and writes to besides the game's state.
@@ -390,16 +398,14 @@ impl Session {
         feed: Option<melee_sim::game::inputs::Recording>,
         rec: Option<&std::path::Path>,
     ) -> Result<Session, String> {
-        Session::power_on_with_disc(args, saves, feed, rec, None)
+        Session::power_on_inner(args, saves, feed, rec.map(SessionRecTarget::Explicit), None)
     }
 
-    /// [`Session::power_on`], reusing an already-opened [`Disc`] when provided to avoid parsing
-    /// the disc header and FST twice on launch.
-    pub(crate) fn power_on_with_disc(
+    fn power_on_inner(
         args: &Args,
         saves: Option<&std::path::Path>,
         feed: Option<melee_sim::game::inputs::Recording>,
-        rec: Option<&std::path::Path>,
+        rec: Option<SessionRecTarget<'_>>,
         disc: Option<Disc>,
     ) -> Result<Session, String> {
         melee_data::archive::share_data();
@@ -463,22 +469,36 @@ impl Session {
                 )
             }
         };
-        let rec_path = rec;
-        let rec = match rec {
-            Some(p) => match session_rec::Writer::create(p, &setup) {
+        let (rec, rec_path) = match rec {
+            Some(SessionRecTarget::Explicit(p)) => match session_rec::Writer::create(p, &setup) {
                 Ok(w) => {
                     eprintln!("recording the session in {}", p.display());
                     if let Some(f) = w.flusher() {
                         present::saver().register_session(f);
                     }
-                    Some(w)
+                    (Some(w), Some(p.to_path_buf()))
                 }
                 Err(e) => {
                     eprintln!("the session isn't recorded ({}): {e}", p.display());
-                    None
+                    (None, None)
                 }
             },
-            None => None,
+            Some(SessionRecTarget::Auto(dir)) => {
+                match session_rec::Writer::create_auto(dir, recording::local_now(), &setup) {
+                    Ok((p, w)) => {
+                        eprintln!("recording the session in {}", p.display());
+                        if let Some(f) = w.flusher() {
+                            present::saver().register_session(f);
+                        }
+                        (Some(w), Some(p))
+                    }
+                    Err(e) => {
+                        eprintln!("the session isn't recorded ({}): {e}", dir.display());
+                        (None, None)
+                    }
+                }
+            }
+            None => (None, None),
         };
         let live_replay = recording::LiveSlot::default();
         present::saver().register_replay(live_replay.saver());
@@ -498,10 +518,7 @@ impl Session {
             prefetch: power::Prefetch::new(),
             directory: std::sync::OnceLock::new(),
             feed,
-            rec_path: rec
-                .is_some()
-                .then(|| rec_path.map(std::path::Path::to_path_buf))
-                .flatten(),
+            rec_path,
             rec,
             kept,
             card_after: args.card_after.as_ref().map(std::path::PathBuf::from),
@@ -550,6 +567,7 @@ impl Session {
             fp,
             cli: None,
             cli_read: None,
+            nonblocking_comm: false,
             modified_disc,
         };
         if let Some(snd) = &mut session.sound {
@@ -578,12 +596,13 @@ impl Session {
             )?),
             None => None,
         };
-        let rec = match (&a.record_session, a.session_record) {
-            (Some(p), _) => Some(std::path::PathBuf::from(p)),
+        let auto_dir;
+        let rec_target = match (&a.record_session, a.session_record) {
+            (Some(p), _) => Some(SessionRecTarget::Explicit(std::path::Path::new(p))),
             // A benchmark or a played-back session isn't recorded unless asked.
             (None, true) if a.bench.is_none() && feed.is_none() => {
-                let dir = session_rec::dir();
-                Some(session_rec::new_path(&dir, recording::local_now()))
+                auto_dir = session_rec::dir();
+                Some(SessionRecTarget::Auto(&auto_dir))
             }
             (None, _) => None,
         };
@@ -591,7 +610,7 @@ impl Session {
             .saves
             .as_ref()
             .map_or_else(saves::dir, std::path::PathBuf::from);
-        let mut s = Session::power_on_with_disc(a, Some(&saves), feed, rec.as_deref(), disc)?;
+        let mut s = Session::power_on_inner(a, Some(&saves), feed, rec_target, disc)?;
         s.set_aspect(a.aspect);
         Ok(s)
     }
@@ -728,6 +747,7 @@ impl Session {
             fp: melee_sim::gekko_fp::fp_mode(),
             cli: None,
             cli_read: None,
+            nonblocking_comm: false,
             modified_disc,
         })
     }
@@ -752,6 +772,7 @@ impl Session {
             fp: self.fp,
             cli: None,
             cli_read: None,
+            nonblocking_comm: false,
             modified_disc: self.modified_disc,
         })
     }
@@ -792,6 +813,19 @@ impl Session {
     /// One engine tick with these controllers; the frame's draws if it renders. Its length on
     /// Melee's timeline is kept, and a long tick's samples stream live as audio frames arrive so
     /// the output ring never runs dry during long scene loads.
+    /// Non-blocking readiness check for a live comm-file replay in windowed playback. Returns
+    /// `true` when the next tick can run immediately, or `false` when still waiting for the `.slp`
+    /// file to grow (so the event loop stays responsive instead of blocking for up to 30 s).
+    pub(crate) fn comm_wait_ready(&mut self, now: Instant) -> bool {
+        self.nonblocking_comm = true;
+        let (power::Run::Match(m), Some(r), Some(p)) = (&self.run, &mut self.replay, &mut self.cli)
+        else {
+            return true;
+        };
+        let next = melee_sim::game::playback::Playback::next_index(&m.game);
+        p.poll_wait(r, next, now)
+    }
+
     pub(crate) fn tick(
         &mut self,
         pads: [melee_sim::input::pad::PadStatus; 4],
@@ -844,7 +878,11 @@ impl Session {
             }
             (power::Run::Match(m), _) => match (&mut self.replay, &mut self.cli) {
                 (Some(r), Some(p)) => {
-                    let (f, read) = comm::step(m, r, p);
+                    let (f, read) = if self.nonblocking_comm {
+                        comm::step_now(m, r, p)
+                    } else {
+                        comm::step(m, r, p)
+                    };
                     self.cli_read = read;
                     f
                 }

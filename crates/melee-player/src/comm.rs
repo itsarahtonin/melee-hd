@@ -42,10 +42,10 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use melee_slippi::Replay;
-use melee_slippi::replay::GAME_FIRST_FRAME;
+use melee_slippi::replay::{GAME_FIRST_FRAME, LiveParser};
 
 /// A JSON value, as the comm file holds them.
 #[derive(Clone, Debug, PartialEq)]
@@ -477,7 +477,7 @@ impl Settings {
         Ok(queued)
     }
 
-    fn queue_mode(&self) -> bool {
+    pub fn queue_mode(&self) -> bool {
         self.mode == "queue"
     }
 
@@ -628,6 +628,18 @@ pub fn read_replay(path: &Path) -> Result<Replay, String> {
     Replay::parse_playback(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Reads a replay file and, when uncompressed `.slp`, returns an incremental [`LiveParser`] so
+/// subsequent live-growth polls read only newly appended bytes.
+fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    match LiveParser::start(&bytes) {
+        Ok((replay, parser)) => Ok((replay, Some(parser))),
+        Err(_) => Replay::parse_playback(&bytes)
+            .map(|r| (r, None))
+            .map_err(|e| format!("{}: {e}", path.display())),
+    }
+}
+
 /// The last frame the replay holds, as the playback Dolphin counts it (`GetLatestIndex`): the
 /// frame of the last frame start or pre-frame update read.
 pub fn latest_index(r: &Replay) -> i32 {
@@ -650,6 +662,14 @@ pub fn stdout() -> Box<dyn Write + Send> {
     Box::new(std::io::stdout())
 }
 
+/// Non-blocking wait state for a replay file that is still being recorded.
+struct LiveWait {
+    next: i32,
+    since: Instant,
+    last_latest: i32,
+    last_size: Option<u64>,
+}
+
 /// The playback Dolphin's part of a replay's play: the comm file, the `--cout` lines and the
 /// fast-forwarding (`CEXISlippi`'s playback and `SlippiPlaybackStatus`).
 pub struct Player {
@@ -663,6 +683,10 @@ pub struct Player {
     hard_ffw: bool,
     /// The newest frame the replay holds, as last looked at.
     pub latest: i32,
+    /// Incremental tail parser for live uncompressed `.slp` growth (avoiding O(N^2) re-reads).
+    live_parser: Option<LiveParser>,
+    /// Active non-blocking live-wait state for windowed playback.
+    live_wait: Option<LiveWait>,
 }
 
 /// A replay the comm file named, loaded.
@@ -680,6 +704,8 @@ impl Player {
             out,
             hard_ffw: false,
             latest: GAME_FIRST_FRAME,
+            live_parser: None,
+            live_wait: None,
         }
     }
 
@@ -691,6 +717,8 @@ impl Player {
             return None;
         }
         let replay = self.comm.load_game()?;
+        self.live_parser = None;
+        self.live_wait = None;
         let watch = self.comm.current.clone();
         self.latest = latest_index(&replay);
         if self.cout {
@@ -708,11 +736,9 @@ impl Player {
                 &format!("[PLAYBACK_END_FRAME] {}", watch.end_frame),
             );
         }
-        // `resetPlayback`, then the game's start (`prepareGameInfo`): mirror mode starts
-        // fast-forwarding.
-        if !self.hard_ffw {
-            self.hard_ffw = self.comm.settings.mirror();
-        }
+        // `resetPlayback`, then the game's start (`prepareGameInfo`): reset fast-forward for each
+        // new replay; mirror mode starts fast-forwarding.
+        self.hard_ffw = self.comm.settings.mirror();
         Some(Loaded { replay, watch })
     }
 
@@ -759,6 +785,84 @@ impl Player {
         self.hard_ffw
     }
 
+    /// Incrementally reads newly appended bytes of the active live replay into `replay`, falling
+    /// back to a full re-parse only if the file shrank, was replaced, or isn't uncompressed `.slp`.
+    fn refresh_live(&mut self, replay: &mut Arc<Replay>, path: &Path) -> bool {
+        if let Some(parser) = &mut self.live_parser
+            && let Ok(mut file) = std::fs::File::open(path)
+        {
+            match parser.extend_file(Arc::make_mut(replay), &mut file) {
+                Ok(progressed) => {
+                    self.latest = latest_index(replay);
+                    return progressed;
+                }
+                Err(melee_slippi::replay::LiveError::Io(_)) => return false,
+                Err(
+                    melee_slippi::replay::LiveError::Reset
+                    | melee_slippi::replay::LiveError::Replay(_),
+                ) => {
+                    self.live_parser = None;
+                }
+            }
+        }
+        if let Ok((r, parser)) = read_replay_live(path) {
+            *replay = Arc::new(r);
+            self.live_parser = parser;
+            self.latest = latest_index(replay);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Non-blocking poll for frame `index` on a live replay (windowed playback): returns `true`
+    /// when ready to step (the frame arrived, the replay ended/changed, or [`PATIENCE`] elapsed
+    /// without monotonic frame progress), and `false` while still waiting so the event loop stays
+    /// responsive.
+    pub fn poll_wait(&mut self, replay: &mut Arc<Replay>, index: i32, now: Instant) -> bool {
+        if holds(replay, index) || self.ends_at(index) {
+            self.live_wait = None;
+            return true;
+        }
+        let path = PathBuf::from(&self.comm.current.path);
+        let latest_before = latest_index(replay);
+        let wait = self.live_wait.get_or_insert(LiveWait {
+            next: index,
+            since: now,
+            last_latest: latest_before,
+            last_size: None,
+        });
+        if wait.next != index {
+            *wait = LiveWait {
+                next: index,
+                since: now,
+                last_latest: latest_before,
+                last_size: None,
+            };
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).ok();
+        let grew = size != wait.last_size;
+        if grew {
+            wait.last_size = size;
+            let _ = self.refresh_live(replay, &path);
+            if holds(replay, index) || self.ends_at(index) {
+                self.live_wait = None;
+                return true;
+            }
+        }
+        let latest = latest_index(replay);
+        let wait = self.live_wait.as_mut().expect("live wait");
+        if latest > wait.last_latest {
+            wait.last_latest = latest;
+            wait.since = now;
+        }
+        if now.saturating_duration_since(wait.since) > PATIENCE {
+            self.live_wait = None;
+            return true;
+        }
+        false
+    }
+
     /// The file's reading again until it holds frame `index` complete or its game ended, as the
     /// game waits on a replay still being recorded (`FRAME_RESP_WAIT`). `give_up` says when to
     /// stop waiting: then the replay is played as it stands (it ends at its last frame).
@@ -774,9 +878,7 @@ impl Player {
             let now = std::fs::metadata(&path).map(|m| m.len()).ok();
             if now != size {
                 size = now;
-                if let Ok(r) = read_replay(&path) {
-                    *replay = Arc::new(r);
-                    self.latest = latest_index(replay);
+                if self.refresh_live(replay, &path) {
                     continue;
                 }
             }
@@ -792,9 +894,11 @@ impl Player {
 /// mirrored game paused this long ends.
 pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// One tick of a replay's match the comm file named: the game waited for (a replay still being
-/// recorded), its reads answered from the replay but past the end frame or once the file names
-/// a new replay, and the frame it read with whether it's fast-forwarded.
+/// How often the windowed event loop polls a growing live replay while waiting for the next frame.
+pub const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// One tick of a replay's match the comm file named, blocking until the next frame is ready
+/// (for headless `--hidden` / dumping playback).
 pub fn step(
     m: &mut melee_sim::game::vs_match::Match,
     replay: &mut Arc<Replay>,
@@ -803,15 +907,25 @@ pub fn step(
     use melee_sim::game::playback::Playback;
     let next = Playback::next_index(&m.game);
     if !holds(replay, next) && !player.ends_at(next) {
-        let mut since = (std::time::Instant::now(), latest_index(replay));
+        let mut since = (Instant::now(), latest_index(replay));
         player.wait_for(replay, next, |replay| {
             let latest = latest_index(replay);
-            if latest != since.1 {
-                since = (std::time::Instant::now(), latest);
+            if latest > since.1 {
+                since = (Instant::now(), latest);
             }
             since.0.elapsed() > PATIENCE
         });
     }
+    step_now(m, replay, player)
+}
+
+/// One tick of a comm-file replay without blocking on file growth (used by windowed playback
+/// after [`Player::poll_wait`] confirmed the frame is ready or timed out).
+pub fn step_now(
+    m: &mut melee_sim::game::vs_match::Match,
+    replay: &mut Arc<Replay>,
+    player: &mut Player,
+) -> (melee_sim::game::vs_match::Frame, Option<(i32, bool)>) {
     let before = (m.game.playback.as_ref()).map(|p| (p.frame_index, p.frame.clone()));
     let f = m.step_replay(&mut Feed { replay, player });
     let after = (m.game.playback.as_ref()).map(|p| (p.frame_index, p.frame.clone()));

@@ -172,6 +172,61 @@ impl Writer {
         })
     }
 
+    /// Starts an automatic recording in `dir` without clobbering concurrent starts: prunes old
+    /// recordings past [`KEEP`], reserves a unique `Session_*.inputs` file atomically via
+    /// `create_new`, and only then writes the matching `.card` beside it.
+    pub fn create_auto(
+        dir: &Path,
+        local: [u32; 6],
+        setup: &Setup,
+    ) -> std::io::Result<(PathBuf, Writer)> {
+        std::fs::create_dir_all(dir)?;
+        prune_old(dir);
+        let [y, mo, d, h, mi, s] = local;
+        let base = format!("Session_{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}");
+        let mut n = 0u32;
+        let (path, file) = loop {
+            let candidate = if n == 0 {
+                dir.join(format!("{base}.inputs"))
+            } else {
+                dir.join(format!("{base}-{n}.inputs"))
+            };
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    n += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if let Some(card) = &setup.card
+            && let Err(e) = melee_save::card::write_atomic(path.with_extension("card"), card)
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        let mut out = BufWriter::new(file);
+        if let Err(e) = out.write_all(&header(setup, setup.card.is_some())) {
+            drop(out);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("card"));
+            return Err(e);
+        }
+        Ok((
+            path,
+            Writer {
+                out: Some(Arc::new(Mutex::new(Some(out)))),
+                last: None,
+                reads: 0,
+            },
+        ))
+    }
+
     /// Handle for the GPU hang watchdog to flush this recording if the main thread wedges.
     pub fn flusher(&self) -> Option<Flusher> {
         self.out.as_ref().map(|a| Flusher(Arc::downgrade(a)))
@@ -260,9 +315,7 @@ pub fn dir() -> PathBuf {
 /// How many recorded sessions the folder keeps: the oldest go as new ones start.
 pub const KEEP: usize = 20;
 
-/// A new session's recording path, `Session_YYYYMMDDTHHMMSS.inputs` by the local time, the
-/// folder's oldest sessions past [`KEEP`] removed.
-pub fn new_path(dir: &Path, local: [u32; 6]) -> PathBuf {
+fn prune_old(dir: &Path) {
     let mut old: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|r| {
             r.flatten()
@@ -277,15 +330,6 @@ pub fn new_path(dir: &Path, local: [u32; 6]) -> PathBuf {
         let _ = std::fs::remove_file(p.with_extension("card"));
         let _ = std::fs::remove_file(&p);
     }
-    let [y, mo, d, h, mi, s] = local;
-    let base = format!("Session_{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}");
-    let mut path = dir.join(format!("{base}.inputs"));
-    let mut n = 1;
-    while path.exists() {
-        path = dir.join(format!("{base}-{n}.inputs"));
-        n += 1;
-    }
-    path
 }
 
 #[cfg(test)]
@@ -406,5 +450,27 @@ mod tests {
             let rec = Recording::parse(&bytes, Path::new("s.inputs")).unwrap();
             assert_eq!(rec.disc(), Ok(disc));
         }
+    }
+
+    #[test]
+    fn create_auto_reserves_unique_files_and_cards_without_clobbering() {
+        let dir =
+            std::env::temp_dir().join(format!("melee_session_rec_auto_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let local = [2026, 12, 4, 8, 30, 0];
+        let setup_a = crate::power::setup(vec![0xAA; 16], 1, 0, Ruleset::Vanilla, false);
+        let setup_b = crate::power::setup(vec![0xBB; 16], 2, 0, Ruleset::Vanilla, false);
+        let (path_a, _writer_a) = Writer::create_auto(&dir, local, &setup_a).unwrap();
+        let (path_b, _writer_b) = Writer::create_auto(&dir, local, &setup_b).unwrap();
+        assert_ne!(path_a, path_b);
+        assert_eq!(
+            std::fs::read(path_a.with_extension("card")).unwrap(),
+            vec![0xAA; 16]
+        );
+        assert_eq!(
+            std::fs::read(path_b.with_extension("card")).unwrap(),
+            vec![0xBB; 16]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

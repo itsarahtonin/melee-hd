@@ -302,8 +302,6 @@ pub fn update(r: &mut Running, gobj: GObjId) {
         if objs.jobjs[attach].parent.is_some() {
             jobj::setup_matrix(objs, r.data, Some(attach));
             if inherit {
-                // `HSD_JObjGetMtxPtr` brings the matrix up to date again.
-                jobj::setup_matrix(objs, r.data, Some(attach));
                 scale = objs.jobjs[attach].mtx.scale_part();
             }
         } else if inherit {

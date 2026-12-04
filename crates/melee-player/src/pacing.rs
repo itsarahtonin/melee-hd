@@ -179,6 +179,8 @@ impl Pacer {
             self.refresh = refresh;
             self.fifo = fifo;
             self.refreshed = None;
+            self.target = None;
+            self.last_target = None;
         }
     }
 
@@ -912,5 +914,24 @@ mod tests {
         let late = t0 + ms(100.0);
         p.start(late, late);
         assert_eq!(p.due(), late);
+    }
+
+    #[test]
+    fn refresh_change_clears_armed_target_from_old_grid() {
+        let t0 = Instant::now();
+        let old_refresh = ms(1000.0 / 60.0);
+        let new_refresh = ms(1000.0 / 144.0);
+        let mut p = Pacer::new(TICK, old_refresh, true, t0);
+        let grid = crate::jit::Grid {
+            phase: t0,
+            period: old_refresh,
+        };
+        p.align(t0, Some(grid), ms(2.0));
+        assert!(p.target().is_some());
+        p.set_refresh(new_refresh, true);
+        assert!(
+            p.target().is_none(),
+            "old grid target must be invalidated when refresh rate changes"
+        );
     }
 }

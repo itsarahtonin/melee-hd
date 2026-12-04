@@ -327,3 +327,69 @@ fn slippi_dolphins_arguments_are_taken() {
     assert!(a.hidden);
     assert!(args(&["-i"]).is_err());
 }
+
+#[test]
+fn poll_resets_hard_ffw_between_replays_and_poll_wait_is_nonblocking() {
+    let dir = std::env::temp_dir().join(format!("melee_comm_live_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bench =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench/fox-fox-fd.slp");
+    let full = std::fs::read(&bench).unwrap();
+    let raw_len = u32::from_be_bytes(full[11..15].try_into().unwrap()) as usize;
+    let mut partial = full[..4096.min(15 + raw_len)].to_vec();
+    partial[11..15].copy_from_slice(&0u32.to_be_bytes());
+    let slp_a = dir.join("live.slp");
+    let slp_b = dir.join("next.slp");
+    std::fs::write(&slp_a, &partial).unwrap();
+    std::fs::write(&slp_b, &full).unwrap();
+
+    let comm_path = dir.join("comm.json");
+    let json_path = |p: &std::path::Path| p.to_string_lossy().replace('\\', "\\\\");
+    std::fs::write(
+        &comm_path,
+        format!(
+            r#"{{"mode":"mirror","replay":"{}","commandId":"1"}}"#,
+            json_path(&slp_a)
+        ),
+    )
+    .unwrap();
+    let mut player = crate::comm::Player::new(&comm_path, false, Box::new(Vec::<u8>::new()));
+    let loaded_a = player.poll().expect("load mirror replay A");
+    // Mirror mode starts fast-forwarding; read an earlier frame so hard_ffw stays true.
+    assert!(player.read(-123, 50));
+
+    // Poll for a future frame not yet written: must return false immediately without blocking.
+    let mut arc_a = std::sync::Arc::new(loaded_a.replay);
+    let target = player.latest + 50;
+    let t0 = std::time::Instant::now();
+    assert!(!player.poll_wait(&mut arc_a, target, t0));
+    // Once PATIENCE passes with no growth, poll_wait gives up and returns true.
+    assert!(player.poll_wait(
+        &mut arc_a,
+        target,
+        t0 + crate::comm::PATIENCE + std::time::Duration::from_millis(1)
+    ));
+    // Now append full file bytes and verify incremental refresh picks up target frame.
+    std::fs::write(&slp_a, &full).unwrap();
+    assert!(player.poll_wait(&mut arc_a, target, t0));
+    assert!(arc_a.frames.get(&target).is_some_and(|f| f.complete));
+
+    // Switch to normal replay B while mirror replay A still had hard_ffw == true: hard_ffw must
+    // reset to false for replay B!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(
+        &comm_path,
+        format!(
+            r#"{{"mode":"normal","replay":"{}","commandId":"2"}}"#,
+            json_path(&slp_b)
+        ),
+    )
+    .unwrap();
+    let _loaded_b = player.poll().expect("load normal replay B");
+    assert!(
+        !player.read(-123, 50),
+        "hard_ffw must not carry over from mirror replay A into normal replay B"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

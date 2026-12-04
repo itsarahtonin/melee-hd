@@ -408,6 +408,13 @@ type NextRenderer = (
     Option<melee_gpu::ListsHeld>,
 );
 
+/// Console settings and controller handback deferred until an in-flight async scene load returns
+/// `self.session`.
+struct PendingPanelSync {
+    replays: Option<(Option<Option<String>>, bool)>,
+    after_panel: (melee_sim::input::controller::PadData, [bool; 4]),
+}
+
 struct App {
     /// The console (or a command line's match) playing; none while it powers on.
     session: Option<Session>,
@@ -541,6 +548,9 @@ struct App {
     /// Whether the currently open Settings panel paused Melee (so `close_panel` knows whether to
     /// reset clocks/pacing on close).
     panel_was_paused: bool,
+    /// Deferred console handback and recording-setting sync when unpaused Settings closes while
+    /// `self.session` is temporarily lent to an in-flight async scene load.
+    pending_panel_sync: Option<PendingPanelSync>,
     /// Last audio config applied live while Settings is open, to avoid resetting audio when unchanged.
     last_live_audio: Option<(u32, u32, bool, String, bool)>,
     /// `--probe-flash`'s square and the probe key's events.
@@ -934,6 +944,22 @@ impl App {
         self.loading = Some(pending);
     }
 
+    /// Applies any console recording-setting or controller handback deferred when unpaused
+    /// Settings closed while `self.session` was on the async scene loader.
+    fn flush_pending_panel_sync(&mut self) {
+        let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) else {
+            return;
+        };
+        let Some(sync) = self.pending_panel_sync.take() else {
+            return;
+        };
+        if let Some((replays, compress)) = sync.replays {
+            p.replays = replays;
+            p.compress_replays = compress;
+        }
+        p.hooks.after_panel(&sync.after_panel.0, sync.after_panel.1);
+    }
+
     /// Lands an in-flight scene load once the worker finishes and `now >= plan.start`.
     fn poll_loading(&mut self, now: Instant) -> bool {
         let Some(pending) = self.loading.take() else {
@@ -944,6 +970,7 @@ impl App {
                 self.session = Some(state.session);
                 self.snap = state.snap;
                 self.paced.back = state.back;
+                self.flush_pending_panel_sync();
                 self.after_tick(plan, ran);
                 true
             }
@@ -963,12 +990,14 @@ impl App {
         self.session = Some(state.session);
         self.snap = state.snap;
         self.paced.back = state.back;
+        self.flush_pending_panel_sync();
         self.after_tick(plan, ran);
     }
 
     /// Blocks until any in-flight scene load finishes and restores `self.session` without running
     /// `after_tick`, for teardown and power-off paths where issuing new GPU work is unsafe.
     fn drain_loading(&mut self) {
+        self.pending_panel_sync = None;
         let Some(pending) = self.loading.take() else {
             return;
         };
@@ -1018,6 +1047,11 @@ impl App {
             }
             if self.ended() || now < plan.start {
                 return plan.start;
+            }
+            if let Some(s) = &mut self.session
+                && !s.comm_wait_ready(now)
+            {
+                return now + comm::WAIT_POLL;
             }
             let ran = if self.ticks_beside() {
                 self.tick_beside(plan, None)
@@ -1524,6 +1558,9 @@ impl App {
                 if let Some(g) = self.grid
                     && let Some(v) = self.on_screen.displayed(d.number, d.at, g.period)
                 {
+                    if matches!(v, jit::Verdict::Late { .. }) {
+                        self.live.mark_missed(d.number);
+                    }
                     self.measured(v);
                 }
             }
@@ -1675,6 +1712,11 @@ impl App {
     /// started at `now` (the frames' recent cost on this thread), so it runs beside the frame.
     fn tick_within(&mut self, now: Instant) -> Option<jit::Plan> {
         if self.session.is_none() || self.ended() || self.hold.holds(now) {
+            return None;
+        }
+        if let Some(s) = &mut self.session
+            && !s.comm_wait_ready(now)
+        {
             return None;
         }
         let plan = self.plan_tick(now);
@@ -2068,10 +2110,15 @@ impl App {
                 .front
                 .as_ref()
                 .is_some_and(|f| f.panel.tab == front::Tab::Advanced);
-        let shared_pacing =
+        let mut shared_pacing =
             (need_overlay || need_panel_pacing).then(|| self.live.pacing_snapshot(target_ms));
         if live_panel {
-            self.sync_panel_state(shared_pacing.as_ref());
+            let panel_pacing = if need_overlay {
+                shared_pacing.clone()
+            } else {
+                shared_pacing.take()
+            };
+            self.sync_panel_state(panel_pacing);
         }
         let frame = images.into_iter().last()?;
         if self.unshown || panel_pauses {
@@ -2249,8 +2296,12 @@ impl App {
             presented.presented.saturating_duration_since(start),
             presented.presented,
         );
-        self.live
-            .frame_with_target(presented.presented, target_ms, false);
+        self.live.frame_with_target_numbered(
+            presented.presented,
+            target_ms,
+            false,
+            Some(presented.number),
+        );
         self.measure(
             presented.presented,
             latency::CpuTimes {
@@ -2613,6 +2664,15 @@ impl App {
         self.sync_cursor(Instant::now());
     }
 
+    /// Persists open Settings edits without resuming or issuing GPU work (used on Quit / Close).
+    fn save_open_panel_settings(&self) {
+        if let Some(f) = &self.front
+            && f.panel.open
+        {
+            f.panel.settings.keep();
+        }
+    }
+
     /// Closes the panel: its settings kept and applied, resuming Melee's clock if paused.
     fn close_panel(&mut self) {
         let Some(f) = &mut self.front else { return };
@@ -2624,6 +2684,7 @@ impl App {
         self.pending_panel_actions.clear();
         self.panel_settings_dirty = false;
         let was_paused = std::mem::take(&mut self.panel_was_paused);
+        let mut deferred_replays = None;
         if was_paused {
             self.apply(&s);
         } else {
@@ -2640,6 +2701,8 @@ impl App {
             if let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) {
                 p.replays = replays;
                 p.compress_replays = s.compress_replays;
+            } else if self.loading.is_some() {
+                deferred_replays = Some((replays, s.compress_replays));
             }
         }
         let redraw_paused = self.redraw && self.viewer.as_ref().is_some_and(|v| !v.plays());
@@ -2650,6 +2713,12 @@ impl App {
         let pads = self.inputs.read();
         if let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) {
             p.hooks.after_panel(&pads, self.pad_nav.drove);
+            self.pending_panel_sync = None;
+        } else if self.loading.is_some() {
+            self.pending_panel_sync = Some(PendingPanelSync {
+                replays: deferred_replays,
+                after_panel: (pads, self.pad_nav.drove),
+            });
         }
         self.viewer_pads.reset(&pads);
         self.inputs.rumble(self.motors);
@@ -2950,7 +3019,7 @@ impl App {
 
     /// Populates the panel's live view state (session info, wait meter, CRT telemetry + pacing
     /// snapshot, and Controllers devices) prior to drawing either paused or composited live.
-    fn sync_panel_state(&mut self, shared_pacing: Option<&latency::PacingSnapshot>) {
+    fn sync_panel_state(&mut self, shared_pacing: Option<latency::PacingSnapshot>) {
         let live_running = self.panel_open() && !self.panel_pauses();
         let target_ms = self.target_frame_ms();
         let on_advanced = self
@@ -2958,7 +3027,7 @@ impl App {
             .as_ref()
             .is_some_and(|f| f.panel.tab == front::Tab::Advanced);
         let pacing = if let Some(p) = shared_pacing {
-            p.clone()
+            p
         } else if on_advanced {
             self.live.pacing_snapshot(target_ms)
         } else {
@@ -3177,6 +3246,7 @@ impl App {
         match action {
             Action::Resume => self.close_panel(),
             Action::Quit => {
+                self.save_open_panel_settings();
                 self.quit = true;
                 event_loop.exit();
             }
@@ -3480,7 +3550,10 @@ impl App {
         let Some(mut p) = s.cli.take() else {
             return false;
         };
-        let Some(loaded) = p.poll() else {
+        let loaded = p
+            .poll()
+            .or_else(|| p.comm.settings.queue_mode().then(|| p.poll()).flatten());
+        let Some(loaded) = loaded else {
             s.cli = Some(p);
             return false;
         };
@@ -4248,6 +4321,7 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => {
+                self.save_open_panel_settings();
                 self.quit = true;
                 event_loop.exit();
             }
@@ -5186,6 +5260,7 @@ fn run(
         last_panel_poll: Instant::now(),
         last_controllers_look: Instant::now(),
         panel_was_paused: false,
+        pending_panel_sync: None,
         last_live_audio: None,
         probe: args.probe_flash.then(probe::Flash::new),
         capture_next: None,
@@ -5450,24 +5525,26 @@ fn run(
     if let (Some(p), Some(log)) = (&app.probe, &app.args.latency_log) {
         p.write(log);
     }
-    if app.gpu_lost {
+    let gpu_lost = app.gpu_lost;
+    let failed = app.failed;
+    // Drop every remaining GPU-owning field — including `app.gpu` itself — inside `GpuDrop`
+    // before stopping the watchdog so a driver hang during device/swapchain teardown cannot
+    // wedge exit on either normal quit or GPU-lost exit.
+    {
+        let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+        app.front = None;
+        app.meter = None;
+        app.probe = None;
+        app.shown = None;
+        drop(app);
+    }
+    drop(watchdog);
+    if gpu_lost {
         // Said with the window gone, which a fullscreen window's message box could be under.
-        // Drop every remaining GPU-owning field — including `app.gpu` itself — inside `GpuDrop`
-        // before stopping the watchdog so a driver hang during device teardown cannot wedge exit.
-        {
-            let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
-            app.front = None;
-            app.meter = None;
-            app.probe = None;
-            app.shown = None;
-            drop(app);
-        }
-        drop(watchdog);
         console::fatal(text::Text::GpuLost.get());
         return ExitCode::FAILURE;
     }
-    drop(watchdog);
-    if app.failed {
+    if failed {
         return ExitCode::FAILURE;
     }
     if let Err(e) = r {

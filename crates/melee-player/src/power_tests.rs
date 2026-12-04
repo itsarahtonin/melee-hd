@@ -188,7 +188,27 @@ fn a_replay_leaves_melee_as_it_was() {
 /// without `SSBM_DISC`.
 #[test]
 fn the_slippi_ruleset_boots_past_the_card() {
+    use melee_sim::game::session::Console;
     use melee_sim::game::state::Ruleset;
+    struct ObserveFp<'a, C> {
+        inner: &'a mut C,
+        seen: Option<melee_sim::gekko_fp::FpMode>,
+    }
+    impl<C: Console> Console for ObserveFp<'_, C> {
+        fn read_pads(&mut self) -> melee_sim::input::controller::PadData {
+            self.seen = Some(melee_sim::gekko_fp::fp_mode());
+            self.inner.read_pads()
+        }
+        fn entrynum(&mut self, path: &str) -> Option<i32> {
+            self.inner.entrynum(path)
+        }
+        fn file(&mut self, path: &str) -> melee_sim::game::vs_match::DiscFile {
+            self.inner.file(path)
+        }
+        fn file_after(&mut self, path: &str) -> Vec<u8> {
+            self.inner.file_after(path)
+        }
+    }
     crate::on_game_stack(|| {
         let Ok(disc) = std::env::var("SSBM_DISC") else {
             melee_local_data::skip!("skipped: no disc");
@@ -203,8 +223,19 @@ fn the_slippi_ruleset_boots_past_the_card() {
                 ..Setup::default()
             });
             let mut console = crate::power::Live::new(&d, crate::power::Source::Now(none));
-            s.boot(&mut console);
-            let mode = melee_sim::gekko_fp::fp_mode();
+            let mode = {
+                let mut obs = ObserveFp {
+                    inner: &mut console,
+                    seen: None,
+                };
+                s.boot(&mut obs);
+                obs.seen.expect("boot reads pads under ruleset fp_mode")
+            };
+            // `Session::boot` restores the caller's thread-local FP mode on return.
+            assert_eq!(
+                melee_sim::gekko_fp::fp_mode(),
+                melee_sim::gekko_fp::FpMode::Hardware
+            );
             let mut decisions = Vec::new();
             for _ in 0..ticks {
                 let _ = crate::power::step(&mut s, &mut console);
@@ -232,10 +263,18 @@ fn the_slippi_ruleset_boots_past_the_card() {
             ..Setup::default()
         });
         let mut console = crate::power::Live::new(&d, crate::power::Source::Now(none));
-        slippi_card.boot(&mut console);
+        let card_mode = {
+            let mut obs = ObserveFp {
+                inner: &mut console,
+                seen: None,
+            };
+            slippi_card.boot(&mut obs);
+            obs.seen.expect("boot reads pads under Slippi fp_mode")
+        };
+        assert_eq!(card_mode, melee_sim::gekko_fp::FpMode::Slippi);
         assert_eq!(
             melee_sim::gekko_fp::fp_mode(),
-            melee_sim::gekko_fp::FpMode::Slippi
+            melee_sim::gekko_fp::FpMode::Hardware
         );
         let _ = crate::power::step(&mut slippi_card, &mut console);
         assert!(slippi_card.has_card());
@@ -245,6 +284,5 @@ fn the_slippi_ruleset_boots_past_the_card() {
             slippi_card.game.memcard.decision, 1,
             "Slippi with a blank memory card asks to create a save file instead of skipping"
         );
-        melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
     });
 }

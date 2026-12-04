@@ -1513,6 +1513,7 @@ mod tests {
             fp: melee_sim::gekko_fp::FpMode::Hardware,
             cli,
             cli_read: None,
+            nonblocking_comm: false,
             modified_disc: false,
         }
     }

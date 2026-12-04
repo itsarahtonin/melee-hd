@@ -391,8 +391,9 @@ pub struct Live {
     gpu: VecDeque<(Instant, FrameGpu)>,
     /// Timestamp of the last presented frame for interval calculation (cleared across pauses).
     last_frame_at: Option<Instant>,
-    /// Rolling time-windowed history of raw presented frame intervals `(at, dt_ms, missed)`.
-    pacing_history: VecDeque<(Instant, f32, bool)>,
+    /// Rolling time-windowed history of raw presented frame intervals
+    /// `(at, dt_ms, missed, frame_number)`.
+    pacing_history: VecDeque<(Instant, f32, bool, Option<u64>)>,
     /// Reusable scratch buffer for p99 selection inside [`Live::pacing_snapshot`].
     p99_scratch: Vec<f32>,
 }
@@ -474,7 +475,21 @@ impl Live {
     /// A frame presented `at` against expected `target_ms`, with `missed_hint` when presentation
     /// feedback reported a missed refresh. Gaps over 2000 ms (OS sleeps/suspends) are skipped;
     /// intentional pauses call [`Live::reset_pacing_gap`].
+    #[cfg(test)]
     pub fn frame_with_target(&mut self, at: Instant, target_ms: f32, missed_hint: bool) {
+        self.frame_with_target_numbered(at, target_ms, missed_hint, None);
+    }
+
+    /// Like [`Live::frame_with_target`], also tagging the sample with its swapchain presentation
+    /// `number` so asynchronous OS presentation feedback can flag late refreshes via
+    /// [`Live::mark_missed`].
+    pub fn frame_with_target_numbered(
+        &mut self,
+        at: Instant,
+        target_ms: f32,
+        missed_hint: bool,
+        number: Option<u64>,
+    ) {
         while self
             .frames
             .front()
@@ -494,17 +509,30 @@ impl Live {
                 while self
                     .pacing_history
                     .front()
-                    .is_some_and(|(t, _, _)| at.saturating_duration_since(*t) > PACING_WINDOW)
+                    .is_some_and(|(t, _, _, _)| at.saturating_duration_since(*t) > PACING_WINDOW)
                 {
                     self.pacing_history.pop_front();
                 }
                 if self.pacing_history.len() >= PACING_MAX_SAMPLES {
                     self.pacing_history.pop_front();
                 }
-                self.pacing_history.push_back((at, dt_ms, missed));
+                self.pacing_history.push_back((at, dt_ms, missed, number));
             }
         }
         self.last_frame_at = Some(at);
+    }
+
+    /// Marks the recorded sample for presentation `number` as missed once OS presentation feedback
+    /// reports it reached the screen late.
+    pub fn mark_missed(&mut self, number: u64) {
+        if let Some(entry) = self
+            .pacing_history
+            .iter_mut()
+            .rev()
+            .find(|(_, _, _, n)| *n == Some(number))
+        {
+            entry.2 = true;
+        }
     }
 
     /// Breaks the inter-frame interval chain across a pause without erasing recent history.
@@ -516,7 +544,7 @@ impl Live {
     pub fn pacing_snapshot(&mut self, target_ms: f32) -> PacingSnapshot {
         let target_ms = target_ms.max(1.0);
         let window_secs = PACING_WINDOW.as_secs_f32();
-        let Some(&(newest, _, _)) = self.pacing_history.back() else {
+        let Some(&(newest, _, _, _)) = self.pacing_history.back() else {
             return PacingSnapshot {
                 samples: Vec::new(),
                 window_secs,
@@ -527,7 +555,7 @@ impl Live {
         let samples: Vec<FrameSample> = self
             .pacing_history
             .iter()
-            .map(|&(at, dt_ms, missed)| FrameSample {
+            .map(|&(at, dt_ms, missed, _)| FrameSample {
                 age_secs: newest.saturating_duration_since(at).as_secs_f32(),
                 dt_ms,
                 missed,
@@ -1268,5 +1296,12 @@ mod tests {
         assert_eq!(snap2.missed, 1);
         assert!(snap2.samples.last().unwrap().dt_ms >= 399.0);
         assert!(snap2.p99_ms >= 399.0, "p99={}", snap2.p99_ms);
+
+        // Presentation feedback can retroactively mark a steady-interval frame as missed.
+        t += Duration::from_micros(6944);
+        live.frame_with_target_numbered(t, target, false, Some(77));
+        assert_eq!(live.pacing_snapshot(target).missed, 1);
+        live.mark_missed(77);
+        assert_eq!(live.pacing_snapshot(target).missed, 2);
     }
 }

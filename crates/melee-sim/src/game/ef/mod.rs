@@ -694,17 +694,25 @@ pub fn call(r: &mut Running, f: u32, args: &[super::code::Val]) -> Option<super:
         // `efAsync_LoadAsync` only asks the disc for a file, which a later sync load takes.
         0x8006_729C => Val::None,
         0x8005_FDDC => {
-            let rest: Vec<Arg> = args[2..]
-                .iter()
-                .map(|v| match *v {
-                    Val::JObj(j) => Arg::JObj(j),
-                    Val::Vec(p) => Arg::Vec(p),
-                    Val::Float(x) => Arg::Float(crate::fpu::mem(x)),
-                    Val::Int(i) => Arg::Int(i as u32),
-                    other => panic!("efSync_Spawn: argument {other:?}"),
-                })
-                .collect();
-            Val::Spawned(spawn(r, args[0].int(), gobj(1), &rest))
+            let extra = &args[2..];
+            let convert = |v: &Val| match *v {
+                Val::JObj(j) => Arg::JObj(j),
+                Val::Vec(p) => Arg::Vec(p),
+                Val::Float(x) => Arg::Float(crate::fpu::mem(x)),
+                Val::Int(i) => Arg::Int(i as u32),
+                other => panic!("efSync_Spawn: argument {other:?}"),
+            };
+            let spawned = if extra.len() <= 8 {
+                let mut stack = [Arg::Int(0); 8];
+                for (dst, src) in stack.iter_mut().zip(extra) {
+                    *dst = convert(src);
+                }
+                spawn(r, args[0].int(), gobj(1), &stack[..extra.len()])
+            } else {
+                let rest: Vec<Arg> = extra.iter().map(convert).collect();
+                spawn(r, args[0].int(), gobj(1), &rest)
+            };
+            Val::Spawned(spawned)
         }
         0x8005_B880 => {
             destroy_all(r, gobj(0).expect("efLib_DestroyAll: gobj"));
