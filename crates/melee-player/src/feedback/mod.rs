@@ -193,7 +193,11 @@ impl Feedback {
 
     /// The display's refreshes, where the source knows them (Wayland's feedback, macOS's
     /// display link; on Windows the compositor's timing gives them, [`crate::timing`]).
+    /// Returns `None` in `watch` mode so measurement-only runs never alter scheduling policy.
     pub fn grid(&self) -> Option<Grid> {
+        if !self.steers {
+            return None;
+        }
         match &self.os {
             #[cfg(all(
                 unix,

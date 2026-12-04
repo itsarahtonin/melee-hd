@@ -1884,13 +1884,15 @@ impl Running<'_> {
         let both = self.boss_mh_word(0x170);
         let hp = |r: &Self, s: i32| r.game.player_remaining_hp(s);
         let (out1, out2) = (hp(self, 1) <= 0, hp(self, 2) <= 0);
-        let ev = &mut self.game.game_data.vs.event;
-        match ev.round {
+        let round = self.game.game_data.vs.event.round;
+        match round {
             0 if out1 || out2 => {
+                let ev = &mut self.game.game_data.vs.event;
                 ev.round = 1;
                 ev.proc_counter = 0;
             }
             1 if out1 && out2 => {
+                let ev = &mut self.game.game_data.vs.event;
                 ev.round = 2;
                 ev.proc_counter = 0;
             }

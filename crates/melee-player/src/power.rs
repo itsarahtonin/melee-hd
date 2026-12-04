@@ -199,12 +199,19 @@ struct Prefetched {
     tail: Option<Vec<u8>>,
 }
 
+/// Shared state between the main thread and background prefetch worker.
+#[derive(Default)]
+struct PrefetchState {
+    wanted: std::collections::HashSet<String>,
+    ready: std::collections::HashMap<String, Prefetched>,
+}
+
 /// Off-thread disc file prefetcher for live player sessions. Lazily spawns a single worker thread
 /// with an independent [`melee_data::disc::BackgroundReader`] on the first [`Prefetch::request`],
 /// so bulk submenu and trophy loads never block the simulation tick or starve the audio ring.
 pub struct Prefetch {
     queued: std::collections::HashSet<String>,
-    ready: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Prefetched>>>,
+    state: std::sync::Arc<std::sync::Mutex<PrefetchState>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: Option<std::sync::mpsc::Sender<String>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -220,7 +227,7 @@ impl Prefetch {
     pub fn new() -> Self {
         Self {
             queued: std::collections::HashSet::new(),
-            ready: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            state: std::sync::Arc::new(std::sync::Mutex::new(PrefetchState::default())),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tx: None,
             worker: None,
@@ -235,7 +242,7 @@ impl Prefetch {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let ready = std::sync::Arc::clone(&self.ready);
+        let state = std::sync::Arc::clone(&self.state);
         let stop = std::sync::Arc::clone(&self.stop);
         match std::thread::Builder::new()
             .name("melee-prefetch".into())
@@ -247,16 +254,25 @@ impl Prefetch {
                     if stop.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
+                    // Skip disc I/O altogether if the foreground already read and cancelled `path`.
+                    {
+                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.wanted.contains(&path) {
+                            continue;
+                        }
+                    }
                     if let Ok((entrynum, bytes, tail)) = reader.read_file_with_tail(&path) {
-                        let mut map = ready.lock().unwrap_or_else(|e| e.into_inner());
-                        map.insert(
-                            path,
-                            Prefetched {
-                                entrynum,
-                                bytes: Some(bytes),
-                                tail: Some(tail),
-                            },
-                        );
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.wanted.contains(&path) {
+                            st.ready.insert(
+                                path,
+                                Prefetched {
+                                    entrynum,
+                                    bytes: Some(bytes),
+                                    tail: Some(tail),
+                                },
+                            );
+                        }
                     }
                 }
             }) {
@@ -276,34 +292,49 @@ impl Prefetch {
         if !self.queued.insert(path.to_owned()) {
             return;
         }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.wanted.insert(path.to_owned());
+        }
         self.start(disc);
         if let Some(tx) = &self.tx {
             let _ = tx.send(path.to_owned());
         }
     }
 
+    /// Cancels any pending or completed prefetch for `path` (e.g. after a foreground synchronous
+    /// read took over), so late worker completions never stay resident in memory.
+    pub fn cancel(&mut self, path: &str) {
+        let path = path.trim_start_matches('/');
+        self.queued.remove(path);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.wanted.remove(path);
+        st.ready.remove(path);
+    }
+
     /// Non-blocking check whether `path`'s bytes are ready in memory. Uses `try_lock` so the
     /// simulation tick never stalls behind the worker's brief map insert.
     pub fn is_ready(&self, path: &str) -> bool {
         let path = path.trim_start_matches('/');
-        self.ready
+        self.state
             .try_lock()
             .ok()
-            .is_some_and(|map| map.get(path).is_some_and(|e| e.bytes.is_some()))
+            .is_some_and(|st| st.ready.get(path).is_some_and(|e| e.bytes.is_some()))
     }
 
     /// Consumes a prefetched file's bytes, retaining only a non-empty 32-byte disc tail (<= 31 B)
     /// for an immediate [`Prefetch::take_tail`] call.
     pub fn take_file(&mut self, path: &str) -> Option<DiscFile> {
         let path = path.trim_start_matches('/');
-        let mut map = self.ready.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get_mut(path)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = st.ready.get_mut(path)?;
         let bytes = entry.bytes.take()?;
         let entrynum = entry.entrynum;
         let remove = entry.tail.as_ref().is_none_or(Vec::is_empty);
         if remove {
-            map.remove(path);
+            st.ready.remove(path);
         }
+        st.wanted.remove(path);
         self.queued.remove(path);
         Some(DiscFile { entrynum, bytes })
     }
@@ -311,11 +342,11 @@ impl Prefetch {
     /// Consumes a prefetched file's 32-byte-aligned disc tail, removing the map entry.
     pub fn take_tail(&mut self, path: &str) -> Option<Vec<u8>> {
         let path = path.trim_start_matches('/');
-        let mut map = self.ready.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get_mut(path)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = st.ready.get_mut(path)?;
         let tail = entry.tail.take()?;
         if entry.bytes.is_none() {
-            map.remove(path);
+            st.ready.remove(path);
         }
         Some(tail)
     }
@@ -434,10 +465,11 @@ impl session::Console for Live<'_> {
 
     fn file_after(&mut self, path: &str) -> Vec<u8> {
         let path = path.trim_start_matches('/');
-        if let Some(p) = self.prefetch.as_deref_mut()
-            && let Some(tail) = p.take_tail(path)
-        {
-            return tail;
+        if let Some(p) = self.prefetch.as_deref_mut() {
+            if let Some(tail) = p.take_tail(path) {
+                return tail;
+            }
+            p.cancel(path);
         }
         self.disc
             .read_after(path)
@@ -446,10 +478,11 @@ impl session::Console for Live<'_> {
 
     fn file(&mut self, path: &str) -> DiscFile {
         let path = path.trim_start_matches('/');
-        if let Some(p) = self.prefetch.as_deref_mut()
-            && let Some(file) = p.take_file(path)
-        {
-            return file;
+        if let Some(p) = self.prefetch.as_deref_mut() {
+            if let Some(file) = p.take_file(path) {
+                return file;
+            }
+            p.cancel(path);
         }
         DiscFile {
             entrynum: self
@@ -842,6 +875,24 @@ mod tests {
             drop_start.elapsed() < std::time::Duration::from_secs(2),
             "Prefetch::drop waited too long ({:?})",
             drop_start.elapsed()
+        );
+
+        // Cancelling a path (as sync fallback does) prevents stale ready entries from sticking.
+        let mut prefetch = Prefetch::new();
+        prefetch.request(&disc, "SdRst.usd");
+        prefetch.cancel("/SdRst.usd");
+        prefetch.request(&disc, &aligned);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !prefetch.is_ready(&aligned) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "prefetch worker did not finish second file within 5s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            !prefetch.is_ready("SdRst.usd") && prefetch.take_file("SdRst.usd").is_none(),
+            "cancelled prefetch path must not be retained in ready map"
         );
     }
 }

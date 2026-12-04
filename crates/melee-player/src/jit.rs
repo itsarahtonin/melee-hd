@@ -878,6 +878,7 @@ impl Scheduler {
     /// takes the refresh after theirs, leaving one empty for the queue to drain; when `blame`,
     /// a measured miss for the lead.
     pub fn shown_late(&mut self, by: Duration, blame: bool) {
+        let by = by.min(self.tick.saturating_mul(4));
         if let Some(s) = &mut self.last_slot {
             *s += by;
         }
@@ -2005,5 +2006,20 @@ mod tests {
         // The old timer runs it at its due time.
         let p = s.plan_before_frames(t0 + ms(2.0), Policy::Timer, t0 + ms(3.0) + frame, frame);
         assert_eq!(p.start, p.due);
+    }
+
+    #[test]
+    fn shown_late_caps_multi_second_stall_delay() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(TICK, DEFAULT_MARGIN, t0);
+        let grid = Grid {
+            phase: t0,
+            period: TICK,
+        };
+        let p = s.plan(t0, Policy::Aligned, Some(grid));
+        s.ran(&p);
+        let before = s.last_slot.expect("last_slot set after aligned tick");
+        s.shown_late(Duration::from_secs(10), true);
+        assert_eq!(s.last_slot, Some(before + TICK * 4));
     }
 }

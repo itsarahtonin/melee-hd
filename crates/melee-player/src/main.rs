@@ -498,6 +498,16 @@ struct App {
     /// Reusable scratch buffer for draining OS present-feedback completions without per-frame
     /// heap allocations.
     displayed_buf: Vec<feedback::Displayed>,
+    /// Reusable scratch buffer for draining GPU completion timestamps without per-frame
+    /// allocations.
+    done_buf: Vec<(u64, Instant)>,
+    /// Reusable scratch buffer for F3 / Advanced pacing graph snapshots without per-frame
+    /// allocations.
+    pacing_buf: latency::PacingSnapshot,
+    /// Consecutive `sync()` ticks whose OS/window refresh grid disagreed with `monitor_hz`, plus
+    /// rate limit for re-querying the monitor refresh rate.
+    grid_mismatch_streak: u8,
+    last_refresh_probe: Option<Instant>,
     /// When the GPU finishes frames, and the frames it hasn't yet.
     gpu_done: Option<present::GpuDone>,
     inflight: VecDeque<InFlight>,
@@ -570,6 +580,9 @@ struct App {
     pending_step: bool,
     /// Last audio config applied live while Settings is open, to avoid resetting audio when unchanged.
     last_live_audio: Option<(u32, u32, bool, String, bool)>,
+    /// True when audio settings changed while `self.session` was on the async scene loader, so
+    /// `snd.configure()` runs as soon as the session returns.
+    audio_dirty_during_load: bool,
     /// `--probe-flash`'s square and the probe key's events.
     probe: Option<probe::Flash>,
     /// F12 was pressed, or the flicker scan hit: the next frame drawn is captured into this
@@ -815,9 +828,25 @@ impl App {
     /// How ticks are placed now, with the display's refreshes where they're known; says so when
     /// it changes.
     fn sync(&mut self) -> (jit::Policy, Option<jit::Grid>) {
-        let expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
+        let mut expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
         let window = self.shown.as_ref().and_then(|s| s.feedback().grid());
-        let grid = timing::refresh_grid(expected, window);
+        let (mut grid, mismatched) = timing::refresh_grid_checked(expected, window);
+        if mismatched && self.args.refresh.is_none() {
+            self.grid_mismatch_streak = self.grid_mismatch_streak.saturating_add(1);
+            if self.grid_mismatch_streak >= 8
+                && self
+                    .last_refresh_probe
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+            {
+                self.grid_mismatch_streak = 0;
+                self.last_refresh_probe = Some(Instant::now());
+                self.update_refresh();
+                expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
+                grid = timing::refresh_grid(expected, window);
+            }
+        } else {
+            self.grid_mismatch_streak = 0;
+        }
         let immediate = self
             .shown
             .as_ref()
@@ -979,6 +1008,19 @@ impl App {
         }
     }
 
+    /// Reapplies live cosmetic and audio settings that may have changed while `self.session` was
+    /// running a scene transition on the async load worker.
+    fn reconcile_session_after_load(&mut self) {
+        let aspect = self.aspect;
+        let audio_dirty = std::mem::take(&mut self.audio_dirty_during_load);
+        if let Some(s) = &mut self.session {
+            s.set_aspect(aspect);
+            if audio_dirty && let Some(snd) = s.sound.as_mut() {
+                snd.configure();
+            }
+        }
+    }
+
     /// Lands an in-flight scene load once the worker finishes and `now >= plan.start`.
     fn poll_loading(&mut self, now: Instant) -> bool {
         let Some(pending) = self.loading.take() else {
@@ -990,6 +1032,7 @@ impl App {
                 self.snap = state.snap;
                 self.paced.back = state.back;
                 self.flush_pending_panel_sync();
+                self.reconcile_session_after_load();
                 self.after_tick(plan, ran);
                 true
             }
@@ -1010,6 +1053,7 @@ impl App {
         self.snap = state.snap;
         self.paced.back = state.back;
         self.flush_pending_panel_sync();
+        self.reconcile_session_after_load();
         self.after_tick(plan, ran);
     }
 
@@ -1026,11 +1070,16 @@ impl App {
         // Flush deferred console recording-setting and controller-handback state (pure CPU state,
         // no GPU work) so `play_replay` / `set_aside` does not lose pending panel changes.
         self.flush_pending_panel_sync();
+        self.reconcile_session_after_load();
     }
 
     /// Runs the ticks that are due: controllers read, tick, and with Off its frame drawn and
     /// presented. Returns when the next tick starts.
     fn run_due(&mut self) -> Instant {
+        const MAX_TICKS_PER_TURN: u32 = 4;
+        const MAX_TURN_BUDGET: Duration = Duration::from_millis(50);
+        let turn_start = Instant::now();
+        let mut ran_ticks = 0u32;
         loop {
             self.collect_done();
             let now = Instant::now();
@@ -1089,6 +1138,12 @@ impl App {
             };
             if !ran {
                 return plan.start;
+            }
+            // Yield back to the winit event loop between bursts on slow machines so window
+            // close, resize, Settings, focus, and device-loss events are never starved.
+            ran_ticks += 1;
+            if ran_ticks >= MAX_TICKS_PER_TURN || turn_start.elapsed() >= MAX_TURN_BUDGET {
+                return Instant::now();
             }
         }
     }
@@ -1508,11 +1563,13 @@ impl App {
     /// Takes in the frames the GPU finished: their costs and missed refreshes, and their log
     /// rows' times; writes the rows that are complete.
     fn collect_done(&mut self) {
-        let done = self
-            .gpu_done
-            .as_ref()
-            .map_or_else(Vec::new, present::GpuDone::finished);
-        for (id, at) in done {
+        let mut done = std::mem::take(&mut self.done_buf);
+        if let Some(g) = &self.gpu_done {
+            g.finished_into(&mut done);
+        } else {
+            done.clear();
+        }
+        for (id, at) in done.drain(..) {
             let Some(i) = self.inflight.iter().position(|f| f.id == id) else {
                 continue;
             };
@@ -1565,6 +1622,7 @@ impl App {
                 r.queued = Instant::now();
             }
         }
+        self.done_buf = done;
         // When frames reached the screen, where the system says: the rows' shown times, and
         // the display's kind from the refreshes read as they came.
         let mut displayed = std::mem::take(&mut self.displayed_buf);
@@ -2162,15 +2220,12 @@ impl App {
                 .front
                 .as_ref()
                 .is_some_and(|f| f.panel.tab == front::Tab::Advanced);
-        let mut shared_pacing =
-            (need_overlay || need_panel_pacing).then(|| self.live.pacing_snapshot(target_ms));
+        if need_overlay || need_panel_pacing {
+            self.live
+                .pacing_snapshot_into(target_ms, &mut self.pacing_buf);
+        }
         if live_panel {
-            let panel_pacing = if need_overlay {
-                shared_pacing.clone()
-            } else {
-                shared_pacing.take()
-            };
-            self.sync_panel_state(panel_pacing);
+            self.sync_panel_state(need_panel_pacing);
         }
         let image_count = images.len();
         let frame = images.into_iter().last()?;
@@ -2188,17 +2243,17 @@ impl App {
             self.last_image = Some(frame);
             return None;
         }
-        let overlay_data = if need_overlay {
-            let pacing = shared_pacing.unwrap_or_else(|| self.live.pacing_snapshot(target_ms));
+        let overlay_text = if need_overlay {
             let present_str = self
                 .shown
                 .as_ref()
                 .map_or_else(String::new, |s| format!("{:?}", s.present_mode()));
             let text = match overlay_mode {
-                latency::OverlayMode::Compact => {
-                    self.live
-                        .compact_text(self.delay.frames(), self.sim_delay_frames, &pacing)
-                }
+                latency::OverlayMode::Compact => self.live.compact_text(
+                    self.delay.frames(),
+                    self.sim_delay_frames,
+                    &self.pacing_buf,
+                ),
                 latency::OverlayMode::Full | latency::OverlayMode::Off => self.live.text(
                     &present_str,
                     self.delay.frames(),
@@ -2206,7 +2261,7 @@ impl App {
                     &display_text(self.grid, self.monitor_hz, &self.vrr),
                 ),
             };
-            Some((pacing, text))
+            Some(text)
         } else {
             None
         };
@@ -2244,7 +2299,12 @@ impl App {
             p.clear = false;
             self.note_painter = Some(p);
         }
-        let (gpu, overlay, note_painter) = (&self.gpu, &mut self.overlay, &mut self.note_painter);
+        let (gpu, overlay, note_painter, pacing_buf) = (
+            &self.gpu,
+            &mut self.overlay,
+            &mut self.note_painter,
+            &self.pacing_buf,
+        );
         let probe = self.probe.as_mut().map(|p| {
             p.frame(self.ticks);
             (p, shown.format())
@@ -2286,7 +2346,7 @@ impl App {
             None
         };
         let mut drawn_bar = None;
-        let has_over = (overlay.is_some() && overlay_data.is_some())
+        let has_over = (overlay.is_some() && overlay_text.is_some())
             || (bar_painter.is_some() && bar.is_some())
             || (note_painter.is_some() && (note.is_some() || options))
             || panel_out.is_some()
@@ -2295,12 +2355,12 @@ impl App {
             let scale = shown.window.scale_factor() as f32;
             shown.present(gpu, &frame, scan, |view, w, h| {
                 let mut sub = None;
-                if let (Some(p), Some((pacing, text))) = (overlay, &overlay_data) {
+                if let (Some(p), Some(text)) = (overlay, &overlay_text) {
                     sub = Some(latency::overlay(
                         p,
                         gpu,
                         overlay_mode,
-                        pacing,
+                        pacing_buf,
                         text,
                         view,
                         w,
@@ -2627,6 +2687,7 @@ impl App {
             )
         });
         self.session = Some(session);
+        self.audio_dirty_during_load = false;
         let aspect = self.aspect;
         self.set_aspect(aspect);
         let wanted = (self.scale, self.msaa, aspect);
@@ -2686,6 +2747,9 @@ impl App {
         self.pending_panel_actions.clear();
         self.panel_settings_dirty = false;
         self.panel_was_paused = false;
+        self.audio_dirty_during_load = false;
+        self.motors = [false; 4];
+        self.inputs.rumble(self.motors);
         self.sync_cursor(Instant::now());
     }
 
@@ -2902,6 +2966,9 @@ impl App {
         sound::set_early(s.early_sfx);
         if let Some(snd) = self.session.as_mut().and_then(|s| s.sound.as_mut()) {
             snd.configure();
+            self.audio_dirty_during_load = false;
+        } else if self.loading.is_some() {
+            self.audio_dirty_during_load = true;
         }
     }
 
@@ -3106,20 +3173,13 @@ impl App {
 
     /// Populates the panel's live view state (session info, wait meter, CRT telemetry + pacing
     /// snapshot, and Controllers devices) prior to drawing either paused or composited live.
-    fn sync_panel_state(&mut self, shared_pacing: Option<latency::PacingSnapshot>) {
+    fn sync_panel_state(&mut self, use_pacing_buf: bool) {
         let live_running = self.panel_open() && !self.panel_pauses();
         let target_ms = self.target_frame_ms();
         let on_advanced = self
             .front
             .as_ref()
             .is_some_and(|f| f.panel.tab == front::Tab::Advanced);
-        let pacing = if let Some(p) = shared_pacing {
-            p
-        } else if on_advanced {
-            self.live.pacing_snapshot(target_ms)
-        } else {
-            latency::PacingSnapshot::default()
-        };
         let (measured_input_ms, measured_shown_ms, shown_measured, live_adapter_hz) =
             self.live.snapshot();
         let refresh_hz = self
@@ -3160,16 +3220,21 @@ impl App {
         f.panel.running_card = melee.and_then(Session::has_card).unwrap_or(
             f.panel.settings.ruleset == Ruleset::Vanilla || f.panel.settings.slippi_save,
         );
-        f.panel.latency_telemetry = crt_feel::Telemetry {
-            refresh_hz,
-            vrr: self.vrr.answer(),
-            adapter_hz,
-            measured_input_ms,
-            measured_shown_ms,
-            shown_measured,
-            pacing,
-            live_running,
-        };
+        let t = &mut f.panel.latency_telemetry;
+        t.refresh_hz = refresh_hz;
+        t.vrr = self.vrr.answer();
+        t.adapter_hz = adapter_hz;
+        t.measured_input_ms = measured_input_ms;
+        t.measured_shown_ms = measured_shown_ms;
+        t.shown_measured = shown_measured;
+        t.live_running = live_running;
+        if use_pacing_buf {
+            t.pacing.copy_from(&self.pacing_buf);
+        } else if on_advanced {
+            self.live.pacing_snapshot_into(target_ms, &mut t.pacing);
+        } else {
+            t.pacing.clear();
+        }
         // The Controllers tab: the devices there are now, and what the one being rebound holds.
         // Throttled to `pad_nav::POLL` so live high-refresh rendering doesn't re-enumerate USB/SDL
         // every present.
@@ -3245,6 +3310,9 @@ impl App {
             sound::set_early(s.early_sfx);
             if let Some(snd) = self.session.as_mut().and_then(|sess| sess.sound.as_mut()) {
                 snd.configure();
+                self.audio_dirty_during_load = false;
+            } else if self.loading.is_some() {
+                self.audio_dirty_during_load = true;
             }
             self.last_live_audio = Some(audio_key);
         }
@@ -3270,7 +3338,7 @@ impl App {
         if self.front.is_none() || self.shown.is_none() {
             return;
         }
-        self.sync_panel_state(None);
+        self.sync_panel_state(false);
         let (Some(f), Some(shown)) = (&mut self.front, &mut self.shown) else {
             return;
         };
@@ -3350,6 +3418,9 @@ impl App {
                 None => {}
             },
             Action::Import => {
+                // Land any in-flight scene-exit load (which may still be flushing the old save
+                // card) before importing a replacement save onto disk.
+                self.finish_loading();
                 if dialogs::import() {
                     self.restart(None);
                 }
@@ -3362,6 +3433,8 @@ impl App {
                 }
             }
             Action::UnlockAll => {
+                // Land any in-flight scene-exit load before rewriting the save card on disk.
+                self.finish_loading();
                 if dialogs::unlock_all() {
                     self.restart(None);
                 }
@@ -3440,10 +3513,13 @@ impl App {
         if self.booting.is_some() {
             return;
         }
-        self.drain_loading();
         if self.replay.is_some() {
+            self.drain_loading();
             self.drop_session();
         } else {
+            // Land the in-flight scene load through `after_tick` so Melee's parked `ticks`,
+            // `still`, `hold`, and renderer handoff match the loaded scene when it returns.
+            self.finish_loading();
             self.set_aside();
         }
         let name = path.file_name().map_or_else(
@@ -3540,6 +3616,8 @@ impl App {
         self.console_view = None;
         self.last_image = None;
         self.still = None;
+        self.motors = [false; 4];
+        self.inputs.rumble(self.motors);
     }
 
     /// Lets Melee set aside go, its recordings saved as a session's end saves them.
@@ -4461,7 +4539,9 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(m) => self.alt = m.state().alt_key(),
             WindowEvent::Focused(focused) => {
                 self.cursor.on_focus(focused);
-                if !focused {
+                if focused {
+                    self.update_refresh();
+                } else {
                     // Alt+Tab or clicking away drops release events: clear Alt, held keyboard
                     // inputs, and any active replay-viewer rewind so none sticks.
                     self.alt = false;
@@ -5372,6 +5452,10 @@ fn run(
         vrr: feedback::Vrr::default(),
         vrr_said: None,
         displayed_buf: Vec::new(),
+        done_buf: Vec::new(),
+        pacing_buf: latency::PacingSnapshot::default(),
+        grid_mismatch_streak: 0,
+        last_refresh_probe: None,
         gpu_done: None,
         inflight: VecDeque::new(),
         frame_lead: jit::Lead::new(args.jit_margin, Duration::from_secs_f64(0.5 / TICK_RATE)),
@@ -5413,6 +5497,7 @@ fn run(
         pending_panel_sync: None,
         pending_step: false,
         last_live_audio: None,
+        audio_dirty_during_load: false,
         probe: args.probe_flash.then(probe::Flash::new),
         capture_next: None,
         capture_note: None,

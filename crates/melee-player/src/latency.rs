@@ -379,6 +379,30 @@ pub struct PacingSnapshot {
     pub missed: usize,
 }
 
+impl PacingSnapshot {
+    /// Copies `other` into `self`, reusing `self.samples`'s heap allocation.
+    pub fn copy_from(&mut self, other: &PacingSnapshot) {
+        self.samples.clone_from(&other.samples);
+        self.window_secs = other.window_secs;
+        self.target_ms = other.target_ms;
+        self.mean_ms = other.mean_ms;
+        self.jitter_ms = other.jitter_ms;
+        self.p99_ms = other.p99_ms;
+        self.missed = other.missed;
+    }
+
+    /// Clears the snapshot while retaining `samples`'s allocation.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.window_secs = 0.0;
+        self.target_ms = 0.0;
+        self.mean_ms = 0.0;
+        self.jitter_ms = 0.0;
+        self.p99_ms = 0.0;
+        self.missed = 0;
+    }
+}
+
 /// The last second's ticks and frames, for the overlay.
 #[derive(Default)]
 pub struct Live {
@@ -541,50 +565,55 @@ impl Live {
     }
 
     /// Snapshot of all raw frame intervals across [`PACING_WINDOW`] and their jitter stats.
+    #[cfg(test)]
     pub fn pacing_snapshot(&mut self, target_ms: f32) -> PacingSnapshot {
+        let mut out = PacingSnapshot::default();
+        self.pacing_snapshot_into(target_ms, &mut out);
+        out
+    }
+
+    /// Populates `out` with the raw frame intervals across [`PACING_WINDOW`] and their jitter
+    /// stats, reusing `out.samples` capacity across frames.
+    pub fn pacing_snapshot_into(&mut self, target_ms: f32, out: &mut PacingSnapshot) {
         let target_ms = target_ms.max(1.0);
         let window_secs = PACING_WINDOW.as_secs_f32();
+        out.samples.clear();
+        out.window_secs = window_secs;
+        out.target_ms = target_ms;
         let Some(&(newest, _, _, _)) = self.pacing_history.back() else {
-            return PacingSnapshot {
-                samples: Vec::new(),
-                window_secs,
-                target_ms,
-                ..PacingSnapshot::default()
-            };
+            out.mean_ms = 0.0;
+            out.jitter_ms = 0.0;
+            out.p99_ms = 0.0;
+            out.missed = 0;
+            return;
         };
-        let samples: Vec<FrameSample> = self
-            .pacing_history
-            .iter()
-            .map(|&(at, dt_ms, missed, _)| FrameSample {
-                age_secs: newest.saturating_duration_since(at).as_secs_f32(),
-                dt_ms,
-                missed,
-            })
-            .collect();
-        let n = samples.len();
-        let mean_ms = samples.iter().map(|s| s.dt_ms).sum::<f32>() / n as f32;
-        let jitter_ms = samples
+        out.samples.extend(
+            self.pacing_history
+                .iter()
+                .map(|&(at, dt_ms, missed, _)| FrameSample {
+                    age_secs: newest.saturating_duration_since(at).as_secs_f32(),
+                    dt_ms,
+                    missed,
+                }),
+        );
+        let n = out.samples.len();
+        let mean_ms = out.samples.iter().map(|s| s.dt_ms).sum::<f32>() / n as f32;
+        let jitter_ms = out
+            .samples
             .iter()
             .map(|s| (s.dt_ms - mean_ms).abs())
             .sum::<f32>()
             / n as f32;
         self.p99_scratch.clear();
-        self.p99_scratch.extend(samples.iter().map(|s| s.dt_ms));
+        self.p99_scratch.extend(out.samples.iter().map(|s| s.dt_ms));
         let p99_idx = ((n as f64 * 0.99).ceil() as usize).clamp(1, n) - 1;
         let (_, p99, _) = self
             .p99_scratch
             .select_nth_unstable_by(p99_idx, f32::total_cmp);
-        let p99_ms = *p99;
-        let missed = samples.iter().filter(|s| s.missed).count();
-        PacingSnapshot {
-            samples,
-            window_secs,
-            target_ms,
-            mean_ms,
-            jitter_ms,
-            p99_ms,
-            missed,
-        }
+        out.mean_ms = mean_ms;
+        out.jitter_ms = jitter_ms;
+        out.p99_ms = *p99;
+        out.missed = out.samples.iter().filter(|s| s.missed).count();
     }
 
     pub fn tick(&mut self, t: Tick) {
@@ -597,18 +626,14 @@ impl Live {
     /// Rolling last-second summary for the CRT-feel calculator:
     /// `(mean_input_ms, mean_shown_ms, shown_measured, adapter_hz)`.
     pub fn snapshot(&self) -> (Option<f64>, Option<f64>, bool, Option<f64>) {
-        let mean = |v: Vec<Duration>| -> Option<f64> {
-            (!v.is_empty()).then(|| ms(v.iter().sum::<Duration>()) / v.len() as f64)
-        };
+        fn mean_iter(iter: impl Iterator<Item = Duration>) -> Option<f64> {
+            let (sum, n) = iter.fold((Duration::ZERO, 0usize), |(s, n), d| (s + d, n + 1));
+            (n > 0).then(|| ms(sum) / n as f64)
+        }
         let r = &self.recent;
-        let input = mean(r.iter().filter_map(|t| t.ages.adapter).collect()).or_else(|| {
-            mean(
-                r.iter()
-                    .filter_map(|t| t.ages.keyboard.or(t.ages.gamepad))
-                    .collect(),
-            )
-        });
-        let shown = mean(r.iter().filter_map(|t| t.frame?.shown).collect());
+        let input = mean_iter(r.iter().filter_map(|t| t.ages.adapter))
+            .or_else(|| mean_iter(r.iter().filter_map(|t| t.ages.keyboard.or(t.ages.gamepad))));
+        let shown = mean_iter(r.iter().filter_map(|t| t.frame?.shown));
         let (measured, all) = r
             .iter()
             .filter_map(|t| t.frame.filter(|f| f.shown.is_some()))
@@ -1303,5 +1328,17 @@ mod tests {
         assert_eq!(live.pacing_snapshot(target).missed, 1);
         live.mark_missed(77);
         assert_eq!(live.pacing_snapshot(target).missed, 2);
+
+        // Reusing a PacingSnapshot buffer yields the exact same result without reallocating.
+        let expected = live.pacing_snapshot(target);
+        let mut reused = PacingSnapshot::default();
+        live.pacing_snapshot_into(target, &mut reused);
+        assert_eq!(reused, expected);
+        let ptr_before = reused.samples.as_ptr();
+        let cap_before = reused.samples.capacity();
+        live.pacing_snapshot_into(target, &mut reused);
+        assert_eq!(reused, expected);
+        assert_eq!(reused.samples.as_ptr(), ptr_before);
+        assert_eq!(reused.samples.capacity(), cap_before);
     }
 }

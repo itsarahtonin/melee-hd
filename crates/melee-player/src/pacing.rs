@@ -260,6 +260,12 @@ impl Pacer {
     /// by `by`, leaving a refresh empty for the queue to drain. A frame already presented when
     /// the miss is known is one of the queue: the frame after it moves on.
     pub fn shown_late(&mut self, by: Duration) {
+        let cap = if self.refresh.is_zero() {
+            self.tick.saturating_mul(4)
+        } else {
+            self.refresh.saturating_mul(4)
+        };
+        let by = by.min(cap);
         if let Some(l) = &mut self.last_target {
             *l += by;
         }
@@ -933,5 +939,21 @@ mod tests {
             p.target().is_none(),
             "old grid target must be invalidated when refresh rate changes"
         );
+    }
+
+    #[test]
+    fn shown_late_caps_multi_second_stall_delay() {
+        let t0 = Instant::now();
+        let refresh = ms(1000.0 / 144.0);
+        let mut p = Pacer::new(TICK, refresh, true, t0);
+        let grid = crate::jit::Grid {
+            phase: t0,
+            period: refresh,
+        };
+        p.align(t0, Some(grid), ms(2.0));
+        p.start(t0, t0);
+        let before = p.last_target.expect("last_target set after aligned start");
+        p.shown_late(Duration::from_secs(10));
+        assert_eq!(p.last_target, Some(before + refresh * 4));
     }
 }

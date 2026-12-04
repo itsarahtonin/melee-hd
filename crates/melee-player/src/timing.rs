@@ -93,7 +93,22 @@ impl Guard {
 /// else `window`, the window's presentation feedback's) and the period matches `expected` (the
 /// window's monitor's refresh period) within 1%.
 pub fn refresh_grid(expected: Option<Duration>, window: Option<Grid>) -> Option<Grid> {
-    of_monitor(os::refresh_grid().or(window)?, expected)
+    refresh_grid_checked(expected, window).0
+}
+
+/// [`refresh_grid`], plus whether the OS/window reported a grid whose period disagreed with
+/// `expected` by more than 1% (used to detect runtime display refresh-rate switches).
+pub fn refresh_grid_checked(
+    expected: Option<Duration>,
+    window: Option<Grid>,
+) -> (Option<Grid>, bool) {
+    let Some(raw) = os::refresh_grid().or(window) else {
+        return (None, false);
+    };
+    match of_monitor(raw, expected) {
+        Some(g) => (Some(g), false),
+        None => (None, true),
+    }
 }
 
 /// `g`, if its period matches `expected` within 1%.

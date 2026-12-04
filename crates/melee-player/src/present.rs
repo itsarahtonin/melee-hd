@@ -4,7 +4,7 @@
 //! deep, presenting each frame as soon as it's drawn, in the mode [`Present`] picks: mailbox
 //! by default, where the display has it, else FIFO.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -153,6 +153,9 @@ pub fn software() -> Option<String> {
 /// The present's filters, Supersampling, Sharpening and the Screen filter (off: the plain
 /// blit).
 static FILTERS: Mutex<melee_gpu::post::Filters> = Mutex::new(melee_gpu::post::Filters::OFF);
+/// Monotonic generation bumped on every [`set_filters`] call so [`Blit`] only clones `FILTERS`
+/// when it actually changes.
+static FILTERS_VER: AtomicU64 = AtomicU64::new(0);
 /// The Screen filter's preset as the window's present last found it, and the filters it was
 /// asked for in ([`preset_state`]).
 static PRESET: Mutex<Option<(melee_gpu::post::Filters, melee_gpu::preset::State)>> =
@@ -332,7 +335,9 @@ pub fn set_aspect(aspect: f32) {
 /// the next frame.
 pub fn set_filters(anisotropy: melee_gpu::Anisotropy, filters: melee_gpu::post::Filters) {
     ANISOTROPY.store(anisotropy.samples(), Ordering::Relaxed);
-    *FILTERS.lock().unwrap_or_else(|e| e.into_inner()) = filters;
+    let mut guard = FILTERS.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = filters;
+    FILTERS_VER.fetch_add(1, Ordering::Release);
 }
 
 /// The preset `screen` draws through as the present last found it: loading, ready, or why it
@@ -708,19 +713,20 @@ impl PresetNotice {
         state: &melee_gpu::preset::State,
         now: Instant,
     ) {
-        match (screen.preset(), state) {
-            (Some(source), melee_gpu::preset::State::Failed(why)) => {
-                let path = &source.path();
-                if self
-                    .seen
-                    .as_ref()
-                    .is_none_or(|(p, w)| p != path || w != why)
-                {
-                    self.shown = Some((crate::front::preset_notice(path, why), now));
-                    self.seen = Some((path.clone(), why.clone()));
-                }
+        if let melee_gpu::preset::State::Failed(why) = state
+            && let Some(source) = screen.preset()
+        {
+            let path = source.path();
+            if self
+                .seen
+                .as_ref()
+                .is_none_or(|(p, w)| p != &path || w != why)
+            {
+                self.shown = Some((crate::front::preset_notice(&path, why), now));
+                self.seen = Some((path, why.clone()));
             }
-            _ => self.seen = None,
+        } else {
+            self.seen = None;
         }
     }
 
@@ -897,6 +903,9 @@ pub struct Blit {
     bind_cache: Mutex<BlitBindCache>,
     /// The present's filters' passes, made the first time one is on ([`set_filters`]).
     post: Mutex<Option<melee_gpu::post::Post>>,
+    /// Cached copy of [`FILTERS`] keyed by [`FILTERS_VER`] so steady-state frames don't clone
+    /// `Screen::Preset(PathBuf)` on every present.
+    filters_cache: Mutex<(u64, melee_gpu::post::Filters)>,
     /// The notice of a preset that failed, which the window draws over the picture.
     notice: Mutex<PresetNotice>,
 }
@@ -972,8 +981,22 @@ impl Blit {
             format,
             bind_cache: Mutex::new(BlitBindCache::default()),
             post: Mutex::new(None),
+            filters_cache: Mutex::new((u64::MAX, melee_gpu::post::Filters::OFF)),
             notice: Mutex::new(PresetNotice::default()),
         }
+    }
+
+    /// Runs `f` with the current [`FILTERS`], refreshing the per-`Blit` cache only when
+    /// [`FILTERS_VER`] advances.
+    fn with_filters<R>(&self, f: impl FnOnce(&melee_gpu::post::Filters) -> R) -> R {
+        let mut cache = self.filters_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = FILTERS_VER.load(Ordering::Acquire);
+        if cache.0 != ver {
+            let guard = FILTERS.lock().unwrap_or_else(|e| e.into_inner());
+            cache.1.clone_from(&guard);
+            cache.0 = FILTERS_VER.load(Ordering::Acquire);
+        }
+        f(&cache.1)
     }
 
     /// The notice of a preset that failed, at `now`, while it's shown.
@@ -997,8 +1020,7 @@ impl Blit {
         w: u32,
         h: u32,
     ) -> Option<wgpu::SubmissionIndex> {
-        let filters = FILTERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        self.draw_filtered(gpu, frame, view, w, h, filters)
+        self.with_filters(|filters| self.draw_filtered(gpu, frame, view, w, h, filters))
     }
 
     /// Encodes [`Blit::draw`] into `encoder` without submitting it so the caller can fold
@@ -1012,8 +1034,9 @@ impl Blit {
         w: u32,
         h: u32,
     ) {
-        let filters = FILTERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        self.encode_filtered(gpu, encoder, frame, view, (w, h), filters);
+        self.with_filters(|filters| {
+            self.encode_filtered(gpu, encoder, frame, view, (w, h), filters)
+        });
     }
 
     /// [`Blit::draw`] through `filters`.
@@ -1024,7 +1047,7 @@ impl Blit {
         view: &wgpu::TextureView,
         w: u32,
         h: u32,
-        filters: melee_gpu::post::Filters,
+        filters: &melee_gpu::post::Filters,
     ) -> Option<wgpu::SubmissionIndex> {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         self.encode_filtered(gpu, &mut encoder, frame, view, (w, h), filters);
@@ -1043,7 +1066,7 @@ impl Blit {
         frame: Option<&wgpu::Texture>,
         view: &wgpu::TextureView,
         (w, h): (u32, u32),
-        filters: melee_gpu::post::Filters,
+        filters: &melee_gpu::post::Filters,
     ) {
         let device = &gpu.device;
         if let Some(frame) = frame
@@ -1065,7 +1088,7 @@ impl Blit {
                 frame,
                 view,
                 picture(w, h),
-                &filters,
+                filters,
                 gpu.timer.as_ref(),
             );
             let state = post.preset_state();
@@ -1075,7 +1098,13 @@ impl Blit {
                 &state,
                 Instant::now(),
             );
-            *PRESET.lock().unwrap_or_else(|e| e.into_inner()) = Some((filters, state));
+            let mut preset = PRESET.lock().unwrap_or_else(|e| e.into_inner());
+            if preset
+                .as_ref()
+                .is_none_or(|(f, s)| f != filters || s != &state)
+            {
+                *preset = Some((filters.clone(), state));
+            }
             return;
         }
         if let Some(post) = self.post.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -1147,7 +1176,7 @@ pub fn picture(w: u32, h: u32) -> [f32; 4] {
 /// The window and its swap chain.
 pub struct Shown {
     pub window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
     blit: Blit,
     /// Draws the notice of a preset that failed, while it's shown.
@@ -1255,7 +1284,7 @@ impl Shown {
         let feedback = crate::feedback::Feedback::new(&gpu.adapter, &surface, &window);
         Shown {
             window,
-            surface,
+            surface: Some(surface),
             config,
             blit,
             notice: None,
@@ -1307,8 +1336,10 @@ impl Shown {
 
     fn poll_displayed(&mut self) {
         const MAX_DISPLAYED: usize = 64;
-        self.feedback
-            .poll_into(&self.surface, self.fixed_period, &mut self.displayed);
+        if let Some(surface) = &self.surface {
+            self.feedback
+                .poll_into(surface, self.fixed_period, &mut self.displayed);
+        }
         if self.displayed.len() > MAX_DISPLAYED {
             let excess = self.displayed.len() - MAX_DISPLAYED;
             self.displayed.drain(..excess);
@@ -1320,24 +1351,100 @@ impl Shown {
         if gpu.lost.lost() {
             return;
         }
+        let Some(surface) = &self.surface else {
+            return;
+        };
         let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
-        self.surface.configure(&gpu.device, &self.config);
+        surface.configure(&gpu.device, &self.config);
     }
 
-    /// Acquires the swap chain's next image under the GPU watchdog. Reconfigures only when the
-    /// surface is outdated or lost; `Timeout`, `Occluded`, and `Validation` skip the frame
-    /// without calling `surface.configure` (which invokes an unbounded `vkDeviceWaitIdle` on
-    /// Vulkan and would wedge immediately after a driver fault or on a hidden Wayland window).
-    fn acquire(&self, gpu: &Gpu) -> Option<wgpu::SurfaceTexture> {
+    /// Recreates the window's swap-chain surface after `CurrentSurfaceTexture::Lost`, dropping
+    /// the old surface first so Vulkan/DXGI never report the window in use, preserving the
+    /// surface format when still supported (or rebuilding `Blit` if it changed), and rebinding
+    /// presentation feedback.
+    fn recreate_surface(&mut self, gpu: &Gpu) {
+        if gpu.lost.lost() {
+            return;
+        }
+        self.feedback.end();
+        self.surface = None;
+        let Ok(surface) = gpu.instance.create_surface(self.window.clone()) else {
+            return;
+        };
+        let caps = surface.get_capabilities(&gpu.adapter);
+        if caps.formats.is_empty() {
+            return;
+        }
+        let format = if caps.formats.contains(&self.config.format) {
+            self.config.format
+        } else {
+            caps.formats
+                .iter()
+                .copied()
+                .find(|f| !f.is_srgb())
+                .unwrap_or(caps.formats[0])
+        };
+        let present_mode = PRESENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mode(&caps.present_modes);
+        let copyable =
+            SCANNED.load(Ordering::Relaxed) && caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
+        let size = self.window.inner_size();
+        self.config.format = format;
+        self.config.width = size.width.max(1);
+        self.config.height = size.height.max(1);
+        self.config.present_mode = present_mode;
+        self.config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | if copyable {
+                wgpu::TextureUsages::COPY_SRC
+            } else {
+                wgpu::TextureUsages::empty()
+            };
+        self.config.alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+        self.modes = caps.present_modes;
+        self.copyable = copyable;
+        {
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
+            surface.configure(&gpu.device, &self.config);
+        }
+        if self.blit.format != format {
+            self.blit = Blit::new(gpu, format);
+            self.notice = None;
+        }
+        self.feedback = crate::feedback::Feedback::new(&gpu.adapter, &surface, &self.window);
+        self.displayed.clear();
+        self.surface = Some(surface);
+        self.window.request_redraw();
+    }
+
+    /// Acquires the swap chain's next image under the GPU watchdog. Reconfigures when the
+    /// surface is outdated and recreates the surface when it is lost; `Timeout`, `Occluded`, and
+    /// `Validation` skip the frame without calling `surface.configure` (which invokes an
+    /// unbounded `vkDeviceWaitIdle` on Vulkan and would wedge immediately after a driver fault or
+    /// on a hidden Wayland window).
+    fn acquire(&mut self, gpu: &Gpu) -> Option<wgpu::SurfaceTexture> {
+        let Some(surface) = &self.surface else {
+            self.recreate_surface(gpu);
+            return None;
+        };
         let tex = {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceAcquire);
-            self.surface.get_current_texture()
+            surface.get_current_texture()
         };
         match tex {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 self.configure(gpu);
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                self.recreate_surface(gpu);
                 None
             }
             wgpu::CurrentSurfaceTexture::Timeout
@@ -1355,7 +1462,9 @@ impl Shown {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::Present);
             gpu.queue.present(out);
         }
-        self.feedback.presented(&self.surface, self.presents);
+        if let Some(surface) = &self.surface {
+            self.feedback.presented(surface, self.presents);
+        }
         self.presents
     }
 
@@ -1620,7 +1729,8 @@ impl GpuDone {
         }
     }
 
-    /// Notes when the GPU finishes `submission`: the frame's number, for [`GpuDone::finished`].
+    /// Notes when the GPU finishes `submission`: the frame's number, for
+    /// [`GpuDone::finished_into`].
     pub fn watch(&mut self, submission: wgpu::SubmissionIndex) -> u64 {
         self.next += 1;
         if let Some(s) = &self.send {
@@ -1634,14 +1744,15 @@ impl GpuDone {
         self.next
     }
 
-    /// The frames finished since the last call, with when.
-    pub fn finished(&self) -> Vec<(u64, Instant)> {
+    /// Drains the frames finished since the last call into `out`, reusing its allocation.
+    pub fn finished_into(&self, out: &mut Vec<(u64, Instant)>) {
+        out.clear();
         let Some((device, frames)) = &self.asked else {
-            return self.done.try_iter().collect();
+            out.extend(self.done.try_iter());
+            return;
         };
         // The GPU finishes submissions in order: the first not done ends the search.
         let mut frames = frames.lock().unwrap_or_else(|e| e.into_inner());
-        let mut done = Vec::new();
         while let Some((id, index)) = frames.front() {
             let finished = melee_gpu::lost::poll(
                 device,
@@ -1654,10 +1765,9 @@ impl GpuDone {
             if !finished {
                 break;
             }
-            done.push((*id, Instant::now()));
+            out.push((*id, Instant::now()));
             frames.pop_front();
         }
-        done
     }
 }
 
@@ -1918,11 +2028,11 @@ mod tests {
             screen,
             ..melee_gpu::post::Filters::OFF
         };
-        blit.draw_filtered(gpu, Some(frame), view, w, h, filters.clone());
+        blit.draw_filtered(gpu, Some(frame), view, w, h, &filters);
         (blit.post.lock().unwrap().as_mut())
             .expect("the filters' passes")
             .wait_for_preset(&gpu.device, &gpu.queue, &filters);
-        blit.draw_filtered(gpu, Some(frame), view, w, h, filters.clone());
+        blit.draw_filtered(gpu, Some(frame), view, w, h, &filters);
         let _ = melee_gpu::lost::wait(&gpu.device);
         preset_state(&filters.screen).expect("the present's preset")
     }
@@ -1948,7 +2058,7 @@ mod tests {
             screen: screen.clone(),
             ..melee_gpu::post::Filters::OFF
         };
-        blit.draw_filtered(&gpu, Some(&frame), &view, w * 2, h * 2, filters);
+        blit.draw_filtered(&gpu, Some(&frame), &view, w * 2, h * 2, &filters);
         if preset_state(&screen) == Some(State::Loading) {
             assert!(preset_loading_since().is_some(), "loading, since when");
         }
@@ -2044,7 +2154,7 @@ mod tests {
                 &view,
                 w,
                 h,
-                melee_gpu::post::Filters {
+                &melee_gpu::post::Filters {
                     screen: melee_gpu::post::Screen::Preset(broken.clone()),
                     ..melee_gpu::post::Filters::OFF
                 },
@@ -2378,20 +2488,20 @@ mod tests {
 
         // First draw of frames 0 and 1: 2 misses, 0 hits, each returning a SubmissionIndex.
         assert!(
-            blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, off.clone())
+            blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, &off)
                 .is_some()
         );
         assert!(
-            blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, off.clone())
+            blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, &off)
                 .is_some()
         );
         // Second draw of frames 0 and 1: both hit the cache.
         assert!(
-            blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, off.clone())
+            blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, &off)
                 .is_some()
         );
         assert!(
-            blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, off.clone())
+            blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, &off)
                 .is_some()
         );
         {
@@ -2400,7 +2510,7 @@ mod tests {
         }
         // Fill past BLIT_CACHE_CAP (3): frames[0] is LRU and gets evicted by frames[3].
         for f in &frames[2..4] {
-            blit.draw_filtered(&gpu, Some(f), &target_view, 64, 48, off.clone());
+            blit.draw_filtered(&gpu, Some(f), &target_view, 64, 48, &off);
         }
         {
             let c = blit.bind_cache.lock().unwrap();
@@ -2408,15 +2518,15 @@ mod tests {
             assert_eq!((c.misses, c.hits), (4, 2));
         }
         // Drawing frames[1] still hits, while evicted frames[0] misses.
-        blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, off.clone());
-        blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, off.clone());
+        blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, &off);
+        blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, &off);
         {
             let c = blit.bind_cache.lock().unwrap();
             assert_eq!((c.misses, c.hits, c.entries.len()), (5, 3, BLIT_CACHE_CAP));
         }
         // A resized frame evicts all old-resolution entries immediately.
         let resized = make_tex(64, 48);
-        blit.draw_filtered(&gpu, Some(&resized), &target_view, 64, 48, off);
+        blit.draw_filtered(&gpu, Some(&resized), &target_view, 64, 48, &off);
         {
             let c = blit.bind_cache.lock().unwrap();
             assert_eq!((c.misses, c.hits, c.entries.len()), (6, 3, 1));
@@ -2426,7 +2536,7 @@ mod tests {
             sharpening: Some(50),
             ..melee_gpu::post::Filters::OFF
         };
-        blit.draw_filtered(&gpu, Some(&resized), &target_view, 64, 48, filtered);
+        blit.draw_filtered(&gpu, Some(&resized), &target_view, 64, 48, &filtered);
         {
             let c = blit.bind_cache.lock().unwrap();
             assert!(
