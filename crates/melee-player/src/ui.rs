@@ -333,7 +333,6 @@ impl PadKeys {
         // A number's box or a text box keeps the arrows to itself: there left and right step the
         // number (egui's up and down arrows).
         let editing = ctx.text_edit_focused();
-        let mut action = None;
         let mut tabbed = false;
         for &n in navs {
             let (key, modifiers) = match n {
@@ -360,7 +359,10 @@ impl PadKeys {
                 }
                 Nav::Back | Nav::Close => {
                     if !halted {
-                        action = Some(Action::Resume);
+                        // Discard any keys queued earlier in this same poll (e.g. A+Start) so
+                        // they cannot activate a control the next time the panel opens.
+                        self.clear();
+                        return Some(Action::Resume);
                     }
                     continue;
                 }
@@ -386,12 +388,19 @@ impl PadKeys {
                 });
             }
         }
-        action
+        None
     }
 
     /// Whether the next frame has moves to take.
     fn any(&self) -> bool {
         !self.pending.is_empty() || self.close_popup
+    }
+
+    /// Discards queued pad navigation keys and popup close state (e.g. when closing the panel).
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.close_popup = false;
+        self.opener = None;
     }
 
     /// After a frame with a controller's B, or A on a drop-down's entry: the drop-down closes and
@@ -504,6 +513,11 @@ impl Window {
         painter.clear = false;
     }
 
+    /// Discards any queued controller navigation keys when closing the panel.
+    pub fn clear_pad_keys(&mut self) {
+        self.keys.clear();
+    }
+
     /// Runs one egui frame for `panel` and returns `(action, output)` without presenting yet,
     /// so live unpaused gameplay can composite the panel over the live game frame in a single
     /// swapchain present.
@@ -603,6 +617,28 @@ pub fn shot(
     path: &Path,
 ) -> std::io::Result<()> {
     let (w, h) = size;
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("screenshot size {w}x{h} exceeds GPU 2D texture limit ({max_dim}x{max_dim})"),
+        ));
+    }
+    let row = w
+        .checked_mul(4)
+        .and_then(|b| b.checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "screenshot row size overflow",
+            )
+        })?;
+    let buf_size = u64::from(row).checked_mul(u64::from(h)).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "screenshot buffer size overflow",
+        )
+    })?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("panel shot"),
@@ -656,10 +692,9 @@ pub fn shot(
     }
     let (_, out) = painter.run(panel, input());
     paint(&mut painter, out);
-    let row = (4 * w).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("panel shot"),
-        size: u64::from(row * h),
+        size: buf_size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });

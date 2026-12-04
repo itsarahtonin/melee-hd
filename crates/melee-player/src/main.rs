@@ -1361,7 +1361,6 @@ impl App {
             prepare_match(r, &self.frames, s);
         }
         self.give_snapshot(&f.draws);
-        let session = self.session.as_mut().expect("a match");
         self.jit.ran(&plan);
         // A long tick (a scene's load) holds the next tick back by its length on Melee's
         // timeline, as a console plays on through the load, and by the dry spell its own
@@ -1370,6 +1369,13 @@ impl App {
         let later = wall.map_or(Duration::ZERO, |l| self.jit.took(l, dry));
         self.stats.ticks += 1;
         self.ticks += 1;
+        if self.viewer.is_none()
+            && self.session.as_ref().is_some_and(|s| s.replay.is_some())
+            && let Some(s) = self.session.as_ref()
+        {
+            self.viewer = self.viewer_of(s);
+        }
+        let session = self.session.as_mut().expect("a match");
         if let Some(v) = &mut self.viewer {
             v.ticked(session, self.ticks, Some(&f.draws));
         }
@@ -2742,6 +2748,9 @@ impl App {
         f.panel.open = false;
         f.panel.message = None;
         f.panel.controllers.stop();
+        if let Some(w) = &mut f.window {
+            w.clear_pad_keys();
+        }
         let s = f.panel.settings.clone();
         s.keep();
         self.pending_panel_actions.clear();
@@ -3994,7 +4003,7 @@ impl App {
         }
         let now = Instant::now();
         while let (Some(&(at, c)), Some(from)) = (self.script.front(), self.script_from)
-            && now >= from + at
+            && from.checked_add(at).is_some_and(|due| now >= due)
         {
             self.script.pop_front();
             eprintln!("replay viewer: {c:?} (--viewer-script)");

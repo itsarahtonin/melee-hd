@@ -985,7 +985,11 @@ impl Viewer {
         };
         BarText {
             status,
-            time: format!("{} / {}", time_text(&p), clock(p.last + 1 - p.first)),
+            time: format!(
+                "{} / {}",
+                time_text(&p),
+                clock(i64::from(p.last) + 1 - i64::from(p.first))
+            ),
             progress: tick as f32 / p.end.max(1) as f32,
             meter,
         }
@@ -1033,13 +1037,19 @@ fn restore(s: &mut Session, from: &Run) {
 
 /// "M:SS (frame N)": the time since the replay's first frame, and Slippi's frame number.
 pub fn time_text(p: &Position) -> String {
-    let frame = p.frame.clamp(p.first, p.last + 1);
-    crate::text::Text::ViewerTime.with(&[("time", &clock(frame - p.first)), ("frame", &frame)])
+    let first = i64::from(p.first);
+    let end = i64::from(p.last) + 1;
+    let frame = if first <= end {
+        i64::from(p.frame).clamp(first, end)
+    } else {
+        i64::from(p.frame)
+    };
+    crate::text::Text::ViewerTime.with(&[("time", &clock(frame - first)), ("frame", &frame)])
 }
 
 /// `frames` as "M:SS".
-fn clock(frames: i32) -> String {
-    let s = i64::from(frames.max(0)) / TICKS_A_SECOND;
+fn clock(frames: i64) -> String {
+    let s = frames.max(0) / TICKS_A_SECOND;
     format!("{}:{:02}", s / 60, s % 60)
 }
 
@@ -1085,7 +1095,12 @@ pub fn parse_script(script: &str) -> Result<Vec<(Duration, Control)>, String> {
         let bad = || format!("--viewer-script: {item:?} isn't SECONDS:CONTROL");
         let (at, what) = item.split_once(':').ok_or_else(bad)?;
         let at: f64 = at.parse().map_err(|_| bad())?;
+        if !at.is_finite() || at < 0.0 {
+            return Err(bad());
+        }
+        let dur = Duration::try_from_secs_f64(at).map_err(|_| bad())?;
         let ticks = |n: &str| n.parse::<u64>().map_err(|_| bad());
+        let signed_ticks = |n: &str| i64::try_from(ticks(n)?).map_err(|_| bad());
         let c = match what {
             "pause" => Control::Pause,
             "play" => Control::Play,
@@ -1098,12 +1113,14 @@ pub fn parse_script(script: &str) -> Result<Vec<(Duration, Control)>, String> {
             "double" => Control::Speed(Speed::Double),
             "fast" => Control::Speed(Speed::Fast),
             "leave" => Control::Leave,
-            w if w.starts_with("seek+") => Control::SeekBy(ticks(&w[5..])? as i64),
-            w if w.starts_with("seek-") => Control::SeekBy(-(ticks(&w[5..])? as i64)),
+            w if w.starts_with("seek+") => Control::SeekBy(signed_ticks(&w[5..])?),
+            w if w.starts_with("seek-") => {
+                Control::SeekBy(signed_ticks(&w[5..])?.checked_neg().ok_or_else(bad)?)
+            }
             w if w.starts_with("seek=") => Control::SeekTo(ticks(&w[5..])?),
             _ => return Err(bad()),
         };
-        out.push((Duration::from_secs_f64(at.max(0.0)), c));
+        out.push((dur, c));
     }
     out.sort_by_key(|(at, _)| *at);
     Ok(out)
@@ -1611,5 +1628,32 @@ mod tests {
                 "tick-0 seek on Pokémon Stadium must use modeled screen plan"
             );
         });
+    }
+
+    #[test]
+    fn extreme_frame_numbers_and_malformed_scripts_do_not_panic() {
+        let p = Position {
+            tick: 0,
+            end: 1,
+            frame: i32::MAX,
+            first: -123,
+            last: i32::MAX,
+        };
+        let t = time_text(&p);
+        assert!(t.contains(&i32::MAX.to_string()), "{t}");
+        let span = clock(i64::from(p.last) + 1 - i64::from(p.first));
+        assert!(!span.is_empty());
+
+        for bad in [
+            "inf:pause",
+            "nan:pause",
+            "-1:pause",
+            "1e30:pause",
+            "0:seek+9223372036854775808",
+            "0:seek-9223372036854775808",
+        ] {
+            assert!(parse_script(bad).is_err(), "{bad} should fail cleanly");
+        }
+        assert!(parse_script("1.5:pause,2:seek+60,3:seek-60").is_ok());
     }
 }

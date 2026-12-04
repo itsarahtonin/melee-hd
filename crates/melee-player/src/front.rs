@@ -119,24 +119,33 @@ impl ScreenFilter {
     }
 }
 
-/// The most presets a folder's list holds, and the deepest it looks (slang-shaders' own
-/// folders are four deep).
+/// The most presets a folder's list holds, the most entries visited during a single scan (so
+/// pointing at `C:\` or a home directory cannot stall the UI thread), and the deepest it looks
+/// (slang-shaders' own folders are four deep).
 const MAX_PRESETS: usize = 10_000;
+const MAX_PRESET_VISITS: usize = 50_000;
 const MAX_PRESET_DEPTH: usize = 8;
 
 /// The RetroArch presets (`.slangp`) in `folder` and the folders in it, by their paths from it
 /// with `/` between folders, sorted.
 pub fn presets_in(folder: &std::path::Path) -> Vec<String> {
-    fn walk(dir: &std::path::Path, at: &str, depth: usize, found: &mut Vec<String>) {
+    fn walk(
+        dir: &std::path::Path,
+        at: &str,
+        depth: usize,
+        visited: &mut usize,
+        found: &mut Vec<String>,
+    ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
-            if found.len() >= MAX_PRESETS {
+            if found.len() >= MAX_PRESETS || *visited >= MAX_PRESET_VISITS {
                 return;
             }
+            *visited += 1;
             let name = e.file_name().to_string_lossy().into_owned();
             let path = if at.is_empty() {
                 name.clone()
@@ -146,7 +155,7 @@ pub fn presets_in(folder: &std::path::Path) -> Vec<String> {
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
                 if depth < MAX_PRESET_DEPTH && !name.starts_with('.') {
-                    walk(&e.path(), &path, depth + 1, found);
+                    walk(&e.path(), &path, depth + 1, visited, found);
                 }
             } else if std::path::Path::new(&name)
                 .extension()
@@ -157,7 +166,8 @@ pub fn presets_in(folder: &std::path::Path) -> Vec<String> {
         }
     }
     let mut found = Vec::new();
-    walk(folder, "", 0, &mut found);
+    let mut visited = 0;
+    walk(folder, "", 0, &mut visited, &mut found);
     found.sort();
     found
 }

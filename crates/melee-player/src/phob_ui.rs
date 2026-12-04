@@ -160,6 +160,10 @@ struct DiagViewState {
     freeze: bool,
     last_capture: Option<SnapbackCapture>,
     frozen_live: Vec<Sample>,
+    /// Reusable sample buffer + last observed ring sequence number so redraws with no new report
+    /// skip copying the 1,000-sample ring completely.
+    sample_buf: Vec<Sample>,
+    sample_seq: u64,
 }
 
 /// A port's choice: Software PhobGCC on or Pass-through, and its assigned profile.
@@ -199,6 +203,9 @@ pub struct PhobPanel {
     folder: PathBuf,
     ports: [Port; 4],
     profiles: BTreeMap<String, Profile>,
+    /// Actual disk filename for each profile (normally `file_name(name)`, but preserves hand-named
+    /// stems like `My.Profile.txt` so edits and deletions never split or resurrect files).
+    disk_files: BTreeMap<String, String>,
     /// The processor's revision each port's profile was last saved at.
     saved: [u64; 4],
     renaming: Option<RenameState>,
@@ -255,16 +262,16 @@ fn is_reserved_stem(stem: &str) -> bool {
 /// Sequence counter for unique temporary paths during two-step case-only profile renames.
 static RENAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Reads live diagnostic samples and their monotonic sequence number for `port` (processed + raw
-/// when Software PhobGCC is on, raw pass-through samples when off).
-fn read_diag_samples(adapter: &Adapter, port: usize) -> (Vec<Sample>, u64) {
-    adapter.diag_samples_with_seq(port)
+/// Refreshes `dst` with live diagnostic samples for `port` only when the ring sequence advances.
+fn refresh_diag_samples(adapter: &Adapter, port: usize, seq: &mut u64, dst: &mut Vec<Sample>) {
+    adapter.diag_samples_into(port, seq, dst);
 }
 
 impl PhobPanel {
     /// The profiles and ports kept in `folder`.
     pub fn load(folder: PathBuf) -> PhobPanel {
         let mut profiles = BTreeMap::new();
+        let mut disk_files = BTreeMap::new();
         if let Ok(dir) = std::fs::read_dir(&folder) {
             for e in dir.flatten() {
                 let path = e.path();
@@ -279,6 +286,9 @@ impl PhobPanel {
                     continue;
                 }
                 if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                        disk_files.insert(name.to_owned(), fname.to_owned());
+                    }
                     profiles.insert(name.to_owned(), Profile::from_text(&text));
                 }
             }
@@ -314,6 +324,7 @@ impl PhobPanel {
             folder,
             ports,
             profiles,
+            disk_files,
             saved: [0; 4],
             renaming: None,
             deleting: None,
@@ -345,7 +356,14 @@ impl PhobPanel {
         p.on.then(|| self.profiles.get(&p.profile)).flatten()
     }
 
-    fn save_ports(&self) {
+    fn disk_file_for(&self, name: &str) -> String {
+        self.disk_files
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| file_name(name))
+    }
+
+    fn save_ports(&self) -> bool {
         let mut text = String::from("# melee-hd: PhobGCC on the adapter's ports\n");
         for (i, p) in self.ports.iter().enumerate() {
             if !p.profile.is_empty() {
@@ -353,12 +371,12 @@ impl PhobPanel {
                 text += &format!("adapter-port-{} = {state} {}\n", i + 1, p.profile);
             }
         }
-        let _ = self.write("ports.txt", &text);
+        self.write("ports.txt", &text)
     }
 
     fn save_profile(&self, name: &str) -> bool {
         if let Some(p) = self.profiles.get(name) {
-            self.write(&file_name(name), &p.to_text())
+            self.write(&self.disk_file_for(name), &p.to_text())
         } else {
             false
         }
@@ -490,10 +508,10 @@ impl PhobPanel {
         true
     }
 
-    /// Renames `old` to the canonicalized form of `raw_new`. Every filename change uses a
-    /// crash-safe two-step rename so macOS APFS and Windows NTFS update the directory entry's
-    /// casing (including non-ASCII Unicode case-only renames) without deleting the target and
-    /// case-sensitive Linux never leaks a duplicate old file.
+    /// Renames `old` to the canonicalized form of `raw_new`. For distinct filenames, writes the
+    /// new profile and commits `ports.txt` before deleting the old file so a crash or `ports.txt`
+    /// write failure never loses the active calibration; case-only renames use a two-step swap and
+    /// roll back if `ports.txt` fails to persist.
     pub(crate) fn rename_profile(&mut self, old: &str, raw_new: &str) -> Result<String, Text> {
         let new = self.validate_profile_name(raw_new, Some(old))?;
         if new == old {
@@ -502,17 +520,20 @@ impl PhobPanel {
         let Some(profile) = self.profiles.get(old).cloned() else {
             return Err(Text::PhobNameEmpty);
         };
-        let old_file = file_name(old);
+        let old_file = self.disk_file_for(old);
         let new_file = file_name(&new);
-        if old_file != new_file {
-            if !self.write_rename(&old_file, &new_file, &profile.to_text()) {
+        let profile_text = profile.to_text();
+        let case_only = old_file != new_file && old_file.to_lowercase() == new_file.to_lowercase();
+        if case_only {
+            if !self.write_rename(&old_file, &new_file, &profile_text) {
                 return Err(Text::PhobSaveFailed);
             }
-        } else if !self.write(&new_file, &profile.to_text()) {
+        } else if !self.write(&new_file, &profile_text) {
             return Err(Text::PhobSaveFailed);
         }
-        self.profiles.remove(old);
-        self.profiles.insert(new.clone(), profile);
+
+        let prev_ports = self.ports.clone();
+        let prev_offline = self.offline_profile.clone();
         for p in &mut self.ports {
             if p.profile == old {
                 p.profile = new.clone();
@@ -521,7 +542,23 @@ impl PhobPanel {
         if self.offline_profile == old {
             self.offline_profile = new.clone();
         }
-        self.save_ports();
+        if !self.save_ports() {
+            self.ports = prev_ports;
+            self.offline_profile = prev_offline;
+            if case_only {
+                let _ = self.write_rename(&new_file, &old_file, &profile_text);
+            } else if old_file != new_file {
+                let _ = std::fs::remove_file(self.folder.join(&new_file));
+            }
+            return Err(Text::PhobSaveFailed);
+        }
+        if !case_only && old_file != new_file {
+            let _ = std::fs::remove_file(self.folder.join(&old_file));
+        }
+        self.profiles.remove(old);
+        self.profiles.insert(new.clone(), profile);
+        self.disk_files.remove(old);
+        self.disk_files.insert(new.clone(), new_file);
         Ok(new)
     }
 
@@ -533,8 +570,10 @@ impl PhobPanel {
         let Some(fallback) = self.profiles.keys().find(|k| k.as_str() != name).cloned() else {
             return false;
         };
+        let old_file = self.disk_file_for(name);
         self.profiles.remove(name);
-        let _ = std::fs::remove_file(self.folder.join(file_name(name)));
+        self.disk_files.remove(name);
+        let _ = std::fs::remove_file(self.folder.join(old_file));
         for (i, p) in self.ports.iter_mut().enumerate() {
             if p.profile == name {
                 p.profile = fallback.clone();
@@ -798,11 +837,19 @@ impl PhobPanel {
             self.diag[port].last_capture = None;
         }
 
-        // Read diagnostic samples and monotonic sequence number under one lock.
-        let (samples, sample_seq) = match adapter {
-            Some(a) => read_diag_samples(a, port),
-            None => (Vec::new(), 0),
-        };
+        // Refresh diagnostic samples into the port's reusable buffer only when new reports arrive.
+        let diag = &mut self.diag[port];
+        match adapter {
+            Some(a) => refresh_diag_samples(a, port, &mut diag.sample_seq, &mut diag.sample_buf),
+            None => {
+                diag.sample_buf.clear();
+                diag.sample_seq = 0;
+            }
+        }
+        let sample_seq = diag.sample_seq;
+        // Take the reusable buffer out temporarily while passing `&mut self.diag[port]`, then put
+        // it back so its heap allocation is retained across every draw with zero copies when idle.
+        let samples = std::mem::take(&mut self.diag[port].sample_buf);
 
         // Keep the diagnostic stick synced to whichever stick is actively calibrating.
         if let Some(cal) = calibrating {
@@ -857,6 +904,7 @@ impl PhobPanel {
                 on,
             );
         }
+        self.diag[port].sample_buf = samples;
 
         if adapter.is_some() {
             ui.ctx().request_repaint();
@@ -2686,5 +2734,32 @@ mod tests {
         assert!(prompt(&cal).contains("right, toward up-right"));
         cal.step = 32;
         assert_eq!(prompt(&cal), "Adjust the up-right notch");
+    }
+
+    #[test]
+    fn hand_named_profile_edits_and_deletes_original_file_without_splitting() {
+        let dir =
+            std::env::temp_dir().join(format!("melee_phob_hand_named_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hand = dir.join("My.Profile.txt");
+        let other = dir.join("Backup.txt");
+        std::fs::write(&hand, Profile::default().to_text()).unwrap();
+        std::fs::write(&other, Profile::default().to_text()).unwrap();
+
+        let mut panel = PhobPanel::load(dir.clone());
+        assert!(panel.profiles.contains_key("My.Profile"));
+        assert!(panel.save_profile("My.Profile"));
+        assert!(hand.is_file());
+        assert!(
+            !dir.join("My_Profile.txt").exists(),
+            "saving a hand-named profile must not create a duplicate canonicalized file"
+        );
+        assert!(panel.delete_profile("My.Profile", None));
+        assert!(!hand.exists(), "deleting must remove the original file");
+
+        let reloaded = PhobPanel::load(dir.clone());
+        assert!(!reloaded.profiles.contains_key("My.Profile"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

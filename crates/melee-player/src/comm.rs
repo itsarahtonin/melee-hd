@@ -691,6 +691,9 @@ pub struct Player {
     pub latest: i32,
     /// Incremental tail parser for live uncompressed `.slp` growth (avoiding O(N^2) re-reads).
     live_parser: Option<LiveParser>,
+    /// Set once a live replay file is replaced by a different match (different header or seed), so
+    /// subsequent polls never splice the replacement match into the active simulation state.
+    live_replaced: bool,
     /// Active non-blocking live-wait state for windowed playback.
     live_wait: Option<LiveWait>,
     /// One-shot frame index certified ready (or timed out) by [`Player::poll_wait`], consumed by
@@ -714,6 +717,7 @@ impl Player {
             hard_ffw: false,
             latest: GAME_FIRST_FRAME,
             live_parser: None,
+            live_replaced: false,
             live_wait: None,
             ready_for: None,
         }
@@ -728,6 +732,7 @@ impl Player {
         }
         let (replay, parser) = self.comm.load_game_live()?;
         self.live_parser = parser;
+        self.live_replaced = false;
         self.live_wait = None;
         self.ready_for = None;
         let watch = self.comm.current.clone();
@@ -799,7 +804,9 @@ impl Player {
     /// Incrementally reads newly appended bytes of the active live replay into `replay`, falling
     /// back to a full re-parse only if the file shrank, was replaced, or isn't uncompressed `.slp`.
     fn refresh_live(&mut self, replay: &mut Arc<Replay>, path: &Path) -> bool {
-        let mut was_reset = false;
+        if self.live_replaced {
+            return false;
+        }
         if let Some(parser) = &mut self.live_parser
             && let Ok(mut file) = std::fs::File::open(path)
         {
@@ -811,7 +818,6 @@ impl Player {
                 Err(melee_slippi::replay::LiveError::Io(_)) => return false,
                 Err(melee_slippi::replay::LiveError::Reset) => {
                     self.live_parser = None;
-                    was_reset = true;
                 }
                 Err(melee_slippi::replay::LiveError::Replay(_)) => {
                     self.live_parser = None;
@@ -819,9 +825,12 @@ impl Player {
             }
         }
         if let Ok((r, parser)) = read_replay_live(path) {
-            // If the file at the same path was replaced by a different match (different header or
-            // seed), do not splice it under the active simulation state; let the match end cleanly.
-            if was_reset && (r.header != replay.header || r.random_seed != replay.random_seed) {
+            // On every full re-parse, verify match identity: if the file at the same path was
+            // replaced by a different match (different header or seed), latch `live_replaced` so
+            // subsequent polls never splice it under the active simulation state.
+            if r.header != replay.header || r.random_seed != replay.random_seed {
+                self.live_replaced = true;
+                self.live_parser = None;
                 return false;
             }
             *replay = Arc::new(r);

@@ -72,6 +72,9 @@ struct Port {
     /// The direction held and when it moves again (none: not until it's let go, as for a
     /// direction held when the panel opened).
     held: Option<(Nav, Option<Instant>)>,
+    /// Stick was tilted when analog navigation re-enabled; ignore all stick directions until both
+    /// axes return below [`STICK`] so rolling a held stick does not emit a spurious move.
+    need_neutral: bool,
 }
 
 /// The controllers' moves in the panel.
@@ -152,16 +155,16 @@ impl PadNav {
             let before = out.len();
             let pressed = p.button & !port.buttons;
             port.buttons = p.button;
-            // If analog stick navigation just turned back on while a stick is still tilted
-            // (and no D-pad direction is pressed), require returning to neutral before moving.
-            if reenabled_stick
-                && port.held.is_none()
-                && direction(&p, false).is_none()
-                && let Some(d) = direction(&p, true)
-            {
-                port.held = Some((d, None));
+            // If analog stick navigation just turned back on while a stick is still tilted,
+            // suppress stick navigation on this port until both axes return below threshold.
+            let stick_tilted = i32::from(p.stick_x).abs().max(i32::from(p.stick_y).abs()) >= STICK;
+            if reenabled_stick && stick_tilted {
+                port.need_neutral = true;
             }
-            let dir = direction(&p, !ignore_stick);
+            if !stick_tilted {
+                port.need_neutral = false;
+            }
+            let dir = direction(&p, !ignore_stick && !port.need_neutral);
             match (dir, port.held) {
                 (None, _) => port.held = None,
                 (Some(d), Some((h, next))) if d == h => {
@@ -303,9 +306,11 @@ mod tests {
             [Nav::Close]
         );
 
-        // Leaving `ignore_stick` while still holding the stick does not fire a spurious move.
+        // Leaving `ignore_stick` while still holding the stick does not fire a spurious move,
+        // even when rolling the stick to another direction before returning to neutral.
         assert_eq!(n.poll(false, true, || pads(0, 0, (0, 127)), ms(550)), []);
         assert_eq!(n.poll(false, false, || pads(0, 0, (0, 127)), ms(560)), []);
+        assert_eq!(n.poll(false, false, || pads(0, 0, (127, 0)), ms(600)), []);
         assert_eq!(n.poll(false, false, || pads(0, 0, (0, 127)), ms(1200)), []);
 
         // Returning to neutral and tilting again restores stick navigation.

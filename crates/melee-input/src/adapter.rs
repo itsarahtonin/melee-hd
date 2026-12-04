@@ -508,18 +508,43 @@ impl Adapter {
     /// the raw GameCube report while it is off, or `(Vec::new(), 0)` if `port >= 4` or
     /// disconnected.
     pub fn diag_samples_with_seq(&self, port: usize) -> (Vec<melee_phob::diag::Sample>, u64) {
+        let mut out = Vec::new();
+        let mut seq = 0;
+        self.diag_samples_into(port, &mut seq, &mut out);
+        (out, seq)
+    }
+
+    /// Refreshes `dst` with the recent diagnostic samples for adapter `port` only when the ring's
+    /// monotonic sequence number differs from `*last_seq` (or clears `dst` when disconnected).
+    /// Reuses `dst`'s capacity and skips copying completely on redraws with no new reports.
+    pub fn diag_samples_into(
+        &self,
+        port: usize,
+        last_seq: &mut u64,
+        dst: &mut Vec<melee_phob::diag::Sample>,
+    ) {
         if port >= 4 {
-            return (Vec::new(), 0);
+            dst.clear();
+            *last_seq = 0;
+            return;
         }
         let s = self.inner.lock();
         if !s.ports[port].connected {
-            return (Vec::new(), 0);
+            dst.clear();
+            *last_seq = 0;
+            return;
         }
         let diag = match &s.phob[port] {
             Some(phob) => phob.processor.diag(),
             None => &s.diag[port].diag,
         };
-        (diag.samples().copied().collect(), diag.seq())
+        let seq = diag.seq();
+        if seq == *last_seq && !dst.is_empty() {
+            return;
+        }
+        dst.clear();
+        dst.extend(diag.samples().copied());
+        *last_seq = seq;
     }
 
     /// Whether a controller is plugged into an adapter port, by the latest report.

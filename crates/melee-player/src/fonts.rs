@@ -278,16 +278,17 @@ pub fn loading() -> bool {
     IN_FLIGHT.load(Ordering::Acquire) > 0
 }
 
-/// Gives `ctx` the fonts wanted when they changed since `seen` (0 for a new context): egui's
-/// own first, then the scripts', the language shown's script before the others.
+/// Gives `ctx` the fonts wanted when they or the active script changed since `seen` (0 for a new
+/// context): egui's own first, then the scripts', the language shown's script before the others.
 pub fn sync(ctx: &egui::Context, seen: &mut u32) {
-    let now = CHANGES.load(Ordering::Acquire);
+    let first = crate::text::script();
+    let script_tag = first.map_or(0u32, |s| s.index() as u32 + 1);
+    let now = (CHANGES.load(Ordering::Acquire) << 2) | script_tag;
     if *seen == now {
         return;
     }
     *seen = now;
     let mut defs = egui::FontDefinitions::default();
-    let first = crate::text::script();
     let order = first
         .into_iter()
         .chain(Script::ALL.into_iter().filter(|s| Some(*s) != first));

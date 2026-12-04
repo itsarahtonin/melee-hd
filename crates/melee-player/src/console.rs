@@ -6,11 +6,16 @@
 //! show in a message box. On macOS the same holds for a start from the Finder or the Dock, which
 //! give a program the null device for its output: that output goes to the log instead.
 
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// No console and no redirected output: a double-click on the release build on Windows, or a
 /// start from the Finder on macOS.
 static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// The active log file opened by this process, if output was redirected to a log.
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// Points the output at the parent's console, or at the log, as the start calls for.
 pub fn attach() {
@@ -20,12 +25,83 @@ pub fn attach() {
     mac::attach();
 }
 
-/// The log's file, its folder made: `logs/melee-hd.log` in the settings folder.
+/// Number of per-process log files retained in `logs/`.
+#[cfg(any(test, target_os = "macos", all(windows, not(debug_assertions))))]
+const KEEP_LOGS: usize = 5;
+
+/// Recent logs modified within this window may belong to another running instance and are skipped
+/// during pruning.
+#[cfg(any(test, target_os = "macos", all(windows, not(debug_assertions))))]
+const LOG_ACTIVE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Prunes older `melee-hd-<pid>.log` files past [`KEEP_LOGS`], skipping `keep` and recently
+/// modified files belonging to sibling instances.
+#[cfg(any(test, target_os = "macos", all(windows, not(debug_assertions))))]
+fn prune_old_logs(folder: &Path, keep: Option<&Path>, now: std::time::SystemTime) {
+    let mut logs: Vec<(std::time::SystemTime, String, PathBuf)> = std::fs::read_dir(folder)
+        .map(|r| {
+            r.flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    if keep.is_some_and(|k| k == path) {
+                        return None;
+                    }
+                    let name = e.file_name().into_string().ok()?;
+                    let pid = name
+                        .strip_prefix("melee-hd-")
+                        .and_then(|s| s.strip_suffix(".log"))?;
+                    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let modified = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((modified, name, path))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    logs.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let max_others = if keep.is_some() {
+        KEEP_LOGS.saturating_sub(1)
+    } else {
+        KEEP_LOGS
+    };
+    let mut remaining = logs.len();
+    for (modified, _, p) in logs {
+        if remaining <= max_others {
+            break;
+        }
+        if now
+            .duration_since(modified)
+            .map_or(true, |age| age < LOG_ACTIVE_GRACE)
+        {
+            continue;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            remaining -= 1;
+        }
+    }
+}
+
+/// The log's file, its folder made: a per-process `logs/melee-hd-<pid>.log` in the settings folder
+/// so a second running copy never truncates the first copy's log.
 #[cfg(any(target_os = "macos", all(windows, not(debug_assertions))))]
 fn log_file() -> std::io::Result<std::fs::File> {
     let folder = crate::settings::folder().join("logs");
     std::fs::create_dir_all(&folder)?;
-    std::fs::File::create(folder.join("melee-hd.log"))
+    let pid = std::process::id();
+    let path = folder.join(format!("melee-hd-{pid}.log"));
+    let file = std::fs::File::create(&path)?;
+    let _ = LOG_PATH.set(path.clone());
+    prune_old_logs(&folder, Some(&path), std::time::SystemTime::now());
+    Ok(file)
+}
+
+/// The active log file opened by this process, if any.
+pub fn log_path() -> Option<&'static Path> {
+    LOG_PATH.get().map(PathBuf::as_path)
 }
 
 /// Whether this run's output goes to `melee-hd.log` (no console and nothing redirected).
@@ -153,5 +229,42 @@ mod mac {
             // SAFETY: points the descriptor at the log's file, which stays open through it.
             unsafe { libc::dup2(log.as_raw_fd(), fd) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_old_logs_keeps_recent_and_newest_per_pid_logs() {
+        let dir = std::env::temp_dir().join(format!("melee_hd_logs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut logs = Vec::new();
+        for pid in 100..107u32 {
+            let p = dir.join(format!("melee-hd-{pid}.log"));
+            std::fs::write(&p, b"log").unwrap();
+            logs.push(p);
+        }
+        let unrelated = dir.join("notes.log");
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        let now = std::time::SystemTime::now();
+        // Within grace window, nothing is pruned.
+        prune_old_logs(&dir, None, now);
+        assert!(logs.iter().all(|p| p.is_file()));
+
+        // Past grace window, oldest two per-PID logs are pruned, KEEP_LOGS remain, unrelated stays.
+        prune_old_logs(
+            &dir,
+            None,
+            now + LOG_ACTIVE_GRACE + std::time::Duration::from_secs(5),
+        );
+        assert!(!logs[0].exists() && !logs[1].exists());
+        assert!(logs[2..].iter().all(|p| p.is_file()));
+        assert!(unrelated.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

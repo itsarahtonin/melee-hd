@@ -81,18 +81,125 @@ pub fn gather(r: &Report) -> Result<(PathBuf, u64), String> {
     Ok((path, size))
 }
 
-/// Writes the report to `path`, from the settings folder `folder`.
+/// Per-file and total archive caps so bug report bundling cannot exhaust memory or overflow ZIP32
+/// 32-bit sizes/offsets or 16-bit entry counts.
+const MAX_FILE_BYTES: u64 = 64 << 20;
+const MAX_TOTAL_BYTES: u64 = 128 << 20;
+const MAX_ENTRIES: usize = 1024;
+
+/// Opens `path` without following symlinks/reparse points and reads up to `max_bytes`, refusing
+/// non-regular files, links, and oversized files before allocating.
+fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let sm = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if is_link(&sm) || !sm.is_file() {
+        return Err("symlink or non-regular file".to_owned());
+    }
+    if sm.len() > max_bytes {
+        return Err(format!("exceeds {} MiB limit", max_bytes >> 20));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path).map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("exceeds {} MiB limit", max_bytes >> 20));
+    }
+    use std::io::Read as _;
+    let mut out = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() as u64 > max_bytes {
+        return Err(format!("exceeds {} MiB limit", max_bytes >> 20));
+    }
+    Ok(out)
+}
+
+/// Finds the newest `melee-hd*.log` file in `logs_dir`, falling back to legacy `melee-hd.log`.
+fn find_fallback_log(folder: &Path) -> Option<PathBuf> {
+    let logs_dir = folder.join("logs");
+    let newest_in_logs = std::fs::read_dir(&logs_dir).ok().and_then(|rd| {
+        rd.flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                if !name.starts_with("melee-hd") || !name.ends_with(".log") {
+                    return None;
+                }
+                let path = e.path();
+                let sm = std::fs::symlink_metadata(&path).ok()?;
+                if is_link(&sm) || !sm.is_file() {
+                    return None;
+                }
+                let mtime = sm.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                Some((mtime, path))
+            })
+            .max_by_key(|(m, _)| *m)
+            .map(|(_, p)| p)
+    });
+    newest_in_logs.or_else(|| {
+        let legacy = folder.join("melee-hd.log");
+        legacy.exists().then_some(legacy)
+    })
+}
+
+/// Writes the report to `path`, from the settings folder `folder`, streaming directly into a
+/// sibling temporary file so the full archive is never held in memory.
 fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
-    let mut zip = Zip::new(r.now);
+    let part = path.with_extension(format!("zip.{}.part", std::process::id()));
+    struct PartGuard {
+        path: PathBuf,
+        active: bool,
+    }
+    impl Drop for PartGuard {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+    let file = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut guard = PartGuard {
+        path: part,
+        active: true,
+    };
+    let mut zip = Zip::new(r.now, std::io::BufWriter::new(file));
     let mut notes = Vec::new();
+    let mut skipped = Vec::new();
+    let add_capped = |zip: &mut Zip<std::io::BufWriter<std::fs::File>>,
+                      skipped: &mut Vec<String>,
+                      entry_name: &str,
+                      data: &[u8]| {
+        if zip.entries as usize >= MAX_ENTRIES.saturating_sub(1)
+            || zip.written.saturating_add(data.len() as u64) > MAX_TOTAL_BYTES
+        {
+            skipped.push(format!("{entry_name} (archive limit)"));
+            return Ok(());
+        }
+        zip.add(entry_name, data)
+    };
+
     // The sessions: the one named, and the newest others (skipping symlinks/reparse points).
     let sessions = sessions(&crate::session_rec::dir(), r.session);
     for p in &sessions {
         for f in [p.clone(), p.with_extension("card")] {
-            if std::fs::symlink_metadata(&f).is_ok_and(|m| !is_link(&m) && m.is_file())
-                && let Ok(bytes) = std::fs::read(&f)
-            {
-                zip.add(&format!("sessions/{}", file_name(&f)), &bytes);
+            if !f.exists() {
+                continue;
+            }
+            let entry_name = format!("sessions/{}", file_name(&f));
+            match read_regular_capped(&f, MAX_FILE_BYTES) {
+                Ok(bytes) => {
+                    add_capped(&mut zip, &mut skipped, &entry_name, &bytes)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                Err(why) => skipped.push(format!("{entry_name} ({why})")),
             }
         }
     }
@@ -114,41 +221,59 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
     if !others.is_empty() {
         notes.push(format!("earlier sessions: {}", others.join(", ")));
     }
-    // The log: this run's when there's no console, else an earlier run's (in `logs`, or
-    // before 2026-11-14 in the settings folder itself).
-    let log = [
-        folder.join("logs").join("melee-hd.log"),
-        folder.join("melee-hd.log"),
-    ]
-    .into_iter()
-    .find(|p| p.exists());
-    match log
-        .map(std::fs::read)
-        .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()))
-    {
-        Ok(bytes) => {
-            zip.add(
-                "melee-hd.log",
-                redact(&String::from_utf8_lossy(&bytes)).as_bytes(),
-            );
-            notes.push(if crate::console::logged() {
-                "log: melee-hd.log, this run's".to_owned()
-            } else {
-                "log: melee-hd.log, from an earlier run (this run printed to a console)".to_owned()
-            });
-        }
-        Err(_) => notes.push("log: none (this run printed to a console)".to_owned()),
+    // The log: this run's active log when there's no console, else an earlier run's (in `logs`,
+    // or before 2026-11-14 in the settings folder itself).
+    let log = crate::console::log_path()
+        .map(Path::to_path_buf)
+        .or_else(|| find_fallback_log(folder));
+    match log {
+        Some(log_path) => match read_regular_capped(&log_path, MAX_FILE_BYTES) {
+            Ok(bytes) => {
+                let redacted = redact(&String::from_utf8_lossy(&bytes));
+                add_capped(&mut zip, &mut skipped, "melee-hd.log", redacted.as_bytes())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                notes.push(if crate::console::logged() {
+                    "log: melee-hd.log, this run's".to_owned()
+                } else {
+                    "log: melee-hd.log, from an earlier run (this run printed to a console)"
+                        .to_owned()
+                });
+            }
+            Err(why) => {
+                skipped.push(format!("melee-hd.log ({why})"));
+                notes.push(format!("log: skipped ({why})"));
+            }
+        },
+        None => notes.push("log: none (this run printed to a console)".to_owned()),
     }
-    if let Ok(text) = std::fs::read_to_string(folder.join(crate::front::FILE)) {
-        zip.add(crate::front::FILE, redact(&text).as_bytes());
+    let settings_path = folder.join(crate::front::FILE);
+    if settings_path.exists() {
+        match read_regular_capped(&settings_path, MAX_FILE_BYTES) {
+            Ok(bytes) => {
+                let redacted = redact(&String::from_utf8_lossy(&bytes));
+                add_capped(
+                    &mut zip,
+                    &mut skipped,
+                    crate::front::FILE,
+                    redacted.as_bytes(),
+                )
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            Err(why) => skipped.push(format!("{} ({why})", crate::front::FILE)),
+        }
     }
     // The captures this run took.
     let captures = captures(&crate::capture::base(), r.started);
     for dir in &captures {
         let top = file_name(dir);
         for (rel, f) in files_under(dir) {
-            if let Ok(bytes) = std::fs::read(&f) {
-                zip.add(&format!("captures/{top}/{rel}"), &bytes);
+            let entry_name = format!("captures/{top}/{rel}");
+            match read_regular_capped(&f, MAX_FILE_BYTES) {
+                Ok(bytes) => {
+                    add_capped(&mut zip, &mut skipped, &entry_name, &bytes)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                Err(why) => skipped.push(format!("{entry_name} ({why})")),
             }
         }
     }
@@ -163,14 +288,21 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
                 .join(", ")
         ),
     });
-    zip.add("report.txt", redact(&summary(r, &notes)).as_bytes());
-    let bytes = zip.finish();
-    let part = path.with_extension("zip.part");
-    if let Err(e) = std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, path)) {
-        let _ = std::fs::remove_file(&part);
-        return Err(format!("{}: {e}", path.display()));
+    if !skipped.is_empty() {
+        notes.push(format!("skipped: {}", skipped.join(", ")));
     }
-    Ok(bytes.len() as u64)
+    zip.add("report.txt", redact(&summary(r, &notes)).as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let (mut writer, total) = zip
+        .finish()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    writer
+        .flush()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    drop(writer);
+    std::fs::rename(&guard.path, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    guard.active = false;
+    Ok(total)
 }
 
 /// `report.txt`: the build, the system, the stop, what the zip holds and how to play the
@@ -433,10 +565,11 @@ pub fn size_text(bytes: u64) -> String {
     }
 }
 
-/// A zip archive made in memory: each file deflated (stored when that saves nothing, as an
-/// image's PNG), names in UTF-8.
-struct Zip {
-    out: Vec<u8>,
+/// A streaming zip archive writer: each file deflated (stored when that saves nothing, as an
+/// image's PNG), names in UTF-8, with checked ZIP32 bounds.
+struct Zip<W: std::io::Write> {
+    out: W,
+    written: u64,
     central: Vec<u8>,
     entries: u16,
     /// The files' time and date, as MS-DOS keeps them.
@@ -444,11 +577,12 @@ struct Zip {
     date: u16,
 }
 
-impl Zip {
-    fn new(now: [u32; 6]) -> Zip {
+impl<W: std::io::Write> Zip<W> {
+    fn new(now: [u32; 6], out: W) -> Zip<W> {
         let [y, mo, d, h, mi, s] = now;
         Zip {
-            out: Vec::new(),
+            out,
+            written: 0,
             central: Vec::new(),
             entries: 0,
             time: ((h << 11) | (mi << 5) | (s / 2)) as u16,
@@ -456,7 +590,23 @@ impl Zip {
         }
     }
 
-    fn add(&mut self, name: &str, data: &[u8]) {
+    fn write_out(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.out.write_all(bytes)?;
+        self.written = self
+            .written
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| std::io::Error::other("zip size overflow"))?;
+        Ok(())
+    }
+
+    fn add(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if self.entries == u16::MAX {
+            return Err(std::io::Error::other("zip entry count overflow"));
+        }
+        let name_len = u16::try_from(name.len())
+            .map_err(|_| std::io::Error::other("zip entry name too long"))?;
+        let raw_len = u32::try_from(data.len())
+            .map_err(|_| std::io::Error::other("zip entry exceeds 4 GiB"))?;
         let crc = crc32fast::hash(data);
         let precompressed = data.starts_with(b"\x89PNG\r\n\x1a\n")
             || data.starts_with(b"\xff\xd8\xff")
@@ -477,23 +627,29 @@ impl Zip {
             Some(d) if d.len() < data.len() => (8u16, d.as_slice()),
             _ => (0, data),
         };
-        let offset = self.out.len() as u32;
+        let body_len = u32::try_from(body.len())
+            .map_err(|_| std::io::Error::other("zip packed entry exceeds 4 GiB"))?;
+        let offset = u32::try_from(self.written)
+            .map_err(|_| std::io::Error::other("zip archive offset exceeds 4 GiB"))?;
+        let (time, date) = (self.time, self.date);
+        let mut header = Vec::with_capacity(30 + name.len());
         let fields = |v: &mut Vec<u8>| {
             v.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
             v.extend_from_slice(&0x0800u16.to_le_bytes()); // the name is UTF-8
             v.extend_from_slice(&method.to_le_bytes());
-            v.extend_from_slice(&self.time.to_le_bytes());
-            v.extend_from_slice(&self.date.to_le_bytes());
+            v.extend_from_slice(&time.to_le_bytes());
+            v.extend_from_slice(&date.to_le_bytes());
             v.extend_from_slice(&crc.to_le_bytes());
-            v.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            v.extend_from_slice(&body_len.to_le_bytes());
+            v.extend_from_slice(&raw_len.to_le_bytes());
+            v.extend_from_slice(&name_len.to_le_bytes());
             v.extend_from_slice(&0u16.to_le_bytes()); // extra field
         };
-        self.out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        fields(&mut self.out);
-        self.out.extend_from_slice(name.as_bytes());
-        self.out.extend_from_slice(body);
+        header.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        fields(&mut header);
+        header.extend_from_slice(name.as_bytes());
+        self.write_out(&header)?;
+        self.write_out(body)?;
         self.central
             .extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         self.central.extend_from_slice(&20u16.to_le_bytes()); // made by: 2.0
@@ -503,19 +659,26 @@ impl Zip {
         self.central.extend_from_slice(&offset.to_le_bytes());
         self.central.extend_from_slice(name.as_bytes());
         self.entries += 1;
+        Ok(())
     }
 
-    fn finish(mut self) -> Vec<u8> {
-        let (at, len) = (self.out.len() as u32, self.central.len() as u32);
-        self.out.extend_from_slice(&self.central);
-        self.out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        self.out.extend_from_slice(&[0; 4]); // this disk, the directory's disk
-        self.out.extend_from_slice(&self.entries.to_le_bytes());
-        self.out.extend_from_slice(&self.entries.to_le_bytes());
-        self.out.extend_from_slice(&len.to_le_bytes());
-        self.out.extend_from_slice(&at.to_le_bytes());
-        self.out.extend_from_slice(&0u16.to_le_bytes()); // comment
-        self.out
+    fn finish(mut self) -> std::io::Result<(W, u64)> {
+        let at = u32::try_from(self.written)
+            .map_err(|_| std::io::Error::other("zip central directory offset exceeds 4 GiB"))?;
+        let len = u32::try_from(self.central.len())
+            .map_err(|_| std::io::Error::other("zip central directory size exceeds 4 GiB"))?;
+        let central = std::mem::take(&mut self.central);
+        self.write_out(&central)?;
+        let mut eocd = Vec::with_capacity(22);
+        eocd.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        eocd.extend_from_slice(&[0; 4]); // this disk, the directory's disk
+        eocd.extend_from_slice(&self.entries.to_le_bytes());
+        eocd.extend_from_slice(&self.entries.to_le_bytes());
+        eocd.extend_from_slice(&len.to_le_bytes());
+        eocd.extend_from_slice(&at.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes()); // comment
+        self.write_out(&eocd)?;
+        Ok((self.out, self.written))
     }
 }
 
@@ -573,15 +736,16 @@ mod tests {
 
     #[test]
     fn a_zip_reads_back() {
-        let mut z = Zip::new([2026, 11, 14, 15, 2, 31]);
+        let mut z = Zip::new([2026, 11, 14, 15, 2, 31], Vec::new());
         let text = "a line that repeats\n".repeat(200);
         let noise: Vec<u8> = (0..4000u32)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
             .collect();
-        z.add("report.txt", text.as_bytes());
-        z.add("captures/1/shown.png", &noise);
-        z.add("sessions/Session_é.inputs", &[]);
-        let bytes = z.finish();
+        z.add("report.txt", text.as_bytes()).unwrap();
+        z.add("captures/1/shown.png", &noise).unwrap();
+        z.add("sessions/Session_é.inputs", &[]).unwrap();
+        let (bytes, total) = z.finish().unwrap();
+        assert_eq!(bytes.len() as u64, total);
         let files = unzip(&bytes);
         assert_eq!(
             files,

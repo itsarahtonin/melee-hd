@@ -298,7 +298,18 @@ struct Version<'a> {
 
 fn parse_version(s: &str) -> Option<Version<'_>> {
     let s = s.strip_prefix('v').unwrap_or(s);
-    let s = s.split_once('+').map_or(s, |(v, _)| v);
+    let (s, build) = match s.split_once('+') {
+        Some((v, b)) => (v, Some(b)),
+        None => (s, None),
+    };
+    if let Some(b) = build
+        && (b.is_empty()
+            || b.split('.').any(|id| {
+                id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            }))
+    {
+        return None;
+    }
     let (core, pre) = match s.split_once('-') {
         Some((core, pre)) if !pre.is_empty() => (core, pre.split('.').collect()),
         Some(_) => return None,
@@ -308,12 +319,21 @@ fn parse_version(s: &str) -> Option<Version<'_>> {
     let mut numbers = [0; 3];
     for n in &mut numbers {
         let p = parts.next()?;
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        if p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || (p.len() > 1 && p.starts_with('0'))
+        {
             return None;
         }
         *n = p.parse().ok()?;
     }
-    if parts.next().is_some() || pre.iter().any(|p: &&str| p.is_empty()) {
+    if parts.next().is_some()
+        || pre.iter().any(|p: &&str| {
+            p.is_empty()
+                || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || (p.bytes().all(|b| b.is_ascii_digit()) && p.len() > 1 && p.starts_with('0'))
+        })
+    {
         return None;
     }
     Some(Version { numbers, pre })
@@ -642,5 +662,19 @@ mod tests {
         ] {
             assert!(!valid_tag(t), "{t}");
         }
+        // Invalid SemVer core leading zeroes or empty/invalid build metadata must never advertise
+        // as newer versions.
+        for invalid in [
+            "v1.02.0",
+            "v01.2.0",
+            "v1.2.00",
+            "v1.2.0+",
+            "v1.2.0+bad_meta",
+            "v1.2.0-01",
+        ] {
+            assert!(parse_version(invalid).is_none(), "{invalid}");
+            assert!(!is_newer(invalid, "0.2.0"), "{invalid}");
+        }
+        assert!(is_newer("v1.2.0+build.1", "0.2.0"));
     }
 }

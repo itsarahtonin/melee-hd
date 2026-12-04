@@ -78,8 +78,20 @@ pub fn import() -> bool {
         return false;
     };
     let file = name(&path);
-    let found = std::fs::read(&path)
+    // Largest GameCube memory card is 2043 blocks (16 MiB); refuse oversized files before reading
+    // so selecting a disc image under "All files" cannot freeze or exhaust memory on the UI thread.
+    const MAX_SAVE_IMPORT_BYTES: u64 = 16 << 20;
+    let found = std::fs::metadata(&path)
         .map_err(|e| e.to_string())
+        .and_then(|m| {
+            if !m.is_file() {
+                Err("it's not a regular file".to_owned())
+            } else if m.len() > MAX_SAVE_IMPORT_BYTES {
+                Err("it's too large to be a GameCube save or memory card (over 16 MiB)".to_owned())
+            } else {
+                std::fs::read(&path).map_err(|e| e.to_string())
+            }
+        })
         .and_then(|b| saves::import(&b));
     let import = match found {
         Ok(i) => i,

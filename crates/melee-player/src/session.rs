@@ -353,6 +353,18 @@ impl Drop for Session {
     }
 }
 
+/// Returns true if two paths refer to the same file (via canonicalization when resolvable, or
+/// exact path equality otherwise), preventing `--record-session` from truncating `--inputs`.
+fn same_file_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 impl Session {
     pub(crate) fn game(&self) -> &melee_sim::game::state::Game {
         self.run.game()
@@ -594,7 +606,16 @@ impl Session {
         };
         let auto_dir;
         let rec_target = match (&a.record_session, a.session_record) {
-            (Some(p), _) => Some(SessionRecTarget::Explicit(std::path::Path::new(p))),
+            (Some(p), _) => {
+                if let Some(inp) = &a.inputs
+                    && same_file_path(std::path::Path::new(inp), std::path::Path::new(p))
+                {
+                    return Err(format!(
+                        "--record-session {p:?} points to the same file as --inputs {inp:?}; refusing to overwrite the input recording"
+                    ));
+                }
+                Some(SessionRecTarget::Explicit(std::path::Path::new(p)))
+            }
             // A benchmark or a played-back session isn't recorded unless asked.
             (None, true) if a.bench.is_none() && feed.is_none() => {
                 auto_dir = session_rec::dir();

@@ -786,6 +786,14 @@ pub(crate) fn bench(args: &Args, ticks: u32) -> ExitCode {
         }
     };
     let gpu = present::Gpu::new();
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    if args.size.0 > max_dim || args.size.1 > max_dim {
+        eprintln!(
+            "--size {}x{} exceeds GPU 2D texture limit ({max_dim}x{max_dim})",
+            args.size.0, args.size.1
+        );
+        return ExitCode::FAILURE;
+    }
     let _watchdog = present::start_watchdog(&gpu, present::saver().clone());
     let mut target = present::Offscreen::new(&gpu, args.size.0, args.size.1);
     let mut size = args.size;
@@ -800,7 +808,7 @@ pub(crate) fn bench(args: &Args, ticks: u32) -> ExitCode {
     let mut frames = make_match_frames(&session.dol, args.aspect, args);
     present::set_aspect(args.aspect.shown);
     let rest = [melee_sim::input::pad::PadStatus::default(); 4];
-    let (mut sim, mut draw, mut n) = (Duration::ZERO, Duration::ZERO, 0u32);
+    let (mut sim, mut draw, mut n, mut ran_ticks) = (Duration::ZERO, Duration::ZERO, 0u32, 0u32);
     let mut worst = Duration::ZERO;
     let mut parts = [Duration::ZERO; 3];
     // Each drawn frame's ticks and drawing (all the ticks of its round), and with its
@@ -916,6 +924,7 @@ pub(crate) fn bench(args: &Args, ticks: u32) -> ExitCode {
             n += 1;
         }
         sim += t1 - t0;
+        ran_ticks += 1;
         session.recycle(f);
         if session.ended {
             break;
@@ -927,7 +936,7 @@ pub(crate) fn bench(args: &Args, ticks: u32) -> ExitCode {
         size.1,
         args.aspect.efb_width(scale),
         480 * scale,
-        sim.as_secs_f64() * 1000.0 / f64::from(ticks.max(1)),
+        sim.as_secs_f64() * 1000.0 / f64::from(ran_ticks.max(1)),
         draw.as_secs_f64() * 1000.0 / f64::from(n.max(1)),
         worst.as_secs_f64() * 1000.0
     );
@@ -998,6 +1007,14 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
         }
     };
     let gpu = present::Gpu::new();
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    if args.size.0 > max_dim || args.size.1 > max_dim {
+        eprintln!(
+            "--size {}x{} exceeds GPU 2D texture limit ({max_dim}x{max_dim})",
+            args.size.0, args.size.1
+        );
+        return ExitCode::FAILURE;
+    }
     let _watchdog = present::start_watchdog(&gpu, present::saver().clone());
     let mut target = present::Offscreen::new(&gpu, args.size.0, args.size.1);
     let scale = scale_for(
@@ -1058,6 +1075,7 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
     // previous tick's last frame.
     let mut tick_waits: Vec<Duration> = Vec::with_capacity(ticks as usize);
     let (mut beside_sim, mut copying) = (Duration::ZERO, Duration::ZERO);
+    let mut ran_ticks = 0u32;
     let pads_of = |tick: u32| args.holds.as_ref().map_or(rest, |h| h.at(u64::from(tick)));
     for tick in 0..ticks {
         let pads = pads_of(tick);
@@ -1098,6 +1116,7 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
         };
         let t1 = Instant::now();
         sim += here + beside.0;
+        ran_ticks += 1;
         if let Some(res) = made {
             match res {
                 Ok(cost) => {
@@ -1304,7 +1323,7 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
         args.size.1,
         args.aspect.efb_width(scale),
         480 * scale,
-        ms(sim, ticks as usize),
+        ms(sim, ran_ticks as usize),
         if extrapolate {
             "predicting the next"
         } else {
