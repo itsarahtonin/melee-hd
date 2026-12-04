@@ -486,15 +486,14 @@ impl Window {
         painter.clear = false;
     }
 
-    /// Draws the panel in the window over `under` (the last frame shown, else black); what
-    /// was pressed.
-    pub fn redraw(
+    /// Runs one egui frame for `panel` and returns `(action, output)` without presenting yet,
+    /// so live unpaused gameplay can composite the panel over the live game frame in a single
+    /// swapchain present.
+    pub fn prepare(
         &mut self,
-        gpu: &Gpu,
-        shown: &mut Shown,
+        shown: &Shown,
         panel: &mut Panel,
-        under: Option<&melee_gpu::Frame>,
-    ) -> Option<Action> {
+    ) -> (Option<Action>, egui::FullOutput) {
         let mut input = self.state.take_egui_input(&shown.window);
         let padded = self.keys.any();
         input.events.append(&mut self.keys.pending);
@@ -516,6 +515,32 @@ impl Window {
         } else {
             Instant::now().checked_add(delay)
         };
+        (action, out)
+    }
+
+    /// Paints a prepared egui output (`Window::prepare`) over an existing swapchain `view`.
+    pub fn paint_over(
+        &mut self,
+        gpu: &Gpu,
+        out: egui::FullOutput,
+        view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+    ) -> wgpu::SubmissionIndex {
+        self.painter.clear = false;
+        self.painter.paint(gpu, out, view, w, h)
+    }
+
+    /// Draws the panel in the window over `under` (the last frame shown, else black); what
+    /// was pressed.
+    pub fn redraw(
+        &mut self,
+        gpu: &Gpu,
+        shown: &mut Shown,
+        panel: &mut Panel,
+        under: Option<&melee_gpu::Frame>,
+    ) -> Option<Action> {
+        let (action, out) = self.prepare(shown, panel);
         let painter = &mut self.painter;
         match under {
             Some(frame) => {

@@ -213,6 +213,9 @@ texts! {
     /// The Display section's cursor hiding toggle (on by default).
     HideCursor = "Hide cursor";
     HideCursorHelp = "Hides the mouse pointer over the window during play. In the replay viewer, it reappears when you move the mouse and hides after two seconds idle.";
+    /// Pauses Melee while the settings overlay is open (off by default).
+    PauseOnSettings = "Pause game in Settings";
+    PauseOnSettingsHelp = "Pauses Melee while the settings panel is open. When off, the game keeps running behind the panel with neutral inputs so you can watch live latency and pacing changes.";
     HighRefresh = "High refresh";
     HighRefreshHelp = "Draws frames between the game's 60 a second at your display's own rate by predicting the next one. Adds no latency.";
 
@@ -230,6 +233,10 @@ texts! {
     SimDelay = "Simulation delay";
     SimDelayHelp = "Adds a sub-frame offset (0.00 to 0.95 frames) between controller poll and simulation for fine CRT latency matching without disrupting frame pacing.";
     CrtGuideHeading = "CRT latency guide";
+    CrtPacingHeading = "Frame pacing";
+    CrtPacingLive = "Live";
+    CrtPacingPaused = "Last 60 frames (paused)";
+    CrtPacingWaiting = "Waiting for frames\u{2026}";
     CrtDetectedLine = "Detected: {display} \u{00b7} {poll} \u{00b7} {pipeline} pipeline";
     CrtBarReference = "GameCube + CRT";
     CrtBarYours = "Your setup";
@@ -243,7 +250,11 @@ texts! {
     CrtFaster = "Your setup: {ms} ms ({frames}f) \u{2014} {delta} ms faster than CRT";
     CrtSlower = "Your setup: {ms} ms ({frames}f) \u{2014} {delta} ms slower than CRT";
     CrtPanelLag = "Est. monitor lag";
-    CrtPanelLagHelp = "Your display's internal processing and pixel response time (not reported by the OS; typically 1\u{2013}3 ms on gaming OLED/IPS, 6\u{2013}15 ms on office displays/TVs).";
+    CrtAutoTag = "(Auto)";
+    CrtCustomTag = "(Custom)";
+    CrtAutoButton = "Auto";
+    CrtAutoHelp = "Resets the monitor lag estimate to the automatic value derived from your detected display refresh rate.";
+    CrtPanelLagHelp = "Your display's internal processing and pixel response time (not reported by the OS; Auto estimates from refresh rate, or adjust manually).";
     CrtMatchButton = "Match CRT";
     CrtMatchHelp = "Sets Added delay and Simulation delay to match a GameCube + NTSC CRT (~25.0 ms poll-to-mid-screen).";
     CrtLowestButton = "Lowest latency";

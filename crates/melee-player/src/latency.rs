@@ -319,6 +319,58 @@ impl Log {
     }
 }
 
+/// Number of recent frames retained in the rolling frame-pacing bar graph.
+pub const PACING_HISTORY_LEN: usize = 60;
+
+/// F3 performance and latency overlay mode (cycles Off -> Compact -> Full -> Off).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlayMode {
+    #[default]
+    Off,
+    Compact,
+    Full,
+}
+
+impl OverlayMode {
+    pub fn next(self) -> Self {
+        match self {
+            OverlayMode::Off => OverlayMode::Compact,
+            OverlayMode::Compact => OverlayMode::Full,
+            OverlayMode::Full => OverlayMode::Off,
+        }
+    }
+
+    pub fn is_open(self) -> bool {
+        !matches!(self, OverlayMode::Off)
+    }
+}
+
+/// One presented frame's pacing interval for the scrolling frame-time bar graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameSample {
+    /// Elapsed time since the previous presented frame, in milliseconds.
+    pub dt_ms: f32,
+    /// True if this frame missed its target refresh or suffered a major pacing spike.
+    pub missed: bool,
+}
+
+/// Snapshot of recent frame-to-frame pacing intervals and summary jitter stats.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PacingSnapshot {
+    /// Chronological frame intervals (oldest first, newest last; up to [`PACING_HISTORY_LEN`]).
+    pub samples: Vec<FrameSample>,
+    /// Target interval between presented frames in milliseconds (e.g. 16.67 at 60 Hz, 4.17 at 240 Hz).
+    pub target_ms: f32,
+    /// Mean frame interval across `samples` (ms).
+    pub mean_ms: f32,
+    /// Mean absolute deviation of frame intervals from `mean_ms` (ms).
+    pub jitter_ms: f32,
+    /// 99th-percentile frame interval across `samples` (ms).
+    pub p99_ms: f32,
+    /// Number of missed or spiked frames in `samples`.
+    pub missed: usize,
+}
+
 /// The last second's ticks and frames, for the overlay.
 #[derive(Default)]
 pub struct Live {
@@ -329,6 +381,10 @@ pub struct Live {
     /// when each came.
     cpu: VecDeque<(Instant, CpuTimes)>,
     gpu: VecDeque<(Instant, FrameGpu)>,
+    /// Timestamp of the last presented frame for interval calculation (cleared across pauses).
+    last_frame_at: Option<Instant>,
+    /// Rolling window of recent frame intervals for the scrolling pacing graph.
+    pacing_history: VecDeque<FrameSample>,
 }
 
 /// Keeps the last second of `v`, up to `now`.
@@ -399,8 +455,15 @@ impl Live {
         )
     }
 
-    /// A frame presented `at`.
+    /// A frame presented `at` (assuming a 60 Hz frame target).
+    #[cfg(test)]
     pub fn frame(&mut self, at: Instant) {
+        self.frame_with_target(at, 1000.0 / 60.0, false);
+    }
+
+    /// A frame presented `at` against expected `target_ms`, with `missed_hint` when presentation
+    /// feedback reported a missed refresh. Gaps over 250 ms (pauses, loads) are skipped.
+    pub fn frame_with_target(&mut self, at: Instant, target_ms: f32, missed_hint: bool) {
         while self
             .frames
             .front()
@@ -409,6 +472,57 @@ impl Live {
             self.frames.pop_front();
         }
         self.frames.push_back(at);
+
+        if let Some(prev) = self.last_frame_at {
+            let dt_ms = at.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+            if dt_ms > 0.05 && dt_ms <= 250.0 {
+                let target = target_ms.max(1.0);
+                let missed = missed_hint || dt_ms > target * 1.45;
+                if self.pacing_history.len() == PACING_HISTORY_LEN {
+                    self.pacing_history.pop_front();
+                }
+                self.pacing_history.push_back(FrameSample { dt_ms, missed });
+            }
+        }
+        self.last_frame_at = Some(at);
+    }
+
+    /// Breaks the inter-frame interval chain across a pause without erasing recent history.
+    pub fn reset_pacing_gap(&mut self) {
+        self.last_frame_at = None;
+    }
+
+    /// Snapshot of the last [`PACING_HISTORY_LEN`] frame intervals and jitter stats.
+    pub fn pacing_snapshot(&self, target_ms: f32) -> PacingSnapshot {
+        let target_ms = target_ms.max(1.0);
+        let samples: Vec<FrameSample> = self.pacing_history.iter().copied().collect();
+        if samples.is_empty() {
+            return PacingSnapshot {
+                samples,
+                target_ms,
+                ..PacingSnapshot::default()
+            };
+        }
+        let n = samples.len();
+        let mean_ms = samples.iter().map(|s| s.dt_ms).sum::<f32>() / n as f32;
+        let jitter_ms = samples
+            .iter()
+            .map(|s| (s.dt_ms - mean_ms).abs())
+            .sum::<f32>()
+            / n as f32;
+        let mut sorted: Vec<f32> = samples.iter().map(|s| s.dt_ms).collect();
+        sorted.sort_by(f32::total_cmp);
+        let p99_idx = ((n as f64 * 0.99).ceil() as usize).clamp(1, n) - 1;
+        let p99_ms = sorted[p99_idx];
+        let missed = samples.iter().filter(|s| s.missed).count();
+        PacingSnapshot {
+            samples,
+            target_ms,
+            mean_ms,
+            jitter_ms,
+            p99_ms,
+            missed,
+        }
     }
 
     pub fn tick(&mut self, t: Tick) {
@@ -503,12 +617,234 @@ impl Live {
             show(audio),
         )
     }
+    /// Concise 2-line telemetry summary for the Compact F3 overlay beneath the pacing bars.
+    pub fn compact_text(
+        &self,
+        added_delay: u32,
+        sim_delay: f32,
+        pacing: &PacingSnapshot,
+    ) -> String {
+        let show = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.1} ms"));
+        let (input, shown, shown_measured, _) = self.snapshot();
+        let how = if shown_measured { "meas" } else { "est" };
+        let f = &self.frames;
+        let fps = match (f.front().copied(), f.back().copied()) {
+            (Some(a), Some(b)) if b > a && f.len() > 1 => {
+                format!("{:.0}", (f.len() - 1) as f64 / (b - a).as_secs_f64())
+            }
+            _ if !pacing.samples.is_empty() && pacing.mean_ms > 0.1 => {
+                format!("{:.0}", 1000.0 / pacing.mean_ms)
+            }
+            _ => "-".to_owned(),
+        };
+        let line1 = if pacing.samples.is_empty() {
+            format!("{fps} fps · waiting for frames")
+        } else {
+            let missed = if pacing.missed > 0 {
+                format!(" · {} missed", pacing.missed)
+            } else {
+                String::new()
+            };
+            format!(
+                "{fps} fps · {:.1} ms (±{:.2} ms, p99 {:.1}){missed}",
+                pacing.mean_ms, pacing.jitter_ms, pacing.p99_ms
+            )
+        };
+        let delay_str = if sim_delay > 0.0 {
+            format!("{added_delay}+{sim_delay:.2}f")
+        } else {
+            format!("{added_delay}f")
+        };
+        format!(
+            "{line1}\ninput {} · screen ({how}) {} · delay {delay_str}",
+            show(input),
+            show(shown),
+        )
+    }
 }
 
-/// Draws `text` in the frame's top left corner, over it.
+// Scrolling frame-pacing bar colors (warm steady gold, amber jitter, red spike/miss).
+const COL_BAR_STEADY: egui::Color32 = egui::Color32::from_rgb(0xD9, 0x9B, 0x66);
+const COL_BAR_JITTER: egui::Color32 = egui::Color32::from_rgb(0xF0, 0x7D, 0x3A);
+const COL_BAR_SPIKE: egui::Color32 = egui::Color32::from_rgb(0xE8, 0x4A, 0x4A);
+
+/// Draws the scrolling vertical-bar frame-pacing graph (oldest on left, newest on right).
+/// Used by both the Settings CRT latency guide (`hud_style = false`) and the F3 overlay
+/// (`hud_style = true`).
+pub fn draw_pacing_bars(ui: &mut egui::Ui, pacing: &PacingSnapshot, height: f32, hud_style: bool) {
+    let width = ui.available_width().max(220.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    let bg = if hud_style {
+        egui::Color32::from_rgba_unmultiplied(12, 12, 16, 175)
+    } else {
+        ui.visuals().extreme_bg_color
+    };
+    let text_col = if hud_style {
+        egui::Color32::from_rgb(0xDF, 0xDF, 0xE5)
+    } else {
+        ui.visuals().text_color()
+    };
+    let weak_col = if hud_style {
+        egui::Color32::from_rgb(0xA4, 0xA4, 0xB0)
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let rule_col = weak_col.gamma_multiply(0.45);
+
+    painter.rect_filled(rect, 4.0, bg);
+
+    let pad_x = 6.0;
+    let header_h = 14.0;
+    let pad_bottom = 4.0;
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + pad_x, rect.top() + header_h),
+        egui::pos2(rect.right() - pad_x, rect.bottom() - pad_bottom),
+    );
+    let target_ms = pacing.target_ms.max(1.0);
+    let target_hz = (1000.0 / target_ms).round();
+
+    // Header row inside the top of the graph box: target rate on left, live jitter on right.
+    painter.text(
+        egui::pos2(plot.left(), rect.top() + 2.0),
+        egui::Align2::LEFT_TOP,
+        format!("{target_hz:.0} Hz · {target_ms:.1} ms"),
+        egui::FontId::monospace(10.0),
+        weak_col,
+    );
+    if !pacing.samples.is_empty() {
+        let right_text = if pacing.missed > 0 {
+            format!("±{:.2} ms · {} missed", pacing.jitter_ms, pacing.missed)
+        } else {
+            format!("±{:.2} ms", pacing.jitter_ms)
+        };
+        let right_col = if pacing.missed > 0 {
+            COL_BAR_SPIKE
+        } else {
+            text_col
+        };
+        painter.text(
+            egui::pos2(plot.right(), rect.top() + 2.0),
+            egui::Align2::RIGHT_TOP,
+            right_text,
+            egui::FontId::monospace(10.0),
+            right_col,
+        );
+    }
+
+    // Scale: target line sits near 72% height so steady frames reach it cleanly while spikes
+    // still have visible headroom above it before clamping at the top edge.
+    let scale_max_ms = target_ms * 1.40;
+    let target_frac = (target_ms / scale_max_ms).clamp(0.1, 0.95);
+    let target_y = plot.bottom() - target_frac * plot.height();
+
+    // Baseline and horizontal target rule.
+    painter.line_segment(
+        [
+            egui::pos2(plot.left(), plot.bottom()),
+            egui::pos2(plot.right(), plot.bottom()),
+        ],
+        egui::Stroke::new(1.0, rule_col),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(plot.left(), target_y),
+            egui::pos2(plot.right(), target_y),
+        ],
+        egui::Stroke::new(1.0, rule_col),
+    );
+
+    if pacing.samples.is_empty() {
+        let waiting = if hud_style {
+            "Waiting for frames..."
+        } else {
+            crate::text::Text::CrtPacingWaiting.get()
+        };
+        painter.text(
+            plot.center(),
+            egui::Align2::CENTER_CENTER,
+            waiting,
+            egui::FontId::proportional(11.0),
+            weak_col,
+        );
+        return;
+    }
+
+    let slots = PACING_HISTORY_LEN;
+    let slot_w = plot.width() / slots as f32;
+    let gap = (slot_w * 0.28).clamp(1.0, 2.5);
+    let bar_w = (slot_w - gap).max(1.5);
+    let jitter_warn = (target_ms * 0.12).max(0.8);
+    let n = pacing.samples.len();
+    let start_slot = slots.saturating_sub(n);
+
+    let hover_pos = response.hover_pos();
+    let mut tooltip: Option<String> = None;
+
+    for (i, sample) in pacing.samples.iter().enumerate() {
+        let slot = start_slot + i;
+        let x0 = plot.left() + slot as f32 * slot_w + gap * 0.5;
+        let x1 = x0 + bar_w;
+        let frac = (sample.dt_ms / scale_max_ms).clamp(0.04, 1.0);
+        let bar_h = (frac * plot.height()).max(2.0);
+        let bar_rect = egui::Rect::from_min_max(
+            egui::pos2(x0, plot.bottom() - bar_h),
+            egui::pos2(x1, plot.bottom()),
+        );
+
+        let delta = (sample.dt_ms - target_ms).abs();
+        let base_col = if sample.missed
+            || sample.dt_ms > target_ms * 1.35
+            || sample.dt_ms < target_ms * 0.65
+        {
+            COL_BAR_SPIKE
+        } else if delta > jitter_warn {
+            COL_BAR_JITTER
+        } else {
+            COL_BAR_STEADY
+        };
+
+        // Gentle left-edge fade across the oldest 6 slots so bars appear to scroll smoothly off
+        // the left side.
+        let fade = if slot < 6 {
+            0.22 + (slot as f32 / 6.0) * 0.78
+        } else {
+            1.0
+        };
+        let col = base_col.gamma_multiply(fade);
+        painter.rect_filled(bar_rect, 1.0, col);
+
+        if !hud_style
+            && hover_pos.is_some_and(|p| {
+                p.x >= plot.left() + slot as f32 * slot_w
+                    && p.x <= plot.left() + (slot + 1) as f32 * slot_w
+                    && p.y >= plot.top()
+                    && p.y <= plot.bottom()
+            })
+        {
+            let age = n - 1 - i;
+            let miss_str = if sample.missed { " — missed" } else { "" };
+            tooltip = Some(format!(
+                "Frame -{age}: {:.2} ms (target {target_ms:.2} ms){miss_str}",
+                sample.dt_ms
+            ));
+        }
+    }
+
+    if let Some(tip) = tooltip {
+        response.on_hover_text(tip);
+    }
+}
+
+/// Draws the F3 performance/latency overlay (scrolling pacing bar graph + Compact or Full text)
+/// in the frame's top left corner, over the game frame.
+#[allow(clippy::too_many_arguments)]
 pub fn overlay(
     painter: &mut Painter,
     gpu: &Gpu,
+    mode: OverlayMode,
+    pacing: &PacingSnapshot,
     text: &str,
     view: &wgpu::TextureView,
     w: u32,
@@ -521,17 +857,36 @@ pub fn overlay(
             .fixed_pos([8.0, 8.0])
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_black_alpha(190))
-                    .inner_margin(6.0)
+                    .fill(egui::Color32::from_black_alpha(195))
+                    .corner_radius(4.0)
+                    .inner_margin(8.0)
                     .show(ui, |ui| {
+                        let graph_w = match mode {
+                            OverlayMode::Compact => 300.0,
+                            OverlayMode::Full | OverlayMode::Off => 340.0,
+                        };
+                        let graph_h = match mode {
+                            OverlayMode::Compact => 44.0,
+                            OverlayMode::Full | OverlayMode::Off => 48.0,
+                        };
+                        ui.set_min_width(graph_w);
+                        ui.allocate_ui(egui::vec2(graph_w, graph_h), |ui| {
+                            draw_pacing_bars(ui, pacing, graph_h, true);
+                        });
+                        ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(text)
                                     .monospace()
+                                    .size(if mode == OverlayMode::Compact {
+                                        11.5
+                                    } else {
+                                        12.0
+                                    })
                                     .color(egui::Color32::WHITE),
                             )
                             .extend(),
-                        )
+                        );
                     });
             });
     });
@@ -727,5 +1082,57 @@ mod tests {
             lines[1]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overlay_mode_cycles_off_compact_full_off() {
+        assert!(!OverlayMode::Off.is_open());
+        assert_eq!(OverlayMode::Off.next(), OverlayMode::Compact);
+        assert!(OverlayMode::Compact.is_open());
+        assert_eq!(OverlayMode::Compact.next(), OverlayMode::Full);
+        assert!(OverlayMode::Full.is_open());
+        assert_eq!(OverlayMode::Full.next(), OverlayMode::Off);
+    }
+
+    #[test]
+    fn pacing_history_tracks_jitter_ignores_pauses_and_caps_len() {
+        let mut live = Live::default();
+        let mut t = Instant::now();
+        let target = 16.667_f32;
+        live.frame_with_target(t, target, false);
+        for i in 0..80u64 {
+            // Alternate 16.0 ms and 17.0 ms, with one 28 ms spike at i == 50.
+            let step_us = if i == 50 {
+                28_000
+            } else if i % 2 == 0 {
+                16_000
+            } else {
+                17_000
+            };
+            t += Duration::from_micros(step_us);
+            live.frame_with_target(t, target, false);
+        }
+        // A 2-second pause gap must not add a giant bar.
+        t += Duration::from_secs(2);
+        live.frame_with_target(t, target, false);
+        // Nor should an explicit pause reset drop history.
+        live.reset_pacing_gap();
+        t += Duration::from_millis(50);
+        live.frame_with_target(t, target, false);
+
+        let snap = live.pacing_snapshot(target);
+        assert_eq!(snap.samples.len(), PACING_HISTORY_LEN);
+        assert_eq!(snap.missed, 1);
+        assert!((snap.mean_ms - 16.7).abs() < 0.3, "mean={}", snap.mean_ms);
+        assert!(
+            snap.jitter_ms > 0.4 && snap.jitter_ms < 1.2,
+            "jitter={}",
+            snap.jitter_ms
+        );
+        assert!((snap.p99_ms - 28.0).abs() < 0.2, "p99={}", snap.p99_ms);
+
+        let compact = live.compact_text(1, 0.25, &snap);
+        assert!(compact.contains("1 missed"), "{compact}");
+        assert!(compact.contains("delay 1+0.25f"), "{compact}");
     }
 }

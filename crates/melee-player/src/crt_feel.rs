@@ -17,11 +17,20 @@ pub const FRAME_MS: f64 = 1000.0 / 60.0;
 /// Maximum fractional simulation delay in frames (0.95f; >= 1.0f uses integer `added_delay`).
 pub const MAX_SIM_DELAY: f32 = 0.95;
 
-/// Default estimated monitor processing / pixel response lag (ms) when not yet edited.
-pub const DEFAULT_PANEL_LAG_MS: f32 = 3.0;
-
 /// Maximum editable estimated monitor panel lag (ms).
 pub const MAX_PANEL_LAG_MS: f32 = 25.0;
+
+/// Automatic estimated monitor processing / pixel-response lag (ms) derived from the detected
+/// display refresh tier when `Settings::panel_lag_ms` is `None`.
+pub fn auto_panel_lag_ms(refresh_hz: f64) -> f32 {
+    if refresh_hz >= 235.0 {
+        1.5
+    } else if refresh_hz >= 115.0 {
+        3.0
+    } else {
+        5.0
+    }
+}
 
 /// Real GameCube + NTSC CRT reference components from tick poll to mid-screen photon:
 /// Melee's frame render + VI double-buffer flip (1.0f = 16.68 ms) and CRT half-screen scanout
@@ -31,7 +40,7 @@ pub const CRT_SCANOUT_MS: f64 = CRT_CONSOLE_FRAME_MS * 0.5;
 pub const CRT_TARGET_MS: f64 = CRT_CONSOLE_FRAME_MS + CRT_SCANOUT_MS;
 
 /// Live display and pipeline telemetry collected from the running player.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Telemetry {
     /// Detected monitor refresh rate in Hz (from OS display timing or monitor mode).
     pub refresh_hz: Option<f64>,
@@ -45,6 +54,10 @@ pub struct Telemetry {
     pub measured_shown_ms: Option<f64>,
     /// True when `measured_shown_ms` came from OS presentation feedback (DXGI / Wayland).
     pub shown_measured: bool,
+    /// Recent presented frame intervals and jitter stats for the scrolling bar graph.
+    pub pacing: crate::latency::PacingSnapshot,
+    /// True when Melee is actively ticking and presenting live behind the Settings overlay.
+    pub live_running: bool,
 }
 
 /// How a single latency slice was obtained, shown in hover tooltips and visual styling.
@@ -72,6 +85,8 @@ pub struct Breakdown {
     pub scanout_ms: f64,
     pub scanout_src: Provenance,
     pub panel_lag_ms: f64,
+    /// True when `panel_lag_ms` is automatically derived from the detected refresh tier.
+    pub panel_lag_is_auto: bool,
     /// Effective refresh rate used for scanout and summary (Hz), and whether it was detected.
     pub refresh_hz: f64,
     pub refresh_detected: bool,
@@ -157,8 +172,12 @@ pub fn breakdown(telemetry: &Telemetry, settings: &Settings) -> Breakdown {
         Provenance::Estimated
     };
 
-    // 5. User-editable monitor processing / pixel response lag estimate.
-    let panel_lag_ms = f64::from(settings.panel_lag_ms.clamp(0.0, MAX_PANEL_LAG_MS));
+    // 5. Monitor processing / pixel response lag (auto-derived from refresh tier or user custom).
+    let (panel_lag_raw, panel_lag_is_auto) = match settings.panel_lag_ms {
+        Some(v) if v.is_finite() => (v.clamp(0.0, MAX_PANEL_LAG_MS), false),
+        _ => (auto_panel_lag_ms(refresh_hz), true),
+    };
+    let panel_lag_ms = f64::from(panel_lag_raw);
 
     Breakdown {
         input_poll_ms,
@@ -170,6 +189,7 @@ pub fn breakdown(telemetry: &Telemetry, settings: &Settings) -> Breakdown {
         scanout_ms,
         scanout_src,
         panel_lag_ms,
+        panel_lag_is_auto,
         refresh_hz,
         refresh_detected,
     }
@@ -197,7 +217,8 @@ pub fn snap_sim_delay(v: f32) -> f32 {
     ((clamped * 20.0).round() / 20.0).clamp(0.0, MAX_SIM_DELAY)
 }
 
-/// Draws the collapsible CRT-feel calculator and stacked pipeline latency comparison chart.
+/// Draws the collapsible CRT-feel calculator, scrolling frame-pacing graph, and stacked pipeline
+/// latency comparison chart.
 pub fn show(ui: &mut egui::Ui, settings: &mut Settings, telemetry: &Telemetry) {
     ui.add_space(6.0);
     egui::CollapsingHeader::new(egui::RichText::new(Text::CrtGuideHeading.get()).strong())
@@ -212,16 +233,51 @@ pub fn show(ui: &mut egui::Ui, settings: &mut Settings, telemetry: &Telemetry) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
 
-                    // Compact detected hardware summary.
+                    // 1. Live / recent scrolling frame-pacing bar graph.
+                    ui.horizontal(|ui| {
+                        ui.strong(Text::CrtPacingHeading.get());
+                        let (badge_text, badge_col) = if telemetry.live_running {
+                            (
+                                Text::CrtPacingLive.get(),
+                                egui::Color32::from_rgb(0x6C, 0xE0, 0x8C),
+                            )
+                        } else {
+                            (Text::CrtPacingPaused.get(), ui.visuals().weak_text_color())
+                        };
+                        ui.label(egui::RichText::new(badge_text).small().color(badge_col));
+                        if !telemetry.pacing.samples.is_empty() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.weak(
+                                        egui::RichText::new(format!(
+                                            "{:.1} ms avg · p99 {:.1} ms",
+                                            telemetry.pacing.mean_ms, telemetry.pacing.p99_ms
+                                        ))
+                                        .small()
+                                        .monospace(),
+                                    );
+                                },
+                            );
+                        }
+                    });
+                    ui.add_space(3.0);
+                    crate::latency::draw_pacing_bars(ui, &telemetry.pacing, 54.0, false);
+                    ui.add_space(8.0);
+
+                    // 2. Normal-contrast auto-detected hardware telemetry strip.
                     let mode_str = match telemetry.vrr {
                         Some(true) => "VRR",
                         Some(false) => "fixed",
                         None => "auto",
                     };
                     let hz_str = if b.refresh_detected {
-                        format!("{:.0} Hz ({mode_str})", b.refresh_hz)
+                        format!(
+                            "{:.0} Hz ({mode_str}, {:.1} ms scanout)",
+                            b.refresh_hz, b.scanout_ms
+                        )
                     } else {
-                        "60 Hz (default)".to_owned()
+                        format!("60 Hz default ({:.1} ms scanout)", b.scanout_ms)
                     };
                     let poll_str = match telemetry.adapter_hz.filter(|h| *h >= 30.0) {
                         Some(hz) => format!("{hz:.0} Hz adapter"),
@@ -231,7 +287,7 @@ pub fn show(ui: &mut egui::Ui, settings: &mut Settings, telemetry: &Telemetry) {
                         Provenance::Measured => "measured",
                         _ => "est.",
                     };
-                    ui.weak(
+                    ui.label(
                         egui::RichText::new(Text::CrtDetectedLine.with(&[
                             ("display", &hz_str),
                             ("poll", &poll_str),
@@ -241,15 +297,15 @@ pub fn show(ui: &mut egui::Ui, settings: &mut Settings, telemetry: &Telemetry) {
                     );
                     ui.add_space(6.0);
 
-                    // Stacked pipeline bar chart: GameCube + CRT vs. Your Setup.
+                    // 3. Stacked pipeline bar chart: GameCube + CRT vs. Your Setup.
                     draw_pipeline_chart(ui, &b);
                     ui.add_space(6.0);
 
-                    // Legend row.
+                    // 4. Legend row.
                     draw_legend(ui);
                     ui.add_space(8.0);
 
-                    // Delta readout + editable monitor panel lag + action buttons.
+                    // 5. Delta readout + monitor lag slider with Auto re-sync + action buttons.
                     let total = b.total_ms();
                     let diff = total - CRT_TARGET_MS;
                     let status = if diff.abs() <= 0.9 {
@@ -275,20 +331,40 @@ pub fn show(ui: &mut egui::Ui, settings: &mut Settings, telemetry: &Telemetry) {
 
                     ui.horizontal_wrapped(|ui| {
                         ui.label(Text::CrtPanelLag.get());
-                        ui.spacing_mut().slider_width = 130.0;
+                        let tag = if b.panel_lag_is_auto {
+                            Text::CrtAutoTag.get()
+                        } else {
+                            Text::CrtCustomTag.get()
+                        };
+                        ui.weak(egui::RichText::new(tag).small());
+                        ui.spacing_mut().slider_width = 120.0;
+                        let mut lag = b.panel_lag_ms as f32;
                         let r = ui.add(
-                            egui::Slider::new(&mut settings.panel_lag_ms, 0.0..=MAX_PANEL_LAG_MS)
+                            egui::Slider::new(&mut lag, 0.0..=MAX_PANEL_LAG_MS)
                                 .step_by(0.5)
                                 .fixed_decimals(1)
                                 .suffix(" ms"),
                         );
+                        if r.changed() {
+                            settings.panel_lag_ms = Some((lag * 2.0).round() / 2.0);
+                        }
                         crate::front::record_context_help(
                             ui.ctx(),
                             r.hovered(),
                             r.has_focus(),
                             Text::CrtPanelLagHelp.get(),
                         );
-                        ui.add_space(8.0);
+                        let auto_btn = ui.button(Text::CrtAutoButton.get());
+                        crate::front::record_context_help(
+                            ui.ctx(),
+                            auto_btn.hovered(),
+                            auto_btn.has_focus(),
+                            Text::CrtAutoHelp.get(),
+                        );
+                        if auto_btn.clicked() {
+                            settings.panel_lag_ms = None;
+                        }
+                        ui.add_space(6.0);
                         let rec = recommend_crt(telemetry, settings);
                         let match_btn = ui.button(Text::CrtMatchButton.get());
                         crate::front::record_context_help(
@@ -493,10 +569,18 @@ fn draw_pipeline_chart(ui: &mut egui::Ui, b: &Breakdown) {
             false,
         ),
         (
-            "Est. monitor panel lag",
+            if b.panel_lag_is_auto {
+                "Est. monitor panel lag (auto)"
+            } else {
+                "Est. monitor panel lag (custom)"
+            },
             b.panel_lag_ms,
             COL_PANEL,
-            Provenance::Estimated,
+            if b.panel_lag_is_auto {
+                Provenance::Detected
+            } else {
+                Provenance::Estimated
+            },
             true,
         ),
     ];
@@ -601,7 +685,7 @@ mod tests {
     #[test]
     fn fast_240hz_oled_recommends_about_one_frame_to_match_crt() {
         let mut s = Settings {
-            panel_lag_ms: 2.0,
+            panel_lag_ms: Some(2.0),
             high_refresh: Mode::Extrapolate,
             ..Settings::default()
         };
@@ -612,6 +696,7 @@ mod tests {
             measured_input_ms: Some(0.5),
             measured_shown_ms: Some(3.5),
             shown_measured: true,
+            ..Telemetry::default()
         };
         let (frames, frac) = recommend_crt(&t, &s);
         s.added_delay = frames;
@@ -627,7 +712,7 @@ mod tests {
     #[test]
     fn slow_60hz_stock_adapter_recommends_zero_delay() {
         let s = Settings {
-            panel_lag_ms: 5.0,
+            panel_lag_ms: Some(5.0),
             ..Settings::default()
         };
         let t = Telemetry {
@@ -637,6 +722,7 @@ mod tests {
             measured_input_ms: Some(4.0),
             measured_shown_ms: Some(10.0),
             shown_measured: false,
+            ..Telemetry::default()
         };
         assert_eq!(recommend_crt(&t, &s), (0, 0.0));
         assert!(breakdown(&t, &s).base_ms() > CRT_TARGET_MS);
@@ -645,7 +731,7 @@ mod tests {
     #[test]
     fn interpolate_adds_one_frame_to_pipeline_and_reduces_recommendation() {
         let mut s = Settings {
-            panel_lag_ms: 3.0,
+            panel_lag_ms: Some(3.0),
             ..Settings::default()
         };
         let t = Telemetry {
@@ -655,6 +741,7 @@ mod tests {
             measured_input_ms: Some(0.5),
             measured_shown_ms: Some(3.0),
             shown_measured: true,
+            ..Telemetry::default()
         };
         s.high_refresh = Mode::Extrapolate;
         let base_extrap = breakdown(&t, &s).base_ms();
@@ -664,6 +751,41 @@ mod tests {
         assert!((base_interp - base_extrap - FRAME_MS).abs() < 1e-6);
         assert!(f32::from(rec_extrap.0 as u16) + rec_extrap.1 > 0.5);
         assert_eq!(recommend_crt(&t, &s), (0, 0.0));
+    }
+
+    #[test]
+    fn auto_panel_lag_tracks_detected_refresh_tier() {
+        assert_eq!(auto_panel_lag_ms(240.0), 1.5);
+        assert_eq!(auto_panel_lag_ms(360.0), 1.5);
+        assert_eq!(auto_panel_lag_ms(144.0), 3.0);
+        assert_eq!(auto_panel_lag_ms(120.0), 3.0);
+        assert_eq!(auto_panel_lag_ms(60.0), 5.0);
+
+        let s = Settings::default();
+        assert!(s.panel_lag_ms.is_none());
+        let b240 = breakdown(
+            &Telemetry {
+                refresh_hz: Some(240.0),
+                ..Telemetry::default()
+            },
+            &s,
+        );
+        assert!(b240.panel_lag_is_auto);
+        assert!((b240.panel_lag_ms - 1.5).abs() < 1e-6);
+
+        let custom = Settings {
+            panel_lag_ms: Some(6.5),
+            ..Settings::default()
+        };
+        let b_custom = breakdown(
+            &Telemetry {
+                refresh_hz: Some(240.0),
+                ..Telemetry::default()
+            },
+            &custom,
+        );
+        assert!(!b_custom.panel_lag_is_auto);
+        assert!((b_custom.panel_lag_ms - 6.5).abs() < 1e-6);
     }
 
     #[test]

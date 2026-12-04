@@ -236,6 +236,9 @@ pub struct Settings {
     /// Hides the OS mouse cursor over the game window during live play (and after 2 s idle in
     /// the replay viewer), keeping it visible when the settings panel is open or unfocused.
     pub hide_cursor: bool,
+    /// Pauses Melee while the settings panel is open (off by default: game keeps running behind
+    /// the panel while menu inputs stay isolated from gameplay).
+    pub pause_on_settings: bool,
     /// The internal resolution's scale: 0 follows the window, else that many times the
     /// console's.
     pub scale: u32,
@@ -276,8 +279,9 @@ pub struct Settings {
     /// Fractional sub-frame simulation delay (0.00 to 0.95 frames, step 0.05) for fine CRT
     /// latency tuning.
     pub sim_delay: f32,
-    /// User-editable estimated monitor panel processing lag (ms) used by the CRT latency guide.
-    pub panel_lag_ms: f32,
+    /// User-editable estimated monitor panel processing lag (ms) used by the CRT latency guide;
+    /// `None` uses the automatic estimate derived from the detected display refresh rate.
+    pub panel_lag_ms: Option<f32>,
     pub tick_timing: Timing,
     /// The just-in-time tick's margin, in milliseconds.
     pub jit_margin: f32,
@@ -592,6 +596,7 @@ impl Default for Settings {
             pal_stock_icons: false,
             fullscreen: false,
             hide_cursor: true,
+            pause_on_settings: false,
             scale: 0,
             msaa: false,
             anisotropy: melee_gpu::Anisotropy::OFF,
@@ -612,7 +617,7 @@ impl Default for Settings {
             present: Present::Mailbox,
             added_delay: 0,
             sim_delay: 0.0,
-            panel_lag_ms: crate::crt_feel::DEFAULT_PANEL_LAG_MS,
+            panel_lag_ms: None,
             tick_timing: Timing::Auto,
             jit_margin: (crate::jit::DEFAULT_MARGIN.as_secs_f64() * 1000.0) as f32,
             record: true,
@@ -704,13 +709,16 @@ impl Settings {
             on(self.update_check),
             self.language.key()
         ) + &*format!(
-            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\nsim-delay = {:.2}\npanel-lag-ms = {:.1}\n",
+            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\npause-on-settings = {}\nsim-delay = {:.2}\npanel-lag-ms = {}\n",
             on(self.no_screen_shake),
             on(self.pal_stock_icons),
             on(self.hide_cursor),
+            on(self.pause_on_settings),
             crate::crt_feel::snap_sim_delay(self.sim_delay),
-            self.panel_lag_ms
-                .clamp(0.0, crate::crt_feel::MAX_PANEL_LAG_MS),
+            match self.panel_lag_ms {
+                Some(ms) => format!("{:.1}", ms.clamp(0.0, crate::crt_feel::MAX_PANEL_LAG_MS)),
+                None => "auto".to_owned(),
+            },
         ) + &*self.low_spec_lines()
             + &*self.controllers.save()
     }
@@ -851,6 +859,11 @@ impl Settings {
                         self.hide_cursor = b;
                     }
                 }
+                "pause-on-settings" => {
+                    if let Some(b) = on(v) {
+                        self.pause_on_settings = b;
+                    }
+                }
                 "scale" if !given.scale => {
                     if v == "auto" {
                         self.scale = 0;
@@ -949,11 +962,13 @@ impl Settings {
                     }
                 }
                 "panel-lag-ms" => {
-                    if let Ok(ms) = v.parse::<f32>()
+                    if v == "auto" {
+                        self.panel_lag_ms = None;
+                    } else if let Ok(ms) = v.parse::<f32>()
                         && ms.is_finite()
                         && (0.0..=crate::crt_feel::MAX_PANEL_LAG_MS).contains(&ms)
                     {
-                        self.panel_lag_ms = (ms * 2.0).round() / 2.0;
+                        self.panel_lag_ms = Some((ms * 2.0).round() / 2.0);
                     }
                 }
                 "tick-timing" if !given.tick_timing => {
@@ -1879,6 +1894,15 @@ impl Panel {
                 let r = ui.checkbox(&mut s.hide_cursor, "");
                 with_help(ui, r, Text::HideCursorHelp.get());
                 ui.end_row();
+
+                label_help(
+                    ui,
+                    Text::PauseOnSettings.get(),
+                    Text::PauseOnSettingsHelp.get(),
+                );
+                let r = ui.checkbox(&mut s.pause_on_settings, "");
+                with_help(ui, r, Text::PauseOnSettingsHelp.get());
+                ui.end_row();
             });
 
         // Enhancements (collapsed by default).
@@ -2498,6 +2522,7 @@ mod tests {
             pal_stock_icons: true,
             fullscreen: true,
             hide_cursor: false,
+            pause_on_settings: true,
             scale: 3,
             msaa: true,
             anisotropy: melee_gpu::Anisotropy::new(8),
@@ -2516,7 +2541,7 @@ mod tests {
             present: Present::Immediate,
             added_delay: 2,
             sim_delay: 0.35,
-            panel_lag_ms: 4.5,
+            panel_lag_ms: Some(4.5),
             tick_timing: Timing::Vrr,
             jit_margin: 2.5,
             record: false,
@@ -2564,6 +2589,7 @@ mod tests {
             aspect: rng.pick(&Aspect::CHOICES.map(|(a, _)| a)),
             fullscreen: rng.yes(),
             hide_cursor: rng.yes(),
+            pause_on_settings: rng.yes(),
             scale: rng.below(9) as u32,
             msaa: rng.yes(),
             anisotropy: rng.pick(&melee_gpu::Anisotropy::CHOICES),
@@ -2581,7 +2607,11 @@ mod tests {
             present: rng.pick(&Present::CHOICES.map(|(p, _)| p)),
             added_delay: rng.below(16) as u32,
             sim_delay: rng.below(20) as f32 / 20.0,
-            panel_lag_ms: rng.below(51) as f32 * 0.5,
+            panel_lag_ms: if rng.yes() {
+                Some(rng.below(51) as f32 * 0.5)
+            } else {
+                None
+            },
             tick_timing: rng.pick(&Timing::CHOICES.map(|(t, _)| t)),
             jit_margin: rng.below(33) as f32 / 4.0,
             record: rng.yes(),

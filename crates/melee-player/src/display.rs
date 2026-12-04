@@ -437,13 +437,16 @@ mod tests {
     #[test]
     fn other_settings_change_no_display() {
         type Edit = (&'static str, fn(&mut Settings));
-        let edits: [Edit; 10] = [
+        let edits: [Edit; 11] = [
             ("high refresh", |s| {
                 s.high_refresh = crate::pacing::Mode::Off
             }),
             ("added delay", |s| s.added_delay = 3),
             ("simulation delay", |s| s.sim_delay = 0.35),
-            ("panel lag", |s| s.panel_lag_ms = 6.0),
+            ("panel lag", |s| s.panel_lag_ms = Some(6.0)),
+            ("pause on settings", |s| {
+                s.pause_on_settings = !s.pause_on_settings
+            }),
             ("timing margin", |s| s.jit_margin = 1.5),
             ("volume", |s| s.volume = 10),
             ("ruleset", |s| {
