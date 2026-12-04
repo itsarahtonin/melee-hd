@@ -11,7 +11,13 @@
 //! Without the `presets` feature (the tools that don't show the present) every preset fails
 //! to load, saying so.
 
+#[cfg(any(feature = "presets", test))]
+use std::path::Path;
 use std::path::PathBuf;
+#[cfg(feature = "presets")]
+use std::sync::Arc;
+#[cfg(feature = "presets")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
@@ -69,6 +75,106 @@ pub(crate) fn active_loaders() -> usize {
     ACTIVE_LOADERS.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Maximum `#include` nesting depth accepted in `.slang` shaders before rejecting the preset
+/// (prevents `librashader-preprocess` from overflowing the loader thread's stack on cyclic or
+/// pathological include graphs).
+#[cfg(any(feature = "presets", test))]
+const MAX_INCLUDE_DEPTH: usize = 32;
+
+/// Pre-scans a `.slangp` preset and its referenced `.slang` shaders for cyclic or overly deep
+/// `#include` / `#pragma include_optional` directives so malformed presets return `Err` instead
+/// of overflowing the stack inside `librashader-preprocess`.
+#[cfg(any(feature = "presets", test))]
+pub(crate) fn check_preset_includes(preset_path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(preset_path)
+        .map_err(|e| format!("{}: {e}", preset_path.display()))?;
+    let base_dir = preset_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut visited_ok = rustc_hash::FxHashSet::default();
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let is_shader_key = key
+            .strip_prefix("shader")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+        if !is_shader_key {
+            continue;
+        }
+        let rel = val.trim().trim_matches('"').trim_matches('\'');
+        if rel.is_empty() {
+            continue;
+        }
+        let shader_path = base_dir.join(rel);
+        let mut stack = Vec::new();
+        scan_shader_includes(&shader_path, &mut stack, &mut visited_ok)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "presets", test))]
+fn canonical_or_normalized(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(any(feature = "presets", test))]
+fn extract_include_target(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = if let Some(r) = trimmed.strip_prefix("#include") {
+        r
+    } else {
+        trimmed
+            .strip_prefix("#pragma")
+            .and_then(|s| s.trim_start().strip_prefix("include_optional"))?
+    };
+    let rest = rest.trim_start();
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        after_quote.split('"').next().filter(|s| !s.is_empty())
+    } else if let Some(after_angle) = rest.strip_prefix('<') {
+        after_angle.split('>').next().filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(feature = "presets", test))]
+fn scan_shader_includes(
+    path: &Path,
+    stack: &mut Vec<PathBuf>,
+    visited_ok: &mut rustc_hash::FxHashSet<PathBuf>,
+) -> Result<(), String> {
+    let key = canonical_or_normalized(path);
+    if stack.contains(&key) {
+        return Err(format!("cyclic shader include: {}", path.display()));
+    }
+    if stack.len() >= MAX_INCLUDE_DEPTH {
+        return Err(format!(
+            "shader include depth exceeds {MAX_INCLUDE_DEPTH}: {}",
+            path.display()
+        ));
+    }
+    if visited_ok.contains(&key) {
+        return Ok(());
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        // Missing files are reported by librashader with its own diagnostics (and optional
+        // includes may legitimately not exist).
+        return Ok(());
+    };
+    stack.push(key.clone());
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for line in text.lines() {
+        if let Some(target) = extract_include_target(line) {
+            let next = dir.join(target);
+            scan_shader_includes(&next, stack, visited_ok)?;
+        }
+    }
+    stack.pop();
+    visited_ok.insert(key);
+    Ok(())
+}
+
 #[cfg(feature = "presets")]
 mod chain {
     use super::*;
@@ -83,7 +189,7 @@ mod chain {
         source: Option<Source>,
         /// Since when it's been loading.
         since: Option<Instant>,
-        loading: Option<std::thread::JoinHandle<Loaded>>,
+        loading: Option<(std::thread::JoinHandle<Loaded>, Arc<AtomicBool>)>,
         /// Abandoned loader threads retained until finished or `Drop` so none outlives `Device`.
         abandoned: Vec<std::thread::JoinHandle<Loaded>>,
         chain: Option<FilterChainWgpu>,
@@ -96,7 +202,8 @@ mod chain {
         /// Joins every preset loader thread so none drops the last `wgpu::Device` reference during
         /// process exit.
         fn drop(&mut self) {
-            if let Some(handle) = self.loading.take() {
+            if let Some((handle, cancel)) = self.loading.take() {
+                cancel.store(true, Ordering::Release);
                 let _ = handle.join();
             }
             for handle in self.abandoned.drain(..) {
@@ -122,15 +229,31 @@ mod chain {
     /// The preset `source` compiled into a filter chain on `device` (a built-in one unpacked
     /// first), any GPU error it caused caught. A panic in the compilers is caught as a failure
     /// too.
-    fn load(source: &Source, device: &wgpu::Device, queue: &wgpu::Queue) -> Loaded {
+    fn load(
+        source: &Source,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cancelled: &AtomicBool,
+    ) -> Loaded {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
+        }
         let path = match source {
             Source::File(path) => path.clone(),
             Source::Royale(dir) => crate::royale::unpack(dir)
                 .map_err(|e| format!("its files couldn't be written in {}: {e}", dir.display()))?,
         };
         let path = path.as_path();
+        check_preset_includes(path)?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
+        }
         let _scope_guard = ERROR_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
+        }
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let options = options::FilterChainOptionsWgpu {
             force_no_mipmaps: false,
             enable_cache: false,
@@ -146,9 +269,10 @@ mod chain {
             )
             .map_err(|e| message(&e))
         }));
-        let error = pollster::block_on(scope.pop());
+        let oom_err = pollster::block_on(oom_scope.pop());
+        let val_err = pollster::block_on(val_scope.pop());
         drop(_scope_guard);
-        match (chain, error) {
+        match (chain, val_err.or(oom_err)) {
             (_, Some(e)) => Err(message(&e)),
             (Ok(Ok(chain)), None) => Ok(chain),
             (Ok(Err(e)), None) => Err(e),
@@ -186,7 +310,8 @@ mod chain {
             self.chain = None;
             self.failed = None;
             self.frames = 0;
-            if let Some(old) = self.loading.take() {
+            if let Some((old, cancel)) = self.loading.take() {
+                cancel.store(true, Ordering::Release);
                 if old.is_finished() {
                     let _ = old.join();
                 } else {
@@ -195,9 +320,11 @@ mod chain {
             }
             self.loading = source.map(|source| {
                 let (source, device, queue) = (source.clone(), device.clone(), queue.clone());
+                let cancel = Arc::new(AtomicBool::new(false));
+                let thread_cancel = cancel.clone();
                 #[cfg(test)]
                 ACTIVE_LOADERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                std::thread::Builder::new()
+                let handle = std::thread::Builder::new()
                     .name("preset".into())
                     .stack_size(16 << 20)
                     .spawn(move || {
@@ -211,9 +338,10 @@ mod chain {
                         }
                         #[cfg(test)]
                         let _active = ActiveGuard;
-                        load(&source, &device, &queue)
+                        load(&source, &device, &queue, &thread_cancel)
                     })
-                    .expect("a thread to load the preset")
+                    .expect("a thread to load the preset");
+                (handle, cancel)
             });
             // On GL the drawing thread waits for it here: a compile holds GL's one context lock,
             // which a thread drawing meanwhile would give up on after a second
@@ -226,7 +354,7 @@ mod chain {
         /// Takes a finished load's chain or failure.
         fn poll(&mut self, wait: bool) {
             self.prune_abandoned();
-            if let Some(handle) = self.loading.take_if(|h| wait || h.is_finished()) {
+            if let Some((handle, _)) = self.loading.take_if(|(h, _)| wait || h.is_finished()) {
                 match handle.join() {
                     Ok(Ok(chain)) => self.chain = Some(chain),
                     Ok(Err(e)) => self.failed = Some(e),
@@ -380,3 +508,24 @@ mod chain {
 }
 
 pub use chain::Preset;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cyclic_and_deep_shader_includes_are_rejected_without_stack_overflow() {
+        let dir = std::env::temp_dir().join(format!("melee_preset_cycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.slang");
+        let b = dir.join("b.slang");
+        let p = dir.join("cycle.slangp");
+        std::fs::write(&a, "#version 450\n#include \"b.slang\"\n").unwrap();
+        std::fs::write(&b, "#pragma include_optional \"a.slang\"\n").unwrap();
+        std::fs::write(&p, "shaders = 1\nshader0 = a.slang\n").unwrap();
+        let err = check_preset_includes(&p).expect_err("cyclic include must fail");
+        assert!(err.contains("cyclic shader include"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

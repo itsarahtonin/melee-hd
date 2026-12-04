@@ -1088,8 +1088,19 @@ impl Renderer {
                     let end = e.address + e.rows.len() as u32 * e.stride;
                     self.materials
                         .forget(e.address & PHYS_MASK, end & PHYS_MASK);
-                    self.gpu_copies
-                        .retain(|&a, _| !(e.address..end).contains(&a));
+                    let overlaps: Vec<(u32, bool)> = self
+                        .gpu_copies
+                        .iter()
+                        .filter(|(_, c)| c.footprint.overlaps_range(e.address, end))
+                        .map(|(&a, c)| (a, c.footprint.covered_by_range(e.address, end)))
+                        .collect();
+                    for (addr, covered) in overlaps {
+                        if covered {
+                            self.gpu_copies.remove(&addr);
+                        } else {
+                            self.materialize(addr);
+                        }
+                    }
                     for (i, row) in e.rows.into_iter().enumerate() {
                         let at = (e.address + i as u32 * e.stride) & PHYS_MASK;
                         let end = at as u64 + row.len() as u64;

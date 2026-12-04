@@ -132,12 +132,19 @@ impl Mesh {
             let count = usize::from(u16::from_be_bytes([*list.get(at + 1)?, *list.get(at + 2)?]));
             let len = 3 + count * stream_size;
             let stream = list.get(at + 3..at + len)?;
-            vertex::reach(cp, &layout, count as u32, stream, |i, _, len| {
-                let r = &mut mesh.reach[layout[i].array];
-                *r = (*r).max(len);
-            });
             fetched.clear();
-            vertex::fetch(cp, &layout, count as u32, stream, mem, &mut fetched);
+            vertex::fetch_with_reach(
+                cp,
+                &layout,
+                count as u32,
+                stream,
+                mem,
+                &mut fetched,
+                |i, _, len| {
+                    let r = &mut mesh.reach[layout[i].array];
+                    *r = (*r).max(len);
+                },
+            );
             let size = fetched.len().checked_div(count).unwrap_or(0);
             numbers.clear();
             let mut from = 0;

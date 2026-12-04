@@ -2122,9 +2122,19 @@ impl App {
             };
             self.sync_panel_state(panel_pacing);
         }
+        let image_count = images.len();
         let frame = images.into_iter().last()?;
+        if let Some(t) = &self.gpu.timer {
+            for _ in 1..image_count {
+                t.discard_render();
+            }
+        }
         if self.unshown || panel_pauses {
             // Kept to draw the panel over, or drawn only for what later frames show of it.
+            // Discard its render timing slot so the next presented frame doesn't inherit it.
+            if let Some(t) = &self.gpu.timer {
+                t.discard_render();
+            }
             self.last_image = Some(frame);
             return None;
         }

@@ -90,10 +90,20 @@ impl Pool {
         let at = self.used;
         let need = (at + words) * 4;
         if need > self.buffer.size() {
+            let limits = device.limits();
+            let max_size = limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size);
+            let rounded = need.next_power_of_two();
+            let alloc = if need <= max_size && rounded > max_size {
+                max_size
+            } else {
+                rounded
+            };
             let made = std::time::Instant::now();
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.label),
-                size: need.next_power_of_two(),
+                size: alloc,
                 usage: self.usage,
                 mapped_at_creation: false,
             });

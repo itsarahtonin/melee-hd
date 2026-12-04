@@ -386,6 +386,15 @@ impl GpuTimer {
         resolved.map();
     }
 
+    /// Retires the most recently finished unpresented render slot (for example, an unshown
+    /// replay-seek warm-up frame) so it is not paired with a later unrelated present.
+    pub fn discard_render(&self) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ReadyRender::Slot(r)) = inner.ready_render.pop_back() {
+            inner.slots[r].reset();
+        }
+    }
+
     /// Encodes the frame's timestamp query resolves and readback copies into `encoder`, returning
     /// a [`FrameResolve`] token whose [`FrameResolve::map`] must be called immediately after
     /// submitting `encoder`.
@@ -681,6 +690,109 @@ mod tests {
         let frames = timer.collect();
         assert_eq!(timer.untimed(), 0);
         assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].passes[Stage::Present as usize], 1);
+    }
+
+    #[test]
+    fn discard_render_prevents_unshown_frame_from_pairing_with_next_present() {
+        let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Player)
+        else {
+            return;
+        };
+        let Some(timer) = GpuTimer::new(&device, &queue) else {
+            return;
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu time discard test"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        // Simulate an unshown warm-up render frame (2 scene passes), then discard it.
+        let mut unshown = timer.begin_render_slot();
+        let mut enc = device.create_command_encoder(&Default::default());
+        for _ in 0..2 {
+            let p = unshown.pass(Stage::Scene);
+            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unshown scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: writes(&p),
+                ..Default::default()
+            });
+        }
+        queue.submit([enc.finish()]);
+        unshown.finish();
+        timer.discard_render();
+
+        // Now render and present a real frame with 1 scene pass + 1 present pass.
+        let mut shown = timer.begin_render_slot();
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let p = shown.pass(Stage::Scene);
+            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shown scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: writes(&p),
+                ..Default::default()
+            });
+        }
+        queue.submit([enc.finish()]);
+        shown.finish();
+
+        let mut present_enc = device.create_command_encoder(&Default::default());
+        {
+            let p = timer.pass(Stage::Present);
+            let _rp = present_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: writes(&p),
+                ..Default::default()
+            });
+        }
+        let resolved = timer.end_frame_into(&mut present_enc);
+        queue.submit([present_enc.finish()]);
+        resolved.map();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let frames = timer.collect();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].passes[Stage::Scene as usize],
+            1,
+            "present must pair with the shown frame (1 scene pass), not the discarded unshown frame (2 scene passes)"
+        );
         assert_eq!(frames[0].passes[Stage::Present as usize], 1);
     }
 }

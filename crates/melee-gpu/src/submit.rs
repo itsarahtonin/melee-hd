@@ -19,7 +19,7 @@
 //! results back, or hands a frame on, waits for everything sent first ([`Ordered::drain`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 /// Bytes to write, as the renderer built them.
 enum Data {
@@ -48,17 +48,35 @@ struct Thread {
     /// Written bytes' buffers back from the thread, to write into again.
     spare: mpsc::Receiver<Vec<u8>>,
     spare_words: mpsc::Receiver<Vec<u32>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The thread's time writing, finishing encoders and submitting them, in nanoseconds,
     /// and the writes and their bytes (for the profile, `GX_PROFILE`).
     times: Arc<[AtomicU64; 5]>,
+}
+
+impl Thread {
+    /// Propagates the submission worker's panic (or termination) onto the render thread so a
+    /// failed worker never causes writes to be silently dropped while subsequent draws submit.
+    fn report_dead(&self) -> ! {
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && let Err(payload) = handle.join()
+        {
+            std::panic::resume_unwind(payload);
+        }
+        panic!("the submission thread stopped");
+    }
 }
 
 impl Drop for Thread {
     /// Submits everything sent before the thread ends.
     fn drop(&mut self) {
         self.tx = None;
-        if let Some(t) = self.thread.take() {
+        if let Some(t) = self
+            .thread
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = t.join();
         }
     }
@@ -130,7 +148,7 @@ impl Ordered {
             tx: Some(tx),
             spare,
             spare_words,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
             times,
         });
     }
@@ -150,15 +168,14 @@ impl Ordered {
         &self.queue
     }
 
-    fn send(&self, op: Op) -> Result<(), Op> {
-        match &self.thread {
-            Some(t) => {
-                t.tx.as_ref()
-                    .expect("the submission thread")
-                    .send(op)
-                    .map_err(|e| e.0)
-            }
-            None => Err(op),
+    fn send_to(t: &Thread, op: Op) {
+        if t.tx
+            .as_ref()
+            .expect("the submission thread")
+            .send(op)
+            .is_err()
+        {
+            t.report_dead();
         }
     }
 
@@ -169,7 +186,7 @@ impl Ordered {
                 let mut bytes = t.spare.try_recv().unwrap_or_default();
                 bytes.clear();
                 bytes.extend_from_slice(data);
-                let _ = self.send(Op::Write(buffer.clone(), offset, Data::Bytes(bytes)));
+                Self::send_to(t, Op::Write(buffer.clone(), offset, Data::Bytes(bytes)));
             }
             None => {
                 let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
@@ -186,7 +203,7 @@ impl Ordered {
                 let mut spare = t.spare.try_recv().unwrap_or_default();
                 spare.clear();
                 let data = Data::Bytes(std::mem::replace(bytes, spare));
-                let _ = self.send(Op::Write(buffer.clone(), offset, data));
+                Self::send_to(t, Op::Write(buffer.clone(), offset, data));
             }
             None => {
                 let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
@@ -203,7 +220,7 @@ impl Ordered {
                 let mut spare = t.spare_words.try_recv().unwrap_or_default();
                 spare.clear();
                 let data = Data::Words(std::mem::replace(words, spare));
-                let _ = self.send(Op::Write(buffer.clone(), offset, data));
+                Self::send_to(t, Op::Write(buffer.clone(), offset, data));
             }
             None => {
                 let _g = crate::lost::guard(crate::lost::Op::QueueWrite);
@@ -216,20 +233,24 @@ impl Ordered {
 
     /// Finishes and submits `encoder`, in its turn.
     pub(crate) fn submit(&self, encoder: wgpu::CommandEncoder) {
-        if let Err(Op::Submit(encoder)) = self.send(Op::Submit(encoder)) {
-            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
-            self.queue.submit([encoder.finish()]);
+        match &self.thread {
+            Some(t) => Self::send_to(t, Op::Submit(encoder)),
+            None => {
+                let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+                self.queue.submit([encoder.finish()]);
+            }
         }
     }
 
     /// Waits until everything sent is submitted.
     pub(crate) fn drain(&self) {
-        if self.thread.is_none() {
+        let Some(t) = &self.thread else {
             return;
-        }
+        };
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.send(Op::Sync(tx)).is_ok() {
-            rx.recv().expect("the submission thread stopped");
+        Self::send_to(t, Op::Sync(tx));
+        if rx.recv().is_err() {
+            t.report_dead();
         }
     }
 }

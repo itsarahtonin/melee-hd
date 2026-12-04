@@ -140,7 +140,8 @@ pub struct Post {
     /// Filtered down into the target, and into the intermediate picture.
     down: wgpu::RenderPipeline,
     down_mid: wgpu::RenderPipeline,
-    /// Scaled as the blit scales into the intermediate picture.
+    /// Scaled as the blit scales into the target and into the intermediate picture.
+    plain: wgpu::RenderPipeline,
     plain_mid: wgpu::RenderPipeline,
     sharpen: wgpu::RenderPipeline,
     sharpen_mid: wgpu::RenderPipeline,
@@ -290,6 +291,7 @@ impl Post {
         Post {
             down: pipeline("fs_down", format),
             down_mid: pipeline("fs_down", MID_FORMAT),
+            plain: pipeline("fs_plain", format),
             plain_mid: pipeline("fs_plain", MID_FORMAT),
             sharpen: pipeline("fs_sharpen", format),
             sharpen_mid: pipeline("fs_sharpen", MID_FORMAT),
@@ -454,43 +456,49 @@ impl Post {
         let preset_ready = matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_))
             && self.preset.is_ready();
         if preset_ready {
-            // Only open a device-wide validation error scope when the preset is actually ready to
-            // draw and no loader thread holds a scope on the same device. Finish and submit the
-            // preset's dedicated encoder inside the scope so deferred command-encoder / render-pass
-            // validation errors fail the preset cleanly without poisoning `encoder`.
-            let scope_guard = preset::try_lock_error_scope();
-            let scope = scope_guard
-                .as_ref()
-                .map(|_| device.push_error_scope(wgpu::ErrorFilter::Validation));
-            let mut preset_encoder = device.create_command_encoder(&Default::default());
-            self.encode_inner(
-                device,
-                queue,
-                &mut preset_encoder,
-                frame,
-                view,
-                rect,
-                filters,
-                timer,
-                false,
-            );
-            {
-                let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
-                queue.submit([preset_encoder.finish()]);
-            }
-            let err = scope.and_then(|s| pollster::block_on(s.pop()));
-            drop(scope_guard);
-            if let Some(e) = err {
-                self.preset.failed(e.to_string());
+            // Only draw a preset when we can hold both Validation and OutOfMemory error scopes so
+            // preset GPU or allocation errors never reach the device's uncaptured panic handler.
+            // If an abandoned background loader still holds the scope lock, fall back safely to
+            // the non-preset path for this frame instead of drawing the preset unchecked.
+            if let Some(scope_guard) = preset::try_lock_error_scope() {
+                let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let mut preset_encoder = device.create_command_encoder(&Default::default());
                 self.encode_inner(
-                    device, queue, encoder, frame, view, rect, filters, timer, false,
+                    device,
+                    queue,
+                    &mut preset_encoder,
+                    frame,
+                    view,
+                    rect,
+                    filters,
+                    timer,
+                    false,
+                    true,
                 );
-                return true;
+                {
+                    let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+                    queue.submit([preset_encoder.finish()]);
+                }
+                let oom_err = pollster::block_on(oom_scope.pop());
+                let val_err = pollster::block_on(val_scope.pop());
+                drop(scope_guard);
+                if let Some(e) = val_err.or(oom_err) {
+                    self.preset.failed(e.to_string());
+                    self.encode_inner(
+                        device, queue, encoder, frame, view, rect, filters, timer, false, false,
+                    );
+                    return true;
+                }
+                return false;
             }
-            return false;
+            self.encode_inner(
+                device, queue, encoder, frame, view, rect, filters, timer, false, false,
+            );
+            return true;
         }
         self.encode_inner(
-            device, queue, encoder, frame, view, rect, filters, timer, false,
+            device, queue, encoder, frame, view, rect, filters, timer, false, true,
         );
         true
     }
@@ -511,7 +519,7 @@ impl Post {
         timer: Option<&GpuTimer>,
     ) {
         self.encode_inner(
-            device, queue, encoder, frame, view, rect, filters, timer, true,
+            device, queue, encoder, frame, view, rect, filters, timer, true, true,
         );
     }
 
@@ -527,12 +535,15 @@ impl Post {
         filters: &Filters,
         timer: Option<&GpuTimer>,
         poll_preset: bool,
+        allow_preset: bool,
     ) {
         if poll_preset {
             self.want(device, queue, filters);
         }
         self.release_unused(filters);
-        if filters.screen != Screen::None
+        let use_screen = filters.screen != Screen::None
+            && (allow_preset || !matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_)));
+        if use_screen
             && self.encode_screen(
                 device,
                 queue,
@@ -577,8 +588,10 @@ impl Post {
             );
             let mid_group = mid.bind_group(device, &self.layout, &self.sampler, &self.params[0], 0);
             (&self.sharpen, mid_group)
-        } else {
+        } else if filters.supersampling > 1 {
             (&self.down, frame_group)
+        } else {
+            (&self.plain, frame_group)
         };
         let time = pass_time();
         pass_into(

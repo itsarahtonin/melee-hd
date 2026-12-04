@@ -380,6 +380,19 @@ impl Renderer {
             self.note("EFB copy read back to sample it another way");
             self.materialize(image.address);
         }
+        // Any GPU-resident copy overlapping the sampled byte range (e.g. a later copy written into
+        // the middle/tail of an earlier texture) must be materialized before hashing/reading RAM.
+        let sample_end = image.address.saturating_add(size);
+        let overlapping: Vec<u32> = self
+            .gpu_copies
+            .iter()
+            .filter(|(_, c)| c.footprint.overlaps_range(image.address, sample_end))
+            .map(|(&addr, _)| addr)
+            .collect();
+        for addr in overlapping {
+            self.note("EFB copy read back for overlapping sample");
+            self.materialize(addr);
+        }
         // Bytes the host holds as they are and no copy lies over never change: their hash
         // is kept.
         let copied = self.copied_over(image.address, size);
@@ -530,6 +543,26 @@ impl Renderer {
     /// which draws sample (`copy::Copied::scaled`), as Dolphin's scaled EFB copies are.
     pub(crate) fn gpu_copy(&mut self, r: &copy::Request) {
         let address = r.footprint.address;
+        // Retire or materialize any other GPU-resident copy whose block rows overlap this copy so
+        // sampling an earlier copy at its base address can never serve stale pre-overwrite pixels.
+        let (new_start, new_end) = r.footprint.span();
+        let new_packed = r.footprint.is_packed();
+        let overlaps: Vec<(u32, bool)> = self
+            .gpu_copies
+            .iter()
+            .filter(|&(&a, c)| a != address && c.footprint.overlaps(&r.footprint))
+            .map(|(&a, c)| {
+                let covered = new_packed && c.footprint.covered_by_range(new_start, new_end);
+                (a, covered)
+            })
+            .collect();
+        for (other, covered) in overlaps {
+            if covered {
+                self.gpu_copies.remove(&other);
+            } else {
+                self.materialize(other);
+            }
+        }
         let live = |id: u32| matches!(self.textures.get(id as usize), Some(Some(_)));
         let need_native = self.scale == 1 || self.copies_to_memory.contains(&r.format);
         let need_scaled = self.scale > 1;

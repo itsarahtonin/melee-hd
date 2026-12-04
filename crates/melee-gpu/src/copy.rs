@@ -64,6 +64,52 @@ impl Footprint {
     pub fn is_packed(&self) -> bool {
         self.rows <= 1 || self.stride == self.row_bytes
     }
+
+    /// Whether any block row of this copy overlaps `[start, end)`.
+    pub fn overlaps_range(&self, start: u32, end: u32) -> bool {
+        if start >= end || self.rows == 0 || self.row_bytes == 0 {
+            return false;
+        }
+        let (s0, e0) = self.span();
+        if e0 <= start || end <= s0 {
+            return false;
+        }
+        if self.is_packed() {
+            return true;
+        }
+        self.rows()
+            .any(|(a, len)| a < end && a.saturating_add(len) > start)
+    }
+
+    /// Whether every block row of this copy lies completely inside `[start, end)`.
+    pub fn covered_by_range(&self, start: u32, end: u32) -> bool {
+        if self.rows == 0 || self.row_bytes == 0 {
+            return true;
+        }
+        let (s0, e0) = self.span();
+        s0 >= start && e0 <= end
+    }
+
+    /// Whether any block row of this copy overlaps any block row of `other`.
+    pub fn overlaps(&self, other: &Footprint) -> bool {
+        if self.rows == 0 || self.row_bytes == 0 || other.rows == 0 || other.row_bytes == 0 {
+            return false;
+        }
+        let (s0, e0) = self.span();
+        let (s1, e1) = other.span();
+        if e0 <= s1 || e1 <= s0 {
+            return false;
+        }
+        if self.is_packed() && other.is_packed() {
+            return true;
+        }
+        if other.is_packed() {
+            return self.overlaps_range(s1, e1);
+        }
+        other
+            .rows()
+            .any(|(a, len)| self.overlaps_range(a, a.saturating_add(len)))
+    }
 }
 
 /// Block width and height (log 2) and bytes per block of a copy's texture format, as the

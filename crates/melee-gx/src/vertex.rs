@@ -220,6 +220,21 @@ pub fn fetch(
     mem: &dyn Memory,
     out: &mut Vec<u8>,
 ) -> usize {
+    fetch_with_reach(cp, layout, count, data, mem, out, |_, _, _| {})
+}
+
+/// Like [`fetch`], also reporting each indexed attribute's reached `(attr_index, base, len)` in
+/// the same single pass over `data` so callers like mesh building don't scan the primitive stream
+/// twice.
+pub fn fetch_with_reach(
+    cp: &[u32; 256],
+    layout: &[Attr],
+    count: u32,
+    data: &[u8],
+    mem: &dyn Memory,
+    out: &mut Vec<u8>,
+    mut on_reach: impl FnMut(usize, u32, u32),
+) -> usize {
     let index_at = |src: Source, at: usize| -> u32 {
         if src == Source::Index8 {
             u32::from(data[at])
@@ -234,6 +249,7 @@ pub fn fetch(
         size += attr.size as usize;
     }
     reach(cp, layout, count, data, |i, base, len| {
+        on_reach(i, base, len);
         arrays[i] = mem.view(base, len as usize);
     });
     // Each attribute's registers, read once for the draw.
