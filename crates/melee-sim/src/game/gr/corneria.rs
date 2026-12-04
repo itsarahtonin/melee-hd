@@ -749,11 +749,15 @@ pub fn init_ship(r: &mut Running, gobj: GObjId) {
     jobj::clear_flags(&mut r.game.objs.jobjs, whole, jobj::HIDDEN);
     let broken = nth_joint(r.game, gobj, 5);
     jobj::set_flags(&mut r.game.objs.jobjs, broken, jobj::HIDDEN);
-    let front = zako::new_config(r.game, r.data, FRONT_LINES, 1, CodeRef(SPLASH_FRONT), 0.3);
-    let back = zako::new_config(r.game, r.data, BACK_LINES, 2, CodeRef(SPLASH_BACK), 0.3);
+    let (front, front_id) =
+        zako::new_config(r.game, r.data, FRONT_LINES, 1, CodeRef(SPLASH_FRONT), 0.3);
+    let (back, back_id) =
+        zako::new_config(r.game, r.data, BACK_LINES, 2, CodeRef(SPLASH_BACK), 0.3);
     let v = r.game.grounds[gid.0].u.corneria();
     v.splash_config = front;
+    v.splash_config_id = Some(front_id);
     v.splash_config2 = back;
+    v.splash_config2_id = Some(back_id);
     setup::add_start_hook(r.game, gobj, CodeRef(SHIP_START));
     r.game.grounds[gid.0].pass_flags.b012 = 1;
     let deck = nth_joint(r.game, gobj, 8);
@@ -779,13 +783,13 @@ pub fn proc_ship(r: &mut Running, gobj: GObjId) {
             let depth = reg(r.game.grounds[gid.0].u.corneria().sink_depth);
             let height = mem(fp::fmsubs(-35.0, reg(scale(r.game)), depth));
             let v = r.game.grounds[gid.0].u.corneria();
-            let config = if front {
-                v.splash_config
+            let (config, config_id) = if front {
+                (v.splash_config, v.splash_config_id)
             } else {
-                v.splash_config2
+                (v.splash_config2, v.splash_config2_id)
             };
             let part = nth_joint(r.game, gobj, 0);
-            zako::run_config(r, config, part, height);
+            zako::run_config_id(r, config, config_id, part, height);
         }
         guns(r, gobj);
         debug_talk(r);

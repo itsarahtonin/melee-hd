@@ -789,39 +789,48 @@ fn status_at(blocks: &[GreensBlock], i: i32) -> u32 {
 #[doc(alias = "grGreens_802150C4")]
 pub fn link_corners(r: &mut Running, gobj: GObjId, col: i32, row: i32) {
     let g = ground_of(r.game, gobj);
-    let b = blocks(r.game, g).clone();
-    let st = |rr: i32, cc: i32| status_at(&b, rr * COLS as i32 + cc);
-    let joint = |rr: i32, cc: i32| b[at(rr, cc)].coll_joint;
-    let link = |r: &mut Running, a: i32, c: i32| r.game.geometry_mut().link_joints(a, c);
-    if row > 0 && col > 0 && st(row - 1, col - 1) == 3 {
-        if st(row - 1, col) == 3 {
-            link(r, joint(row - 1, col - 1), joint(row - 1, col));
-        } else if st(row, col - 1) == 3 {
-            link(r, joint(row - 1, col - 1), joint(row, col - 1));
+    let mut pairs = [(0i32, 0i32); 4];
+    let mut n = 0usize;
+    {
+        let b = &r.game.grounds[g.0].u.greens().blocks;
+        let st = |rr: i32, cc: i32| status_at(b, rr * COLS as i32 + cc);
+        let joint = |rr: i32, cc: i32| b[at(rr, cc)].coll_joint;
+        let mut push = |a: i32, c: i32| {
+            pairs[n] = (a, c);
+            n += 1;
+        };
+        if row > 0 && col > 0 && st(row - 1, col - 1) == 3 {
+            if st(row - 1, col) == 3 {
+                push(joint(row - 1, col - 1), joint(row - 1, col));
+            } else if st(row, col - 1) == 3 {
+                push(joint(row - 1, col - 1), joint(row, col - 1));
+            }
+        }
+        if row < 4 && col > 0 && st(row + 1, col - 1) == 3 {
+            if st(row + 1, col) == 3 {
+                push(joint(row + 1, col - 1), joint(row + 1, col));
+            } else if st(row, col - 1) == 3 {
+                push(joint(row + 1, col - 1), joint(row, col - 1));
+            }
+        }
+        if row > 0 && col < 5 && st(row - 1, col + 1) == 3 {
+            if st(row - 1, col) == 3 {
+                push(joint(row - 1, col + 1), joint(row - 1, col));
+            } else if st(row, col + 1) == 3 {
+                push(joint(row - 1, col + 1), joint(row, col + 1));
+            }
+        }
+        if row < 4 && col < 5 && st(row + 1, col + 1) == 3 {
+            if st(row + 1, col) == 3 {
+                push(joint(row + 1, col + 1), joint(row + 1, col));
+            } else if st(row, col - 1) == 3 {
+                push(joint(row + 1, col + 1), joint(row, col + 1));
+            }
         }
     }
-    if row < 4 && col > 0 && st(row + 1, col - 1) == 3 {
-        if st(row + 1, col) == 3 {
-            link(r, joint(row + 1, col - 1), joint(row + 1, col));
-        } else if st(row, col - 1) == 3 {
-            link(r, joint(row + 1, col - 1), joint(row, col - 1));
-        }
-    }
-    if row > 0 && col < 5 && st(row - 1, col + 1) == 3 {
-        if st(row - 1, col) == 3 {
-            link(r, joint(row - 1, col + 1), joint(row - 1, col));
-        } else if st(row, col + 1) == 3 {
-            link(r, joint(row - 1, col + 1), joint(row, col + 1));
-        }
-    }
-    if row < 4 && col < 5 && st(row + 1, col + 1) == 3 {
-        if st(row + 1, col) == 3 {
-            link(r, joint(row + 1, col + 1), joint(row + 1, col));
-            return;
-        }
-        if st(row, col - 1) == 3 {
-            link(r, joint(row + 1, col + 1), joint(row, col + 1));
-        }
+    let geo = r.game.geometry_mut();
+    for &(a, c) in &pairs[..n] {
+        geo.link_joints(a, c);
     }
 }
 
@@ -1237,35 +1246,36 @@ pub fn link_blocks(r: &mut Running, gobj: GObjId) {
     let g = ground_of(r.game, gobj);
     for row in 0..5i32 {
         for col in 0..6i32 {
-            let b = blocks(r.game, g).clone();
-            let me = &b[at(row, col)];
-            if me.flag(5) {
-                let coll_joint = me.coll_joint;
-                let resting = |rr: i32, cc: i32| b[at(rr, cc)].status() == 3;
-                if row > 0 && resting(row - 1, col) {
-                    r.game
-                        .geometry_mut()
-                        .link_joints(coll_joint, b[at(row - 1, col)].coll_joint);
+            let idx = at(row, col);
+            let (flag5, flag6) = {
+                let b = &r.game.grounds[g.0].u.greens().blocks[idx];
+                (b.flag(5), b.flag(6))
+            };
+            if flag5 {
+                let (coll_joint, neighbors) = {
+                    let b = &r.game.grounds[g.0].u.greens().blocks;
+                    let coll_joint = b[idx].coll_joint;
+                    let resting = |rr: i32, cc: i32| {
+                        (b[at(rr, cc)].status() == 3).then(|| b[at(rr, cc)].coll_joint)
+                    };
+                    (
+                        coll_joint,
+                        [
+                            (row > 0).then(|| resting(row - 1, col)).flatten(),
+                            (col > 0).then(|| resting(row, col - 1)).flatten(),
+                            (row < 4).then(|| resting(row + 1, col)).flatten(),
+                            (col < 5).then(|| resting(row, col + 1)).flatten(),
+                        ],
+                    )
+                };
+                let geo = r.game.geometry_mut();
+                for neighbor in neighbors.into_iter().flatten() {
+                    geo.link_joints(coll_joint, neighbor);
                 }
-                if col > 0 && resting(row, col - 1) {
-                    r.game
-                        .geometry_mut()
-                        .link_joints(coll_joint, b[at(row, col - 1)].coll_joint);
-                }
-                if row < 4 && resting(row + 1, col) {
-                    r.game
-                        .geometry_mut()
-                        .link_joints(coll_joint, b[at(row + 1, col)].coll_joint);
-                }
-                if col < 5 && resting(row, col + 1) {
-                    r.game
-                        .geometry_mut()
-                        .link_joints(coll_joint, b[at(row, col + 1)].coll_joint);
-                }
-                blocks(r.game, g)[at(row, col)].set_flag(5, false);
-            } else if me.flag(6) {
+                blocks(r.game, g)[idx].set_flag(5, false);
+            } else if flag6 {
                 link_corners(r, gobj, col, row);
-                blocks(r.game, g)[at(row, col)].set_flag(6, false);
+                blocks(r.game, g)[idx].set_flag(6, false);
             }
         }
     }

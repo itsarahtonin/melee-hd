@@ -309,25 +309,22 @@ pub fn hit_by_fighters(r: &mut Running, gobj: GObjId) {
                 continue;
             }
             for n in 0..usize::from(me.hurtbox_count) {
-                let mut hit = r.game.fighters[f.0].hitboxes[hi].clone();
-                let hs = r.game.fighters[f.0].scale.y;
-                let ms = item(r.game, gobj).scl;
-                let mut hurt = item(r.game, gobj).hurtboxes[n].clone();
-                let touch = hitcapsule::hits_hurtbox(
-                    &mut r.game.objs,
-                    r.data,
-                    &mut hit,
-                    &mut hurt,
-                    None,
-                    false,
-                    hs,
-                    ms,
-                    0.0,
-                );
-                item_mut(r.game, gobj).hurtboxes[n] = hurt;
-                let h = &mut r.game.fighters[f.0].hitboxes[hi];
-                h.hurt_coll_pos = hit.hurt_coll_pos;
-                h.coll_distance = hit.coll_distance;
+                let touch = {
+                    let game = &mut *r.game;
+                    let fp = &mut game.fighters[f.0];
+                    let ip = &mut game.items[me_id.0];
+                    hitcapsule::hits_hurtbox(
+                        &mut game.objs,
+                        r.data,
+                        &mut fp.hitboxes[hi],
+                        &mut ip.hurtboxes[n],
+                        None,
+                        false,
+                        fp.scale.y,
+                        ip.scl,
+                        0.0,
+                    )
+                };
                 if !touch {
                     continue;
                 }
@@ -564,51 +561,55 @@ pub fn hit_by_items(r: &mut Running, gobj: GObjId) {
                 continue;
             }
             if item(r.game, g).hitboxes[hi].hit.element == ELEMENT_INERT {
+                let other_id = super::item_of(r.game, g);
+                let hurtbox_count = usize::from(me.hurtbox_count);
                 // An inert box only notes that it touched the item, every hurtbox tested.
-                for n in 0..usize::from(me.hurtbox_count) {
-                    let mut hit = item(r.game, g).hitboxes[hi].hit.clone();
-                    let (hs, ms) = (item(r.game, g).scl, item(r.game, gobj).scl);
-                    let mut hurt = item(r.game, gobj).hurtboxes[n].clone();
-                    let touch = hitcapsule::touches_hurtbox(
-                        &mut r.game.objs,
-                        r.data,
-                        &mut hit,
-                        &mut hurt,
-                        None,
-                        hs,
-                        ms,
-                        0.0,
-                    );
-                    item_mut(r.game, gobj).hurtboxes[n] = hurt;
-                    let ip = item_mut(r.game, g);
-                    let h = &mut ip.hitboxes[hi].hit;
-                    h.hurt_coll_pos = hit.hurt_coll_pos;
-                    h.coll_distance = hit.coll_distance;
+                for n in 0..hurtbox_count {
+                    let touch = {
+                        let game = &mut *r.game;
+                        let [att, def] = game
+                            .items
+                            .get_disjoint_mut([other_id.0, me_id.0])
+                            .expect("distinct items");
+                        hitcapsule::touches_hurtbox(
+                            &mut game.objs,
+                            r.data,
+                            &mut att.hitboxes[hi].hit,
+                            &mut def.hurtboxes[n],
+                            None,
+                            att.scl,
+                            def.scl,
+                            0.0,
+                        )
+                    };
                     if touch {
+                        let ip = item_mut(r.game, g);
                         super::set_flag(&mut ip.hurt_flags, 6, true);
                         ip.toucher = Some(gobj);
                     }
                 }
             } else if me.invincibility != 2 {
-                for n in 0..usize::from(me.hurtbox_count) {
-                    let mut hit = item(r.game, g).hitboxes[hi].hit.clone();
-                    let (hs, ms) = (item(r.game, g).scl, item(r.game, gobj).scl);
-                    let mut hurt = item(r.game, gobj).hurtboxes[n].clone();
-                    let touch = hitcapsule::hits_hurtbox(
-                        &mut r.game.objs,
-                        r.data,
-                        &mut hit,
-                        &mut hurt,
-                        None,
-                        false,
-                        hs,
-                        ms,
-                        0.0,
-                    );
-                    item_mut(r.game, gobj).hurtboxes[n] = hurt;
-                    let h = &mut item_mut(r.game, g).hitboxes[hi].hit;
-                    h.hurt_coll_pos = hit.hurt_coll_pos;
-                    h.coll_distance = hit.coll_distance;
+                let other_id = super::item_of(r.game, g);
+                let hurtbox_count = usize::from(me.hurtbox_count);
+                for n in 0..hurtbox_count {
+                    let touch = {
+                        let game = &mut *r.game;
+                        let [att, def] = game
+                            .items
+                            .get_disjoint_mut([other_id.0, me_id.0])
+                            .expect("distinct items");
+                        hitcapsule::hits_hurtbox(
+                            &mut game.objs,
+                            r.data,
+                            &mut att.hitboxes[hi].hit,
+                            &mut def.hurtboxes[n],
+                            None,
+                            false,
+                            att.scl,
+                            def.scl,
+                            0.0,
+                        )
+                    };
                     if touch {
                         item_hits_item(r, g, hi, gobj);
                         break;

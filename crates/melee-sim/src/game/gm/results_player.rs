@@ -54,13 +54,13 @@ impl Running<'_> {
                 self.game.results.data.players[i].stats_position = p;
             }
         }
-        let me = self.results_end().clone();
+        let outcome = self.results_end().outcome;
         let d = &self.game.results.data;
         let frames = d.frames as u32;
         if frames == 0 && d.pause_first {
             self.game.set_db_pause_flag(0);
         }
-        let cancel = canceled(me.outcome);
+        let cancel = canceled(outcome);
         match frames {
             0xA2 => {
                 if !cancel {
@@ -79,13 +79,15 @@ impl Running<'_> {
                 if cancel {
                     self.sfx_play(0xC350, 0x7F, 0x40);
                 } else {
-                    let w = &me.player_standings[usize::from(self.game.results.data.team_best)];
-                    let (ck, fk, team) = (w.ckind, w.ftkind, w.team);
+                    let team_best = usize::from(self.game.results.data.team_best);
+                    let me = self.results_end();
+                    let w = &me.player_standings[team_best];
+                    let (ck, fk, team, is_teams) = (w.ckind, w.ftkind, w.team, me.is_teams == 1);
                     self.announce_winner(
                         i32::from(ck.raw()),
                         i32::from(fk.raw()),
                         i32::from(team),
-                        me.is_teams == 1,
+                        is_teams,
                     );
                 }
             }

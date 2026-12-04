@@ -42,19 +42,14 @@ fn part_mask(parts: u32) -> u32 {
 /// and textures', its first shape's), the references', then the children's if `recurse`
 /// (not entering instances').
 #[doc(alias = "RObjForeachAnim")]
+/// Every animation (`AObj`) on a joint `j` (and its descendants if `recurse`) selected by `mask`,
+/// handing each animation to `f` as the walk reaches it (what `f` does to the animations changes
+/// nothing the walk reads).
 #[doc(alias = "TObjForeachAnim")]
 #[doc(alias = "HSD_ForeachAnim")]
 #[doc(alias = "grAnime_801C7228")]
 #[doc(alias = "grAnime_801C70E0")]
 #[doc(alias = "grAnime_801C706C")]
-pub fn joint_anims(objs: &mut Objects, j: JObjId, mask: u32, recurse: bool) -> Vec<AObjId> {
-    let mut out = Vec::new();
-    walk(objs, j, mask, recurse, &mut |_, a| out.push(a));
-    out
-}
-
-/// [`joint_anims`] handing each animation to `f` as the walk reaches it (what `f` does to the
-/// animations changes nothing the walk reads).
 pub fn each_joint_anim(
     objs: &mut Objects,
     j: JObjId,

@@ -510,15 +510,15 @@ pub fn init_cars(r: &mut Running, gobj: GObjId) {
     r.game.grounds[g.0].u.onett_car().set_waiting(true);
 }
 
-/// The fighters, first to last (`HSD_GObjPLinkHead[HSD_GOBJ_PLINK_FIGHTER]`).
-fn fighters(game: &Game) -> Vec<GObjId> {
-    let mut out = Vec::new();
+/// Counts the fighter GObjs (`HSD_GObjPLinkHead[HSD_GOBJ_PLINK_FIGHTER]`).
+fn fighter_count(game: &Game) -> i32 {
+    let mut count = 0;
     let mut at = game.world.first_in(P_LINK_FIGHTER);
     while let Some(f) = at {
-        out.push(f);
+        count += 1;
         at = game.world.gobjs[f.0].next;
     }
-    out
+    count
 }
 
 /// A car's joint's x.
@@ -621,11 +621,12 @@ pub fn proc_cars(r: &mut Running, gobj: GObjId) {
         }
         2 => {
             if v.timer_a != 0 {
-                let all = fighters(r.game);
-                let count = all.len() as i32;
+                let count = fighter_count(r.game);
                 let v = r.game.grounds[g.0].u.onett_car();
                 v.timer_a = v.timer_a.wrapping_sub(1);
-                for f in all {
+                let mut at = r.game.world.first_in(P_LINK_FIGHTER);
+                while let Some(f) = at {
+                    at = r.game.world.gobjs[f.0].next;
                     if !on_street(r, f) {
                         continue;
                     }
@@ -709,7 +710,9 @@ pub fn proc_cars(r: &mut Running, gobj: GObjId) {
                 1 => {
                     let edge = fp::fadds(reg(right), reg(p.f(r.data, p::HORN_X)));
                     if reg(car_x(r.game, car_j)) <= edge {
-                        for f in fighters(r.game) {
+                        let mut at = r.game.world.first_in(P_LINK_FIGHTER);
+                        while let Some(f) = at {
+                            at = r.game.world.gobjs[f.0].next;
                             if on_street(r, f) {
                                 r.game.objs.rng.below(3);
                                 scream(r, i32::from(saved));

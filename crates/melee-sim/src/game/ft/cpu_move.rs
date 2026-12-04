@@ -899,13 +899,18 @@ impl Running<'_> {
         {
             return false;
         }
-        let geo = self.game.geometry.as_mut().expect("no collision geometry");
-        let islands: Vec<_> = geo.floor_islands().collect();
-        for island in islands {
+        let mut island = self
+            .game
+            .geometry
+            .as_ref()
+            .expect("no collision geometry")
+            .first_floor_island();
+        while let Some(id) = island {
             let fpp = &self.game.fighters[f.0];
             let (pos, right) = (fpp.cur_pos, fpp.facing_dir > 0.0);
             let geo = self.game.geometry.as_mut().expect("no collision geometry");
-            let isl = *geo.island(island);
+            let isl = *geo.island(id);
+            island = isl.next;
             // Facing right, an island's left end ahead; facing left, its right end.
             let (end, dx, dy) = if right {
                 let e = isl.left;

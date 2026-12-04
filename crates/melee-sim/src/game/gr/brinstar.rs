@@ -418,8 +418,11 @@ pub fn init_stage(r: &mut Running, gobj: GObjId) {
     material::item_hurtbox_on(r.game, bubbles);
     r.game.grounds[g.0].u.zebes_stage().platform_item = Some(bubbles);
     reset_bubbles(r, gobj);
-    let config = zako::new_config(r.game, r.data, STAGE_LINES, 10, CodeRef(STAGE_BUBBLES), 1.0);
-    r.game.grounds[g.0].u.zebes_stage().spawn_config = config;
+    let (config, config_id) =
+        zako::new_config(r.game, r.data, STAGE_LINES, 10, CodeRef(STAGE_BUBBLES), 1.0);
+    let st = r.game.grounds[g.0].u.zebes_stage();
+    st.spawn_config = config;
+    st.spawn_config_id = Some(config_id);
     r.game.geometry_mut().set_always_near(0);
     super::ground::update_map_coll(r.game, r.data, gobj);
 }
@@ -557,9 +560,10 @@ pub fn proc_stage(r: &mut Running, gobj: GObjId) {
         r.game.geometry_mut().disable_joint(0);
     }
     let (level, _) = acid_level_and_step(r.game);
-    let config = r.game.grounds[g.0].u.zebes_stage().spawn_config;
+    let st = r.game.grounds[g.0].u.zebes_stage();
+    let (config, config_id) = (st.spawn_config, st.spawn_config_id);
     let j = nth_joint(r.game, gobj, 0xE);
-    zako::run_config(r, config, j, level);
+    zako::run_config_id(r, config, config_id, j, level);
     super::ground::update_map_coll(r.game, r.data, gobj);
     let level = r.game.gr.wind_level;
     r.game.gr.wind_level = crate::lb::wind::tick(&mut r.game.gr.winds, level);
@@ -822,7 +826,7 @@ pub fn init_island(r: &mut Running, gobj: GObjId) {
         anim_part: 0xD,
     };
     v.last_state = 0;
-    let config = zako::new_config(
+    let (config, config_id) = zako::new_config(
         r.game,
         r.data,
         ISLAND_LINES,
@@ -830,7 +834,9 @@ pub fn init_island(r: &mut Running, gobj: GObjId) {
         CodeRef(ISLAND_BUBBLES),
         1.0,
     );
-    r.game.grounds[g.0].u.zebes_island().spawn_config = config;
+    let isl = r.game.grounds[g.0].u.zebes_island();
+    isl.spawn_config = config;
+    isl.spawn_config_id = Some(config_id);
     super::ground::update_map_coll(r.game, r.data, gobj);
 }
 
@@ -857,9 +863,10 @@ pub fn proc_island(r: &mut Running, gobj: GObjId) {
         r.game.gr.zebes.bounds[1] = world(r, j, RIGHT_BOUND);
     }
     let (level, _) = acid_level_and_step(r.game);
-    let config = r.game.grounds[g.0].u.zebes_island().spawn_config;
+    let isl = r.game.grounds[g.0].u.zebes_island();
+    let (config, config_id) = (isl.spawn_config, isl.spawn_config_id);
     let j = nth_joint(r.game, gobj, 1);
-    zako::run_config(r, config, j, level);
+    zako::run_config_id(r, config, config_id, j, level);
     super::ground::update_map_coll(r.game, r.data, gobj);
 }
 

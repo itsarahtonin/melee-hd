@@ -324,10 +324,11 @@ pub struct SpawnConfig {
     pub spawns: Vec<[crate::vec::Vec3; 2]>,
 }
 
-/// A new spawn configuration, `grZakoGenerator_801CA394`: its address. Its spawns' block is
-/// uncleared heap, written as each line is first placed (`grZakoGenerator_801CA43C`): until
-/// then it holds what the block held, which a session's heap image knows (docs/engine.md, a
-/// session's heap leftovers), else zero.
+/// A new spawn configuration, `grZakoGenerator_801CA394`: its console heap address (0 when the
+/// allocator model is off) and its scene-local table index. Its spawns' block is uncleared heap,
+/// written as each line is first placed (`grZakoGenerator_801CA43C`): until then it holds what the
+/// block held, which a session's heap image knows (docs/engine.md, a session's heap leftovers),
+/// else zero.
 #[doc(alias = "grZakoGenerator_801CA394")]
 pub fn new_config(
     game: &mut Game,
@@ -336,7 +337,7 @@ pub fn new_config(
     count: i32,
     callback: super::super::handles::CodeRef,
     chance: f32,
-) -> u32 {
+) -> (u32, u16) {
     let addr = crate::hsd::heap::mem_alloc(0x1C);
     let spawns_addr = crate::hsd::heap::mem_alloc((count * 0x18) as u32);
     let left = crate::hsd::heap::image_on()
@@ -364,6 +365,8 @@ pub fn new_config(
             [v(0), v(0xC)]
         })
         .collect();
+    let id =
+        u16::try_from(game.gr.spawn_configs.len()).expect("grzakogenerator.c: too many configs");
     game.gr.spawn_configs.push(SpawnConfig {
         addr,
         spawns_addr,
@@ -375,7 +378,7 @@ pub fn new_config(
         spare: 0,
         spawns,
     });
-    addr
+    (addr, id)
 }
 
 /// The spawn configuration at `addr`.
@@ -387,9 +390,7 @@ pub fn config(game: &mut Game, addr: u32) -> &mut SpawnConfig {
         .expect("grzakogenerator.c: a spawn configuration")
 }
 
-/// Runs a spawn configuration, `grZakoGenerator_801CA43C`: its lines placed in `jobj`, and for
-/// each crossing `height`, by chance, a callback at the crossing (a random point along a flat
-/// line). How many called back.
+/// Runs a spawn configuration by its console address (for leaf checks and imported snapshots).
 #[doc(alias = "grZakoGenerator_801CA43C")]
 pub fn run_config(
     r: &mut Running,
@@ -397,10 +398,35 @@ pub fn run_config(
     jobj: Option<crate::hsd::jobj::JObjId>,
     height: f32,
 ) -> i32 {
-    if addr == 0 || jobj.is_none() {
+    run_config_id(r, addr, None, jobj, height)
+}
+
+/// Runs a spawn configuration, `grZakoGenerator_801CA43C`: looks it up by scene-local `id` when
+/// present (so heapless Slippi matches where `addr == 0` still run Brinstar lava bubbles and
+/// Corneria splashes and draw RNG identically), falling back to `addr` for imported snapshots.
+pub fn run_config_id(
+    r: &mut Running,
+    addr: u32,
+    id: Option<u16>,
+    jobj: Option<crate::hsd::jobj::JObjId>,
+    height: f32,
+) -> i32 {
+    if jobj.is_none() {
         return 0;
     }
-    let c = config(r.game, addr);
+    let idx = if let Some(id) = id {
+        usize::from(id)
+    } else if addr == 0 {
+        return 0;
+    } else {
+        r.game
+            .gr
+            .spawn_configs
+            .iter()
+            .position(|c| c.addr == addr)
+            .expect("grzakogenerator.c: a spawn configuration")
+    };
+    let c = &r.game.gr.spawn_configs[idx];
     let (descs, count) = (c.descs, c.count);
     let lines = match c.callback.0 {
         super::brinstar::STAGE_BUBBLES | super::brinstar::ISLAND_BUBBLES => {
@@ -420,12 +446,12 @@ pub fn run_config(
             jobj,
             Some(lines[2 * i + 1]),
         );
-        config(r.game, addr).spawns[i] = [p0, p1];
+        r.game.gr.spawn_configs[idx].spawns[i] = [p0, p1];
     }
     let h = reg(height);
     let mut spawned = 0;
     for i in 0..count {
-        let c = config(r.game, addr);
+        let c = &r.game.gr.spawn_configs[idx];
         let [p0, p1] = c.spawns[i as usize];
         let (chance, cb) = (reg(c.chance), c.callback);
         let (y0, y1) = (reg(p0.y), reg(p1.y));
@@ -457,4 +483,69 @@ pub fn run_config(
         }
     }
     spawned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::handles::CodeRef;
+
+    #[test]
+    fn heapless_spawn_configs_get_distinct_ids_and_do_not_skip_on_zero_addr() {
+        let mut game = Game::default();
+        let data = melee_data::archive::Archives::default();
+        // With no allocator model lent, `mem_alloc` returns 0 for both configs.
+        let (addr0, id0) = new_config(
+            &mut game,
+            &data,
+            super::super::corneria::FRONT_LINES,
+            1,
+            CodeRef(super::super::corneria::SPLASH_FRONT),
+            0.0,
+        );
+        let (addr1, id1) = new_config(
+            &mut game,
+            &data,
+            super::super::corneria::BACK_LINES,
+            2,
+            CodeRef(super::super::corneria::SPLASH_BACK),
+            0.0,
+        );
+        assert_eq!((addr0, addr1), (0, 0));
+        assert_eq!((id0, id1), (0, 1));
+        assert_eq!(game.gr.spawn_configs.len(), 2);
+        assert_eq!(
+            game.gr.spawn_configs[usize::from(id0)].callback.0,
+            super::super::corneria::SPLASH_FRONT
+        );
+        assert_eq!(
+            game.gr.spawn_configs[usize::from(id1)].callback.0,
+            super::super::corneria::SPLASH_BACK
+        );
+        // Running with a real JObj on the heapless second config (chance = 0.0) exercises its
+        // line placement and crossing check, drawing RNG when a line crosses height, rather than
+        // returning early because `addr == 0`.
+        let mut jobj = crate::hsd::jobj::JObj::default();
+        jobj.scale = crate::vec::Vec3::new(1.0, 1.0, 1.0);
+        jobj.mtx = crate::mtx::Mtx34::srt(jobj.scale, Default::default(), Default::default(), None);
+        let j = crate::hsd::jobj::JObjId(game.objs.jobjs.pool.alloc(jobj));
+        let lines = super::super::corneria::lines(super::super::corneria::BACK_LINES);
+        let height = (lines[0].y + lines[1].y) * 0.5;
+        let seed_before = game.objs.rng.seed;
+        let mut r = Running {
+            game: &mut game,
+            data: &data,
+        };
+        let spawned = run_config_id(&mut r, 0, Some(id1), Some(j), height);
+        assert_eq!(spawned, 0);
+        assert_eq!(
+            r.game.gr.spawn_configs[usize::from(id1)].spawns[0],
+            [lines[0], lines[1]],
+            "heapless config must place its spawn lines instead of returning early on addr == 0"
+        );
+        assert_ne!(
+            r.game.objs.rng.seed, seed_before,
+            "heapless config must execute crossing RNG draws rather than skipping on addr == 0"
+        );
+    }
 }

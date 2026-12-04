@@ -173,8 +173,10 @@ impl Running<'_> {
         // `_HSD_RObjForgetMemory`: the expressions' argument buffer, from the old heap.
         o.robjs.arg_buf = None;
         o.forget_heap();
-        // The stage objects' user data went with the heap too (`Ground_801C0378`'s blocks).
+        // The stage objects' user data and spawn configs went with the heap too (`Ground_801C0378`,
+        // `grZakoGenerator_801CA394`'s blocks).
         self.game.grounds.retire();
+        self.game.gr.raw_parts_mut().spawn_configs.clear();
     }
 
     /// The objects of the scene's heap as the game lays them out, into the heap's image as the

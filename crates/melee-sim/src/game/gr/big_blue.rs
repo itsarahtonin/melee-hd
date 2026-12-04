@@ -2336,9 +2336,14 @@ fn racing(state: u32) -> bool {
 #[doc(alias = "grBigBlue_801ECB50")]
 pub fn manage_cars(r: &mut Running, gobj: GObjId) {
     let g = ground_of(r.game, gobj);
-    let ranks = r.game.grounds[g.0].u.bigblue_cars().ranks.clone();
-    let mut free = ranks.iter().filter(|&&v| v == 0).count() as i32;
-    let mut reserved = ranks.iter().filter(|&&v| v == 2).count() as i32;
+    let (mut free, mut reserved) = r.game.grounds[g.0]
+        .u
+        .bigblue_cars()
+        .ranks
+        .iter()
+        .fold((0i32, 0i32), |(f, res), &v| {
+            (f + i32::from(v == 0), res + i32::from(v == 2))
+        });
     if free == 0 {
         let mut pick = randi(r.game, reserved);
         let v = r.game.grounds[g.0].u.bigblue_cars();

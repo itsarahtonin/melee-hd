@@ -709,11 +709,14 @@ impl Running<'_> {
     /// running on and the rows shown.
     #[doc(alias = "fn_80177920")]
     pub(super) fn results_wait(&mut self, gobj: GObjId) {
-        let me = self.results_end().clone();
+        let pkinds: [_; 4] = {
+            let me = self.results_end();
+            std::array::from_fn(|i| me.player_standings[i].pkind)
+        };
         let pads = &self.game.pads;
         let mut humans = 0;
-        for i in 0..4 {
-            if me.player_standings[i].pkind == PlayerKind::Human && pads.master[i].err == 0 {
+        for (i, &pkind) in pkinds.iter().enumerate() {
+            if pkind == PlayerKind::Human && pads.master[i].err == 0 {
                 humans += 1;
                 if pads.copy[i].trigger != 0 {
                     self.game.results.data.state = 3;
@@ -1215,7 +1218,10 @@ impl Running<'_> {
     #[doc(alias = "fn_8017435C")]
     #[doc(alias = "fn_80178050")]
     pub(super) fn results_stats_frame(&mut self, gobj: GObjId) {
-        let me = self.results_end().clone();
+        let pkinds: [_; 4] = {
+            let me = self.results_end();
+            std::array::from_fn(|i| me.player_standings[i].pkind)
+        };
         let j = match self.game.world.gobj(gobj).obj {
             Some(Obj::JObj(j)) => Some(j),
             other => panic!("the results' model holds {other:?}"),
@@ -1225,7 +1231,7 @@ impl Running<'_> {
         if frame >= 50.0 && self.game.results.data.phase == 0 {
             crate::lb::anim::set_framerate(&mut self.game.objs, j, 0.0);
             self.game.results.data.phase = 1;
-            let no_human = !(0..4).any(|i| me.player_standings[i].pkind == PlayerKind::Human);
+            let no_human = !pkinds.iter().any(|&k| k == PlayerKind::Human);
             self.game.results.no_human = i32::from(no_human);
             self.game.results.data.end_frames = if no_human { 0x14 } else { 0x0A };
         }
@@ -1236,8 +1242,8 @@ impl Running<'_> {
         }
         if phase == 1 {
             self.game.results.data.phase = 2;
-            for k in 0..4 {
-                match me.player_standings[k].pkind.get() {
+            for (k, &pkind) in pkinds.iter().enumerate() {
+                match pkind.get() {
                     PlayerKind::None => self.game.results.data.players[k].done = true,
                     PlayerKind::Human => self.stats_page(k),
                     PlayerKind::Cpu => {
@@ -1249,8 +1255,7 @@ impl Running<'_> {
             }
         }
         let no_human = self.game.results.no_human != 0;
-        for k in 0..4 {
-            let kind = me.player_standings[k].pkind;
+        for (k, &kind) in pkinds.iter().enumerate() {
             let s = self.game.pads.copy[k];
             if kind == PlayerKind::Human {
                 if !self.game.results.data.players[k].done {
@@ -1303,8 +1308,8 @@ impl Running<'_> {
                 end = true;
             }
         }
-        for k in 0..4 {
-            if me.player_standings[k].pkind == PlayerKind::None {
+        for (k, &pkind) in pkinds.iter().enumerate() {
+            if pkind == PlayerKind::None {
                 continue;
             }
             let p = self.game.results.data.players[k];

@@ -162,15 +162,11 @@ pub fn coll8(r: &mut Running, gobj: GObjId) -> bool {
 /// Whether the dropped fan's `xD4C` is nonzero, as [`coll8`] reads it.
 fn landing_word_set(r: &Running, gobj: GObjId) -> bool {
     let slot = super::super::item_of(r.game, gobj).0;
-    let pixels: Vec<bool> = (XD4C..XD4C + 4)
-        .map(|o| {
-            r.game
-                .it
-                .render_leftovers
-                .get(&slot)
-                .is_some_and(|runs| runs.iter().any(|&(a, b)| a <= o && o < b))
-        })
-        .collect();
+    let runs = r.game.it.render_leftovers.get(&slot);
+    let pixels: [bool; 4] = std::array::from_fn(|k| {
+        let o = XD4C + k as u32;
+        runs.is_some_and(|runs| runs.iter().any(|&(a, b)| a <= o && o < b))
+    });
     if pixels.iter().any(|&p| p) && !r.game.copies_reach_memory() {
         let at = r.game.items.addr(slot) + XD4C;
         let (before, known) = crate::hsd::heap::with(|h| h.image.pre_copy_bytes(r.data, at, 4))

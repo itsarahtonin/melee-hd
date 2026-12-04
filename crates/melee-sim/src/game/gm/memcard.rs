@@ -787,17 +787,24 @@ impl Running<'_> {
     #[doc(alias = "fn_801AE948")]
     pub fn windows_proc(&mut self) {
         for wi in 0..self.game.memcard.windows.len() {
-            let w = self.game.memcard.windows[wi].clone();
-            if let Some(g) = w.gobj {
+            let (wgobj, wx, wy, n_buttons) = {
+                let w = &self.game.memcard.windows[wi];
+                (w.gobj, w.x, w.y, w.buttons.len())
+            };
+            if let Some(g) = wgobj {
                 let j = self.gobj_jobj(g);
-                jobj::set_srt(&mut self.game.objs.jobjs, j, |o| o.translate.x = w.x);
-                jobj::set_srt(&mut self.game.objs.jobjs, j, |o| o.translate.y = w.y);
+                jobj::set_srt(&mut self.game.objs.jobjs, j, |o| o.translate.x = wx);
+                jobj::set_srt(&mut self.game.objs.jobjs, j, |o| o.translate.y = wy);
             }
-            for b in &w.buttons {
-                if let Some(g) = b.gobj {
+            for bi in 0..n_buttons {
+                let (bgobj, bx, by) = {
+                    let b = &self.game.memcard.windows[wi].buttons[bi];
+                    (b.gobj, b.x, b.y)
+                };
+                if let Some(g) = bgobj {
                     let j = self.gobj_jobj(g);
-                    jobj::set_srt(&mut self.game.objs.jobjs, j, |o| o.translate.x = b.x);
-                    jobj::set_srt(&mut self.game.objs.jobjs, j, |o| o.translate.y = b.y);
+                    jobj::set_srt(&mut self.game.objs.jobjs, j, |o| o.translate.x = bx);
+                    jobj::set_srt(&mut self.game.objs.jobjs, j, |o| o.translate.y = by);
                 }
             }
         }

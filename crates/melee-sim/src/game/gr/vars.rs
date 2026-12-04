@@ -583,6 +583,7 @@ pub struct ZebesIslandVars {
     pub last_state: i32,
     #[doc(alias("xEC"))]
     pub spawn_config: u32,
+    pub spawn_config_id: Option<u16>,
 }
 
 /// `grZebes_GroundVars5` of the stage (map 6): the organic platform's state and wait (`xC4`,
@@ -611,6 +612,7 @@ pub struct ZebesStageVars {
     pub pop_wait_low: i16,
     #[doc(alias("xFC"))]
     pub spawn_config: u32,
+    pub spawn_config_id: Option<u16>,
     #[doc(alias("x100"))]
     pub platform_item: Option<GObjId>,
 }
@@ -3084,8 +3086,10 @@ pub struct CorneriaVars {
     pub unwritten3: u8,
     #[doc(alias("xC8"))]
     pub splash_config: u32,
+    pub splash_config_id: Option<u16>,
     #[doc(alias("xCC"))]
     pub splash_config2: u32,
+    pub splash_config2_id: Option<u16>,
     #[doc(alias("xD0"))]
     pub sink_depth: f32,
     pub base_x: f32,
@@ -3911,6 +3915,7 @@ impl GroundVars {
                 acid: AcidState::import(m, at, cx),
                 last_state: m.u32(at + 0x24) as i32,
                 spawn_config: m.u32(at + 0x28),
+                spawn_config_id: None,
             }),
             VarsKind::ZebesStage => GroundVars::ZebesStage(ZebesStageVars {
                 platform_state: m.u16(at) as i16,
@@ -3923,6 +3928,7 @@ impl GroundVars {
                 pop_wait: m.u16(at + 0x34) as i16,
                 pop_wait_low: m.u16(at + 0x36) as i16,
                 spawn_config: m.u32(at + 0x38),
+                spawn_config_id: None,
                 platform_item: gobj(cx, at + 0x3C),
             }),
             VarsKind::ZebesLava => GroundVars::ZebesLava(ZebesLavaVars {
@@ -4319,7 +4325,9 @@ impl GroundVars {
                     unwritten2: m.u8(at + 2),
                     unwritten3: m.u8(at + 3),
                     splash_config: m.u32(at + 4),
+                    splash_config_id: None,
                     splash_config2: m.u32(at + 8),
+                    splash_config2_id: None,
                     sink_depth: f(at + 0xC),
                     base_x: f(at + 0x10),
                     base_y: f(at + 0x14),
@@ -5315,6 +5323,7 @@ impl GroundVars {
                 acid: AcidState::from_bytes(&b, 0),
                 last_state: b.u32(0x24) as i32,
                 spawn_config: b.u32(0x28),
+                spawn_config_id: None,
             });
         }
         match self {
@@ -5343,6 +5352,7 @@ impl GroundVars {
                 pop_wait: h(0x34, true),
                 pop_wait_low: h(0x34, false),
                 spawn_config: b.u32(0x38),
+                spawn_config_id: None,
                 platform_item: b.null(0x3C),
             });
         }
@@ -6082,7 +6092,9 @@ impl GroundVars {
                 unwritten2: (w0 >> 8) as u8,
                 unwritten3: w0 as u8,
                 splash_config: b.u32(4),
+                splash_config_id: None,
                 splash_config2: b.u32(8),
+                splash_config2_id: None,
                 sink_depth: b.f32(0xC),
                 base_x: b.f32(0x10),
                 base_y: b.f32(0x14),
