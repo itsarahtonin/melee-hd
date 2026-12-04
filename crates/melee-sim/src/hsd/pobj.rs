@@ -63,8 +63,8 @@ pub fn blend_shape(data: &Archives, set: &ShapeSet) -> (Vec<[f32; 3]>, Vec<[f32;
 }
 
 /// Like [`blend_shape`], reusing `vertices` and `normals` scratch buffers to avoid per-draw
-/// allocations when writing blended shape buffers into the heap image.
-pub(crate) fn blend_shape_into(
+/// allocations when writing blended shape buffers into the heap image or drawing morphing shapes.
+pub fn blend_shape_into(
     data: &Archives,
     set: &ShapeSet,
     vertices: &mut Vec<[f32; 3]>,
@@ -469,8 +469,13 @@ pub struct PObjs {
     pub default_class: PObjClass,
     /// Display lists `lbRefract_PObjLoad` has rewritten in the loaded data: each vertex's
     /// position-matrix index copied over its last texture-matrix index. By display list: the
-    /// vertex stride and the two indexes' offsets in a vertex, for the display pass to apply.
-    pub refract_patches: std::collections::HashMap<DataRef, (u8, u8, u8)>,
+    /// list's byte length, vertex stride, and the two indexes' offsets in a vertex, for the
+    /// display pass to apply.
+    pub refract_patches: std::collections::HashMap<DataRef, (u32, u8, u8, u8)>,
+    /// Monotonic revision bumped whenever [`Self::refract_patches`] gains or updates a patch, so
+    /// renderers detect updates even when map length is unchanged.
+    #[state_eq(skip)]
+    pub refract_rev: u64,
     /// Envelope lists freed shapes leave, emptied, for later shapes' to reuse: no state, so a
     /// restore keeps the target's and a snapshot starts without.
     #[clone_from(keep)]
@@ -603,7 +608,11 @@ pub fn load_desc(pobjs: &mut PObjs, data: &Archives, desc: Option<DataRef>) -> O
         && let Some(patch) = refract_load(&pobjs[p], data)
     {
         let display = pobjs[p].display.expect("a shape without a display list");
-        pobjs.refract_patches.insert(display, patch);
+        let len = u32::from(pobjs[p].n_display) << 5;
+        let entry = (len, patch.0, patch.1, patch.2);
+        if pobjs.refract_patches.insert(display, entry) != Some(entry) {
+            pobjs.refract_rev = pobjs.refract_rev.wrapping_add(1);
+        }
         if super::heap::image_on() {
             let list = refract_list(data, display, pobjs[p].n_display, patch);
             super::heap::with(|h| h.image.file_bytes(display, &list));

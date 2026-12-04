@@ -116,6 +116,7 @@ struct Particle {
     stamp: u32,
     idnum: u16,
     bank: u8,
+    spawn_gen: u32,
     motion: ParticleMotion,
 }
 
@@ -327,6 +328,7 @@ impl Capture {
                             stamp: self.stamp,
                             idnum: p.idnum,
                             bank: p.bank,
+                            spawn_gen: objs.particles.spawn_gen(id),
                             motion: ParticleMotion::of(p),
                         };
                     }
@@ -651,6 +653,7 @@ impl<'a> Blend<'a> {
         id: ParticleId,
         idnum: u16,
         bank: u8,
+        spawn_gen: u32,
         b: ParticleMotion,
     ) -> ParticleMotion {
         match self.from.particles.get(id.0 as usize) {
@@ -658,6 +661,7 @@ impl<'a> Blend<'a> {
                 if a.stamp == self.from.stamp
                     && a.idnum == idnum
                     && a.bank == bank
+                    && a.spawn_gen == spawn_gen
                     && distance(a.motion.pos, b.pos) <= JUMP =>
             {
                 let (a, t) = (a.motion, self.t);
@@ -1484,6 +1488,8 @@ mod tests {
             size: 1.0,
             ..P::default()
         }));
+        game.objs.particles.spawn_gens.resize(id.0 as usize + 1, 0);
+        game.objs.particles.spawn_gens[id.0 as usize] = 1;
         let draws = [Draw::Particles {
             link: 0,
             first: Some(id),
@@ -1501,12 +1507,15 @@ mod tests {
             rotate: 0.0,
         };
         let b = at(4.0, 3.0);
-        assert_eq!(blend.particle(id, 7, 1, b), at(1.0, 1.5));
-        assert_eq!(blend.particle(id, 8, 1, b), b);
-        assert_eq!(blend.particle(id, 7, 2, b), b);
+        assert_eq!(blend.particle(id, 7, 1, 1, b), at(1.0, 1.5));
+        assert_eq!(blend.particle(id, 8, 1, 1, b), b);
+        assert_eq!(blend.particle(id, 7, 2, 1, b), b);
+        // Same slot, generator idnum, bank, and nearby position, but a newly spawned sibling:
+        // must snap to B instead of interpolating from the expired particle.
+        assert_eq!(blend.particle(id, 7, 1, 2, b), b);
         let far = at(JUMP + 1.0, 3.0);
-        assert_eq!(blend.particle(id, 7, 1, far), far);
-        assert_eq!(blend.particle(ParticleId(id.0 + 1), 7, 1, b), b);
+        assert_eq!(blend.particle(id, 7, 1, 1, far), far);
+        assert_eq!(blend.particle(ParticleId(id.0 + 1), 7, 1, 1, b), b);
     }
 
     #[test]

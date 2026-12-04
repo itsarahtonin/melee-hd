@@ -95,17 +95,21 @@ struct Ranges {
     /// Images the presentation makes, by start.
     dynamic: Vec<DynImage>,
     next_dynamic: u32,
+    /// Monotonic token assigned to each fresh [`DynImage`] allocation so caches notice
+    /// reclamation even if the same address is reused.
+    next_residency: u64,
     /// Images whose bytes start as what their block held (the results screen's): the
     /// leftovers last written into each, and whether a copy has written it since.
     seeds: Vec<(Dynamic, Seed, bool)>,
 }
 
-/// An image the presentation makes: where, its size, what it is, its bytes, and the last
-/// frame that drew or wrote it.
+/// An image the presentation makes: where, its size, what it is, its bytes, its residency
+/// token, and the last frame that drew or wrote it.
 struct DynImage {
     start: u32,
     size: u32,
     what: Dynamic,
+    residency: u64,
     bytes: Vec<u8>,
     used: AtomicU32,
 }
@@ -460,13 +464,19 @@ impl Space {
     /// their block's leftovers), as do the old addresses of images made again larger, and the
     /// new image takes the lowest gap that holds it.
     pub fn dynamic(&self, what: Dynamic, size: u32) -> u32 {
+        self.dynamic_residency(what, size).0
+    }
+
+    /// Like [`Self::dynamic`], also returning the allocation's residency token so content caches
+    /// re-upload after a dynamic image is reclaimed and reallocated with zeroed bytes.
+    pub fn dynamic_residency(&self, what: Dynamic, size: u32) -> (u32, u64) {
         {
             let ranges = self.ranges.read().unwrap();
             if let Some(d) = ranges.dynamic.iter().find(|d| d.what == what)
                 && d.size >= size
             {
                 d.used.store(ranges.frame, Ordering::Relaxed);
-                return d.start;
+                return (d.start, d.residency);
             }
         }
         let mut ranges = self.ranges.write().unwrap();
@@ -475,7 +485,7 @@ impl Space {
         if let Some(d) = ranges.dynamic.iter().find(|d| d.what == what) {
             if d.size >= size {
                 d.used.store(frame, Ordering::Relaxed);
-                return d.start;
+                return (d.start, d.residency);
             }
             let (start, end) = (d.start, d.start + d.size);
             ranges.dynamic.retain(|d| d.what != what);
@@ -491,6 +501,8 @@ impl Space {
             }
         };
         ranges.next_dynamic = ranges.next_dynamic.max((start + size + 0x3F) & !0x1F);
+        ranges.next_residency = ranges.next_residency.wrapping_add(1);
+        let residency = ranges.next_residency;
         let at = ranges.dynamic.partition_point(|d| d.start < start);
         ranges.dynamic.insert(
             at,
@@ -498,6 +510,7 @@ impl Space {
                 start,
                 size,
                 what,
+                residency,
                 bytes: vec![0; size as usize],
                 used: AtomicU32::new(frame),
             },
@@ -506,7 +519,7 @@ impl Space {
             self.reclaims.store(ranges.reclaims, Ordering::Release);
             self.write_gen.fetch_add(1, Ordering::Release);
         }
-        start
+        (start, residency)
     }
 
     /// Starts image `what` (at `at`) as `seed`'s bytes, unless it already started as them: a
@@ -1127,5 +1140,24 @@ mod tests {
         assert!(g2 > g1, "changed dynamic write must bump write_gen");
         space.read(&data, addr, &mut readback);
         assert_eq!(readback, updated);
+    }
+
+    #[test]
+    fn dynamic_residency_changes_after_reclaim_even_at_same_address() {
+        let space = Space::default();
+        space.begin_frame(&[]);
+        let (addr1, res1) = space.dynamic_residency(Dynamic::Movie(0), 64);
+        assert_eq!(
+            space.dynamic_residency(Dynamic::Movie(0), 64),
+            (addr1, res1)
+        );
+
+        // Grow the dynamic allocation so the old one is reclaimed and replaced.
+        space.begin_frame(&[]);
+        let (_, res2) = space.dynamic_residency(Dynamic::Movie(0), 128);
+        assert_ne!(
+            res1, res2,
+            "reallocated dynamic image must get a new residency token"
+        );
     }
 }

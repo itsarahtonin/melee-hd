@@ -276,13 +276,22 @@ impl Inputs {
                 continue;
             };
             g.update(&ev);
-            if let gilrs::EventType::ButtonPressed(b, _) = ev.event {
-                let id = usize::from(ev.id);
-                if ui {
-                    self.ui_taps.push((id, b));
-                } else {
-                    self.taps.push((id, b));
+            match ev.event {
+                gilrs::EventType::ButtonPressed(b, _) => {
+                    let id = usize::from(ev.id);
+                    if ui {
+                        self.ui_taps.push((id, b));
+                    } else {
+                        self.taps.push((id, b));
+                    }
                 }
+                gilrs::EventType::Disconnected => {
+                    let id = usize::from(ev.id);
+                    self.taps.retain(|t| t.0 != id);
+                    self.ui_taps.retain(|t| t.0 != id);
+                    self.pads.retain(|p| p.id != ev.id);
+                }
+                _ => {}
             }
             newest = newest.max(Some(ev.time));
         }

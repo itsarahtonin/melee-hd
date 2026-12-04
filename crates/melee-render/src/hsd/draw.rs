@@ -783,7 +783,7 @@ impl<'a> Ctx<'a> {
         }
         self.hsd.prev_array = None;
         self.gx.clear_vtx_desc();
-        let mut descs = Vec::new();
+        self.hsd.shape_descs.clear();
         let mut d = verts;
         loop {
             let attr = data.u32(d);
@@ -803,17 +803,26 @@ impl<'a> Ctx<'a> {
                         .set_vtx_attr_fmt(GX_VTXFMT0, attr, cnt, comp, data.u8(d.at(0x10)));
                 }
             }
-            descs.push((attr, ty, comp));
+            self.hsd.shape_descs.push((attr, ty, comp));
             d = d.at(0x18);
         }
         self.hsd.prev_vtxdesc = None;
         let Binding::ShapeSet(set) = &self.game.objs.pobjs[p].u else {
             panic!("a shape animation without its shape set");
         };
-        let (vertex, normal) = pobj::blend_shape(data, set);
+        pobj::blend_shape_into(
+            data,
+            set,
+            &mut self.hsd.shape_verts,
+            &mut self.hsd.shape_norms,
+        );
+        let descs = &self.hsd.shape_descs;
+        let vertex = &self.hsd.shape_verts;
+        let normal = &self.hsd.shape_norms;
         let byte = |i: u32| data.u8(display.at(i));
         let length = u32::from(n_display) << 5;
         let (mut l, mut at) = (0u32, 0u32);
+        let mut skipped_attr = false;
         while l + 3 < length {
             let op = byte(at);
             let n = (u16::from(byte(at + 1)) << 8) | u16::from(byte(at + 2));
@@ -828,7 +837,7 @@ impl<'a> Ctx<'a> {
                 b
             };
             for _ in 0..n {
-                for &(attr, ty, comp) in &descs {
+                for &(attr, ty, comp) in descs {
                     let mut idx = u16::from(next(&mut m));
                     let wide = ty == GX_INDEX16;
                     match attr {
@@ -895,8 +904,7 @@ impl<'a> Ctx<'a> {
                             if wide {
                                 next(&mut m);
                             }
-                            self.hsd
-                                .note_once("a shape animation's attribute sysdolphin skips");
+                            skipped_attr = true;
                         }
                     }
                 }
@@ -904,6 +912,10 @@ impl<'a> Ctx<'a> {
             self.gx.end();
             l += m;
             at += m;
+        }
+        if skipped_attr {
+            self.hsd
+                .note_once("a shape animation's attribute sysdolphin skips");
         }
     }
 

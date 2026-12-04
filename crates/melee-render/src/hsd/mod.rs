@@ -139,14 +139,20 @@ pub struct Hsd {
     pub tags_camera: bool,
     /// What a frame between two ticks keeps track of as it draws (`crate::blend`).
     pub motion: Motion,
-    /// The movie frame the planes' images hold (its file and record's place), decoded once.
-    pub movie: Option<(melee_data::archive::ArchiveId, u32)>,
+    /// The movie frame the planes' images hold (its file, record offset, and the three planes'
+    /// dynamic residency tokens), decoded once while resident.
+    pub movie: Option<(melee_data::archive::ArchiveId, u32, [u64; 3])>,
     /// Reusable decoded Y/U/V plane storage for [`Self::movie`].
     pub movie_planes: melee_sim::thp::Planes,
-    /// The album's images' bytes the display holds, by image: each one's buffer and decode.
-    pub album: Vec<(u32, u32)>,
-    /// Refraction's indirect maps whose texels are made, by `LbRf.dat`'s table and entry.
-    pub refract_maps: Vec<(DataRef, u8)>,
+    /// The album's images' bytes the display holds, by image: `(addr, version, residency)`.
+    pub album: Vec<(u32, u32, u64)>,
+    /// Refraction's indirect maps currently resident by slot: `(slot, table, residency)`.
+    pub refract_maps: Vec<(u8, DataRef, u64)>,
+    /// Reusable scratch buffers for `draw::shape_anim_disp` so morphing shapes do not allocate
+    /// descriptor, vertex, and normal vectors on every draw.
+    pub shape_descs: Vec<(u32, u32, u32)>,
+    pub shape_verts: Vec<[f32; 3]>,
+    pub shape_norms: Vec<[f32; 3]>,
     /// `lbl_804D6070`, `lbl_804D6074`: the debug text's glyph scale, as the last screen set it.
     pub text_scale: (f64, f64),
     /// The host's times for the performance monitor, which the player sets before each frame

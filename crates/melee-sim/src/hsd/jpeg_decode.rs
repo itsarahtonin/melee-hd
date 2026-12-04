@@ -182,7 +182,7 @@ fn slw(x: i32, n: i32) -> i32 {
 
 /// A run of the decoder over a stream: `src(i)` is the stream's byte `i` (its size and the
 /// byte past it, which the readers may look at), `dst` the image.
-struct Run<'a, F: FnMut(u32) -> u8> {
+struct Run<'a, F: FnMut(u32) -> Option<u8>> {
     d: &'a mut Decoder,
     src: F,
     dst: &'a mut [u8],
@@ -191,7 +191,11 @@ struct Run<'a, F: FnMut(u32) -> u8> {
     stored: u32,
 }
 
-impl<F: FnMut(u32) -> u8> Run<'_, F> {
+impl<F: FnMut(u32) -> Option<u8>> Run<'_, F> {
+    fn read(&mut self, at: u32) -> Result<u8, Stop> {
+        (self.src)(at).ok_or(Stop)
+    }
+
     /// A table byte, `lbl_80431090` and what follows it.
     fn table(&self, at: usize) -> u8 {
         if at < 0x80 {
@@ -223,11 +227,11 @@ impl<F: FnMut(u32) -> u8> Run<'_, F> {
                 if i64::from(self.d.next) >= i64::from(self.d.size) {
                     return Err(Stop);
                 }
-                let b = (self.src)(self.d.next);
+                let b = self.read(self.d.next)?;
                 self.d.next += 1;
                 self.d.byte = b;
                 if b == 0xFF {
-                    if (self.src)(self.d.next) != 0 {
+                    if self.read(self.d.next)? != 0 {
                         return Err(Stop);
                     }
                     if i64::from(self.d.next) >= i64::from(self.d.size) {
@@ -351,7 +355,9 @@ impl<F: FnMut(u32) -> u8> Run<'_, F> {
     fn find(&mut self, marker: u16) -> Result<(), Stop> {
         loop {
             let at = self.d.next;
-            if u16::from_be_bytes([(self.src)(at), (self.src)(at + 1)]) == marker {
+            let b0 = self.read(at)?;
+            let b1 = self.read(at.checked_add(1).ok_or(Stop)?)?;
+            if u16::from_be_bytes([b0, b1]) == marker {
                 return Ok(());
             }
             self.d.next += 1;
@@ -363,14 +369,15 @@ impl<F: FnMut(u32) -> u8> Run<'_, F> {
 
     /// A quantization table's 64 bytes, in zigzag order, into table `table` (0 luma, 1
     /// chroma) in natural order.
-    fn quant_table(&mut self, table: usize) {
-        self.d.next += 5;
+    fn quant_table(&mut self, table: usize) -> Result<(), Stop> {
+        self.d.next = self.d.next.checked_add(5).ok_or(Stop)?;
         for i in 0..64 {
-            let b = (self.src)(self.d.next);
-            self.d.next += 1;
+            let b = self.read(self.d.next)?;
+            self.d.next = self.d.next.checked_add(1).ok_or(Stop)?;
             let z = usize::from(self.table(ZIGZAG + i));
             self.d.quant[table * 0x40 + z] = b;
         }
+        Ok(())
     }
 
     /// The coefficients dequantized by table `table` into a block, then its inverse DCT.
@@ -384,20 +391,37 @@ impl<F: FnMut(u32) -> u8> Run<'_, F> {
 
     fn decode(&mut self) -> Result<i32, Stop> {
         self.find(0xFFDB)?;
-        self.quant_table(0);
+        self.quant_table(0)?;
         self.find(0xFFDB)?;
-        self.quant_table(1);
+        self.quant_table(1)?;
         self.find(0xFFC0)?;
-        self.d.next += 5;
+        self.d.next = self.d.next.checked_add(5).ok_or(Stop)?;
         let at = self.d.next;
-        let height = i32::from(u16::from_be_bytes([(self.src)(at), (self.src)(at + 1)]));
-        self.d.next += 2;
+        let height = i32::from(u16::from_be_bytes([
+            self.read(at)?,
+            self.read(at.checked_add(1).ok_or(Stop)?)?,
+        ]));
+        self.d.next = self.d.next.checked_add(2).ok_or(Stop)?;
         let at = self.d.next;
-        let width = i32::from(u16::from_be_bytes([(self.src)(at), (self.src)(at + 1)]));
-        self.d.next += 12;
+        let width = i32::from(u16::from_be_bytes([
+            self.read(at)?,
+            self.read(at.checked_add(1).ok_or(Stop)?)?,
+        ]));
+        self.d.next = self.d.next.checked_add(12).ok_or(Stop)?;
+        // Reject dimensions whose tiled RGB565 footprint exceeds the output buffer so a corrupt
+        // header produces a normal decode failure rather than panicking mid-store.
+        let aligned_w = u64::from(width as u32).div_ceil(16) * 16;
+        let aligned_h = u64::from(height as u32).div_ceil(16) * 16;
+        if aligned_w
+            .checked_mul(aligned_h)
+            .and_then(|px| px.checked_mul(2))
+            .is_none_or(|bytes| bytes > self.dst.len() as u64)
+        {
+            return Err(Stop);
+        }
         self.width = width;
         self.find(0xFFDA)?;
-        self.d.next += 14;
+        self.d.next = self.d.next.checked_add(14).ok_or(Stop)?;
         let mut y = 0;
         while y < height {
             let mut x = 0;
@@ -574,7 +598,18 @@ pub struct Decoded {
 /// [`decode`], with what it stored.
 pub fn decode_counted(
     d: &mut Decoder,
-    src: impl FnMut(u32) -> u8,
+    mut src: impl FnMut(u32) -> u8,
+    size: i32,
+    dst: &mut [u8],
+) -> Decoded {
+    decode_counted_checked(d, move |i| Some(src(i)), size, dst)
+}
+
+/// Like [`decode_counted`], but treats `None` from `src` as a truncated/corrupt stream stop
+/// instead of indexing out of bounds.
+pub fn decode_counted_checked(
+    d: &mut Decoder,
+    src: impl FnMut(u32) -> Option<u8>,
     size: i32,
     dst: &mut [u8],
 ) -> Decoded {
@@ -611,4 +646,39 @@ pub fn stored_spans(width: i32, stored: u32) -> Vec<(u32, u32)> {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_and_oversized_streams_stop_cleanly_without_panicking() {
+        let mut d = Decoder::default();
+        let mut dst = vec![0u8; 512];
+        // Truncated stream with large declared size stops cleanly when src returns None.
+        let short = [0xFF, 0xDB, 0x00, 0x43, 0x00, 0x01];
+        let done =
+            decode_counted_checked(&mut d, |i| short.get(i as usize).copied(), 99999, &mut dst);
+        assert_eq!(done.result, 0);
+        assert_eq!(done.stored, 0);
+
+        // Oversized SOF0 dimensions exceeding dst stop cleanly before storing blocks.
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        oversized.extend_from_slice(&[1u8; 64]);
+        oversized.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x01]);
+        oversized.extend_from_slice(&[1u8; 64]);
+        // SOF0 marker + 3 header bytes + height=4096 (0x1000) + width=4096 (0x1000) + 12 bytes
+        oversized.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08, 0x10, 0x00, 0x10, 0x00]);
+        oversized.extend_from_slice(&[0u8; 16]);
+        let done = decode_counted_checked(
+            &mut d,
+            |i| oversized.get(i as usize).copied(),
+            oversized.len() as i32,
+            &mut dst,
+        );
+        assert_eq!(done.result, 0);
+        assert_eq!(done.stored, 0);
+    }
 }

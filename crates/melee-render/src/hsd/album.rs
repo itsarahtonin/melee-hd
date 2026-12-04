@@ -42,12 +42,14 @@ impl Ctx<'_> {
             return None;
         };
         let img = &images[i];
-        let at = self.space.dynamic(Dynamic::Album(i as u8), IMAGE_SIZE);
-        let key = (img.addr, img.version);
+        let (at, res) = self
+            .space
+            .dynamic_residency(Dynamic::Album(i as u8), IMAGE_SIZE);
+        let key = (img.addr, img.version, res);
         if self.hsd.album.get(i) != Some(&key) {
             self.space.write(at, &img.bytes);
             if self.hsd.album.len() <= i {
-                self.hsd.album.resize(i + 1, (0, 0));
+                self.hsd.album.resize(i + 1, (0, 0, 0));
             }
             self.hsd.album[i] = key;
         }

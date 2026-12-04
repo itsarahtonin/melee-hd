@@ -295,6 +295,20 @@ pub struct Particles {
     pub point_jobjs: [Option<JObjId>; POINT_JOBJS],
     /// The callback table (`psCallback`): empty, since the game never sets one.
     pub callbacks: Vec<Callback>,
+    /// Presentation-only per-slot spawn generations so high-refresh interpolation never blends a
+    /// newly spawned sibling particle from an expired particle that previously occupied the slot.
+    #[state_eq(skip)]
+    pub spawn_gens: Vec<u32>,
+    /// Monotonic presentation-only spawn counter assigned to each newly allocated particle.
+    #[state_eq(skip)]
+    pub next_spawn_gen: u32,
+}
+
+impl Particles {
+    /// Presentation-only spawn generation of particle slot `id`.
+    pub fn spawn_gen(&self, id: ParticleId) -> u32 {
+        self.spawn_gens.get(id.0 as usize).copied().unwrap_or(0)
+    }
 }
 
 impl Default for Particles {
@@ -307,6 +321,8 @@ impl Default for Particles {
             banks: [None; BANKS],
             point_jobjs: [None; POINT_JOBJS],
             callbacks: Vec::new(),
+            spawn_gens: Vec::new(),
+            next_spawn_gen: 0,
         }
     }
 }
@@ -504,6 +520,13 @@ pub fn generate(
 ) -> Option<ParticleId> {
     let p = ParticleId(objs.particles.pool.try_alloc(Particle::default())?);
     let ps = &mut objs.particles;
+    ps.next_spawn_gen = ps.next_spawn_gen.wrapping_add(1);
+    let spawn_gen = ps.next_spawn_gen;
+    let slot = p.0 as usize;
+    if ps.spawn_gens.len() <= slot {
+        ps.spawn_gens.resize(slot + 1, 0);
+    }
+    ps.spawn_gens[slot] = spawn_gen;
     ps.live = ps.live.wrapping_add(1);
     if ps.live > ps.peak {
         ps.peak = ps.live;

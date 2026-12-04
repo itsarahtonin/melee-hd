@@ -97,8 +97,13 @@ impl Ctx<'_> {
         };
         let (w, h) = (u32::from(m.width), u32::from(m.height));
         let sizes = [w * h, w * h / 4, w * h / 4];
-        let addrs = [0u8, 1, 2].map(|i| self.space.dynamic(Dynamic::Movie(i), sizes[i as usize]));
-        if self.hsd.movie != Some((m.file, m.at)) {
+        let allocated = [0u8, 1, 2].map(|i| {
+            self.space
+                .dynamic_residency(Dynamic::Movie(i), sizes[i as usize])
+        });
+        let addrs = allocated.map(|(a, _)| a);
+        let res = allocated.map(|(_, r)| r);
+        if self.hsd.movie != Some((m.file, m.at, res)) {
             let bytes = self.data.get(m.file).data();
             let end = (m.at as usize + m.len as usize).min(bytes.len());
             match melee_sim::thp::decode_frame_into(
@@ -112,7 +117,7 @@ impl Ctx<'_> {
                     for (at, plane) in addrs.iter().zip([&p.y, &p.u, &p.v]) {
                         self.space.write(*at, plane);
                     }
-                    self.hsd.movie = Some((m.file, m.at));
+                    self.hsd.movie = Some((m.file, m.at, res));
                 }
                 Err(_) => {
                     self.hsd.note_once("a movie frame that doesn't decode");
@@ -145,8 +150,13 @@ impl Ctx<'_> {
     pub fn still_planes(&mut self, s: melee_sim::game::gm::endings::congrats::StillFrame) {
         let (w, h) = (u32::from(s.width), u32::from(s.height));
         let sizes = [w * h, w * h / 4, w * h / 4];
-        let addrs = [0u8, 1, 2].map(|i| self.space.dynamic(Dynamic::Movie(i), sizes[i as usize]));
-        if self.hsd.movie != Some((s.file, u32::MAX)) {
+        let allocated = [0u8, 1, 2].map(|i| {
+            self.space
+                .dynamic_residency(Dynamic::Movie(i), sizes[i as usize])
+        });
+        let addrs = allocated.map(|(a, _)| a);
+        let res = allocated.map(|(_, r)| r);
+        if self.hsd.movie != Some((s.file, u32::MAX, res)) {
             // `decode_frame` takes a record: the frame from its fourth byte.
             let mut frame = vec![0u8; 4];
             frame.extend_from_slice(self.data.get(s.file).data());
@@ -161,7 +171,7 @@ impl Ctx<'_> {
                     for (at, plane) in addrs.iter().zip([&p.y, &p.u, &p.v]) {
                         self.space.write(*at, plane);
                     }
-                    self.hsd.movie = Some((s.file, u32::MAX));
+                    self.hsd.movie = Some((s.file, u32::MAX, res));
                 }
                 Err(_) => {
                     self.hsd.note_once("a still that doesn't decode");

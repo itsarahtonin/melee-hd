@@ -133,12 +133,20 @@ impl Ctx<'_> {
             return None;
         }
         let size = crate::gx::get_tex_buffer_size(MAP_SIZE, MAP_SIZE, GX_TF_IA8, 0, 0);
-        let ptr = self.space.dynamic(Dynamic::Refract(i), size);
-        if !self.hsd.refract_maps.contains(&(table, i)) {
+        let (ptr, res) = self.space.dynamic_residency(Dynamic::Refract(i), size);
+        let resident = self
+            .hsd
+            .refract_maps
+            .iter()
+            .position(|&(slot, _, _)| slot == i);
+        if resident.is_none_or(|idx| self.hsd.refract_maps[idx] != (i, table, res)) {
             let params = data.ptr(table.at(4))?.at(8 * u32::from(i));
             let texels = indirect_map([data.f32(params), data.f32(params.at(4))]);
             self.space.write(ptr, &texels);
-            self.hsd.refract_maps.push((table, i));
+            match resident {
+                Some(idx) => self.hsd.refract_maps[idx] = (i, table, res),
+                None => self.hsd.refract_maps.push((i, table, res)),
+            }
         }
         let (mipmap, min_lod, max_lod) = self.imagedesc0_levels();
         Some(Image {

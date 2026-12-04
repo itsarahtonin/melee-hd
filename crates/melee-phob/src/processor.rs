@@ -162,6 +162,19 @@ impl Processor {
         }
     }
 
+    /// Resets transient connection, filter, and in-progress calibration state after a controller
+    /// disconnect while preserving the completed-calibration [`Self::revision`] so the UI still
+    /// persists a calibration that finished right before unplugging.
+    pub fn reset_connection(&mut self) {
+        self.cancel_calibration();
+        self.gains = GAINS;
+        self.gains_for = None;
+        self.sticks = Sticks::default();
+        self.recent.clear();
+        self.held = 0;
+        self.diag = Diag::default();
+    }
+
     /// Undo, as Z does.
     pub fn undo(&mut self) {
         if let Some(cal) = &mut self.cal
@@ -632,5 +645,20 @@ mod tests {
         p.set_profile(other.clone());
         assert!(p.calibration().is_none());
         assert_eq!(p.profile(), &other);
+    }
+
+    #[test]
+    fn reset_connection_preserves_calibration_revision() {
+        let mut p = Processor::new(Profile::default());
+        p.revision = 3;
+        p.calibrate(WhichStick::A);
+        assert!(p.calibration().is_some());
+        p.reset_connection();
+        assert!(p.calibration().is_none());
+        assert_eq!(
+            p.revision(),
+            3,
+            "disconnect reset must preserve completed calibration revision so UI still persists it"
+        );
     }
 }

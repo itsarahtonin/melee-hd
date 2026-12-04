@@ -60,6 +60,13 @@ struct Entry {
     bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clear {
+    Ok,
+    OutOfBounds,
+    Overlay,
+}
+
 /// Counts of what the cache did.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
@@ -451,16 +458,35 @@ impl Meshes {
                 melee_gpu::made::add(melee_gpu::made::What::Mesh, made);
                 // Check array bounds/overlays BEFORE caching under the archive-only key so a
                 // transient EFB-copy overlay never poisons the cache with overlay-derived vertices.
+                // If an array reach permanently exceeds its immutable archive, cache `None` so
+                // future frames skip re-decoding the same uncacheable display list.
                 let clear = match &mesh {
                     Some(m) => match remaining {
-                        Some(rem) => Self::clear_located(space, &state.cp, rem, &m[0]),
-                        None => Self::clear_named(space, data, &state.cp, &arrays, &m[0]),
+                        Some(rem) => Self::clear_located_status(space, &state.cp, rem, &m[0]),
+                        None => Self::clear_named_status(space, data, &state.cp, &arrays, &m[0]),
                     },
-                    None => true,
+                    None => Clear::Ok,
                 };
-                if !clear {
-                    self.stats.streamed += 1;
-                    return None;
+                match clear {
+                    Clear::Overlay => {
+                        self.stats.streamed += 1;
+                        return None;
+                    }
+                    Clear::OutOfBounds => {
+                        let bytes = size as usize;
+                        self.bytes += bytes;
+                        self.entries.insert(
+                            key,
+                            Entry {
+                                mesh: None,
+                                used: frame,
+                                bytes,
+                            },
+                        );
+                        self.stats.streamed += 1;
+                        return None;
+                    }
+                    Clear::Ok => {}
                 }
                 let bytes = mesh
                     .as_ref()
@@ -580,6 +606,55 @@ impl Meshes {
         })
     }
 
+    fn clear_named_status(
+        space: &Space,
+        data: &Archives,
+        cp: &[u32; 256],
+        arrays: &[Option<(DataRef, u8)>; 12],
+        mesh: &Mesh,
+    ) -> Clear {
+        let in_bounds = arrays.iter().zip(&mesh.reach).all(|(a, &reach)| match a {
+            Some((at, _)) => {
+                u64::from(at.offset) + u64::from(reach) <= data.get(at.archive).data().len() as u64
+            }
+            None => true,
+        });
+        if !in_bounds {
+            return Clear::OutOfBounds;
+        }
+        if space.overlaid() && !Self::clear(space, cp, mesh) {
+            return Clear::Overlay;
+        }
+        Clear::Ok
+    }
+
+    fn clear_located_status(
+        space: &Space,
+        cp: &[u32; 256],
+        remaining: &[u32; 12],
+        mesh: &Mesh,
+    ) -> Clear {
+        let kinds = kinds(cp);
+        let overlaid = space.overlaid();
+        for a in 0..12 {
+            if !indexed(kinds[a]) {
+                continue;
+            }
+            if mesh.reach[a] > remaining[a] {
+                return Clear::OutOfBounds;
+            }
+            if overlaid
+                && space.overlaps_overlay(
+                    cp[vertex::ARRAY_BASE as usize + a] & 0x03FF_FFFF,
+                    mesh.reach[a],
+                )
+            {
+                return Clear::Overlay;
+            }
+        }
+        Clear::Ok
+    }
+
     /// [`Meshes::clear`] for named arrays: what the mesh's indices reach of each lies in its
     /// archive, as an address's range is its archive's, and no copy from the EFB lies over it.
     fn clear_named(
@@ -589,31 +664,13 @@ impl Meshes {
         arrays: &[Option<(DataRef, u8)>; 12],
         mesh: &Mesh,
     ) -> bool {
-        if space.overlaid() {
-            return Self::clear(space, cp, mesh);
-        }
-        arrays.iter().zip(&mesh.reach).all(|(a, &reach)| match a {
-            Some((at, _)) => {
-                u64::from(at.offset) + u64::from(reach) <= data.get(at.archive).data().len() as u64
-            }
-            None => true,
-        })
+        Self::clear_named_status(space, data, cp, arrays, mesh) == Clear::Ok
     }
 
     /// [`Meshes::clear`] using each indexed array's remaining archive bytes already returned by
     /// [`Meshes::key`], avoiding a second `Space::ranges` lock per array.
     fn clear_located(space: &Space, cp: &[u32; 256], remaining: &[u32; 12], mesh: &Mesh) -> bool {
-        let kinds = kinds(cp);
-        let overlaid = space.overlaid();
-        (0..12).all(|a| {
-            !indexed(kinds[a])
-                || (mesh.reach[a] <= remaining[a]
-                    && (!overlaid
-                        || !space.overlaps_overlay(
-                            cp[vertex::ARRAY_BASE as usize + a] & 0x03FF_FFFF,
-                            mesh.reach[a],
-                        )))
-        })
+        Self::clear_located_status(space, cp, remaining, mesh) == Clear::Ok
     }
 
     /// Whether no copy from the EFB lies over what the mesh's indices reach of its arrays.

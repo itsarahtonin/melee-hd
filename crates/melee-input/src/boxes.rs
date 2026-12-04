@@ -378,31 +378,28 @@ pub fn hid(platform: Platform, values: impl IntoIterator<Item = (u32, Raw)>) -> 
     h
 }
 
-/// gilrs's values for a gamepad's codes, as [`hid`] takes them.
-pub fn gilrs_values(gp: &gilrs::Gamepad<'_>) -> Vec<(u32, Raw)> {
+/// gilrs's values for a gamepad's codes, as [`hid`] takes them, without per-tick allocation.
+pub fn gilrs_values<'a>(gp: &'a gilrs::Gamepad<'a>) -> impl Iterator<Item = (u32, Raw)> + 'a {
     use gilrs::Axis;
     use gilrs::ev::AxisOrBtn;
-    let vertical = |code| {
-        matches!(
+    let state = gp.state();
+    let axes = state.axes().map(move |(code, data)| {
+        let value = data.value();
+        let vertical = matches!(
             gp.axis_or_btn_name(code),
             Some(AxisOrBtn::Axis(
                 Axis::LeftStickY | Axis::RightStickY | Axis::DPadY
             ))
-        )
-    };
-    let state = gp.state();
-    let mut out = Vec::new();
-    for (code, data) in state.axes() {
-        let value = data.value();
-        out.push((
+        );
+        (
             code.into_u32(),
             Raw::Axis {
                 value,
-                turned: Y_REVERSED && vertical(code) && value != 0.0,
+                turned: Y_REVERSED && vertical && value != 0.0,
             },
-        ));
-    }
-    for (code, data) in state.buttons() {
+        )
+    });
+    let buttons = state.buttons().map(|(code, data)| {
         let n = code.into_u32();
         let axis_kind = match PLATFORM {
             Platform::Wgi => n >> 16 == 1,
@@ -410,16 +407,16 @@ pub fn gilrs_values(gp: &gilrs::Gamepad<'_>) -> Vec<(u32, Raw)> {
             Platform::MacOs => n >> 16 == 0x01,
             Platform::Other => false,
         };
-        out.push((
+        (
             n,
             if axis_kind {
                 Raw::Travel(data.value())
             } else {
                 Raw::Pressed(data.is_pressed())
             },
-        ));
-    }
-    out
+        )
+    });
+    axes.chain(buttons)
 }
 
 // ---- HayBox's XInput report ----

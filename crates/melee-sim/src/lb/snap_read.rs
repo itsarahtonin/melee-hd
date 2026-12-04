@@ -712,20 +712,25 @@ impl Running<'_> {
         let data = self.data;
         let (bytes, known) =
             heap::with(|h| h.image.bytes(data, snap, SNAP_SIZE)).expect("the heap's image");
-        let byte = |i: usize| -> u8 {
-            if !known[i] {
+        let byte_opt = |i: usize| -> Option<u8> {
+            let &is_known = known.get(i)?;
+            if !is_known {
                 unported_call(&format!(
                     "the snapshot's buffer's byte {i:#x}, which the heap's image doesn't know"
                 ));
             }
-            bytes[i]
+            bytes.get(i).copied()
         };
+        let byte = |i: usize| -> u8 { byte_opt(i).unwrap_or(0) };
         let be32 =
             |at: usize| u32::from_be_bytes([byte(at), byte(at + 1), byte(at + 2), byte(at + 3)]);
         if be32(0) != 4 {
             return 0;
         }
         let size = be32(0xC) as i32;
+        if size < 0 || size as u32 > SNAP_SIZE - HEADER {
+            return 0;
+        }
         let width = u16::from_be_bytes([byte(4), byte(5)]);
         let height = u16::from_be_bytes([byte(6), byte(7)]);
         let i = match self
@@ -749,9 +754,13 @@ impl Running<'_> {
         };
         let mut image = std::mem::take(&mut self.game.snap_read.images[i].bytes);
         self.game.snap_read.decoder.start = snap + HEADER;
-        let done = jpeg_decode::decode_counted(
+        let done = jpeg_decode::decode_counted_checked(
             &mut self.game.snap_read.decoder,
-            |k| byte(HEADER as usize + k as usize),
+            |k| {
+                (HEADER as usize)
+                    .checked_add(k as usize)
+                    .and_then(&byte_opt)
+            },
             size,
             &mut image,
         );

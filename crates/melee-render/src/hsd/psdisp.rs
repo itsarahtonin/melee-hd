@@ -955,7 +955,13 @@ impl<'a> Ctx<'a> {
             let p = match self.blend {
                 Some(b) if self.hsd.motion.camera_blends && kind & TORNADO == 0 => {
                     let mut q = p.clone();
-                    let m = b.particle(id, p.idnum, p.bank, ParticleMotion::of(p));
+                    let m = b.particle(
+                        id,
+                        p.idnum,
+                        p.bank,
+                        self.ps_objs().particles.spawn_gen(id),
+                        ParticleMotion::of(p),
+                    );
                     (q.pos, q.vel, q.size, q.rotate) = (m.pos, m.vel, m.size, m.rotate);
                     blended = q;
                     &blended
@@ -1326,23 +1332,26 @@ impl<'a> Ctx<'a> {
             }
             gx.end();
         };
-        let mut buf = vec![p.pos];
+        let mut buf = [Vec3::default(); 16];
+        buf[0] = p.pos;
+        let mut len = 1usize;
         let mut last = id;
         let mut q = p.next;
         while let Some(qi) = q {
             if !Self::batches(p, &ps[qi], true) {
                 break;
             }
-            buf.push(ps[qi].pos);
-            if buf.len() == 16 {
-                flush(gx, &buf);
-                buf.clear();
+            buf[len] = ps[qi].pos;
+            len += 1;
+            if len == 16 {
+                flush(gx, &buf[..len]);
+                len = 0;
             }
             last = qi;
             q = ps[qi].next;
         }
-        if !buf.is_empty() {
-            flush(gx, &buf);
+        if len > 0 {
+            flush(gx, &buf[..len]);
         }
         last
     }
@@ -1385,7 +1394,8 @@ impl<'a> Ctx<'a> {
             }
             gx.end();
         };
-        let mut buf = vec![line(p, kind)];
+        let mut buf = [line(p, kind); 16];
+        let mut len = 1usize;
         let mut last = id;
         let mut q = p.next;
         while let Some(qi) = q {
@@ -1393,16 +1403,17 @@ impl<'a> Ctx<'a> {
             if !Self::batches(p, qp, false) {
                 break;
             }
-            buf.push(line(qp, draw_kind(qp.kind)));
-            if buf.len() == 16 {
-                flush(gx, &buf);
-                buf.clear();
+            buf[len] = line(qp, draw_kind(qp.kind));
+            len += 1;
+            if len == 16 {
+                flush(gx, &buf[..len]);
+                len = 0;
             }
             last = qi;
             q = qp.next;
         }
-        if !buf.is_empty() {
-            flush(gx, &buf);
+        if len > 0 {
+            flush(gx, &buf[..len]);
         }
         last
     }

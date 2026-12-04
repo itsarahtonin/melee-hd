@@ -79,7 +79,7 @@ pub struct Frames {
     pub hsd: Hsd,
     pub space: Space,
     /// How many rewritten display lists the address space knows.
-    patched: usize,
+    patched: u64,
     /// Frames built so far.
     pub built: u32,
     /// Where the last frame's stream starts each of the display pass's draws it drew: its
@@ -147,7 +147,7 @@ impl Frames {
             gx,
             hsd,
             space: Space::default(),
-            patched: usize::MAX,
+            patched: u64::MAX,
             built: 0,
             marks: Vec::new(),
             handed_in: std::time::Duration::ZERO,
@@ -257,23 +257,17 @@ impl Frames {
     ) -> Vec<u8> {
         let start = std::time::Instant::now();
         let patches = &game.objs.pobjs.refract_patches;
-        if self.patched != patches.len() {
-            self.patched = patches.len();
-            let list = game
-                .objs
-                .pobjs
-                .pool
+        let rev = game.objs.pobjs.refract_rev;
+        if self.patched != rev {
+            self.patched = rev;
+            let list = patches
                 .iter()
-                .filter_map(|(_, p)| {
-                    let list = p.display?;
-                    let &(stride, pos, tex) = patches.get(&list)?;
-                    Some(crate::mem::Patch {
-                        list,
-                        len: u32::from(p.n_display) << 5,
-                        stride,
-                        pos,
-                        tex,
-                    })
+                .map(|(&list, &(len, stride, pos, tex))| crate::mem::Patch {
+                    list,
+                    len,
+                    stride,
+                    pos,
+                    tex,
                 })
                 .collect();
             self.space.set_patches(list);
