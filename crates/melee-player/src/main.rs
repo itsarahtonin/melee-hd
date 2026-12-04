@@ -997,7 +997,6 @@ impl App {
     /// Blocks until any in-flight scene load finishes and restores `self.session` without running
     /// `after_tick`, for teardown and power-off paths where issuing new GPU work is unsafe.
     fn drain_loading(&mut self) {
-        self.pending_panel_sync = None;
         let Some(pending) = self.loading.take() else {
             return;
         };
@@ -1005,6 +1004,9 @@ impl App {
         self.session = Some(state.session);
         self.snap = state.snap;
         self.paced.back = state.back;
+        // Flush deferred console recording-setting and controller-handback state (pure CPU state,
+        // no GPU work) so `play_replay` / `set_aside` does not lose pending panel changes.
+        self.flush_pending_panel_sync();
     }
 
     /// Runs the ticks that are due: controllers read, tick, and with Off its frame drawn and
@@ -2445,7 +2447,10 @@ impl App {
     /// Saves the renderer's pipeline lists and lets it go, with the match.
     fn drop_renderer(&mut self) {
         if let Some(g) = self.renderer.take() {
-            self.specialized = pipelines::save_lists(&g.into_renderer());
+            let raw = g.into_renderer();
+            self.specialized = pipelines::save_lists(&raw);
+            let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+            drop(raw);
         }
     }
 
@@ -2684,7 +2689,6 @@ impl App {
         self.pending_panel_actions.clear();
         self.panel_settings_dirty = false;
         let was_paused = std::mem::take(&mut self.panel_was_paused);
-        let mut deferred_replays = None;
         if was_paused {
             self.apply(&s);
         } else {
@@ -2701,10 +2705,14 @@ impl App {
             if let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) {
                 p.replays = replays;
                 p.compress_replays = s.compress_replays;
-            } else if self.loading.is_some() {
-                deferred_replays = Some((replays, s.compress_replays));
             }
         }
+        let mut deferred_replays = (self.session.is_none() && self.loading.is_some()).then(|| {
+            (
+                s.record.then(|| self.args.replays.clone()),
+                s.compress_replays,
+            )
+        });
         let redraw_paused = self.redraw && self.viewer.as_ref().is_some_and(|v| !v.plays());
         // The next tick draws as the settings are.
         self.redraw = false;
@@ -2715,9 +2723,24 @@ impl App {
             p.hooks.after_panel(&pads, self.pad_nav.drove);
             self.pending_panel_sync = None;
         } else if self.loading.is_some() {
+            let (merged_pads, merged_drove) = match self.pending_panel_sync.take() {
+                Some(prev) => {
+                    let mut merged_pads = pads;
+                    let mut merged_drove = self.pad_nav.drove;
+                    for i in 0..4 {
+                        if prev.after_panel.1[i] && !merged_drove[i] {
+                            merged_pads[i] = prev.after_panel.0[i];
+                        }
+                        merged_drove[i] |= prev.after_panel.1[i];
+                    }
+                    deferred_replays = deferred_replays.or(prev.replays);
+                    (merged_pads, merged_drove)
+                }
+                None => (pads, self.pad_nav.drove),
+            };
             self.pending_panel_sync = Some(PendingPanelSync {
                 replays: deferred_replays,
-                after_panel: (pads, self.pad_nav.drove),
+                after_panel: (merged_pads, merged_drove),
             });
         }
         self.viewer_pads.reset(&pads);
@@ -3866,7 +3889,7 @@ impl App {
     /// Frame advance: the next tick, drawn and shown.
     fn step_frame(&mut self) {
         let Some(s) = &mut self.session else { return };
-        if s.ended {
+        if s.ended || !s.comm_wait_ready(Instant::now()) {
             return;
         }
         let f = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3920,7 +3943,9 @@ impl App {
             }
         }
         if self.viewer.as_ref()?.seek.is_some() {
-            self.seek_slice(now + viewer::SEEK_SLICE);
+            if self.seek_slice(now + viewer::SEEK_SLICE) {
+                return Some(ControlFlow::WaitUntil(now + comm::WAIT_POLL));
+            }
             return Some(ControlFlow::Poll);
         }
         if paneled {
@@ -3970,21 +3995,22 @@ impl App {
     }
 
     /// Runs the seek under way until it's done or `until`: the warm-up's frames drawn and not
-    /// shown, the target's shown; done, the replay plays on or stays paused.
-    fn seek_slice(&mut self, until: Instant) {
+    /// shown, the target's shown; done, the replay plays on or stays paused. Returns `true` when
+    /// waiting on a live comm-file replay to write the next frame.
+    fn seek_slice(&mut self, until: Instant) -> bool {
         loop {
             let (Some(v), Some(s)) = (&mut self.viewer, &mut self.session) else {
-                return;
+                return false;
             };
             if v.seek.is_none() {
-                return;
+                return false;
             }
             let step =
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.seek_step(s))) {
                     Ok(step) => step,
                     Err(p) => {
                         self.record_stop(panic_text(&p), report::take_last());
-                        return;
+                        return false;
                     }
                 };
             // A seek's start on Pokémon Stadium, and each stretch it draws, have the renderer
@@ -3994,10 +4020,11 @@ impl App {
                 r.forget_images(&self.frames.space, &forget);
             }
             let Some(seek) = v.seek.or(v.sought) else {
-                return;
+                return false;
             };
             self.ticks = seek.at;
             match step {
+                viewer::Step::Waiting => return true,
                 viewer::Step::Quiet => {}
                 viewer::Step::Warm(f) => {
                     self.unshown = true;
@@ -4031,13 +4058,13 @@ impl App {
                     if let Some(s) = &self.shown {
                         s.window.request_redraw();
                     }
-                    return;
+                    return false;
                 }
             }
             if Instant::now() >= until {
                 // A long seek shows how far it's got.
                 self.show_still_if_unchanged();
-                return;
+                return false;
             }
         }
     }
@@ -4602,9 +4629,18 @@ impl ApplicationHandler for App {
             .as_ref()
             .is_some_and(|v| v.speed == viewer::Speed::Fast);
         if self.session.is_some() && !paused_by_panel && fast {
-            // As fast as it draws: a tick and its frame, then the next.
+            // As fast as it draws: a tick and its frame, then the next (without blocking or
+            // terminating early while waiting on a live comm-file replay to grow).
             if !self.ended() {
                 let now = Instant::now();
+                if let Some(s) = &mut self.session
+                    && !s.comm_wait_ready(now)
+                {
+                    event_loop.set_control_flow(
+                        self.clamp_cursor_wait(ControlFlow::WaitUntil(now + comm::WAIT_POLL), now),
+                    );
+                    return;
+                }
                 self.run_tick(jit::Plan {
                     start: now,
                     due: now,
@@ -4881,7 +4917,10 @@ fn start_gpu() -> GpuStart {
 /// lets it go: quitting during a Slippi live match saves the menus' pipelines as the match's.
 fn save_menus(handoff: handoff::Handoff<Option<Gpu>>) {
     if let Some(Some(g)) = handoff.into_menus() {
-        pipelines::save_lists(&g.into_renderer());
+        let raw = g.into_renderer();
+        pipelines::save_lists(&raw);
+        let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+        drop(raw);
     }
 }
 
@@ -5457,21 +5496,28 @@ fn run(
         app.drop_handoff();
         if let Some((renderer, console_view, last_image, handoff)) = aside_gpu {
             if let Some(g) = renderer {
-                app.specialized = pipelines::save_lists(&g.into_renderer());
+                let raw = g.into_renderer();
+                app.specialized = pipelines::save_lists(&raw);
+                let _drop = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+                drop(raw);
             }
             save_menus(handoff);
+            let _drop = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
             drop(console_view);
             drop(last_image);
         }
         if !app.gpu_lost {
             pipelines::save_driver_cache(&app.gpu);
         }
-        app.console_view = None;
-        app.last_image = None;
-        app.scan = None;
-        app.note_painter = None;
-        app.bar_painter = None;
-        app.overlay = None;
+        {
+            let _drop = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+            app.console_view = None;
+            app.last_image = None;
+            app.scan = None;
+            app.note_painter = None;
+            app.bar_painter = None;
+            app.overlay = None;
+        }
         // The rows still waiting for their frames' GPU times.
         app.collect_done();
         app.gpu_done = None;

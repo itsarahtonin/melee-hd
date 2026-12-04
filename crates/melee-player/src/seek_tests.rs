@@ -430,6 +430,7 @@ fn view(
                 p.gpu.forget_images(&p.frames.space, &forget);
             }
             match step {
+                Step::Waiting => {}
                 Step::Quiet => {
                     quiet += 1;
                     longest = longest.max(quiet);
@@ -702,7 +703,7 @@ fn a_seek_while_paced_refreshes_the_frames_copy() {
         v.begin_seek(&mut s, tick, 120);
         loop {
             match v.seek_step(&mut s) {
-                Step::Quiet => {}
+                Step::Waiting | Step::Quiet => {}
                 Step::Warm(f) => s.recycle(f),
                 Step::Done(f) | Step::Ended(f) => {
                     s.recycle(f);
@@ -777,7 +778,7 @@ fn seek_times() {
                     let forget = v.take_forget();
                     p.gpu.forget_images(&p.frames.space, &forget);
                     match step {
-                        Step::Quiet => {}
+                        Step::Waiting | Step::Quiet => {}
                         Step::Warm(f) => {
                             drawn += 1;
                             p.draw_only(s, &f.draws);

@@ -259,6 +259,7 @@ fn nibbles(format: u32) -> u32 {
 
 /// Decodes one mip level of `format` into RGBA rows (`w * h * 4` bytes), bit-identical to calling
 /// [`texel`] for every `(s, t)` while dispatching format and tile math once per block.
+#[allow(clippy::too_many_arguments)]
 fn decode_level(
     src: &[u8],
     wm1: u32,
@@ -266,6 +267,8 @@ fn decode_level(
     format: u32,
     tlut: &[u8],
     tlut_format: u32,
+    pal4: Option<&[[u8; 4]; 16]>,
+    pal8: Option<&[[u8; 4]; 256]>,
 ) -> Vec<u8> {
     let w = (wm1 + 1) as usize;
     let h = (hm1 + 1) as usize;
@@ -412,10 +415,7 @@ fn decode_level(
         }
         // CI4: 8x8 tiles, 32 bytes/tile, 16-entry palette
         8 => {
-            let mut pal = [[0u8; 4]; 16];
-            for (i, p) in pal.iter_mut().enumerate() {
-                *p = paletted(tlut, i, tlut_format);
-            }
+            let pal = pal4.expect("CI4 palette built by decode()");
             let tiles_x = w.div_ceil(8);
             let tiles_y = h.div_ceil(8);
             for by in 0..tiles_y {
@@ -440,10 +440,7 @@ fn decode_level(
         }
         // CI8: 8x4 tiles, 32 bytes/tile, 256-entry palette
         9 => {
-            let mut pal = [[0u8; 4]; 256];
-            for (i, p) in pal.iter_mut().enumerate() {
-                *p = paletted(tlut, i, tlut_format);
-            }
+            let pal = pal8.expect("CI8 palette built by decode()");
             let tiles_x = w.div_ceil(8);
             let tiles_y = h.div_ceil(4);
             for by in 0..tiles_y {
@@ -576,13 +573,36 @@ pub fn decode(
     tlut_format: u32,
 ) -> Vec<Vec<u8>> {
     let (bw, bh, _) = block(format).unwrap_or((8, 8, 32));
+    let pal4 = (format == 8).then(|| {
+        let mut pal = [[0u8; 4]; 16];
+        for (i, p) in pal.iter_mut().enumerate() {
+            *p = paletted(tlut, i, tlut_format);
+        }
+        pal
+    });
+    let pal8 = (format == 9).then(|| {
+        let mut pal = [[0u8; 4]; 256];
+        for (i, p) in pal.iter_mut().enumerate() {
+            *p = paletted(tlut, i, tlut_format);
+        }
+        pal
+    });
     let mut out = Vec::with_capacity(levels as usize);
     let mut offset = 0usize;
     let (mut mw, mut mh) = (width, height);
     for level in 0..levels {
         let (wm1, hm1) = ((width - 1) >> level, (height - 1) >> level);
         let data = src.get(offset..).unwrap_or(&[]);
-        out.push(decode_level(data, wm1, hm1, format, tlut, tlut_format));
+        out.push(decode_level(
+            data,
+            wm1,
+            hm1,
+            format,
+            tlut,
+            tlut_format,
+            pal4.as_ref(),
+            pal8.as_ref(),
+        ));
         mw = mw.max(bw);
         mh = mh.max(bh);
         offset += (mw * mh * nibbles(format) / 2) as usize;

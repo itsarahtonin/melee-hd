@@ -477,12 +477,40 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         return Err(err);
     }
     let _ = removed_old;
-    // Commit staged backups now that the new primary files are in place.
-    for (tmp_bak, final_bak) in staged_baks {
-        if let Err(e) = std::fs::rename(&tmp_bak, &final_bak) {
-            eprintln!("couldn't promote backup {}: {e}", final_bak.display());
-            let _ = std::fs::remove_file(&tmp_bak);
+    // Commit staged backups now that the new primary files are in place. If any backup promotion
+    // fails (e.g. `.bak` is locked or a directory), roll back the import so omitted files are
+    // restored and never discarded, and keep any staged `.bak.new` whose restore failed.
+    let mut promote_err: Option<std::io::Error> = None;
+    let mut promoted: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (tmp_bak, final_bak) in &staged_baks {
+        match std::fs::rename(tmp_bak, final_bak) {
+            Ok(()) => promoted.push((tmp_bak.clone(), final_bak.clone())),
+            Err(e) => {
+                eprintln!("couldn't promote backup {}: {e}", final_bak.display());
+                promote_err = Some(e);
+                break;
+            }
         }
+    }
+    if let Some(err) = promote_err {
+        for name in written_new {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        let mut all_restored = true;
+        for (name, bytes) in &previous {
+            if melee_save::card::write_atomic(dir.join(name), bytes).is_err() {
+                all_restored = false;
+            }
+        }
+        if all_restored {
+            for (tmp_bak, _) in &staged_baks {
+                if tmp_bak.exists() {
+                    let _ = std::fs::remove_file(tmp_bak);
+                }
+            }
+        }
+        let _ = promoted;
+        return Err(err);
     }
     Ok(())
 }
@@ -673,6 +701,47 @@ mod tests {
             })
             .collect();
         assert_eq!(quarantined.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_failure_during_backup_promotion_rolls_back_omitted_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-saves-promote-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(backups(&dir)).unwrap();
+        let snap_name = "01-GALE-SnapShot.gci";
+        let mut snap = vec![0u8; 0x40 + 0x2000];
+        snap[0..4].copy_from_slice(b"GALE");
+        snap[4..6].copy_from_slice(b"01");
+        snap[8..16].copy_from_slice(b"SnapShot");
+        snap[0x40..0x44].copy_from_slice(b"SNAP");
+        std::fs::write(dir.join(snap_name), &snap).unwrap();
+        // Blocking non-empty directory at the backup destination forces rename(.bak.new -> .bak)
+        // to fail across Windows, macOS, and Linux.
+        let blocking_dir = backups(&dir).join(format!("{snap_name}.bak"));
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        std::fs::write(blocking_dir.join("lock"), b"busy").unwrap();
+
+        let mut new_save = vec![0u8; 0x40 + 0x2000];
+        new_save[0..4].copy_from_slice(b"GALE");
+        new_save[4..6].copy_from_slice(b"01");
+        new_save[8..8 + FILENAME.len()].copy_from_slice(FILENAME);
+        let mut files = BTreeMap::new();
+        files.insert(SAVE_FILE.to_string(), new_save);
+        let imp = Import { files };
+        assert!(replace(&dir, &imp).is_err());
+        assert!(
+            !dir.join(SAVE_FILE).exists(),
+            "newly imported save must be removed when backup promotion rolls back"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(snap_name)).unwrap(),
+            snap,
+            "failed backup promotion must restore omitted snapshot instead of losing it"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

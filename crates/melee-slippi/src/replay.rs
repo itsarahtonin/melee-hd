@@ -260,9 +260,10 @@ impl From<ReplayError> for LiveError {
 
 /// Incremental tail parser for a live, growing uncompressed `.slp` file.
 ///
-/// Tracks the `PAYLOAD_SIZES` table, current byte offset into the raw event stream, and any
-/// in-progress split-message buffer so live mirror playback parses only newly appended bytes
-/// in O(delta) time instead of re-reading and re-parsing the whole file on every poll.
+/// Tracks the `PAYLOAD_SIZES` table, current byte offset into the raw event stream, a normalized
+/// header fingerprint (to detect same-path file replacement), and any in-progress split-message
+/// buffer so live mirror playback parses only newly appended bytes in O(delta) time instead of
+/// re-reading and re-parsing the whole file on every poll.
 pub struct LiveParser {
     raw_offset: usize,
     raw_end: Option<usize>,
@@ -270,7 +271,20 @@ pub struct LiveParser {
     sizes: [Option<usize>; 256],
     split: Vec<u8>,
     has_game_start: bool,
+    header_prefix: Vec<u8>,
+    metadata_parsed: bool,
     buf: Vec<u8>,
+}
+
+/// Normalizes a `.slp` file prefix for replacement detection by zeroing the 4-byte UBJSON raw
+/// length field (`11..15`), which legitimately transitions from 0 to the final length when a live
+/// recording finishes.
+fn normalized_prefix(bytes: &[u8], raw_offset: usize) -> Vec<u8> {
+    let mut prefix = bytes[..bytes.len().min(64)].to_vec();
+    if raw_offset == 15 && prefix.len() >= 15 {
+        prefix[11..15].fill(0);
+    }
+    prefix
 }
 
 impl LiveParser {
@@ -307,6 +321,8 @@ impl LiveParser {
             sizes,
             split: Vec::new(),
             has_game_start: false,
+            header_prefix: normalized_prefix(file, raw_offset),
+            metadata_parsed: false,
             buf: Vec::new(),
         };
         let mut replay = Replay {
@@ -314,13 +330,16 @@ impl LiveParser {
             language: 1,
             ..Replay::default()
         };
-        parser.consume_raw(&mut replay, raw)?;
+        let valid_len = parser.validate_raw(raw, 0)?;
+        parser.consume_raw(&mut replay, &raw[..valid_len])?;
         if !parser.has_game_start {
             return Err(ReplayError::Truncated);
         }
         let (unlocks, played_on) = crate::metadata::unlocks_and_played_on(file);
         replay.unlocks = unlocks;
         replay.played_on = played_on;
+        parser.metadata_parsed =
+            raw_end.is_some() && file.len() > raw_end.unwrap_or(0) && file.last() == Some(&b'}');
         Ok((replay, parser))
     }
 
@@ -329,8 +348,10 @@ impl LiveParser {
         (self.raw_offset + self.raw_at) as u64
     }
 
-    /// Reads and parses only newly appended event bytes from `file` into `replay`.
-    /// Returns `Ok(true)` if at least one complete event was consumed.
+    /// Reads and parses only newly appended event bytes from `file` into `replay`, and parses
+    /// trailing UBJSON metadata once the file finalizes. Validates appended events before mutating
+    /// `replay` so a malformed append never leaves the active replay half-mutated.
+    /// Returns `Ok(true)` if at least one complete event or finalized metadata was consumed.
     pub fn extend_file(
         &mut self,
         replay: &mut Replay,
@@ -338,45 +359,141 @@ impl LiveParser {
     ) -> Result<bool, LiveError> {
         let file_len = file.metadata()?.len();
         let offset = self.file_offset();
-        if file_len < offset {
+        if file_len < offset || file_len < self.header_prefix.len() as u64 {
             return Err(LiveError::Reset);
         }
-        if self.raw_offset == 15 && self.raw_end.is_none() && file_len >= 15 {
-            file.seek(SeekFrom::Start(0))?;
-            let mut hdr = [0u8; 15];
-            file.read_exact(&mut hdr)?;
-            if hdr[0] != b'{' || &hdr[3..6] != b"raw" {
-                return Err(LiveError::Reset);
-            }
-            let len = u32::from_be_bytes(hdr[11..15].try_into().unwrap()) as usize;
+        // Always verify the normalized header prefix so replacing the file at the same pathname
+        // with an equal-size or larger recording resets cleanly instead of splicing two streams.
+        let mut prefix = [0u8; 64];
+        let prefix_len = self.header_prefix.len();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut prefix[..prefix_len])?;
+        if self.raw_offset == 15 && self.raw_end.is_none() && prefix_len >= 15 {
+            let len = u32::from_be_bytes(prefix[11..15].try_into().unwrap()) as usize;
             if len != 0 {
                 self.raw_end = Some(15usize.saturating_add(len));
             }
         }
+        if self.raw_offset == 15 && prefix_len >= 15 {
+            prefix[11..15].fill(0);
+        }
+        if prefix[..prefix_len] != self.header_prefix[..] {
+            return Err(LiveError::Reset);
+        }
+
+        let mut progressed = false;
         let limit = self.raw_end.map_or(file_len, |e| (e as u64).min(file_len));
-        if limit <= offset {
-            return Ok(false);
-        }
-        let to_read = usize::try_from(limit - offset).map_err(|_| LiveError::Reset)?;
-        self.buf.resize(to_read, 0);
-        file.seek(SeekFrom::Start(offset))?;
-        let mut filled = 0;
-        while filled < to_read {
-            let n = file.read(&mut self.buf[filled..])?;
-            if n == 0 {
-                break;
+        if limit > offset {
+            let to_read = usize::try_from(limit - offset).map_err(|_| LiveError::Reset)?;
+            self.buf.resize(to_read, 0);
+            file.seek(SeekFrom::Start(offset))?;
+            let mut filled = 0;
+            while filled < to_read {
+                let n = file.read(&mut self.buf[filled..])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
             }
-            filled += n;
+            if filled > 0 {
+                let before = self.raw_at;
+                let data = std::mem::take(&mut self.buf);
+                let valid = self.validate_raw(&data[..filled], replay.frames.len());
+                let res = valid.and_then(|valid_len| self.consume_raw(replay, &data[..valid_len]));
+                self.buf = data;
+                res?;
+                progressed |= self.raw_at > before;
+            }
         }
-        if filled == 0 {
-            return Ok(false);
+
+        // Once the file's raw length is finalized, parse the trailing UBJSON metadata suffix so
+        // `unlocks` and `played_on` match a full `Replay::parse_playback`.
+        if let Some(raw_end) = self.raw_end
+            && !self.metadata_parsed
+            && file_len > raw_end as u64
+        {
+            let tail_len =
+                usize::try_from(file_len - raw_end as u64).map_err(|_| LiveError::Reset)?;
+            let mut meta_buf = Vec::with_capacity(tail_len.saturating_add(1));
+            meta_buf.push(b'{');
+            meta_buf.resize(tail_len + 1, 0);
+            file.seek(SeekFrom::Start(raw_end as u64))?;
+            let mut filled = 0;
+            while filled < tail_len {
+                let n = file.read(&mut meta_buf[1 + filled..])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            meta_buf.truncate(1 + filled);
+            if meta_buf.last() == Some(&b'}') {
+                let (unlocks, played_on) = crate::metadata::unlocks_and_played_on(&meta_buf);
+                if unlocks.is_some() {
+                    replay.unlocks = unlocks;
+                }
+                if played_on.is_some() {
+                    replay.played_on = played_on;
+                }
+                self.metadata_parsed = true;
+                progressed = true;
+            }
         }
-        let before = self.raw_at;
-        let data = std::mem::take(&mut self.buf);
-        let res = self.consume_raw(replay, &data[..filled]);
-        self.buf = data;
-        res?;
-        Ok(self.raw_at > before)
+
+        Ok(progressed)
+    }
+
+    /// Dry-runs complete events in `chunk` before mutating `replay` so malformed split messages,
+    /// truncated `GAME_START` payloads, or frame-limit overflows fail atomically without leaving
+    /// partial mutations on `replay`. Returns the byte length of valid complete events.
+    fn validate_raw(&self, chunk: &[u8], existing_frames: usize) -> Result<usize, ReplayError> {
+        let mut at = 0;
+        let mut split_len = self.split.len();
+        let mut new_frames_upper_bound = existing_frames;
+        while at < chunk.len() {
+            let command = chunk[at];
+            let Some(size) = self.sizes[usize::from(command)] else {
+                break;
+            };
+            let Some(payload) = chunk.get(at + 1..at + 1 + size) else {
+                break;
+            };
+            at += 1 + size;
+            if command == event::SPLIT_MESSAGE {
+                if payload.len() < SPLIT_MESSAGE_DATA_LEN + 4 {
+                    return Err(ReplayError::Truncated);
+                }
+                let block = usize::from(u16::from_be_bytes([
+                    payload[SPLIT_MESSAGE_DATA_LEN],
+                    payload[SPLIT_MESSAGE_DATA_LEN + 1],
+                ]));
+                if block > SPLIT_MESSAGE_DATA_LEN {
+                    return Err(ReplayError::Truncated);
+                }
+                split_len = split_len.saturating_add(block);
+                if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
+                    let inner_cmd = payload[SPLIT_MESSAGE_DATA_LEN + 2];
+                    if inner_cmd == event::GAME_START && split_len < MIN_GAME_START_BYTES {
+                        return Err(ReplayError::Truncated);
+                    }
+                    split_len = 0;
+                }
+                continue;
+            }
+            if command == event::GAME_START && payload.len() < MIN_GAME_START_BYTES {
+                return Err(ReplayError::Truncated);
+            }
+            if matches!(
+                command,
+                event::FRAME_START | event::PRE_FRAME | event::POST_FRAME
+            ) {
+                new_frames_upper_bound += 1;
+                if new_frames_upper_bound > MAX_FRAMES.saturating_mul(16) {
+                    return Err(ReplayError::TooLarge);
+                }
+            }
+        }
+        Ok(at)
     }
 
     fn consume_raw(&mut self, replay: &mut Replay, chunk: &[u8]) -> Result<(), ReplayError> {
@@ -845,7 +962,7 @@ mod tests {
         // Finalize file: patch raw length and append UBJSON metadata after raw_end.
         std::fs::write(&tmp, &full_bytes).unwrap();
         let mut f = std::fs::File::open(&tmp).unwrap();
-        assert!(!parser.extend_file(&mut replay, &mut f).unwrap());
+        let _ = parser.extend_file(&mut replay, &mut f).unwrap();
         let _ = std::fs::remove_file(&tmp);
 
         assert_eq!(replay.frames.len(), expected.frames.len());
@@ -854,6 +971,8 @@ mod tests {
         assert_eq!(replay.game_end_method, expected.game_end_method);
         assert_eq!(replay.sheik_start, expected.sheik_start);
         assert_eq!(replay.gecko_codes, expected.gecko_codes);
+        assert_eq!(replay.unlocks, expected.unlocks);
+        assert_eq!(replay.played_on, expected.played_on);
         for (&idx, exp) in &expected.frames {
             let got = replay.frames.get(&idx).expect("frame present");
             assert_eq!(got.complete, exp.complete, "frame {idx}");
@@ -863,5 +982,71 @@ mod tests {
                 assert_eq!(got.followers[p].is_some(), exp.followers[p].is_some());
             }
         }
+    }
+
+    #[test]
+    fn live_parser_rejects_replaced_file_and_corrupt_append_atomically() {
+        let gs_len = MIN_GAME_START_BYTES as u16;
+        let sm_len = (SPLIT_MESSAGE_DATA_LEN + 4) as u16;
+        let mut raw = vec![
+            event::PAYLOAD_SIZES,
+            10,
+            event::GAME_START,
+            (gs_len >> 8) as u8,
+            (gs_len & 0xFF) as u8,
+            event::GAME_END,
+            0,
+            2,
+            event::SPLIT_MESSAGE,
+            (sm_len >> 8) as u8,
+            (sm_len & 0xFF) as u8,
+        ];
+        raw.push(event::GAME_START);
+        let mut gs = vec![0u8; MIN_GAME_START_BYTES];
+        gs[0] = 3;
+        gs[1] = 14;
+        raw.extend_from_slice(&gs);
+        let mut slp = b"{U\x03raw[$U#l\0\0\0\0".to_vec();
+        slp.extend_from_slice(&raw);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "melee_slippi_live_atomic_{}.slp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &slp).unwrap();
+        let (mut replay, mut parser) =
+            LiveParser::start(&std::fs::read(&tmp).unwrap()).expect("live start");
+
+        // Append a valid GAME_END followed by a corrupt SPLIT_MESSAGE (block size > 512):
+        // must fail atomically without leaving `replay.game_ended == true`.
+        let mut bad = slp.clone();
+        bad.extend_from_slice(&[event::GAME_END, 2, 0]);
+        bad.push(event::SPLIT_MESSAGE);
+        let mut sm = vec![0u8; SPLIT_MESSAGE_DATA_LEN + 4];
+        sm[SPLIT_MESSAGE_DATA_LEN..SPLIT_MESSAGE_DATA_LEN + 2]
+            .copy_from_slice(&((SPLIT_MESSAGE_DATA_LEN as u16) + 1).to_be_bytes());
+        bad.extend_from_slice(&sm);
+        std::fs::write(&tmp, &bad).unwrap();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        assert!(matches!(
+            parser.extend_file(&mut replay, &mut f),
+            Err(LiveError::Replay(ReplayError::Truncated))
+        ));
+        assert!(
+            !replay.game_ended,
+            "rejected append must not leave GAME_END applied on active replay"
+        );
+
+        // Replacing the file with a larger recording carrying a different header must return Reset.
+        let mut replaced = slp.clone();
+        replaced[20] ^= 0xFF;
+        replaced.extend_from_slice(&[0u8; 64]);
+        std::fs::write(&tmp, &replaced).unwrap();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        assert!(matches!(
+            parser.extend_file(&mut replay, &mut f),
+            Err(LiveError::Reset)
+        ));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

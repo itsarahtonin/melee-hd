@@ -476,6 +476,8 @@ struct Plan {
 
 /// What a seek's tick did.
 pub enum Step {
+    /// Waiting for a live comm-file replay to write the next frame (non-blocking poll).
+    Waiting,
     /// Ran with the state-only pass.
     Quiet,
     /// A warm-up tick: its frame to draw without showing it.
@@ -833,6 +835,10 @@ impl Viewer {
         }
         let draw = match &self.plan.stretches {
             None => {
+                if !s.comm_wait_ready(Instant::now()) {
+                    self.seek = Some(seek);
+                    return Step::Waiting;
+                }
                 // Learning the screens' ticks: the full pass, nothing drawn.
                 let f = self.seek_tick(s, &mut seek, true);
                 return self.after_quiet(s, seek, f);
@@ -859,6 +865,10 @@ impl Viewer {
                 next >= lo
             }
         };
+        if !s.comm_wait_ready(Instant::now()) {
+            self.seek = Some(seek);
+            return Step::Waiting;
+        }
         let f = self.seek_tick(s, &mut seek, draw);
         if s.ended {
             self.sought = Some(seek);
@@ -1513,7 +1523,6 @@ mod tests {
             fp: melee_sim::gekko_fp::FpMode::Hardware,
             cli,
             cli_read: None,
-            nonblocking_comm: false,
             modified_disc: false,
         }
     }

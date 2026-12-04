@@ -173,14 +173,19 @@ impl DeviceWatch {
                             Ok(e) => e,
                             Err(_) => return,
                         };
+                    let mut pending_recheck = false;
                     while !watch.stop.load(Ordering::Relaxed) && !control.stopping() {
                         if control.recheck.swap(false, Ordering::Acquire) {
+                            pending_recheck = true;
+                        }
+                        if pending_recheck {
                             let (gen_seen, active) = watch
                                 .active
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clone();
                             if let Some((cur_id, cur_excl)) = active {
+                                pending_recheck = false;
                                 let options = control.options();
                                 let wanted_id = endpoint(&enumerator, &options).map(|e| e.1);
                                 if options.exclusive != cur_excl
@@ -192,11 +197,11 @@ impl DeviceWatch {
                                         watch.reopen.store(true, Ordering::Release);
                                     }
                                 }
-                            } else {
-                                // Stream is currently opening/inactive: keep the recheck pending
-                                // so device/option changes during `Device::open` are never lost.
-                                control.recheck.store(true, Ordering::Release);
                             }
+                            // When no stream is active, keep `pending_recheck` local rather than
+                            // re-setting `control.recheck`, so `Control::idle` honors its reopen
+                            // backoff while device/option changes during `Device::open` are still
+                            // checked once a stream becomes active.
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }

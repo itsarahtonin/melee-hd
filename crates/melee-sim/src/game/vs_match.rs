@@ -474,9 +474,11 @@ pub struct Match {
 }
 
 /// Temporarily sets the thread-local `gekko_fp` mode for a `Match` or `Session` operation and
-/// restores the caller's prior mode on drop (including across panics).
+/// restores the caller's prior mode on drop (including across panics). `!Send` because it owns
+/// thread-local state on the thread that created it.
 pub struct FpModeGuard {
     prev: gekko_fp::FpMode,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl FpModeGuard {
@@ -485,7 +487,10 @@ impl FpModeGuard {
         if prev != mode {
             gekko_fp::set_fp_mode(mode);
         }
-        Self { prev }
+        Self {
+            prev,
+            _not_send: std::marker::PhantomData,
+        }
     }
 }
 

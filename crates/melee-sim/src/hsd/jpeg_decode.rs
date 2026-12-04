@@ -189,6 +189,9 @@ struct Run<'a, F: FnMut(u32) -> Option<u8>> {
     /// The stream's width once read, and the macroblocks stored.
     width: i32,
     stored: u32,
+    /// When true (`decode_counted_checked`), malformed run counts / out-of-range table or
+    /// coefficient indices return `Err(Stop)` instead of calling `unported_call`.
+    checked: bool,
 }
 
 impl<F: FnMut(u32) -> Option<u8>> Run<'_, F> {
@@ -287,19 +290,28 @@ impl<F: FnMut(u32) -> Option<u8>> Run<'_, F> {
 
     /// The coefficient at zigzag place `i`: past the block's 64 places a broken stream reads
     /// on into the DC tables after the order.
-    fn zigzag(&self, i: i32) -> usize {
-        usize::from(self.table(ZIGZAG + i as usize))
+    fn zigzag(&self, i: i32) -> Result<usize, Stop> {
+        if self.checked {
+            let off = usize::try_from(i)
+                .ok()
+                .and_then(|idx| ZIGZAG.checked_add(idx))
+                .ok_or(Stop)?;
+            return TABLES.get(off).map(|&b| usize::from(b)).ok_or(Stop);
+        }
+        Ok(usize::from(self.table(ZIGZAG + i as usize)))
     }
 
     /// Coefficient `z` set: past the block, the work area's last DCs follow it.
-    fn set_coef(&mut self, z: usize, v: i32) {
+    fn set_coef(&mut self, z: usize, v: i32) -> Result<(), Stop> {
         match z {
             0..0x40 => self.d.coef[z] = v,
             0x40..0x43 => self.d.prev_dc[z - 0x40] = v,
+            _ if self.checked => return Err(Stop),
             _ => crate::game::code::unported_call(&format!(
                 "a JPEG block's coefficient {z} (past the decoder's work area)"
             )),
         }
+        Ok(())
     }
 
     /// `hsd_803B5EA0`: a block of component `component` into the coefficients: its DC added
@@ -325,8 +337,8 @@ impl<F: FnMut(u32) -> Option<u8>> Run<'_, F> {
             let run = self.huffman(true, component)?;
             if run == 0 {
                 while i < 64 {
-                    let z = self.zigzag(i);
-                    self.set_coef(z, 0);
+                    let z = self.zigzag(i)?;
+                    self.set_coef(z, 0)?;
                     i += 1;
                 }
                 return Ok(());
@@ -334,8 +346,8 @@ impl<F: FnMut(u32) -> Option<u8>> Run<'_, F> {
             let mut zeros = self.bits(run)?.wrapping_sub(1) as u32;
             while zeros != 0 {
                 zeros -= 1;
-                let z = self.zigzag(i);
-                self.set_coef(z, 0);
+                let z = self.zigzag(i)?;
+                self.set_coef(z, 0)?;
                 i += 1;
             }
             let size = self.huffman(true, component)?;
@@ -343,9 +355,9 @@ impl<F: FnMut(u32) -> Option<u8>> Run<'_, F> {
             if v & slw(1, size - 1) == 0 {
                 v = v.wrapping_sub(slw(1, size).wrapping_sub(1));
             }
-            let z = self.zigzag(i);
+            let z = self.zigzag(i)?;
             i += 1;
-            self.set_coef(z, v);
+            self.set_coef(z, v)?;
         }
         Ok(())
     }
@@ -602,16 +614,26 @@ pub fn decode_counted(
     size: i32,
     dst: &mut [u8],
 ) -> Decoded {
-    decode_counted_checked(d, move |i| Some(src(i)), size, dst)
+    decode_inner(d, move |i| Some(src(i)), size, dst, false)
 }
 
-/// Like [`decode_counted`], but treats `None` from `src` as a truncated/corrupt stream stop
-/// instead of indexing out of bounds.
+/// Like [`decode_counted`], but treats `None` from `src` and out-of-range coefficient/table
+/// indices as a truncated/corrupt stream stop instead of panicking.
 pub fn decode_counted_checked(
     d: &mut Decoder,
     src: impl FnMut(u32) -> Option<u8>,
     size: i32,
     dst: &mut [u8],
+) -> Decoded {
+    decode_inner(d, src, size, dst, true)
+}
+
+fn decode_inner(
+    d: &mut Decoder,
+    src: impl FnMut(u32) -> Option<u8>,
+    size: i32,
+    dst: &mut [u8],
+    checked: bool,
 ) -> Decoded {
     d.size = size;
     d.next = 0;
@@ -623,6 +645,7 @@ pub fn decode_counted_checked(
         dst,
         width: 0,
         stored: 0,
+        checked,
     };
     let result = run.decode().unwrap_or(0);
     Decoded {
@@ -680,5 +703,28 @@ mod tests {
         );
         assert_eq!(done.result, 0);
         assert_eq!(done.stored, 0);
+
+        // Malformed AC zero-run underflow (`bits(run) == 0` -> `zeros = u32::MAX`) must stop
+        // cleanly in checked mode instead of walking past the coefficient work area and panicking.
+        let mut bad_run = Vec::new();
+        bad_run.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        bad_run.extend_from_slice(&[1u8; 64]);
+        bad_run.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x01]);
+        bad_run.extend_from_slice(&[1u8; 64]);
+        // SOF0 16x16 image + SOS header + crafted bitstream:
+        // DC luma size=0 ('00'), AC run=1 ('01'), bits(1)=0 ('0') -> zeros = 0u32.wrapping_sub(1).
+        bad_run.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10]);
+        bad_run.extend_from_slice(&[0u8; 10]);
+        bad_run.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x0C]);
+        bad_run.extend_from_slice(&[0u8; 10]);
+        bad_run.extend_from_slice(&[0b0001_0000, 0x00, 0x00, 0x00]);
+        let mut dst16 = vec![0u8; 16 * 16 * 2];
+        let done = decode_counted_checked(
+            &mut d,
+            |i| bad_run.get(i as usize).copied(),
+            bad_run.len() as i32,
+            &mut dst16,
+        );
+        assert_eq!(done.result, 0);
     }
 }

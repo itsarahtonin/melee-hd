@@ -586,9 +586,14 @@ impl Comm {
 
     /// Loads the replay the file names (`loadGame`): none when it can't be read yet (it's read
     /// again at the next look). Once loaded it's no longer new.
+    #[cfg(test)]
     pub fn load_game(&mut self) -> Option<Replay> {
+        self.load_game_live().map(|(r, _)| r)
+    }
+
+    fn load_game_live(&mut self) -> Option<(Replay, Option<LiveParser>)> {
         let path = self.replay_path().to_owned();
-        let replay = read_replay(Path::new(&path)).ok()?;
+        let (replay, parser) = read_replay_live(Path::new(&path)).ok()?;
         self.previous_replay = path.clone();
         self.previous_command = self.settings.command_id.clone();
         if self.settings.queue_mode()
@@ -618,11 +623,12 @@ impl Comm {
             }
         }
         self.current = watch;
-        Some(replay)
+        Some((replay, parser))
     }
 }
 
 /// A replay file, `.slp` or `.slpz`.
+#[cfg(test)]
 pub fn read_replay(path: &Path) -> Result<Replay, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Replay::parse_playback(&bytes).map_err(|e| format!("{}: {e}", path.display()))
@@ -667,7 +673,7 @@ struct LiveWait {
     next: i32,
     since: Instant,
     last_latest: i32,
-    last_size: Option<u64>,
+    last_stat: Option<(u64, Option<SystemTime>)>,
 }
 
 /// The playback Dolphin's part of a replay's play: the comm file, the `--cout` lines and the
@@ -687,6 +693,9 @@ pub struct Player {
     live_parser: Option<LiveParser>,
     /// Active non-blocking live-wait state for windowed playback.
     live_wait: Option<LiveWait>,
+    /// One-shot frame index certified ready (or timed out) by [`Player::poll_wait`], consumed by
+    /// the next tick so callers that skip `poll_wait` never accidentally terminate early.
+    ready_for: Option<i32>,
 }
 
 /// A replay the comm file named, loaded.
@@ -706,6 +715,7 @@ impl Player {
             latest: GAME_FIRST_FRAME,
             live_parser: None,
             live_wait: None,
+            ready_for: None,
         }
     }
 
@@ -716,9 +726,10 @@ impl Player {
             self.comm.next_replay(&mut *self.out);
             return None;
         }
-        let replay = self.comm.load_game()?;
-        self.live_parser = None;
+        let (replay, parser) = self.comm.load_game_live()?;
+        self.live_parser = parser;
         self.live_wait = None;
+        self.ready_for = None;
         let watch = self.comm.current.clone();
         self.latest = latest_index(&replay);
         if self.cout {
@@ -815,6 +826,17 @@ impl Player {
         }
     }
 
+    /// Consumes the one-shot readiness certificate produced by [`Player::poll_wait`] for frame
+    /// `next`. Returns `true` only if `poll_wait` just certified this exact frame ready or gave up.
+    pub fn take_ready(&mut self, next: i32) -> bool {
+        if self.ready_for == Some(next) {
+            self.ready_for = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Non-blocking poll for frame `index` on a live replay (windowed playback): returns `true`
     /// when ready to step (the frame arrived, the replay ended/changed, or [`PATIENCE`] elapsed
     /// without monotonic frame progress), and `false` while still waiting so the event loop stays
@@ -822,6 +844,7 @@ impl Player {
     pub fn poll_wait(&mut self, replay: &mut Arc<Replay>, index: i32, now: Instant) -> bool {
         if holds(replay, index) || self.ends_at(index) {
             self.live_wait = None;
+            self.ready_for = Some(index);
             return true;
         }
         let path = PathBuf::from(&self.comm.current.path);
@@ -830,23 +853,26 @@ impl Player {
             next: index,
             since: now,
             last_latest: latest_before,
-            last_size: None,
+            last_stat: None,
         });
         if wait.next != index {
             *wait = LiveWait {
                 next: index,
                 since: now,
                 last_latest: latest_before,
-                last_size: None,
+                last_stat: None,
             };
         }
-        let size = std::fs::metadata(&path).map(|m| m.len()).ok();
-        let grew = size != wait.last_size;
-        if grew {
-            wait.last_size = size;
+        let stat = std::fs::metadata(&path)
+            .map(|m| (m.len(), m.modified().ok()))
+            .ok();
+        let changed = stat != wait.last_stat;
+        if changed {
+            wait.last_stat = stat;
             let _ = self.refresh_live(replay, &path);
             if holds(replay, index) || self.ends_at(index) {
                 self.live_wait = None;
+                self.ready_for = Some(index);
                 return true;
             }
         }
@@ -858,8 +884,10 @@ impl Player {
         }
         if now.saturating_duration_since(wait.since) > PATIENCE {
             self.live_wait = None;
+            self.ready_for = Some(index);
             return true;
         }
+        self.ready_for = None;
         false
     }
 
@@ -873,11 +901,13 @@ impl Player {
         mut give_up: impl FnMut(&Replay) -> bool,
     ) {
         let path = PathBuf::from(&self.comm.current.path);
-        let mut size = None;
+        let mut last_stat = None;
         while !holds(replay, index) && !self.ends_at(index) {
-            let now = std::fs::metadata(&path).map(|m| m.len()).ok();
-            if now != size {
-                size = now;
+            let stat = std::fs::metadata(&path)
+                .map(|m| (m.len(), m.modified().ok()))
+                .ok();
+            if stat != last_stat {
+                last_stat = stat;
                 if self.refresh_live(replay, &path) {
                     continue;
                 }

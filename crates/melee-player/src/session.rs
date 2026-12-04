@@ -58,9 +58,6 @@ pub(crate) struct Session {
     /// and the frame the last tick read with whether it's fast-forwarded (not shown).
     pub(crate) cli: Option<Box<comm::Player>>,
     pub(crate) cli_read: Option<(i32, bool)>,
-    /// True when driven by the windowed event loop (which polls live comm growth non-blockingly
-    /// via [`Session::comm_wait_ready`]) rather than headless `dolphin::play`.
-    pub(crate) nonblocking_comm: bool,
     /// True when the disc's DOL or FST differs from retail NTSC 1.02 (modded ISO), so the player
     /// can show a non-blocking boot warning without refusing the image.
     pub(crate) modified_disc: bool,
@@ -567,7 +564,6 @@ impl Session {
             fp,
             cli: None,
             cli_read: None,
-            nonblocking_comm: false,
             modified_disc,
         };
         if let Some(snd) = &mut session.sound {
@@ -747,7 +743,6 @@ impl Session {
             fp: melee_sim::gekko_fp::fp_mode(),
             cli: None,
             cli_read: None,
-            nonblocking_comm: false,
             modified_disc,
         })
     }
@@ -772,7 +767,6 @@ impl Session {
             fp: self.fp,
             cli: None,
             cli_read: None,
-            nonblocking_comm: false,
             modified_disc: self.modified_disc,
         })
     }
@@ -817,7 +811,6 @@ impl Session {
     /// `true` when the next tick can run immediately, or `false` when still waiting for the `.slp`
     /// file to grow (so the event loop stays responsive instead of blocking for up to 30 s).
     pub(crate) fn comm_wait_ready(&mut self, now: Instant) -> bool {
-        self.nonblocking_comm = true;
         let (power::Run::Match(m), Some(r), Some(p)) = (&self.run, &mut self.replay, &mut self.cli)
         else {
             return true;
@@ -878,7 +871,8 @@ impl Session {
             }
             (power::Run::Match(m), _) => match (&mut self.replay, &mut self.cli) {
                 (Some(r), Some(p)) => {
-                    let (f, read) = if self.nonblocking_comm {
+                    let next = melee_sim::game::playback::Playback::next_index(&m.game);
+                    let (f, read) = if p.take_ready(next) {
                         comm::step_now(m, r, p)
                     } else {
                         comm::step(m, r, p)
