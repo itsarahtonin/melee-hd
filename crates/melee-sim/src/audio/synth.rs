@@ -312,8 +312,11 @@ impl Audio {
         else {
             return -1;
         };
+        if !(1..=2).contains(&entry.voice_count) {
+            return -1;
+        }
         let mut voices: [Option<VoiceId>; 2] = [None, None];
-        for i in 0..entry.voice_count.max(0) as usize {
+        for i in 0..entry.voice_count as usize {
             voices[i] = self.ax_acquire(priority.wrapping_add(1) as u32);
             if voices[i].is_none() {
                 if let Some(v0) = voices[0] {

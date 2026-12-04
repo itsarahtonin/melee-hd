@@ -151,9 +151,18 @@ impl Audio {
             self.synth.stream.busy = 0;
             return;
         };
+        if entry.len() < 16 {
+            self.synth.stream.busy = 0;
+            return;
+        }
         let word = |i: usize| u32::from_be_bytes(entry[4 * i..4 * i + 4].try_into().unwrap());
-        self.synth.nodes[n].voice_count = word(3) as u8;
-        if self.synth.nodes[n].voice_count == 2 {
+        let voice_count = word(3);
+        if !(1..=2).contains(&voice_count) || entry.len() < 16 + (voice_count as usize) * 56 {
+            self.synth.stream.busy = 0;
+            return;
+        }
+        self.synth.nodes[n].voice_count = voice_count as u8;
+        if voice_count == 2 {
             let v = self.stream_acquire().expect("entry->voice[1]");
             self.synth.nodes[n].voices[1] = Some(v);
         }
@@ -193,6 +202,10 @@ impl Audio {
     pub fn stream_first_hako_header(&mut self, data: &Archives) {
         let s = self.synth.stream;
         let size = hako_word(&s.hako[s.reading as usize], 0);
+        if size > 0x1_0000 {
+            self.synth.stream.busy = 0;
+            return;
+        }
         let dest = s.base.wrapping_add(s.reading << 16);
         self.devcom_request(
             data,
@@ -278,6 +291,10 @@ impl Audio {
     pub fn stream_hako_header(&mut self, data: &Archives, src: u32) {
         let s = self.synth.stream;
         let size = hako_word(&s.hako[s.reading as usize], 0);
+        if size > 0x1_0000 {
+            self.synth.stream.busy = 0;
+            return;
+        }
         let dest = s.base.wrapping_add(s.reading << 16);
         self.devcom_request(
             data,
@@ -390,7 +407,7 @@ impl Audio {
                 let src = hako_word(&s.hako[s.playing as usize], 2);
                 if src == u32::MAX {
                     self.synth.stream.playing = (s.playing + 1) % 3;
-                } else {
+                } else if let Some(next_data) = src.checked_add(0x20) {
                     let reading = (s.playing + 1) % 3;
                     let st = &mut self.synth.stream;
                     st.reading = reading;
@@ -406,7 +423,7 @@ impl Audio {
                         0x21,
                         0,
                         Some(cb::HAKO_HEADER),
-                        src + 0x20,
+                        next_data,
                     );
                 }
             }

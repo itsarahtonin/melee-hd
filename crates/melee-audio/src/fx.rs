@@ -21,14 +21,36 @@ pub struct BootMemory<'a> {
 
 impl BootMemory<'_> {
     pub fn u32(&self, addr: u32) -> u32 {
+        self.checked_u32(addr).unwrap_or(0)
+    }
+
+    fn checked_u32(&self, addr: u32) -> Option<u32> {
         let i = (addr & 0x01FF_FFFF) as usize;
+        let end = i.checked_add(4)?;
         self.mem1
-            .get(i..i + 4)
-            .map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()))
+            .get(i..end)
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+    }
+
+    fn checked_words(&self, addr: u32, n: usize) -> Option<Vec<u32>> {
+        let start = (addr & 0x01FF_FFFF) as usize;
+        let bytes = n.checked_mul(4)?;
+        let end = start.checked_add(bytes)?;
+        let slice = self.mem1.get(start..end)?;
+        Some(
+            slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| u32::from_be_bytes(b))
+                .collect(),
+        )
     }
 
     pub fn words(&self, addr: u32, n: usize) -> Vec<u32> {
-        (0..n).map(|i| self.u32(addr + 4 * i as u32)).collect()
+        (0..n)
+            .map(|i| self.u32(addr.wrapping_add((i as u32).wrapping_mul(4))))
+            .collect()
     }
 }
 
@@ -81,15 +103,29 @@ impl DelayLine {
         }
     }
 
-    fn from_memory(m: &BootMemory, at: u32) -> DelayLine {
-        let length = m.u32(at + 8) as usize;
-        DelayLine {
-            in_point: m.u32(at) as usize,
-            out_point: m.u32(at + 4) as usize,
-            length,
-            inputs: m.words(m.u32(at + 0xC), length / 4),
-            last_output: fp::lfs(m.u32(at + 0x10)),
+    fn from_memory(m: &BootMemory, at: u32) -> Option<DelayLine> {
+        let in_point = m.checked_u32(at)? as usize;
+        let out_point = m.checked_u32(at.checked_add(4)?)? as usize;
+        let length = m.checked_u32(at.checked_add(8)?)? as usize;
+        let ptr = m.checked_u32(at.checked_add(0xC)?)?;
+        let last_output = fp::lfs(m.checked_u32(at.checked_add(0x10)?)?);
+        if length == 0
+            || !length.is_multiple_of(4)
+            || in_point >= length
+            || !in_point.is_multiple_of(4)
+            || out_point >= length
+            || !out_point.is_multiple_of(4)
+        {
+            return None;
         }
+        let inputs = m.checked_words(ptr, length / 4)?;
+        Some(DelayLine {
+            in_point,
+            out_point,
+            length,
+            inputs,
+            last_output,
+        })
     }
 
     fn store(&mut self, v: f64) {
@@ -220,34 +256,61 @@ impl ReverbStd {
         }
     }
 
-    /// The reverb at `at` (an `AXFX_REVERBSTD`) in the boot state's memory.
-    pub fn from_memory(m: &BootMemory, at: u32) -> ReverbStd {
-        let line = |i: u32| DelayLine::from_memory(m, at + 0x14 * i);
-        let f = |o: u32| fp::lfs(m.u32(at + o));
-        let pre_delay_time = m.u32(at + 0x120) as usize;
-        let pre_line = |k: u32| m.u32(at + 0x124 + 4 * k);
-        ReverbStd {
-            ap: std::array::from_fn(|i| line(i as u32)),
-            c: std::array::from_fn(|i| line(6 + i as u32)),
-            all_pass_coeff: f(0xF0),
-            comb_coef: std::array::from_fn(|i| f(0xF4 + 4 * i as u32)),
-            lp_lastout: std::array::from_fn(|i| f(0x10C + 4 * i as u32)),
-            level: f(0x118),
-            damping: f(0x11C),
-            pre_delay_time,
-            pre_delay_line: std::array::from_fn(|k| {
-                if pre_delay_time == 0 {
-                    Vec::new()
-                } else {
-                    m.words(pre_line(k as u32), pre_delay_time)
-                }
-            }),
-            pre_delay_ptr: std::array::from_fn(|k| {
-                let ptr = m.u32(at + 0x130 + 4 * k as u32);
-                (ptr.wrapping_sub(pre_line(k as u32)) / 4) as usize
-            }),
-            temp_disable_fx: m.mem1[((at + 0x13C) & 0x01FF_FFFF) as usize] != 0,
+    /// The reverb at `at` (an `AXFX_REVERBSTD`) in the boot state's memory, or `None` if malformed.
+    pub fn from_memory(m: &BootMemory, at: u32) -> Option<ReverbStd> {
+        let mut ap = Vec::with_capacity(6);
+        for i in 0..6u32 {
+            ap.push(DelayLine::from_memory(m, at.checked_add(0x14 * i)?)?);
         }
+        let mut c = Vec::with_capacity(6);
+        for i in 0..6u32 {
+            c.push(DelayLine::from_memory(m, at.checked_add(0x14 * (6 + i))?)?);
+        }
+        let f = |o: u32| -> Option<f64> { Some(fp::lfs(m.checked_u32(at.checked_add(o)?)?)) };
+        let all_pass_coeff = f(0xF0)?;
+        let mut comb_coef = [0.0; 6];
+        for (i, slot) in comb_coef.iter_mut().enumerate() {
+            *slot = f(0xF4 + 4 * i as u32)?;
+        }
+        let mut lp_lastout = [0.0; 3];
+        for (i, slot) in lp_lastout.iter_mut().enumerate() {
+            *slot = f(0x10C + 4 * i as u32)?;
+        }
+        let level = f(0x118)?;
+        let damping = f(0x11C)?;
+        let pre_delay_time = m.checked_u32(at.checked_add(0x120)?)? as usize;
+        let mut pre_delay_line: [Vec<u32>; 3] = Default::default();
+        let mut pre_delay_ptr = [0usize; 3];
+        if pre_delay_time != 0 {
+            if pre_delay_time < 2 {
+                return None;
+            }
+            for k in 0..3 {
+                let base = m.checked_u32(at.checked_add(0x124 + 4 * k as u32)?)?;
+                let ptr = m.checked_u32(at.checked_add(0x130 + 4 * k as u32)?)?;
+                pre_delay_line[k] = m.checked_words(base, pre_delay_time)?;
+                let off = ptr.checked_sub(base)? as usize;
+                if !off.is_multiple_of(4) || off / 4 >= pre_delay_time - 1 {
+                    return None;
+                }
+                pre_delay_ptr[k] = off / 4;
+            }
+        }
+        let disable_addr = (at.checked_add(0x13C)? & 0x01FF_FFFF) as usize;
+        let temp_disable_fx = *m.mem1.get(disable_addr)? != 0;
+        Some(ReverbStd {
+            ap: ap.try_into().ok()?,
+            c: c.try_into().ok()?,
+            all_pass_coeff,
+            comb_coef,
+            lp_lastout,
+            level,
+            damping,
+            pre_delay_time,
+            pre_delay_line,
+            pre_delay_ptr,
+            temp_disable_fx,
+        })
     }
 
     /// `AXFXReverbStdCallback`: the three buses, in place.
@@ -403,22 +466,33 @@ impl Delay {
         }
     }
 
-    /// The delay at `at` (an `AXFX_DELAY`) in the boot state's memory.
-    pub fn from_memory(m: &BootMemory, at: u32) -> Delay {
-        let w = |i: u32| m.u32(at + 4 * i);
-        let size = [w(0), w(1), w(2)];
-        Delay {
-            size,
-            pos: [w(3), w(4), w(5)],
-            feedback: [w(6), w(7), w(8)],
-            output: [w(9), w(10), w(11)],
-            lines: std::array::from_fn(|k| {
-                m.words(w(12 + k as u32), size[k] as usize * SAMPLES)
-                    .into_iter()
-                    .map(|v| v as i32)
-                    .collect()
-            }),
+    /// The delay at `at` (an `AXFX_DELAY`) in the boot state's memory, or `None` if malformed.
+    pub fn from_memory(m: &BootMemory, at: u32) -> Option<Delay> {
+        let w = |i: u32| m.checked_u32(at.checked_add(4 * i)?);
+        let size = [w(0)?, w(1)?, w(2)?];
+        let pos = [w(3)?, w(4)?, w(5)?];
+        let feedback = [w(6)?, w(7)?, w(8)?];
+        let output = [w(9)?, w(10)?, w(11)?];
+        let mut lines: [Vec<i32>; 3] = Default::default();
+        for k in 0..3 {
+            if size[k] == 0 || pos[k] >= size[k] {
+                return None;
+            }
+            let words = (size[k] as usize).checked_mul(SAMPLES)?;
+            let ptr = w(12 + k as u32)?;
+            lines[k] = m
+                .checked_words(ptr, words)?
+                .into_iter()
+                .map(|v| v as i32)
+                .collect();
         }
+        Some(Delay {
+            size,
+            pos,
+            feedback,
+            output,
+            lines,
+        })
     }
 
     /// `AXFXDelayCallback`: each bus delayed by its line, with feedback.
@@ -481,14 +555,15 @@ impl Effect {
         }
     }
 
-    /// The effect `callback` (with `context`) is, from the boot state's memory.
-    pub fn from_memory(m: &BootMemory, callback: u32, context: u32) -> Effect {
+    /// The effect `callback` (with `context`) is, from the boot state's memory, or `None` if
+    /// the captured effect state is malformed.
+    pub fn from_memory(m: &BootMemory, callback: u32, context: u32) -> Option<Effect> {
         if callback == (m.sym)("AXFXReverbStdCallback") {
-            Effect::ReverbStd(Box::new(ReverbStd::from_memory(m, context)))
+            ReverbStd::from_memory(m, context).map(|r| Effect::ReverbStd(Box::new(r)))
         } else if callback == (m.sym)("AXFXDelayCallback") {
-            Effect::Delay(Box::new(Delay::from_memory(m, context)))
+            Delay::from_memory(m, context).map(|d| Effect::Delay(Box::new(d)))
         } else {
-            Effect::Unknown(callback)
+            Some(Effect::Unknown(callback))
         }
     }
 
@@ -554,5 +629,36 @@ mod tests {
         assert_eq!(d.size, [51, 61, 1]);
         assert_eq!(d.feedback, [30, 30, 0]);
         assert_eq!(d.output, [44, 44, 0]);
+    }
+
+    #[test]
+    fn malformed_boot_effects_are_rejected_without_allocating_or_panicking() {
+        // Huge reverb pre_delay_time (0x2000_0000 -> 2 GiB per bus) must return None.
+        let mut mem1 = vec![0u8; 0x2000];
+        let write = |buf: &mut [u8], at: usize, v: u32| {
+            buf[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        };
+        // Valid-looking 12 DelayLines pointing at 0x1000..0x1010.
+        for i in 0..12 {
+            let base = 0x100 + i * 0x14;
+            write(&mut mem1, base, 0);
+            write(&mut mem1, base + 4, 0);
+            write(&mut mem1, base + 8, 16);
+            write(&mut mem1, base + 0xC, 0x8000_1000);
+        }
+        write(&mut mem1, 0x100 + 0x120, 0x2000_0000);
+        let sym = |name: &str| match name {
+            "AXFXReverbStdCallback" => 0x8000_0001,
+            "AXFXDelayCallback" => 0x8000_0002,
+            _ => 0,
+        };
+        let boot = BootMemory {
+            mem1: &mem1,
+            sym: &sym,
+        };
+        assert!(Effect::from_memory(&boot, 0x8000_0001, 0x8000_0100).is_none());
+
+        // Zero-sized Delay line must return None instead of panicking on process().
+        assert!(Effect::from_memory(&boot, 0x8000_0002, 0x8000_0400).is_none());
     }
 }

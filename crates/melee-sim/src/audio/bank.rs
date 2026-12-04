@@ -188,8 +188,25 @@ impl Audio {
             "Can't load SFX file; bank(id={bank}) buffer overflow."
         );
         let header = b.load_buf[0];
-        let alloc = b.load_buf[2] * 8 + NODE;
-        let block = self.audio_malloc((alloc + header).next_multiple_of(32));
+        let Some(alloc) = b.load_buf[2]
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(NODE))
+        else {
+            return;
+        };
+        let Some(total) = alloc
+            .checked_add(header)
+            .and_then(|v| v.checked_next_multiple_of(32))
+        else {
+            return;
+        };
+        let Some(sample_off) = header
+            .checked_add(0x10)
+            .and_then(|v| v.checked_next_multiple_of(32))
+        else {
+            return;
+        };
+        let block = self.audio_malloc(total);
         self.synth.banks.block = block;
         self.synth.banks.requests[1] = self.devcom_request(
             data,
@@ -206,7 +223,7 @@ impl Audio {
         self.synth.banks.requests[0] = self.devcom_request(
             data,
             load.entrynum,
-            (header + 0x10).next_multiple_of(32),
+            sample_off,
             next as u32,
             size,
             0x23,
@@ -222,70 +239,112 @@ impl Audio {
     #[doc(alias = "HSD_SynthSFXSampleLoadCallback")]
     pub fn sfx_samples_loaded(&mut self, data: &Archives) {
         if self.synth.banks.cancelling == 0 {
-            let b = self.synth.banks.clone();
-            let load = b.loads[0];
+            let (load, header, sample_size, count_u32, base_u32, block) = {
+                let b = &self.synth.banks;
+                (
+                    b.loads[0],
+                    b.load_buf[0],
+                    b.load_buf[1],
+                    b.load_buf[2],
+                    b.load_buf[3],
+                    b.block,
+                )
+            };
             let bank = load.bank as usize;
-            let header = b.load_buf[0];
-            let total = (b.load_buf[2] * 8 + NODE + header).next_multiple_of(32);
-            let dnw = total - header;
+            let base_aram = self.synth.banks.next[bank];
+            let total = count_u32
+                .checked_mul(8)
+                .and_then(|v| v.checked_add(NODE))
+                .and_then(|v| v.checked_add(header))
+                .and_then(|v| v.checked_next_multiple_of(32));
+            let sample_off = header
+                .checked_add(0x10)
+                .and_then(|v| v.checked_next_multiple_of(32));
             // The groups as the block holds them: the header's last 16 bytes, then the rest
             // the read put in.
             let file = data.get(self.devcom.file(load.entrynum)).data();
-            let stream = &file[0x10..0x10 + header as usize];
-            let base_aram = b.next[bank];
-            let (count, base) = (b.load_buf[2] as i32, b.load_buf[3] as i32);
-            self.synth.banks.groups[bank].push(SfxGroup {
-                block: b.block,
-                entrynum: load.entrynum,
-                base,
-                count,
-                aram: base_aram as u32,
-                size: b.load_buf[1],
-            });
-            // The whole group for the mix log, which may have missed its first reads.
-            let from = super::mix::AramSource::Disc {
-                entrynum: load.entrynum,
-                offset: (header + 0x10).next_multiple_of(32),
-            };
-            self.log_aram(base_aram as u32, b.load_buf[1], from);
-            let shift = (base_aram as u32).wrapping_mul(2);
-            let mut entry = b.block + NODE;
-            let mut cursor = b.block + (dnw & !3);
-            let mut at = 0usize;
-            for i in 0..count {
-                let word = |o: usize| u32::from_be_bytes(stream[o..o + 4].try_into().unwrap());
-                let n = word(at);
-                let rate = word(at + 4) as i32;
-                let nbytes = (n << 6) + 8;
-                let mut voices = [SfxVoice::default(); 2];
-                for (k, v) in voices.iter_mut().enumerate().take(n.min(2) as usize) {
-                    let o = at + 8 + 0x40 * k;
-                    let mut sv = sfx_voice(&stream[o..o + 0x40]);
-                    sv.addr.loop_address = sv.addr.loop_address.wrapping_add(shift);
-                    sv.addr.end_address = sv.addr.end_address.wrapping_add(shift);
-                    sv.addr.current_address = sv.addr.current_address.wrapping_add(shift);
-                    *v = sv;
+            let stream = 0x10usize
+                .checked_add(header as usize)
+                .and_then(|end| file.get(0x10..end));
+            let valid = total
+                .zip(sample_off)
+                .zip(stream)
+                .and_then(|((total, off), stream)| {
+                    let mut at = 0usize;
+                    for _ in 0..count_u32 {
+                        let head = stream.get(at..at.checked_add(8)?)?;
+                        let n = u32::from_be_bytes(head[..4].try_into().unwrap());
+                        if n > 2 {
+                            return None;
+                        }
+                        let nbytes = ((n as usize) << 6).checked_add(8)?;
+                        let next = at.checked_add(nbytes)?;
+                        if next > stream.len() {
+                            return None;
+                        }
+                        at = next;
+                    }
+                    Some((total, off, stream))
+                });
+            if let Some((total, sample_off, stream)) = valid {
+                let dnw = total - header;
+                let (count, base) = (count_u32 as i32, base_u32 as i32);
+                self.synth.banks.groups[bank].push(SfxGroup {
+                    block,
+                    entrynum: load.entrynum,
+                    base,
+                    count,
+                    aram: base_aram as u32,
+                    size: sample_size,
+                });
+                // The whole group for the mix log, which may have missed its first reads.
+                let from = super::mix::AramSource::Disc {
+                    entrynum: load.entrynum,
+                    offset: sample_off,
+                };
+                self.log_aram(base_aram as u32, sample_size, from);
+                let shift = (base_aram as u32).wrapping_mul(2);
+                let mut entry = block + NODE;
+                let mut cursor = block + (dnw & !3);
+                let mut at = 0usize;
+                for i in 0..count {
+                    let word = |o: usize| u32::from_be_bytes(stream[o..o + 4].try_into().unwrap());
+                    let n = word(at);
+                    let rate = word(at + 4) as i32;
+                    let nbytes = (n << 6) + 8;
+                    let mut voices = [SfxVoice::default(); 2];
+                    for (k, v) in voices.iter_mut().enumerate().take(n as usize) {
+                        let o = at + 8 + 0x40 * k;
+                        let mut sv = sfx_voice(&stream[o..o + 0x40]);
+                        sv.addr.loop_address = sv.addr.loop_address.wrapping_add(shift);
+                        sv.addr.end_address = sv.addr.end_address.wrapping_add(shift);
+                        sv.addr.current_address = sv.addr.current_address.wrapping_add(shift);
+                        *v = sv;
+                    }
+                    let id = base + i;
+                    self.synth.sfx[(id & 0x1F) as usize].insert(
+                        0,
+                        Sfx {
+                            id,
+                            voice_count: n as i32,
+                            rate,
+                            voices,
+                        },
+                    );
+                    cursor += nbytes;
+                    entry += (n << 6) + 0x10;
+                    at += nbytes as usize;
                 }
-                let id = base + i;
-                self.synth.sfx[(id & 0x1F) as usize].insert(
-                    0,
-                    Sfx {
-                        id,
-                        voice_count: n as i32,
-                        rate,
-                        voices,
-                    },
-                );
-                cursor += nbytes;
-                entry += (n << 6) + 0x10;
-                at += nbytes as usize;
+                self.synth.banks.block = entry;
+                self.synth.banks.cursor = cursor;
+                if let Some(cb) = load.callback {
+                    self.sfx_load_callback(data, cb, load.entrynum, load.mode);
+                }
+                self.synth.banks.next[bank] += sample_size as i32;
+            } else if block != 0 {
+                self.audio_free(block);
+                self.synth.banks.block = 0;
             }
-            self.synth.banks.block = entry;
-            self.synth.banks.cursor = cursor;
-            if let Some(cb) = load.callback {
-                self.sfx_load_callback(data, cb, load.entrynum, load.mode);
-            }
-            self.synth.banks.next[bank] += b.load_buf[1] as i32;
         } else {
             if self.synth.banks.block != 0 {
                 let block = self.synth.banks.block;

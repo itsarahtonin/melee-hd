@@ -98,6 +98,13 @@ pub struct OutputOptions {
     pub device: Option<String>,
 }
 
+/// Returns a device's display name via `description()` without panicking if a broken endpoint
+/// fails `OpenPropertyStore` (unlike `Device::to_string()`, whose `Display` impl returns
+/// `fmt::Error` on failure in cpal 0.18).
+pub(crate) fn device_name(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|d| d.name().to_owned())
+}
+
 /// The output devices' names, as [`OutputOptions::device`] takes them.
 pub fn devices() -> Vec<String> {
     // On a thread of its own: the backend sets COM up for itself, which a window's thread may
@@ -105,7 +112,7 @@ pub fn devices() -> Vec<String> {
     std::thread::spawn(|| {
         cpal::default_host()
             .output_devices()
-            .map(|d| d.map(|d| d.to_string()).collect())
+            .map(|d| d.filter_map(|d| device_name(&d)).collect())
             .unwrap_or_default()
     })
     .join()
@@ -425,9 +432,10 @@ impl Resampler {
         if !held && w - r > start.saturating_add(TOO_LONG) {
             meters.dropped.fetch_add(w - start - r, Ordering::Relaxed);
             r = w - start;
+            self.frac = 0.0;
             meters.skips.fetch_add(1, Ordering::Relaxed);
         }
-        if !self.primed && w - r >= start {
+        if !self.primed && self.fade_out_rem == 0 && w - r >= start {
             // Two ticks' worth of device samples (a window is a quarter second), or a long
             // tick's samples that came late because its load took the host that long: a stall,
             // not a margin too small.
@@ -863,7 +871,7 @@ impl Output {
             .unwrap_or_else(|e| e.into_inner());
         if *o != *options {
             *o = options.clone();
-            self.control.recheck.store(true, Ordering::Relaxed);
+            self.control.recheck.store(true, Ordering::Release);
         }
     }
 
@@ -994,10 +1002,10 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
                             eprintln!("sound: the device stopped; opening the output again");
                             break;
                         }
+                        let recheck = ctl.recheck.swap(false, Ordering::AcqRel);
                         let opts = ctl.options();
                         let poll = opts.device.as_deref() != Some(name.as_str());
-                        let look = ctl.recheck.swap(false, Ordering::Relaxed)
-                            || poll && looked.elapsed() >= Duration::from_secs(1);
+                        let look = recheck || (poll && looked.elapsed() >= Duration::from_secs(1));
                         if look {
                             looked = Instant::now();
                             let wanted = cpal_device(&host, &opts).map(|d| d.1);
@@ -1035,14 +1043,14 @@ fn cpal_device(
 ) -> Result<(cpal::Device, String), String> {
     if let Some(want) = &options.device
         && let Ok(mut all) = host.output_devices()
-        && let Some(d) = all.find(|d| d.to_string() == *want)
+        && let Some(d) = all.find(|d| device_name(d).as_deref() == Some(want.as_str()))
     {
         return Ok((d, want.clone()));
     }
     let d = host
         .default_output_device()
         .ok_or("no audio output device")?;
-    let name = d.to_string();
+    let name = device_name(&d).unwrap_or_else(|| "the default device".to_owned());
     Ok((d, name))
 }
 
@@ -1846,8 +1854,19 @@ mod tests {
         ring.discard_queued();
         ring.push(&vec![[-16_384i16, -16_384i16]; 2000], false);
 
-        // First callback after cutoff re-primes on the NEW timeline (-0.5) with a fade-in from 0
-        // and never plays the abandoned old +0.5 samples.
+        // First callback after cutoff finishes the short fade-out from +0.5 down to 0 so there is
+        // no hard waveform step, without leaking abandoned old +0.5 samples from the ring.
+        let mut fade_out = Vec::new();
+        r.fill(128, |s| fade_out.push(s));
+        assert!(!r.primed, "must finish fade-out before re-priming");
+        assert!(
+            (fade_out[0][0] - 0.5).abs() < 0.05 && fade_out.last().unwrap()[0].abs() < 1e-4,
+            "expected smooth fade-out from +0.5 to 0, got first={:?} last={:?}",
+            fade_out[0],
+            fade_out.last().unwrap()
+        );
+
+        // Next callback re-primes on the NEW timeline (-0.5) with a fade-in from 0.
         let mut post = Vec::new();
         r.fill(128, |s| post.push(s));
         assert!(r.primed);
@@ -1856,7 +1875,6 @@ mod tests {
             "old timeline leaked past discard_queued: first={:?}",
             &post[..8]
         );
-        // First sample starts at 0.0 (fade-in) and ramps smoothly to -0.5.
         assert!(
             post[0][0].abs() < 1e-4,
             "expected fade-in start near 0, got {:?}",

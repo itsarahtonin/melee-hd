@@ -2900,7 +2900,7 @@ impl App {
         sound::set_volume(s.volume);
         sound::set_music(s.music);
         sound::set_early(s.early_sfx);
-        if let Some(snd) = self.session.as_ref().and_then(|s| s.sound.as_ref()) {
+        if let Some(snd) = self.session.as_mut().and_then(|s| s.sound.as_mut()) {
             snd.configure();
         }
     }
@@ -3243,7 +3243,7 @@ impl App {
             sound::set_volume(s.volume);
             sound::set_music(s.music);
             sound::set_early(s.early_sfx);
-            if let Some(snd) = self.session.as_ref().and_then(|sess| sess.sound.as_ref()) {
+            if let Some(snd) = self.session.as_mut().and_then(|sess| sess.sound.as_mut()) {
                 snd.configure();
             }
             self.last_live_audio = Some(audio_key);
@@ -3769,10 +3769,7 @@ impl App {
     fn viewer_sound(&mut self) {
         let heard = self.viewer.as_ref().is_some_and(viewer::Viewer::heard);
         if let Some(snd) = self.session.as_mut().and_then(|s| s.sound.as_mut()) {
-            if heard && snd.quiet {
-                snd.fade_in();
-            }
-            snd.quiet = !heard;
+            snd.set_quiet(!heard);
         }
     }
 

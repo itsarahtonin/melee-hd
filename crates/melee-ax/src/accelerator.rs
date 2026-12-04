@@ -135,9 +135,11 @@ impl Accelerator {
                     2 => 16,
                     _ => 0,
                 };
-                let v = ((i32::from(self.gain) * i32::from(raw)) >> shift)
-                    + (((coef1 * i32::from(self.yn1)) >> shift)
-                        + ((coef2 * i32::from(self.yn2)) >> shift));
+                let v = ((i32::from(self.gain).wrapping_mul(i32::from(raw))) >> shift)
+                    .wrapping_add(
+                        ((coef1.wrapping_mul(i32::from(self.yn1))) >> shift)
+                            .wrapping_add((coef2.wrapping_mul(i32::from(self.yn2))) >> shift),
+                    );
                 val = v as i16 as u16;
                 self.yn2 = self.yn1;
                 self.yn1 = val as i16;
@@ -171,5 +173,39 @@ impl Accelerator {
         } else {
             pb.w[pb::RUNNING] = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ZeroBus;
+
+    impl Bus for ZeroBus {
+        fn read(&self, _addr: u32, out: &mut [u8]) {
+            out.fill(0);
+        }
+
+        fn write(&mut self, _addr: u32, _data: &[u8]) {}
+
+        fn aram(&self, _addr: u32) -> u8 {
+            0
+        }
+    }
+
+    #[test]
+    fn pcm8_extreme_history_wraps_without_overflow_panic() {
+        let mut pb = Pb::read(&ZeroBus, 0, false);
+        // Format 25: PCM8 (sample_format & 3 == 1), decode = 2, gain_scale = 1 (shift = 0).
+        pb.w[pb::SAMPLE_FORMAT] = 25;
+        pb.w[pb::GAIN] = i16::MIN as u16;
+        pb.w[pb::YN1] = i16::MIN as u16;
+        pb.w[pb::YN2] = i16::MIN as u16;
+        pb.w[pb::ADPCM_COEFS] = i16::MIN as u16;
+        pb.w[pb::ADPCM_COEFS + 1] = i16::MIN as u16;
+        pb.w[pb::END_ADDR + 1] = 0x100;
+        let mut acc = Accelerator::setup(&pb);
+        let _ = acc.read_sample(&ZeroBus, &mut pb);
     }
 }

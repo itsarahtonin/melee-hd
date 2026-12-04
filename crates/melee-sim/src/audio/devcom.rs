@@ -506,7 +506,8 @@ impl Audio {
                 let n = c.size.min(MEM_CHUNK) as usize;
                 if c.dest.wrapping_sub(HAKO_HEADERS) < 0x60 || c.dest == SFX_LOAD_BUF {
                     let b = bytes(self);
-                    self.devcom_to_memory(c.dest, &b[at..(at + n).min(b.len())]);
+                    let slice = b.get(at..at.saturating_add(n).min(b.len())).unwrap_or(&[]);
+                    self.devcom_to_memory(c.dest, slice);
                 }
                 if c.size > MEM_CHUNK {
                     let n = self.devcom.node(dc);
@@ -531,7 +532,7 @@ impl Audio {
                 // `HSD_DevComDVDCallback`: the relay buffer to the callback.
                 let n = c.size.min(BUF_SIZE) as usize;
                 let b = data.get(self.devcom.file(c.file)).data();
-                let buf = &b[at..(at + n).min(b.len())];
+                let buf = b.get(at..at.saturating_add(n).min(b.len())).unwrap_or(&[]);
                 let cb = c.callback.expect("a relay buffer read without a callback");
                 if self.devcom.error == 0 {
                     self.devcom_callback(data, cb, c.id, c.args, Some(buf), c.cancel != 0);

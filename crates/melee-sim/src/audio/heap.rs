@@ -104,15 +104,21 @@ impl super::Audio {
         // The free cell's header, and its neighbours' links.
         let at = ptr - HEADER;
         self.note_audio_write(at, at + LINKS);
-        let neighbours: Vec<u32> = self
+        let mut neighbours = [0u32; 2];
+        let mut count = 0usize;
+        for c in self
             .heap
             .free
             .iter()
             .filter(|c| c.at + c.size == at || c.at > at)
-            .take(2)
-            .map(|c| c.at)
-            .collect();
-        for c in neighbours {
+        {
+            neighbours[count] = c.at;
+            count += 1;
+            if count == 2 {
+                break;
+            }
+        }
+        for &c in &neighbours[..count] {
             self.note_audio_write(c, c + LINKS);
         }
     }

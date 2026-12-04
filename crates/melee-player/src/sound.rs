@@ -94,6 +94,9 @@ const STREAM_THRESHOLD: usize = 6;
 pub struct Sound {
     mixer: Mixer,
     output: Option<Output>,
+    /// Whether this sound instance wants live audio playback (allows [`Sound::configure`] to
+    /// open an output later if startup had no available audio device).
+    play: bool,
     samples: Vec<[i16; 2]>,
     /// Mixing without playing: a replay viewer's seek, pause or speed other than normal
     /// ([`crate::viewer`]). The mix goes on as ever, so it's the exact one when playing again.
@@ -117,6 +120,7 @@ impl Sound {
         Sound {
             mixer,
             output: output(play),
+            play,
             samples: Vec::new(),
             quiet: false,
             fade: None,
@@ -248,6 +252,23 @@ impl Sound {
         self.fade_in();
     }
 
+    /// Switches quiet mixing on or off: entering quiet mode abandons queued PCM so stale audio
+    /// does not play across pause, speed changes, seeks, or rewind; leaving quiet mode arms a
+    /// fade-in.
+    pub fn set_quiet(&mut self, quiet: bool) {
+        if self.quiet == quiet {
+            return;
+        }
+        self.quiet = quiet;
+        if quiet {
+            if let Some(out) = &self.output {
+                out.discard_queued();
+            }
+        } else {
+            self.fade_in();
+        }
+    }
+
     /// The samples played from the next mix fade in over [`FADE`] samples (the mix itself, and
     /// [`Sound::samples`], untouched): the jump a seek or a pause makes in what plays isn't a
     /// click.
@@ -279,12 +300,18 @@ impl Sound {
     }
 
     /// Plays by the output's options and volume as they stand now (the device is opened again
-    /// if they name another or open it another way). Only how the sound is heard changes: the
-    /// mix, let alone the game, never sees it.
-    pub fn configure(&self) {
+    /// if they name another or open it another way, or opened for the first time if none was
+    /// available at startup). Only how the sound is heard changes: the mix, let alone the game,
+    /// never sees it.
+    pub fn configure(&mut self) {
         if let Some(out) = &self.output {
             out.configure(&options());
             out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
+        } else if self.play {
+            self.output = output(true);
+            if self.output.is_some() {
+                self.fade_in();
+            }
         }
     }
 }

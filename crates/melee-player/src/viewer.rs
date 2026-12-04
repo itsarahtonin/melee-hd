@@ -785,7 +785,7 @@ impl Viewer {
             k.tick
         };
         if let Some(snd) = &mut s.sound {
-            snd.quiet = true;
+            snd.set_quiet(true);
         }
         self.seek = Some(Seek {
             target,
@@ -915,7 +915,7 @@ impl Viewer {
         self.finished = false;
         self.rewound = true;
         if let Some(snd) = &mut s.sound {
-            snd.quiet = true;
+            snd.set_quiet(true);
         }
         s.game_mut().audio.mix = None;
         let none = [PadStatus::default(); 4];

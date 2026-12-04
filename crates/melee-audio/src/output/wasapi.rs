@@ -334,7 +334,10 @@ unsafe fn endpoint(
     unsafe {
         let named = |want: &str| -> Option<(IMMDevice, String)> {
             let mut all = cpal::default_host().output_devices().ok()?;
-            let id = all.find(|d| d.to_string() == want)?.id().ok()?;
+            let id = all
+                .find(|d| super::device_name(d).as_deref() == Some(want))?
+                .id()
+                .ok()?;
             let device = enumerator.GetDevice(&HSTRING::from(id.id())).ok()?;
             Some((device, id.id().to_owned()))
         };
@@ -351,7 +354,8 @@ unsafe fn endpoint(
             .output_devices()
             .ok()
             .and_then(|mut all| all.find(|d| d.id().is_ok_and(|i| i.id() == id)))
-            .map_or_else(|| "the default device".to_owned(), |d| d.to_string());
+            .and_then(|d| super::device_name(&d))
+            .unwrap_or_else(|| "the default device".to_owned());
         Ok((device, id, name))
     }
 }
@@ -845,85 +849,104 @@ impl Device {
         control: &Control,
         watch: &DeviceWatch,
     ) -> Result<(), String> {
+        enum LoopExit {
+            Stop,
+            DeviceChanged,
+            Lost,
+            #[cfg(test)]
+            TestFailed,
+            Error(&'static str, windows::core::Error),
+        }
         // SAFETY: plain COM and kernel calls on this thread's objects; each buffer WASAPI hands
         // out is written within the frames asked for, in its format, before it's released.
         unsafe {
             if control.stopping() {
                 return Ok(());
             }
-            let mut task = 0;
-            let _mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task)
-                .ok()
-                .map(MmcssGuard);
             let mut resampler = Resampler::try_new(ring.clone(), self.format.rate)?;
             let freq = self.freq;
             let mut qpc = 0;
             let _ = QueryPerformanceFrequency(&mut qpc);
             let rate = f64::from(self.format.rate);
             let mut written = self.initial_written;
-            let result = loop {
-                if control.stopping() {
-                    break Ok(());
-                }
-                #[cfg(test)]
-                if control.failed() {
-                    break Err("the device went away (a test's)".to_owned());
-                }
-                if watch.reopen.swap(false, Ordering::Acquire) {
-                    eprintln!("sound: the output device changed");
-                    break Ok(());
-                }
-                if control.lost.swap(false, Ordering::Relaxed) {
-                    break Err("the device stopped".to_owned());
-                }
-                if WaitForSingleObject(self.event.0, 200) != WAIT_OBJECT_0 {
-                    // No period for 200 ms: the device may be gone, which only its calls say
-                    // (AUDCLNT_E_DEVICE_INVALIDATED); it sends no more events.
-                    if let Err(e) = self.client.GetCurrentPadding() {
-                        break Err(format!("the device's queue: {e}"));
+            let exit = {
+                let mut task = 0;
+                let _mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task)
+                    .ok()
+                    .map(MmcssGuard);
+                loop {
+                    if control.stopping() {
+                        break LoopExit::Stop;
                     }
-                    continue;
-                }
-                let frames = if self.exclusive {
-                    self.buffer
-                } else {
-                    match self.client.GetCurrentPadding() {
-                        Ok(p) => self.queue.saturating_sub(p),
-                        Err(e) => break Err(format!("the device's queue: {e}")),
+                    #[cfg(test)]
+                    if control.failed() {
+                        break LoopExit::TestFailed;
                     }
-                };
-                if frames == 0 {
-                    continue;
-                }
-                // When the first sample written now is heard: what the device still holds
-                // (less what it played since it took the position, which moves a period at a
-                // time), and the engine's latency.
-                let (mut position, mut at) = (0, 0);
-                if self.clock.GetPosition(&mut position, Some(&mut at)).is_ok() && freq > 0 {
-                    let mut now = 0;
-                    let since = if QueryPerformanceCounter(&mut now).is_ok() && qpc > 0 {
-                        (now as f64 / qpc as f64 - at as f64 / 1e7).max(0.0)
+                    if watch.reopen.swap(false, Ordering::Acquire) {
+                        break LoopExit::DeviceChanged;
+                    }
+                    if control.lost.swap(false, Ordering::Relaxed) {
+                        break LoopExit::Lost;
+                    }
+                    if WaitForSingleObject(self.event.0, 200) != WAIT_OBJECT_0 {
+                        // No period for 200 ms: the device may be gone, which only its calls say
+                        // (AUDCLNT_E_DEVICE_INVALIDATED); it sends no more events.
+                        if let Err(e) = self.client.GetCurrentPadding() {
+                            break LoopExit::Error("the device's queue", e);
+                        }
+                        continue;
+                    }
+                    let frames = if self.exclusive {
+                        self.buffer
                     } else {
-                        0.0
+                        match self.client.GetCurrentPadding() {
+                            Ok(p) => self.queue.saturating_sub(p),
+                            Err(e) => break LoopExit::Error("the device's queue", e),
+                        }
                     };
-                    let held = written as f64 / rate - position as f64 / freq as f64 - since;
-                    let d = Duration::from_secs_f64(held.max(0.0)) + self.stream_latency;
-                    resampler.ring.meters.device(d);
+                    if frames == 0 {
+                        continue;
+                    }
+                    // When the first sample written now is heard: what the device still holds
+                    // (less what it played since it took the position, which moves a period at a
+                    // time), and the engine's latency.
+                    let (mut position, mut at) = (0, 0);
+                    if self.clock.GetPosition(&mut position, Some(&mut at)).is_ok() && freq > 0 {
+                        let mut now = 0;
+                        let since = if QueryPerformanceCounter(&mut now).is_ok() && qpc > 0 {
+                            (now as f64 / qpc as f64 - at as f64 / 1e7).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let held = written as f64 / rate - position as f64 / freq as f64 - since;
+                        let d = Duration::from_secs_f64(held.max(0.0)) + self.stream_latency;
+                        resampler.ring.meters.device(d);
+                    }
+                    let data = match self.render.GetBuffer(frames) {
+                        Ok(p) => p,
+                        Err(e) => break LoopExit::Error("the device's buffer", e),
+                    };
+                    let n = frames as usize;
+                    let ch = self.format.channels;
+                    write(&mut resampler, data, n, ch, self.format.sample);
+                    if let Err(e) = self.render.ReleaseBuffer(frames, 0) {
+                        break LoopExit::Error("the device's buffer", e);
+                    }
+                    written += u64::from(frames);
                 }
-                let data = match self.render.GetBuffer(frames) {
-                    Ok(p) => p,
-                    Err(e) => break Err(format!("the device's buffer: {e}")),
-                };
-                let n = frames as usize;
-                let ch = self.format.channels;
-                write(&mut resampler, data, n, ch, self.format.sample);
-                if let Err(e) = self.render.ReleaseBuffer(frames, 0) {
-                    break Err(format!("the device's buffer: {e}"));
-                }
-                written += u64::from(frames);
             };
             let _ = self.client.Stop();
-            result
+            match exit {
+                LoopExit::Stop => Ok(()),
+                LoopExit::DeviceChanged => {
+                    eprintln!("sound: the output device changed");
+                    Ok(())
+                }
+                LoopExit::Lost => Err("the device stopped".to_owned()),
+                #[cfg(test)]
+                LoopExit::TestFailed => Err("the device went away (a test's)".to_owned()),
+                LoopExit::Error(what, e) => Err(format!("{what}: {e}")),
+            }
         }
     }
 }

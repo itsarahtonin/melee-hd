@@ -157,12 +157,36 @@ impl Aram {
         }
     }
 
+    /// Copies `buf.len()` bytes from `src` (wrapping at ARAM's end), one page slice at a time.
+    fn read_into(&self, src: usize, buf: &mut [u8]) {
+        let mut done = 0;
+        while done < buf.len() {
+            let a = (src + done) & (ARAM_SIZE - 1);
+            let off = a & (PAGE - 1);
+            let len = (PAGE - off).min(buf.len() - done);
+            let page = &self.pages[a >> PAGE_BITS];
+            buf[done..done + len].copy_from_slice(&page[off..off + len]);
+            done += len;
+        }
+    }
+
     /// `n` bytes from `src` to `dest` (both within ARAM), as `copy_within` moves them.
     fn copy_within(&mut self, src: usize, dest: usize, n: usize) {
-        let from: Vec<u8> = (src..src + n).map(|a| self.get(a)).collect();
-        self.write(dest, n, |i, out| {
-            out.copy_from_slice(&from[i..i + out.len()])
-        });
+        const STACK_BUF: usize = 0x4000;
+        if n <= STACK_BUF {
+            let mut stack = [0u8; STACK_BUF];
+            let from = &mut stack[..n];
+            self.read_into(src, from);
+            self.write(dest, n, |i, out| {
+                out.copy_from_slice(&from[i..i + out.len()])
+            });
+        } else {
+            let mut heap = vec![0u8; n];
+            self.read_into(src, &mut heap);
+            self.write(dest, n, |i, out| {
+                out.copy_from_slice(&heap[i..i + out.len()])
+            });
+        }
     }
 }
 
@@ -208,7 +232,9 @@ impl Mem {
     fn span(&self, addr: u32, len: usize) -> Option<(bool, usize)> {
         let (pbs, off) = self.locate(addr)?;
         let size = if pbs { self.pbs.len() } else { SCRATCH_SIZE };
-        (off + len <= size).then_some((pbs, off))
+        off.checked_add(len)
+            .is_some_and(|end| end <= size)
+            .then_some((pbs, off))
     }
 
     fn read(&self, addr: u32, out: &mut [u8]) {
@@ -246,6 +272,18 @@ impl Mem {
     }
 
     fn words(&self, addr: u32, out: &mut [u16]) {
+        if let Some(bytes) = out.len().checked_mul(2)
+            && let Some((pbs, off)) = self.span(addr, bytes)
+        {
+            let buf = if pbs { &self.pbs } else { &self.scratch };
+            for (dst, &chunk) in out
+                .iter_mut()
+                .zip(buf[off..off + bytes].as_chunks::<2>().0.iter())
+            {
+                *dst = u16::from_be_bytes(chunk);
+            }
+            return;
+        }
         let mut b = [0u8; 2];
         for (i, w) in out.iter_mut().enumerate() {
             self.read(addr + 2 * i as u32, &mut b);
@@ -254,12 +292,40 @@ impl Mem {
     }
 
     fn put_words(&mut self, addr: u32, w: &[u16]) {
+        if let Some(bytes) = w.len().checked_mul(2)
+            && let Some((pbs, off)) = self.span(addr, bytes)
+        {
+            let buf = if pbs {
+                &mut self.pbs
+            } else {
+                &mut self.scratch
+            };
+            for (&v, chunk) in w
+                .iter()
+                .zip(buf[off..off + bytes].as_chunks_mut::<2>().0.iter_mut())
+            {
+                *chunk = v.to_be_bytes();
+            }
+            return;
+        }
         for (i, v) in w.iter().enumerate() {
             self.write(addr + 2 * i as u32, &v.to_be_bytes());
         }
     }
 
     fn samples(&self, addr: u32, out: &mut [i32]) {
+        if let Some(bytes) = out.len().checked_mul(4)
+            && let Some((pbs, off)) = self.span(addr, bytes)
+        {
+            let buf = if pbs { &self.pbs } else { &self.scratch };
+            for (dst, &chunk) in out
+                .iter_mut()
+                .zip(buf[off..off + bytes].as_chunks::<4>().0.iter())
+            {
+                *dst = i32::from_be_bytes(chunk);
+            }
+            return;
+        }
         let mut b = [0u8; 4];
         for (i, s) in out.iter_mut().enumerate() {
             self.read(addr + 4 * i as u32, &mut b);
@@ -268,6 +334,22 @@ impl Mem {
     }
 
     fn put_samples(&mut self, addr: u32, s: &[i32]) {
+        if let Some(bytes) = s.len().checked_mul(4)
+            && let Some((pbs, off)) = self.span(addr, bytes)
+        {
+            let buf = if pbs {
+                &mut self.pbs
+            } else {
+                &mut self.scratch
+            };
+            for (&v, chunk) in s
+                .iter()
+                .zip(buf[off..off + bytes].as_chunks_mut::<4>().0.iter_mut())
+            {
+                *chunk = v.to_be_bytes();
+            }
+            return;
+        }
         for (i, v) in s.iter().enumerate() {
             self.write(addr + 4 * i as u32, &v.to_be_bytes());
         }
@@ -553,8 +635,9 @@ impl Mixer {
         .enumerate()
         {
             let callback = m.u32(sym(cb));
-            self.effects[i] =
-                (callback != 0).then(|| Effect::from_memory(m, callback, m.u32(sym(ctx))));
+            self.effects[i] = (callback != 0)
+                .then(|| Effect::from_memory(m, callback, m.u32(sym(ctx))))
+                .flatten();
         }
     }
 
@@ -587,14 +670,21 @@ impl Mixer {
         let active = self.have_prev || self.seam.is_some() || from != [0, 0];
         self.restore(kept);
         self.stats.rollbacks += 1;
-        if let Some(log) = &mut audio.mix {
-            log.reset_to(kept.next_list);
-        }
+        audio
+            .mix
+            .get_or_insert_with(MixLog::default)
+            .reset_to(kept.next_list);
+        let caught_up_last = (self.mixed_frames > 0).then(|| {
+            let mut last = [0i32; 1];
+            self.mem
+                .samples(OUTPUT + ((FRAME_SAMPLES - 1) * 4) as u32, &mut last);
+            (self.mixed_frames, [last[0] as i16, (last[0] >> 16) as i16])
+        });
         self.last_out = from;
         self.seam = active.then_some(RollbackSeam {
             from,
             from_frame,
-            caught_up_last: None,
+            caught_up_last,
             diff: None,
             pos: 0,
         });
@@ -872,13 +962,21 @@ impl Mixer {
             self.stats.missing(g.entrynum);
             return;
         };
-        let header = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-        let from = (header + 0x10).next_multiple_of(32) as usize;
+        let Some(head) = bytes.get(..4) else {
+            return;
+        };
+        let header = u32::from_be_bytes(head.try_into().unwrap());
+        let Some(from) = header
+            .checked_add(0x10)
+            .and_then(|v| v.checked_next_multiple_of(32))
+        else {
+            return;
+        };
         copy(
             &mut self.aram,
             g.aram,
             g.size,
-            bytes.get(from..).unwrap_or(&[]),
+            bytes.get(from as usize..).unwrap_or(&[]),
         );
     }
 
@@ -2228,5 +2326,90 @@ mod tests {
             max_offset_step <= raw_step / 16 + 2,
             "seam offset step too steep: max_offset_step={max_offset_step} for raw_step={raw_step}"
         );
+    }
+
+    #[test]
+    fn rollback_restore_initializes_missing_log_and_preserves_zero_frame_boundary() {
+        let data = Archives::default();
+        let frames = game(&[(0, A, Cpu::On(sound(A, 0, 0x1_0000)))], 6);
+        let mut m = Mixer::new();
+        fill_varied(&mut m, SOUNDS, 1);
+        let list_a = List {
+            mode: 0,
+            aux_a: false,
+            aux_b: false,
+        };
+        let mut audio = Audio {
+            mix: Some(MixLog::default()),
+            ..Audio::default()
+        };
+        audio.mix.as_mut().unwrap().reset_to(Some(list_a));
+        audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[0..3]);
+        let mut init_out = Vec::new();
+        m.mix(&mut audio, &data, &mut init_out);
+        let snap = m.clone();
+
+        // Straight reference for frames 3..6 without any rollback.
+        let mut ref_m = snap.clone();
+        let mut ref_audio = Audio {
+            mix: Some(MixLog::default()),
+            ..Audio::default()
+        };
+        ref_audio.mix.as_mut().unwrap().reset_to(Some(list_a));
+        ref_audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[3..6]);
+        let mut expected = Vec::new();
+        ref_m.mix(&mut ref_audio, &data, &mut expected);
+        assert_ne!(expected[0], *init_out.last().unwrap());
+
+        // Rollback onto a fresh `Audio` clone (`mix == None`) with zero intervening AX frames:
+        // must recreate `audio.mix`, keep `next_list`, and emit bit-for-bit identical PCM.
+        let mut cloned_audio = Audio::default();
+        assert!(cloned_audio.mix.is_none());
+        m.rollback_restore(&snap, &mut cloned_audio);
+        assert_eq!(
+            cloned_audio
+                .mix
+                .as_ref()
+                .expect("rollback_restore must initialize audio.mix")
+                .pending_list(),
+            Some(list_a)
+        );
+        cloned_audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[3..6]);
+        let mut actual = Vec::new();
+        m.mix(&mut cloned_audio, &data, &mut actual);
+        assert_eq!(
+            actual, expected,
+            "zero-AX-frame audio-identical rollback must not modify PCM"
+        );
+
+        // Verify page-spanning overlapping `Aram::copy_within`.
+        let mut aram = Aram::new();
+        let pat: Vec<u8> = (0..0x3000usize)
+            .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+            .collect();
+        let src = PAGE - 0x1000;
+        let dest = PAGE - 0x800;
+        aram.write(src, pat.len(), |i, out| {
+            out.copy_from_slice(&pat[i..i + out.len()]);
+        });
+        aram.copy_within(src, dest, pat.len());
+        let mut got = vec![0u8; pat.len()];
+        aram.read_into(dest, &mut got);
+        assert_eq!(got, pat);
     }
 }
