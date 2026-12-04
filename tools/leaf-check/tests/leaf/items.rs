@@ -2114,14 +2114,14 @@ fn mask_arg(a: &Args) -> u64 {
 }
 
 /// Which of the spawn tables a pointer argument names.
-fn table_arg(a: &Args, i: usize) -> fn(&mut Game) -> &mut spawn::PickTable {
+fn table_arg(a: &Args, i: usize) -> fn(&mut spawn::Tables) -> &mut spawn::PickTable {
     let p = a.int(i);
     if p == leaf_check::sym("it_804A0E30") + 4 {
-        |g| &mut g.it.spawn.spawner.table
+        |t| &mut t.spawner.table
     } else if p == leaf_check::sym("it_804A0E50") {
-        |g| &mut g.it.spawn.no_containers
+        |t| &mut t.no_containers
     } else if p == leaf_check::sym("it_804A0E60") {
-        |g| &mut g.it.spawn.monsters
+        |t| &mut t.monsters
     } else {
         panic!("a pick table at {p:#x}")
     }
@@ -2168,7 +2168,7 @@ fn spawn_tables() {
         let mask = u64::from(a.int(2)) << 32 | u64::from(a.int(3));
         let first = a.int(4) as i32;
         let total = spawn::total(&counts, mask, first, a.float(0));
-        table_arg(a, 0)(r.game).total = total;
+        table_arg(a, 0)(&mut r.game.it.spawn).total = total;
         Ret::None
     });
 }
@@ -2180,7 +2180,7 @@ fn spawn_pick() {
         Ret::Int(spawn::pick_kind(r.game, table_arg(a, 0)) as u32)
     });
     check("bisectValue", &|r, a| {
-        let t = table_arg(a, 1)(r.game).clone();
+        let t = table_arg(a, 1)(&mut r.game.it.spawn).clone();
         let w = t.weights.as_deref().unwrap();
         Ret::Int(spawn::bisect(a.int(0) as i32, w, a.int(2) as i32, a.int(3) as i32) as u32)
     });
@@ -2362,7 +2362,7 @@ fn spawn_bisect_edges() {
             true
         };
         check_calls("bisectValue", "bisectValue", &prep, &|r, a| {
-            let t = table_arg(a, 1)(r.game).clone();
+            let t = table_arg(a, 1)(&mut r.game.it.spawn).clone();
             let w = t.weights.as_deref().unwrap();
             Ret::Int(spawn::bisect(a.int(0) as i32, w, a.int(2) as i32, a.int(3) as i32) as u32)
         });
