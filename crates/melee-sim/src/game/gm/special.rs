@@ -176,7 +176,7 @@ impl Running<'_> {
     #[doc(alias = "gm_801BA1C8")]
     #[doc(alias = "gm_801BA5C0")]
     #[doc(alias = "gm_801BA7B8")]
-    #[doc(alias = "onEnterVs")]
+    #[doc(alias = "onEnterVs@801BA3C8")]
     pub fn special_enter_vs(&mut self, mode: u8) {
         let m = special(mode);
         let (start_cb, player_cb) = m.callbacks();
@@ -252,7 +252,7 @@ impl Running<'_> {
     #[doc(alias = "gm_801BA278")]
     #[doc(alias = "gm_801BA670")]
     #[doc(alias = "gm_801BA868")]
-    #[doc(alias = "onEnterResults")]
+    #[doc(alias = "onEnterResults@801BA478")]
     pub fn special_enter_results(&mut self, _mode: u8) {
         self.vs_mode_enter_results();
     }

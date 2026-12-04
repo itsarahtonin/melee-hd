@@ -154,6 +154,7 @@ impl Running<'_> {
 
     /// The rise in the air (`doAirColl`): landing, helpless once it could catch the ledge
     /// (`x2_b1`), else staying in the air; or catching the ledge once it can.
+    #[doc(alias = "doAirColl@800E4D7C")]
     fn ca_special_hi_air_coll(&mut self, gobj: GObjId) {
         let can_catch = self.ca_hi_flag(gobj, HI_B1);
         if self.check_ground_and_ledge(gobj, 0) {

@@ -491,12 +491,14 @@ fn seed_restore() {
 #[test]
 fn settings_from_game_start() {
     use melee_sim::game::vs_match::Settings;
+    let mut checked = 0usize;
     for (dir, _, ours) in replays() {
         let calls = leaf_check::calls::saved_calls(&dir, "fn_8016DCC0");
         let Some(path) = calls.first() else {
-            eprintln!("no capture of fn_8016DCC0 in {dir}: skipping");
+            melee_local_data::skip!("no capture of fn_8016DCC0 in {dir}: skipping");
             continue;
         };
+        checked += 1;
         let cap = melee_capture::Capture::read(path);
         let mem = Mem {
             bytes: &cap.call.mem1,
@@ -519,6 +521,9 @@ fn settings_from_game_start() {
             melee_sim::game::ucf::Pads::from_memory(&read),
             "{dir}: UCF's pad buffer"
         );
+    }
+    if checked == 0 {
+        melee_local_data::skip!("no fn_8016DCC0 captures found across replays");
     }
 }
 

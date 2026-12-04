@@ -535,20 +535,22 @@ pub fn compare_in(game: &Game, frame: u32, group: Group, expect: Expect, capture
                     && found.iter().all(|l| {
                         l.starts_with("image: PSNR inf dB,") && l.ends_with("within tolerance")
                     })
-                    && same == want) =>
+                    && same == want
+                    && out.status.success()) =>
             {
                 Some(format!(
-                    "{name}: not as recorded: images {found:#?}, notes {notes:#?}, events the same {same:?} (recorded {want:?})
-{text}"
+                    "{name}: not as recorded: images {found:#?}, notes {notes:#?}, events the same {same:?} (recorded {want:?})\n{text}"
                 ))
             }
             Expect::Known {
                 images,
                 notes: want,
                 ..
-            } if found != images || notes != *want => Some(format!(
-                "{name}: not as recorded: images {found:#?} (recorded {images:#?}), notes {notes:#?} (recorded {want:#?})\n{text}"
-            )),
+            } if found != images || notes != *want || out.status.code() == Some(101) => {
+                Some(format!(
+                    "{name}: not as recorded: images {found:#?} (recorded {images:#?}), notes {notes:#?} (recorded {want:#?})\n{text}"
+                ))
+            }
             _ => None,
         }
     };

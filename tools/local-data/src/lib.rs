@@ -75,8 +75,24 @@ macro_rules! skip {
 }
 
 /// The benchmark matches' replays, in the repository's `data/bench`.
+///
+/// Falls back to walking upward from the current working directory if the compile-time
+/// `CARGO_MANIFEST_DIR` path no longer exists (for example, when sharing `CARGO_TARGET_DIR`
+/// across removed git worktrees).
 pub fn bench_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench")
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench");
+    if manifest.is_dir() {
+        return manifest;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            let candidate = ancestor.join("data/bench");
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    manifest
 }
 
 /// A benchmark match's replay, `data/bench/NAME.slp`.

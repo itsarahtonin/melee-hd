@@ -213,10 +213,23 @@ pub fn check(root: &Path, config: &Config, names: &[String]) -> Result<Vec<Findi
         .join()
         .expect("writer")
         .map_err(|e| format!("git cat-file: {e}"))?;
-    for ((_, path), size) in entries
-        .iter()
-        .zip(String::from_utf8_lossy(&out.stdout).lines())
-    {
+    if !out.status.success() {
+        return Err(format!(
+            "git cat-file failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() != entries.len() {
+        return Err(format!(
+            "git cat-file returned {} lines for {} index entries",
+            lines.len(),
+            entries.len()
+        ));
+    }
+    for ((_, path), size) in entries.iter().zip(lines) {
         // An intent-to-add entry's blob may be missing; it has no content yet.
         let Ok(size) = size.parse::<u64>() else {
             continue;

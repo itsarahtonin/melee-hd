@@ -144,10 +144,17 @@ pub fn run(args: &[String]) -> Result<bool, String> {
             ran += 1;
         }
     }));
-    match stop {
-        Ok(()) => println!("{ran} ticks, to read {}", console.next),
-        Err(p) => println!("{ran} ticks; stopped: {}", panic_text(&p)),
-    }
+    let panicked = match stop {
+        Ok(()) => {
+            println!("{ran} ticks, to read {}", console.next);
+            None
+        }
+        Err(p) => {
+            let msg = panic_text(&p);
+            println!("{ran} ticks; stopped: {msg}");
+            Some(msg)
+        }
+    };
     let st = &mixer.stats;
     println!(
         "mixed {} frames ({:.2} s); drifted voice frames {}, ARAM writes from memory {}, from missing files {} {:?}",
@@ -172,7 +179,11 @@ pub fn run(args: &[String]) -> Result<bool, String> {
     if let Some(path) = &out {
         write_wav(path, &ours).map_err(|e| format!("{path}: {e}"))?;
     }
-    compare(&ours, &theirs, window)
+    let exact = compare(&ours, &theirs, window)?;
+    if let Some(msg) = panicked {
+        return Err(format!("simulation stopped after {ran} ticks: {msg}"));
+    }
+    Ok(exact)
 }
 
 /// The samples' mean power, in dB below a full-scale square wave.

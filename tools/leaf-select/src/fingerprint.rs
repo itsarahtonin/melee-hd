@@ -50,6 +50,14 @@ impl Tree {
                 selective.extend(rust_files(root, &format!("{}/src", c.dir), &|rel| {
                     rel == bin || rel == main
                 }));
+                // Non-.rs files under a selective crate's src/ (e.g. `include_str!` data like
+                // `slippi-ruleset-3.19.1.txt`) are not indexed as Rust units, so hash them whole
+                // into every job's harness.
+                whole.extend(
+                    all_files(root, &format!("{}/src", c.dir))
+                        .into_iter()
+                        .filter(|f| !f.ends_with(".rs")),
+                );
             }
         }
         whole.extend(all_files(root, &format!("{HARNESS}/src")));
@@ -138,6 +146,12 @@ pub fn rustc_version() -> &'static str {
                 .arg("-vV")
                 .output()
                 .expect("rustc -vV");
+        assert!(
+            out.status.success(),
+            "rustc -vV failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).into_owned()
     })
 }
@@ -238,4 +252,24 @@ pub fn reach_path(dir: &Path, job: &Job) -> PathBuf {
 pub fn read_reach(dir: &Path, job: &Job) -> Option<Reach> {
     let text = std::fs::read_to_string(reach_path(dir, job)).ok()?;
     Reach::parse(&text).filter(|r| r.job == job.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selective_crate_non_rs_assets_are_hashed_in_whole() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repo root");
+        let tree = Tree::load(root);
+        assert!(
+            tree.whole
+                .iter()
+                .any(|f| f == "crates/melee-sim/src/game/slippi-ruleset-3.19.1.txt"),
+            "non-.rs include_str! assets under selective crates must be hashed in whole"
+        );
+    }
 }

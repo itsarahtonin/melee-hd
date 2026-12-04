@@ -196,11 +196,23 @@ pub fn main(args: &[String]) {
                             }
                         };
                         let limit = Duration::from_secs(u64::from(o.ticks) / 60 + 120);
-                        if !p.wait(limit.as_millis() as u32) {
+                        let timed_out = !p.wait(limit.as_millis() as u32);
+                        let exit_code = if timed_out {
                             eprintln!("{name}: still running after {limit:?}, stopped");
                             p.kill();
-                        }
+                            None
+                        } else {
+                            p.exit_code()
+                        };
                         drop(p);
+                        if timed_out {
+                            eprintln!("{name}: skipping report after timeout");
+                            continue;
+                        }
+                        if exit_code != Some(0) {
+                            eprintln!("{name}: player exited with {exit_code:?}, skipping report");
+                            continue;
+                        }
                         match std::fs::read_to_string(&report) {
                             Ok(text) => {
                                 if let Some((_, c)) =

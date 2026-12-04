@@ -332,6 +332,12 @@ pub fn sync_test(args: &[&str]) -> ExitCode {
         started.elapsed().as_secs_f64()
     );
     match failure {
+        None if checked == 0 => {
+            println!(
+                "0 ticks checked (replay ended or tick limit reached before rollback {rollback} after {tick} ticks)"
+            );
+            ExitCode::FAILURE
+        }
         None => {
             println!(
                 "{checked} ticks checked, rolled back {rollback} each, no difference ({tick} ticks played, to replay frame {}, in {:.1} s)",

@@ -161,7 +161,7 @@ impl Running<'_> {
 
     /// Toad made in her hand (`onAccessory4`, Kirby's `fn_8010C288`; once): she holds him,
     /// as her special item, with her hooks for her hit and hitlag.
-    #[doc(alias = "onAccessory4")]
+    #[doc(alias = "onAccessory4@8011E174")]
     #[doc(alias = "fn_8010C288")]
     pub fn peach_toad_on_accessory4(&mut self, gobj: GObjId, p: &Toad) {
         let f = self.game.fighter_id(gobj);
@@ -447,7 +447,7 @@ impl Running<'_> {
 
     /// Off an edge (`doColl`, Kirby's `ftKb_SpecialNPe_8010C8D8`): the air state from the
     /// same frame, the lift spent if the script had just asked for it.
-    #[doc(alias = "doColl")]
+    #[doc(alias = "doColl@8011E7D4")]
     #[doc(alias = "ftKb_SpecialNPe_8010C8D8")]
     pub fn peach_special_n_to_air(&mut self, gobj: GObjId, p: &Toad) {
         self.fox_ground_to_air(gobj, p.states + ms::SPECIAL_AIR_N, COLL_MF);
@@ -460,7 +460,7 @@ impl Running<'_> {
 
     /// Landing (`doAirColl`, Kirby's `ftKb_SpecialNPe_8010C9CC`): her air Toad's lift back,
     /// the ground state from the same frame.
-    #[doc(alias = "doAirColl")]
+    #[doc(alias = "doAirColl@8011E8C0")]
     #[doc(alias = "ftKb_SpecialNPe_8010C9CC")]
     pub fn peach_special_n_to_ground(&mut self, gobj: GObjId, p: &Toad) {
         self.game

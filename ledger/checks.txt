@@ -5087,7 +5087,8 @@ ftPe_SpecialHiEnd_Coll	leaf-check peach: peach_functions runs it from real state
 ftPe_SpecialAirHiEnd_Coll	leaf-check peach: peach_functions runs it from real states of Peach's Battlefield replay, its own saved calls and its unit's, and compares the whole state
 ftPe_SpecialN_DoDeath2	leaf-check peach: peach_functions runs it from real states of Peach's Battlefield replay, its own saved calls and its unit's, and compares the whole state
 ftPe_SpecialN_OnDeath2	leaf-check peach: peach_functions runs it from real states of Peach's Battlefield replay, its own saved calls and its unit's, and compares the whole state
-doAirColl	leaf-check peach: peach_functions runs it from real states of Peach's two Battlefield replays (the Toad counter's from the one against Jigglypuff), its own saved calls and its unit's, and compares the whole state
+doAirColl@800E4D7C	leaf-check captain: captain_functions runs it from real Captain Falcon states via ftCa_SpecialHi_Coll/ftCa_SpecialAirHi_Coll, its own saved calls and its unit's, and compares the whole state
+doAirColl@8011E8C0	leaf-check peach: peach_functions runs it from real states of Peach's two Battlefield replays (the Toad counter's from the one against Jigglypuff), its own saved calls and its unit's, and compares the whole state
 onAccessory4	leaf-check peach: peach_functions runs it from real states of Peach's two Battlefield replays (the Toad counter's from the one against Jigglypuff), its own saved calls and its unit's, and compares the whole state
 doColl	leaf-check peach: peach_functions runs it from real states of Peach's two Battlefield replays (the Toad counter's from the one against Jigglypuff), its own saved calls and its unit's, and compares the whole state
 onHitAccessory4	leaf-check peach: peach_functions runs it from real states of Peach's two Battlefield replays (the Toad counter's from the one against Jigglypuff), its own saved calls and its unit's, and compares the whole state

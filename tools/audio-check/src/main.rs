@@ -364,6 +364,13 @@ fn compare(ours: &[Sample], theirs: &[Sample], window: f64) -> Result<bool, Stri
         offset as f64 / melee_audio::FRAME_SAMPLES as f64
     );
     let n = ours.len().min(theirs.len().saturating_sub(offset));
+    if n == 0 || n * 10 < ours.len() * 9 {
+        return Err(format!(
+            "overlap too short: compared {n} of {} samples ({:.2} s)",
+            ours.len(),
+            n as f64 / RATE as f64
+        ));
+    }
     let per = ((window * RATE as f64) as usize).max(1);
     let mut all = Window::default();
     let mut first_diff = None;

@@ -260,7 +260,8 @@ impl ReverbStd {
 
     /// `HandleReverb`: each bus through the pre-delay, two comb filters, two all-pass
     /// filters and a low-pass, mixed with the dry signal.
-    #[doc(alias = "HandleReverb")]
+    #[doc(alias = "HandleReverb@8035C910")]
+    #[doc(alias = "HandleReverb@8035BD3C")]
     fn handle_reverb(&mut self, bufs: &mut [i32; 3 * SAMPLES]) {
         // The int-to-float conversion's magic, 2^52 + 2^31.
         const MAGIC: f64 = 4_503_601_774_854_144.0;

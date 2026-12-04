@@ -187,6 +187,7 @@ fn main() {
             }
             let exes = if cmd == "cover" {
                 let mut tests: Vec<String> = selected.iter().map(|j| j.test.clone()).collect();
+                tests.sort();
                 tests.dedup();
                 if o.names.is_empty() {
                     tests.clear();

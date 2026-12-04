@@ -1685,7 +1685,7 @@ fn song_moves(disc: &str, path: &str, speed: &str, ticks: u32) -> (u32, Option<u
 fn replays_keep_their_songs_at_dolphins_fast_disc_speed() {
     crate::on_game_stack(|| {
         let Ok(disc) = std::env::var("SSBM_DISC") else {
-            eprintln!("skipped: SSBM_DISC names no disc");
+            melee_local_data::skip!("skipped: SSBM_DISC names no disc");
             return;
         };
         for name in ["fox-marth-fd", "fox-marth-ps"] {

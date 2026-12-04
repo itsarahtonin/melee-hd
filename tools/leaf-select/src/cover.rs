@@ -164,6 +164,12 @@ fn llvm_tool(name: &str) -> PathBuf {
         .args(["--print", "sysroot"])
         .output()
         .expect("rustc --print sysroot");
+    assert!(
+        out.status.success(),
+        "rustc --print sysroot failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let host = crate::fingerprint::rustc_version()
         .lines()
@@ -312,7 +318,9 @@ pub fn run(tree: &Tree, job: &Job, exe: &Path, reach_dir: &Path, o: &RunOpts) ->
             .unwrap_or_default()
     );
     let path = reach_path(reach_dir, job);
-    let tmp = path.with_extension("reach.tmp");
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("reach.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, reach.to_text()).expect("the reach");
     std::fs::rename(&tmp, &path).expect("the reach");
     if o.keep {

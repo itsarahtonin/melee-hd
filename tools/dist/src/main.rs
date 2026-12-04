@@ -48,6 +48,9 @@ struct Args {
     shortcut: Option<Option<PathBuf>>,
     /// A release's profile-guided build.
     pgo: Option<pgo::Mode>,
+    /// Allows `--pgo` on a dirty working tree (otherwise refused so uncommitted edits don't sneak
+    /// into a release build).
+    allow_dirty: bool,
     /// Plays the training set on this player, for developers changing it.
     train_with: Option<PathBuf>,
     /// macOS: the app bundle, and whether for both architectures.
@@ -56,9 +59,9 @@ struct Args {
 }
 
 fn usage() -> &'static str {
-    "usage: cargo run -p dist [-- [-j N] [--channel stable|dev] [--out DIR] [--shortcut] [--shortcut-dir DIR] [--pgo | --pgo-profile DIR | --pgo-use DIR] [--app | --universal]]
+    "usage: cargo run -p dist [-- [-j N] [--channel stable|dev] [--out DIR] [--shortcut] [--shortcut-dir DIR] [--pgo [--allow-dirty] | --pgo-profile DIR | --pgo-use DIR] [--app | --universal]]
   --app (macOS): melee-hd.app around the build, signed ad hoc; --universal: the same, for Apple Silicon and Intel in one
-  --pgo: a release's build, profile-guided: it plays a training set on the disc (SSBM_DISC) and needs llvm-profdata (rustup component add llvm-tools)
+  --pgo: a release's build, profile-guided: it plays a training set on the disc (SSBM_DISC) and needs llvm-profdata (rustup component add llvm-tools); requires a clean checkout unless --allow-dirty is given
   --pgo-profile DIR: only the profile, into DIR; --pgo-use DIR: the build with DIR's profile, made from this commit
   --train-with EXE: plays the training set on EXE (any build), its output in target/pgo/train-with"
 }
@@ -108,6 +111,7 @@ fn parse_args() -> Result<Args, String> {
         out: PathBuf::new(),
         shortcut: None,
         pgo: None,
+        allow_dirty: false,
         train_with: None,
         app: false,
         universal: false,
@@ -131,6 +135,7 @@ fn parse_args() -> Result<Args, String> {
                     _ => pgo::Mode::Use(absolute(value()?.into())?),
                 });
             }
+            "--allow-dirty" => a.allow_dirty = true,
             "--train-with" => a.train_with = Some(absolute(value()?.into())?),
             "--app" => a.app = true,
             "--universal" => (a.app, a.universal) = (true, true),
@@ -585,8 +590,12 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
         profdata,
     } = pgo::ready(mode, pgo::toolchain, std::env::var_os("SSBM_DISC"))?;
     let (head, dirty) = pgo::head()?;
-    if dirty && *mode != pgo::Mode::Full {
-        return Err("a release's profile is made and used from a clean checkout of the release's commit: tracked files have changes".into());
+    if dirty && (*mode != pgo::Mode::Full || !a.allow_dirty) {
+        return Err(if *mode == pgo::Mode::Full {
+            "a release's --pgo build requires a clean checkout: tracked files have changes (pass --allow-dirty to override)".into()
+        } else {
+            "a release's profile is made and used from a clean checkout of the release's commit: tracked files have changes".into()
+        });
     }
     let commit = commit();
     let base = target.join("pgo");

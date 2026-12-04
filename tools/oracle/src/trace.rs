@@ -118,9 +118,24 @@ impl Reader {
         }
     }
 
-    /// The next tick, or none at the end. A run cut short ends at its last complete tick.
+    /// The next tick, or none at the end. A run cut short ends at its last complete tick;
+    /// non-EOF decoder errors, unknown region kinds, and invalid lengths fail loudly instead of
+    /// silently masquerading as a clean prefix.
     pub fn tick(&mut self) -> Option<Tick> {
-        let tick = read_tick(&mut self.z)?;
+        let tick = match read_tick(&mut self.z) {
+            Ok(Some(t)) => t,
+            Ok(None) => return None,
+            Err(ReadError::TruncatedMidTick) => {
+                eprintln!(
+                    "{}: trace cut short mid-tick after tick {}",
+                    self.path, self.next
+                );
+                return None;
+            }
+            Err(ReadError::Corrupt(msg)) => {
+                panic!("{}: corrupt trace at tick {}: {msg}", self.path, self.next);
+            }
+        };
         assert!(
             tick.number == self.next,
             "{}: tick {} where {} was due",
@@ -131,6 +146,44 @@ impl Reader {
         self.next += 1;
         Some(tick)
     }
+}
+
+enum ReadError {
+    TruncatedMidTick,
+    Corrupt(String),
+}
+
+/// Reads `buf.len()` bytes; `Ok(true)` on success, `Ok(false)` on clean EOF at byte 0,
+/// `Err(TruncatedMidTick)` on EOF partway through, `Err(Corrupt)` on any non-EOF I/O or decoder
+/// error.
+fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<bool, ReadError> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => {
+                return if got == 0 {
+                    Ok(false)
+                } else {
+                    Err(ReadError::TruncatedMidTick)
+                };
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(ReadError::TruncatedMidTick);
+            }
+            Err(e) => return Err(ReadError::Corrupt(e.to_string())),
+        }
+    }
+    Ok(true)
+}
+
+fn read_u32_mid(r: &mut impl Read) -> Result<u32, ReadError> {
+    let mut b = [0u8; 4];
+    if !read_exact_or_eof(r, &mut b)? {
+        return Err(ReadError::TruncatedMidTick);
+    }
+    Ok(u32::from_le_bytes(b))
 }
 
 /// Every tick in the file, without main memory's pages.
@@ -145,26 +198,48 @@ pub fn read(path: &str) -> Vec<Tick> {
     ticks
 }
 
-fn read_tick(r: &mut impl Read) -> Option<Tick> {
-    let number = u32(r).ok()?;
-    let count = u32(r).ok()?;
-    let mut regions = Vec::with_capacity(count as usize);
+fn read_tick(r: &mut impl Read) -> Result<Option<Tick>, ReadError> {
+    const MAX_REGIONS: u32 = 100_000;
+    let mut first = [0u8; 4];
+    if !read_exact_or_eof(r, &mut first)? {
+        return Ok(None);
+    }
+    let number = u32::from_le_bytes(first);
+    let count = read_u32_mid(r)?;
+    if count > MAX_REGIONS {
+        return Err(ReadError::Corrupt(format!(
+            "region count {count} exceeds limit"
+        )));
+    }
+    let mut regions = Vec::with_capacity((count as usize).min(4096));
     for _ in 0..count {
-        let mut kind = [0; 1];
-        r.read_exact(&mut kind).ok()?;
-        let address = u32(r).ok()?;
-        let gobj = u32(r).ok()?;
-        let len = u32(r).ok()?;
+        let mut kind_byte = [0; 1];
+        if !read_exact_or_eof(r, &mut kind_byte)? {
+            return Err(ReadError::TruncatedMidTick);
+        }
+        let kind = Kind::from_byte(kind_byte[0]).ok_or_else(|| {
+            ReadError::Corrupt(format!("unknown region kind {:#x}", kind_byte[0]))
+        })?;
+        let address = read_u32_mid(r)?;
+        let gobj = read_u32_mid(r)?;
+        let len = read_u32_mid(r)?;
+        if (len as usize) > MEM1_SIZE {
+            return Err(ReadError::Corrupt(format!(
+                "region length {len} exceeds MEM1"
+            )));
+        }
         let mut bytes = vec![0; len as usize];
-        r.read_exact(&mut bytes).ok()?;
+        if !bytes.is_empty() && !read_exact_or_eof(r, &mut bytes)? {
+            return Err(ReadError::TruncatedMidTick);
+        }
         regions.push(Region {
-            kind: Kind::from_byte(kind[0])?,
+            kind,
             address,
             gobj,
             bytes,
         });
     }
-    Some(Tick { number, regions })
+    Ok(Some(Tick { number, regions }))
 }
 
 /// Main memory as a trace with pages last held it.

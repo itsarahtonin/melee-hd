@@ -389,6 +389,14 @@ pub fn vertex_error(
         crossed: in_depth_range(reference) != in_depth_range(test),
         ..none
     };
+    // Reject mismatched non-finite clip coordinates (e.g. NaN z with finite x/y/w) before the
+    // angular fallback, which ignores z.
+    if reference.iter().any(|v| !v.is_finite()) || test.iter().any(|v| !v.is_finite()) {
+        return VertexError {
+            ratio: f64::INFINITY,
+            ..none
+        };
+    }
     if in_front(reference) && in_front(test) {
         let (a, b) = (vp.screen(reference), vp_test.screen(test));
         // Off screen, a vertex k half-diagonals from the middle turns its edges' parts on
@@ -848,6 +856,15 @@ mod tests {
         let r = compare(&a, &c);
         assert_eq!(r.shape.len(), 1);
         assert!(!r.within());
+    }
+
+    #[test]
+    fn nan_clip_z_is_rejected_even_when_xyw_match() {
+        let v = vp();
+        let a = [0.25, -0.5, -0.5, 1.0];
+        let b = [0.25, -0.5, f32::NAN, 1.0];
+        let e = vertex_error(a, b, &v, &v);
+        assert!(!e.ratio.is_finite() || e.ratio > 1.0, "{e:?}");
     }
 
     #[test]

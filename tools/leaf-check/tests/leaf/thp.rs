@@ -336,7 +336,8 @@ fn opening_movie_decodes() {
 
 #[test]
 fn other_movies_decode() {
-    let Some(path) = std::env::var("SSBM_DISC").ok() else {
+    let Ok(path) = std::env::var("SSBM_DISC") else {
+        melee_local_data::skip!("skipped: SSBM_DISC names no disc");
         return;
     };
     let disc = melee_data::disc::Disc::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));

@@ -82,7 +82,7 @@ jobs:
 
       - name: Package
         run: |
-          set -eu
+          set -euo pipefail
           dir="$RUNNER_TEMP/pkg/melee-hd"
           mkdir -p "$dir"
           chmod 755 "$dir"
@@ -93,6 +93,10 @@ jobs:
           tar -tvzf "$RUNNER_TEMP/melee-hd-linux-x86_64.tar.gz"
           # The newest glibc symbol the program needs: 2.35 at most.
           newest=$(objdump -T "$dir/melee-hd" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          if [ -z "$newest" ]; then
+            echo "::error::no GLIBC symbols read from $dir/melee-hd"
+            exit 1
+          fi
           echo "$newest"
           if [ "$(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -1)" != GLIBC_2.35 ]; then
             echo "::error::the program needs $newest, newer than the 2.35 floor"

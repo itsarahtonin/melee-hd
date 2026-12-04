@@ -127,7 +127,8 @@ impl Running<'_> {
 
     /// `onEnterCss` (`gmVsMelee_EnterCss` with VS Melee's match type): the screen's data
     /// from the mode's, and the preload cache set up for VS (`lbDvd_SetupVsPreloadCache`).
-    #[doc(alias = "onEnterCss")]
+    #[doc(alias = "onEnterCss@801B14A0")]
+    #[doc(alias = "onEnterCss@801BA30C")]
     #[doc(alias = "gmVsMelee_GetVsData")]
     pub fn vs_mode_enter_css(&mut self) {
         self.vs_melee_enter_css(VS_MODE_MELEE, super::super::mn::charsel::VS_MELEE);
@@ -148,7 +149,8 @@ impl Running<'_> {
 
     /// `onExitCss` (`gmVsMelee_ExitCss`): back to the main menu if the screen asked, else
     /// the mode's data from the screen's and the characters' sound banks (bank 4) loading.
-    #[doc(alias = "onExitCss")]
+    #[doc(alias = "onExitCss@801B14DC")]
+    #[doc(alias = "onExitCss@801BA338")]
     pub fn vs_mode_exit_css(&mut self) {
         self.vs_melee_exit_css(VS_MODE_MELEE);
     }
@@ -173,7 +175,8 @@ impl Running<'_> {
 
     /// `onEnterSss` (`gmVsMelee_EnterSss`): the stage select's data from the mode's, and its
     /// stage rule's start (`gm_80167FC4`).
-    #[doc(alias = "onEnterSss")]
+    #[doc(alias = "onEnterSss@801B1514")]
+    #[doc(alias = "onEnterSss@801BA360")]
     pub fn vs_mode_enter_sss(&mut self) {
         self.vs_melee_enter_sss(VS_MODE_MELEE);
     }
@@ -188,7 +191,8 @@ impl Running<'_> {
 
     /// `onExitSss` (`gmVsMelee_ExitSss`): a stage picked brings the mode's data from the
     /// select's and the stage's sound banks (bank 8); else back to the character select.
-    #[doc(alias = "onExitSss")]
+    #[doc(alias = "onExitSss@801B154C")]
+    #[doc(alias = "onExitSss@801BA388")]
     pub fn vs_mode_exit_sss(&mut self) {
         self.vs_melee_exit_sss(VS_MODE_MELEE, STATE_CSS);
     }

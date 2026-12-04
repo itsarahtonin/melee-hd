@@ -192,12 +192,7 @@ FogAdjInfoInit	Registers the fog range-adjustment class with HAL's class system;
 CObjAmnesia	Class reset run when HSD_CreateMainHeap forgets the class library with the heap at a scene change; melee-sim resets the CObj pool (and the current camera) with the heap.
 WObjAmnesia	Class reset run when HSD_CreateMainHeap forgets the class library with the heap at a scene change; melee-sim resets the WObj pool with the heap.
 LObjAmnesia	Class reset run when HSD_CreateMainHeap forgets the class library with the heap at a scene change; melee-sim resets the LObj pool and the current lights with the heap.
-efAsync_LoadAsync	Asks the disc to preload an effect file; its completion (efAsync_OnLoad) only locates the banks, which melee-sim resolves as it reads them, and the sync load that registers the file takes it from the frontend's archives (game::ef::load_sync), so the request leaves no state.
 efAsync_OnLoad	The preload's completion callback: locates the file's banks (psInitDataBankLocate, replaced likewise), which register only at the sync load.
-Ground_801C06B8	Asks the preload cache to load a stage's archive and the buffers its stage needs (grIzumi_801CD2D4, grStadium_801D511C); the preload cache isn't simulated: vs_match::preloaded_files lists what it asks for, which the frontend loads with the match's archives.
-grIzumi_801CD2D4	Asks the preload cache for Fountain of Dreams' reflection buffer (preload entry 2001); see Ground_801C06B8.
-grStadium_801D511C	Asks the preload cache for Pokémon Stadium's screens and transformation buffer (entries 0x7D2 to 0x7D5); see Ground_801C06B8.
-Stage_802251B4	Ground_801C06B8 for a stage kind's ground kind: the preload request, replaced likewise.
 ftParts_JObjInfoInit	Registers the fighters' joint class (ftJObj) with HAL's class system; melee-sim marks a fighter's root joint's class (heap::Class::FtJObj) and the presentation takes its position matrix (Draw::FighterJoint) (docs/engine.md).
 ftParts_PObjInfoInit	Registers the fighters' shape class (ftPObj) with HAL's class system; melee-sim's PObj class (PObjClass::Fighter, heap::Class::FtPObj) replaces it, its loader and matrix setup dispatched on it (docs/engine.md).
 ftParts_IntpJObjInfoInit	Registers the fighters' interpolated joint class (ftIntpJObj) with HAL's class system; melee-sim's JObjClass::FighterIntp replaces it (docs/engine.md).
@@ -223,7 +218,6 @@ taskReadHeader	lbcardnew's task queue: the native save runs each list's tasks at
 taskListSnapshots	lbcardnew's task queue: the native save runs each list's tasks at once (melee-save tasks::Run under lb::save), the time ssbm-rs's card takes passing on the timeline (lb::save::CardTime).
 taskFindFile	lbcardnew's task queue: the native save runs each list's tasks at once (melee-save tasks::Run under lb::save), the time ssbm-rs's card takes passing on the timeline (lb::save::CardTime).
 lb_8001BC18	lbcardnew's task queue: the native save runs each list's tasks at once (melee-save tasks::Run under lb::save), the time ssbm-rs's card takes passing on the timeline (lb::save::CardTime).
-lb_8001BE30	lbcardnew's task queue: the native save runs each list's tasks at once (melee-save tasks::Run under lb::save), the time ssbm-rs's card takes passing on the timeline (lb::save::CardTime).
 __DVDInitWA	The DVD library: disc reads are the timeline's device command reads (audio::devcom, audio::clock) with the files' bytes from the archives the frontend loaded; the driver's own state isn't the game's.
 __DVDInterruptHandler	The DVD library: disc reads are the timeline's device command reads (audio::devcom, audio::clock) with the files' bytes from the archives the frontend loaded; the driver's own state isn't the game's.
 AlarmHandler	The DVD library: disc reads are the timeline's device command reads (audio::devcom, audio::clock) with the files' bytes from the archives the frontend loaded; the driver's own state isn't the game's.
@@ -309,7 +303,6 @@ __OSSyncSram	The real-time clock and SRAM: the clock at power-on is a session in
 OSGetSoundMode	The real-time clock and SRAM: the clock at power-on is a session input (session::Setup::clock) and the console's settings the platform's.
 OSSetSoundMode	The real-time clock and SRAM: the clock at power-on is a session input (session::Setup::clock) and the console's settings the platform's.
 OSGetProgressiveMode	The real-time clock and SRAM: the clock at power-on is a session input (session::Setup::clock) and the console's settings the platform's.
-OSSetProgressiveMode	The real-time clock and SRAM: the clock at power-on is a session input (session::Setup::clock) and the console's settings the platform's.
 OSGetWirelessID	The real-time clock and SRAM: the clock at power-on is a session input (session::Setup::clock) and the console's settings the platform's.
 OSSetWirelessID	The real-time clock and SRAM: the clock at power-on is a session input (session::Setup::clock) and the console's settings the platform's.
 OSGetTime	The time base and calendar: the timeline keeps the time base (audio::clock), the clock in seconds from the session's power-on input (gmMainLib's session_seconds, melee-save's Clock).

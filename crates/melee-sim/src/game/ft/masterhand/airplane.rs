@@ -82,7 +82,7 @@ impl Running<'_> {
 
     /// The pass, `doAnim` (Master Hand's jet) and `ftCh_Init_8015A030` (Crazy Hand's stomp):
     /// over the nearest opponent at the pass's height, still.
-    #[doc(alias = "doAnim")]
+    #[doc(alias = "doAnim@80153910")]
     #[doc(alias = "ftCh_Init_8015A030")]
     pub fn hand_pass_enter(&mut self, gobj: GObjId, h: &Hand) {
         let f = self.game.fighter_id(gobj);

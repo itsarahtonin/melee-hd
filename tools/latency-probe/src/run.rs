@@ -499,28 +499,68 @@ fn end(child: &mut Child, limit: Duration, what: &str) {
     let _ = child.wait();
 }
 
+struct KeepAwake;
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        // SAFETY: plain call restoring default thread execution state.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+    what: &'static str,
+}
+
+impl ChildGuard {
+    fn new(child: Child, what: &'static str) -> Self {
+        Self {
+            child: Some(child),
+            what,
+        }
+    }
+
+    fn finish(&mut self, limit: Duration) {
+        if let Some(mut c) = self.child.take() {
+            end(&mut c, limit, self.what);
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
 pub fn run(o: &Options) -> Result<String, String> {
     // SAFETY: plain calls: window coordinates in pixels, and the display kept on.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
     }
+    let _awake = KeepAwake;
     std::fs::create_dir_all(&o.out).map_err(|e| format!("{}: {e}", o.out.display()))?;
     std::fs::write(o.out.join("clock.txt"), format!("{}\n", freq())).map_err(|e| e.to_string())?;
-    let mut player = spawn_player(o)?;
-    let pid = player.id();
+    let mut player = ChildGuard::new(spawn_player(o)?, "the player");
+    let pid = player.child.as_ref().expect("spawned").id();
     let started = Instant::now();
     let hwnd = loop {
         if let Some(h) = window_of(pid) {
             break h;
         }
-        if let Ok(Some(s)) = player.try_wait() {
+        if let Ok(Some(s)) = player.child.as_mut().expect("spawned").try_wait() {
+            let _ = player.child.take();
             return Err(format!(
                 "the player ended before its window showed ({s}): see player.log"
             ));
         }
         if started.elapsed() > Duration::from_secs(120) {
-            let _ = player.kill();
             return Err("the player's window didn't show in 2 minutes".into());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -530,7 +570,10 @@ pub fn run(o: &Options) -> Result<String, String> {
         started.elapsed().as_secs_f64()
     );
     let mut pm = match &o.presentmon {
-        Some(exe) => Some(spawn_presentmon(exe, pid, &o.out)?),
+        Some(exe) => Some(ChildGuard::new(
+            spawn_presentmon(exe, pid, &o.out)?,
+            "PresentMon",
+        )),
         None => None,
     };
     let result = probe(o, hwnd);
@@ -538,10 +581,10 @@ pub fn run(o: &Options) -> Result<String, String> {
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
-    end(&mut player, Duration::from_secs(60), "the player");
+    player.finish(Duration::from_secs(60));
     if let (Some(p), Some(exe)) = (&mut pm, &o.presentmon) {
         // Unelevated, PresentMon can't tell the process ended: its session is ended for it.
-        let _ = Command::new(exe)
+        if let Ok(mut term) = Command::new(exe)
             .args([
                 "--terminate_existing_session",
                 "--session_name",
@@ -550,13 +593,13 @@ pub fn run(o: &Options) -> Result<String, String> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        end(p, Duration::from_secs(20), "PresentMon");
+            .spawn()
+        {
+            end(&mut term, Duration::from_secs(15), "PresentMon terminate");
+        }
+        p.finish(Duration::from_secs(20));
     }
-    // SAFETY: a plain call.
-    unsafe {
-        SetThreadExecutionState(ES_CONTINUOUS);
-    }
+    drop(_awake);
     result?;
     let (ms, report) = analysis::analyze(&o.out)?;
     std::fs::write(o.out.join("measures.csv"), analysis::measures_csv(&ms))

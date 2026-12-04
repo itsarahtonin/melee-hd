@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn the_table_is_the_discs() {
         let Ok(path) = std::env::var("SSBM_DISC") else {
-            eprintln!("skipped: SSBM_DISC names no disc");
+            melee_local_data::skip!("skipped: SSBM_DISC names no disc");
             return;
         };
         let disc = melee_data::disc::Disc::open(&path).expect("the disc");
