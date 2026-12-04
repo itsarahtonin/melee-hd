@@ -294,21 +294,41 @@ struct Walk<'a> {
     image: Image<'a>,
     src: u64,
     dst: u64,
+    /// Output size limit (`header.size`): pushes past this fail immediately instead of growing
+    /// the layout unboundedly on corrupt gap streams.
+    limit: u64,
     /// Where the leading zeros after the last file's data end.
     nulls: u64,
     pieces: Vec<Piece>,
 }
 
 impl Walk<'_> {
-    fn push(&mut self, kind: Kind, len: u64) {
+    fn push(&mut self, kind: Kind, len: u64) -> Result<(), NKitError> {
         if len == 0 {
-            return;
+            return Ok(());
         }
+        let next = self
+            .dst
+            .checked_add(len)
+            .filter(|&end| end <= self.limit)
+            .ok_or(NKitError::Damaged("gap encoding"))?;
         self.pieces.push(Piece {
             start: self.dst,
             kind,
         });
-        self.dst += len;
+        self.dst = next;
+        Ok(())
+    }
+
+    fn gap_word(&mut self, gap_end: u64) -> Result<u64, NKitError> {
+        let next = self
+            .src
+            .checked_add(4)
+            .filter(|&end| end <= gap_end)
+            .ok_or(NKitError::Damaged("gap encoding"))?;
+        let w = self.image.word(&mut self.src)?;
+        debug_assert_eq!(self.src, next);
+        Ok(w)
     }
 
     /// The gap after `file` (none: after the table or the last file), `len` bytes of the image
@@ -321,27 +341,32 @@ impl Walk<'_> {
         edge: bool,
         len: u64,
     ) -> Result<(), NKitError> {
-        let mut size = self.image.word(&mut self.src)?;
+        let gap_end = self
+            .src
+            .checked_add(len)
+            .filter(|&end| end <= self.image.len)
+            .ok_or(NKitError::Truncated)?;
+        let mut size = self.gap_word(gap_end)?;
         let mut kind = size & 3;
         size &= !3;
         if kind == 3 {
             // A file whose data was junk: zero-sized in the image, its size here.
             self.nulls = self.nulls.min(self.dst);
             let nulls = (size & 0xFC) >> 2;
-            let file_len = self.image.word(&mut self.src)?;
+            let file_len = self.gap_word(gap_end)?;
             if let Some(f) = file {
                 let at = fst_at + f.entry + 8;
                 head[at..at + 4].copy_from_slice(&(file_len as u32).to_be_bytes());
             }
             let aligned = align4(file_len);
             if aligned > 0 {
-                self.push(Kind::Zero, nulls);
-                self.push(Kind::Junk, aligned.saturating_sub(nulls));
+                self.push(Kind::Zero, nulls)?;
+                self.push(Kind::Junk, aligned.saturating_sub(nulls))?;
             }
             if len <= 8 {
                 return Ok(());
             }
-            size = self.image.word(&mut self.src)?;
+            size = self.gap_word(gap_end)?;
             kind = size & 3;
             size &= !3;
         } else if file.is_some_and(|f| f.size == 0) {
@@ -363,16 +388,16 @@ impl Walk<'_> {
         match kind {
             0 => {
                 let n = leading(self.nulls, self.dst, size, size);
-                self.push(Kind::Zero, n);
-                self.push(Kind::Junk, size - n);
+                self.push(Kind::Zero, n)?;
+                self.push(Kind::Junk, size - n)?;
             }
-            1 => self.push(Kind::Zero, size),
+            1 => self.push(Kind::Zero, size)?,
             _ => {
                 let mut left = size;
                 let mut run = 0;
                 let mut byte = 0u8;
                 while left > 0 {
-                    let w = self.image.word(&mut self.src)?;
+                    let w = self.gap_word(gap_end)?;
                     let mut count = w & 0x3FFF_FFFF;
                     let repeat = w >> 30 == 3;
                     if !repeat {
@@ -382,21 +407,26 @@ impl Walk<'_> {
                         byte = count as u8;
                         count >>= 8;
                     }
-                    let bytes = (count * RUN).min(left);
+                    let bytes = count.saturating_mul(RUN).min(left);
+                    if bytes == 0 {
+                        return Err(NKitError::Damaged("gap encoding"));
+                    }
                     match run {
                         1 => {
-                            self.push(Kind::Image(self.src), bytes);
-                            self.src += bytes;
-                            if self.src > self.image.len {
-                                return Err(NKitError::Truncated);
-                            }
+                            let next_src = self
+                                .src
+                                .checked_add(bytes)
+                                .filter(|&end| end <= gap_end)
+                                .ok_or(NKitError::Damaged("gap encoding"))?;
+                            self.push(Kind::Image(self.src), bytes)?;
+                            self.src = next_src;
                         }
-                        2 if byte == 0 => self.push(Kind::Zero, bytes),
-                        2 => self.push(Kind::Fill(byte), bytes),
+                        2 if byte == 0 => self.push(Kind::Zero, bytes)?,
+                        2 => self.push(Kind::Fill(byte), bytes)?,
                         _ => {
                             let n = leading(self.nulls, self.dst, left, bytes);
-                            self.push(Kind::Zero, n);
-                            self.push(Kind::Junk, bytes - n);
+                            self.push(Kind::Zero, n)?;
+                            self.push(Kind::Junk, bytes - n)?;
                         }
                     }
                     left -= bytes;
@@ -438,12 +468,16 @@ impl Layout {
             image,
             src: head.len() as u64,
             dst: head.len() as u64,
+            limit: header.size,
             nulls: head.len() as u64 + DATA_NULLS,
             pieces: vec![Piece {
                 start: 0,
                 kind: Kind::Head,
             }],
         };
+        if w.dst > w.limit {
+            return Err(NKitError::Damaged("disc header"));
+        }
         let first = files[0].offset;
         if first > w.src && w.dst < header.size {
             let gap = first - w.src;
@@ -459,7 +493,7 @@ impl Layout {
                 if w.src + aligned > len {
                     return Err(NKitError::Truncated);
                 }
-                w.push(Kind::Image(w.src), aligned);
+                w.push(Kind::Image(w.src), aligned)?;
                 w.src += aligned;
                 w.nulls = w.dst + DATA_NULLS;
             }

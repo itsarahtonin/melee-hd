@@ -58,6 +58,9 @@ pub(crate) struct Session {
     /// and the frame the last tick read with whether it's fast-forwarded (not shown).
     pub(crate) cli: Option<Box<comm::Player>>,
     pub(crate) cli_read: Option<(i32, bool)>,
+    /// True when the disc's DOL or FST differs from retail NTSC 1.02 (modded ISO), so the player
+    /// can show a non-blocking boot warning without refusing the image.
+    pub(crate) modified_disc: bool,
 }
 
 /// What the console from power-on reads from and writes to besides the game's state.
@@ -529,6 +532,12 @@ impl Session {
         if let Err(p) = booted {
             return Err(format!("Melee stopped at power-on: {}", panic_text(&p)));
         }
+        let modified_disc = matches!(platform.disc.is_retail(), Ok(false));
+        if modified_disc {
+            eprintln!(
+                "warning: modified disc image (DOL/FST differs from retail NTSC 1.02); gameplay or assets may differ"
+            );
+        }
         let fp = s.setup.ruleset.fp_mode();
         let mut session = Session {
             run: power::Run::Console(Box::new(s)),
@@ -541,6 +550,7 @@ impl Session {
             fp,
             cli: None,
             cli_read: None,
+            modified_disc,
         };
         if let Some(snd) = &mut session.sound {
             let power::Run::Console(s) = &mut session.run else {
@@ -700,6 +710,12 @@ impl Session {
             sound::start(settings, play, &mut load)
         }))
         .map_err(|p| format!("the match couldn't start: {}", panic_text(&p)))??;
+        let modified_disc = matches!(disc.is_retail(), Ok(false));
+        if modified_disc {
+            eprintln!(
+                "warning: modified disc image (DOL/FST differs from retail NTSC 1.02); gameplay or assets may differ"
+            );
+        }
         Ok(Session {
             run: power::Run::Match(Box::new(m)),
             dol: disc.dol().map_err(|e| format!("main.dol: {e}"))?.into(),
@@ -712,6 +728,7 @@ impl Session {
             fp: melee_sim::gekko_fp::fp_mode(),
             cli: None,
             cli_read: None,
+            modified_disc,
         })
     }
 
@@ -735,6 +752,7 @@ impl Session {
             fp: self.fp,
             cli: None,
             cli_read: None,
+            modified_disc: self.modified_disc,
         })
     }
 

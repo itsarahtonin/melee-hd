@@ -13,12 +13,16 @@
 //! memory and writes it whole when it saves, so a changed save reaches the game at the next
 //! power-on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use melee_save::card::DirEntry;
 use melee_save::melee::{self, FILENAME, Verdict};
 use melee_save::{Card, Clock, Console, Gci};
+
+/// Minimum interval between retries after a failed save write or backup move.
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// The save's file name in the folder, Dolphin's.
 pub const SAVE_FILE: &str = "01-GALE-SuperSmashBros0110290334.gci";
@@ -76,6 +80,33 @@ pub fn files_of(image: &[u8]) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// The card's files as `.gci`s, by Dolphin's name, from an external raw card image: derives the
+/// card's formatting flash ID, mounts it, repairs a single damaged directory/FAT copy in memory
+/// via `check()`, and reports card errors directly.
+fn files_of_import_card(image: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut card = Card::from_image(image.to_vec())
+        .map_err(|e| format!("it isn't a valid card image ({e})"))?;
+    let console = Console {
+        flash_id: card
+            .formatting_flash_id()
+            .unwrap_or_else(|| Console::ssbm_rs().flash_id),
+        ..Console::ssbm_rs()
+    };
+    let mut clock = Clock::at(0);
+    let (mut m, mount_res) = card.mount(&console, &mut clock);
+    if mount_res != 0 && mount_res != melee_save::card::CardError::Broken.code() {
+        return Err(format!("the card can't be mounted ({mount_res})"));
+    }
+    if let Err(e) = m.check() {
+        return Err(format!("the card is damaged ({e:?})"));
+    }
+    Ok(m.files()
+        .into_iter()
+        .filter_map(|(n, _)| Gci::from_card(&m, n).ok())
+        .map(|g| (g.folder_name(), g.to_bytes()))
+        .collect())
+}
+
 /// Melee's `.gci`s in a folder, by name; unreadable ones and other games' are skipped, so
 /// the card holds Melee's files alone (the boot's search for a Pikmin save, which gives a
 /// trophy, never finds one: `bootOnLeave`'s stop, melee-sim's menus audit).
@@ -96,11 +127,15 @@ pub fn read_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// The card's files kept in a folder, as last written.
+/// The card's files kept in a folder, as last persisted to disk.
 pub struct Kept {
     dir: PathBuf,
     image: Vec<u8>,
     last_write_gen: Option<u64>,
+    retry_after: Option<Instant>,
+    /// Files whose damaged on-disk copy failed to quarantine at boot; skip rotating them into
+    /// the last-known-good `.bak` on the first overwrite.
+    skip_backup_once: BTreeSet<String>,
     #[cfg(test)]
     image_compares: u64,
     files: BTreeMap<String, Vec<u8>>,
@@ -108,18 +143,21 @@ pub struct Kept {
 
 impl Kept {
     /// The card made from `dir`'s files, for the session to start with, and what keeps it. A
-    /// save the game wouldn't load whole (damaged, or not one it can read) moves to the
-    /// backups first, so the game finds no save and offers to make one: the card a session
-    /// starts with is always one the game reads as it is, never one it would offer to repair,
-    /// erase or format (docs/player.md, "The menus the player offers").
+    /// save the game wouldn't load whole (damaged, or not one it can read) moves to a unique
+    /// quarantine file in the backups first (never overwriting the last good `.bak`), so the
+    /// game finds no save and offers to make one: the card a session starts with is always one
+    /// the game reads as it is, never one it would offer to repair, erase or format
+    /// (docs/player.md, "The menus the player offers").
     pub fn open(dir: &Path) -> (Vec<u8>, Kept) {
         let mut files = read_dir(dir);
+        let mut skip_backup_once = BTreeSet::new();
         let (card, notes) = if files.contains_key(SAVE_FILE) {
             let (mut card, notes) = card_of(&files);
             if let Err(why) = judge_card(&mut card) {
                 eprintln!("the save {why}: it's moved to the backups, and Melee offers a new one");
-                if let Err(e) = back_up(dir, SAVE_FILE) {
+                if let Err(e) = quarantine_damaged(dir, SAVE_FILE) {
                     eprintln!("couldn't move the save to the backups: {e}");
+                    skip_backup_once.insert(SAVE_FILE.to_owned());
                 }
                 files.remove(SAVE_FILE);
                 card_of(&files)
@@ -138,6 +176,8 @@ impl Kept {
             files: files_of(&image),
             image: image.clone(),
             last_write_gen: None,
+            retry_after: None,
+            skip_backup_once,
             #[cfg(test)]
             image_compares: 0,
         };
@@ -145,49 +185,96 @@ impl Kept {
     }
 
     /// O(1) per-tick wrapper around [`Kept::update`] that short-circuits on `card.write_gen()`
-    /// whenever the card has not been written since the last check.
+    /// whenever the card has not been written since the last fully-persisted check (and throttles
+    /// retries after a transient disk error).
     pub fn update_card(&mut self, card: &Card) -> Vec<String> {
         let write_gen = card.write_gen();
         if self.last_write_gen == Some(write_gen) {
             return Vec::new();
         }
-        let written = self.update(card.image());
-        self.last_write_gen = Some(write_gen);
+        if let Some(until) = self.retry_after
+            && Instant::now() < until
+        {
+            return Vec::new();
+        }
+        let (written, all_ok) = self.update_inner(card.image());
+        if all_ok {
+            self.last_write_gen = Some(write_gen);
+            self.retry_after = None;
+        } else {
+            self.last_write_gen = None;
+            self.retry_after = Some(Instant::now() + RETRY_BACKOFF);
+        }
         written
     }
 
     /// Writes what the card changed since the last call: each changed file whole, the old one
     /// kept in the backups, and a file the card no longer holds moved there. Returns the names
-    /// written.
+    /// written. Any file that fails to write or move stays unacknowledged so a subsequent call
+    /// retries it.
+    #[cfg(test)]
     pub fn update(&mut self, image: &[u8]) -> Vec<String> {
+        let (written, all_ok) = self.update_inner(image);
+        self.last_write_gen = None;
+        self.retry_after = (!all_ok).then(|| Instant::now() + RETRY_BACKOFF);
+        written
+    }
+
+    fn update_inner(&mut self, image: &[u8]) -> (Vec<String>, bool) {
         #[cfg(test)]
         {
             self.image_compares += 1;
         }
         if image == self.image.as_slice() {
-            return Vec::new();
+            return (Vec::new(), true);
         }
-        self.last_write_gen = None;
-        self.image.clear();
-        self.image.extend_from_slice(image);
         let now = files_of(image);
         let mut written = Vec::new();
+        let mut all_ok = true;
         for (name, bytes) in &now {
             if self.files.get(name) == Some(bytes) {
                 continue;
             }
-            match write_keeping(&self.dir, name, bytes) {
-                Ok(()) => written.push(name.clone()),
-                Err(e) => eprintln!("couldn't write the save's {name}: {e}"),
+            let keep_bak = !self.skip_backup_once.contains(name);
+            let res = if keep_bak {
+                write_keeping(&self.dir, name, bytes)
+            } else {
+                write_without_backup(&self.dir, name, bytes)
+            };
+            match res {
+                Ok(()) => {
+                    self.skip_backup_once.remove(name);
+                    self.files.insert(name.clone(), bytes.clone());
+                    written.push(name.clone());
+                }
+                Err(e) => {
+                    all_ok = false;
+                    eprintln!("couldn't write the save's {name}: {e}");
+                }
             }
         }
-        for name in self.files.keys().filter(|n| !now.contains_key(*n)) {
-            if let Err(e) = back_up(&self.dir, name) {
-                eprintln!("couldn't move {name} to the backups: {e}");
+        let removed: Vec<String> = self
+            .files
+            .keys()
+            .filter(|n| !now.contains_key(*n))
+            .cloned()
+            .collect();
+        for name in removed {
+            match back_up(&self.dir, &name) {
+                Ok(()) => {
+                    self.files.remove(&name);
+                }
+                Err(e) => {
+                    all_ok = false;
+                    eprintln!("couldn't move {name} to the backups: {e}");
+                }
             }
         }
-        self.files = now;
-        written
+        if all_ok {
+            self.image.clear();
+            self.image.extend_from_slice(image);
+        }
+        (written, all_ok)
     }
 }
 
@@ -202,16 +289,52 @@ fn back_up(dir: &Path, name: &str) -> std::io::Result<()> {
     std::fs::rename(from, b.join(format!("{name}.bak")))
 }
 
+/// Moves a rejected/damaged `dir/name` into `backups/` under a unique `.damaged-<ts>` name so
+/// the previous good `backups/{name}.bak` is never overwritten.
+fn quarantine_damaged(dir: &Path, name: &str) -> std::io::Result<()> {
+    let from = dir.join(name);
+    if !from.exists() {
+        return Ok(());
+    }
+    let b = backups(dir);
+    std::fs::create_dir_all(&b)?;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for n in 0u32..1000 {
+        let target = if n == 0 {
+            b.join(format!("{name}.damaged-{secs}"))
+        } else {
+            b.join(format!("{name}.damaged-{secs}-{n}"))
+        };
+        if !target.exists() {
+            return std::fs::rename(&from, target);
+        }
+    }
+    std::fs::rename(from, b.join(format!("{name}.damaged-{secs}-overflow")))
+}
+
+/// Atomically writes `dir/name` without touching `backups/{name}.bak`.
+fn write_without_backup(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    melee_save::card::write_atomic(dir.join(name), bytes)
+}
+
 /// Atomically writes `dir/name` (synced temp file + rename), keeping any previous version in
-/// `backups/{name}.bak` without leaving `dir/name` missing mid-save.
+/// `backups/{name}.bak` without leaving `dir/name` missing mid-save. A transient failure updating
+/// the backup copy is logged but does not block saving `dir/name`.
 pub fn write_keeping(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let dest = dir.join(name);
     if dest.exists() {
-        let old = std::fs::read(&dest)?;
-        let b = backups(dir);
-        std::fs::create_dir_all(&b)?;
-        melee_save::card::write_atomic(b.join(format!("{name}.bak")), &old)?;
+        let bak_res = std::fs::read(&dest).and_then(|old| {
+            let b = backups(dir);
+            std::fs::create_dir_all(&b)?;
+            melee_save::card::write_atomic(b.join(format!("{name}.bak")), &old)
+        });
+        if let Err(e) = bak_res {
+            eprintln!("couldn't update the backup for {name}: {e}");
+        }
     }
     melee_save::card::write_atomic(&dest, bytes)
 }
@@ -232,7 +355,7 @@ impl Import {
 /// Melee's files in a `.gci` or a raw card image, its save judged as the game would load it.
 pub fn import(bytes: &[u8]) -> Result<Import, String> {
     let files: BTreeMap<String, Vec<u8>> = if bytes.len() == melee_save::card::CARD_SIZE {
-        files_of(bytes)
+        files_of_import_card(bytes)?
     } else {
         let g = Gci::parse(bytes).map_err(|e| format!("it isn't a .gci or a card image ({e})"))?;
         [(g.folder_name(), g.to_bytes())].into()
@@ -252,11 +375,23 @@ fn judge(files: &BTreeMap<String, Vec<u8>>) -> Result<(), &'static str> {
     judge_card(&mut card)
 }
 
-/// Whether the save already inserted into `card` loads whole as the game's load judges it.
+/// Whether the save already inserted into `card` loads whole as the game's load judges it,
+/// including all expected Melee save and name-tag logical files.
 fn judge_card(card: &mut Card) -> Result<(), &'static str> {
     let l = melee::load(Some(card), &console(), &mut Clock::at(0));
     match l.verdict {
-        Verdict::Loaded { open: 0 } => Ok(()),
+        Verdict::Loaded { open: 0 } => {
+            let complete = l.run.file_results[1] == 0
+                && l.run.bufs.files[1].len() >= melee::SAVE_DATA
+                && (2..=melee::BANKS + 1).all(|i| {
+                    l.run.file_results[i] == 0 && l.run.bufs.files[i].len() >= melee::NAME_TAG_BANK
+                });
+            if complete {
+                Ok(())
+            } else {
+                Err("isn't one the game can read")
+            }
+        }
         v => Err(verdict_words(&v)),
     }
 }
@@ -282,15 +417,33 @@ fn verdict_words(v: &Verdict) -> &'static str {
 }
 
 /// Replaces the folder's files with an import's, each old file kept in the backups. Files the
-/// import doesn't have (the old snapshots) move to the backups too.
+/// import doesn't have (the old snapshots) move to the backups too. If any operation fails,
+/// restores the previous files so the folder is never left with a partial mix of old and new.
 pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
-    for name in read_dir(dir).keys() {
-        if !import.files.contains_key(name) {
-            back_up(dir, name)?;
+    let previous = read_dir(dir);
+    let mut written_new = Vec::new();
+    let res: std::io::Result<()> = (|| {
+        for (name, bytes) in &import.files {
+            write_keeping(dir, name, bytes)?;
+            if !previous.contains_key(name) {
+                written_new.push(name.clone());
+            }
         }
-    }
-    for (name, bytes) in &import.files {
-        write_keeping(dir, name, bytes)?;
+        for name in previous.keys() {
+            if !import.files.contains_key(name) {
+                back_up(dir, name)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = res {
+        for name in written_new {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        for (name, bytes) in &previous {
+            let _ = melee_save::card::write_atomic(dir.join(name), bytes);
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -404,6 +557,41 @@ mod tests {
         assert!(kept.update_card(&card).is_empty());
         assert_eq!(kept.image_compares, 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_damaged_preserves_existing_last_good_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-saves-quarantine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(backups(&dir)).unwrap();
+        let good_bak = backups(&dir).join(format!("{SAVE_FILE}.bak"));
+        std::fs::write(&good_bak, b"last-good-save").unwrap();
+        // Write a damaged Melee GCI header so Kept::open rejects and quarantines it.
+        let mut damaged = vec![0u8; 0x40 + 0x2000];
+        damaged[0..4].copy_from_slice(b"GALE");
+        damaged[4..6].copy_from_slice(b"01");
+        damaged[8..8 + FILENAME.len()].copy_from_slice(FILENAME);
+        std::fs::write(dir.join(SAVE_FILE), &damaged).unwrap();
+
+        let _ = Kept::open(&dir);
+        assert!(!dir.join(SAVE_FILE).exists(), "damaged save quarantined");
+        assert_eq!(
+            std::fs::read(&good_bak).unwrap(),
+            b"last-good-save",
+            "last good .bak must not be overwritten by damaged quarantine"
+        );
+        let quarantined: Vec<_> = std::fs::read_dir(backups(&dir))
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{SAVE_FILE}.damaged-"))
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

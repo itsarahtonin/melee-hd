@@ -28,6 +28,18 @@ pub const DISPLAY_NAME_BYTES: usize = 31;
 pub const GAME_FIRST_FRAME: i32 = -123;
 const SPLIT_MESSAGE_DATA_LEN: usize = 512;
 const GAME_SHEIK_INTERNAL: u8 = 0x07;
+/// Maximum distinct frame entries retained from one replay (~4.6 hours at 60 Hz), preventing
+/// memory blowup from sparse/corrupt frame indices even within the `.slpz` byte cap.
+const MAX_FRAMES: usize = 1_000_000;
+/// Minimum mandatory `GAME_START` payload bytes (4-byte version + 78 u32 game info header words).
+const MIN_GAME_START_BYTES: usize = 4 + GAME_INFO_HEADER_WORDS * 4;
+/// Minimum mandatory `PRE_FRAME` payload bytes (frame, port, follower, seed, anim, pos/facing,
+/// sticks, trigger, buttons — Slippi v0.1.0 prefix).
+const MIN_PRE_FRAME_BYTES: usize = 48;
+/// Minimum mandatory `POST_FRAME` payload bytes (frame, port, follower, internal character).
+const MIN_POST_FRAME_BYTES: usize = 7;
+/// Offset of the language byte inside a `GAME_START` payload (Slippi >= 3.12).
+const GAME_START_LANGUAGE_OFFSET: usize = 0x2BC;
 
 /// One event: its command byte and payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +91,8 @@ pub struct Replay {
     pub nametags: [[u16; NAMETAG_HALVES]; 4],
     pub is_pal: u8,
     pub is_frozen_ps: u8,
+    /// Game language byte from `GAME_START` (default 1 = English when omitted in older versions).
+    pub language: u8,
     pub display_names: [[u8; DISPLAY_NAME_BYTES]; 4],
     /// The Gecko code list the game ran with.
     pub gecko_codes: Vec<u8>,
@@ -103,6 +117,8 @@ pub enum ReplayError {
     NotSlippi,
     #[error("replay is truncated")]
     Truncated,
+    #[error("replay exceeds frame limit")]
+    TooLarge,
     #[error("a .slpz that can't be read: {0}")]
     Slpz(#[from] crate::slpz::Error),
 }
@@ -159,7 +175,10 @@ pub fn raw_events(file: &[u8]) -> Result<&[u8], ReplayError> {
 
 /// Walks a raw event stream in order, joining split messages in a single scratch buffer without
 /// allocating per event.
-fn visit_events(raw: &[u8], mut f: impl FnMut(u8, &[u8])) -> Result<(), ReplayError> {
+fn visit_events(
+    raw: &[u8],
+    mut f: impl FnMut(u8, &[u8]) -> Result<(), ReplayError>,
+) -> Result<(), ReplayError> {
     if raw.first() != Some(&event::PAYLOAD_SIZES) || raw.len() < 2 {
         return Err(ReplayError::NotSlippi);
     }
@@ -194,12 +213,12 @@ fn visit_events(raw: &[u8], mut f: impl FnMut(u8, &[u8])) -> Result<(), ReplayEr
             }
             split.extend_from_slice(&payload[..block]);
             if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
-                f(payload[SPLIT_MESSAGE_DATA_LEN + 2], &split);
+                f(payload[SPLIT_MESSAGE_DATA_LEN + 2], &split)?;
                 split.clear();
             }
             continue;
         }
-        f(command, payload);
+        f(command, payload)?;
     }
     Ok(())
 }
@@ -212,6 +231,7 @@ pub fn parse_events(raw: &[u8]) -> Result<Vec<Event>, ReplayError> {
             command,
             payload: payload.to_vec(),
         });
+        Ok(())
     })?;
     Ok(events)
 }
@@ -234,48 +254,74 @@ impl Replay {
         let raw = raw_events(file)?;
         let mut replay = Replay {
             header: vec![0; GAME_INFO_HEADER_WORDS],
+            language: 1,
             ..Replay::default()
         };
+        let mut has_game_start = false;
         visit_events(raw, |command, payload| {
-            replay.apply_event(command, payload);
+            replay.apply_event(command, payload, &mut has_game_start)?;
             if keep_events {
                 replay.events.push(Event {
                     command,
                     payload: payload.to_vec(),
                 });
             }
+            Ok(())
         })?;
+        if !has_game_start {
+            return Err(ReplayError::Truncated);
+        }
         let (unlocks, played_on) = crate::metadata::unlocks_and_played_on(file);
         replay.unlocks = unlocks;
         replay.played_on = played_on;
         Ok(replay)
     }
 
-    fn apply_event(&mut self, command: u8, payload: &[u8]) {
+    fn frame_mut(&mut self, frame: i32) -> Result<&mut Frame, ReplayError> {
+        if !self.frames.contains_key(&frame) && self.frames.len() >= MAX_FRAMES {
+            return Err(ReplayError::TooLarge);
+        }
+        Ok(self.frames.entry(frame).or_default())
+    }
+
+    fn apply_event(
+        &mut self,
+        command: u8,
+        payload: &[u8],
+        has_game_start: &mut bool,
+    ) -> Result<(), ReplayError> {
         let mut r = Reader {
             data: payload,
             at: 0,
         };
         match command {
-            event::GAME_START => self.game_start(&mut r),
+            event::GAME_START => {
+                if payload.len() < MIN_GAME_START_BYTES {
+                    return Err(ReplayError::Truncated);
+                }
+                self.game_start(&mut r);
+                *has_game_start = true;
+            }
             event::GECKO_LIST => self.gecko_codes = payload.to_vec(),
             event::FRAME_START => {
-                self.latest_index = payload
-                    .get(..4)
-                    .map_or(0, |b| i32::from_be_bytes(b.try_into().expect("four bytes")));
+                if payload.len() < 8 {
+                    return Ok(());
+                }
                 let frame = r.u32() as i32;
                 let seed = r.u32();
-                self.frames.entry(frame).or_default().random_seed = Some(seed);
+                self.latest_index = frame;
+                self.frame_mut(frame)?.random_seed = Some(seed);
             }
             event::PRE_FRAME => {
-                self.latest_index = payload
-                    .get(..4)
-                    .map_or(0, |b| i32::from_be_bytes(b.try_into().expect("four bytes")));
+                if payload.len() < MIN_PRE_FRAME_BYTES {
+                    return Ok(());
+                }
                 let frame = r.u32() as i32;
                 let port = usize::from(r.u8() & 3);
                 let follower = r.u8() != 0;
                 let p = pre_frame(&mut r);
-                let f = self.frames.entry(frame).or_default();
+                self.latest_index = frame;
+                let f = self.frame_mut(frame)?;
                 if follower {
                     f.followers[port] = Some(p);
                 } else {
@@ -283,13 +329,16 @@ impl Replay {
                 }
             }
             event::POST_FRAME => {
+                if payload.len() < MIN_POST_FRAME_BYTES {
+                    return Ok(());
+                }
                 let frame = r.u32() as i32;
                 let port = usize::from(r.u8() & 3);
                 let _follower = r.u8();
                 if frame == GAME_FIRST_FRAME && r.u8() == GAME_SHEIK_INTERNAL {
                     self.sheik_start[port] = true;
                 }
-                self.frames.entry(frame).or_default().complete = true;
+                self.frame_mut(frame)?.complete = true;
             }
             event::GAME_END => {
                 self.game_ended = true;
@@ -297,6 +346,7 @@ impl Replay {
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn game_start(&mut self, r: &mut Reader) {
@@ -325,6 +375,7 @@ impl Replay {
                 *b = r.u8();
             }
         }
+        self.language = r.data.get(GAME_START_LANGUAGE_OFFSET).copied().unwrap_or(1);
     }
 
     pub fn player_exists(&self, port: usize) -> bool {
@@ -431,6 +482,44 @@ mod tests {
     }
 
     #[test]
+    fn replay_without_game_start_is_rejected_and_language_survives_parse_playback() {
+        // Payload sizes table only, no GAME_START event -> Truncated.
+        let no_start = [
+            event::PAYLOAD_SIZES,
+            4,
+            event::GAME_END,
+            0,
+            1,
+            event::GAME_END,
+            1,
+        ];
+        assert!(matches!(
+            Replay::parse(&no_start),
+            Err(ReplayError::Truncated)
+        ));
+
+        // Build minimal replay with GAME_START carrying language = 0 (Japanese) at 0x2BC.
+        let gs_len: u16 = 0x2BD;
+        let mut raw = vec![
+            event::PAYLOAD_SIZES,
+            4,
+            event::GAME_START,
+            (gs_len >> 8) as u8,
+            (gs_len & 0xFF) as u8,
+            event::GAME_START,
+        ];
+        let mut gs = vec![0u8; usize::from(gs_len)];
+        gs[0] = 3;
+        gs[1] = 12;
+        gs[0x2BC] = 0; // Japanese
+        raw.extend_from_slice(&gs);
+        let parsed = Replay::parse_playback(&raw).expect("valid minimal game start");
+        assert!(parsed.events.is_empty());
+        assert_eq!(parsed.language, 0);
+        assert_eq!(crate::write::setup(&parsed).language, 0);
+    }
+
+    #[test]
     fn parse_playback_matches_parse_without_retaining_events() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench");
         let mut checked = 0;
@@ -483,12 +572,13 @@ mod tests {
         assert!(checked >= 6);
 
         // Verify metadata single-pass extracts both unlocks and playedOn, and LRAS game_end_method.
+        let gs_len = MIN_GAME_START_BYTES as u16;
         let mut raw = vec![
             event::PAYLOAD_SIZES,
             10,
             event::GAME_START,
-            0,
-            4,
+            (gs_len >> 8) as u8,
+            (gs_len & 0xFF) as u8,
             event::FRAME_START,
             0,
             8,
@@ -496,7 +586,11 @@ mod tests {
             0,
             2,
         ];
-        raw.extend_from_slice(&[event::GAME_START, 3, 14, 0, 0]);
+        raw.push(event::GAME_START);
+        let mut gs = vec![0u8; MIN_GAME_START_BYTES];
+        gs[0] = 3;
+        gs[1] = 14;
+        raw.extend_from_slice(&gs);
         raw.push(event::FRAME_START);
         raw.extend_from_slice(&42i32.to_be_bytes());
         raw.extend_from_slice(&0x1234_5678u32.to_be_bytes());

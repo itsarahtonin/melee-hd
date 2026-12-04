@@ -247,10 +247,13 @@ fn next_serial() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A bit per aligned word of a `len`-byte data block, set for the words `relocs` names.
+/// A bit per aligned in-bounds word of a `len`-byte data block, set for the words `relocs` names.
 fn pointer_words(relocs: &[u32], len: usize) -> Box<[u64]> {
     let mut bits = vec![0u64; len.div_ceil(4 * 64)];
-    for &r in relocs.iter().filter(|&&r| r % 4 == 0) {
+    for &r in relocs
+        .iter()
+        .filter(|&&r| r % 4 == 0 && (r as usize).checked_add(4).is_some_and(|e| e <= len))
+    {
         let word = (r / 4) as usize;
         if let Some(b) = bits.get_mut(word / 64) {
             *b |= 1 << (word % 64);
@@ -319,11 +322,37 @@ impl Archive {
         let publics = table(nb_public)?;
         let externs = table(nb_extern)?;
         let symbols = file.get(at..).unwrap_or(&[]);
-        let name = |offset: u32| -> String {
-            let s = symbols.get(offset as usize..).unwrap_or(&[]);
-            let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
-            String::from_utf8_lossy(&s[..end]).into_owned()
-        };
+        // Precompute the next NUL byte for every symbol-table offset in one linear pass so
+        // overlapping suffix references never do O(N^2) scans, and cap total decoded symbol bytes.
+        const MAX_SYMBOL_BYTES: usize = 16 * 1024 * 1024;
+        let mut next_nul = vec![symbols.len(); symbols.len()];
+        let mut nul = symbols.len();
+        for i in (0..symbols.len()).rev() {
+            if symbols[i] == 0 {
+                nul = i;
+            }
+            next_nul[i] = nul;
+        }
+        let mut total_sym_bytes = 0usize;
+        let mut decode_symbols =
+            |entries: &[(u32, u32)]| -> Result<Box<[(String, u32)]>, ArchiveError> {
+                let mut out = Vec::with_capacity(entries.len());
+                for &(off, sym) in entries {
+                    let s = if let Some(&end) = next_nul.get(sym as usize) {
+                        &symbols[sym as usize..end]
+                    } else {
+                        &[]
+                    };
+                    total_sym_bytes = total_sym_bytes
+                        .checked_add(s.len())
+                        .filter(|&n| n <= MAX_SYMBOL_BYTES)
+                        .ok_or(ArchiveError::Truncated)?;
+                    out.push((String::from_utf8_lossy(s).into_owned(), off));
+                }
+                Ok(out.into_boxed_slice())
+            };
+        let publics = decode_symbols(&publics)?;
+        let externs = decode_symbols(&externs)?;
         relocs.sort_unstable();
         Ok(Archive {
             header: file[..HEADER].try_into().unwrap(),
@@ -331,8 +360,8 @@ impl Archive {
             pointer_words: pointer_words(&relocs, data.len()),
             data: data_block(data),
             relocs: relocs.into(),
-            publics: publics.iter().map(|&(off, sym)| (name(sym), off)).collect(),
-            externs: externs.iter().map(|&(off, sym)| (name(sym), off)).collect(),
+            publics,
+            externs,
             serial: next_serial(),
         })
     }
@@ -427,9 +456,16 @@ impl Archive {
         }
     }
 
-    /// The word at `offset` as a pointer: the offset it points at, or `None` for a null.
+    /// The word at `offset` as a pointer: the offset it points at, or `None` for a null or
+    /// out-of-bounds relocation slot.
     pub fn ptr(&self, offset: u32) -> Option<u32> {
-        self.is_pointer(offset).then(|| self.u32(offset))
+        if !self.is_pointer(offset) {
+            return None;
+        }
+        let o = offset as usize;
+        let end = o.checked_add(4)?;
+        let bytes = self.data.get(o..end)?;
+        Some(u32::from_be_bytes(bytes.try_into().unwrap()))
     }
 
     pub fn u8(&self, offset: u32) -> u8 {

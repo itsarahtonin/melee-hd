@@ -128,14 +128,18 @@ impl Flusher {
         loop {
             match out.try_lock() {
                 Ok(mut guard) => {
-                    if let Some(writer) = guard.as_mut() {
-                        let _ = writer.flush();
+                    if let Some(writer) = guard.as_mut()
+                        && let Err(e) = writer.flush()
+                    {
+                        eprintln!("the session's recording couldn't flush: {e}");
                     }
                     return;
                 }
                 Err(TryLockError::Poisoned(p)) => {
-                    if let Some(writer) = p.into_inner().as_mut() {
-                        let _ = writer.flush();
+                    if let Some(writer) = p.into_inner().as_mut()
+                        && let Err(e) = writer.flush()
+                    {
+                        eprintln!("the session's recording couldn't flush: {e}");
                     }
                     return;
                 }
@@ -211,7 +215,11 @@ impl Writer {
                 } else if self.reads.is_multiple_of(120) {
                     // About two seconds' worth at a time, so a session cut short keeps nearly all
                     // of it.
-                    let _ = writer.flush();
+                    if let Err(e) = writer.flush() {
+                        eprintln!("the session's recording stopped: {e}");
+                        *guard = None;
+                        failed = true;
+                    }
                 }
             }
         }
@@ -226,8 +234,9 @@ impl Writer {
     pub fn flush(&mut self) {
         if let Some(out) = &self.out
             && let Some(writer) = out.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
+            && let Err(e) = writer.flush()
         {
-            let _ = writer.flush();
+            eprintln!("the session's recording couldn't flush: {e}");
         }
     }
 }
@@ -236,8 +245,9 @@ impl Drop for Writer {
     fn drop(&mut self) {
         if let Some(out) = self.out.take()
             && let Some(mut writer) = out.lock().unwrap_or_else(|p| p.into_inner()).take()
+            && let Err(e) = writer.flush()
         {
-            let _ = writer.flush();
+            eprintln!("the session's recording couldn't flush on close: {e}");
         }
     }
 }

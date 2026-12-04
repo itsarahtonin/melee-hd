@@ -550,6 +550,8 @@ struct App {
     capture_next: Option<std::path::PathBuf>,
     /// Transient on-screen note after an F12 capture completes or fails.
     capture_note: Option<(String, Instant)>,
+    /// Non-blocking boot warning shown for a few seconds when running a modified disc image.
+    boot_note: Option<(String, Instant)>,
     /// `--flicker-scan`'s scan of the presented frames.
     scan: Option<flicker::Scan>,
     /// How frames are drawn between ticks (the user/CLI choice), the effective mode for the
@@ -2099,7 +2101,7 @@ impl App {
             None
         };
         let shown = self.shown.as_mut()?;
-        // The menus' gate note, for three seconds after a refusal, or an F12 capture's note.
+        // The menus' gate note, an F12 capture's note, or a non-blocking modified-disc boot note.
         let note = (m.refused)
             .filter(|(_, at)| at.elapsed() < gates::NOTE)
             .map(|(g, _)| gates::note_text(g))
@@ -2107,6 +2109,12 @@ impl App {
                 self.capture_note
                     .as_ref()
                     .filter(|(_, at)| at.elapsed() < gates::NOTE)
+                    .map(|(t, _)| t.clone())
+            })
+            .or_else(|| {
+                self.boot_note
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(6))
                     .map(|(t, _)| t.clone())
             });
         // The line under Melee's Options list: Z there opens the settings ([`hooks`]).
@@ -2484,6 +2492,13 @@ impl App {
         self.drop_handoff();
         self.still = None;
         self.meter = None;
+        self.boot_note = session.modified_disc.then(|| {
+            (
+                "Modified disc image — gameplay or assets may differ from retail NTSC 1.02"
+                    .to_owned(),
+                Instant::now(),
+            )
+        });
         self.session = Some(session);
         let aspect = self.aspect;
         self.set_aspect(aspect);
@@ -5093,6 +5108,7 @@ fn run(
     let inputs = inputs_start
         .join()
         .unwrap_or_else(|p| std::panic::resume_unwind(p));
+    let initial_modified_disc = session.as_ref().is_some_and(|s| s.modified_disc);
     let mut app = App {
         session,
         early_window,
@@ -5173,6 +5189,13 @@ fn run(
         probe: args.probe_flash.then(probe::Flash::new),
         capture_next: None,
         capture_note: None,
+        boot_note: initial_modified_disc.then(|| {
+            (
+                "Modified disc image — gameplay or assets may differ from retail NTSC 1.02"
+                    .to_owned(),
+                Instant::now(),
+            )
+        }),
         scan,
         mode: if args.front {
             args.high_refresh

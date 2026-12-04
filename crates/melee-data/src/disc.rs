@@ -208,6 +208,17 @@ impl Disc {
         Ok(self.meta()?.raw_dol.to_vec())
     }
 
+    /// Whether this disc's `main.dol` and file system table match retail NTSC 1.02 (`GALE01`
+    /// rev 2). A modified ISO (texture packs, training mods) returns `Ok(false)` rather than
+    /// failing to open so the player can warn non-blockingly.
+    pub fn is_retail(&self) -> Result<bool, DiscError> {
+        const RETAIL_DOL_CRC32: u32 = 0xC378_4C3E;
+        const RETAIL_FST_CRC32: u32 = 0x4418_2B8C;
+        let meta = self.meta()?;
+        Ok(crc32fast::hash(&meta.raw_dol) == RETAIL_DOL_CRC32
+            && crc32fast::hash(&meta.raw_fst) == RETAIL_FST_CRC32)
+    }
+
     /// A file's entry number (`DVDConvertPathToEntrynum`): its index in the file system table.
     pub fn entrynum(&self, path: &str) -> Result<i32, DiscError> {
         let meta = self.meta()?;
@@ -306,5 +317,6 @@ mod tests {
             assert_eq!(bytes, disc.read_file(p).expect("read_file"), "{p}");
             assert_eq!(tail, disc.read_after(p).expect("read_after"), "{p}");
         }
+        assert!(disc.is_retail().expect("is_retail"));
     }
 }

@@ -42,21 +42,27 @@ impl Rng {
 }
 
 fn minimal_valid_slp() -> Vec<u8> {
+    let gs_len: u16 = (4 + replay::GAME_INFO_HEADER_WORDS * 4) as u16;
     let mut raw = vec![
         event::PAYLOAD_SIZES,
         10,
         event::GAME_START,
-        0,
-        4,
+        (gs_len >> 8) as u8,
+        (gs_len & 0xFF) as u8,
         event::PRE_FRAME,
         0,
-        8,
+        48,
         event::GAME_END,
         0,
         2,
     ];
-    raw.extend_from_slice(&[event::GAME_START, 3, 16, 0, 0]);
-    raw.extend_from_slice(&[event::PRE_FRAME, 0, 0, 0, 0, 0, 0, 0, 0]);
+    raw.push(event::GAME_START);
+    let mut gs = vec![0u8; usize::from(gs_len)];
+    gs[0] = 3;
+    gs[1] = 16;
+    raw.extend_from_slice(&gs);
+    raw.push(event::PRE_FRAME);
+    raw.extend_from_slice(&[0u8; 48]);
     raw.extend_from_slice(&[event::GAME_END, 2, 0]);
     let mut slp = Vec::new();
     slp.extend_from_slice(b"{U\x03raw[$U#l");

@@ -67,15 +67,24 @@ impl Recording {
                 .iter()
                 .any(|x| self.dir.join(format!("{s}.{x}")).exists())
         };
-        let mut base = stem.to_owned();
-        let mut n = 1;
-        while taken(&base) {
-            base = format!("{stem}-{n}");
+        let mut n = 0usize;
+        let path = loop {
+            let base = if n == 0 {
+                stem.to_owned()
+            } else {
+                format!("{stem}-{n}")
+            };
             n += 1;
-        }
-        let path = self.dir.join(format!("{base}.{ext}"));
-        melee_slippi::write::write_atomic(&path, &file)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            if taken(&base) {
+                continue;
+            }
+            let candidate = self.dir.join(format!("{base}.{ext}"));
+            match melee_slippi::write::write_atomic_new(&candidate, &file) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", candidate.display())),
+            }
+        };
         Ok(Some(path))
     }
 }

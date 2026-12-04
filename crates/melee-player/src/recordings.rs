@@ -100,7 +100,8 @@ fn raw_of(head: &[u8]) -> Option<(usize, Option<u64>)> {
         return None;
     }
     let len = u32::from_be_bytes(head[11..15].try_into().expect("four bytes"));
-    Some((15, Some(u64::from(len))))
+    // Length 0 means the replay is still being written and has no trailing metadata yet.
+    Some((15, (len > 0).then_some(u64::from(len))))
 }
 
 /// The summary from a replay's first bytes (`head`) and its metadata (`tail`, the bytes after
@@ -647,6 +648,7 @@ impl Reader {
             .name("recordings".into())
             .spawn(move || {
                 let mut queue = VecDeque::new();
+                let mut sent = std::collections::HashSet::new();
                 loop {
                     // A row that shows goes first; the queue between asks.
                     let next = if queue.is_empty() {
@@ -654,19 +656,30 @@ impl Reader {
                     } else {
                         match asked.try_recv() {
                             Ok(a) => Some(a),
-                            Err(mpsc::TryRecvError::Empty) => {
-                                queue.pop_front().map(|(i, p)| Ask::Row(i, p))
-                            }
+                            Err(mpsc::TryRecvError::Empty) => loop {
+                                match queue.pop_front() {
+                                    Some((i, p)) if !sent.contains(&i) => {
+                                        break Some(Ask::Row(i, p));
+                                    }
+                                    Some(_) => continue,
+                                    None => break asked.recv().ok(),
+                                }
+                            },
                             Err(mpsc::TryRecvError::Disconnected) => None,
                         }
                     };
                     match next {
                         Some(Ask::Row(i, path)) => {
+                            if !sent.insert(i) {
+                                continue;
+                            }
                             if tell.send((i, self::read(&path))).is_err() {
                                 break;
                             }
                         }
-                        Some(Ask::Queue(rows)) => queue.extend(rows),
+                        Some(Ask::Queue(rows)) => {
+                            queue.extend(rows.into_iter().filter(|(i, _)| !sent.contains(i)));
+                        }
                         None => break,
                     }
                 }

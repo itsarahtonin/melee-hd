@@ -13,7 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use melee_sim::game::record::{Recorder, Setup};
 
 use crate::metadata::key;
-use crate::replay::{Replay, event};
+use crate::replay::Replay;
+#[cfg(test)]
+use crate::replay::event;
 
 /// What the metadata element holds.
 #[derive(Clone, Debug)]
@@ -123,13 +125,22 @@ impl Drop for TempGuard {
     }
 }
 
+/// Writes `bytes` to `path` crash-safely like [`write_atomic`], but never overwrites an existing
+/// file: returns [`io::ErrorKind::AlreadyExists`] if another writer already created `path`.
+pub fn write_atomic_new(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path.as_ref(), bytes, false)
+}
+
 /// Writes `bytes` (a `.slp` or `.slpz` replay) to `path` crash-safely: creates a unique sibling
 /// temp file in the destination directory, writes all bytes, calls `sync_all`, closes the handle,
 /// and atomically replaces `path`. On any error the temp file is removed and any pre-existing
 /// `path` is left intact.
 pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path.as_ref(), bytes, true)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = path.as_ref();
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
@@ -166,8 +177,28 @@ pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    std::fs::rename(&guard.path, path)?;
-    guard.disarm();
+    if replace {
+        std::fs::rename(&guard.path, path)?;
+        guard.disarm();
+    } else {
+        match std::fs::hard_link(&guard.path, path) {
+            Ok(()) => {
+                // Leave guard active so the temp link is removed cleanly on drop.
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                // Filesystems without hard links (e.g. FAT32/exFAT): create_new atomically
+                // prevents overwrites; temp guard cleans up the staged file on return.
+                let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+                if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(path);
+                    return Err(err);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
     #[cfg(unix)]
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
@@ -221,31 +252,36 @@ pub fn file_name([y, mo, d, h, mi, s]: [u32; 6]) -> String {
 /// it ran, its players' nametags, the PAL and frozen Pokémon Stadium toggles and the language,
 /// and whether it carries a Vanilla match's unlocks.
 pub fn setup(r: &Replay) -> Setup {
-    let language = r
-        .events
-        .iter()
-        .find(|e| e.command == event::GAME_START)
-        .and_then(|e| e.payload.get(LANGUAGE).copied())
-        .unwrap_or(1);
     Setup {
         codes: r.gecko_codes.clone(),
         nametags: r.nametags,
         pal: r.is_pal != 0,
         frozen_ps: r.is_frozen_ps != 0,
-        language,
+        language: r.language,
         unlocks: r.unlocks.is_some(),
         unlocks_differ: false,
         scene: None,
     }
 }
 
-/// Where the game start's payload holds the language.
-const LANGUAGE: usize = 0x2BC;
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn write_atomic_new_refuses_to_overwrite_existing_file() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-slippi-atomic-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("Game_20261204T000000.slp");
+        write_atomic_new(&p, b"first").unwrap();
+        let err = write_atomic_new(&p, b"second").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&p).unwrap(), b"first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn dates() {
@@ -399,15 +435,14 @@ mod tests {
 
         write_atomic(&path, &bytes1).unwrap();
         assert_eq!(
-            Replay::parse(&std::fs::read(&path).unwrap())
-                .unwrap()
-                .played_on
-                .as_deref(),
+            crate::metadata::played_on(&std::fs::read(&path).unwrap()).as_deref(),
             Some("melee-hd")
         );
         write_atomic(&path, &bytes2).unwrap();
-        let parsed = Replay::parse(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(parsed.played_on.as_deref(), Some("melee-hd-v2"));
+        assert_eq!(
+            crate::metadata::played_on(&std::fs::read(&path).unwrap()).as_deref(),
+            Some("melee-hd-v2")
+        );
         assert_eq!(tmp_count(), 0);
 
         // Missing parent directory fails without modifying existing target.

@@ -127,7 +127,10 @@ impl Layer {
 
     /// `n` bytes at `p`, zeros past the buffer's end.
     fn take(&self, bufs: &Bufs, p: Ptr, n: usize) -> Vec<u8> {
-        let mut v = self.bytes(bufs, p).to_vec();
+        let src = self.bytes(bufs, p);
+        let copy = src.len().min(n);
+        let mut v = Vec::with_capacity(n);
+        v.extend_from_slice(&src[..copy]);
         v.resize(n, 0);
         v
     }
@@ -262,8 +265,7 @@ impl Layer {
         self.card_in()?;
         card.fast_open(no)?;
         self.transfer(b'w');
-        let sector = self.sector.clone();
-        card.write(no, offset as u32, &sector)
+        card.write(no, offset as u32, &self.sector)
     }
 
     fn step(&mut self, card: &mut Mounted, bufs: &mut Bufs, cmd: Cmd) {

@@ -94,7 +94,9 @@ impl SaveData {
     /// The buffers the card layer reads into and writes from: each file followed by what
     /// memory holds after it, for a create's whole blocks.
     pub fn to_bufs(&self) -> Bufs {
-        let mut memory = self.save.clone();
+        const BLOCK_DATA: usize = 0x1FE0;
+        let mut memory = Vec::with_capacity(SAVE_DATA + BANKS * NAME_TAG_BANK + AFTER_BANKS);
+        memory.extend_from_slice(&self.save);
         for b in &self.name_tags {
             memory.extend_from_slice(b);
         }
@@ -102,7 +104,8 @@ impl SaveData {
         let mut bufs = Bufs::default();
         let mut at = 0;
         for i in 1..=BANKS + 1 {
-            bufs.files[i] = memory[at..].to_vec();
+            let end = (at + BLOCK_DATA).min(memory.len());
+            bufs.files[i] = memory[at..end].to_vec();
             at += if i == 1 { SAVE_DATA } else { NAME_TAG_BANK };
         }
         bufs

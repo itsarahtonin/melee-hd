@@ -1504,6 +1504,7 @@ mod tests {
             fp: melee_sim::gekko_fp::FpMode::Hardware,
             cli,
             cli_read: None,
+            modified_disc: false,
         }
     }
 
