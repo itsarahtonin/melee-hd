@@ -190,15 +190,9 @@ impl Index {
         if self.kept.len() <= cap {
             return;
         }
-        // First drop entries outside the active folder whose files no longer exist on disk.
-        self.kept.retain(|p, _| {
-            (!keep_folder.as_os_str().is_empty() && p.starts_with(keep_folder)) || p.is_file()
-        });
-        if self.kept.len() <= cap {
-            return;
-        }
-        // If still over the cap, keep active-folder entries first, then newest mtime across other
-        // folders.
+        // Evict purely in memory (never statting arbitrary historical folders on the UI thread,
+        // which could block on offline network shares): keep active-folder entries first, then
+        // newest mtime across other folders.
         let mut order: Vec<(bool, u128, PathBuf)> = self
             .kept
             .iter()

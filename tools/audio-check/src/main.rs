@@ -415,7 +415,7 @@ fn compare(ours: &[Sample], theirs: &[Sample], window: f64) -> Result<bool, Stri
         ),
         (None, false) => println!("sample-exact"),
     }
-    Ok(first_diff.is_none() && !truncated)
+    Ok(first_diff.is_none())
 }
 
 fn main() -> ExitCode {

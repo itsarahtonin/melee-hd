@@ -182,16 +182,16 @@ case $mode in
             if ! [[ $rsha =~ $zero ]] && git cat-file -e "$rsha^{commit}" 2>/dev/null; then
                 excl+=("$rsha")
             fi
-            git -c core.quotepath=off log -m --no-renames --diff-filter=A --name-only --format= "$lsha" "${excl[@]}" >"$tmp/added" || {
+            git -c core.quotepath=off log -z -m --no-renames --diff-filter=A --name-only --format= "$lsha" "${excl[@]}" >"$tmp/added" || {
                 echo "path-guard: git log failed while scanning push" >&2
                 exit 2
             }
-            while IFS= read -r path; do
+            while IFS= read -r -d '' path; do
                 if [ -n "$path" ]; then
                     check_path "$path"
                     printf '%s\n' "$path" >>"$tmp/paths"
                 fi
-            done < <(sort -u "$tmp/added")
+            done <"$tmp/added"
             git rev-list --objects "$lsha" "${excl[@]}" >"$tmp/objs" || {
                 echo "path-guard: git rev-list failed while scanning push" >&2
                 exit 2

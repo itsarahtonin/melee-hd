@@ -566,6 +566,7 @@ struct Listed {
     entries: Vec<Entry>,
     total: usize,
     truncated: bool,
+    incomplete: bool,
 }
 
 /// The replays in `dir` and its subfolders (to [`DEPTH`]), newest first, keeping the [`MOST`]
@@ -577,7 +578,8 @@ fn list(dir: &Path) -> std::io::Result<Listed> {
 fn list_capped(dir: &Path, limit: usize) -> std::io::Result<Listed> {
     let mut heap: BinaryHeap<Reverse<KeepEntry>> = BinaryHeap::new();
     let mut total = 0usize;
-    walk(dir, dir, 0, limit, &mut heap, &mut total)?;
+    let mut incomplete = false;
+    walk(dir, dir, 0, limit, &mut heap, &mut total, &mut incomplete)?;
     let mut entries: Vec<Entry> = heap.into_iter().map(|Reverse(k)| k.0).collect();
     entries.sort_by(|a, b| (&b.date, &b.shown).cmp(&(&a.date, &a.shown)));
     let truncated = total > entries.len();
@@ -585,6 +587,7 @@ fn list_capped(dir: &Path, limit: usize) -> std::io::Result<Listed> {
         entries,
         total,
         truncated,
+        incomplete,
     })
 }
 
@@ -595,15 +598,25 @@ fn walk(
     limit: usize,
     heap: &mut BinaryHeap<Reverse<KeepEntry>>,
     total: &mut usize,
+    incomplete: &mut bool,
 ) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
-        let Ok(e) = e else { continue };
+        let Ok(e) = e else {
+            *incomplete = true;
+            continue;
+        };
         let path = e.path();
-        let Ok(kind) = e.file_type() else { continue };
+        let Ok(kind) = e.file_type() else {
+            *incomplete = true;
+            continue;
+        };
         if kind.is_dir() {
             if depth < DEPTH {
-                // A subfolder that can't be read is left out.
-                let _ = walk(root, &path, depth + 1, limit, heap, total);
+                // A subfolder that can't be read is left out, and marks the listing incomplete so
+                // previously indexed summaries inside it are not pruned.
+                if walk(root, &path, depth + 1, limit, heap, total, incomplete).is_err() {
+                    *incomplete = true;
+                }
             }
             continue;
         }
@@ -806,12 +819,13 @@ const VIEW_THROTTLE: Duration = Duration::from_millis(250);
 /// Background directory walker so opening the Recordings tab never freezes the UI thread on
 /// cold HDDs, OneDrive folders, or network shares.
 struct Lister {
+    seq: u64,
     folder: PathBuf,
     done: mpsc::Receiver<std::io::Result<Listed>>,
 }
 
 impl Lister {
-    fn start(folder: PathBuf) -> Option<Lister> {
+    fn start(seq: u64, folder: PathBuf) -> Option<Lister> {
         let (tx, done) = mpsc::channel();
         let target = folder.clone();
         std::thread::Builder::new()
@@ -820,7 +834,7 @@ impl Lister {
                 let _ = tx.send(list(&target));
             })
             .ok()?;
-        Some(Lister { folder, done })
+        Some(Lister { seq, folder, done })
     }
 }
 
@@ -829,14 +843,17 @@ pub struct Recordings {
     /// The folder the rows are from, once listed.
     listed: Option<PathBuf>,
     entries: Vec<Entry>,
-    /// Total replay count found on the last listing, and whether it exceeded [`MOST`].
+    /// Total replay count found on the last listing, whether it exceeded [`MOST`], and whether any
+    /// subfolder could not be read (preventing destructive index pruning).
     total: usize,
     truncated: bool,
+    incomplete: bool,
     /// Why the folder couldn't be listed.
     error: Option<String>,
     chosen: Option<PathBuf>,
     reader: Option<Reader>,
     lister: Option<Lister>,
+    list_seq: u64,
     stale: bool,
     /// The search box's words.
     search: String,
@@ -862,10 +879,12 @@ impl Default for Recordings {
             entries: Vec::new(),
             total: 0,
             truncated: false,
+            incomplete: false,
             error: None,
             chosen: None,
             reader: None,
             lister: None,
+            list_seq: 0,
             stale: false,
             search: String::new(),
             sort: Sort::Date,
@@ -1016,7 +1035,7 @@ impl Recordings {
             return;
         };
         if index.dirty {
-            let prune = !self.truncated;
+            let prune = !self.truncated && !self.incomplete;
             let found: HashSet<&Path> = self.entries.iter().map(|e| e.path.as_path()).collect();
             let text = index.prepare_save(listed, prune, |p| found.contains(p));
             self.store.saver.write(file.clone(), text);
@@ -1041,12 +1060,14 @@ impl Recordings {
                 self.entries = listed.entries;
                 self.total = listed.total;
                 self.truncated = listed.truncated;
+                self.incomplete = listed.incomplete;
                 self.error = None;
             }
             Err(e) => {
                 self.entries.clear();
                 self.total = 0;
                 self.truncated = false;
+                self.incomplete = true;
                 self.error = Some(match e.kind() {
                     std::io::ErrorKind::NotFound => {
                         crate::text::Text::FolderMissing.get().to_owned()
@@ -1073,7 +1094,9 @@ impl Recordings {
         };
         if let Some(res) = got {
             let lister = self.lister.take().expect("lister");
-            if let Some(res) = res {
+            if lister.seq == self.list_seq
+                && let Some(res) = res
+            {
                 self.apply_listed(lister.folder, res);
             }
         }
@@ -1090,18 +1113,22 @@ impl Recordings {
         self.save_index();
         self.stale = false;
         if self.listed.as_deref() != Some(folder) {
+            self.listed = None;
             self.entries.clear();
             self.total = 0;
             self.truncated = false;
+            self.incomplete = false;
             self.error = None;
             self.reader = None;
             self.queued = None;
             self.view.clear();
         }
-        if let Some(lister) = Lister::start(folder.to_owned()) {
+        self.list_seq = self.list_seq.wrapping_add(1);
+        if let Some(lister) = Lister::start(self.list_seq, folder.to_owned()) {
             self.lister = Some(lister);
         } else {
             // Thread spawn failed: fall back synchronously rather than leaving the tab empty.
+            self.lister = None;
             let res = list(folder);
             self.apply_listed(folder.to_owned(), res);
         }

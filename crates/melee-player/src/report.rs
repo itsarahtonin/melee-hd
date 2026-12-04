@@ -222,28 +222,37 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
         notes.push(format!("earlier sessions: {}", others.join(", ")));
     }
     // The log: this run's active log when there's no console, else an earlier run's (in `logs`,
-    // or before 2026-11-14 in the settings folder itself).
-    let log = crate::console::log_path()
-        .map(Path::to_path_buf)
-        .or_else(|| find_fallback_log(folder));
-    match log {
-        Some(log_path) => match read_regular_capped(&log_path, MAX_FILE_BYTES) {
-            Ok(bytes) => {
-                let redacted = redact(&String::from_utf8_lossy(&bytes));
-                add_capped(&mut zip, &mut skipped, "melee-hd.log", redacted.as_bytes())
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                notes.push(if crate::console::logged() {
-                    "log: melee-hd.log, this run's".to_owned()
-                } else {
-                    "log: melee-hd.log, from an earlier run (this run printed to a console)"
-                        .to_owned()
-                });
+    // or before 2026-11-14 in the settings folder itself). Fall back to an earlier log if the
+    // active log path cannot be read, and label it accurately.
+    let active_log = crate::console::log_path();
+    let active_read = active_log.map(|p| (p, read_regular_capped(p, MAX_FILE_BYTES)));
+    let chosen_log = match active_read {
+        Some((_, Ok(bytes))) => Some((true, Ok(bytes))),
+        Some((active_path, Err(active_err))) => match find_fallback_log(folder) {
+            Some(fb) if fb != active_path => {
+                Some((false, read_regular_capped(&fb, MAX_FILE_BYTES)))
             }
-            Err(why) => {
-                skipped.push(format!("melee-hd.log ({why})"));
-                notes.push(format!("log: skipped ({why})"));
-            }
+            _ => Some((true, Err(active_err))),
         },
+        None => {
+            find_fallback_log(folder).map(|fb| (false, read_regular_capped(&fb, MAX_FILE_BYTES)))
+        }
+    };
+    match chosen_log {
+        Some((is_this_run, Ok(bytes))) => {
+            let redacted = redact(&String::from_utf8_lossy(&bytes));
+            add_capped(&mut zip, &mut skipped, "melee-hd.log", redacted.as_bytes())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            notes.push(if is_this_run {
+                "log: melee-hd.log, this run's".to_owned()
+            } else {
+                "log: melee-hd.log, from an earlier run (this run printed to a console)".to_owned()
+            });
+        }
+        Some((_, Err(why))) => {
+            skipped.push(format!("melee-hd.log ({why})"));
+            notes.push(format!("log: skipped ({why})"));
+        }
         None => notes.push("log: none (this run printed to a console)".to_owned()),
     }
     let settings_path = folder.join(crate::front::FILE);

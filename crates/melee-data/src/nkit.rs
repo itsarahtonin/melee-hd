@@ -99,6 +99,14 @@ pub enum NKitError {
     Cancelled,
 }
 
+impl NKitError {
+    /// Whether this error originated from a host I/O failure rather than a damaged or mismatched
+    /// disc image.
+    pub fn is_io(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Nod(nod::Error::Io(..)))
+    }
+}
+
 /// What a restore ([`restore`]) is doing: writing the restored disc as an RVZ, then reading the
 /// RVZ back whole to check it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

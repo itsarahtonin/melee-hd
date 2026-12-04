@@ -33,6 +33,13 @@ pub enum DiscError {
     NKit,
 }
 
+impl DiscError {
+    /// Whether this error originated from a host I/O failure rather than a damaged or invalid disc.
+    pub fn is_io(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Nod(nod::Error::Io(..)))
+    }
+}
+
 /// An opened disc.
 pub struct Disc {
     reader: DiscReader,

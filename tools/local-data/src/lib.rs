@@ -83,7 +83,7 @@ pub fn bench_dir() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors() {
             let candidate = ancestor.join("data/bench");
-            if candidate.is_dir() {
+            if candidate.is_dir() && ancestor.join("crates/melee-sim").is_dir() {
                 return candidate;
             }
         }

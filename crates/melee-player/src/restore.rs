@@ -114,8 +114,10 @@ fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     if !rvz.is_file() {
         return None;
     }
-    if melee_data::disc::Disc::open(&rvz).is_err() {
-        invalidate(&rvz);
+    if let Err(e) = melee_data::disc::Disc::open(&rvz) {
+        if !e.is_io() {
+            invalidate(&rvz);
+        }
         return None;
     }
     if stamp_matches(&rvz, header.crc32) {
@@ -126,8 +128,10 @@ fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
             write_stamp(&rvz, header.crc32);
             Some(rvz)
         }
-        Err(_) => {
-            invalidate(&rvz);
+        Err(e) => {
+            if !e.is_io() {
+                invalidate(&rvz);
+            }
             None
         }
     }

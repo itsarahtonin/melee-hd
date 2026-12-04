@@ -508,10 +508,10 @@ impl PhobPanel {
         true
     }
 
-    /// Renames `old` to the canonicalized form of `raw_new`. For distinct filenames, writes the
-    /// new profile and commits `ports.txt` before deleting the old file so a crash or `ports.txt`
-    /// write failure never loses the active calibration; case-only renames use a two-step swap and
-    /// roll back if `ports.txt` fails to persist.
+    /// Renames `old` to the canonicalized form of `raw_new`. Always uses a two-step temporary swap
+    /// when filenames differ (so case-insensitive or Unicode-normalizing filesystems such as NTFS
+    /// and APFS never collide or delete the newly written file), and rolls back if `ports.txt`
+    /// fails to persist.
     pub(crate) fn rename_profile(&mut self, old: &str, raw_new: &str) -> Result<String, Text> {
         let new = self.validate_profile_name(raw_new, Some(old))?;
         if new == old {
@@ -523,8 +523,7 @@ impl PhobPanel {
         let old_file = self.disk_file_for(old);
         let new_file = file_name(&new);
         let profile_text = profile.to_text();
-        let case_only = old_file != new_file && old_file.to_lowercase() == new_file.to_lowercase();
-        if case_only {
+        if old_file != new_file {
             if !self.write_rename(&old_file, &new_file, &profile_text) {
                 return Err(Text::PhobSaveFailed);
             }
@@ -545,15 +544,10 @@ impl PhobPanel {
         if !self.save_ports() {
             self.ports = prev_ports;
             self.offline_profile = prev_offline;
-            if case_only {
+            if old_file != new_file {
                 let _ = self.write_rename(&new_file, &old_file, &profile_text);
-            } else if old_file != new_file {
-                let _ = std::fs::remove_file(self.folder.join(&new_file));
             }
             return Err(Text::PhobSaveFailed);
-        }
-        if !case_only && old_file != new_file {
-            let _ = std::fs::remove_file(self.folder.join(&old_file));
         }
         self.profiles.remove(old);
         self.profiles.insert(new.clone(), profile);

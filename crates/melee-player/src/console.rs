@@ -17,6 +17,11 @@ static QUIET: AtomicBool = AtomicBool::new(false);
 /// The active log file opened by this process, if output was redirected to a log.
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
+/// Keeps a shared advisory lock open on the active log file on Unix so sibling instances never
+/// prune a live long-running session's log.
+#[cfg(target_os = "macos")]
+static LOG_LOCK: OnceLock<std::fs::File> = OnceLock::new();
+
 /// Points the output at the parent's console, or at the log, as the start calls for.
 pub fn attach() {
     #[cfg(all(windows, not(debug_assertions)))]
@@ -79,10 +84,40 @@ fn prune_old_logs(folder: &Path, keep: Option<&Path>, now: std::time::SystemTime
         {
             continue;
         }
+        #[cfg(unix)]
+        let _guard = {
+            let Ok(f) = std::fs::OpenOptions::new().read(true).open(&p) else {
+                continue;
+            };
+            match f.try_lock() {
+                Ok(()) => f,
+                Err(_) => continue,
+            }
+        };
         if std::fs::remove_file(&p).is_ok() {
             remaining -= 1;
         }
     }
+}
+
+/// Opens a per-process log file with live-instance protection: on Windows without
+/// `FILE_SHARE_DELETE` (so sibling pruning gets a sharing violation while readers can still read
+/// it for bug reports), and on Unix with a shared advisory lock.
+#[cfg(any(test, target_os = "macos", all(windows, not(debug_assertions))))]
+fn create_locked_log(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    let _ = file.try_lock_shared();
+    Ok(file)
 }
 
 /// The log's file, its folder made: a per-process `logs/melee-hd-<pid>.log` in the settings folder
@@ -93,7 +128,11 @@ fn log_file() -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(&folder)?;
     let pid = std::process::id();
     let path = folder.join(format!("melee-hd-{pid}.log"));
-    let file = std::fs::File::create(&path)?;
+    let file = create_locked_log(&path)?;
+    #[cfg(target_os = "macos")]
+    if let Ok(cloned) = file.try_clone() {
+        let _ = LOG_LOCK.set(cloned);
+    }
     let _ = LOG_PATH.set(path.clone());
     prune_old_logs(&folder, Some(&path), std::time::SystemTime::now());
     Ok(file)
@@ -102,11 +141,6 @@ fn log_file() -> std::io::Result<std::fs::File> {
 /// The active log file opened by this process, if any.
 pub fn log_path() -> Option<&'static Path> {
     LOG_PATH.get().map(PathBuf::as_path)
-}
-
-/// Whether this run's output goes to `melee-hd.log` (no console and nothing redirected).
-pub fn logged() -> bool {
-    QUIET.load(Relaxed)
 }
 
 /// Reports an error that stops the player: printed, and in a message box when no one would
@@ -265,6 +299,18 @@ mod tests {
         assert!(!logs[0].exists() && !logs[1].exists());
         assert!(logs[2..].iter().all(|p| p.is_file()));
         assert!(unrelated.is_file());
+        // An active locked log past the grace window is skipped rather than deleted.
+        let active = dir.join("melee-hd-99.log");
+        let _active_handle = create_locked_log(&active).unwrap();
+        let locked_check = dir.join("melee-hd-108.log");
+        std::fs::write(&locked_check, b"newer").unwrap();
+        prune_old_logs(
+            &dir,
+            None,
+            now + LOG_ACTIVE_GRACE + std::time::Duration::from_secs(10),
+        );
+        assert!(active.is_file(), "active locked log must not be pruned");
+        drop(_active_handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

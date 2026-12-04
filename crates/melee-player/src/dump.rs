@@ -270,6 +270,7 @@ pub enum Video {
     Ffmpeg {
         child: Option<Child>,
         input: Option<BufWriter<ChildStdin>>,
+        out_path: PathBuf,
         size: (u32, u32),
     },
     Avi(Avi),
@@ -337,6 +338,7 @@ impl Video {
                 Ok(Video::Ffmpeg {
                     child: Some(child),
                     input,
+                    out_path: path.to_owned(),
                     size,
                 })
             }
@@ -382,12 +384,22 @@ impl Video {
     /// Ends the file: `ffmpeg` finishes it once its input closes.
     pub fn finish(mut self) -> Result<(), String> {
         match &mut self {
-            Video::Ffmpeg { child, input, .. } => {
-                // Flush and close stdin first so ffmpeg sees EOF, then wait with a bounded
-                // deadline so a stalled trailer write cannot hang shutdown indefinitely.
+            Video::Ffmpeg {
+                child,
+                input,
+                out_path,
+                ..
+            } => {
+                // Flush and close stdin first so ffmpeg sees EOF, then wait while output makes
+                // forward progress so slow encoders can finish flushing while wedged ones still
+                // time out cleanly.
                 let flush_err = input.take().and_then(|mut i| i.flush().err());
                 let status = match child.take() {
-                    Some(mut c) => wait_or_kill(&mut c, std::time::Duration::from_secs(10))?,
+                    Some(mut c) => wait_or_kill(
+                        &mut c,
+                        std::time::Duration::from_secs(15),
+                        Some(out_path.as_path()),
+                    )?,
                     None => return Ok(()),
                 };
                 if !status.success() {
@@ -405,21 +417,37 @@ impl Video {
 
 fn wait_or_kill(
     child: &mut Child,
-    timeout: std::time::Duration,
+    idle_timeout: std::time::Duration,
+    progress_path: Option<&Path>,
 ) -> Result<std::process::ExitStatus, String> {
-    let deadline = std::time::Instant::now() + timeout;
+    let start = std::time::Instant::now();
+    let max_total = std::time::Duration::from_secs(600);
+    let mut deadline = start + idle_timeout;
+    let mut last_size = progress_path.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "ffmpeg timed out after {} s while finalizing",
-                    timeout.as_secs()
-                ));
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if let Some(p) = progress_path
+                    && let Ok(meta) = std::fs::metadata(p)
+                {
+                    let len = meta.len();
+                    if last_size != Some(len) {
+                        last_size = Some(len);
+                        deadline = (now + idle_timeout).min(start + max_total);
+                    }
+                }
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "ffmpeg timed out after {} s without output progress while finalizing",
+                        idle_timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
             Err(e) => return Err(format!("ffmpeg: {e}")),
         }
     }
@@ -436,7 +464,7 @@ impl Drop for Video {
                 drop(stdin);
             }
             if let Some(mut c) = child.take() {
-                let _ = wait_or_kill(&mut c, std::time::Duration::from_secs(3));
+                let _ = wait_or_kill(&mut c, std::time::Duration::from_secs(3), None);
             }
         }
     }
@@ -905,6 +933,7 @@ mod tests {
         let mut video = Video::Ffmpeg {
             child: Some(child),
             input,
+            out_path: PathBuf::new(),
             size: (2, 2),
         };
         // Buffer a small chunk inside BufWriter so `finish()` triggers a broken-pipe flush error.
@@ -934,6 +963,7 @@ mod tests {
         let dropped = Video::Ffmpeg {
             child: Some(wait_child),
             input: wait_input,
+            out_path: PathBuf::new(),
             size: (2, 2),
         };
         drop(dropped);

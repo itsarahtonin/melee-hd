@@ -382,6 +382,75 @@ pub fn record(tree: &Tree, job: &Job, exe: &Path, lcov: &str, data_log: &str) ->
 /// ends (`NAME<TAB>SECONDS<TAB>HOW`), and for each that passed its fingerprint now, with the
 /// reach it may have just recorded (`fingerprint<TAB>NAME<TAB>FINGERPRINT`): the key the next
 /// verification will look its pass up by. Whether all passed.
+/// Parses Cargo's Makefile-style `.d` dep-info file for a built executable, returning the input
+/// paths listed on the first dependency rule.
+fn parse_dep_info(text: &str) -> Vec<PathBuf> {
+    let Some((_, rhs)) = text.split_once(": ") else {
+        return Vec::new();
+    };
+    let mut deps = Vec::new();
+    let mut cur = String::new();
+    let mut chars = rhs.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.peek().copied() {
+                Some(' ') => {
+                    chars.next();
+                    cur.push(' ');
+                }
+                Some('\n') => {
+                    chars.next();
+                }
+                Some('\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                _ => cur.push('\\'),
+            },
+            '\n' | '\r' => break,
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    deps.push(PathBuf::from(std::mem::take(&mut cur)));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        deps.push(PathBuf::from(cur));
+    }
+    deps
+}
+
+/// Checks Cargo's `.d` dep-info file (plus `Cargo.lock`) for `exe`, returning the first input
+/// file modified after `exe` was built, if any.
+fn stale_input(root: &Path, exe: &Path) -> Option<String> {
+    let built = std::fs::metadata(exe).and_then(|m| m.modified()).ok()?;
+    let dep_text = std::fs::read_to_string(exe.with_extension("d")).ok()?;
+    let mut deps = parse_dep_info(&dep_text);
+    deps.push(root.join("Cargo.lock"));
+    for path in deps {
+        let full = if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        };
+        if std::fs::metadata(&full)
+            .and_then(|m| m.modified())
+            .ok()
+            .is_some_and(|t| t > built)
+        {
+            let shown = full.strip_prefix(root).unwrap_or(&full);
+            return Some(shown.display().to_string());
+        }
+    }
+    None
+}
+
+/// Runs `jobs`, up to `parallel` at a time, reporting each as it finishes and printing its
+/// fingerprint when it passes. False when any failed.
 pub fn run_all(
     tree: &Tree,
     jobs: &[Job],
@@ -390,6 +459,9 @@ pub fn run_all(
     parallel: usize,
     o: &RunOpts,
 ) -> bool {
+    let stale_binary = exes
+        .get(crate::crates::BINARY)
+        .and_then(|exe| stale_input(&tree.root, exe));
     let queue = Mutex::new(jobs.iter().rev().collect::<Vec<_>>());
     let ok = Mutex::new(true);
     std::thread::scope(|s| {
@@ -401,26 +473,7 @@ pub fn run_all(
                     };
                     let r = match exes.get(crate::crates::BINARY) {
                         Some(exe) => {
-                            let stale = std::fs::metadata(exe)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|built| {
-                                    let mut files: BTreeSet<String> = tree
-                                        .index
-                                        .files
-                                        .iter()
-                                        .map(|f| f.rel.clone())
-                                        .collect();
-                                    files.extend(tree.whole.iter().cloned());
-                                    files.extend(test_sources(&tree.root, &job.test));
-                                    files.into_iter().find(|f| {
-                                        std::fs::metadata(tree.root.join(f))
-                                            .and_then(|m| m.modified())
-                                            .ok()
-                                            .is_some_and(|t| t > built)
-                                    })
-                                });
-                            if let Some(changed) = stale {
+                            if let Some(changed) = &stale_binary {
                                 Ran {
                                     job: job.name.clone(),
                                     passed: false,
@@ -473,6 +526,19 @@ mod tests {
         assert_eq!(
             json_str(line, "", "executable").as_deref(),
             Some("C:\\t\\cpu_vs-1.exe")
+        );
+    }
+
+    #[test]
+    fn parses_cargo_dep_info_with_drive_letters_and_escaped_spaces() {
+        let text = "C:\\t\\leaf-1.exe: C:\\repo\\a.rs C:\\my\\ repo\\b.rs\nC:\\repo\\a.rs:\n";
+        let deps = parse_dep_info(text);
+        assert_eq!(
+            deps,
+            vec![
+                PathBuf::from(r"C:\repo\a.rs"),
+                PathBuf::from(r"C:\my repo\b.rs"),
+            ]
         );
     }
 }

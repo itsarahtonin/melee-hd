@@ -157,6 +157,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
         .parent()
         .map_or(String::new(), |p| p.to_string_lossy().into_owned());
     let mut rows = Vec::new();
+    let mut any_failed = false;
     for m in &o.matches {
         for size in &o.sizes {
             for scale in &o.scales {
@@ -207,10 +208,12 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                         drop(p);
                         if timed_out {
                             eprintln!("{name}: skipping report after timeout");
+                            any_failed = true;
                             continue;
                         }
                         if exit_code != Some(0) {
                             eprintln!("{name}: player exited with {exit_code:?}, skipping report");
+                            any_failed = true;
                             continue;
                         }
                         match std::fs::read_to_string(&report) {
@@ -224,7 +227,10 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                                 eprintln!("{r}");
                                 rows.push(r);
                             }
-                            Err(e) => eprintln!("{name}: no report ({}: {e})", report.display()),
+                            Err(e) => {
+                                eprintln!("{name}: no report ({}: {e})", report.display());
+                                any_failed = true;
+                            }
                         }
                     }
                 }
@@ -239,7 +245,11 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
         println!("{r}");
     }
     println!("reports in {}", o.out.display());
-    std::process::ExitCode::SUCCESS
+    if any_failed {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
 }
 
 #[cfg(test)]

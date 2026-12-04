@@ -100,6 +100,10 @@ struct Shared {
     phob: [Option<Phob>; 4],
     /// Pass-through diagnostic ring per port, recorded while software PhobGCC processing is off.
     diag: [RawDiag; 4],
+    /// Per-port monotonic generation bumped whenever the active diagnostic ring switches or
+    /// resets (Phob toggle, connect, disconnect), so `diag_samples_into` cannot collide on
+    /// matching sequence numbers across rings.
+    diag_gen: [u64; 4],
 }
 
 /// Pass-through diagnostic samples recorded on the adapter thread when software PhobGCC
@@ -203,6 +207,9 @@ impl Shared {
         }
         for i in 0..4 {
             let Some((kind, button, raw)) = decode(&data[1 + 9 * i..][..9]) else {
+                if self.ports[i].connected {
+                    self.diag_gen[i] = self.diag_gen[i].wrapping_add(1);
+                }
                 self.ports[i].connected = false;
                 self.ports[i].combo = None;
                 self.diag[i].reset();
@@ -219,6 +226,7 @@ impl Shared {
                     origin: raw,
                     combo: None,
                 };
+                self.diag_gen[i] = self.diag_gen[i].wrapping_add(1);
                 self.diag[i].reset();
                 if let Some(phob) = &mut self.phob[i] {
                     phob.reset();
@@ -473,13 +481,18 @@ impl Adapter {
         }
         match (&mut s.phob[port], profile) {
             (slot, None) => {
+                let was_some = slot.is_some();
                 *slot = None;
+                if was_some {
+                    s.diag_gen[port] = s.diag_gen[port].wrapping_add(1);
+                }
                 s.diag[port].reset();
             }
             (Some(p), Some(profile)) => p.processor.set_profile(profile),
             (slot, Some(profile)) => {
                 *slot = Some(Phob::new(profile));
                 s.diag[port].reset();
+                s.diag_gen[port] = s.diag_gen[port].wrapping_add(1);
             }
         }
     }
@@ -508,10 +521,18 @@ impl Adapter {
     /// the raw GameCube report while it is off, or `(Vec::new(), 0)` if `port >= 4` or
     /// disconnected.
     pub fn diag_samples_with_seq(&self, port: usize) -> (Vec<melee_phob::diag::Sample>, u64) {
-        let mut out = Vec::new();
-        let mut seq = 0;
-        self.diag_samples_into(port, &mut seq, &mut out);
-        (out, seq)
+        if port >= 4 {
+            return (Vec::new(), 0);
+        }
+        let s = self.inner.lock();
+        if !s.ports[port].connected {
+            return (Vec::new(), 0);
+        }
+        let diag = match &s.phob[port] {
+            Some(phob) => phob.processor.diag(),
+            None => &s.diag[port].diag,
+        };
+        (diag.samples().copied().collect(), diag.seq())
     }
 
     /// Refreshes `dst` with the recent diagnostic samples for adapter `port` only when the ring's
@@ -538,13 +559,15 @@ impl Adapter {
             Some(phob) => phob.processor.diag(),
             None => &s.diag[port].diag,
         };
+        let epoch = s.diag_gen[port].wrapping_add(1);
         let seq = diag.seq();
-        if seq == *last_seq && !dst.is_empty() {
+        let token = (epoch << 40) | (seq & ((1u64 << 40) - 1));
+        if token == *last_seq && !dst.is_empty() {
             return;
         }
         dst.clear();
         dst.extend(diag.samples().copied());
-        *last_seq = seq;
+        *last_seq = token;
     }
 
     /// Whether a controller is plugged into an adapter port, by the latest report.
@@ -1133,5 +1156,32 @@ mod tests {
         let (samples, seq) = a.diag_samples_with_seq(0);
         assert_eq!(samples.len(), 5);
         assert_eq!(seq, 5);
+    }
+
+    #[test]
+    fn diag_samples_into_does_not_collide_across_phob_ring_switch() {
+        let a = adapter();
+        let t = Instant::now();
+        let mut token = 0u64;
+        let mut buf = Vec::new();
+
+        // One raw sample -> ring seq == 1.
+        a.inner.lock().take(one(0, [128, 128, 128, 128, 0, 0]), t);
+        a.diag_samples_into(0, &mut token, &mut buf);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf[0].triggers, [0, 0]);
+
+        // Toggle Phob on and push one sample -> new ring also has seq == 1, but generation bumped.
+        let mut profile = melee_phob::Profile::default();
+        profile.settings.l_mode = 1;
+        a.set_phob(0, Some(profile));
+        a.inner.lock().take(
+            one(L_BUTTON, [128, 128, 128, 128, 140, 0]),
+            t + Duration::from_millis(8),
+        );
+        a.diag_samples_into(0, &mut token, &mut buf);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf[0].sliders, [140, 0]);
+        assert!(buf[0].l);
     }
 }

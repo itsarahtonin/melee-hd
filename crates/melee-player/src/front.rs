@@ -136,10 +136,14 @@ pub fn presets_in(folder: &std::path::Path) -> Vec<String> {
         visited: &mut usize,
         found: &mut Vec<String>,
     ) {
+        if found.len() >= MAX_PRESETS || *visited >= MAX_PRESET_VISITS {
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut entries: Vec<_> = entries.flatten().collect();
+        let budget = MAX_PRESET_VISITS.saturating_sub(*visited);
+        let mut entries: Vec<_> = entries.flatten().take(budget).collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             if found.len() >= MAX_PRESETS || *visited >= MAX_PRESET_VISITS {

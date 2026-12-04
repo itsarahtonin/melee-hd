@@ -1074,6 +1074,14 @@ impl App {
             {
                 return now + comm::WAIT_POLL;
             }
+            if self.ticks == 0
+                && self.viewer.is_none()
+                && let Some(s) = self.session.as_ref()
+                && s.replay.is_some()
+            {
+                self.viewer = self.viewer_of(s);
+                self.start_script();
+            }
             let ran = if self.ticks_beside() {
                 self.tick_beside(plan, None)
             } else {
@@ -1369,12 +1377,6 @@ impl App {
         let later = wall.map_or(Duration::ZERO, |l| self.jit.took(l, dry));
         self.stats.ticks += 1;
         self.ticks += 1;
-        if self.viewer.is_none()
-            && self.session.as_ref().is_some_and(|s| s.replay.is_some())
-            && let Some(s) = self.session.as_ref()
-        {
-            self.viewer = self.viewer_of(s);
-        }
         let session = self.session.as_mut().expect("a match");
         if let Some(v) = &mut self.viewer {
             v.ticked(session, self.ticks, Some(&f.draws));
@@ -4666,7 +4668,7 @@ impl ApplicationHandler for App {
                 );
                 let First { ahead, session } = self.first.take().expect("the first frames' wait");
                 drop(ahead);
-                let renderer = self.gpu.renderer(self.scale, self.msaa, self.aspect);
+                let renderer = pipelines::renderer(&self.gpu, self.scale, self.msaa, self.aspect);
                 self.renderer = Some(gpu_for(renderer, self.one_thread, self.fast));
                 self.session = Some(session);
                 self.meter = None;

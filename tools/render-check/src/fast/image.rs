@@ -437,14 +437,22 @@ pub fn compare(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32
         100.0 * v.iter().filter(|&&d| f64::from(d) > limit).count() as f64 / n
     };
     let all = blocks(a, b, spreads, w, h, scale);
-    let cols = w / (BLOCK * scale.max(1));
+    let scale = scale.max(1);
+    let side = (BLOCK * scale) as usize;
+    let xs = block_starts(w as usize, side);
+    let ys = block_starts(h as usize, side);
+    let cols = xs.len();
     // The block nearest its limit among those that differ at all.
     let mut worst = (Block::default(), (0, 0));
     let mut found = false;
-    for (i, b) in (0u32..).zip(&all) {
-        if (b.mean > 0.0 || b.pixels > 0.0) && (!found || b.excess() > worst.0.excess()) {
-            found = true;
-            worst = (*b, (i % cols * BLOCK, i / cols * BLOCK));
+    if cols > 0 {
+        for (i, b) in all.iter().enumerate() {
+            if (b.mean > 0.0 || b.pixels > 0.0) && (!found || b.excess() > worst.0.excess()) {
+                found = true;
+                let bx = xs[i % cols] as u32 / scale;
+                let by = ys[i / cols] as u32 / scale;
+                worst = (*b, (bx, by));
+            }
         }
     }
     ImageReport {
@@ -468,21 +476,38 @@ pub fn heatmap(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32
     let de = delta_e(a, b);
     let tolerant = shift_tolerant(a, b, w, &de);
     let all = blocks(a, b, spreads, w, h, scale);
-    let side = BLOCK * scale.max(1);
-    let cols = w / side;
+    let side = (BLOCK * scale.max(1)) as usize;
+    let xs = block_starts(w as usize, side);
+    let ys = block_starts(h as usize, side);
+    let cols = xs.len();
+    let w_usize = w as usize;
     let level = |d: f32| ((f64::from(d) / FAR).min(1.0) * 255.0) as u8;
     let mut out = Vec::with_capacity(de.len() * 3);
-    for (i, (&d, &t)) in de.iter().zip(&tolerant).enumerate() {
-        let (x, y) = (i as u32 % w, i as u32 / w);
-        let over = x / side < cols
-            && y / side < h / side
-            && all[(y / side * cols + x / side) as usize].excess() > 0.0;
-        let edge = x % side == 0 || y % side == 0 || x % side == side - 1 || y % side == side - 1;
-        if over && edge {
-            out.extend_from_slice(&[255, 0, 0]);
-        } else {
-            let (g, r) = (level(d) / 2, level(t));
-            out.extend_from_slice(&[g.max(r), g, g]);
+    for (&d, &t) in de.iter().zip(&tolerant) {
+        let (g, r) = (level(d) / 2, level(t));
+        out.extend_from_slice(&[g.max(r), g, g]);
+    }
+    if cols > 0 && side > 0 {
+        for (i, blk) in all.iter().enumerate() {
+            if blk.excess() <= 0.0 {
+                continue;
+            }
+            let bx = xs[i % cols];
+            let by = ys[i / cols];
+            let paint = |out: &mut [u8], x: usize, y: usize| {
+                let p = (y * w_usize + x) * 3;
+                out[p] = 255;
+                out[p + 1] = 0;
+                out[p + 2] = 0;
+            };
+            for dx in 0..side {
+                paint(&mut out, bx + dx, by);
+                paint(&mut out, bx + dx, by + side - 1);
+            }
+            for dy in 0..side {
+                paint(&mut out, bx, by + dy);
+                paint(&mut out, bx + side - 1, by + dy);
+            }
         }
     }
     out
@@ -660,5 +685,28 @@ mod tests {
         let r = compare(&a, &b, &[], w, h, 2);
         assert_eq!(r.block_at, (160, 200));
         assert!(r.block.mean > 10.0, "{}", r.line());
+    }
+
+    /// Non-multiple-of-BLOCK widths (such as 854 px widescreen) report exact edge block
+    /// coordinates in `compare` and frame the edge block cleanly in `heatmap` without panic.
+    #[test]
+    fn widescreen_edge_block_coordinates_and_heatmap() {
+        let (w, h) = (854, 480);
+        let a = gray(w, h, 90);
+        let mut b = a.clone();
+        for y in 40..48 {
+            for x in 848..854 {
+                let at = ((y * w + x) * 3) as usize;
+                b[at..at + 3].copy_from_slice(&[240, 20, 20]);
+            }
+        }
+        let r = compare(&a, &b, &[], w, h, 1);
+        assert_eq!(r.block_at, (w - BLOCK, 40), "{}", r.line());
+        assert_eq!(r.blocks_over, 1);
+        let map = heatmap(&a, &b, &[], w, h, 1);
+        assert_eq!(map.len(), a.len());
+        // Top-right corner of the clamped edge block is framed in pure red.
+        let top_right = ((40 * w + (w - 1)) * 3) as usize;
+        assert_eq!(&map[top_right..top_right + 3], &[255, 0, 0]);
     }
 }
