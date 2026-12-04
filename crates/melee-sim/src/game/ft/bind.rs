@@ -96,6 +96,64 @@ pub(super) fn next_joint(
     None
 }
 
+/// Call-local direct lookup for a character's optional-part bitmask (`Fighter_804D6540`),
+/// decoded once per bind/reset call so joint walks avoid repeated `load_common` archive lookups
+/// and linear scans. Stores `1 + bit_index` per `u8` part (0 = absent), preserving first-match
+/// precedence and falling back to `part_mask` if `n > 32`.
+struct PartMasks {
+    bits: [u8; 256],
+    fallback: Option<FighterKind>,
+}
+
+impl PartMasks {
+    fn of(r: &Running<'_>, kind: FighterKind) -> Self {
+        let table = r.load_common(0x14);
+        let Some(entry) = r.data.ptr(table.at(4 * kind.raw() as u32)) else {
+            return Self {
+                bits: [0; 256],
+                fallback: None,
+            };
+        };
+        let n = r.data.u32(entry.at(4)) as i32;
+        if n <= 0 {
+            return Self {
+                bits: [0; 256],
+                fallback: None,
+            };
+        }
+        if n > 32 {
+            return Self {
+                bits: [0; 256],
+                fallback: Some(kind),
+            };
+        }
+        let list = r.data.ptr(entry).expect("Fighter_804D6540 entries");
+        let mut bits = [0u8; 256];
+        for i in 0..n {
+            let p = usize::from(r.data.u8(list.at(4 * i as u32)));
+            if bits[p] == 0 {
+                bits[p] = (i + 1) as u8;
+            }
+        }
+        Self {
+            bits,
+            fallback: None,
+        }
+    }
+
+    #[inline]
+    fn get(&self, r: &Running<'_>, part: i32) -> u32 {
+        if let Some(kind) = self.fallback {
+            return r.part_mask(kind, part);
+        }
+        let b = usize::try_from(part)
+            .ok()
+            .and_then(|p| self.bits.get(p).copied())
+            .unwrap_or(0);
+        if b == 0 { 0 } else { 1u32 << (b - 1) }
+    }
+}
+
 impl Running<'_> {
     /// The bit of a part among the character's optional parts (`Fighter_804D6540`), or 0 for
     /// a part every animation moves, `ftParts_8007506C`.
@@ -156,6 +214,7 @@ impl Running<'_> {
         blend: bool,
     ) {
         let kind = self.game.fighters[f.0].kind;
+        let masks = PartMasks::of(self, kind);
         let root_part = i32::from(
             self.data
                 .u8(self.ft_model_desc(&self.game.fighters[f.0]).at(0x10)),
@@ -164,7 +223,7 @@ impl Running<'_> {
         let mut i = part;
         let mut joint = joint;
         while let Some(desc) = joint {
-            while self.part_mask(kind, i) != 0 {
+            while masks.get(self, i) != 0 {
                 i += 1;
             }
             let bone = self.bone(f, i);
@@ -218,6 +277,7 @@ impl Running<'_> {
     pub fn bind_own_figatree(&mut self, f: FighterId, blend: bool, tree: DataRef) {
         let data = self.data;
         let kind = self.game.fighters[f.0].kind;
+        let masks = PartMasks::of(self, kind);
         let flags = (anim_bits_word(self.game.fighters[f.0].anim_bits) >> 9) & 0x1FFF;
         let mut node = data.ptr(tree.at(0xC)).expect("figatree nodes");
         let mut track = data.ptr(tree.at(0x10)).expect("figatree tracks");
@@ -231,7 +291,7 @@ impl Running<'_> {
                 i += 1;
             }
             while bone_flag(&self.bone(f, i), 2) {
-                let m = self.part_mask(kind, i);
+                let m = masks.get(self, i);
                 if m == 0 || m & flags != 0 {
                     break;
                 }
@@ -263,6 +323,7 @@ impl Running<'_> {
         let word = anim_bits_word(fp.anim_bits);
         let (bits, from) = ((word >> 9) & 0x1FFF, (word & 0x3F) as i32);
         let to = fp.kind;
+        let masks = PartMasks::of(self, FighterKind::from_raw(from));
         let mut node = data.ptr(tree.at(0xC)).expect("figatree nodes");
         let mut track = data.ptr(tree.at(0x10)).expect("figatree tracks");
         let mut i = 0;
@@ -272,7 +333,7 @@ impl Running<'_> {
                 break;
             }
             loop {
-                let m = self.part_mask(FighterKind::from_raw(from), i);
+                let m = masks.get(self, i);
                 if m == 0 || m & bits != 0 {
                     break;
                 }
@@ -315,11 +376,12 @@ impl Running<'_> {
         joint: Option<DataRef>,
     ) -> Option<DataRef> {
         let kind = self.game.fighters[f.0].kind;
+        let masks = PartMasks::of(self, kind);
         let mut stack = JointStack::new();
         let mut i = 0;
         let mut joint = joint;
         while let Some(desc) = joint {
-            while self.part_mask(kind, i) != 0 {
+            while masks.get(self, i) != 0 {
                 i += 1;
             }
             let bone = self.bone(f, i);
@@ -351,6 +413,7 @@ impl Running<'_> {
     fn bind_part_own_figatree(&mut self, f: FighterId, part: i32, blend: bool, tree: DataRef) {
         let data = self.data;
         let kind = self.game.fighters[f.0].kind;
+        let masks = PartMasks::of(self, kind);
         let bits = (anim_bits_word(self.game.fighters[f.0].anim_bits) >> 9) & 0x1FFF;
         let depth = self.bone(f, part).tree[0];
         let buf = self.game.fighters[f.0].main_anim_buf;
@@ -359,7 +422,7 @@ impl Running<'_> {
         let mut i = 0;
         // The skip doesn't stop at the node list's end: past it, it reads on in the buffer.
         while i < part {
-            let m = self.part_mask(kind, i);
+            let m = masks.get(self, i);
             if m == 0 || m & bits != 0 {
                 track = track.at(self.anim_buf_u8(buf, node) as i8 as u32 * TRACK_SIZE);
                 node = node.at(1);
@@ -375,7 +438,7 @@ impl Running<'_> {
                 i += 1;
             }
             while bone_flag(&self.bone(f, i), 2) {
-                let m = self.part_mask(kind, i);
+                let m = masks.get(self, i);
                 if m == 0 || m & bits != 0 {
                     break;
                 }
@@ -407,12 +470,13 @@ impl Running<'_> {
         let to = fp.kind;
         let depth = self.bone(f, part).tree[0];
         let buf = fp.main_anim_buf;
+        let masks = PartMasks::of(self, FighterKind::from_raw(from));
         let mut node = data.ptr(tree.at(0xC)).expect("figatree nodes");
         let mut track = data.ptr(tree.at(0x10)).expect("figatree tracks");
         let mut i = 0;
         // As in `ftAnim_8006F7C8`, past the node list's end the skip reads on in the buffer.
         while i < part {
-            let m = self.part_mask(FighterKind::from_raw(from), i);
+            let m = masks.get(self, i);
             if m == 0 || m & bits != 0 {
                 track = track.at(self.anim_buf_u8(buf, node) as i8 as u32 * TRACK_SIZE);
                 node = node.at(1);
@@ -425,7 +489,7 @@ impl Running<'_> {
                 break;
             }
             loop {
-                let m = self.part_mask(FighterKind::from_raw(from), i);
+                let m = masks.get(self, i);
                 if m == 0 || m & bits != 0 {
                     break;
                 }

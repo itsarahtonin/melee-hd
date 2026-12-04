@@ -122,7 +122,7 @@ impl Running<'_> {
         } else {
             (b.load_question, b.load_channel, b.load_mode)
         };
-        let m = &mut self.game.memcard;
+        let m = &mut *self.game.memcard;
         *m = super::memcard::MemCard {
             windows: std::mem::take(&mut m.windows),
             ..Default::default()

@@ -246,7 +246,7 @@ pub fn import(mem1: &[u8], bank: Option<ArchiveId>) -> Audio {
     a.synth.banks = import_banks(&m);
     a.driver.stream_started = m.i32(sym("AXDriver_804D77E8"));
     let s = &mut a.synth;
-    s.sfx = sfx_table(&m);
+    *s.sfx = sfx_table(&m);
     for i in 0..64 {
         s.dropped[i] = vpb(m.u32(sym("voicelist") + 4 * i as u32));
     }
@@ -1278,7 +1278,7 @@ pub fn compare(mem1: &[u8], a: &Audio, diffs: &mut Vec<String>) {
     }
     compare_devcom(&m, &a.devcom, diffs);
     let theirs = sfx_table(&m);
-    if theirs != s.sfx {
+    if theirs != *s.sfx {
         diffs.push("audio: the synth's loaded effects differ".to_owned());
     }
     // The driver.

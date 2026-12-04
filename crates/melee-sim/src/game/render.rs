@@ -247,19 +247,20 @@ impl Running<'_> {
             Some(cb) => code::unported_call(&format!("the text render callback {cb:#010x}")),
         }
         // The layout writes the text's state (its typing, its line's width and height), so a
-        // state-only pass runs it too and drops the quads.
-        // Into a spare draw's storage, which a state-only pass gives back.
-        let display = &mut self.game.objs.display;
-        let mut d = display
-            .spare_texts
-            .pop()
-            .unwrap_or_else(|| Box::new(crate::hsd::sis::TextDraw::empty()));
-        self.game.sis.layout_text_into(self.data, t, &mut d);
-        let display = &mut self.game.objs.display;
-        if display.drawing() {
-            display.draws.push(display::Draw::SisText(d));
+        // state-only pass runs the interpreter without constructing glyph quads or background
+        // rectangles.
+        if self.game.objs.display.drawing() {
+            let mut d = self
+                .game
+                .objs
+                .display
+                .spare_texts
+                .pop()
+                .unwrap_or_else(|| Box::new(crate::hsd::sis::TextDraw::empty()));
+            self.game.sis.layout_text_into(self.data, t, &mut d);
+            self.game.objs.display.draws.push(display::Draw::SisText(d));
         } else {
-            display.spare_texts.push(d);
+            self.game.sis.layout_text_state_only(self.data, t);
         }
     }
 

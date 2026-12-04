@@ -669,7 +669,7 @@ impl Running<'_> {
     #[doc(alias = "gm_GetAllStarData")]
     #[doc(alias = "gmMainLib_8015CDC8")]
     pub fn classic_on_load(&mut self) {
-        let o = &mut self.game.one_player;
+        let o = &mut *self.game.one_player;
         o.classic_picks = [MatchupRef::None; 12];
         // `gmClassic_InitMatchupOrder`: each order's entries in turn swapped with a random
         // one of the table's.
@@ -685,7 +685,7 @@ impl Running<'_> {
             }
         }
         let slot = self.one_player_port();
-        let o = &mut self.game.one_player;
+        let o = &mut *self.game.one_player;
         Self::one_player_run_start(&mut o.classic.base, slot);
         o.classic_order[..12].fill(0);
         o.classic.base.getters = CLASSIC_GETTERS;
@@ -754,7 +754,7 @@ impl Running<'_> {
         s.nametag = nametag;
         s.cpu_level = level;
         let s = s.clone();
-        let o = &mut self.game.one_player;
+        let o = &mut *self.game.one_player;
         let p = &mut match mode {
             GameMode::Classic => &mut o.classic.base,
             GameMode::Adventure => &mut o.adventure.base,
@@ -870,7 +870,7 @@ impl Running<'_> {
     #[doc(alias = "gmMainLib_8015CDD4")]
     pub fn adventure_on_load(&mut self) {
         let slot = self.one_player_port();
-        let o = &mut self.game.one_player;
+        let o = &mut *self.game.one_player;
         o.adventure = AdventureData::default();
         Self::one_player_run_start(&mut o.adventure.base, slot);
         o.adventure_results = [0; ADVENTURE_STAGES];
@@ -918,7 +918,7 @@ impl Running<'_> {
     #[doc(alias = "gmMainLib_8015CDE0")]
     pub fn allstar_on_load(&mut self) {
         let slot = self.one_player_port();
-        let o = &mut self.game.one_player;
+        let o = &mut *self.game.one_player;
         Self::one_player_run_start(&mut o.allstar.base, slot);
         o.allstar_results = [0; 25];
         for (i, g) in ALLSTAR_GETTERS {
@@ -1074,7 +1074,7 @@ impl Running<'_> {
             slot,
         );
         self.setup_vs_preload_cache();
-        let o = &mut self.game.one_player;
+        let o = &mut *self.game.one_player;
         o.target_entries =
             super::results_exit::add_u8_saturating(u32::from(o.target_entries), 1) as u8;
     }
@@ -1106,7 +1106,7 @@ impl Running<'_> {
         let slot = self.game.one_player.target_slot;
         let (_, prefs) = super::attract::saved_rules(&self.game.game_data);
         let tags = self.nametag_rumbles();
-        let o = &mut self.game.one_player;
+        let o = &mut *self.game.one_player;
         let s = &mut o.target_start;
         s.rules.clone_from(&o.target_css.vs.start.rules);
         let r = &mut s.rules;
@@ -1329,7 +1329,7 @@ impl Running<'_> {
         gc.entries[1].color = 0;
         gc.stkind = 0x54;
         self.preload_refresh();
-        let o = &mut self.game.one_player;
+        let o = &mut *self.game.one_player;
         o.homerun_entries =
             super::results_exit::add_u8_saturating(u32::from(o.homerun_entries), 1) as u8;
     }
@@ -1401,7 +1401,7 @@ impl Running<'_> {
             slot,
         );
         self.setup_vs_preload_cache();
-        let o = &mut self.game.one_player;
+        let o = &mut *self.game.one_player;
         o.training_entries =
             super::results_exit::add_u8_saturating(u32::from(o.training_entries), 1) as u8;
     }

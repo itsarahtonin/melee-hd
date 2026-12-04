@@ -347,16 +347,114 @@ impl<T: StateEq + ?Sized> StateEq for &T {
 impl<T: StateEq + ?Sized> StateEq for std::sync::Arc<T> {
     #[inline]
     fn state_diff(&self, other: &Self) -> Option<Diff> {
+        if std::sync::Arc::ptr_eq(self, other) {
+            return None;
+        }
         (**self).state_diff(&**other)
     }
 
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
-        (**self).state_diffs(&**other, out);
+        if !std::sync::Arc::ptr_eq(self, other) {
+            (**self).state_diffs(&**other, out);
+        }
     }
 
     #[inline]
     fn state_hash(&self, h: &mut StateHasher) {
         (**self).state_hash(h);
+    }
+}
+
+/// Copy-on-write shared storage for large or rarely-mutated simulation state.
+///
+/// Cloning and `clone_from` are O(1) reference-count / pointer-equality operations (zero heap
+/// allocations and zero byte copies when unchanged across rollback ticks), while `DerefMut`
+/// detaches on write via `Arc::make_mut` and `StateEq` hashes/diffs the inner value identically
+/// to an unwrapped `T`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shared<T>(std::sync::Arc<T>);
+
+impl<T: Default> Default for Shared<T> {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(T::default()))
+    }
+}
+
+impl<T> Shared<T> {
+    #[inline]
+    pub fn new(value: T) -> Self {
+        Self(std::sync::Arc::new(value))
+    }
+
+    #[inline]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&a.0, &b.0)
+    }
+
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        std::sync::Arc::strong_count(&self.0) == 1
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        if !std::sync::Arc::ptr_eq(&self.0, &source.0) {
+            self.0 = std::sync::Arc::clone(&source.0);
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Shared<Vec<T>> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T: StateEq> StateEq for Shared<T> {
+    #[inline]
+    fn state_diff(&self, other: &Self) -> Option<Diff> {
+        if std::sync::Arc::ptr_eq(&self.0, &other.0) {
+            return None;
+        }
+        (*self.0).state_diff(&*other.0)
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
+        if !std::sync::Arc::ptr_eq(&self.0, &other.0) {
+            (*self.0).state_diffs(&*other.0, out);
+        }
+    }
+
+    #[inline]
+    fn state_hash(&self, h: &mut StateHasher) {
+        (*self.0).state_hash(h);
     }
 }
 

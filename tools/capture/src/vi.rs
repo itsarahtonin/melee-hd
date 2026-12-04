@@ -24,7 +24,7 @@ impl Comparer<'_> {
 
     /// The cutscenes' statics.
     pub(crate) fn cutscenes(&mut self) {
-        let v = self.game.vi;
+        let v = *self.game.vi;
         for (name, d) in [
             ("un_804D6F3C", v.desc_0102),
             ("un_804D6F60", v.desc_0401),
@@ -114,7 +114,7 @@ impl Comparer<'_> {
 
     /// The statics of the metal cutscene and Bowser's three (`vi1101.c` to `vi1202.c`).
     fn cutscenes_bowser(&mut self) {
-        let v = self.game.vi;
+        let v = *self.game.vi;
         // `vi1101.c`.
         let a = v.v1101;
         self.compare_data("un_804D6FC0", a.scene, self.u32(sym("un_804D6FC0")));

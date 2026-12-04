@@ -686,13 +686,14 @@ impl Running<'_> {
     #[doc(alias = "_Toy_8030FE48")]
     fn toy_display_list(&mut self, relink: bool) {
         let total = self.toy_total();
-        let sort = self.game.toys.table.sort as usize;
-        let g = &mut self.game.toys.gallery;
-        g.selected = self.game.toys.table.selected;
+        let toys = &mut *self.game.toys;
+        let sort = toys.table.sort as usize;
+        let g = &mut toys.gallery;
+        g.selected = toys.table.selected;
         for i in 0..total.max(0) as usize {
-            if self.game.toys.table.selected_trophy == g.sort[i][sort] {
+            if toys.table.selected_trophy == g.sort[i][sort] {
                 g.selected = i as i16;
-                self.game.toys.table.selected = g.selected;
+                toys.table.selected = g.selected;
                 break;
             }
         }

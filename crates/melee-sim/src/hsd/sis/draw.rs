@@ -750,37 +750,64 @@ impl SisLib {
 
     /// [`SisLib::layout_text`] into `out`, whose glyph list's storage it reuses.
     pub fn layout_text_into(&mut self, data: &Archives, t: TextId, out: &mut TextDraw) {
-        let tx = self.text(t).clone();
-        out.text = t;
-        out.background = None;
-        out.glyphs.clear();
-        out.z = tx.pos.z;
-        out.view = None;
-        let (px, py) = (reg(tx.pos.x), reg(tx.pos.y));
-        let (fx, fy) = (reg(tx.font_size[0]), reg(tx.font_size[1]));
-        let (bx, by) = (reg(tx.box_size[0]), reg(tx.box_size[1]));
-        if tx.bg_color[3] != 0 {
-            let right = mem(fp::fmadds(bx, fx, px));
-            let bottom = mem(fp::fmadds(by, fy, py));
-            out.background = Some(([tx.pos.x, tx.pos.y, right, bottom], tx.bg_color));
-        }
-        let clip = (tx.clips != 0).then(|| {
-            let margins = tx.clip_margins.map(reg);
-            [
-                fp::fmadds(margins[2], fx, px),
-                fp::fmadds(margins[0], fy, py),
-                fp::fmadds(fx, fp::fsubs(bx, margins[3]), px),
-                fp::fmadds(fy, fp::fsubs(by, margins[1]), py),
-            ]
-        });
-        if tx.alloc_data.is_some() {
+        self.layout_text_inner(data, t, Some(out));
+    }
+
+    /// Runs the text interpreter's state-mutating pass (line measurement/fitting, typing cursor,
+    /// delays, stack ops, and width/height updates) without building background/clip rectangles
+    /// or glyph quads.
+    pub fn layout_text_state_only(&mut self, data: &Archives, t: TextId) {
+        self.layout_text_inner(data, t, None);
+    }
+
+    fn layout_text_inner(&mut self, data: &Archives, t: TextId, mut out: Option<&mut TextDraw>) {
+        let (pos, font_size, box_size, bg_color, clips, clip_margins, has_alloc, sis_buffer) = {
+            let tx = self.text(t);
+            (
+                tx.pos,
+                tx.font_size,
+                tx.box_size,
+                tx.bg_color,
+                tx.clips,
+                tx.clip_margins,
+                tx.alloc_data.is_some(),
+                tx.sis_buffer,
+            )
+        };
+        let (px, py) = (reg(pos.x), reg(pos.y));
+        let (fx, fy) = (reg(font_size[0]), reg(font_size[1]));
+        let (bx, by) = (reg(box_size[0]), reg(box_size[1]));
+        let clip = if let Some(out) = out.as_deref_mut() {
+            out.text = t;
+            out.background = None;
+            out.glyphs.clear();
+            out.z = pos.z;
+            out.view = None;
+            if bg_color[3] != 0 {
+                let right = mem(fp::fmadds(bx, fx, px));
+                let bottom = mem(fp::fmadds(by, fy, py));
+                out.background = Some(([pos.x, pos.y, right, bottom], bg_color));
+            }
+            (clips != 0).then(|| {
+                let margins = clip_margins.map(reg);
+                [
+                    fp::fmadds(margins[2], fx, px),
+                    fp::fmadds(margins[0], fy, py),
+                    fp::fmadds(fx, fp::fsubs(bx, margins[3]), px),
+                    fp::fmadds(fy, fp::fsubs(by, margins[1]), py),
+                ]
+            })
+        } else {
+            None
+        };
+        if has_alloc {
             let tx = self.text_mut(t);
             tx.spacing = Some(tx.default_spacing);
             tx.alignment = Some(tx.default_alignment);
             tx.kerning = Some(tx.default_kerning);
             tx.fitting = Some(tx.default_fitting);
         }
-        let mut c = tx.sis_buffer.expect("a shown text's string");
+        let mut c = sis_buffer.expect("a shown text's string");
         // The line's height from the last measurement (`line_height_out`), which only a
         // started line's drawing reads.
         let mut lh = 0.0f32;
@@ -987,8 +1014,8 @@ impl SisLib {
                             self.fit_line(t, w);
                         }
                         let code = self.sis_u16(data, c);
-                        let glyph = self.lay_glyph(data, t, code, lh, clip);
-                        if let Some(g) = glyph {
+                        let glyph = self.lay_glyph(data, t, code, lh, clip, out.is_some());
+                        if let (Some(out), Some(g)) = (out.as_deref_mut(), glyph) {
                             out.glyphs.push(g);
                         }
                         typed(self, Some(u32::from(line_delay)), add(c, 2));
@@ -1023,6 +1050,7 @@ impl SisLib {
         code: u16,
         lh: f32,
         clip: Option<[f64; 4]>,
+        draw: bool,
     ) -> Option<Glyph> {
         let tx: &Text = self.text(t);
         let (scale, spacing) = (known(tx.scale, "scale"), known(tx.spacing, "spacing"));
@@ -1034,54 +1062,58 @@ impl SisLib {
         let color = known(tx.active_color, "color");
         let font = tx.font;
         let bearings = kerning.then(|| self.metrics(data, font, code));
-        let mut gx = fp::fmadds(reg(cw), fx, reg(tx.pos.x));
-        if let Some((l, _)) = bearings {
-            gx = fp::fnmsubs(fx, fp::fmuls(reg(scale[0]), to_f(l - 1)), gx);
-        }
-        let size = fp::fmuls(32.0, reg(scale[1]));
-        let wide = fp::fmuls(fp::fmuls(32.0, reg(scale[0])), fx);
-        let mut right = fp::fmadds(reg(line_scale), wide, gx);
-        let mut top = fp::fmadds(
-            fy,
-            fp::fsubs(reg(lh), size),
-            fp::fadds(reg(tx.pos.y), reg(ch)),
-        );
-        let gh = fp::fmuls(size, fy);
-        let mut bottom = fp::fadds(top, gh);
-        let mut uv = [0.0, 0.0, 1.0, 1.0];
-        let mut glyph = Some(());
-        if let Some([min_x, min_y, max_x, max_y]) = clip {
-            if min_x > right || max_x < gx || min_y > bottom || max_y < top {
-                glyph = None;
-            } else {
-                if min_x > gx {
-                    let d = fp::fsubs(min_x, gx);
-                    uv[0] = mem(fp::fdivs(d, wide));
-                    gx = fp::fadds(gx, d);
-                }
-                if max_x < right {
-                    let d = fp::fsubs(right, max_x);
-                    uv[2] = mem(fp::fsubs(1.0, fp::fdivs(d, wide)));
-                    right = fp::fsubs(right, d);
-                }
-                if min_y > top {
-                    let d = fp::fsubs(min_y, top);
-                    uv[1] = mem(fp::fdivs(d, gh));
-                    top = fp::fadds(top, d);
-                }
-                if max_y < bottom {
-                    let d = fp::fsubs(bottom, max_y);
-                    uv[3] = mem(fp::fsubs(1.0, fp::fdivs(d, gh)));
-                    bottom = fp::fsubs(bottom, d);
+        let quad = if draw {
+            let mut gx = fp::fmadds(reg(cw), fx, reg(tx.pos.x));
+            if let Some((l, _)) = bearings {
+                gx = fp::fnmsubs(fx, fp::fmuls(reg(scale[0]), to_f(l - 1)), gx);
+            }
+            let size = fp::fmuls(32.0, reg(scale[1]));
+            let wide = fp::fmuls(fp::fmuls(32.0, reg(scale[0])), fx);
+            let mut right = fp::fmadds(reg(line_scale), wide, gx);
+            let mut top = fp::fmadds(
+                fy,
+                fp::fsubs(reg(lh), size),
+                fp::fadds(reg(tx.pos.y), reg(ch)),
+            );
+            let gh = fp::fmuls(size, fy);
+            let mut bottom = fp::fadds(top, gh);
+            let mut uv = [0.0, 0.0, 1.0, 1.0];
+            let mut glyph = Some(());
+            if let Some([min_x, min_y, max_x, max_y]) = clip {
+                if min_x > right || max_x < gx || min_y > bottom || max_y < top {
+                    glyph = None;
+                } else {
+                    if min_x > gx {
+                        let d = fp::fsubs(min_x, gx);
+                        uv[0] = mem(fp::fdivs(d, wide));
+                        gx = fp::fadds(gx, d);
+                    }
+                    if max_x < right {
+                        let d = fp::fsubs(right, max_x);
+                        uv[2] = mem(fp::fsubs(1.0, fp::fdivs(d, wide)));
+                        right = fp::fsubs(right, d);
+                    }
+                    if min_y > top {
+                        let d = fp::fsubs(min_y, top);
+                        uv[1] = mem(fp::fdivs(d, gh));
+                        top = fp::fadds(top, d);
+                    }
+                    if max_y < bottom {
+                        let d = fp::fsubs(bottom, max_y);
+                        uv[3] = mem(fp::fsubs(1.0, fp::fdivs(d, gh)));
+                        bottom = fp::fsubs(bottom, d);
+                    }
                 }
             }
-        }
-        let quad = glyph.map(|()| Glyph {
-            code,
-            rect: [mem(gx), mem(top), mem(right), mem(bottom)],
-            uv,
-            color,
-        });
+            glyph.map(|()| Glyph {
+                code,
+                rect: [mem(gx), mem(top), mem(right), mem(bottom)],
+                uv,
+                color,
+            })
+        } else {
+            None
+        };
         // `glyph_draw_done`.
         let mut cw = fp::fmadds(
             reg(line_scale),

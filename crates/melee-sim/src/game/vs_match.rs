@@ -805,8 +805,8 @@ impl Match {
         }
         if settings.heap.is_some_and(|l| l.from_menus) {
             let (files, buffers) = preloaded_files(&settings.start, true);
-            game.ft.data.files.preloaded = files;
-            game.ft.data.files.preloaded_buffers = buffers;
+            *game.ft.data.files.preloaded = files;
+            *game.ft.data.files.preloaded_buffers = buffers;
         }
         let mut names: Vec<(String, ArchiveId)> = [
             ("LbRb.dat", rumble),

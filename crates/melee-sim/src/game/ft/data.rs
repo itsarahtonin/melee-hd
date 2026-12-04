@@ -94,29 +94,23 @@ pub struct Costume {
 /// memory, and animation files in ARAM with the address it put each at.
 #[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
 pub struct LoadedFiles {
-    #[clone_from(if_changed)]
-    pub archives: Vec<(String, ArchiveId)>,
-    #[clone_from(if_changed)]
-    pub anim_files: Vec<(String, AnimFile)>,
+    pub archives: crate::state_eq::Shared<Vec<(String, ArchiveId)>>,
+    pub anim_files: crate::state_eq::Shared<Vec<(String, AnimFile)>>,
     /// Each file's disc entry number and size, for the disc loads the audio timeline times.
-    #[clone_from(if_changed)]
-    pub entries: Vec<(String, i32, u32)>,
+    pub entries: crate::state_eq::Shared<Vec<(String, i32, u32)>>,
     /// The files the preload cache holds as the match starts, which a load finds there
     /// rather than reading them into the scene's heap (`heap::Layout::from_menus`).
-    #[clone_from(if_changed)]
-    pub preloaded: Vec<String>,
+    pub preloaded: crate::state_eq::Shared<Vec<String>>,
     /// The buffers the stage's preload asked for that the preload cache holds (by their
     /// preload entry, `lbDvd_80017740`'s), which the stage takes from there rather than from
     /// the scene's heap.
-    #[clone_from(if_changed)]
-    pub preloaded_buffers: Vec<i32>,
+    pub preloaded_buffers: crate::state_eq::Shared<Vec<i32>>,
     /// The match's loads take their files from the preload cache as it stands
     /// (`lbDvd_8001819C`, a session's VS match from the menus), not from [`Self::preloaded`].
     pub from_cache: bool,
     /// The demo animations the results files hold, each an archive of its own: by the
     /// results file's archive and the animation's offset in its data.
-    #[clone_from(if_changed)]
-    pub demo_anims: Vec<(ArchiveId, u32, ArchiveId)>,
+    pub demo_anims: crate::state_eq::Shared<Vec<(ArchiveId, u32, ArchiveId)>>,
 }
 
 impl LoadedFiles {

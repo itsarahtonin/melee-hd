@@ -49,7 +49,7 @@ pub struct Banks {
     /// `hsd_SynthSFXLoadBuf`: the running load's file header.
     pub load_buf: [u32; 8],
     /// `HSD_Synth_804C2AE0`: each bank's groups, in list order.
-    pub groups: Vec<Vec<SfxGroup>>,
+    pub groups: crate::state_eq::Shared<Vec<Vec<SfxGroup>>>,
     /// `hsd_SynthSFXBank`: each bank's next free place in ARAM; `hsd_SynthSFXBankHead`: where
     /// each starts (and the last one's end).
     pub next: [i32; 32],
@@ -73,7 +73,7 @@ impl Default for Banks {
             cancelling: 0,
             requests: [0; 2],
             load_buf: [0; 8],
-            groups: vec![Vec::new(); 32],
+            groups: crate::state_eq::Shared::new(vec![Vec::new(); 32]),
             next: [0; 32],
             head: [0; 33],
             count: 0,

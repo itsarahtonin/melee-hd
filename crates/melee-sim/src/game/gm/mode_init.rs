@@ -79,7 +79,7 @@ impl Running<'_> {
     #[doc(alias = "gm_Mode_Event_OnInit")]
     #[doc(alias = "gm_Mode_SingleButtonVs_OnInit")]
     pub fn modes_on_init(&mut self) {
-        let d = &mut self.game.game_data;
+        let d = &mut *self.game.game_data;
         // VS: its table entry, and the name tags' handicaps (`gmMainLib_8015CDEC`: the four
         // ports' without a name tag).
         init_vs_mode(&mut d.modes.table[VS_MELEE]);
@@ -101,7 +101,7 @@ impl Running<'_> {
         // The trophy gallery (`Toy_Mode_OnInit`): its screens' state cleared, the gallery
         // flagged seen in the save's categories (the current mode is the title's here).
         self.toy_mode_init();
-        let d = &mut self.game.game_data;
+        let d = &mut *self.game.game_data;
         // Target Test: no character, no name tag.
         let t = &mut d.vs.event.target_test;
         t.ckind = CharacterKind::from_raw(0x21).into();
@@ -121,12 +121,12 @@ impl Running<'_> {
             }
             self.game.modes.training_players[i] = tr[i].clone();
         }
-        let d = &mut self.game.game_data;
+        let d = &mut *self.game.game_data;
         for m in [VS_TINY, VS_GIANT, VS_STAMINA] {
             init_vs_mode(&mut d.modes.table[m]);
         }
         init_vs_mode(&mut self.game.modes.homerun);
-        let d = &mut self.game.game_data;
+        let d = &mut *self.game.game_data;
         // The six multi-man modes share one entry, set up six times alike.
         init_vs_mode(&mut d.modes.table[VS_MULTIMAN]);
         init_vs_mode(&mut d.modes.table[VS_FIXED_CAMERA]);

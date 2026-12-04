@@ -136,15 +136,13 @@ pub struct Globals {
     /// Each fighter's address in the original (`Fighter*`, its user data), by slot: a few
     /// places read it as a number (Nana's computer DI takes its low byte), so it is state,
     /// recorded when `Fighter_Create` allocates the fighter (`docs/engine.md`).
-    #[clone_from(if_changed)]
-    pub addresses: std::collections::BTreeMap<u32, u32>,
+    pub addresses: crate::state_eq::Shared<std::collections::BTreeMap<u32, u32>>,
     /// Each fighter's runs of its block (offsets) that held the GPU's pixels when it was made
     /// (a render target's, the magnifier's bubbles'), which creation gave the heap image's fill
     /// ([`crate::game::leftovers::render_target_runs`]): the comparer leaves a byte there out
     /// while it still holds the fill, and the oracle's mutation run with another fill shows
     /// any read before a write (docs/engine.md, "Uninitialized values").
-    #[clone_from(if_changed)]
-    pub render_leftovers: std::collections::BTreeMap<u32, Vec<(u32, u32)>>,
+    pub render_leftovers: crate::state_eq::Shared<std::collections::BTreeMap<u32, Vec<(u32, u32)>>>,
     /// Each fighter's last hit's record's unnamed part (`dmg.x18d8`'s low three bits of byte
     /// 0x11 and its padding, bytes 0x12 and 0x13, which `ft_800898B4_t` doesn't name), by
     /// slot, once a hit copied the record whole from its attacker's (`fn_80037F00`): the

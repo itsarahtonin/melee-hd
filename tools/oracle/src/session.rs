@@ -1230,7 +1230,7 @@ impl Run<'_> {
                 // The archives the session loaded, which the scans find where the original
                 // loads them.
                 let named = s.game.ft.data.files.archives.clone();
-                let files = Files::new(Some(&index), Vec::new(), named);
+                let files = Files::new(Some(&index), Vec::new(), named.to_vec());
                 (s, files, 0, Maps::default())
             }
             Some(n) => {
@@ -1452,7 +1452,7 @@ impl Run<'_> {
                     files = Files::new(
                         Some(&index),
                         Vec::new(),
-                        s.game.ft.data.files.archives.clone(),
+                        s.game.ft.data.files.archives.to_vec(),
                     );
                 }
                 in_live = live;

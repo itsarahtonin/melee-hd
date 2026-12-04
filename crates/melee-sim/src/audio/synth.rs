@@ -126,7 +126,7 @@ pub struct Stream {
 pub struct Synth {
     pub nodes: [Node; NODES],
     /// `hsd_SynthSFXDataHash`: the loaded effects by id modulo 32, in list order.
-    pub sfx: Vec<Vec<Sfx>>,
+    pub sfx: crate::state_eq::Shared<Vec<Vec<Sfx>>>,
     /// `voicelist` and its count (`HSD_Synth_804D7720`): voices left over from dropped pairs,
     /// freed at the next frame. Entries past the count keep what they held.
     pub dropped: [Option<VoiceId>; 64],
@@ -162,7 +162,7 @@ impl Default for Synth {
     fn default() -> Self {
         Synth {
             nodes: [Node::default(); NODES],
-            sfx: vec![Vec::new(); 32],
+            sfx: crate::state_eq::Shared::new(vec![Vec::new(); 32]),
             dropped: [None; 64],
             dropped_count: 0,
             groups: vec![0; GROUPS],

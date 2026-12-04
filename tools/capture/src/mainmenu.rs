@@ -256,7 +256,7 @@ impl Comparer<'_> {
     /// The challenger approach's screen's statics (`gm_80480D98`) and its enter data
     /// (`gmVsMelee_ApproachData`, two bytes of eight: the rest nothing writes).
     fn approach(&mut self) {
-        let a = self.game.approach;
+        let a = *self.game.approach;
         let at = sym("gm_80480D98");
         self.check(
             "gm_80480D98",

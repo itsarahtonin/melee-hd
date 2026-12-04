@@ -276,8 +276,8 @@ impl Running<'_> {
         // The match takes its files from the cache the menus' preloads filled (the selects'
         // for VS mode's, the title's for the attract match's), as the console's.
         f.from_cache = true;
-        f.preloaded = files;
-        f.preloaded_buffers = buffers;
+        *f.preloaded = files;
+        *f.preloaded_buffers = buffers;
         let archive = |r: &Self, name: &str| r.game.ft.data.files.archive(name);
         // Named for the saved language (`lbFileGetFullName` of a name with no extension).
         let us = self.files_us();

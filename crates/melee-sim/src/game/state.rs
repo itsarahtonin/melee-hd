@@ -374,7 +374,7 @@ pub struct Game {
     /// The HUD and the debug text (`melee/if`).
     pub hud: super::hud::Hud,
     /// The debug mode's statics (`gmdebugmode.c`).
-    pub debug_mode: super::hud::debug_menu::DebugMode,
+    pub debug_mode: crate::state_eq::Shared<super::hud::debug_menu::DebugMode>,
     /// The match's develop tools' statics (`melee/db`).
     pub db: super::db::Db,
     /// The scene loop's performance monitor (`gm_804D6728`, `hsd_392A.c`, `hsd_3924.c`).
@@ -414,10 +414,9 @@ pub struct Game {
     /// The audio library's sound objects (`lbl_80433710`).
     pub sound_objs: crate::lb::sound_obj::SoundObjs,
     /// The game's data (`gmMainLib_8045A6C0`): the modes' settings, the rules and the
-    /// card's data, as the boot resets them and the memory card loads them. Boxed: inline, its
-    /// 0x10A30 bytes made a `Game` half again as large, and every `Game` moved or copied on the
-    /// stack with it.
-    pub game_data: Box<super::structs::GameData>,
+    /// card's data, as the boot resets them and the memory card loads them. Copy-on-write shared:
+    /// inline, its 0x10A30 bytes made a `Game` half again as large, and VS matches only read it.
+    pub game_data: crate::state_eq::Shared<super::structs::GameData>,
     /// The power-on state (`gmMainLib_8046B0F0`) and the clock at power-on.
     pub main_lib: super::gm::main_lib::MainLib,
     /// The game modes' machine (`state_machine`) and where its loops stand.
@@ -425,43 +424,43 @@ pub struct Game {
     /// The boot mode's statics (`gmboot.c`) and the opening mode's state to start at.
     pub boot_mode: super::gm::boot_mode::BootMode,
     /// The memory card scene's statics (`gmscmemcard.c`, `gm_1ADD.c`).
-    pub memcard: super::gm::memcard::MemCard,
+    pub memcard: crate::state_eq::Shared<super::gm::memcard::MemCard>,
     /// The opening movie's scene's statics (`gmopening.c`).
     pub opening: super::gm::opening::Opening,
     /// The title's statics (`gmtitle.c`, `gmtitlemode.c`).
     pub title: super::gm::title::Title,
     /// The attract match's start data and camera (`gmopeningmode.c`, `gm_181A.c`).
-    pub attract: super::gm::attract::Attract,
+    pub attract: crate::state_eq::Shared<super::gm::attract::Attract>,
     /// How to Play's and the Special Movie's sprites (`gmhowto.c`, `gmomake15.c`).
-    pub movies: super::gm::howto::Movies,
+    pub movies: crate::state_eq::Shared<super::gm::howto::Movies>,
     /// The main menu's mode's enter and exit data (`gmmenumode.c`).
     pub menu_mode: super::gm::menu::MenuMode,
     /// The main menu's statics (`mnmain.c`) and its lists' user data.
-    pub menu: super::mn::main::MainMenu,
+    pub menu: crate::state_eq::Shared<super::mn::main::MainMenu>,
     /// The Data menu's movies' statics and user data (`mngallery.c`).
-    pub gallery: super::mn::gallery::Gallery,
+    pub gallery: crate::state_eq::Shared<super::mn::gallery::Gallery>,
     /// The sound test's statics and user data (`mnsoundtest.c`).
-    pub sound_test: super::mn::sound_test::SoundTest,
+    pub sound_test: crate::state_eq::Shared<super::mn::sound_test::SoundTest>,
     /// The VS menu's rules' and names' statics and user data (`mnmainrule.c` to
     /// `mnnamenew.c`).
-    pub vs_menus: super::mn::rules::RulesMenus,
+    pub vs_menus: crate::state_eq::Shared<super::mn::rules::RulesMenus>,
     /// The character select's statics (`mncharsel.c`), the stage select's (`mnstagesel.c`)
     /// and VS mode's scene data (`gmvsmelee.c`).
-    pub charsel: super::mn::charsel::CharSel,
-    pub stagesel: super::mn::stagesel::StageSel,
+    pub charsel: crate::state_eq::Shared<super::mn::charsel::CharSel>,
+    pub stagesel: crate::state_eq::Shared<super::mn::stagesel::StageSel>,
     pub vs_melee: super::gm::vs_melee::VsMelee,
     /// The results screen's statics (`gmresult.c`, `gm_1798.c`).
-    pub results: super::gm::results_scene::Results,
+    pub results: crate::state_eq::Shared<super::gm::results_scene::Results>,
     /// The Options menus' statics and user data (`mnvibration.c`, `mnsound.c`,
     /// `mndeflicker.c`, `mnlanguage.c`, `mndatadel.c`).
-    pub options: super::mn::options::Options,
+    pub options: crate::state_eq::Shared<super::mn::options::Options>,
     /// The Data menu's screens' statics and user data (`mninfo.c` and the others
     /// [`super::mn::data`] lists).
-    pub data_menus: super::mn::data::DataMenus,
+    pub data_menus: crate::state_eq::Shared<super::mn::data::DataMenus>,
     /// The Event list's statics and user data (`mnevent.c`).
-    pub event_list: super::mn::event::EventList,
+    pub event_list: crate::state_eq::Shared<super::mn::event::EventList>,
     /// Event Match's mode statics (`gmevent.c`).
-    pub event: super::gm::event::EventMode,
+    pub event: crate::state_eq::Shared<super::gm::event::EventMode>,
     /// The special messages' interface's statics and its queue of notices (`ifprize.c`,
     /// `if_Scene_Prize_EnterData`, `gm_8049E558`).
     pub prize: super::hud::prize::Prize,
@@ -470,12 +469,12 @@ pub struct Game {
     pub prog_scan: super::gm::progressive::ProgScan,
     /// The challenger approach's screen's statics and its data (`gmapproach.c`'s
     /// `gm_80480D98`, `gmVsMelee_ApproachData`).
-    pub approach: super::gm::approach::Approach,
+    pub approach: crate::state_eq::Shared<super::gm::approach::Approach>,
     /// The cutscenes' statics and enter data (`melee/vi`).
-    pub vi: super::vi::Cutscenes,
-    pub endings: super::gm::endings::Endings,
+    pub vi: crate::state_eq::Shared<super::vi::Cutscenes>,
+    pub endings: crate::state_eq::Shared<super::gm::endings::Endings>,
     /// The single-player intros' statics (`gm_1832.c`, `gm_1879.c`).
-    pub intros: super::gm::intro::Intros,
+    pub intros: crate::state_eq::Shared<super::gm::intro::Intros>,
     /// All-Star's intro's statics (`gm_186E.c`).
     pub intro_allstar: super::gm::intro_allstar::IntroAllstar,
     /// The game's side of the memory card (`lbcardgame.c`).
@@ -486,28 +485,28 @@ pub struct Game {
     pub snap: crate::lb::snap::Snap,
     /// Camera Mode's statics: the card check, the match's menu and the frame's copy
     /// (`gm_1A33.c`, `gmcamera.c`, `cmsnap.c`).
-    pub camera_mode: super::gm::camera_mode::CameraMode,
+    pub camera_mode: crate::state_eq::Shared<super::gm::camera_mode::CameraMode>,
     /// The snapshot being written (`lbsnap.c`'s writing side).
-    pub snap_write: crate::lb::snap_write::SnapWrite,
+    pub snap_write: crate::state_eq::Shared<crate::lb::snap_write::SnapWrite>,
     /// The snapshots the album reads back (`lbsnap.c`'s reading side, the JPEG decoder's
     /// statics).
-    pub snap_read: crate::lb::snap_read::SnapRead,
+    pub snap_read: crate::state_eq::Shared<crate::lb::snap_read::SnapRead>,
     /// The modes' settings that live outside the game's data: the training mode's saved
     /// players (`gm_80473814`), the Home-Run Contest's (`gmHomeRun_VsModeData`) and the
     /// trophy gallery's (`Toy_804A284C`, in [`Game::toys`]).
     pub modes: super::gm::mode_init::ModeStatics,
     /// The single-player modes' statics: their selects' data and the 1P runs' state
     /// (`gm::one_player`).
-    pub one_player: super::gm::one_player::OnePlayer,
+    pub one_player: crate::state_eq::Shared<super::gm::one_player::OnePlayer>,
     /// The Home-Run Contest's statics (`gm_180A.c`).
-    pub home_run: super::gm::home_run::HomeRun,
-    pub multi_man: super::gm::multi_man::MultiMan,
+    pub home_run: crate::state_eq::Shared<super::gm::home_run::HomeRun>,
+    pub multi_man: crate::state_eq::Shared<super::gm::multi_man::MultiMan>,
     /// Training's match and menu (`gm_1884.c`, `gmtrainingmode.c`'s match states).
-    pub training: super::gm::training::Training,
+    pub training: crate::state_eq::Shared<super::gm::training::Training>,
     /// The trophies' statics (`toy.c`, `tylist.c`).
-    pub toys: super::ty::Toys,
+    pub toys: crate::state_eq::Shared<super::ty::Toys>,
     /// Tournament mode's statics (`gmtoumode.c`, `gmtoulib.c`, `gmtou_0.c` to `gmtou_2.c`).
-    pub tou: super::gm::tournament::Tournament,
+    pub tou: crate::state_eq::Shared<super::gm::tournament::Tournament>,
     /// Presentation output, not state: the Slippi replay the match makes, when the frontend
     /// turns it on (`record`). Simulated code never reads it; a clone starts without it and a
     /// restore leaves it alone.

@@ -26,7 +26,7 @@ impl Comparer<'_> {
 
     /// Camera Mode's statics.
     pub(crate) fn camera_mode(&mut self) {
-        let c = self.game.camera_mode;
+        let c = *self.game.camera_mode;
         let exit = sym("gm_804D68C8");
         self.check(
             "gm_804D68C8",

@@ -17,7 +17,7 @@ impl Comparer<'_> {
 
     /// The endings' statics.
     pub(crate) fn endings(&mut self) {
-        let e = self.game.endings;
+        let e = *self.game.endings;
         self.endings_bytes(
             "gm_8049C178",
             "the ending's character, costume, mode, slot, port, tag",

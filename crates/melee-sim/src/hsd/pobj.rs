@@ -201,8 +201,9 @@ pub struct Envelope {
 /// it stands for.
 #[derive(melee_derive::CloneFrom, Default, PartialEq)]
 pub struct EnvelopeList {
-    /// Every envelope's joints, in order.
-    joints: Vec<Envelope>,
+    /// Every envelope's joints, in order. Copy-on-write shared so steady shapes incur zero
+    /// allocations on `clone()` and O(1) pointer-eq checks on `clone_from()`.
+    joints: crate::state_eq::Shared<Vec<Envelope>>,
     /// Where each envelope's joints end in `joints`.
     ends: InlineVec<u16, ENVELOPES_INLINE>,
 }
@@ -257,6 +258,12 @@ impl EnvelopeList {
         &mut self.joints
     }
 
+    /// Whether this envelope list owns its joint buffer exclusively (safe to clear and recycle
+    /// into `spare_lists` without detaching a snapshot's shared buffer).
+    fn is_unique(&self) -> bool {
+        self.joints.is_unique()
+    }
+
     /// Empties the list, keeping its storage.
     pub fn clear(&mut self) {
         self.joints.clear();
@@ -265,7 +272,8 @@ impl EnvelopeList {
 
     /// Room for `n` joints in all without growing.
     pub fn reserve(&mut self, n: usize) {
-        self.joints.reserve(n.saturating_sub(self.joints.len()));
+        let need = n.saturating_sub(self.joints.len());
+        self.joints.reserve(need);
     }
 
     /// The storage's room for joints.
@@ -508,8 +516,8 @@ impl Clone for PObjs {
     }
 
     fn clone_from(&mut self, source: &Self) {
-        // Recycle `EnvelopeList` buffers whenever a PObj slot changes `Binding` variant across a
-        // rollback so restoring never drops and reallocates envelope vectors.
+        // Harvest uniquely-owned `EnvelopeList` buffers from slots leaving `Binding::Envelopes`
+        // so later `load_envelopes` calls can reuse their storage without allocating.
         let theirs = source.pool.stored();
         let ours = self.pool.stored_mut();
         for (i, p) in ours.iter_mut().enumerate() {
@@ -519,6 +527,7 @@ impl Clone for PObjs {
                     .is_some_and(|t| matches!(t.u, Binding::Envelopes(_)))
                 && let Binding::Envelopes(mut list) =
                     std::mem::replace(&mut p.u, Binding::Skin(None))
+                && list.is_unique()
                 && self.spare_lists.len() < SPARES
             {
                 list.clear();
@@ -526,15 +535,6 @@ impl Clone for PObjs {
                     self.spare_lists.reserve_exact(SPARES);
                 }
                 self.spare_lists.push(list);
-            }
-        }
-        let pairs = self.pool.stored().len().min(theirs.len());
-        for (i, t) in theirs.iter().enumerate().take(pairs) {
-            if let Binding::Envelopes(t_list) = &t.u
-                && !matches!(self.pool.stored()[i].u, Binding::Envelopes(_))
-            {
-                let recycled = self.take_list(t_list.joints().len());
-                self.pool.stored_mut()[i].u = Binding::Envelopes(recycled);
             }
         }
         self.pool.clone_from(&source.pool);
@@ -573,9 +573,9 @@ impl PObjs {
         list
     }
 
-    /// Keeps a freed shape's envelope list for reuse, up to [`SPARES`].
+    /// Keeps a freed shape's uniquely-owned envelope list for reuse, up to [`SPARES`].
     fn give_back(&mut self, mut list: EnvelopeList) {
-        if self.spare_lists.len() < SPARES {
+        if list.is_unique() && self.spare_lists.len() < SPARES {
             list.clear();
             if self.spare_lists.capacity() == 0 {
                 self.spare_lists.reserve_exact(SPARES);

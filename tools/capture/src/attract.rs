@@ -30,7 +30,7 @@ impl Comparer<'_> {
             game.attract.camera_step,
             self.u8(sym("lbl_804D65E8")),
         );
-        let m = game.movies;
+        let m = *game.movies;
         for (name, g) in [("gm_804D6850", m.howto), ("gm_804D6858", m.omake)] {
             let theirs = self.u32(sym(name));
             self.compare_handle(name, "GObjId", g.map(|g| g.0), theirs);

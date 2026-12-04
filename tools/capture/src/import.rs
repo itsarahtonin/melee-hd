@@ -659,7 +659,7 @@ impl<'a> Importer<'a> {
     fn fighter_data_globals(&mut self) {
         use melee_sim::game::ft::data::kind_tables;
         let ft = &mut self.game.ft;
-        ft.data.files.archives = self
+        *ft.data.files.archives = self
             .data
             .loaded
             .iter()

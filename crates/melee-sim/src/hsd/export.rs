@@ -877,7 +877,8 @@ pub fn tlut_names(objs: &Objects, data: &melee_data::archive::Archives) {
     with_image(|img| {
         let t = &objs.tobjs;
         let (mut name, mut big) = (0u32, 0x10u32);
-        let mut named: Vec<(u16, u32)> = Vec::new();
+        let mut named = [(0u16, 0u32); 8];
+        let mut named_len = 0usize;
         let mut cur = t.head;
         while let Some(x) = cur {
             cur = t[x].next;
@@ -905,9 +906,9 @@ pub fn tlut_names(objs: &Objects, data: &melee_data::archive::Archives) {
                 continue;
             };
             let n_entries = data.u16(desc.at(0xC));
-            let v = if let Some(&(_, v)) = named.iter().find(|n| n.0 == n_entries) {
+            let v = if let Some(&(_, v)) = named[..named_len].iter().find(|n| n.0 == n_entries) {
                 v
-            } else if named.len() < 8 {
+            } else if named_len < 8 {
                 let v = if n_entries >= 0x100 {
                     big += 1;
                     big - 1
@@ -915,7 +916,8 @@ pub fn tlut_names(objs: &Objects, data: &melee_data::archive::Archives) {
                     name += 1;
                     name - 1
                 };
-                named.push((n_entries, v));
+                named[named_len] = (n_entries, v);
+                named_len += 1;
                 v
             } else {
                 0

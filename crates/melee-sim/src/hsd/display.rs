@@ -950,11 +950,13 @@ pub fn pobj_disp(
             }
         }
         pobj::ENVELOPE => {
-            // Lent out while the joints are set up, which reads no shape.
-            let Binding::Envelopes(envs) = &mut objs.pobjs[p].u else {
+            // Lent out while the joints are set up, which reads no shape; swap in `Skin(None)`
+            // instead of `EnvelopeList::default()` so no empty `Shared` Arc is allocated per draw.
+            let Binding::Envelopes(envs) =
+                std::mem::replace(&mut objs.pobjs[p].u, Binding::Skin(None))
+            else {
                 panic!("an enveloped shape without envelopes");
             };
-            let envs = std::mem::take(envs);
             setup_envelopes(objs, data, j, &envs);
             objs.pobjs[p].u = Binding::Envelopes(envs);
         }

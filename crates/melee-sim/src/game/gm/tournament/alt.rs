@@ -397,8 +397,8 @@ impl Running<'_> {
         if confirmed == n {
             self.alt().confirm_frames += 1;
             if self.alt().confirm_frames >= 0x1E {
-                for e in &mut self.game.tou.tm.roster[..usize::from(self.game.tou.tm.entrant_count)]
-                {
+                let n = usize::from(self.game.tou.tm.entrant_count);
+                for e in &mut self.game.tou.tm.roster[..n] {
                     e.shown_seat = e.matchup_seat;
                 }
                 self.tou_go_to_match();
