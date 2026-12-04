@@ -449,6 +449,19 @@ impl Meshes {
                 let mesh = Mesh::decode(&state.cp, &list, mem)
                     .map(|m| m.split(part).into_iter().map(Arc::new).collect::<Parts>());
                 melee_gpu::made::add(melee_gpu::made::What::Mesh, made);
+                // Check array bounds/overlays BEFORE caching under the archive-only key so a
+                // transient EFB-copy overlay never poisons the cache with overlay-derived vertices.
+                let clear = match &mesh {
+                    Some(m) => match remaining {
+                        Some(rem) => Self::clear_located(space, &state.cp, rem, &m[0]),
+                        None => Self::clear_named(space, data, &state.cp, &arrays, &m[0]),
+                    },
+                    None => true,
+                };
+                if !clear {
+                    self.stats.streamed += 1;
+                    return None;
+                }
                 let bytes = mesh
                     .as_ref()
                     .map_or(0, |p| p.iter().map(|m| m.bytes()).sum())
@@ -467,10 +480,11 @@ impl Meshes {
         };
         match mesh {
             Some(m)
-                if match remaining {
-                    Some(rem) => Self::clear_located(space, &state.cp, rem, &m[0]),
-                    None => Self::clear_named(space, data, &state.cp, &arrays, &m[0]),
-                } =>
+                if decoded
+                    || match remaining {
+                        Some(rem) => Self::clear_located(space, &state.cp, rem, &m[0]),
+                        None => Self::clear_named(space, data, &state.cp, &arrays, &m[0]),
+                    } =>
             {
                 if decoded {
                     self.stats.decoded += 1;
@@ -818,14 +832,15 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &other[0]), "a new mesh");
     }
 
-    /// A copy from the EFB written over a mesh's array: the list draws as the stream has it.
+    /// A copy from the EFB written over a mesh's array: the list draws as the stream has it, and
+    /// a first-time decode while overlaid must not poison the archive cache once the overlay clears.
     #[test]
     fn a_copy_over_an_array_draws_from_the_stream() {
         let mut data = Archives::default();
         let a = data.add(shape(1.0));
         let space = Space::default();
         let mut meshes = Meshes::default();
-        mesh(&mut meshes, &space, &data, a);
+        let clean = mesh(&mut meshes, &space, &data, a);
         let s = state(&space, &data, a);
         space.write(space.addr(&data, at(a, 0x24)), &[0; 4]);
         let list = space.addr(&data, at(a, 0));
@@ -834,6 +849,26 @@ mod tests {
             data: &data,
         };
         assert!(meshes.get(&space, &data, &s, list, 32, &mem).is_none());
+
+        // Cold cache decode while overlaid: must stream AND leave no poisoned entry behind.
+        let mut cold = Meshes::default();
+        assert!(cold.get(&space, &data, &s, list, 32, &mem).is_none());
+        assert!(
+            cold.entries.is_empty(),
+            "overlaid decode must not insert into the archive mesh cache"
+        );
+        // Once the overlay is cleared, decoding returns the uncorrupted archive vertices.
+        let clear_space = Space::default();
+        let clear_s = state(&clear_space, &data, a);
+        let clear_list = clear_space.addr(&data, at(a, 0));
+        let clear_mem = Host {
+            space: &clear_space,
+            data: &data,
+        };
+        let after = cold
+            .get(&clear_space, &data, &clear_s, clear_list, 32, &clear_mem)
+            .expect("mesh after overlay cleared");
+        assert_eq!(after[0].positions, clean.positions);
     }
 
     /// `clear_located` matches `clear` across in-bounds, out-of-bounds, and overlaid arrays.

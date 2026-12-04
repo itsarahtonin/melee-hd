@@ -35,9 +35,13 @@ impl Ctx<'_> {
         let b_view = d.view.map(|v| self.hsd.unshaken(&v));
         let occ = self.blend.map(|_| self.hsd.motion.next_sis_text(d.text));
         let blended = match (self.blend, occ) {
-            (Some(b), Some(n)) if self.hsd.motion.camera_blends => {
-                b.sis_text(d, b_view, n, self.hsd.no_screen_shake)
-            }
+            (Some(b), Some(n)) if self.hsd.motion.camera_blends => b.sis_text(
+                d,
+                b_view,
+                n,
+                self.hsd.no_screen_shake,
+                Some(&self.hsd.pass_cameras),
+            ),
             _ => None,
         };
         let view = blended

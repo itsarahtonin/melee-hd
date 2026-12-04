@@ -1302,7 +1302,15 @@ impl<'a> Ctx<'a> {
                     .camera_b
                     .map_or(Mtx34::IDENTITY, |c| c.view_mtx);
                 let unshake = self.hsd.no_screen_shake;
-                b.shape_view(key, n, vmtx, &self.hsd.view_mtx(), &current_b, unshake)
+                b.shape_view(
+                    key,
+                    n,
+                    vmtx,
+                    &self.hsd.view_mtx(),
+                    &current_b,
+                    unshake,
+                    Some(&self.hsd.pass_cameras),
+                )
             }
             _ => vmtx.unwrap_or_else(|| self.hsd.view_mtx()),
         };

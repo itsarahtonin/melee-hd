@@ -49,6 +49,24 @@ pub struct Unshake {
     pub view: Mtx34,
 }
 
+/// Computes the unshaken game camera `(eye, interest, floor_raised)` from its shaken CObj eye
+/// and interest (`Camera_8002AF68` adds the quake translation in x/y and then clamps the eye
+/// above the stage floor).
+fn still_pose(game: &Game, eye_s: Vec3, int_s: Vec3) -> (Vec3, Vec3, Vec3, bool) {
+    let (pos, int) = (game.camera.position(), game.camera.interest());
+    let d = Vec3::new(int_s.x - int.x, int_s.y - int.y, 0.0);
+    let unshaken_y = pos.y + d.y;
+    let raised = eye_s.y - unshaken_y > 1e-3 * unshaken_y.abs().max(1.0);
+    let eye_u = if raised {
+        // The floor held the shaken eye up (`eye_floor`): the still eye is the transform's,
+        // held up as far.
+        Vec3::new(pos.x, pos.y.max(eye_s.y), pos.z)
+    } else {
+        Vec3::new(eye_s.x - d.x, eye_s.y - d.y, eye_s.z)
+    };
+    (eye_u, int, d, raised)
+}
+
 impl Unshake {
     /// What camera `c`'s view `v` (as the display pass recorded it) loses without the quake:
     /// none for a camera other than the game camera, in a mode `Camera_8002A4AC` doesn't aim
@@ -72,13 +90,10 @@ impl Unshake {
             game.objs.wobjs.get(w.0).map(|w| w.pos)
         };
         let (eye_s, int_s) = (wobj(o.eyepos)?, wobj(o.interest)?);
-        let (pos, int) = (game.camera.position(), game.camera.interest());
-        let d = Vec3::new(int_s.x - int.x, int_s.y - int.y, 0.0);
+        let (eye_u, int, d, raised) = still_pose(game, eye_s, int_s);
         if d.x == 0.0 && d.y == 0.0 {
             return None;
         }
-        let unshaken_y = pos.y + d.y;
-        let raised = eye_s.y - unshaken_y > 1e-3 * unshaken_y.abs().max(1.0);
         if !raised {
             let world = Mtx34::translation(d.x, d.y, 0.0);
             let r = v.rotate(d);
@@ -87,9 +102,6 @@ impl Unshake {
                 view: Mtx34::translation(r.x, r.y, r.z),
             });
         }
-        // The floor held the shaken eye up (`eye_floor`): the still eye is the transform's,
-        // held up as far.
-        let eye_u = Vec3::new(pos.x, pos.y.max(eye_s.y), pos.z);
         let up = Vec3::new(v.m[1][0], v.m[1][1], v.m[1][2]);
         let still = Mtx34::look_at(eye_u, up, int);
         let inv = v.inverse()?;
@@ -240,16 +252,8 @@ impl RollbackCamera {
         };
         let (eye_s, int_s) = (wobj(o.eyepos)?, wobj(o.interest)?);
         let (target_eye, target_interest) = if unshake.is_some() {
-            let (pos, int) = (game.camera.position(), game.camera.interest());
-            let d = Vec3::new(int_s.x - int.x, int_s.y - int.y, 0.0);
-            let unshaken_y = pos.y + d.y;
-            let raised = eye_s.y - unshaken_y > 1e-3 * unshaken_y.abs().max(1.0);
-            let eye = if raised {
-                Vec3::new(pos.x, pos.y.max(eye_s.y), pos.z)
-            } else {
-                Vec3::new(eye_s.x - d.x, eye_s.y - d.y, eye_s.z)
-            };
-            (eye, int)
+            let (eye_u, int, _, _) = still_pose(game, eye_s, int_s);
+            (eye_u, int)
         } else {
             (eye_s, int_s)
         };
@@ -337,6 +341,29 @@ impl RollbackCamera {
         });
         None
     }
+
+    /// Records the camera pose actually presented on screen after high-refresh blending, so a
+    /// subsequent rollback arriving mid-tick eases seamlessly from the visible pose rather than
+    /// snapping to tick B's unblended pose.
+    pub fn record_rendered(&mut self, c: CObjId, view: &CameraView) {
+        let Some(prev) = &mut self.last_drawn else {
+            return;
+        };
+        if prev.cobj != c || view.projection_type != cobj::PERSPECTIVE {
+            return;
+        }
+        let m = &view.view_mtx.m;
+        let eye = Vec3::new(
+            -(m[0][0] * m[0][3] + m[1][0] * m[1][3] + m[2][0] * m[2][3]),
+            -(m[0][1] * m[0][3] + m[1][1] * m[1][3] + m[2][1] * m[2][3]),
+            -(m[0][2] * m[0][3] + m[1][2] * m[1][3] + m[2][2] * m[2][3]),
+        );
+        let forward = Vec3::new(-m[2][0], -m[2][1], -m[2][2]);
+        let dist = vec3_len(vec3_sub(prev.eye, prev.interest)).max(1.0);
+        prev.eye = eye;
+        prev.interest = vec3_add(eye, vec3_scale(forward, dist));
+        prev.fov = view.projection[0];
+    }
 }
 
 /// The game camera as a display pass left its CObj, which the next tick's logic reads.
@@ -408,6 +435,11 @@ impl PassCameras {
     pub fn before(&self, game: &Game) -> Option<&PassCamera> {
         let pass = game.scene.frames_drawn.checked_sub(1)?;
         let c = crate::blend::game_camera(game)?;
+        self.for_pass(pass, c)
+    }
+
+    /// The kept game camera record for display pass `pass` and camera `c`, if present.
+    pub fn for_pass(&self, pass: u32, c: CObjId) -> Option<&PassCamera> {
         self.kept
             .iter()
             .flatten()

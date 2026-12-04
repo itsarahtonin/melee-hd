@@ -631,12 +631,12 @@ impl Gpu {
         blend: Option<crate::blend::Blend<'_>>,
         observer: Option<&(dyn StreamObserver + Sync)>,
     ) -> Vec<Frame> {
-        struct To<'a, 'g> {
+        struct StreamTo<'a, 'g> {
             gpu: &'g mut Gpu,
             data: &'a Archives,
             observer: Option<&'a (dyn StreamObserver + Sync)>,
         }
-        impl crate::frame::Stream for To<'_, '_> {
+        impl crate::frame::Stream for StreamTo<'_, '_> {
             fn start(&mut self, space: &Space) {
                 self.gpu.begin(space);
             }
@@ -658,6 +658,9 @@ impl Gpu {
                 self.gpu.feed_records(space, self.data, r, o);
                 self.gpu.fed += t.elapsed();
             }
+            fn wants_marks(&self) -> bool {
+                self.observer.is_some()
+            }
         }
         self.fed = std::time::Duration::ZERO;
         self.counts = Counts::default();
@@ -665,57 +668,16 @@ impl Gpu {
         // On the renderer's threads its pieces run on a thread of their own
         // (`MELEE_RENDER_PIPE=0` runs them on the game thread).
         let threaded = matches!(*self.renderer.borrow(), Backend::Threaded(_));
+        let mut to = StreamTo {
+            gpu: self,
+            data,
+            observer,
+        };
         if threaded && piped() {
-            struct Run<'a, 'g> {
-                gpu: &'g mut Gpu,
-                data: &'a Archives,
-                observer: Option<&'a (dyn StreamObserver + Sync)>,
-            }
-            impl crate::frame::Stream for Run<'_, '_> {
-                fn start(&mut self, space: &Space) {
-                    self.gpu.begin(space);
-                }
-                fn piece(&mut self, space: &Space, bytes: &[u8], marks: &[(u32, u32)]) {
-                    if let Some(o) = self.observer {
-                        o.marks(marks);
-                    }
-                    let o = self.observer.map(|o| o as &dyn Observer);
-                    let t = std::time::Instant::now();
-                    self.gpu.feed(space, self.data, bytes, o);
-                    self.gpu.fed += t.elapsed();
-                }
-                fn records(&mut self, space: &Space, r: &mut Records, marks: &[(u32, u32)]) {
-                    if let Some(o) = self.observer {
-                        o.marks(marks);
-                    }
-                    let o = self.observer.map(|o| o as &dyn Observer);
-                    let t = std::time::Instant::now();
-                    self.gpu.feed_records(space, self.data, r, o);
-                    self.gpu.fed += t.elapsed();
-                }
-                fn wants_marks(&self) -> bool {
-                    self.observer.is_some()
-                }
-            }
-            let mut run = Run {
-                gpu: self,
-                data,
-                observer,
-            };
-            frames.frame_piped(game, data, draws, blend, &mut run);
+            frames.frame_piped(game, data, draws, blend, &mut to);
             return self.end(&frames.space);
         }
-        frames.frame_streamed(
-            game,
-            data,
-            draws,
-            blend,
-            &mut To {
-                gpu: self,
-                data,
-                observer,
-            },
-        );
+        frames.frame_streamed(game, data, draws, blend, &mut to);
         self.end(&frames.space)
     }
 

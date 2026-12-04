@@ -37,7 +37,7 @@
 //! Every blend returns A exactly at t = 0 and B exactly at t = 1, so a frame at t = 1 is the
 //! frame Off draws, command for command.
 
-use crate::cosmetic::Unshake;
+use crate::cosmetic::{PassCameras, Unshake};
 use crate::gx::enums::{GX_MIRROR, GX_REPEAT};
 use melee_data::archive::DataRef;
 use melee_sim::game::state::{Game, Obj};
@@ -218,11 +218,14 @@ pub struct Capture {
     sis_rects: Vec<[f32; 4]>,
     /// Whether it holds a tick.
     filled: bool,
+    /// The display pass (`SceneLoop::frames_drawn`) this capture was filled from.
+    pass: u32,
 }
 
 impl Capture {
     /// Keeps what blending needs of a tick's display pass: `draws` as `game` was left by it.
     pub fn fill(&mut self, game: &Game, draws: &[Draw]) {
+        self.pass = game.scene.frames_drawn;
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
             // Wrapped: forget every entry rather than mistake an old one for new.
@@ -521,8 +524,9 @@ impl<'a> Blend<'a> {
 
     /// The view the `n`th drawing of a shape draws in at t, given the view the pass named for
     /// it in B (inside an instance joint), the current camera's as blended and as B has it
-    /// (as drawn: B's without its shake when `unshake`, as A's then is). Where both ticks drew
+    /// (as drawn: B's with any presentation shift applied, as A's then is). Where both ticks drew
     /// it in the current camera, the blended camera's.
+    #[allow(clippy::too_many_arguments)]
     pub fn shape_view(
         &self,
         key: ShapeKey,
@@ -531,10 +535,11 @@ impl<'a> Blend<'a> {
         current: &Mtx34,
         current_b: &Mtx34,
         unshake: bool,
+        passes: Option<&PassCameras>,
     ) -> Mtx34 {
         match (self.from.shapes.get(&(key, n)), named) {
             (Some(a), _) if a.named || named.is_some() => {
-                let from = self.unshaken(a.view, a.camera, unshake);
+                let from = self.unshaken(a.view, a.camera, unshake, passes);
                 moving_mtx(&from, &named.unwrap_or(*current_b), self.t)
             }
             (_, Some(b)) => b,
@@ -542,22 +547,55 @@ impl<'a> Blend<'a> {
         }
     }
 
+    /// Presentation view shift and optional smoothed FOV applied to A's camera `c` when its
+    /// display pass drew: prefers the exact recorded `PassCamera` (which includes rollback
+    /// smoothing and/or no-screen-shake) and falls back to A's captured `Unshake` when
+    /// `no_screen_shake` is enabled.
+    fn a_camera_adjust(
+        &self,
+        c: CObjId,
+        shake: Option<Unshake>,
+        no_screen_shake: bool,
+        passes: Option<&PassCameras>,
+    ) -> (Option<Unshake>, Option<f32>) {
+        if let Some(kept) = passes.and_then(|p| p.for_pass(self.from.pass, c)) {
+            return (kept.unshake, kept.drawn_fov);
+        }
+        (no_screen_shake.then_some(shake).flatten(), None)
+    }
+
     /// A view A derived from its camera at `camera` (its place in the capture's cameras), or
-    /// the camera's own, without that camera's shake when `unshake`.
-    fn unshaken(&self, view: Mtx34, camera: u16, unshake: bool) -> Mtx34 {
-        let shake = unshake
-            .then(|| self.from.cameras.get(usize::from(camera)).and_then(|c| c.2))
-            .flatten();
-        match shake {
+    /// the camera's own, with that camera's presentation shift (no-screen-shake and/or rollback
+    /// smoothing) applied.
+    fn unshaken(
+        &self,
+        view: Mtx34,
+        camera: u16,
+        unshake: bool,
+        passes: Option<&PassCameras>,
+    ) -> Mtx34 {
+        let shift = self
+            .from
+            .cameras
+            .get(usize::from(camera))
+            .and_then(|&(c, _, shake)| self.a_camera_adjust(c, shake, unshake, passes).0);
+        match shift {
             Some(u) => u.derived(&view),
             None => view,
         }
     }
 
     /// The `n`th view camera `c` draws in this frame (from 0), at t, from `b` as B draws it
-    /// (without its shake when `unshake`, as A's then is): none on a cut or where A drew the
-    /// camera fewer times.
-    pub fn camera(&self, c: CObjId, n: u16, b: &CameraView, unshake: bool) -> Option<CameraView> {
+    /// (with its presentation shift and FOV applied, as A's then is): none on a cut or where A
+    /// drew the camera fewer times.
+    pub fn camera(
+        &self,
+        c: CObjId,
+        n: u16,
+        b: &CameraView,
+        unshake: bool,
+        passes: Option<&PassCameras>,
+    ) -> Option<CameraView> {
         let (_, a, shake) = self
             .from
             .cameras
@@ -565,14 +603,19 @@ impl<'a> Blend<'a> {
             .filter(|(x, ..)| *x == c)
             .nth(usize::from(n))?;
         let mut a = *a;
-        if unshake && let Some(u) = shake {
+        let (shift, drawn_fov) = self.a_camera_adjust(c, *shake, unshake, passes);
+        if let Some(u) = shift {
             a.view_mtx = u.camera(&a.view_mtx);
+        }
+        if let Some(fov) = drawn_fov {
+            a.projection[0] = fov;
         }
         blend_camera(&a, b, self.t)
     }
 
-    /// The `n`th view named for app-SRT `srt` this frame, at t (`view` as B draws it, without
-    /// its camera's shake when `unshake`, as A's then is).
+    /// The `n`th view named for app-SRT `srt` this frame, at t (`view` as B draws it, with its
+    /// camera's presentation shift applied, as A's then is).
+    #[allow(clippy::too_many_arguments)]
     pub fn app_srt(
         &self,
         srt: AppSrtId,
@@ -581,6 +624,7 @@ impl<'a> Blend<'a> {
         view: &Mtx34,
         scale: [f32; 2],
         unshake: bool,
+        passes: Option<&PassCameras>,
     ) -> (Mtx34, [f32; 2]) {
         let a = self
             .from
@@ -590,7 +634,7 @@ impl<'a> Blend<'a> {
             .nth(usize::from(n));
         match a {
             Some(&(_, id, av, asc, camera)) if id == idnum => (
-                moving_mtx(&self.unshaken(av, camera, unshake), view, self.t),
+                moving_mtx(&self.unshaken(av, camera, unshake, passes), view, self.t),
                 [
                     lerp(asc[0], scale[0], self.t),
                     lerp(asc[1], scale[1], self.t),
@@ -698,14 +742,15 @@ impl<'a> Blend<'a> {
     }
 
     /// A laid-out `SisText`'s blended 3D view, background, depth, and glyph source for its `n`th
-    /// drawing this frame (`b_view` as B draws it, without its camera's shake when `unshake`, as
-    /// A's then is): none when t >= 1 or A did not draw it.
+    /// drawing this frame (`b_view` as B draws it, with its camera's presentation shift applied,
+    /// as A's then is): none when t >= 1 or A did not draw it.
     pub fn sis_text(
         &self,
         d: &TextDraw,
         b_view: Option<Mtx34>,
         n: u16,
         unshake: bool,
+        passes: Option<&PassCameras>,
     ) -> Option<BlendedSisText<'a>> {
         if self.t >= 1.0 {
             return None;
@@ -713,7 +758,7 @@ impl<'a> Blend<'a> {
         let a = self.from.sis_texts.get(&(d.text, n))?;
         let view = match (a.view, b_view) {
             (Some(av), Some(bv)) => {
-                let from = self.unshaken(av, a.camera, unshake);
+                let from = self.unshaken(av, a.camera, unshake, passes);
                 Some(moving_mtx(&from, &bv, self.t))
             }
             _ => b_view,
@@ -1565,12 +1610,12 @@ mod tests {
                     view_mtx: still,
                     ..shaken
                 };
-                let v = at_a.camera(c, 0, &b, true).expect("no cut");
+                let v = at_a.camera(c, 0, &b, true, None).expect("no cut");
                 assert!(close(&v.view_mtx, &still, 1e-4), "{v:?}");
-                let kept = at_a.camera(c, 0, &b, false).expect("no cut");
+                let kept = at_a.camera(c, 0, &b, false, None).expect("no cut");
                 assert_eq!(kept.view_mtx, shaken.view_mtx);
                 let model = Mtx34::translation(1.0, 2.0, 3.0);
-                let derived = at_a.unshaken(shaken.view_mtx.concat(&model), 0, true);
+                let derived = at_a.unshaken(shaken.view_mtx.concat(&model), 0, true, None);
                 assert!(close(&derived, &still.concat(&model), 1e-4));
             })
             .expect("the test's thread")
@@ -1847,7 +1892,7 @@ mod tests {
                 from: &capture,
                 t: 1.0
             }
-            .sis_text(&b_td, b_td.view, 0, false)
+            .sis_text(&b_td, b_td.view, 0, false, None)
             .is_none()
         );
         // At t = 0.0: exact A.
@@ -1855,7 +1900,7 @@ mod tests {
             from: &capture,
             t: 0.0,
         }
-        .sis_text(&b_td, b_td.view, 0, false)
+        .sis_text(&b_td, b_td.view, 0, false, None)
         .expect("blended");
         assert_eq!(at0.view, a_td.view);
         assert_eq!(at0.background, Some([10.0, 20.0, 110.0, 50.0]));
@@ -1869,7 +1914,7 @@ mod tests {
             from: &capture,
             t: 0.5,
         }
-        .sis_text(&b_td, b_td.view, 0, false)
+        .sis_text(&b_td, b_td.view, 0, false, None)
         .expect("blended");
         assert!(close(
             &at5.view.unwrap(),
@@ -1890,7 +1935,7 @@ mod tests {
             from: &capture,
             t: 0.5,
         }
-        .sis_text(&changed, changed.view, 0, false)
+        .sis_text(&changed, changed.view, 0, false, None)
         .expect("blended");
         assert!(ch5.from_rects.is_none());
         assert_eq!(ch5.background, Some([10.0, 16.0, 110.0, 46.0]));
@@ -1902,7 +1947,7 @@ mod tests {
             from: &capture,
             t: 0.5,
         }
-        .sis_text(&jumped, jumped.view, 0, false)
+        .sis_text(&jumped, jumped.view, 0, false, None)
         .expect("blended");
         assert!(jp5.from_rects.is_none());
     }
@@ -1951,5 +1996,119 @@ mod tests {
             blend_camera(&cam_deg, &cam_b, 0.5).is_none(),
             "blend_camera fallback branch with NaN translation must cut (snap to B)"
         );
+    }
+
+    /// High-refresh camera blending during rollback smoothing must apply pass A's rollback view
+    /// shift and FOV from `PassCameras` even when `no_screen_shake` is off, so sub-frames advance
+    /// monotonically without a per-tick sawtooth snap-back, and `record_rendered` keeps chained
+    /// mid-tick rollbacks anchored to the visible blended pose.
+    #[test]
+    fn rollback_camera_blends_smoothly_across_ticks_and_mid_tick_rollbacks() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                use crate::cosmetic::RollbackCamera;
+                use melee_sim::game::camera;
+
+                let mut game: Box<Game> = Box::default();
+                melee_sim::game::camera::create(&mut game);
+                let c = game_camera(&game).expect("the game camera");
+                let set_cam = |game: &mut Game, eye: Vec3, int: Vec3, fov: f32, pass: u32| {
+                    game.scene.frames_drawn = pass;
+                    {
+                        let parts = game.camera.raw_parts_mut();
+                        parts.cam.mode = camera::STANDARD;
+                        parts.cam.transform.position = eye;
+                        parts.cam.transform.interest = int;
+                    }
+                    cobj::set_eye_position(&mut game.objs, c, eye);
+                    cobj::set_interest(&mut game.objs, c, int);
+                    let view = CameraView {
+                        viewport: [0.0, 640.0, 0.0, 480.0],
+                        scissor: [0, 640, 0, 480],
+                        projection_type: cobj::PERSPECTIVE,
+                        projection: [fov, 4.0 / 3.0, 0.0, 0.0],
+                        near: 1.0,
+                        far: 1000.0,
+                        view_mtx: Mtx34::look_at(eye, cobj::NO_UP_VECTOR, int),
+                    };
+                    game.objs.display.cameras.clear();
+                    game.objs.display.cameras.push(view);
+                    view
+                };
+
+                let int = Vec3::new(0.0, 10.0, 0.0);
+                let mut rc = RollbackCamera::default();
+                let mut passes = PassCameras::default();
+
+                // Pass 10: steady pre-rollback camera at X = 0, FOV = 38.
+                let v10 = set_cam(&mut game, Vec3::new(0.0, 20.0, 150.0), int, 38.0, 10);
+                assert!(rc.apply(&game, c, &v10, None).is_none());
+
+                // Rollback jumps raw camera to X = 20, FOV = 44 on pass 11.
+                rc.on_rollback();
+                let v11 = set_cam(&mut game, Vec3::new(20.0, 20.0, 150.0), int, 44.0, 11);
+                let (s11, fov11) = rc.apply(&game, c, &v11, None).expect("pass 11 easing");
+                passes.keep(&game, c, &v11, Some(s11), fov11);
+                let mut drawn11 = v11;
+                drawn11.view_mtx = s11.camera(&v11.view_mtx);
+                drawn11.projection[0] = fov11.expect("pass 11 fov");
+                let mut cap11 = Capture::default();
+                cap11.fill(&game, &[Draw::Camera(c, 0)]);
+
+                // Pass 12: raw camera stays at X = 20, FOV = 44; rollback continues easing.
+                let v12 = set_cam(&mut game, Vec3::new(20.0, 20.0, 150.0), int, 44.0, 12);
+                let (s12, fov12) = rc.apply(&game, c, &v12, None).expect("pass 12 easing");
+                passes.keep(&game, c, &v12, Some(s12), fov12);
+                let mut drawn12 = v12;
+                drawn12.view_mtx = s12.camera(&v12.view_mtx);
+                drawn12.projection[0] = fov12.expect("pass 12 fov");
+
+                // Blending pass 11 -> pass 12 at t = 0.25 with `no_screen_shake = false` must
+                // lie strictly between pass 11's eased pose (~3.0) and pass 12's (~5.55), never
+                // snapping back toward raw X = 20 or raw FOV = 44.
+                let blended = Blend {
+                    from: &cap11,
+                    t: 0.25,
+                }
+                .camera(c, 0, &drawn12, false, Some(&passes))
+                .expect("continuous blend");
+                let eye_x = |m: &Mtx34| {
+                    -(m.m[0][0] * m.m[0][3] + m.m[1][0] * m.m[1][3] + m.m[2][0] * m.m[2][3])
+                };
+                let x11 = eye_x(&drawn11.view_mtx);
+                let x12 = eye_x(&drawn12.view_mtx);
+                let xb = eye_x(&blended.view_mtx);
+                assert!(
+                    xb > x11 && xb < x12,
+                    "sawtooth blend: x11={x11}, xb={xb}, x12={x12}"
+                );
+                assert!(
+                    blended.projection[0] > drawn11.projection[0]
+                        && blended.projection[0] < drawn12.projection[0],
+                    "sawtooth FOV: f11={}, fb={}, f12={}",
+                    drawn11.projection[0],
+                    blended.projection[0],
+                    drawn12.projection[0]
+                );
+
+                // Derived view (shape/app-SRT/SIS) also gets pass 11's rollback shift.
+                let model = Mtx34::translation(1.0, 2.0, 3.0);
+                let derived = Blend {
+                    from: &cap11,
+                    t: 0.0,
+                }
+                .unshaken(v11.view_mtx.concat(&model), 0, false, Some(&passes));
+                assert!(close(&derived, &drawn11.view_mtx.concat(&model), 1e-4));
+
+                // Recording the rendered blended frame anchors a mid-tick chained rollback to `xb`.
+                rc.record_rendered(c, &blended);
+                let (last_eye, _, last_fov) = rc.last_drawn().expect("recorded");
+                assert!((last_eye.x - xb).abs() < 1e-3);
+                assert!((last_fov - blended.projection[0]).abs() < 1e-3);
+            })
+            .expect("the test's thread")
+            .join()
+            .unwrap();
     }
 }

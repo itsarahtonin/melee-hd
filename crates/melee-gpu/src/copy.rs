@@ -57,6 +57,13 @@ impl Footprint {
         let end = self.address + self.rows.saturating_sub(1) * self.stride + self.row_bytes;
         (self.address, end)
     }
+
+    /// Whether the copied block rows are tightly packed in memory, as GX texture sampling expects
+    /// (`SETIMAGE` has no stride register). Padded-stride EFB copies must be materialized to RAM
+    /// so sampling reads the interleaved memory layout accurately.
+    pub fn is_packed(&self) -> bool {
+        self.rows <= 1 || self.stride == self.row_bytes
+    }
 }
 
 /// Block width and height (log 2) and bytes per block of a copy's texture format, as the

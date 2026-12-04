@@ -346,8 +346,9 @@ impl Renderer {
             self.forget(gone);
         }
         if let Some(c) = self.gpu_copies.get(&image.address) {
-            if (c.format, c.width, c.height, image.levels)
-                == (image.format, image.width, image.height, 1)
+            if c.footprint.is_packed()
+                && (c.format, c.width, c.height, image.levels)
+                    == (image.format, image.width, image.height, 1)
             {
                 // The copy at the render's scale, its scale above the level count's bits
                 // (gx.wgsl's `copy_scale`).

@@ -643,16 +643,25 @@ impl Ctx<'_> {
                     let m = &mut self.hsd.motion;
                     let n = m.next_camera(*c);
                     m.camera_b = Some(v);
-                    // While no screen shake is on and a recent pass shook, snap the tags camera to
-                    // B's unshaken positions so A's shaken tag placement never leaks in.
+                    // While no screen shake or rollback camera smoothing shifted a recent pass,
+                    // snap the tags camera to B's shifted positions so A's raw tag placement never
+                    // leaks in.
                     let tags_shaking = self.hsd.tags_camera
-                        && (self.hsd.pass_cameras.any_shaking(self.game) || b.from.any_unshake());
+                        && (self.hsd.pass_cameras.any_shaking(self.game)
+                            || (self.hsd.no_screen_shake && b.from.any_unshake()));
                     m.camera_blends = crate::blend::camera_blends(self.game, *c, &draws[i + 1..])
                         && !tags_shaking;
                     if m.camera_blends
-                        && let Some(x) = b.camera(*c, n, &v, self.hsd.no_screen_shake)
+                        && let Some(x) = b.camera(
+                            *c,
+                            n,
+                            &v,
+                            self.hsd.no_screen_shake,
+                            Some(&self.hsd.pass_cameras),
+                        )
                     {
                         v = x;
+                        self.hsd.rollback_camera.record_rendered(*c, &v);
                     }
                 }
                 // Fountain of Dreams' reflection: widens in widescreen and enlarges inside the
@@ -757,7 +766,15 @@ impl Ctx<'_> {
                     if self.hsd.motion.camera_blends {
                         let idnum = self.game.objs.app_srts[*srt].idnum;
                         let unshake = self.hsd.no_screen_shake;
-                        (view, scale) = b.app_srt(*srt, idnum, n, &view, scale, unshake);
+                        (view, scale) = b.app_srt(
+                            *srt,
+                            idnum,
+                            n,
+                            &view,
+                            scale,
+                            unshake,
+                            Some(&self.hsd.pass_cameras),
+                        );
                     }
                 }
                 self.hsd.app_srts.insert(*srt, (view, scale));

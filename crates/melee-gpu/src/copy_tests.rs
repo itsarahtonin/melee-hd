@@ -727,3 +727,45 @@ fn mid_copy_span_overlap_invalidates_gpu_copy_and_on_cpu() {
         "mid-copy span overlap must evict on_cpu entry"
     );
 }
+
+/// A multi-row EFB copy with a padded stride (`stride > row_bytes`) is not tightly packed and
+/// must materialize to CPU rows rather than being sampled directly via the packed GPU shortcut.
+#[test]
+fn padded_stride_gpu_copy_materializes_on_sample() {
+    use melee_gx::{
+        Memory, Sink,
+        texture::{SETIMAGE0, SETIMAGE3, reg},
+    };
+    struct ZeroMem;
+    impl Memory for ZeroMem {
+        fn read(&self, _phys: u32, out: &mut [u8]) {
+            out.fill(0);
+        }
+    }
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    let addr = 0x0004_0000;
+    // 16x16 RGB565: 4 blocks/row * 32 bytes = 128 bytes/row, 4 block rows. Use padded stride 256.
+    let mut s = State::new();
+    s.bp[0x43] = 0; // RGB8_Z24
+    s.bp[0x4A] = 15 | (15 << 10);
+    s.bp[0x4B] = addr >> 5;
+    s.bp[0x4D] = 256 >> 5;
+    let copy_val = (4 * 2) << 3 | 0x52 << 24;
+    let req = copy::request(&s, copy_val).expect("RGB565 copy request");
+    assert!(!req.footprint.is_packed(), "stride 256 != row_bytes 128");
+    r.copy(&s, copy_val, &ZeroMem);
+    assert!(r.gpu_copies.contains_key(&addr));
+
+    // Sampling at matching format/size must NOT take the direct packed GPU shortcut.
+    let mut sample = State::new();
+    sample.bp[reg(SETIMAGE0, 0)] = 15 | (15 << 10) | (4 << 20);
+    sample.bp[reg(SETIMAGE3, 0)] = addr >> 5;
+    let _ = r.texture_resolved(&sample, 0, &ZeroMem);
+    assert!(
+        !r.gpu_copies.contains_key(&addr),
+        "padded-stride copy should have materialized off gpu_copies"
+    );
+    assert!(r.on_cpu.contains_key(&addr));
+}

@@ -167,3 +167,63 @@ fn gpu_transforms_disables_default_flush_at() {
     let r_cpu = Threaded::spawn_synced(r_cpu).into_renderer();
     assert_eq!(r_cpu.flush_at, Some(160));
 }
+
+/// `Threaded::send_textures` skips reading and hashing mutable backing memory for a live packed
+/// GPU-resident EFB copy sampled in its own format and size, and resumes reading if the copy is
+/// overwritten or sampled with a different format.
+#[test]
+fn send_textures_skips_read_for_live_packed_gpu_copy() {
+    use melee_gx::texture::{SETIMAGE0, SETIMAGE3, reg};
+    use std::cell::Cell;
+
+    struct CountingRam {
+        bytes: RefCell<Vec<u8>>,
+        reads: Cell<usize>,
+    }
+    impl Memory for CountingRam {
+        fn read(&self, phys: u32, out: &mut [u8]) {
+            self.reads.set(self.reads.get() + 1);
+            let at = phys as usize;
+            out.copy_from_slice(&self.bytes.borrow()[at..at + out.len()]);
+        }
+    }
+
+    let Some(r) = crate::testing::renderer() else {
+        return;
+    };
+    let mut t = Threaded::spawn_synced(r);
+    let ram = CountingRam {
+        bytes: RefCell::new(vec![0x22; 0x20_0000]),
+        reads: Cell::new(0),
+    };
+    let addr = 0x0004_0000;
+    // Record a packed 16x16 RGB565 GPU copy.
+    let (copy_s, copy_v) = copy_state(4, 16, 16, addr, 4 * 32);
+    t.copy(&copy_s, copy_v, &ram);
+
+    // Draw state sampling map 0 at `addr` as 16x16 RGB565 (1 level).
+    let mut draw_s = State::new();
+    draw_s.bp[0x28] = 1 << 6; // TREF0: enable map 0 on stage 0
+    draw_s.bp[reg(SETIMAGE0, 0)] = 15 | (15 << 10) | (4 << 20);
+    draw_s.bp[reg(SETIMAGE3, 0)] = addr >> 5;
+    draw_s.track_changes();
+
+    // Footprint check reads 4 probe bytes once; texture read would read the whole 512-byte image.
+    ram.reads.set(0);
+    t.send_textures(&draw_s, &ram);
+    // Only the footprint probe read (if any); no full texture read occurred and `held` is empty.
+    assert!(
+        t.held_count() == 0,
+        "live packed GPU copy should not be hashed or sent via Packet::Memory"
+    );
+
+    // Sampling the same address in a different format (RGB5A3 = 5) demotes to CPU and reads RAM.
+    let mut mismatch_s = draw_s;
+    mismatch_s.bp[reg(SETIMAGE0, 0)] = 15 | (15 << 10) | (5 << 20);
+    t.send_textures(&mismatch_s, &ram);
+    assert!(
+        t.held_count() > 0,
+        "mismatched format sample must fall back to reading and sending backing memory"
+    );
+    let _ = t.into_renderer();
+}

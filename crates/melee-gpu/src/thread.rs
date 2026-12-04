@@ -193,6 +193,19 @@ struct Worker {
     thread: std::thread::JoinHandle<()>,
 }
 
+/// Game-thread mirror of an EFB-to-texture copy kept on the GPU (`Renderer::gpu_copies`), used
+/// by [`Threaded::send_textures`] to skip reading and hashing mutable backing memory that the
+/// render thread will satisfy directly from the GPU copy.
+#[derive(Clone, Copy)]
+struct TrackedGpuCopy {
+    copy: u64,
+    format: u32,
+    width: u32,
+    height: u32,
+    footprint: copy::Footprint,
+    last_used: u64,
+}
+
 /// A `Renderer` on its own threads, as a sink for the game thread's GX stream.
 pub struct Threaded {
     tx: Option<mpsc::Sender<Batch>>,
@@ -221,6 +234,12 @@ pub struct Threaded {
     frames: u64,
     /// Where copies went: this thread reads the game's memory, the renderer can't.
     footprints: copy::Footprints,
+    /// Conservative game-thread mirror of `Renderer::gpu_copies`.
+    gpu_copies: FxHashMap<u32, TrackedGpuCopy>,
+    /// Conservative game-thread mirror of `Renderer::on_cpu` (`address -> (start, end)`).
+    on_cpu: FxHashMap<u32, (u32, u32)>,
+    /// Scratch buffer reused across mutable texture reads in `send_textures`.
+    texture_scratch: Vec<u8>,
     /// Copies to textures sent.
     copies: u64,
     /// The memory under each copy the renderer encodes into memory, as the copy found it, by
@@ -262,6 +281,7 @@ impl Threaded {
         renderer.track_copies = false;
         let gpu_transforms = renderer.gpu_transforms;
         let copies_to_memory = renderer.copies_to_memory.clone();
+        let on_cpu = renderer.on_cpu.clone();
         // Both threads number the copies to textures as the renderer does (copy::Gone).
         let copies = renderer.copies_made;
         renderer.flush_at = std::env::var("MELEE_GPU_FLUSH_AT")
@@ -336,6 +356,9 @@ impl Threaded {
             done,
             frames: 0,
             footprints: copy::Footprints::default(),
+            gpu_copies: FxHashMap::default(),
+            on_cpu,
+            texture_scratch: Vec::new(),
             copies,
             before: VecDeque::new(),
             copies_to_memory,
@@ -431,6 +454,12 @@ impl Threaded {
         self.batch.data.resize(bytes, 0xAB);
     }
 
+    /// Number of texture ranges sent to the render thread via `Packet::Memory` (tests).
+    #[cfg(test)]
+    pub(crate) fn held_count(&self) -> usize {
+        self.held.len()
+    }
+
     /// Makes the renderer's EFB `scale` times the console's tall and `width` wide, between
     /// frames, and clears it with `state` (`Renderer::resize_efb`): on the render thread, in
     /// its turn after what was sent before. The copies made from the old EFB go with it, so
@@ -443,6 +472,8 @@ impl Threaded {
             clear_default: false,
         });
         self.footprints = copy::Footprints::default();
+        self.gpu_copies.clear();
+        self.on_cpu.clear();
     }
 
     /// Makes the renderer's EFB `scale` times the console's tall and `width` wide before any
@@ -455,6 +486,8 @@ impl Threaded {
             clear_default: true,
         });
         self.footprints = copy::Footprints::default();
+        self.gpu_copies.clear();
+        self.on_cpu.clear();
     }
 
     /// Has the copies in `formats` also handed back to the host from the next copy on
@@ -561,6 +594,7 @@ impl Sink for Threaded {
         self.arrays
             .retain(|&a, len| !melee_gx::overlaps(a, *len, start, end));
         self.footprints.forget(start, end);
+        self.forget_tracked_copies(copy::Gone::all(start, end));
         self.batch.packets.push(Packet::ForgetMemory(start, end));
     }
 
@@ -596,17 +630,39 @@ impl Sink for Threaded {
         let frame_end = bits(value, 14, 1) != 0;
         if frame_end {
             for gone in self.footprints.take_overwritten(mem) {
+                self.forget_tracked_copies(gone);
                 self.batch.packets.push(Packet::Forget(gone));
             }
             self.footprints.new_frame();
         } else if let Some(f) = copy::footprint(state, value) {
-            if copy::request(state, value).is_none_or(|r| self.copies_to_memory.contains(&r.format))
+            let request = copy::request(state, value);
+            if request
+                .as_ref()
+                .is_none_or(|r| self.copies_to_memory.contains(&r.format))
             {
                 let (start, end) = f.span();
                 let start = start & crate::PHYS_MASK;
                 let mut bytes = vec![0; end.saturating_sub(f.address) as usize];
                 mem.read(start, &mut bytes);
                 self.before.push_back((self.copies, start, bytes));
+            }
+            if let Some(r) = request
+                && !self.on_cpu.contains_key(&r.footprint.address)
+            {
+                self.gpu_copies.insert(
+                    r.footprint.address,
+                    TrackedGpuCopy {
+                        copy: self.copies,
+                        format: r.format,
+                        width: r.width,
+                        height: r.height,
+                        footprint: r.footprint,
+                        last_used: self.frames,
+                    },
+                );
+            } else {
+                let (start, end) = f.span();
+                self.gpu_copies.retain(|&a, _| !(start..end).contains(&a));
             }
             self.footprints.record(f, self.copies, mem);
         }
@@ -726,8 +782,19 @@ impl Threaded {
         worker as u8
     }
 
+    /// Mirrors `Renderer::forget` for the game-thread `gpu_copies` and `on_cpu` tracking.
+    fn forget_tracked_copies(&mut self, gone: copy::Gone) {
+        let (start, end) = (gone.start, gone.end);
+        self.gpu_copies.retain(|_, c| {
+            let (cs, ce) = c.footprint.span();
+            !gone.takes(cs, ce, c.copy)
+        });
+        self.on_cpu
+            .retain(|_, &mut (cs, ce)| !melee_gx::overlaps(cs, ce.saturating_sub(cs), start, end));
+    }
+
     /// Sends the render thread the memory the draw's textures read, where it doesn't hold it.
-    fn send_textures(&mut self, state: &State, mem: &dyn Memory) {
+    pub(crate) fn send_textures(&mut self, state: &State, mem: &dyn Memory) {
         let mut seen = 0u8;
         for map in texture_maps(state) {
             let bit = 1u8 << map;
@@ -739,7 +806,28 @@ impl Threaded {
             let range = (image.address, image.size());
             // A copy there that the game has written over since is gone, even within the frame.
             if let Some(gone) = self.footprints.take_if_overwritten(image.address, mem) {
+                self.forget_tracked_copies(gone);
                 self.batch.packets.push(Packet::Forget(gone));
+            }
+            // A live packed GPU-resident EFB copy sampled in its own format and size is served
+            // directly from `Renderer::gpu_copies`, so skip reading and hashing backing memory.
+            if let Some(c) = self.gpu_copies.get_mut(&image.address) {
+                if c.last_used + crate::COPY_KEPT_FOR > self.frames {
+                    if c.footprint.is_packed()
+                        && (c.format, c.width, c.height, image.levels)
+                            == (image.format, image.width, image.height, 1)
+                    {
+                        c.last_used = self.frames;
+                        continue;
+                    }
+                    // Mismatched sample or padded stride will trigger `Renderer::materialize` and
+                    // move future copies at this address onto the CPU path.
+                    let span = c.footprint.span();
+                    self.gpu_copies.remove(&image.address);
+                    self.on_cpu.insert(image.address, span);
+                } else {
+                    self.gpu_copies.remove(&image.address);
+                }
             }
             // Bytes the host holds as they are never change: hashed once, sent when the render
             // thread doesn't hold them.
@@ -758,14 +846,17 @@ impl Threaded {
             if self.hashes.contains_key(&range) {
                 continue;
             }
-            let mut bytes = vec![0; range.1 as usize];
-            mem.read(range.0, &mut bytes);
-            let hash = hash_bytes(&bytes);
+            let len = range.1 as usize;
+            self.texture_scratch.resize(len, 0);
+            mem.read(range.0, &mut self.texture_scratch[..len]);
+            let hash = hash_bytes(&self.texture_scratch[..len]);
             self.hashes.insert(range, hash);
             if self.held.insert(range, hash) != Some(hash) {
-                self.batch
-                    .packets
-                    .push(Packet::Memory(range.0, bytes.into(), hash));
+                self.batch.packets.push(Packet::Memory(
+                    range.0,
+                    Arc::from(&self.texture_scratch[..len]),
+                    hash,
+                ));
             }
         }
     }

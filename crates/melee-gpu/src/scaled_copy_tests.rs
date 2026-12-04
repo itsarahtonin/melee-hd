@@ -44,7 +44,8 @@ fn copy(format: u32, half: u32, six: bool, rect: [u32; 4], addr: u32) -> (State,
     s.bp[0x49] = left | top << 10;
     s.bp[0x4A] = (w - 1) | (h - 1) << 10;
     s.bp[0x4B] = addr >> 5;
-    s.bp[0x4D] = 32;
+    let lw = if format == 0 { 3 } else { 2 };
+    s.bp[0x4D] = (((w - 1) >> half) >> lw) + 1;
     let tp = format * 2;
     (s, tp << 3 | half << 9 | 0x52 << 24)
 }

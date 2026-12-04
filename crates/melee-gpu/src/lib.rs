@@ -402,6 +402,8 @@ pub struct Renderer {
     /// later copies there skip the GPU path until that span is forgotten.
     on_cpu: FxHashMap<u32, (u32, u32)>,
     scratch: Scratch,
+    /// Scratch buffer reused across unfetched single-thread draws (`Sink for Renderer`).
+    fetch_scratch: Vec<u8>,
     built: Built,
     /// The last alpha test register and whether it can fail.
     alpha_test: Option<(u32, bool)>,
@@ -693,6 +695,7 @@ impl Renderer {
             on_cpu: Default::default(),
             copies_to_memory: Vec::new(),
             scratch: Scratch::default(),
+            fetch_scratch: Vec::new(),
             built: Built::default(),
             alpha_test: None,
             frame: 0,
@@ -1138,7 +1141,8 @@ impl Sink for Renderer {
         if draw.fetched {
             self.draw_timed(state, draw, mem);
         } else {
-            let mut bytes = Vec::new();
+            let mut bytes = std::mem::take(&mut self.fetch_scratch);
+            bytes.clear();
             let count = u32::from(draw.count);
             vertex::fetch(&state.cp, draw.layout, count, draw.data, mem, &mut bytes);
             let fetched = Draw {
@@ -1147,6 +1151,7 @@ impl Sink for Renderer {
                 ..*draw
             };
             self.draw_timed(state, &fetched, mem);
+            self.fetch_scratch = bytes;
         }
         if let (Some(p), Some(t)) = (&mut self.profile, t) {
             p.draw += t.elapsed();
