@@ -415,6 +415,15 @@ struct PendingPanelSync {
     after_panel: Vec<(melee_sim::input::controller::PadData, [bool; 4])>,
 }
 
+/// Identity of the monitor a window currently occupies, used to reset refresh-phase state when
+/// moving between equal-rate displays.
+#[derive(Clone, PartialEq, Eq)]
+struct MonitorId {
+    name: Option<String>,
+    pos: (i32, i32),
+    size: (u32, u32),
+}
+
 struct App {
     /// The console (or a command line's match) playing; none while it powers on.
     session: Option<Session>,
@@ -477,12 +486,18 @@ struct App {
     grid: Option<jit::Grid>,
     /// The window's monitor's refresh rate, which the refresh times must match.
     monitor_hz: Option<u32>,
+    /// The window's current monitor identity so moving between equal-rate monitors still resets
+    /// VRR/refresh phase state.
+    monitor_id: Option<MonitorId>,
     /// How early the event loop's wait ends for the precise wait.
     guard: timing::Guard,
     /// Whether the display is variable-refresh, from when frames reached the screen, and the
     /// answer last said in the log.
     vrr: feedback::Vrr,
     vrr_said: Option<bool>,
+    /// Reusable scratch buffer for draining OS present-feedback completions without per-frame
+    /// heap allocations.
+    displayed_buf: Vec<feedback::Displayed>,
     /// When the GPU finishes frames, and the frames it hasn't yet.
     gpu_done: Option<present::GpuDone>,
     inflight: VecDeque<InFlight>,
@@ -1544,15 +1559,16 @@ impl App {
         }
         // When frames reached the screen, where the system says: the rows' shown times, and
         // the display's kind from the refreshes read as they came.
-        let (measures, steers, displayed) = match &mut self.shown {
-            Some(s) => (
-                s.feedback().measures_frames(),
-                s.feedback().steers(),
-                s.displayed(),
-            ),
-            None => (false, true, Vec::new()),
+        let mut displayed = std::mem::take(&mut self.displayed_buf);
+        displayed.clear();
+        let (measures, steers) = match &mut self.shown {
+            Some(s) => {
+                s.drain_displayed(&mut displayed);
+                (s.feedback().measures_frames(), s.feedback().steers())
+            }
+            None => (false, true),
         };
-        for d in displayed {
+        for &d in &displayed {
             // Watched only (`MELEE_PRESENT_FEEDBACK=watch`): the rows' times alone.
             if d.exact && steers {
                 self.vrr.add(d.at);
@@ -1578,6 +1594,8 @@ impl App {
                 t.measured = true;
             }
         }
+        displayed.clear();
+        self.displayed_buf = displayed;
         if self.vrr.answer() != self.vrr_said {
             self.vrr_said = self.vrr.answer();
             eprintln!("display: {}", self.vrr.describe());
@@ -1806,17 +1824,24 @@ impl App {
     }
 
     /// The display's refresh period and whether frames wait for a refresh, for the pacer; the
-    /// monitor's rate is kept for the refresh times.
+    /// monitor's rate and identity are kept for the refresh times and VRR phase detection.
     fn display_refresh(&mut self) -> (Duration, bool) {
         let Some(s) = &self.shown else {
             return (pacing::refresh_period(None), false);
         };
+        let mon = s.window.current_monitor();
+        self.monitor_id = mon.as_ref().map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            MonitorId {
+                name: m.name(),
+                pos: (pos.x, pos.y),
+                size: (size.width, size.height),
+            }
+        });
         self.monitor_hz = match self.args.refresh {
             Some(hz) => Some((hz * 1000.0).round() as u32),
-            None => s
-                .window
-                .current_monitor()
-                .and_then(|m| m.refresh_rate_millihertz()),
+            None => mon.and_then(|m| m.refresh_rate_millihertz()),
         };
         (
             pacing::refresh_period(self.monitor_hz),
@@ -1861,12 +1886,16 @@ impl App {
         });
     }
 
-    /// The display may have changed its rate (another monitor, fullscreen).
+    /// The display may have changed its rate or output (another monitor, fullscreen).
     fn update_refresh(&mut self) {
         let prev_hz = self.monitor_hz;
+        let prev_id = self.monitor_id.clone();
         let (refresh, fifo) = self.display_refresh();
-        if self.monitor_hz != prev_hz {
+        if self.monitor_hz != prev_hz || self.monitor_id != prev_id {
             self.grid = None;
+            self.vrr.reset();
+            self.on_screen = jit::OnScreen::default();
+            self.policy = None;
         }
         if let Some(p) = &mut self.pacer {
             if p.refresh() != refresh {
@@ -3233,7 +3262,7 @@ impl App {
         let Some(w) = &mut f.window else { return };
         let action = w.redraw(&self.gpu, shown, &mut f.panel, self.last_image.as_ref());
         // Drain OS present-feedback completions while paused so they don't pile up.
-        let _ = shown.displayed();
+        shown.discard_displayed();
         if w.take_cancel()
             && let Some(r) = &self.restoring
         {
@@ -4606,20 +4635,39 @@ impl ApplicationHandler for App {
             .shown
             .as_ref()
             .and(self.first.as_ref())
-            .and_then(|f| f.ahead.take());
-        if let Some(renderer) = ready {
-            let First { ahead, session } = self.first.take().expect("the first frames' wait");
-            self.ahead = Some(ahead);
-            self.renderer = Some(gpu_for(renderer, self.one_thread, self.fast));
-            self.session = Some(session);
-            self.meter = None;
-            // What the controllers did meanwhile doesn't reach the game, nor the viewer; its
-            // script's seconds count from the first frame.
-            let pads = self.inputs.read();
-            self.viewer_pads.reset(&pads);
-            self.start_script();
-            self.start_clock();
-            self.start_pacing(self.args.high_refresh);
+            .map(|f| f.ahead.take());
+        match ready {
+            Some(ahead::Take::Ready(renderer)) => {
+                let First { ahead, session } = self.first.take().expect("the first frames' wait");
+                self.ahead = Some(ahead);
+                self.renderer = Some(gpu_for(*renderer, self.one_thread, self.fast));
+                self.session = Some(session);
+                self.meter = None;
+                // What the controllers did meanwhile doesn't reach the game, nor the viewer; its
+                // script's seconds count from the first frame.
+                let pads = self.inputs.read();
+                self.viewer_pads.reset(&pads);
+                self.start_script();
+                self.start_clock();
+                self.start_pacing(self.args.high_refresh);
+            }
+            Some(ahead::Take::Failed) => {
+                eprintln!(
+                    "draw-ahead thread exited without returning the renderer; falling back to a fresh renderer"
+                );
+                let First { ahead, session } = self.first.take().expect("the first frames' wait");
+                drop(ahead);
+                let renderer = self.gpu.renderer(self.scale, self.msaa, self.aspect);
+                self.renderer = Some(gpu_for(renderer, self.one_thread, self.fast));
+                self.session = Some(session);
+                self.meter = None;
+                let pads = self.inputs.read();
+                self.viewer_pads.reset(&pads);
+                self.start_script();
+                self.start_clock();
+                self.start_pacing(self.args.high_refresh);
+            }
+            Some(ahead::Take::Waiting) | None => {}
         }
         if self.restoring.as_ref().is_some_and(|r| r.wait.done()) {
             let r = self.restoring.take().expect("the restore");
@@ -5307,9 +5355,11 @@ fn run(
         waits: false,
         grid: None,
         monitor_hz: None,
+        monitor_id: None,
         guard: timing::Guard::default(),
         vrr: feedback::Vrr::default(),
         vrr_said: None,
+        displayed_buf: Vec::new(),
         gpu_done: None,
         inflight: VecDeque::new(),
         frame_lead: jit::Lead::new(args.jit_margin, Duration::from_secs_f64(0.5 / TICK_RATE)),

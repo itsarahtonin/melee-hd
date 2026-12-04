@@ -1291,16 +1291,24 @@ impl Shown {
         self.fixed_period = period;
     }
 
-    /// The presents that reached the screen since the last call, with when.
-    pub fn displayed(&mut self) -> Vec<crate::feedback::Displayed> {
+    /// Drains the presents that reached the screen since the last call into `out`, retaining both
+    /// buffers' capacity.
+    pub fn drain_displayed(&mut self, out: &mut Vec<crate::feedback::Displayed>) {
         self.poll_displayed();
-        std::mem::take(&mut self.displayed)
+        out.clear();
+        out.append(&mut self.displayed);
+    }
+
+    /// Polls and discards OS present-feedback completions while paused so they don't pile up.
+    pub fn discard_displayed(&mut self) {
+        self.poll_displayed();
+        self.displayed.clear();
     }
 
     fn poll_displayed(&mut self) {
         const MAX_DISPLAYED: usize = 64;
-        let got = self.feedback.poll(&self.surface, self.fixed_period);
-        self.displayed.extend(got);
+        self.feedback
+            .poll_into(&self.surface, self.fixed_period, &mut self.displayed);
         if self.displayed.len() > MAX_DISPLAYED {
             let excess = self.displayed.len() - MAX_DISPLAYED;
             self.displayed.drain(..excess);

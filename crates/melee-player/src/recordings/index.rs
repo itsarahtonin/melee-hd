@@ -165,12 +165,53 @@ impl Index {
         std::fs::read_to_string(file).map_or_else(|_| Index::default(), |t| Index::parse(&t))
     }
 
-    /// Prunes entries under `listed` missing from `found`, marks the index clean, and serializes
-    /// its text ready to write asynchronously.
-    pub fn prepare_save(&mut self, listed: &Path, found: impl Fn(&Path) -> bool) -> String {
-        self.kept.retain(|p, _| !p.starts_with(listed) || found(p));
+    /// Maximum number of entries retained in `recordings-index.txt` across all folders so switching
+    /// folders cannot grow the cache file without bound.
+    const MAX_ENTRIES: usize = 100_000;
+
+    /// Prunes entries under `listed` missing from `found` (when `prune_listed` is true), enforces
+    /// the cross-folder cap, marks the index clean, and serializes its text ready to write
+    /// asynchronously.
+    pub fn prepare_save(
+        &mut self,
+        listed: &Path,
+        prune_listed: bool,
+        found: impl Fn(&Path) -> bool,
+    ) -> String {
+        if prune_listed {
+            self.kept.retain(|p, _| !p.starts_with(listed) || found(p));
+        }
+        self.enforce_cap(listed, Self::MAX_ENTRIES);
         self.dirty = false;
         self.text()
+    }
+
+    fn enforce_cap(&mut self, keep_folder: &Path, cap: usize) {
+        if self.kept.len() <= cap {
+            return;
+        }
+        // First drop entries outside the active folder whose files no longer exist on disk.
+        self.kept.retain(|p, _| {
+            (!keep_folder.as_os_str().is_empty() && p.starts_with(keep_folder)) || p.is_file()
+        });
+        if self.kept.len() <= cap {
+            return;
+        }
+        // If still over the cap, keep active-folder entries first, then newest mtime across other
+        // folders.
+        let mut order: Vec<(bool, u128, PathBuf)> = self
+            .kept
+            .iter()
+            .map(|(p, (k, _))| {
+                let in_active = !keep_folder.as_os_str().is_empty() && p.starts_with(keep_folder);
+                (in_active, k.written, p.clone())
+            })
+            .collect();
+        order.sort_by_key(|a| (a.0, a.1));
+        let drop_n = self.kept.len().saturating_sub(cap);
+        for (_, _, path) in order.into_iter().take(drop_n) {
+            self.kept.remove(&path);
+        }
     }
 
     /// Writes serialized index `text` atomically into `file` (via a unique sibling temp file,
@@ -259,5 +300,60 @@ mod tests {
         );
         let damaged = text.replace("3000000", "3e6");
         assert_eq!(Index::parse(&damaged).len(), 0);
+    }
+
+    #[test]
+    fn truncated_save_preserves_omitted_entries_and_cap_evicts_oldest() {
+        let s = Summary {
+            players: "Fox vs Marth".into(),
+            stage: "Final Destination".into(),
+            last_frame: Some(100),
+            names: vec![],
+            refused: None,
+        };
+        let mut index = Index::default();
+        let active = Path::new("D:/Slippi");
+        for i in 0..4u128 {
+            index.put(
+                &active.join(format!("a_{i}.slp")),
+                Key {
+                    size: 100,
+                    written: 10 + i,
+                },
+                &s,
+            );
+        }
+        // When `prune_listed` is false (truncated scan), entries under `active` omitted from
+        // `found` are kept rather than evicted.
+        let _ = index.prepare_save(active, false, |p| p.ends_with("a_3.slp"));
+        assert_eq!(index.len(), 4);
+
+        // Cross-folder cap drops missing/oldest entries while preserving active-folder entries.
+        let other = Path::new("D:/Other");
+        for i in 0..3u128 {
+            index.put(
+                &other.join(format!("o_{i}.slp")),
+                Key {
+                    size: 100,
+                    written: 100 + i,
+                },
+                &s,
+            );
+        }
+        index.enforce_cap(active, 4);
+        assert_eq!(index.len(), 4);
+        for i in 0..4 {
+            assert!(
+                index
+                    .get(
+                        &active.join(format!("a_{i}.slp")),
+                        Key {
+                            size: 100,
+                            written: 10 + i as u128
+                        }
+                    )
+                    .is_some()
+            );
+        }
     }
 }

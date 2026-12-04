@@ -383,11 +383,11 @@ impl Video {
     pub fn finish(mut self) -> Result<(), String> {
         match &mut self {
             Video::Ffmpeg { child, input, .. } => {
-                // Flush and close stdin first so ffmpeg sees EOF, then always reap the child and
-                // report a non-zero exit status ahead of any broken-pipe flush error.
+                // Flush and close stdin first so ffmpeg sees EOF, then wait with a bounded
+                // deadline so a stalled trailer write cannot hang shutdown indefinitely.
                 let flush_err = input.take().and_then(|mut i| i.flush().err());
                 let status = match child.take() {
-                    Some(mut c) => c.wait().map_err(|e| format!("ffmpeg: {e}"))?,
+                    Some(mut c) => wait_or_kill(&mut c, std::time::Duration::from_secs(10))?,
                     None => return Ok(()),
                 };
                 if !status.success() {
@@ -403,6 +403,28 @@ impl Video {
     }
 }
 
+fn wait_or_kill(
+    child: &mut Child,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "ffmpeg timed out after {} s while finalizing",
+                    timeout.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(e) => return Err(format!("ffmpeg: {e}")),
+        }
+    }
+}
+
 impl Drop for Video {
     fn drop(&mut self) {
         if let Video::Ffmpeg { child, input, .. } = self {
@@ -414,16 +436,7 @@ impl Drop for Video {
                 drop(stdin);
             }
             if let Some(mut c) = child.take() {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                loop {
-                    match c.try_wait() {
-                        Ok(Some(_)) | Err(_) => return,
-                        Ok(None) if std::time::Instant::now() >= deadline => break,
-                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                    }
-                }
-                let _ = c.kill();
-                let _ = c.wait();
+                let _ = wait_or_kill(&mut c, std::time::Duration::from_secs(3));
             }
         }
     }

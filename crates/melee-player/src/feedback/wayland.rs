@@ -105,10 +105,10 @@ impl Presentation {
         let _ = self.conn.flush();
     }
 
-    /// The frames shown since the last call.
-    pub fn poll(&mut self) -> Vec<Displayed> {
+    /// Appends the frames shown since the last call into `out`, retaining buffer capacity.
+    pub fn poll_into(&mut self, out: &mut Vec<Displayed>) {
         let _ = self.queue.dispatch_pending(&mut self.state);
-        std::mem::take(&mut self.state.shown)
+        out.append(&mut self.state.shown);
     }
 
     /// The output's refreshes, from the latest frame shown at one.

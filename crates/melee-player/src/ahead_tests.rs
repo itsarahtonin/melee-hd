@@ -50,8 +50,10 @@ fn the_first_frames_drawn_ahead_find_their_pipelines_made() {
             (ticks, ticks, false),
         );
         let own = loop {
-            if let Some(r) = ahead.take() {
-                break r;
+            match ahead.take() {
+                crate::ahead::Take::Ready(r) => break *r,
+                crate::ahead::Take::Waiting => {}
+                crate::ahead::Take::Failed => panic!("draw-ahead thread failed"),
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };

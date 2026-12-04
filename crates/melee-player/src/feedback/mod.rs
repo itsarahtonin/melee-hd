@@ -164,29 +164,29 @@ impl Feedback {
         }
     }
 
-    /// The presents that reached the screen since the last call: each one's number, when it
-    /// showed, and whether that time is the refresh it showed at exactly (else one worked out
-    /// from a later refresh, which only a fixed-refresh display allows: `period` is the
+    /// Appends the presents that reached the screen since the last call into `out`: each one's
+    /// number, when it showed, and whether that time is the refresh it showed at exactly (else one
+    /// worked out from a later refresh, which only a fixed-refresh display allows: `period` is the
     /// refreshes' when they're known to be fixed).
-    pub fn poll(
+    pub fn poll_into(
         &mut self,
         surface: &wgpu::Surface<'static>,
         period: Option<Duration>,
-    ) -> Vec<Displayed> {
+        out: &mut Vec<Displayed>,
+    ) {
         match &mut self.os {
             #[cfg(windows)]
-            Some(Os::Dxgi(s)) => s.poll(surface, period),
+            Some(Os::Dxgi(s)) => s.poll_into(surface, period, out),
             #[cfg(all(
                 unix,
                 not(any(target_os = "macos", target_os = "ios", target_os = "android"))
             ))]
             Some(Os::Wayland(w)) => {
                 let _ = (surface, period);
-                w.poll()
+                w.poll_into(out);
             }
             _ => {
-                let _ = (surface, period);
-                Vec::new()
+                let _ = (surface, period, out);
             }
         }
     }
@@ -308,6 +308,14 @@ pub struct Vrr {
 }
 
 impl Vrr {
+    /// Clears collected samples and any prior fixed/variable verdict, e.g. when the window moves to
+    /// another display whose refresh phase may differ even at the same refresh rate.
+    pub fn reset(&mut self) {
+        self.shown.clear();
+        self.added = 0;
+        self.answer = None;
+    }
+
     /// The refresh period the displayed times are compared against (the display's nominal
     /// one, its highest on a variable-refresh display); a new one starts again.
     pub fn set_period(&mut self, period: Option<Duration>) {
@@ -506,5 +514,27 @@ mod tests {
         assert_eq!(instant_of(8.0, 7.5, at), Some(at + ms(500.0)));
         assert_eq!(instant_of(0.0, 50.0, at), None, "a stale reading");
         assert_eq!(instant_of(f64::NAN, 1.0, at), None);
+    }
+
+    /// Moving between two fixed-refresh monitors at the exact same refresh rate (with different
+    /// refresh phases) must stay classified as fixed once `Vrr::reset()` runs on output change.
+    #[test]
+    fn reset_prevents_equal_rate_monitor_phase_shift_false_vrr() {
+        let mut v = Vrr::default();
+        let p = ms(1000.0 / 144.0);
+        v.set_period(Some(p));
+        let t0 = Instant::now();
+        for i in 0..120u32 {
+            v.add(t0 + p * i);
+        }
+        assert_eq!(v.answer(), Some(false));
+        // Switch to another 144 Hz display shifted by 3 ms: resetting clears old phase history.
+        v.reset();
+        assert_eq!(v.answer(), None);
+        let shifted = t0 + ms(3.0);
+        for i in 120..240u32 {
+            v.add(shifted + p * i);
+        }
+        assert_eq!(v.answer(), Some(false));
     }
 }

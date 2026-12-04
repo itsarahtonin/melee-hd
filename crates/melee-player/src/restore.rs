@@ -59,20 +59,78 @@ fn rvz_in(cache: &Path, crc32: u32) -> PathBuf {
         .join(format!("{GAME_ID}-{REVISION}-{crc32:08X}.rvz"))
 }
 
+/// Sidecar stamp written next to a verified cached RVZ recording its `(len, mtime, crc32)`.
+fn stamp_for(rvz: &Path) -> PathBuf {
+    let mut s = rvz.as_os_str().to_os_string();
+    s.push(".ok");
+    PathBuf::from(s)
+}
+
+fn file_stamp(rvz: &Path, crc32: u32) -> Option<String> {
+    let meta = std::fs::metadata(rvz).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!(
+        "{} {} {} {crc32:08X}\n",
+        meta.len(),
+        mtime.as_secs(),
+        mtime.subsec_nanos()
+    ))
+}
+
+fn write_stamp(rvz: &Path, crc32: u32) {
+    if let Some(stamp) = file_stamp(rvz, crc32) {
+        let _ = crate::pipelines::write_cache_atomic(&stamp_for(rvz), stamp.as_bytes());
+    }
+}
+
+fn stamp_matches(rvz: &Path, crc32: u32) -> bool {
+    let Some(expected) = file_stamp(rvz, crc32) else {
+        return false;
+    };
+    std::fs::read_to_string(stamp_for(rvz)).is_ok_and(|got| got == expected)
+}
+
+/// Removes a cached restored RVZ and its verification stamp so the next start re-restores it.
+pub fn invalidate(rvz: &Path) {
+    let _ = std::fs::remove_file(stamp_for(rvz));
+    let _ = std::fs::remove_file(rvz);
+}
+
 /// The RVZ the NKit image at `path` was restored to, if it is one and has been.
 fn restored(path: &Path) -> Option<PathBuf> {
     restored_in(&crate::pipelines::dir()?, path)
 }
 
-/// [`restored`] with the cache folder `cache`: verifies that the cached RVZ actually opens as a
-/// disc so a corrupt/truncated cached file cannot permanently block NKit recovery.
+/// [`restored`] with the cache folder `cache`: verifies that the cached RVZ opens as a disc and
+/// matches its verified identity stamp (re-verifying the full CRC32 when the stamp is missing or
+/// stale, and removing corrupt cache files so NKit recovery is never permanently blocked).
 fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     let header = Header::of(path).ok().flatten()?;
     let rvz = rvz_in(cache, header.crc32);
     if !rvz.is_file() {
         return None;
     }
-    melee_data::disc::Disc::open(&rvz).ok().map(|_| rvz)
+    if melee_data::disc::Disc::open(&rvz).is_err() {
+        invalidate(&rvz);
+        return None;
+    }
+    if stamp_matches(&rvz, header.crc32) {
+        return Some(rvz);
+    }
+    match melee_data::nkit::verify_file(&rvz, header.crc32) {
+        Ok(()) => {
+            write_stamp(&rvz, header.crc32);
+            Some(rvz)
+        }
+        Err(_) => {
+            invalidate(&rvz);
+            None
+        }
+    }
 }
 
 /// The file to open as the disc at `path`: the RVZ an NKit image was restored to, else `path`.
@@ -85,6 +143,7 @@ pub fn playable(path: &str) -> PathBuf {
 pub struct Pending {
     nkit: PathBuf,
     out: PathBuf,
+    crc32: u32,
 }
 
 /// For the NKit image of Melee at `path` ([`melee_data::disc::DiscError::NKit`]): nothing to do
@@ -108,6 +167,7 @@ pub fn prepare(path: &Path, file: &str) -> Result<Option<Pending>, Option<String
     Ok(Some(Pending {
         nkit: path.to_path_buf(),
         out: rvz_in(&cache, header.crc32),
+        crc32: header.crc32,
     }))
 }
 
@@ -138,12 +198,15 @@ impl Pending {
                 })
             });
         match &result {
-            Ok(()) => eprintln!(
-                "restored {} to {} in {:.1} s",
-                self.nkit.display(),
-                self.out.display(),
-                start.elapsed().as_secs_f64()
-            ),
+            Ok(()) => {
+                write_stamp(&self.out, self.crc32);
+                eprintln!(
+                    "restored {} to {} in {:.1} s",
+                    self.nkit.display(),
+                    self.out.display(),
+                    start.elapsed().as_secs_f64()
+                );
+            }
             Err(e) => eprintln!("{}: {e}", self.nkit.display()),
         }
         result.map_err(|e| match e {
@@ -207,16 +270,34 @@ mod tests {
             restored_in(&cache, &other),
         );
         let rvz = cache.join("discs").join("GALE01-2-0123ABCD.rvz");
-        // A broken/empty cached file must not suppress NKit recovery.
+        // A broken/empty cached file must not suppress NKit recovery (and gets removed).
         std::fs::write(&rvz, b"").unwrap();
         assert_eq!(restored_in(&cache, &nkit), None);
-        // Once a readable Melee NTSC 1.02 image is present at the cache path, it is reused.
+        assert!(!rvz.exists());
+        // A readable header whose body does NOT match the recorded CRC32 (no valid stamp) must
+        // also be rejected and removed so NKit recovery isn't blocked forever.
         std::fs::copy(&plain, &rvz).unwrap();
+        assert_eq!(restored_in(&cache, &nkit), None);
+        assert!(!rvz.exists());
+        // Once a readable Melee NTSC 1.02 image has a matching verified stamp, it is reused.
+        std::fs::copy(&plain, &rvz).unwrap();
+        write_stamp(&rvz, 0x0123_ABCD);
         let then = (
             restored_in(&cache, &nkit),
             restored_in(&cache, &plain),
             restored_in(&cache, &other),
         );
+        // Modifying the cached file invalidates its stamp and fails CRC re-verification.
+        let mut tampered = std::fs::read(&rvz).unwrap();
+        tampered[0x1000] ^= 0xFF;
+        std::fs::write(&rvz, &tampered).unwrap();
+        // Bump size so mtime granularity on fast filesystems cannot mask the mutation.
+        std::fs::OpenOptions::new().append(true).open(&rvz).unwrap();
+        let mut larger = tampered;
+        larger.extend_from_slice(&[0u8; 32]);
+        std::fs::write(&rvz, &larger).unwrap();
+        assert_eq!(restored_in(&cache, &nkit), None);
+        assert!(!rvz.exists() && !stamp_for(&rvz).exists());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, (None, None, None));
         assert_eq!(then, (Some(rvz), None, None));
@@ -278,6 +359,7 @@ mod tests {
         let missing = Pending {
             nkit: dir.join("missing.nkit.iso"),
             out: discs.join("x.rvz"),
+            crc32: 0,
         }
         .run(|_, _| ControlFlow::Continue(()));
         assert!(matches!(missing, Err(Some(_))), "{missing:?}");
@@ -288,6 +370,7 @@ mod tests {
         let pending = Pending {
             nkit: PathBuf::from(nkit),
             out: discs.join("GALE01-2-test.rvz"),
+            crc32: 0,
         };
         let soon = std::time::Duration::from_secs(1);
         for (stage, at) in [(RESTORING, 0.0), (RESTORING, 0.3), (CHECKING, 0.9)] {

@@ -172,16 +172,15 @@ impl Writer {
         })
     }
 
-    /// Starts an automatic recording in `dir` without clobbering concurrent starts: prunes old
-    /// recordings past [`KEEP`], reserves a unique `Session_*.inputs` file atomically via
-    /// `create_new`, and only then writes the matching `.card` beside it.
+    /// Starts an automatic recording in `dir` without clobbering concurrent starts: reserves a
+    /// unique `Session_*.inputs` file atomically via `create_new`, writes its `.card` and header,
+    /// and only then prunes older automatic recordings past [`KEEP`].
     pub fn create_auto(
         dir: &Path,
         local: [u32; 6],
         setup: &Setup,
     ) -> std::io::Result<(PathBuf, Writer)> {
         std::fs::create_dir_all(dir)?;
-        prune_old(dir);
         let [y, mo, d, h, mi, s] = local;
         let base = format!("Session_{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}");
         let mut n = 0u32;
@@ -217,6 +216,7 @@ impl Writer {
             let _ = std::fs::remove_file(path.with_extension("card"));
             return Err(e);
         }
+        prune_old(dir, Some(&path), std::time::SystemTime::now());
         Ok((
             path,
             Writer {
@@ -315,20 +315,82 @@ pub fn dir() -> PathBuf {
 /// How many recorded sessions the folder keeps: the oldest go as new ones start.
 pub const KEEP: usize = 20;
 
-fn prune_old(dir: &Path) {
-    let mut old: Vec<PathBuf> = std::fs::read_dir(dir)
+/// Automatic recordings modified more recently than this are assumed to belong to another live
+/// melee-hd instance and are skipped during retention pruning.
+const ACTIVE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Matches only automatic session filenames created by [`Writer::create_auto`]:
+/// `Session_YYYYMMDDTHHMMSS.inputs` or `Session_YYYYMMDDTHHMMSS-N.inputs`.
+fn is_auto_session_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix("Session_")
+        .and_then(|s| s.strip_suffix(".inputs"))
+    else {
+        return false;
+    };
+    let (stamp, suffix) = match stem.split_once('-') {
+        Some((s, n)) => (s, Some(n)),
+        None => (stem, None),
+    };
+    let b = stamp.as_bytes();
+    if b.len() != 15
+        || b[8] != b'T'
+        || !b[..8].iter().all(u8::is_ascii_digit)
+        || !b[9..].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    match suffix {
+        None => true,
+        Some(n) => !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()),
+    }
+}
+
+fn prune_old(dir: &Path, keep: Option<&Path>, now: std::time::SystemTime) {
+    let mut old: Vec<(std::time::SystemTime, String, PathBuf)> = std::fs::read_dir(dir)
         .map(|r| {
             r.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "inputs"))
+                .filter_map(|e| {
+                    let path = e.path();
+                    if keep.is_some_and(|k| k == path) {
+                        return None;
+                    }
+                    let name = e.file_name().into_string().ok()?;
+                    if !is_auto_session_name(&name) {
+                        return None;
+                    }
+                    let modified = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((modified, name, path))
+                })
                 .collect()
         })
         .unwrap_or_default();
-    old.sort();
-    while old.len() >= KEEP {
-        let p = old.remove(0);
-        let _ = std::fs::remove_file(p.with_extension("card"));
-        let _ = std::fs::remove_file(&p);
+    old.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let max_others = if keep.is_some() {
+        KEEP.saturating_sub(1)
+    } else {
+        KEEP
+    };
+    let mut remaining = old.len();
+    for (modified, _, p) in old {
+        if remaining <= max_others {
+            break;
+        }
+        // Skip files modified recently (or with future mtimes) so another live instance's active
+        // recording is not unlinked out from under it.
+        if now
+            .duration_since(modified)
+            .map_or(true, |age| age < ACTIVE_GRACE)
+        {
+            continue;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            let _ = std::fs::remove_file(p.with_extension("card"));
+            remaining -= 1;
+        }
     }
 }
 
@@ -471,6 +533,51 @@ mod tests {
             std::fs::read(path_b.with_extension("card")).unwrap(),
             vec![0xBB; 16]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_old_only_touches_old_auto_sessions_and_respects_manual_and_active_files() {
+        assert!(is_auto_session_name("Session_20261204T083000.inputs"));
+        assert!(is_auto_session_name("Session_20261204T083000-2.inputs"));
+        assert!(!is_auto_session_name("Finals.inputs"));
+        assert!(!is_auto_session_name("Session_custom.inputs"));
+        assert!(!is_auto_session_name("Session_20261204T083000.card"));
+
+        let dir =
+            std::env::temp_dir().join(format!("melee_session_rec_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Manually named session + card must never be touched even when sorting before `Session_*`.
+        let manual = dir.join("Finals.inputs");
+        let manual_card = dir.join("Finals.card");
+        std::fs::write(&manual, b"manual").unwrap();
+        std::fs::write(&manual_card, b"manual-card").unwrap();
+
+        // Create KEEP + 2 auto sessions with identical recent mtimes.
+        let mut auto_files = Vec::new();
+        for i in 0..(KEEP + 2) {
+            let p = dir.join(format!("Session_20261204T0800{i:02}.inputs"));
+            std::fs::write(&p, b"auto").unwrap();
+            std::fs::write(p.with_extension("card"), b"card").unwrap();
+            auto_files.push(p);
+        }
+
+        // Within the active grace window, nothing is deleted even though count > KEEP.
+        let now = std::time::SystemTime::now();
+        prune_old(&dir, None, now);
+        assert!(manual.is_file() && manual_card.is_file());
+        assert!(auto_files.iter().all(|p| p.is_file()));
+
+        // Once older than ACTIVE_GRACE, the two oldest auto sessions (and their cards) are pruned,
+        // while manual files and the kept auto sessions remain intact.
+        let later = now + ACTIVE_GRACE + std::time::Duration::from_secs(5);
+        prune_old(&dir, None, later);
+        assert!(manual.is_file() && manual_card.is_file());
+        assert!(!auto_files[0].exists() && !auto_files[0].with_extension("card").exists());
+        assert!(!auto_files[1].exists() && !auto_files[1].with_extension("card").exists());
+        assert!(auto_files[2..].iter().all(|p| p.is_file()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -369,6 +369,7 @@ pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
         _ => Path::new("."),
     };
     let pid = std::process::id();
+    sweep_stale_cache_tmps(dir, file_name, pid, std::time::SystemTime::now());
     let (tmp_path, file) = loop {
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut name = OsString::from(".");
@@ -407,9 +408,88 @@ pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
         let mut file = file;
         file.write_all(bytes)?;
     }
-    std::fs::rename(&guard.path, path)?;
+    rename_cache_with_retry(&guard.path, path)?;
     guard.active = false;
     Ok(())
+}
+
+/// Removes stale `.{file_name}.{other_pid}.{seq}.tmp` files left by killed/crashed runs so large
+/// driver pipeline caches do not accumulate indefinitely.
+const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+fn sweep_stale_cache_tmps(
+    dir: &Path,
+    file_name: &std::ffi::OsStr,
+    current_pid: u32,
+    now: std::time::SystemTime,
+) {
+    let Some(file_name) = file_name.to_str() else {
+        return;
+    };
+    let prefix = format!(".{file_name}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(rest) = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let Some((pid_str, seq_str)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(other_pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if other_pid == current_pid || seq_str.parse::<u64>().is_err() {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age >= STALE_TMP_AGE)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn rename_cache_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let retryable = |e: &std::io::Error| {
+            e.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                )
+        };
+        let mut last_err = None;
+        for delay_ms in [0u64, 20, 40, 80, 160] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if retryable(&e) => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.expect("loop ran at least once"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
 }
 
 /// Keeps the tiny pipeline key lists (`pipelines.bin`, `specialized-pipelines.bin`) without
@@ -963,6 +1043,38 @@ mod tests {
             .filter(|n| n.to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+
+        // Stale `.tmp` files from another PID are swept while same-PID, fresh, and unrelated files
+        // remain untouched.
+        let nested = dir.join("nested");
+        let stale_other = nested.join(".driver-pipelines.bin.99999999.0.tmp");
+        let same_pid = nested.join(format!(
+            ".driver-pipelines.bin.{}.0.tmp",
+            std::process::id()
+        ));
+        let unrelated = nested.join(".other.bin.99999999.0.tmp");
+        std::fs::write(&stale_other, b"old").unwrap();
+        std::fs::write(&same_pid, b"mine").unwrap();
+        std::fs::write(&unrelated, b"other").unwrap();
+        let now = std::time::SystemTime::now();
+        // Before STALE_TMP_AGE, none are swept.
+        sweep_stale_cache_tmps(
+            &nested,
+            std::ffi::OsStr::new("driver-pipelines.bin"),
+            std::process::id(),
+            now,
+        );
+        assert!(stale_other.is_file() && same_pid.is_file() && unrelated.is_file());
+        // After STALE_TMP_AGE, only the other-PID temp for this target is swept.
+        sweep_stale_cache_tmps(
+            &nested,
+            std::ffi::OsStr::new("driver-pipelines.bin"),
+            std::process::id(),
+            now + STALE_TMP_AGE + std::time::Duration::from_secs(5),
+        );
+        assert!(!stale_other.exists());
+        assert!(same_pid.is_file() && unrelated.is_file());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

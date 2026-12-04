@@ -110,13 +110,26 @@ pub struct Ahead {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Result of polling [`Ahead::take`] for the main window's renderer.
+pub enum Take {
+    Ready(Box<melee_gpu::Renderer>),
+    Waiting,
+    /// The draw-ahead thread exited without returning the renderer (for example after a panic).
+    Failed,
+}
+
 impl Ahead {
     /// The renderer that shows the match, once the first frames are drawn ahead: the replay plays
     /// from now, and the drawing ahead keeps ahead of it.
-    pub fn take(&self) -> Option<melee_gpu::Renderer> {
-        let r = self.own.try_recv().ok()?;
-        let _ = self.pace.started.set(Instant::now());
-        Some(r)
+    pub fn take(&self) -> Take {
+        match self.own.try_recv() {
+            Ok(r) => {
+                let _ = self.pace.started.set(Instant::now());
+                Take::Ready(Box::new(r))
+            }
+            Err(mpsc::TryRecvError::Empty) => Take::Waiting,
+            Err(mpsc::TryRecvError::Disconnected) => Take::Failed,
+        }
     }
 
     /// The meter at `now`, once the wait has lasted [`crate::progress::SHOW_AFTER`]: a spinner,
@@ -175,7 +188,7 @@ fn second_match(args: &Args) -> Result<Args, String> {
 /// drawn ahead. Then gives `own` back ([`Ahead::take`]), and a replay goes on being drawn ahead
 /// to `lookahead` ticks in all, kept ahead of its place.
 pub fn start(
-    mut own: melee_gpu::Renderer,
+    own: melee_gpu::Renderer,
     mut ahead: melee_gpu::Renderer,
     args: &Args,
     seeded: Option<crate::Session>,
@@ -194,74 +207,96 @@ pub fn start(
         .stack_size(crate::GAME_STACK)
         .spawn(move || {
             let _fp = crate::ResetFpMode;
-            let mode = melee_gpu::TevMode::for_device(own.device());
-            // On GL (Serial) nothing is made beside the drawing thread: the player draws nothing
-            // ahead there.
-            let draws = n > 0 && mode == melee_gpu::TevMode::Async;
-            let saved_lists = lists.then(crate::pipelines::load_saved);
-            let saved = saved_lists
-                .as_ref()
-                .is_some_and(|l| !l.specialized.is_empty());
-            if saved || !draws {
-                if let Some(loaded) = &saved_lists {
-                    crate::pipelines::warm_with(&mut own, None, loaded);
+            let mut own = Some(own);
+            let prep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let own_ref = own.as_mut().expect("renderer");
+                let mode = melee_gpu::TevMode::for_device(own_ref.device());
+                // On GL (Serial) nothing is made beside the drawing thread: the player draws
+                // nothing ahead there.
+                let draws = n > 0 && mode == melee_gpu::TevMode::Async;
+                let saved_lists = lists.then(crate::pipelines::load_saved);
+                let saved = saved_lists
+                    .as_ref()
+                    .is_some_and(|l| !l.specialized.is_empty());
+                if saved || !draws {
+                    if let Some(loaded) = &saved_lists {
+                        crate::pipelines::warm_with(own_ref, None, loaded);
+                    }
+                    let start = Instant::now();
+                    let (made, of) =
+                        own_ref.finish_specialized_within(crate::pipelines::SAVED_LIST_WAIT);
+                    if of > 0 {
+                        eprintln!(
+                            "specialized pipelines: {made} of {of} made in {:.0} ms before the first frame",
+                            start.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    if made == of || !draws {
+                        return (None, None);
+                    }
                 }
+                ahead.draw_ahead();
                 let start = Instant::now();
-                let (made, of) = own.finish_specialized_within(crate::pipelines::SAVED_LIST_WAIT);
-                if of > 0 {
+                // A panic drawing ahead (the second match's) leaves the window's match to make its
+                // own pipelines: the renderer is given back whatever happens.
+                let opened = second.and_then(|a| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Drawer::new(&a, seeded, own_ref, ahead, (one_thread, fast))
+                    }))
+                    .unwrap_or_else(|p| Err(crate::panic_text(&p)))
+                });
+                let mut drawer = match opened {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        eprintln!("the first frames weren't drawn ahead: {e}");
+                        None
+                    }
+                };
+                if let Some(d) = &mut drawer {
+                    let drew = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        while d.tick < n && !p.cancelled() && d.step(true) {
+                            p.set(d.tick as f32 / n as f32);
+                        }
+                    }));
                     eprintln!(
-                        "specialized pipelines: {made} of {of} made in {:.0} ms before the first frame",
-                        start.elapsed().as_secs_f64() * 1000.0
+                        "the first frames: {} ticks drawn ahead in {:.0} ms, pipelines made at ticks {}",
+                        d.tick,
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        d.made_at()
                     );
+                    if drew.is_err() {
+                        drawer = None;
+                    }
                 }
-                if made == of || !draws {
-                    let _ = give.send(own);
+                // The lists from now: their pipelines aren't the first frames', and made meanwhile
+                // they'd have kept the processor from those (a cold first run has no saved list).
+                // They wait while a replay is drawn ahead.
+                let held = (drawer.is_some() && lookahead > n).then(|| own_ref.hold_lists());
+                if !saved
+                    && let Some(loaded) = &saved_lists
+                {
+                    crate::pipelines::warm_with(own_ref, None, loaded);
+                }
+                (drawer, held)
+            }));
+            let (drawer, held) = match prep {
+                Ok(res) => {
+                    if let Some(r) = own.take() {
+                        let _ = give.send(r);
+                    }
+                    res
+                }
+                Err(payload) => {
+                    eprintln!(
+                        "draw-ahead setup panicked: {}",
+                        crate::panic_text(&payload)
+                    );
+                    if let Some(r) = own.take() {
+                        let _ = give.send(r);
+                    }
                     return;
                 }
-            }
-            ahead.draw_ahead();
-            let start = Instant::now();
-            // A panic drawing ahead (the second match's) leaves the window's match to make its
-            // own pipelines: the renderer is given back whatever happens.
-            let opened = second.and_then(|a| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Drawer::new(&a, seeded, &mut own, ahead, (one_thread, fast))
-                }))
-                .unwrap_or_else(|p| Err(crate::panic_text(&p)))
-            });
-            let mut drawer = match opened {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    eprintln!("the first frames weren't drawn ahead: {e}");
-                    None
-                }
             };
-            if let Some(d) = &mut drawer {
-                let drew = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    while d.tick < n && !p.cancelled() && d.step(true) {
-                        p.set(d.tick as f32 / n as f32);
-                    }
-                }));
-                eprintln!(
-                    "the first frames: {} ticks drawn ahead in {:.0} ms, pipelines made at ticks {}",
-                    d.tick,
-                    start.elapsed().as_secs_f64() * 1000.0,
-                    d.made_at()
-                );
-                if drew.is_err() {
-                    drawer = None;
-                }
-            }
-            // The lists from now: their pipelines aren't the first frames', and made meanwhile
-            // they'd have kept the processor from those (a cold first run has no saved list).
-            // They wait while a replay is drawn ahead.
-            let held = (drawer.is_some() && lookahead > n).then(|| own.hold_lists());
-            if !saved
-                && let Some(loaded) = &saved_lists
-            {
-                crate::pipelines::warm_with(&mut own, None, loaded);
-            }
-            let _ = give.send(own);
             // A replay goes on, ahead of the window's.
             let Some(mut d) = drawer else { return };
             let (from, start) = (d.tick, Instant::now());
@@ -443,5 +478,20 @@ mod tests {
         assert_eq!(step_at(100 + LEAD, Some(100), true), Step::Draw);
         assert_eq!(step_at(100 + MIN_LEAD + 1, Some(100), false), Step::Draw);
         assert_eq!(step_at(100 + MAX_LEAD + 1, Some(100), false), Step::Wait);
+    }
+
+    #[test]
+    fn take_reports_failed_when_sender_drops_without_renderer() {
+        let (tx, rx) = mpsc::channel();
+        let ahead = Ahead {
+            progress: Progress::new("starting"),
+            started: Instant::now(),
+            pace: Arc::new(Pace::default()),
+            own: rx,
+            thread: None,
+        };
+        assert!(matches!(ahead.take(), Take::Waiting));
+        drop(tx);
+        assert!(matches!(ahead.take(), Take::Failed));
     }
 }

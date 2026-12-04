@@ -97,53 +97,54 @@ impl Stats {
         self.presents.push_back((count, n, at));
     }
 
-    /// The present that last reached the screen, if it's new since the last call. `period` is
-    /// the display's refresh period when it's known to be fixed.
-    pub fn poll(
+    /// Appends the present that last reached the screen, if it's new since the last call, into
+    /// `out`. `period` is the display's refresh period when it's known to be fixed.
+    pub fn poll_into(
         &mut self,
         surface: &wgpu::Surface<'static>,
         period: Option<Duration>,
-    ) -> Vec<Displayed> {
+        out: &mut Vec<Displayed>,
+    ) {
         let Some(sc) = swap_chain(surface) else {
-            return Vec::new();
+            return;
         };
         let mut s = DXGI_FRAME_STATISTICS::default();
         // SAFETY: a live swap chain and a plain output.
         // A composed window's swap chain (not independent flip) reads all zeros: nothing shown
         // is named, and its frames keep the estimate.
         if unsafe { sc.GetFrameStatistics(&mut s) }.is_err() {
-            return Vec::new();
+            return;
         }
         let (qpc, now) = counter_now();
         if s.PresentCount == 0 || self.last == Some(s.PresentCount) {
-            return Vec::new();
+            return;
         }
         self.last = Some(s.PresentCount);
         let Some(&(_, number, presented)) = self.presents.iter().find(|p| p.0 == s.PresentCount)
         else {
-            return Vec::new();
+            return;
         };
         let behind = s.SyncRefreshCount.wrapping_sub(s.PresentRefreshCount);
         let back = match (behind, period) {
             (0, _) => Duration::ZERO,
             (1..=MOST_BEHIND, Some(p)) => p * behind,
-            _ => return Vec::new(),
+            _ => return,
         };
         let f = self.freq as f64;
         let Some(at) = super::instant_of(s.SyncQPCTime as f64 / f, qpc as f64 / f, now)
             .and_then(|t| t.checked_sub(back))
         else {
-            return Vec::new();
+            return;
         };
         // A frame can't show before its present call returned (less the flip's few
         // microseconds): a count that doesn't match the statistics' is left out.
         if at + Duration::from_millis(1) < presented {
-            return Vec::new();
+            return;
         }
-        vec![Displayed {
+        out.push(Displayed {
             number,
             at,
             exact: behind == 0,
-        }]
+        });
     }
 }

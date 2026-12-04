@@ -789,9 +789,20 @@ impl Restored {
         impl Drop for RestoreLock {
             fn drop(&mut self) {
                 if let Some(f) = self.file.take() {
-                    let _ = f.unlock();
-                    drop(f);
-                    let _ = std::fs::remove_file(&self.path);
+                    // On Unix, unlink while still holding the exclusive lock so no sibling
+                    // process can lock the unlinked inode and pass the acquire-side inode check.
+                    #[cfg(unix)]
+                    {
+                        let _ = std::fs::remove_file(&self.path);
+                        let _ = f.unlock();
+                        drop(f);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = f.unlock();
+                        drop(f);
+                        let _ = std::fs::remove_file(&self.path);
+                    }
                 }
             }
         }
@@ -799,33 +810,10 @@ impl Restored {
         lock_name.push(file_name);
         lock_name.push(".lock");
         let lock_path = dir.join(lock_name);
-        let _restore_lock = {
-            let lock_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path)?;
-            match lock_file.try_lock() {
-                Ok(()) => Some(RestoreLock {
-                    file: Some(lock_file),
-                    path: lock_path,
-                }),
-                Err(TryLockError::WouldBlock) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "another restore is already writing this file",
-                    )
-                    .into());
-                }
-                Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
-                    drop(lock_file);
-                    let _ = std::fs::remove_file(&lock_path);
-                    None
-                }
-                Err(TryLockError::Error(e)) => return Err(e.into()),
-            }
-        };
+        let _restore_lock = acquire_restore_lock(&lock_path)?.map(|file| RestoreLock {
+            file: Some(file),
+            path: lock_path,
+        });
 
         let recorded = self.header().crc32;
         let disc = self.into_disc()?;
@@ -911,6 +899,90 @@ impl Restored {
             let _ = d.sync_all();
         }
         Ok(())
+    }
+}
+
+/// Acquires a non-blocking exclusive lock at `lock_path`. On Unix, verifies the locked file
+/// descriptor still refers to the directory entry at `lock_path` so an unlink during a previous
+/// holder's teardown cannot let two processes lock different inodes simultaneously.
+fn acquire_restore_lock(lock_path: &Path) -> Result<Option<std::fs::File>, NKitError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for _ in 0..16 {
+            let lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
+            match lock_file.try_lock() {
+                Ok(()) => {
+                    let fd_meta = lock_file.metadata()?;
+                    match std::fs::metadata(lock_path) {
+                        Ok(path_meta)
+                            if path_meta.dev() == fd_meta.dev()
+                                && path_meta.ino() == fd_meta.ino() =>
+                        {
+                            return Ok(Some(lock_file));
+                        }
+                        Ok(_) => {
+                            let _ = lock_file.unlock();
+                            continue;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            let _ = lock_file.unlock();
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = lock_file.unlock();
+                            return Err(e.into());
+                        }
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "another restore is already writing this file",
+                    )
+                    .into());
+                }
+                Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
+                    drop(lock_file);
+                    let _ = std::fs::remove_file(lock_path);
+                    return Ok(None);
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another restore is already writing this file",
+        )
+        .into())
+    }
+    #[cfg(not(unix))]
+    {
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        match lock_file.try_lock() {
+            Ok(()) => Ok(Some(lock_file)),
+            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another restore is already writing this file",
+            )
+            .into()),
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
+                drop(lock_file);
+                let _ = std::fs::remove_file(lock_path);
+                Ok(None)
+            }
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 }
 

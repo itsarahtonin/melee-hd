@@ -21,8 +21,8 @@
 mod index;
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -183,12 +183,21 @@ fn last_frame(meta: &[u8]) -> Option<i64> {
     ubjson_int(meta.get(at..)?).map(|(v, _)| v)
 }
 
+/// Bounds on metadata strings extracted per key so malformed UBJSON cannot amplify memory beyond
+/// the 64 KiB tail read limit.
+const MAX_META_STRINGS: usize = 16;
+const MAX_META_STRING_BYTES: usize = 4096;
+
 /// Every string the metadata keeps under `key` (each player's `names.netplay` or
-/// `names.code`), in order, but empty ones and repeats.
+/// `names.code`), in order, but empty ones and repeats. Advances past each extracted string value
+/// so key-shaped bytes inside one value are never re-scanned.
 fn strings_after(meta: &[u8], key: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     let mut from = 0;
-    while let Some(p) = meta[from..].windows(key.len()).position(|w| w == key) {
+    while out.len() < MAX_META_STRINGS
+        && let Some(p) = meta[from..].windows(key.len()).position(|w| w == key)
+    {
         let at = from + p + key.len();
         from = at;
         if meta.get(at) != Some(&b'S') {
@@ -200,20 +209,51 @@ fn strings_after(meta: &[u8], key: &[u8]) -> Vec<String> {
         let Ok(len) = usize::try_from(len) else {
             continue;
         };
-        let Some(b) = meta.get(at + 1 + n..at + 1 + n + len) else {
+        let Some(end) = at
+            .checked_add(1)
+            .and_then(|x| x.checked_add(n))
+            .and_then(|x| x.checked_add(len))
+        else {
             continue;
         };
+        let Some(b) = meta.get(at + 1 + n..end) else {
+            continue;
+        };
+        from = end;
         let s = String::from_utf8_lossy(b).trim().to_owned();
         if !s.is_empty() && !out.contains(&s) {
+            if total_bytes.saturating_add(s.len()) > MAX_META_STRING_BYTES {
+                break;
+            }
+            total_bytes += s.len();
             out.push(s);
         }
     }
     out
 }
 
+/// Opens `path` only if it is a regular file (never blocking on a Unix FIFO / named pipe).
+fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Reads a replay's summary from its file: its first bytes and its end.
 pub fn read(path: &Path) -> Result<Summary, String> {
-    read_from(std::fs::File::open(path).map_err(|e| e.to_string())?)
+    read_from(open_regular(path).map_err(|e| e.to_string())?)
 }
 
 /// `n` bytes of `f` from `at`, fewer where it ends.
@@ -492,30 +532,86 @@ impl Entry {
     }
 }
 
-/// The replays in `dir` and its subfolders (to [`DEPTH`]), newest first.
-fn list(dir: &Path) -> std::io::Result<Vec<Entry>> {
-    let mut out = Vec::new();
-    walk(dir, dir, 0, &mut out)?;
-    out.sort_by(|a, b| (&b.date, &b.shown).cmp(&(&a.date, &a.shown)));
-    Ok(out)
+/// Wrapper ordering [`Entry`] by `(date, shown)` so a `BinaryHeap<Reverse<KeepEntry>>` retains
+/// the [`MOST`] newest entries in bounded memory regardless of directory traversal order.
+struct KeepEntry(Entry);
+
+impl KeepEntry {
+    fn key(&self) -> (&str, &str) {
+        (&self.0.date, &self.0.shown)
+    }
 }
 
-fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Entry>) -> std::io::Result<()> {
+impl PartialEq for KeepEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for KeepEntry {}
+
+impl PartialOrd for KeepEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KeepEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+struct Listed {
+    entries: Vec<Entry>,
+    total: usize,
+    truncated: bool,
+}
+
+/// The replays in `dir` and its subfolders (to [`DEPTH`]), newest first, keeping the [`MOST`]
+/// newest entries when more exist.
+fn list(dir: &Path) -> std::io::Result<Listed> {
+    list_capped(dir, MOST)
+}
+
+fn list_capped(dir: &Path, limit: usize) -> std::io::Result<Listed> {
+    let mut heap: BinaryHeap<Reverse<KeepEntry>> = BinaryHeap::new();
+    let mut total = 0usize;
+    walk(dir, dir, 0, limit, &mut heap, &mut total)?;
+    let mut entries: Vec<Entry> = heap.into_iter().map(|Reverse(k)| k.0).collect();
+    entries.sort_by(|a, b| (&b.date, &b.shown).cmp(&(&a.date, &a.shown)));
+    let truncated = total > entries.len();
+    Ok(Listed {
+        entries,
+        total,
+        truncated,
+    })
+}
+
+fn walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    limit: usize,
+    heap: &mut BinaryHeap<Reverse<KeepEntry>>,
+    total: &mut usize,
+) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
-        if out.len() >= MOST {
-            break;
-        }
         let Ok(e) = e else { continue };
         let path = e.path();
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_dir() {
             if depth < DEPTH {
                 // A subfolder that can't be read is left out.
-                let _ = walk(root, &path, depth + 1, out);
+                let _ = walk(root, &path, depth + 1, limit, heap, total);
             }
             continue;
         }
-        if !is_replay(&path) {
+        // Admit only regular files (or symlinks pointing to regular files), skipping FIFOs,
+        // sockets, and device nodes that could stall the reader thread on Unix.
+        let regular = kind.is_file()
+            || (kind.is_symlink() && std::fs::metadata(&path).is_ok_and(|m| m.is_file()));
+        if !regular || !is_replay(&path) {
             continue;
         }
         // On Windows the listing's own record: the file isn't opened.
@@ -529,7 +625,18 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Entry>) -> std::io:
             .unwrap_or(&path)
             .display()
             .to_string();
-        out.push(Entry::new(
+        *total += 1;
+        if limit == 0 {
+            continue;
+        }
+        if heap.len() == limit
+            && heap
+                .peek()
+                .is_some_and(|Reverse(oldest)| (date.as_str(), shown.as_str()) <= oldest.key())
+        {
+            continue;
+        }
+        let entry = Entry::new(
             path,
             shown,
             date,
@@ -537,7 +644,11 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Entry>) -> std::io:
                 .zip(written)
                 .and_then(|(m, w)| Key::new(m.len(), w)),
             meta.as_ref().is_some_and(in_cloud),
-        ));
+        );
+        if heap.len() == limit {
+            heap.pop();
+        }
+        heap.push(Reverse(KeepEntry(entry)));
     }
     Ok(())
 }
@@ -692,15 +803,40 @@ impl Reader {
 /// Minimum interval between `view()` re-sorts/re-filters while background indexing is active.
 const VIEW_THROTTLE: Duration = Duration::from_millis(250);
 
+/// Background directory walker so opening the Recordings tab never freezes the UI thread on
+/// cold HDDs, OneDrive folders, or network shares.
+struct Lister {
+    folder: PathBuf,
+    done: mpsc::Receiver<std::io::Result<Listed>>,
+}
+
+impl Lister {
+    fn start(folder: PathBuf) -> Option<Lister> {
+        let (tx, done) = mpsc::channel();
+        let target = folder.clone();
+        std::thread::Builder::new()
+            .name("recordings list".into())
+            .spawn(move || {
+                let _ = tx.send(list(&target));
+            })
+            .ok()?;
+        Some(Lister { folder, done })
+    }
+}
+
 /// The Recordings tab: the folder's replays as last listed, and the one chosen.
 pub struct Recordings {
     /// The folder the rows are from, once listed.
     listed: Option<PathBuf>,
     entries: Vec<Entry>,
+    /// Total replay count found on the last listing, and whether it exceeded [`MOST`].
+    total: usize,
+    truncated: bool,
     /// Why the folder couldn't be listed.
     error: Option<String>,
     chosen: Option<PathBuf>,
     reader: Option<Reader>,
+    lister: Option<Lister>,
     stale: bool,
     /// The search box's words.
     search: String,
@@ -724,9 +860,12 @@ impl Default for Recordings {
         Recordings {
             listed: None,
             entries: Vec::new(),
+            total: 0,
+            truncated: false,
             error: None,
             chosen: None,
             reader: None,
+            lister: None,
             stale: false,
             search: String::new(),
             sort: Sort::Date,
@@ -817,7 +956,7 @@ impl Drop for Store {
         if let (Some(index), Some(Some(file))) = (&mut self.index, &self.file)
             && index.dirty
         {
-            let text = index.prepare_save(Path::new(""), |_| true);
+            let text = index.prepare_save(Path::new(""), false, |_| true);
             self.saver.write(file.clone(), text);
         }
         self.saver.finish();
@@ -868,7 +1007,8 @@ impl Recordings {
             .get_or_insert_with(|| file.as_deref().map_or_else(Index::default, Index::load))
     }
 
-    /// Keeps the index if it changed, forgetting the listed folder's files gone since.
+    /// Keeps the index if it changed, forgetting the listed folder's files gone since (unless the
+    /// listing was capped at [`MOST`], in which case omitted files may still exist).
     fn save_index(&mut self) {
         let (Some(index), Some(Some(file)), Some(listed)) =
             (&mut self.store.index, &self.store.file, &self.listed)
@@ -876,37 +1016,37 @@ impl Recordings {
             return;
         };
         if index.dirty {
+            let prune = !self.truncated;
             let found: HashSet<&Path> = self.entries.iter().map(|e| e.path.as_path()).collect();
-            let text = index.prepare_save(listed, |p| found.contains(p));
+            let text = index.prepare_save(listed, prune, |p| found.contains(p));
             self.store.saver.write(file.clone(), text);
         }
     }
 
-    fn list_if_needed(&mut self, folder: &Path) {
-        if !self.stale && self.listed.as_deref() == Some(folder) {
-            return;
-        }
-        self.save_index();
-        self.stale = false;
-        self.listed = Some(folder.to_owned());
+    fn apply_listed(&mut self, folder: PathBuf, res: std::io::Result<Listed>) {
+        self.listed = Some(folder);
         self.reader = None;
         self.queued = None;
         self.view_stale = true;
         self.view_urgent = true;
-        match list(folder) {
-            Ok(mut entries) => {
+        match res {
+            Ok(mut listed) => {
                 // What the index knows of each file as it is: read already.
                 let index = self.index();
-                for e in &mut entries {
+                for e in &mut listed.entries {
                     if let Some(s) = e.key.and_then(|k| index.get(&e.path, k)) {
                         e.set_summary(State::Read(Ok(s.clone())));
                     }
                 }
-                self.entries = entries;
+                self.entries = listed.entries;
+                self.total = listed.total;
+                self.truncated = listed.truncated;
                 self.error = None;
             }
             Err(e) => {
                 self.entries.clear();
+                self.total = 0;
+                self.truncated = false;
                 self.error = Some(match e.kind() {
                     std::io::ErrorKind::NotFound => {
                         crate::text::Text::FolderMissing.get().to_owned()
@@ -919,6 +1059,63 @@ impl Recordings {
             self.view.clear();
             self.view_stale = false;
             self.view_urgent = false;
+        }
+    }
+
+    fn take_listed(&mut self) {
+        let got = match &self.lister {
+            Some(l) => match l.done.try_recv() {
+                Ok(res) => Some(Some(res)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        if let Some(res) = got {
+            let lister = self.lister.take().expect("lister");
+            if let Some(res) = res {
+                self.apply_listed(lister.folder, res);
+            }
+        }
+    }
+
+    fn list_if_needed(&mut self, folder: &Path) {
+        self.take_listed();
+        if !self.stale && self.listed.as_deref() == Some(folder) {
+            return;
+        }
+        if !self.stale && self.lister.as_ref().is_some_and(|l| l.folder == folder) {
+            return;
+        }
+        self.save_index();
+        self.stale = false;
+        if self.listed.as_deref() != Some(folder) {
+            self.entries.clear();
+            self.total = 0;
+            self.truncated = false;
+            self.error = None;
+            self.reader = None;
+            self.queued = None;
+            self.view.clear();
+        }
+        if let Some(lister) = Lister::start(folder.to_owned()) {
+            self.lister = Some(lister);
+        } else {
+            // Thread spawn failed: fall back synchronously rather than leaving the tab empty.
+            let res = list(folder);
+            self.apply_listed(folder.to_owned(), res);
+        }
+    }
+
+    #[cfg(test)]
+    fn list_sync(&mut self, folder: &Path) {
+        self.list_if_needed(folder);
+        if let Some(lister) = self.lister.take() {
+            let res = lister
+                .done
+                .recv_timeout(Duration::from_secs(60))
+                .expect("lister finished");
+            self.apply_listed(lister.folder, res);
         }
     }
 
@@ -1038,10 +1235,12 @@ impl Recordings {
         self.view_urgent = true;
     }
 
-    /// Whether the tab needs another repaint soon (background reads in flight, or a throttled view
-    /// rebuild pending for a non-empty, error-free listing).
+    /// Whether the tab needs another repaint soon (background folder walk or summary reads in
+    /// flight, or a throttled view rebuild pending for a non-empty, error-free listing).
     fn needs_repaint(&self) -> bool {
-        self.reading() || (self.view_stale && self.error.is_none() && !self.entries.is_empty())
+        self.lister.is_some()
+            || self.reading()
+            || (self.view_stale && self.error.is_none() && !self.entries.is_empty())
     }
 
     /// Lays the tab out for the replays in `folder` (`custom`: picked rather than the replays
@@ -1147,9 +1346,18 @@ impl Recordings {
                 crate::text::Text::ReadingForSearch.with(&[("done", &done), ("total", &total)]),
             );
         }
+        if self.truncated {
+            ui.weak(format!(
+                "Showing the {} newest of {} replays.",
+                self.entries.len(),
+                self.total
+            ));
+        }
         ui.add_space(8.0);
         if let Some(e) = &self.error {
             ui.weak(e);
+        } else if self.entries.is_empty() && self.lister.is_some() {
+            ui.spinner();
         } else if self.entries.is_empty() {
             ui.weak(crate::text::Text::NoReplays.get());
         } else {
@@ -1365,7 +1573,7 @@ mod tests {
             "Fox vs Marth (CPU 7)"
         );
         // Every one reads, and agrees with the whole file's parse.
-        for e in list(&dir).unwrap() {
+        for e in list(&dir).unwrap().entries {
             let s = read(&e.path).unwrap();
             let bytes = std::fs::read(&e.path).unwrap();
             let r = melee_slippi::Replay::parse(&bytes).unwrap();
@@ -1469,9 +1677,20 @@ mod tests {
     #[test]
     fn a_slpz_reads_as_its_slp() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench");
-        let mut files: Vec<PathBuf> = list(&dir).unwrap().into_iter().map(|e| e.path).collect();
+        let mut files: Vec<PathBuf> = list(&dir)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
         if let Some(d) = std::env::var_os("SLIPPI_REPLAYS") {
-            files.extend(list(Path::new(&d)).unwrap().into_iter().map(|e| e.path));
+            files.extend(
+                list(Path::new(&d))
+                    .unwrap()
+                    .entries
+                    .into_iter()
+                    .map(|e| e.path),
+            );
         }
         let mut n = 0;
         for p in &files {
@@ -1704,7 +1923,7 @@ mod tests {
         let folder = dir.join("replays");
         std::fs::create_dir_all(folder.join("bench")).unwrap();
         let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench");
-        for e in list(&bench).unwrap() {
+        for e in list(&bench).unwrap().entries {
             std::fs::copy(&e.path, folder.join("bench").join(&e.shown)).unwrap();
         }
         // And one compressed.
@@ -1713,7 +1932,7 @@ mod tests {
         std::fs::write(folder.join("fox-fox-fd.slpz"), slpz).unwrap();
         let mut replays = None;
         if let Some(d) = std::env::var_os("SLIPPI_REPLAYS") {
-            let found = list(Path::new(&d)).unwrap();
+            let found = list(Path::new(&d)).unwrap().entries;
             replays = found
                 .first()
                 .map(|e| Path::new(&d).join(Path::new(&e.shown).parent().unwrap()));
@@ -1725,7 +1944,7 @@ mod tests {
                 search: "fox".into(),
                 ..Default::default()
             };
-            tab.list_if_needed(folder);
+            tab.list_sync(folder);
             tab
         };
         for folder in std::iter::once(folder.clone()).chain(replays) {
@@ -1896,7 +2115,7 @@ mod tests {
             store: Store::at(None),
             ..Default::default()
         };
-        tab.list_if_needed(&empty);
+        tab.list_sync(&empty);
         assert!(tab.error.is_none());
         assert!(tab.entries.is_empty());
         assert!(tab.view.is_empty());
@@ -1906,7 +2125,7 @@ mod tests {
         tab.sort_by(Sort::Stage);
         assert!(!tab.needs_repaint());
 
-        tab.list_if_needed(&missing);
+        tab.list_sync(&missing);
         assert!(tab.error.is_some());
         assert!(tab.entries.is_empty());
         assert!(tab.view.is_empty());
@@ -1914,6 +2133,66 @@ mod tests {
         assert!(!tab.needs_repaint(), "missing folder must not spin repaint");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strings_after_advances_past_values_and_caps_total_bytes() {
+        let key = b"U\x04code";
+        // Key-shaped bytes nested inside a single string value must not be re-scanned.
+        let mut inner = Vec::new();
+        for i in 0..8 {
+            inner.extend_from_slice(key);
+            inner.push(b'S');
+            inner.push(b'U');
+            inner.push(4);
+            inner.extend_from_slice(format!("A#{i:02}").as_bytes());
+        }
+        let mut meta = Vec::new();
+        meta.extend_from_slice(key);
+        meta.push(b'S');
+        meta.push(b'I');
+        meta.extend_from_slice(&(inner.len() as u16).to_be_bytes());
+        meta.extend_from_slice(&inner);
+        let got = strings_after(&meta, key);
+        assert_eq!(got.len(), 1);
+
+        // Many distinct large values are capped by count and total byte budget.
+        let mut big = Vec::new();
+        for i in 0..32u8 {
+            big.extend_from_slice(key);
+            big.push(b'S');
+            big.push(b'I');
+            big.extend_from_slice(&512u16.to_be_bytes());
+            big.push(b'A' + (i % 26));
+            big.resize(big.len() + 511, b'x');
+        }
+        let capped = strings_after(&big, key);
+        let bytes: usize = capped.iter().map(String::len).sum();
+        assert!(capped.len() <= MAX_META_STRINGS);
+        assert!(bytes <= MAX_META_STRING_BYTES);
+    }
+
+    #[test]
+    fn list_capped_retains_newest_across_subfolders() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-recordings-cap-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("2023-01")).unwrap();
+        std::fs::create_dir_all(dir.join("2026-12")).unwrap();
+        std::fs::write(dir.join("2023-01").join("Game_20230101T000001.slp"), b"").unwrap();
+        std::fs::write(dir.join("2023-01").join("Game_20230101T000002.slp"), b"").unwrap();
+        std::fs::write(dir.join("2026-12").join("Game_20261204T120000.slp"), b"").unwrap();
+        std::fs::write(dir.join("Game_20261204T130000.slp"), b"").unwrap();
+
+        let listed = list_capped(&dir, 2).unwrap();
+        assert!(listed.truncated);
+        assert_eq!(listed.total, 4);
+        assert_eq!(listed.entries.len(), 2);
+        assert_eq!(listed.entries[0].date, "2026-12-04 13:00");
+        assert_eq!(listed.entries[1].date, "2026-12-04 12:00");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
