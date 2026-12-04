@@ -111,6 +111,22 @@ check_path() {
     done
 }
 
+# Checks newline-separated paths in $1 against configured private names in one git grep pass.
+check_path_names() {
+    local file=$1 p st
+    [ ${#names[@]} -gt 0 ] || return 0
+    [ -s "$file" ] || return 0
+    LC_ALL=C git -C "$(dirname "$file")" grep --no-index --no-color -h -F -i ${names[@]+"${names[@]}"} -- "$(basename "$file")" >"$tmp/path_hits"
+    st=$?
+    if [ $st -gt 1 ]; then
+        echo "path-guard: git grep failed while scanning paths ($st)" >&2
+        exit 2
+    fi
+    while IFS= read -r p; do
+        [ -n "$p" ] && report "$p: path contains a configured personal name"
+    done <"$tmp/path_hits"
+}
+
 # Reads "SIZE PATH" lines.
 check_sizes() {
     local size path l ok
@@ -135,42 +151,72 @@ scan_index() {
 case $mode in
     commit | merge)
         what="the $mode"
-        git -c core.quotepath=off ls-files -s >"$tmp/ls"
-        while IFS=$'\t' read -r meta path; do
+        git ls-files -s -z >"$tmp/ls" || { echo "path-guard: git ls-files failed" >&2; exit 2; }
+        : >"$tmp/paths"
+        while IFS= read -r -d '' entry; do
+            meta=${entry%%$'\t'*}
+            path=${entry#*$'\t'}
             check_path "$path"
-        done <"$tmp/ls"
-        # Mode, blob and stage, then the path; submodules (160000) have no blob here.
-        while IFS=$'\t' read -r meta path; do
+            printf '%s\n' "$path" >>"$tmp/paths"
             set -- $meta
             [ "$1" = 160000 ] || printf '%s %s\n' "$2" "$path"
-        done <"$tmp/ls" | git cat-file --batch-check='%(objectsize) %(rest)' >"$tmp/sizes"
-        check_sizes <"$tmp/sizes"
+        done <"$tmp/ls" >"$tmp/bloblist"
+        check_path_names "$tmp/paths"
+        if [ -s "$tmp/bloblist" ]; then
+            git cat-file --batch-check='%(objectsize) %(rest)' <"$tmp/bloblist" >"$tmp/sizes" || {
+                echo "path-guard: git cat-file failed" >&2
+                exit 2
+            }
+            check_sizes <"$tmp/sizes"
+        fi
         scan_index
         ;;
     push)
         what="the push to $remote"
         export GIT_INDEX_FILE="$tmp/index"
         zero='^0+$'
+        : >"$tmp/paths"
         while read -r _ lsha _ rsha; do
             [[ $lsha =~ $zero ]] && continue
             excl=(--not --remotes="$remote")
             if ! [[ $rsha =~ $zero ]] && git cat-file -e "$rsha^{commit}" 2>/dev/null; then
                 excl+=("$rsha")
             fi
+            git -c core.quotepath=off log -m --no-renames --diff-filter=A --name-only --format= "$lsha" "${excl[@]}" >"$tmp/added" || {
+                echo "path-guard: git log failed while scanning push" >&2
+                exit 2
+            }
             while IFS= read -r path; do
-                [ -n "$path" ] && check_path "$path"
-            done < <(git -c core.quotepath=off log -m --no-renames --diff-filter=A --name-only --format= "$lsha" "${excl[@]}" | sort -u)
-            git rev-list --objects "$lsha" "${excl[@]}" |
-                git cat-file --batch-check='%(objecttype) %(objectname) %(objectsize) %(rest)' |
-                while read -r type sha size path; do
-                    [ "$type" = blob ] && printf '%s %s %s\n' "$sha" "$size" "$path"
-                done >>"$tmp/blobs"
+                if [ -n "$path" ]; then
+                    check_path "$path"
+                    printf '%s\n' "$path" >>"$tmp/paths"
+                fi
+            done < <(sort -u "$tmp/added")
+            git rev-list --objects "$lsha" "${excl[@]}" >"$tmp/objs" || {
+                echo "path-guard: git rev-list failed while scanning push" >&2
+                exit 2
+            }
+            git cat-file --batch-check='%(objecttype) %(objectname) %(objectsize) %(rest)' <"$tmp/objs" >"$tmp/objmeta" || {
+                echo "path-guard: git cat-file failed while scanning push" >&2
+                exit 2
+            }
+            while read -r type sha size path; do
+                [ "$type" = blob ] && printf '%s %s %s\n' "$sha" "$size" "$path"
+            done <"$tmp/objmeta" >>"$tmp/blobs"
         done
+        check_path_names "$tmp/paths"
         if [ -s "$tmp/blobs" ]; then
             while read -r sha size path; do printf '%s %s\n' "$size" "$path"; done <"$tmp/blobs" >"$tmp/sizes"
             check_sizes <"$tmp/sizes"
             while read -r sha size path; do printf '100644 %s\t%s/%s\n' "$sha" "$sha" "$path"; done <"$tmp/blobs" |
-                git update-index --add --index-info
+                git update-index --add --index-info || {
+                    echo "path-guard: git update-index failed while preparing push scan" >&2
+                    exit 2
+                }
+            if [ ! -f "$tmp/index" ]; then
+                echo "path-guard: scratch push index was not created" >&2
+                exit 2
+            fi
             scan_index
         fi
         ;;

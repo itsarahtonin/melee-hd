@@ -182,7 +182,17 @@ fn cargo(args: &[&str]) -> Result<std::process::Output, String> {
             if o.status.success() {
                 Ok(o)
             } else {
-                Err(format!("cargo {} failed", args.join(" ")))
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                let tail = stderr.trim();
+                if tail.is_empty() {
+                    Err(format!("cargo {} failed ({})", args.join(" "), o.status))
+                } else {
+                    Err(format!(
+                        "cargo {} failed ({}): {tail}",
+                        args.join(" "),
+                        o.status
+                    ))
+                }
             }
         })
 }
@@ -283,6 +293,9 @@ fn install_with(
             shown(&aside)
         );
         if let Err(e) = rename(&new, &dest) {
+            // Best-effort restore of the previous working executable so a failed install never
+            // leaves dist/ without a player binary.
+            let _ = rename(&aside, &dest);
             let _ = std::fs::remove_file(&new);
             return Err(format!("{}: {e}", shown(&dest)));
         }
@@ -823,8 +836,8 @@ mod tests {
         assert!(!dest.exists());
         assert!(!new.exists());
 
-        // Replacement retry rename fails after moving the existing copy aside: error is returned
-        // and temp file removed.
+        // Replacement retry rename fails after moving the existing copy aside: error is returned,
+        // temp file is removed, and the previous working executable is restored.
         std::fs::write(&dest, "old").unwrap();
         let mut calls = 0;
         let err = install_with(&built, &out, |from, to| {
@@ -835,17 +848,18 @@ mod tests {
                     "in use",
                 )),
                 2 => std::fs::rename(from, to),
-                _ => Err(std::io::Error::new(
+                3 => Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "retry blocked",
                 )),
+                _ => std::fs::rename(from, to),
             }
         })
         .unwrap_err();
-        assert_eq!(calls, 3);
+        assert_eq!(calls, 4);
         assert!(err.contains(&dest.display().to_string()), "{err}");
         assert!(err.contains("retry blocked"), "{err}");
-        assert!(!dest.exists());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
         assert!(!new.exists());
 
         let _ = std::fs::remove_dir_all(&dir);

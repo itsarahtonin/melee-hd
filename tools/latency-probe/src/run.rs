@@ -642,14 +642,24 @@ fn probe(o: &Options, hwnd: HWND) -> Result<(), String> {
         }
         let mut rng = Rng(now_ms().to_bits() | 1);
         let mut missed = 0;
+        struct KeyUpGuard(bool);
+        impl Drop for KeyUpGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    send_key(VK_F9, true);
+                }
+            }
+        }
         for i in 0..o.presses {
             std::thread::sleep(rng.between(40, 100));
             if !bring_forward(hwnd) {
                 return Err(format!("the player's window lost the front at press {i}"));
             }
+            let mut key_down = KeyUpGuard(false);
             for down in [true, false] {
                 let sent_ms = now_ms();
                 send_key(VK_F9, !down);
+                key_down.0 = down;
                 let seen = screen.answer(sent_ms, down, Duration::from_millis(500));
                 presses.push(Press {
                     down,

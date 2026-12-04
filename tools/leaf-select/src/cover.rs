@@ -400,7 +400,39 @@ pub fn run_all(
                         break;
                     };
                     let r = match exes.get(crate::crates::BINARY) {
-                        Some(exe) => run(tree, job, exe, reach_dir, o),
+                        Some(exe) => {
+                            let stale = std::fs::metadata(exe)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|built| {
+                                    let mut files: BTreeSet<String> = tree
+                                        .index
+                                        .files
+                                        .iter()
+                                        .map(|f| f.rel.clone())
+                                        .collect();
+                                    files.extend(tree.whole.iter().cloned());
+                                    files.extend(test_sources(&tree.root, &job.test));
+                                    files.into_iter().find(|f| {
+                                        std::fs::metadata(tree.root.join(f))
+                                            .and_then(|m| m.modified())
+                                            .ok()
+                                            .is_some_and(|t| t > built)
+                                    })
+                                });
+                            if let Some(changed) = stale {
+                                Ran {
+                                    job: job.name.clone(),
+                                    passed: false,
+                                    secs: 0,
+                                    note: format!(
+                                        "stale coverage binary ({changed} changed after build; rebuild first)"
+                                    ),
+                                }
+                            } else {
+                                run(tree, job, exe, reach_dir, o)
+                            }
+                        }
                         None => Ran {
                             job: job.name.clone(),
                             passed: false,

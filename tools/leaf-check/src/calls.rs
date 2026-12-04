@@ -206,6 +206,19 @@ fn run_checks(
         return Vec::new();
     };
     if paths.is_empty() {
+        if !std::path::Path::new(dir).is_dir() {
+            melee_local_data::skip!(
+                "capture folder {dir:?} is missing for {func} ({})",
+                melee_capture::pack::holdings(dir)
+            );
+            return Vec::new();
+        }
+        if min_compared > 0 {
+            panic!(
+                "no saved calls of {func} in {dir:?}, expected at least {min_compared} ({})",
+                melee_capture::pack::holdings(dir)
+            );
+        }
         // A set without this function's calls is one of many a check runs, not missing data.
         eprintln!(
             "no saved calls of {func}: skipping ({})",
@@ -528,6 +541,13 @@ pub fn run_variants_in(dir: &str, func: &str, variants: &[Variant]) -> Vec<Vec<R
         return variants.iter().map(|_| Vec::new()).collect();
     };
     if paths.is_empty() {
+        if !std::path::Path::new(dir).is_dir() {
+            melee_local_data::skip!(
+                "capture folder {dir:?} is missing for {func} ({})",
+                melee_capture::pack::holdings(dir)
+            );
+            return variants.iter().map(|_| Vec::new()).collect();
+        }
         // A set without this function's calls is one of many a check runs, not missing data.
         eprintln!(
             "no saved calls of {func}: skipping ({})",

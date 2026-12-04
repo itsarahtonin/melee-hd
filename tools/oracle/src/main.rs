@@ -311,6 +311,10 @@ fn trace_check(trace_path: &str, replay_path: &str) -> ExitCode {
         println!("  replay (port, x, y, percent bits): {players:08X?}");
         println!("  trace: {:08X?}", seen[tick]);
     }
+    if checked == 0 {
+        eprintln!("trace-check failed: zero replay frames overlapped with the trace");
+        return ExitCode::FAILURE;
+    }
     if first_bad.is_some() {
         return ExitCode::FAILURE;
     }

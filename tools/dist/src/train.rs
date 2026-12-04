@@ -70,7 +70,10 @@ pub fn train(
         let mut child = Command::new(exe)
             .args(&args)
             .current_dir(work)
-            .env("LLVM_PROFILE_FILE", raw.join("%p-%m.profraw"))
+            .env(
+                "LLVM_PROFILE_FILE",
+                raw.join(format!("{i:02}-%p-%m.profraw")),
+            )
             .env("SSBM_DISC", disc)
             .env("MELEE_HD_SETTINGS", &settings)
             .env("MELEE_HD_CACHE", &cache)

@@ -807,12 +807,18 @@ pub fn session(args: &[&str]) -> ExitCode {
                     .split(',')
                     .map(|t| t.parse::<u32>().expect("--snapshot TICK[,TICK...]")),
             ),
-            "--ignore" => ignore.extend(
-                it.next()
-                    .expect("--ignore TEXT[,TEXT...]")
-                    .split(',')
-                    .map(str::to_owned),
-            ),
+            "--ignore" => {
+                let raw = it.next().expect("--ignore TEXT[,TEXT...]");
+                let mut added = 0;
+                for pat in raw.split(',').filter(|s| !s.is_empty()) {
+                    ignore.push(pat.to_owned());
+                    added += 1;
+                }
+                assert!(
+                    added > 0,
+                    "--ignore requires at least one non-empty pattern"
+                );
+            }
             "--stand-in" => {
                 let spec = it.next().expect("--stand-in ADDR[=VALUE]");
                 let (addr, value) = match spec.split_once('=') {

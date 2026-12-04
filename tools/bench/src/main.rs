@@ -264,7 +264,7 @@ fn run(args: Vec<String>) -> std::process::ExitCode {
         Some("seed-search") => return search::main(&args[1..]),
         Some("record-match") => return search::record(&args[1..]),
         #[cfg(windows)]
-        Some("player") => player::main(&args[1..]),
+        Some("player") => return player::main(&args[1..]),
         Some("snapshot-match") => native::snapshots(&args[1..]),
         Some("alloc-sites") => native::alloc_sites(&args[1..]),
         Some("rollback-split") => native::rollback_split(&args[1..]),

@@ -78,6 +78,8 @@ pub enum Finding {
     },
     /// A file under a forbidden folder.
     Forbidden { path: String, dir: String },
+    /// A tracked path whose filename contains a configured personal name.
+    NameInPath { path: String, name: String },
     /// A file over the size limit.
     Large { path: String, size: u64, max: u64 },
 }
@@ -93,6 +95,9 @@ impl fmt::Display for Finding {
             } => write!(f, "{path}:{line}:{column}: `{text}`"),
             Finding::Forbidden { path, dir } => {
                 write!(f, "{path}: under {dir}, which is never committed")
+            }
+            Finding::NameInPath { path, name } => {
+                write!(f, "{path}: path contains configured name `{name}`")
             }
             Finding::Large { path, size, max } => {
                 write!(f, "{path}: {size} bytes, over the {max}-byte limit")
@@ -190,6 +195,17 @@ pub fn check(root: &Path, config: &Config, names: &[String]) -> Result<Vec<Findi
                     path: path.to_owned(),
                     dir: dir.clone(),
                 });
+            }
+        }
+        if !names.is_empty() {
+            let path_low = path.to_ascii_lowercase();
+            for name in names {
+                if !name.is_empty() && path_low.contains(&name.to_ascii_lowercase()) {
+                    found.push(Finding::NameInPath {
+                        path: path.to_owned(),
+                        name: name.clone(),
+                    });
+                }
             }
         }
         if mode != "160000" {
@@ -354,5 +370,38 @@ mod tests {
         assert!(c.allows("/Users/USER"));
         assert!(c.allows(r"\Users\\USER."));
         assert!(!c.allows(concat!("/Users/", "USERNAME")));
+    }
+
+    #[test]
+    fn configured_name_in_tracked_filename_is_flagged() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-path-guard-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.join("SecretAlias_notes.txt"), "clean body\n").unwrap();
+        run(&["add", "SecretAlias_notes.txt"]);
+        let config = Config {
+            deny: vec!["NOMATCH_SENTINEL".into()],
+            max_size: 1024,
+            ..Config::default()
+        };
+        let found = check(&dir, &config, &["secretalias".into()]).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            found.iter().any(|f| matches!(
+                f,
+                Finding::NameInPath { path, .. } if path == "SecretAlias_notes.txt"
+            )),
+            "expected NameInPath finding, got {found:?}"
+        );
     }
 }

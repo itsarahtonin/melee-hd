@@ -399,17 +399,23 @@ fn compare(ours: &[Sample], theirs: &[Sample], window: f64) -> Result<bool, Stri
         all.max,
         all.share()
     );
-    match first_diff {
-        Some(i) => println!(
+    let truncated = n < ours.len();
+    match (first_diff, truncated) {
+        (Some(i), _) => println!(
             "first difference at our sample {i} (frame {}, +{}): ours {:?}, theirs {:?}",
             i / melee_audio::FRAME_SAMPLES,
             i % melee_audio::FRAME_SAMPLES,
             ours[i],
             theirs[offset + i]
         ),
-        None => println!("sample-exact"),
+        (None, true) => println!(
+            "overlap exact on {n} of {} samples ({} trailing samples uncompared because reference ended early)",
+            ours.len(),
+            ours.len() - n
+        ),
+        (None, false) => println!("sample-exact"),
     }
-    Ok(first_diff.is_none())
+    Ok(first_diff.is_none() && !truncated)
 }
 
 fn main() -> ExitCode {

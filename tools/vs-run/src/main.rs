@@ -40,7 +40,7 @@ fn run(args: Vec<String>) -> ExitCode {
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--from" => from = it.next(),
+            "--from" => from = Some(it.next().expect("--from CAPTURE.call")),
             "--frames" => frames = it.next().and_then(|n| n.parse().ok()).expect("--frames N"),
             _ => pos.push(a),
         }

@@ -257,7 +257,13 @@ fn args_dir(args: &[String]) -> (PathBuf, usize, Vec<String>, Option<u64>) {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dir" => dir = it.next().cloned(),
-            "--runs" => runs = it.next().and_then(|n| n.parse().ok()).expect("--runs N"),
+            "--runs" => {
+                runs = it
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .filter(|&n| n > 0)
+                    .expect("--runs N (N >= 1)");
+            }
             "--every" => every = it.next().and_then(|n| n.parse().ok()),
             _ => names.push(a.clone()),
         }
@@ -406,7 +412,12 @@ pub fn main(args: &[String]) {
             }
             let mut sorted = speeds.clone();
             sorted.sort_by(f64::total_cmp);
-            let median = sorted[sorted.len() / 2];
+            let mid = sorted.len() / 2;
+            let median = if sorted.len().is_multiple_of(2) {
+                (sorted[mid - 1] + sorted[mid]) * 0.5
+            } else {
+                sorted[mid]
+            };
             let all: Vec<String> = speeds.iter().map(|s| format!("{s:.0}")).collect();
             let in_sync = if sync.iter().all(|&s| s) {
                 "yes".to_owned()

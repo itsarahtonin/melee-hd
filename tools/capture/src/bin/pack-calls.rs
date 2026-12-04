@@ -207,16 +207,14 @@ fn pack_dir(o: &Options, dir: &Path) -> Result<String, String> {
         .as_ref()
         .filter(|_| o.verify_only || (new_files == 0 && !o.force))
     {
-        // Every file must read back from the pack; calls whose files are gone are its own.
-        let in_files: Vec<(String, Source)> = calls
-            .into_iter()
-            .filter(|c| matches!(c.1, Source::File(_)))
-            .collect();
-        for (name, source) in &in_files {
+        // Every loose file must read back identically; pack-only calls must also decode cleanly so
+        // `--verify` detects corrupt compressed blocks even after loose files are removed.
+        for (name, source) in &calls {
             let call = p
                 .call(name)
-                .ok_or_else(|| format!("{}/{name}: not in the pack", dir.display()))?;
-            if call.to_bytes() != original(name, source, None)? {
+                .ok_or_else(|| format!("{}/{name}: not in the pack or corrupt", dir.display()))?;
+            if matches!(source, Source::File(_)) && call.to_bytes() != original(name, source, None)?
+            {
                 return Err(format!("{}/{name}: reads back different", dir.display()));
             }
         }

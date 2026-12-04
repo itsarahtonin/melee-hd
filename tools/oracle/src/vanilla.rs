@@ -30,7 +30,13 @@ pub fn vs_heap(args: &[&str]) -> ExitCode {
     let mut it = args.iter();
     while let Some(&a) = it.next() {
         match a {
-            "--stage" => stage = it.next().and_then(|s| s.parse::<u16>().ok()),
+            "--stage" => {
+                stage = Some(
+                    it.next()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .expect("--stage ID"),
+                );
+            }
             // PORT:CKIND[:LEVEL], the port from 0, in the costume and team defaults: a human
             // player, or a computer player at LEVEL as the character select screen sets it.
             "--player" => {

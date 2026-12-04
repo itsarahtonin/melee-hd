@@ -169,13 +169,25 @@ impl Golden {
         for h in &self.hashes {
             bytes.extend_from_slice(&h.to_le_bytes());
         }
-        // Written whole, then renamed over the old one.
-        let tmp = path.with_extension("golden.tmp");
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
+        // Written whole to a unique sibling temp file with cleanup on error, then renamed over.
+        let tmp = path.with_extension(format!("golden.{}.tmp", std::process::id()));
+        struct TmpGuard(PathBuf, bool);
+        impl Drop for TmpGuard {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+        }
+        let mut guard = TmpGuard(tmp, true);
+        {
+            let mut f = std::fs::File::create(&guard.0)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&guard.0, path)?;
+        guard.1 = false;
+        Ok(())
     }
 
     /// The golden at `path`, or why it can't be read.

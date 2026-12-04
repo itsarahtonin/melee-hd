@@ -178,7 +178,7 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()
         file.sync_all()?;
     }
     if replace {
-        std::fs::rename(&guard.path, path)?;
+        rename_with_retry(&guard.path, path)?;
         guard.disarm();
     } else {
         match std::fs::hard_link(&guard.path, path) {
@@ -204,6 +204,37 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let retryable = |e: &io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                || matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                )
+        };
+        let mut last_err = None;
+        for delay_ms in [0u64, 20, 40, 80, 160] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if retryable(&e) => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.expect("loop ran at least once"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
 }
 
 fn string(o: &mut Vec<u8>, s: &str) {

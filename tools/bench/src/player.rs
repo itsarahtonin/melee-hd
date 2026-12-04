@@ -134,22 +134,22 @@ fn row(name: &str, text: &str) -> String {
     )
 }
 
-pub fn main(args: &[String]) {
+pub fn main(args: &[String]) -> std::process::ExitCode {
     let o = match parse(args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{e}\n{USAGE}");
-            return;
+            return std::process::ExitCode::FAILURE;
         }
     };
     let disc = std::env::var("SSBM_DISC").unwrap_or_default();
     if disc.is_empty() {
         eprintln!("SSBM_DISC names the disc");
-        return;
+        return std::process::ExitCode::FAILURE;
     }
     if let Err(e) = std::fs::create_dir_all(&o.out) {
         eprintln!("{}: {e}", o.out.display());
-        return;
+        return std::process::ExitCode::FAILURE;
     }
     let exe = o.exe.to_string_lossy().into_owned();
     let dir = o
@@ -192,7 +192,7 @@ pub fn main(args: &[String]) {
                             Ok(p) => p,
                             Err(e) => {
                                 eprintln!("{exe}: {e}");
-                                return;
+                                return std::process::ExitCode::FAILURE;
                             }
                         };
                         let limit = Duration::from_secs(u64::from(o.ticks) / 60 + 120);
@@ -239,6 +239,7 @@ pub fn main(args: &[String]) {
         println!("{r}");
     }
     println!("reports in {}", o.out.display());
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]

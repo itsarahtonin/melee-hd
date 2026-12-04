@@ -312,14 +312,27 @@ impl Sums {
 /// block, or a line across a block's edge, and leave this small; a region drawn in another
 /// color, a draw missing or moved by pixels don't. Blocks of [`BLOCK`] of the console's pixels,
 /// row by row.
+/// Block top-left coordinates along an axis of length `len` for step `side`, adding a final
+/// clamped block when `len` isn't a multiple of `side` so edge strips (e.g. 854 px widescreen) are
+/// always checked.
+fn block_starts(len: usize, side: usize) -> Vec<usize> {
+    let mut starts: Vec<usize> = (0..len / side).map(|i| i * side).collect();
+    if len >= side && !len.is_multiple_of(side) {
+        starts.push(len - side);
+    }
+    starts
+}
+
 pub fn block_differences(a: &[u8], b: &[u8], w: u32, h: u32, scale: u32) -> Vec<f32> {
     let lin = linear_table();
     let (sa, sb) = (Sums::new(a, w, &lin), Sums::new(b, w, &lin));
     let side = (BLOCK * scale.max(1)) as usize;
     let (w, h) = (w as usize, h as usize);
-    let mut out = Vec::with_capacity((w / side) * (h / side));
-    for by in (0..h / side).map(|y| y * side) {
-        for bx in (0..w / side).map(|x| x * side) {
+    let xs = block_starts(w, side);
+    let ys = block_starts(h, side);
+    let mut out = Vec::with_capacity(xs.len() * ys.len());
+    for &by in &ys {
+        for &bx in &xs {
             let ma = sa.mean(bx, by, side);
             let la = lab_linear(ma);
             let mut best = f64::INFINITY;
@@ -345,9 +358,12 @@ pub fn block_differences(a: &[u8], b: &[u8], w: u32, h: u32, scale: u32) -> Vec<
 /// console's pixels, row by row.
 fn block_means(v: &[f32], w: u32, h: u32, scale: u32) -> Vec<f32> {
     let side = BLOCK * scale.max(1);
-    let mut out = Vec::with_capacity(((w / side) * (h / side)) as usize);
-    for by in (0..h / side).map(|y| y * side) {
-        for bx in (0..w / side).map(|x| x * side) {
+    let xs = block_starts(w as usize, side as usize);
+    let ys = block_starts(h as usize, side as usize);
+    let mut out = Vec::with_capacity(xs.len() * ys.len());
+    for &by in &ys {
+        for &bx in &xs {
+            let (bx, by) = (bx as u32, by as u32);
             let mut sum = 0f64;
             for y in by..by + side {
                 let row = (y * w + bx) as usize;

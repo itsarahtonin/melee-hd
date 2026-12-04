@@ -495,9 +495,21 @@ pub fn diff(args: &[&str]) -> ExitCode {
                     .map(Some)
                     .expect("--check-rescan N")
             }
-            "--from" => from = it.next().and_then(|t| t.parse::<u32>().ok()),
+            "--from" => {
+                from = Some(
+                    it.next()
+                        .and_then(|t| t.parse::<u32>().ok())
+                        .expect("--from TICK"),
+                );
+            }
             "--ticks" => limit = it.next().and_then(|t| t.parse().ok()).expect("--ticks N"),
-            "--against" => against = it.next().and_then(|t| t.parse::<u32>().ok()),
+            "--against" => {
+                against = Some(
+                    it.next()
+                        .and_then(|t| t.parse::<u32>().ok())
+                        .expect("--against TICK"),
+                );
+            }
             "--boot-diff" => boot_diff = true,
             "--boot-audio" => boot_audio = true,
             // A trace ssbm-rs made with `DISC_RATE=3000000` read the disc at a drive's pace.
@@ -517,12 +529,18 @@ pub fn diff(args: &[&str]) -> ExitCode {
                     _ => panic!("--fp hardware|slippi"),
                 }
             }
-            "--ignore" => ignore.extend(
-                it.next()
-                    .expect("--ignore TEXT[,TEXT...]")
-                    .split(',')
-                    .map(str::to_owned),
-            ),
+            "--ignore" => {
+                let raw = it.next().expect("--ignore TEXT[,TEXT...]");
+                let mut added = 0;
+                for pat in raw.split(',').filter(|s| !s.is_empty()) {
+                    ignore.push(pat.to_owned());
+                    added += 1;
+                }
+                assert!(
+                    added > 0,
+                    "--ignore requires at least one non-empty pattern"
+                );
+            }
             "--stand-in" => {
                 let spec = it.next().expect("--stand-in ADDR[=VALUE]");
                 stand_ins.push(spec.to_string());

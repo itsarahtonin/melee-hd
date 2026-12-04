@@ -115,6 +115,10 @@ impl Tree {
         }
         let disc = std::env::var("SSBM_DISC").unwrap_or_default();
         h.part("disc", stat(Path::new(&disc)).as_bytes());
+        let require_data = std::env::var("MELEE_CHECKS_REQUIRE_DATA")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        h.part("require-data", if require_data { b"1" } else { b"0" });
         h.finish()
     }
 }
