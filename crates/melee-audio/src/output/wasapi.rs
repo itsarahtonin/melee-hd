@@ -133,6 +133,67 @@ impl IMMNotificationClient_Impl for Notify_Impl {
     }
 }
 
+/// Off-render-thread watcher that resolves endpoint notifications / option changes without
+/// blocking the Pro Audio render loop with mutex locks, COM calls, or CPAL device enumeration.
+struct DeviceWatch {
+    active: std::sync::Mutex<Option<(String, bool)>>,
+    reopen: std::sync::atomic::AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl DeviceWatch {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: std::sync::Mutex::new(None),
+            reopen: std::sync::atomic::AtomicBool::new(false),
+            stop: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn set_active(&self, active: Option<(String, bool)>) {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = active;
+        self.reopen.store(false, Ordering::Release);
+    }
+
+    fn spawn(self: &Arc<Self>, control: &Arc<Control>) -> Option<std::thread::JoinHandle<()>> {
+        let watch = Arc::clone(self);
+        let control = Arc::clone(control);
+        std::thread::Builder::new()
+            .name("audio-watch".into())
+            .spawn(move || {
+                // SAFETY: COM is initialized once on this watcher thread for its lifetime.
+                unsafe {
+                    let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+                    let enumerator: IMMDeviceEnumerator =
+                        match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                            Ok(e) => e,
+                            Err(_) => return,
+                        };
+                    while !watch.stop.load(Ordering::Relaxed) && !control.stopping() {
+                        if control.recheck.swap(false, Ordering::Acquire) {
+                            let active = watch
+                                .active
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some((cur_id, cur_excl)) = active {
+                                let options = control.options();
+                                let wanted_id = endpoint(&enumerator, &options).map(|e| e.1);
+                                if options.exclusive != cur_excl
+                                    || wanted_id.as_deref() != Ok(cur_id.as_str())
+                                {
+                                    watch.reopen.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            })
+            .ok()
+    }
+}
+
 /// The output's thread: opens the device it should play on and plays the ring on it until
 /// asked to stop, opening another whenever that device fails or stops being the one. The first
 /// device opened, or why none could be, goes to `first`.
@@ -159,10 +220,13 @@ unsafe fn keep(
         let listening = enumerator
             .RegisterEndpointNotificationCallback(&notify)
             .is_ok();
+        let watch = DeviceWatch::new();
+        let watch_thread = watch.spawn(control);
         let mut first = Some(first);
         let mut said = false;
         while !control.stopping() {
             control.recheck.store(false, Ordering::Relaxed);
+            watch.set_active(None);
             let options = control.options();
             if first.is_none() {
                 ring.restart();
@@ -184,8 +248,15 @@ unsafe fn keep(
                     if control.stopping() {
                         break;
                     }
-                    if let Err(e) = d.play(ring, control, &enumerator) {
+                    watch.set_active(Some((d.id.clone(), d.options.exclusive)));
+                    let started_at = std::time::Instant::now();
+                    let play_res = d.play(ring, control, &watch);
+                    watch.set_active(None);
+                    if let Err(e) = play_res {
                         eprintln!("sound: {e}; opening the output again");
+                        if started_at.elapsed() < Duration::from_millis(200) {
+                            control.idle(Duration::from_millis(250));
+                        }
                     }
                 }
                 Err(e) => {
@@ -204,6 +275,10 @@ unsafe fn keep(
                     control.idle(Duration::from_secs(1));
                 }
             }
+        }
+        watch.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = watch_thread {
+            let _ = t.join();
         }
         if listening {
             let _ = enumerator.UnregisterEndpointNotificationCallback(&notify);
@@ -455,11 +530,23 @@ struct Device {
     /// The device samples kept queued (shared mode), and the engine's own latency.
     queue: u32,
     stream_latency: Duration,
+    /// Audio clock frequency and initial silent frames primed before `Start`.
+    freq: u64,
+    initial_written: u64,
     how: String,
     /// The endpoint's ID and name, and the options it was opened by.
     id: String,
     name: String,
     options: OutputOptions,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: `Stop` is idempotent on an initialized `IAudioClient`.
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
 }
 
 impl Device {
@@ -669,7 +756,20 @@ impl Device {
             let render: IAudioRenderClient =
                 client.GetService().map_err(err("the render client"))?;
             let clock: IAudioClock = client.GetService().map_err(err("the audio clock"))?;
+            let freq = clock.GetFrequency().map_err(err("the clock's rate"))?;
             let hns = client.GetStreamLatency().unwrap_or(0);
+            let period = period.max(1);
+            let queue = buffer.min(2 * period);
+            // Prime silence and start the stream as part of opening so failures fall back from
+            // exclusive -> shared or WASAPI -> cpal before publishing `opened`.
+            let first = if exclusive { buffer } else { queue };
+            render
+                .GetBuffer(first)
+                .map_err(err("the device's buffer"))?;
+            render
+                .ReleaseBuffer(first, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+                .map_err(err("the device's buffer"))?;
+            client.Start().map_err(err("starting the stream"))?;
             Ok(Device {
                 client,
                 render,
@@ -677,10 +777,12 @@ impl Device {
                 event,
                 format,
                 exclusive,
-                period: period.max(1),
+                period,
                 buffer,
-                queue: buffer.min(2 * period.max(1)),
+                queue,
                 stream_latency: Duration::from_nanos(hns.max(0) as u64 * 100),
+                freq,
+                initial_written: u64::from(first),
                 how,
                 id: String::new(),
                 name: String::new(),
@@ -714,24 +816,14 @@ impl Device {
         }
     }
 
-    /// Whether this is still the device to play on, by the options as they stand.
-    ///
-    /// # Safety
-    /// COM is initialized on this thread.
-    unsafe fn wanted(&self, control: &Control, enumerator: &IMMDeviceEnumerator) -> bool {
-        let options = control.options();
-        // SAFETY: plain COM calls.
-        let id = unsafe { endpoint(enumerator, &options) }.map(|e| e.1);
-        options.exclusive == self.options.exclusive && id.as_deref() == Ok(self.id.as_str())
-    }
-
-    /// Plays the ring until asked to stop or the device stops being the one to play on (`Ok`),
-    /// or until it fails (`Err`).
+    /// Plays the ring until asked to stop or the watcher reports the target device/mode changed
+    /// (`Ok`), or until it fails (`Err`). Never performs COM enumeration or mutex locks inside
+    /// the Pro Audio render loop.
     unsafe fn play(
         &mut self,
         ring: &Arc<Ring>,
         control: &Control,
-        enumerator: &IMMDeviceEnumerator,
+        watch: &DeviceWatch,
     ) -> Result<(), String> {
         // SAFETY: plain COM and kernel calls on this thread's objects; each buffer WASAPI hands
         // out is written within the frames asked for, in its format, before it's released.
@@ -744,27 +836,11 @@ impl Device {
                 .ok()
                 .map(MmcssGuard);
             let mut resampler = Resampler::try_new(ring.clone(), self.format.rate)?;
-            let freq = self.clock.GetFrequency().map_err(err("the clock's rate"))?;
+            let freq = self.freq;
             let mut qpc = 0;
             let _ = QueryPerformanceFrequency(&mut qpc);
             let rate = f64::from(self.format.rate);
-            // Silence first: a period exclusive, the queue shared.
-            let first = if self.exclusive {
-                self.buffer
-            } else {
-                self.queue
-            };
-            self.render
-                .GetBuffer(first)
-                .map_err(err("the device's buffer"))?;
-            self.render
-                .ReleaseBuffer(first, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
-                .map_err(err("the device's buffer"))?;
-            let mut written = u64::from(first);
-            if control.stopping() {
-                return Ok(());
-            }
-            self.client.Start().map_err(err("starting the stream"))?;
+            let mut written = self.initial_written;
             let result = loop {
                 if control.stopping() {
                     break Ok(());
@@ -773,9 +849,7 @@ impl Device {
                 if control.failed() {
                     break Err("the device went away (a test's)".to_owned());
                 }
-                if control.recheck.swap(false, Ordering::Relaxed)
-                    && !self.wanted(control, enumerator)
-                {
+                if watch.reopen.swap(false, Ordering::Acquire) {
                     eprintln!("sound: the output device changed");
                     break Ok(());
                 }

@@ -64,7 +64,7 @@ const AUXB_S: usize = 8;
 pub struct Ax {
     crc: u32,
     /// The polyphase resampler's coefficients, when there are any (else it's linear).
-    coeffs: Option<Vec<i16>>,
+    coeffs: Option<std::sync::Arc<[i16]>>,
     buffers: [[i32; SAMPLES]; 9],
     compressor_pos: u32,
 }
@@ -90,7 +90,7 @@ impl Ax {
     pub fn new(crc: u32, coeffs: Option<Vec<i16>>) -> Self {
         Ax {
             crc,
-            coeffs,
+            coeffs: coeffs.map(std::sync::Arc::from),
             buffers: [[0; SAMPLES]; 9],
             compressor_pos: 0,
         }
@@ -100,94 +100,197 @@ impl Ax {
         self.crc
     }
 
-    fn read_words(bus: &dyn Bus, addr: u32, n: usize) -> Vec<u16> {
-        let mut b = vec![0; 2 * n];
-        bus.read(addr, &mut b);
-        (0..n).map(|i| be16(&b, 2 * i)).collect()
+    fn read_words_into(bus: &dyn Bus, addr: u32, out: &mut [u16]) {
+        const CHUNK: usize = SAMPLES;
+        let mut buf = [0u8; CHUNK * 2];
+        let mut done = 0;
+        while done < out.len() {
+            let n = (out.len() - done).min(CHUNK);
+            let b = &mut buf[..2 * n];
+            bus.read(addr + (2 * done) as u32, b);
+            for i in 0..n {
+                out[done + i] = be16(b, 2 * i);
+            }
+            done += n;
+        }
     }
 
-    fn read_samples(bus: &dyn Bus, addr: u32, n: usize) -> Vec<i32> {
-        let mut b = vec![0; 4 * n];
-        bus.read(addr, &mut b);
-        (0..n).map(|i| be32(&b, 4 * i)).collect()
+    fn read_samples_into(bus: &dyn Bus, addr: u32, out: &mut [i32]) {
+        const CHUNK: usize = SAMPLES;
+        let mut buf = [0u8; CHUNK * 4];
+        let mut done = 0;
+        while done < out.len() {
+            let n = (out.len() - done).min(CHUNK);
+            let b = &mut buf[..4 * n];
+            bus.read(addr + (4 * done) as u32, b);
+            for i in 0..n {
+                out[done + i] = be32(b, 4 * i);
+            }
+            done += n;
+        }
     }
 
     fn write_samples(bus: &mut dyn Bus, addr: u32, samples: &[i32]) {
-        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_be_bytes()).collect();
-        bus.write(addr, &bytes);
+        const CHUNK: usize = SAMPLES;
+        let mut buf = [0u8; CHUNK * 4];
+        let mut done = 0;
+        while done < samples.len() {
+            let n = (samples.len() - done).min(CHUNK);
+            let b = &mut buf[..4 * n];
+            for (i, &s) in samples[done..done + n].iter().enumerate() {
+                b[4 * i..4 * i + 4].copy_from_slice(&s.to_be_bytes());
+            }
+            bus.write(addr + (4 * done) as u32, b);
+            done += n;
+        }
     }
 
     /// Runs the command list of `size` words at `addr`.
     pub fn run(&mut self, bus: &mut dyn Bus, addr: u32, size: u16) {
-        let mut list = Self::read_words(bus, addr, usize::from(size));
+        let mut inline_list = [0u16; 64];
+        let mut heap_list = Vec::new();
+        let mut list_len = usize::from(size);
+        if list_len <= inline_list.len() {
+            Self::read_words_into(bus, addr, &mut inline_list[..list_len]);
+        } else {
+            heap_list.resize(list_len, 0);
+            Self::read_words_into(bus, addr, &mut heap_list);
+        }
         let mut at = 0usize;
         let mut pb_addr = 0;
         loop {
-            let mut next = || {
-                let v = list.get(at).copied().unwrap_or(0);
-                at += 1;
+            let next = |at: &mut usize, inline: &[u16; 64], heap: &[u16], len: usize| {
+                let slice = if len <= inline.len() {
+                    &inline[..len]
+                } else {
+                    heap
+                };
+                let v = slice.get(*at).copied().unwrap_or(0);
+                *at += 1;
                 v
             };
-            let cmd = next();
+            let cmd = next(&mut at, &inline_list, &heap_list, list_len);
             match cmd {
                 0x00 => {
-                    let a = hilo(next(), next());
+                    let a = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
                     self.setup(bus, a);
                 }
                 0x01 => {
-                    let a = hilo(next(), next());
-                    let vols = [next(), next(), next()];
+                    let a = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
+                    let vols = [
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    ];
                     self.download_and_mix(bus, a, vols);
                 }
-                0x02 => pb_addr = hilo(next(), next()),
+                0x02 => {
+                    pb_addr = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
+                }
                 0x03 => self.process_pbs(bus, pb_addr),
                 0x04 | 0x05 => {
-                    let write = hilo(next(), next());
-                    let read = hilo(next(), next());
+                    let write = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
+                    let read = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
                     self.mix_aux(bus, usize::from(cmd - 0x04), write, read);
                 }
                 0x06 => {
-                    let a = hilo(next(), next());
+                    let a = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
                     self.upload_lrs(bus, a);
                 }
                 0x07 => {
-                    let a = hilo(next(), next());
+                    let a = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
                     self.set_main_lr(bus, a);
                 }
                 0x08 => at += 10,
                 0x09 => {
-                    let read = hilo(next(), next());
+                    let read = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
                     self.mix_aux(bus, 1, 0, read);
                 }
                 0x0A..=0x0C => {}
                 0x0D => {
-                    let a = hilo(next(), next());
-                    let n = next();
-                    list = Self::read_words(bus, a, usize::from(n));
+                    let a = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
+                    list_len = usize::from(next(&mut at, &inline_list, &heap_list, list_len));
+                    if list_len <= inline_list.len() {
+                        Self::read_words_into(bus, a, &mut inline_list[..list_len]);
+                    } else {
+                        heap_list.resize(list_len, 0);
+                        Self::read_words_into(bus, a, &mut heap_list);
+                    }
                     at = 0;
                 }
                 0x0E => {
-                    let surround = hilo(next(), next());
-                    let lr = hilo(next(), next());
+                    let surround = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
+                    let lr = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
                     self.output(bus, lr, surround);
                 }
                 0x10 => {
-                    let up = hilo(next(), next());
-                    let down = hilo(next(), next());
+                    let up = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
+                    let down = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
                     self.mix_auxb_lr(bus, up, down);
                 }
                 0x11 => {
-                    let a = hilo(next(), next());
+                    let a = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
                     self.set_opposite_lr(bus, a);
                 }
                 0x12 => {
-                    let threshold = next();
-                    let frames = next();
-                    let table = hilo(next(), next());
+                    let threshold = next(&mut at, &inline_list, &heap_list, list_len);
+                    let frames = next(&mut at, &inline_list, &heap_list, list_len);
+                    let table = hilo(
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                        next(&mut at, &inline_list, &heap_list, list_len),
+                    );
                     self.compressor(bus, threshold, u32::from(frames), table);
                 }
                 0x13 => {
-                    let a: Vec<u32> = (0..6).map(|_| hilo(next(), next())).collect();
+                    let mut a = [0u32; 6];
+                    for slot in &mut a {
+                        *slot = hilo(
+                            next(&mut at, &inline_list, &heap_list, list_len),
+                            next(&mut at, &inline_list, &heap_list, list_len),
+                        );
+                    }
                     self.send_aux_and_mix(bus, &a);
                 }
                 // 0x0F ends the list, as does anything unknown.
@@ -197,7 +300,8 @@ impl Ax {
     }
 
     fn setup(&mut self, bus: &dyn Bus, addr: u32) {
-        let init = Self::read_words(bus, addr, 27);
+        let mut init = [0u16; 27];
+        Self::read_words_into(bus, addr, &mut init);
         for (i, buf) in self.buffers.iter_mut().enumerate() {
             let value = (u32::from(init[3 * i]) << 16 | u32::from(init[3 * i + 1])) as i32;
             let delta = init[3 * i + 2] as i16;
@@ -213,8 +317,9 @@ impl Ax {
 
     fn download_and_mix(&mut self, bus: &dyn Bus, addr: u32, vols: [u16; 3]) {
         // Three groups (main, aux A, aux B) of three buses, all from the same samples.
+        let mut samples = [0i32; 3 * SAMPLES];
         for (group, &vol) in vols.iter().enumerate() {
-            let samples = Self::read_samples(bus, addr, 3 * SAMPLES);
+            Self::read_samples_into(bus, addr, &mut samples);
             for ch in 0..3 {
                 for k in 0..SAMPLES {
                     let s = (i64::from(samples[ch * SAMPLES + k]) * i64::from(vol)) >> 15;
@@ -288,17 +393,28 @@ impl Ax {
 
     fn process_pbs(&mut self, bus: &mut dyn Bus, mut addr: u32) {
         let has_lpf = self.crc != CRC_EARLY;
+        let mut updates = [0u16; 64];
         while addr != 0 {
             let mut pb = Pb::read(bus, addr, has_lpf);
-            let updates = Self::read_words(
-                bus,
-                hilo(pb.w[pb::UPDATES_DATA], pb.w[pb::UPDATES_DATA + 1]),
-                64,
-            );
-            for ms in 0..5 {
-                pb.apply_updates(ms, &updates);
+            let has_updates = pb.w[pb::UPDATES_NUM..pb::UPDATES_NUM + 5]
+                .iter()
+                .any(|&n| n != 0);
+            if has_updates {
+                Self::read_words_into(
+                    bus,
+                    hilo(pb.w[pb::UPDATES_DATA], pb.w[pb::UPDATES_DATA + 1]),
+                    &mut updates,
+                );
+                for ms in 0..5 {
+                    pb.apply_updates(ms, &updates);
+                    let mctrl = self.mix_control(pb.w[pb::MIXER_CONTROL]);
+                    self.voice(bus, &mut pb, ms * 32, mctrl);
+                }
+            } else if pb.w[pb::RUNNING] == 1 {
                 let mctrl = self.mix_control(pb.w[pb::MIXER_CONTROL]);
-                self.voice(bus, &mut pb, ms * 32, mctrl);
+                for ms in 0..5 {
+                    self.voice(bus, &mut pb, ms * 32, mctrl);
+                }
             }
             pb.write(bus, addr, has_lpf);
             addr = hilo(pb.w[pb::NEXT_PB], pb.w[pb::NEXT_PB + 1]);
@@ -448,7 +564,8 @@ impl Ax {
                 );
             }
         }
-        let back = Self::read_samples(bus, read, 3 * SAMPLES);
+        let mut back = [0i32; 3 * SAMPLES];
+        Self::read_samples_into(bus, read, &mut back);
         for ch in 0..3 {
             for k in 0..SAMPLES {
                 let b = &mut self.buffers[MAIN_L + ch][k];
@@ -468,15 +585,17 @@ impl Ax {
     }
 
     fn set_main_lr(&mut self, bus: &dyn Bus, addr: u32) {
-        let s = Self::read_samples(bus, addr, SAMPLES);
+        let mut s = [0i32; SAMPLES];
+        Self::read_samples_into(bus, addr, &mut s);
         self.buffers[MAIN_L].copy_from_slice(&s);
         self.buffers[MAIN_R].copy_from_slice(&s);
         self.buffers[MAIN_S] = [0; SAMPLES];
     }
 
     fn set_opposite_lr(&mut self, bus: &dyn Bus, addr: u32) {
-        let s = Self::read_samples(bus, addr, SAMPLES);
-        for (k, &v) in s.iter().enumerate().take(SAMPLES) {
+        let mut s = [0i32; SAMPLES];
+        Self::read_samples_into(bus, addr, &mut s);
+        for (k, &v) in s.iter().enumerate() {
             self.buffers[MAIN_L][k] = v.wrapping_neg();
             self.buffers[MAIN_R][k] = v;
         }
@@ -500,8 +619,9 @@ impl Ax {
         } else {
             return;
         };
-        let ramp = Self::read_words(bus, table + offset, SAMPLES);
-        for (i, &c) in ramp.iter().enumerate().take(SAMPLES) {
+        let mut ramp = [0u16; SAMPLES];
+        Self::read_words_into(bus, table + offset, &mut ramp);
+        for (i, &c) in ramp.iter().enumerate() {
             let c = i64::from(c);
             self.buffers[MAIN_L][i] = ((i64::from(self.buffers[MAIN_L][i]) * c) >> 15) as i32;
             self.buffers[MAIN_R][i] = ((i64::from(self.buffers[MAIN_R][i]) * c) >> 15) as i32;
@@ -511,12 +631,12 @@ impl Ax {
     /// The frame's output: surround as is, then left and right as 16-bit pairs, right first.
     fn output(&self, bus: &mut dyn Bus, lr: u32, surround: u32) {
         Self::write_samples(bus, surround, &self.buffers[MAIN_S]);
-        let mut out = Vec::with_capacity(SAMPLES * 4);
+        let mut out = [0u8; SAMPLES * 4];
         for i in 0..SAMPLES {
             let l = clamp_s16(i64::from(self.buffers[MAIN_L][i]));
             let r = clamp_s16(i64::from(self.buffers[MAIN_R][i]));
-            out.extend_from_slice(&r.to_be_bytes());
-            out.extend_from_slice(&l.to_be_bytes());
+            out[4 * i..4 * i + 2].copy_from_slice(&r.to_be_bytes());
+            out[4 * i + 2..4 * i + 4].copy_from_slice(&l.to_be_bytes());
         }
         bus.write(lr, &out);
     }
@@ -524,13 +644,14 @@ impl Ax {
     fn mix_auxb_lr(&mut self, bus: &mut dyn Bus, up: u32, down: u32) {
         Self::write_samples(bus, up, &self.buffers[AUXB_L]);
         Self::write_samples(bus, up + (SAMPLES * 4) as u32, &self.buffers[AUXB_R]);
-        let s = Self::read_samples(bus, down, 2 * SAMPLES);
+        let mut s = [0i32; 2 * SAMPLES];
+        Self::read_samples_into(bus, down, &mut s);
         let (left, right) = s.split_at(SAMPLES);
         for (k, &v) in left.iter().enumerate() {
             self.buffers[AUXB_L][k] = v;
             self.buffers[MAIN_L][k] = self.buffers[MAIN_L][k].wrapping_add(v);
         }
-        for (k, &v) in right.iter().enumerate().take(SAMPLES) {
+        for (k, &v) in right.iter().enumerate() {
             self.buffers[AUXB_R][k] = v;
             self.buffers[MAIN_R][k] = self.buffers[MAIN_R][k].wrapping_add(v);
         }
@@ -545,8 +666,9 @@ impl Ax {
             );
         }
         Self::write_samples(bus, a[1], &self.buffers[AUXB_S]);
+        let mut s = [0i32; SAMPLES];
         for (buf, &addr) in [MAIN_L, MAIN_R, AUXB_L, AUXB_R].iter().zip(&a[2..6]) {
-            let s = Self::read_samples(bus, addr, SAMPLES);
+            Self::read_samples_into(bus, addr, &mut s);
             for (b, &v) in self.buffers[*buf].iter_mut().zip(&s) {
                 *b = b.wrapping_add(v);
             }

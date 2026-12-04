@@ -180,14 +180,34 @@ pub const PB_WORDS: usize = 0x60;
 impl Pb {
     /// The block as the original lays it out, big-endian halfwords.
     pub fn words(&self) -> [u16; PB_WORDS] {
-        let mut w = Vec::with_capacity(PB_WORDS);
-        let pair = |w: &mut Vec<u16>, x: u32| {
-            w.push((x >> 16) as u16);
-            w.push(x as u16);
+        struct Out {
+            w: [u16; PB_WORDS],
+            at: usize,
+        }
+        impl Out {
+            #[inline]
+            fn push(&mut self, v: u16) {
+                self.w[self.at] = v;
+                self.at += 1;
+            }
+            #[inline]
+            fn pair(&mut self, x: u32) {
+                self.push((x >> 16) as u16);
+                self.push(x as u16);
+            }
+            #[inline]
+            fn extend(&mut self, slice: &[u16]) {
+                self.w[self.at..self.at + slice.len()].copy_from_slice(slice);
+                self.at += slice.len();
+            }
+        }
+        let mut out = Out {
+            w: [0u16; PB_WORDS],
+            at: 0,
         };
-        pair(&mut w, self.next);
-        pair(&mut w, self.curr);
-        w.extend([
+        out.pair(self.next);
+        out.pair(self.curr);
+        out.extend(&[
             self.src_select,
             self.coef_select,
             self.mixer_ctrl,
@@ -195,7 +215,7 @@ impl Pb {
             self.kind,
         ]);
         let m = &self.mix;
-        w.extend([
+        out.extend(&[
             m.l,
             m.delta_l,
             m.r,
@@ -215,41 +235,44 @@ impl Pb {
             m.aux_a_s,
             m.delta_aux_a_s,
         ]);
-        w.push(self.itd.flag);
-        pair(&mut w, self.itd.buffer);
-        w.extend([
+        out.push(self.itd.flag);
+        out.pair(self.itd.buffer);
+        out.extend(&[
             self.itd.shift_l,
             self.itd.shift_r,
             self.itd.target_shift_l,
             self.itd.target_shift_r,
         ]);
-        w.extend(self.update.num);
-        pair(&mut w, self.update.data);
-        w.extend(self.dpop.map(|d| d as u16));
-        w.extend([self.ve.current_volume, self.ve.current_delta as u16]);
-        w.push(self.fir.num_coefs);
-        pair(&mut w, self.fir.coefs);
-        w.extend([self.addr.loop_flag, self.addr.format]);
-        pair(&mut w, self.addr.loop_address);
-        pair(&mut w, self.addr.end_address);
-        pair(&mut w, self.addr.current_address);
-        w.extend(self.adpcm.a);
-        w.extend([
+        out.extend(&self.update.num);
+        out.pair(self.update.data);
+        out.extend(&self.dpop.map(|d| d as u16));
+        out.extend(&[self.ve.current_volume, self.ve.current_delta as u16]);
+        out.push(self.fir.num_coefs);
+        out.pair(self.fir.coefs);
+        out.extend(&[self.addr.loop_flag, self.addr.format]);
+        out.pair(self.addr.loop_address);
+        out.pair(self.addr.end_address);
+        out.pair(self.addr.current_address);
+        out.extend(&self.adpcm.a);
+        out.extend(&[
             self.adpcm.gain,
             self.adpcm.pred_scale,
             self.adpcm.yn1,
             self.adpcm.yn2,
         ]);
-        pair(&mut w, self.src.ratio);
-        w.push(self.src.current_address_frac);
-        w.extend(self.src.last_samples);
-        w.extend([
+        out.pair(self.src.ratio);
+        out.push(self.src.current_address_frac);
+        out.extend(&self.src.last_samples);
+        out.extend(&[
             self.adpcm_loop.pred_scale,
             self.adpcm_loop.yn1,
             self.adpcm_loop.yn2,
+            0,
+            0,
+            0,
         ]);
-        w.extend([0, 0, 0]);
-        w.try_into().expect("an AXPB is 0x60 halfwords")
+        debug_assert_eq!(out.at, PB_WORDS);
+        out.w
     }
 
     /// The block from the original's layout. Its padding is dropped.

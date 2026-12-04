@@ -173,6 +173,9 @@ struct Ring {
     /// Where the last long tick's samples end: the samples before it play whole, never dropped
     /// as a stall's backlog.
     keep: AtomicUsize,
+    /// Producer-head cutoff for timeline switches (replay handoff / seek): the consumer discards
+    /// only samples older than `cutoff` without dropping newly pushed samples after it.
+    cutoff: AtomicUsize,
     /// What each sample is multiplied by as it's played (the volume), as `f32` bits: 1 plays
     /// the mix as it is.
     gain: AtomicU32,
@@ -189,6 +192,7 @@ impl Ring {
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
             keep: AtomicUsize::new(0),
+            cutoff: AtomicUsize::new(0),
             gain: AtomicU32::new(1.0f32.to_bits()),
             restart_asked: AtomicBool::new(false),
             meters: Meters::default(),
@@ -221,6 +225,19 @@ impl Ring {
     /// samples, not those queued while it didn't answer.
     fn ask_restart(&self) {
         self.restart_asked.store(true, Ordering::Release);
+    }
+
+    /// Marks every sample currently queued in the ring as abandoned (for replay handoffs and
+    /// timeline seeks): the consumer discards pre-cutoff PCM and resets interpolation without
+    /// dropping any new samples pushed after this call.
+    fn discard_queued(&self) {
+        let w = self.head.load(Ordering::Relaxed);
+        self.cutoff.fetch_max(w, Ordering::Release);
+        let _ = self
+            .keep
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |k| {
+                (k <= w).then_some(0)
+            });
     }
 
     /// Appends what fits; the rest is dropped. A long tick's samples (`whole`) are kept from
@@ -302,6 +319,19 @@ struct Resampler {
     window: usize,
     /// How far off nominal the rate is nudged.
     nudge: f64,
+    /// Last stereo output sample emitted, for clickless fade-out on underrun or cutoff.
+    last_out: [f32; 2],
+    /// ~1 ms clickless ramp length in device frames.
+    fade_len: usize,
+    /// Remaining frames of fade-out from `last_out` to silence after underrun or cutoff.
+    fade_out_rem: usize,
+    /// Remaining frames of fade-in when re-priming after an underrun, pause, or cutoff.
+    fade_in_rem: usize,
+    /// Whether the next prime should fade in (false on initial cold prime so boot audio is exact).
+    need_fade_in: bool,
+    /// Smoothed playback gain and its per-frame linear ramp step (~10 ms full-scale).
+    gain: f32,
+    gain_step: f32,
 }
 
 impl Resampler {
@@ -310,6 +340,9 @@ impl Resampler {
             return Err("the audio device reported a 0 Hz sample rate".into());
         }
         let window = (device_rate as usize / 4).max(1);
+        let fade_len = (device_rate as usize / 1000).max(1);
+        let gain_step = 1.0 / (device_rate as f32 * 0.010).max(1.0);
+        let gain = ring.gain();
         Ok(Resampler {
             ring,
             step: f64::from(RATE) / f64::from(device_rate),
@@ -324,6 +357,13 @@ impl Resampler {
             window_left: window,
             window,
             nudge: 0.0,
+            last_out: [0.0; 2],
+            fade_len,
+            fade_out_rem: 0,
+            fade_in_rem: 0,
+            need_fade_in: false,
+            gain,
+            gain_step,
         })
     }
 
@@ -336,10 +376,14 @@ impl Resampler {
         let ring = Arc::clone(&self.ring);
         if ring.restart_asked.swap(false, Ordering::Acquire) {
             ring.restart();
+            if self.primed && self.last_out != [0.0; 2] {
+                self.fade_out_rem = self.fade_len;
+            }
             self.frac = 0.0;
             self.primed = false;
             self.dry = None;
             self.silent = 0.0;
+            self.need_fade_in = true;
         }
         let meters = &ring.meters;
         meters
@@ -348,6 +392,19 @@ impl Resampler {
         let w = ring.head.load(Ordering::Acquire);
         let keep = ring.keep.load(Ordering::Acquire);
         let mut r = ring.tail.load(Ordering::Relaxed);
+        let cutoff = ring.cutoff.load(Ordering::Acquire).min(w);
+        if r < cutoff {
+            if self.primed && self.last_out != [0.0; 2] {
+                self.fade_out_rem = self.fade_len;
+            }
+            r = cutoff;
+            self.frac = 0.0;
+            self.primed = false;
+            self.dry = None;
+            self.silent = 0.0;
+            self.need_fade_in = true;
+            meters.silent.store(0, Ordering::Relaxed);
+        }
         // A long tick's samples (before `keep`) play whole, at the nominal rate, so they last
         // the time the player waits for them: a backlog is a stall's catch-up only once
         // they've played.
@@ -382,6 +439,11 @@ impl Resampler {
                 self.margin = (self.margin - MARGIN_STEP).max(MARGIN);
             }
             self.primed = true;
+            self.fade_out_rem = 0;
+            if self.need_fade_in {
+                self.fade_in_rem = self.fade_len;
+                self.need_fade_in = false;
+            }
             self.silent = 0.0;
             meters.silent.store(0, Ordering::Relaxed);
             self.low = usize::MAX;
@@ -401,8 +463,18 @@ impl Resampler {
         // How much more than this callback takes the ring holds: the next callback runs dry
         // unless that's at least what it takes, or a tick's samples come first.
         let slack = (w - r).saturating_sub(need);
-        let gain = ring.gain();
+        let target_gain = ring.gain();
+        let mut silent_in_loop = 0usize;
         for _ in 0..frames {
+            if self.gain != target_gain {
+                let d = target_gain - self.gain;
+                if d.abs() <= self.gain_step {
+                    self.gain = target_gain;
+                } else {
+                    self.gain += self.gain_step * d.signum();
+                }
+            }
+            let was_primed = self.primed;
             self.primed &= w - r >= 2;
             let s = if self.primed {
                 let (a, b) = (ring.get(r), ring.get(r + 1));
@@ -416,22 +488,53 @@ impl Resampler {
                     self.primed = false;
                     self.frac = 0.0;
                 }
-                [
-                    (a[0] + (b[0] - a[0]) * t) * gain,
-                    (a[1] + (b[1] - a[1]) * t) * gain,
-                ]
+                let mut g = self.gain;
+                if self.fade_in_rem > 0 {
+                    let k = 1.0 - (self.fade_in_rem as f32 / self.fade_len as f32);
+                    g *= k;
+                    self.fade_in_rem -= 1;
+                }
+                let out = [
+                    (a[0] + (b[0] - a[0]) * t) * g,
+                    (a[1] + (b[1] - a[1]) * t) * g,
+                ];
+                self.last_out = out;
+                out
             } else {
                 self.frac = 0.0;
-                [0.0; 2]
+                if playing {
+                    silent_in_loop += 1;
+                }
+                if was_primed && self.last_out != [0.0; 2] {
+                    self.fade_out_rem = self.fade_len;
+                }
+                if self.fade_out_rem > 0 {
+                    self.fade_out_rem -= 1;
+                    let k = self.fade_out_rem as f32 / self.fade_len as f32;
+                    [self.last_out[0] * k, self.last_out[1] * k]
+                } else {
+                    self.last_out = [0.0; 2];
+                    [0.0; 2]
+                }
             };
             put(s);
         }
         if playing && !self.primed {
             self.frac = 0.0;
+            self.need_fade_in = true;
             meters.underruns.fetch_add(1, Ordering::Relaxed);
             self.margin = (self.margin + MARGIN_STEP).min(MARGIN_MAX);
             self.calm = 0;
-            self.dry = Some(0);
+            self.dry = Some(silent_in_loop);
+            if silent_in_loop > 0 {
+                let prev = self.silent as u32;
+                self.silent += silent_in_loop as f64 * step;
+                let now = self.silent as u32;
+                meters.silent.store(now, Ordering::Relaxed);
+                meters
+                    .silent_total
+                    .fetch_add(now.saturating_sub(prev) as usize, Ordering::Relaxed);
+            }
         }
         if self.primed {
             self.calm += frames;
@@ -479,6 +582,11 @@ struct Control {
     recheck: AtomicBool,
     /// The device failed, as a backend reported it from another thread (cpal's error callback).
     lost: AtomicBool,
+    /// Recoverable backend stream errors (xrun, device-changed, realtime-denied) counted on the
+    /// audio callback thread and logged from the owner thread so callbacks never block on stderr.
+    recoverable_errors: AtomicU32,
+    /// Fatal backend stream errors counted on the audio callback thread and logged on the owner.
+    fatal_errors: AtomicU32,
     stop: AtomicBool,
     /// Devices opened, the first included.
     opened: AtomicU32,
@@ -493,6 +601,8 @@ impl Control {
             options: Mutex::new(options),
             recheck: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            recoverable_errors: AtomicU32::new(0),
+            fatal_errors: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             opened: AtomicU32::new(0),
             #[cfg(test)]
@@ -731,6 +841,12 @@ impl Output {
         self.ring.silent_total()
     }
 
+    /// Discards samples currently queued in the ring (e.g. on replay handoff or timeline seek)
+    /// without dropping any new samples pushed after this call.
+    pub fn discard_queued(&self) {
+        self.ring.discard_queued();
+    }
+
     /// Plays every sample from now on multiplied by `gain`, 0 to 1 (1 plays the mix as it is,
     /// 0 is silence). Non-finite values are ignored.
     pub fn set_volume(&self, gain: f32) {
@@ -862,6 +978,14 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
                         if ctl.stopping() {
                             break;
                         }
+                        let rec = ctl.recoverable_errors.swap(0, Ordering::Relaxed);
+                        if rec > 0 {
+                            eprintln!("audio output: {rec} recoverable stream error(s)");
+                        }
+                        let fatal = ctl.fatal_errors.swap(0, Ordering::Relaxed);
+                        if fatal > 0 {
+                            eprintln!("audio output: {fatal} stream error(s)");
+                        }
                         #[cfg(test)]
                         if ctl.failed() {
                             ctl.lost.store(true, Ordering::Relaxed);
@@ -931,6 +1055,25 @@ fn open_cpal(
     let supported = device
         .default_output_config()
         .map_err(|e| format!("the audio device's configuration: {e}"))?;
+    let supported = if cpal_format_supported(supported.sample_format()) {
+        supported
+    } else {
+        device
+            .supported_output_configs()
+            .ok()
+            .and_then(|configs| {
+                configs
+                    .filter(|c| cpal_format_supported(c.sample_format()))
+                    .map(|c| c.with_max_sample_rate())
+                    .next()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "the audio device advertises no supported sample format (default {:?})",
+                    supported.sample_format()
+                )
+            })?
+    };
     let mut config = supported.config();
     if config.sample_rate == 0 || config.channels == 0 {
         return Err(format!(
@@ -948,11 +1091,15 @@ fn open_cpal(
     }
     let format = supported.sample_format();
     let build = |config: &cpal::StreamConfig| match format {
+        cpal::SampleFormat::I8 => stream::<i8>(device, config, ring, control),
+        cpal::SampleFormat::U8 => stream::<u8>(device, config, ring, control),
         cpal::SampleFormat::I16 => stream::<i16>(device, config, ring, control),
         cpal::SampleFormat::U16 => stream::<u16>(device, config, ring, control),
         cpal::SampleFormat::I32 => stream::<i32>(device, config, ring, control),
+        cpal::SampleFormat::U32 => stream::<u32>(device, config, ring, control),
+        cpal::SampleFormat::F32 => stream::<f32>(device, config, ring, control),
         cpal::SampleFormat::F64 => stream::<f64>(device, config, ring, control),
-        _ => stream::<f32>(device, config, ring, control),
+        other => Err(format!("unsupported audio sample format: {other:?}")),
     };
     let (stream, buffer) = match build(&config) {
         Ok(s) => (s, buffer),
@@ -968,6 +1115,20 @@ fn open_cpal(
         .play()
         .map_err(|e| format!("starting the audio stream: {e}"))?;
     Ok((stream, config.sample_rate, buffer))
+}
+
+fn cpal_format_supported(format: cpal::SampleFormat) -> bool {
+    matches!(
+        format,
+        cpal::SampleFormat::I8
+            | cpal::SampleFormat::U8
+            | cpal::SampleFormat::I16
+            | cpal::SampleFormat::U16
+            | cpal::SampleFormat::I32
+            | cpal::SampleFormat::U32
+            | cpal::SampleFormat::F32
+            | cpal::SampleFormat::F64
+    )
 }
 
 fn stream<T: SizedSample + FromSample<f32>>(
@@ -994,11 +1155,14 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 });
             },
             move |e: cpal::Error| {
-                eprintln!("audio output: {e}");
-                // A gap (an xrun), the stream rerouted or real-time scheduling refused: it plays
-                // on. Anything else ends the stream.
+                // Never log to stderr from the realtime audio callback thread (cpal's ALSA
+                // backend runs this before recovering from xruns); count atomically and log from
+                // the owner thread's poll loop instead.
                 use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
-                if !matches!(e.kind(), Xrun | DeviceChanged | RealtimeDenied) {
+                if matches!(e.kind(), Xrun | DeviceChanged | RealtimeDenied) {
+                    control.recoverable_errors.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    control.fatal_errors.fetch_add(1, Ordering::Relaxed);
                     control.lost.store(true, Ordering::Relaxed);
                 }
             },
@@ -1629,5 +1793,79 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         assert!(first_device(tx, &ring, &control, Err("busy".into())));
         assert_eq!(rx.recv().unwrap().err().as_deref(), Some("busy"));
+    }
+
+    /// The callback where starvation begins must count its silent tail frames in both `dry` and
+    /// `silent_total`, so the player's clock compensation sees even single-callback underruns.
+    #[test]
+    fn initial_underrun_callback_counts_its_silent_frames() {
+        let ring = Arc::new(Ring::new());
+        let mut r = Resampler::new(ring.clone(), RATE);
+        // Prime the ring with 128-frame callbacks, then drain until 48 source samples remain.
+        ring.push(&tone(1200, 0), false);
+        for _ in 0..9 {
+            r.fill(128, |_| {});
+        }
+        assert!(r.primed);
+        assert_eq!(
+            ring.head.load(Ordering::Relaxed) - ring.tail.load(Ordering::Relaxed),
+            48
+        );
+
+        // Next 128-frame callback emits ~47 audio samples and ~81 silent frames.
+        r.fill(128, |_| {});
+        assert!(!r.primed);
+        assert_eq!(ring.stats().underruns, 1);
+        assert!(
+            ring.silent_total() >= Duration::from_millis(2),
+            "initial underrun callback omitted silent frames: {:?}",
+            ring.silent_total()
+        );
+        ring.push(&tone(1200, 1200), false);
+        assert!(
+            ring.stats().dry >= Duration::from_millis(2),
+            "dry_at_push missed initial underrun gap: {:?}",
+            ring.stats().dry
+        );
+    }
+
+    /// `discard_queued` discards pre-cutoff PCM (including long-tick holds) without dropping new
+    /// samples pushed after the cutoff, and ramps out/in cleanly without a hard step click.
+    #[test]
+    fn discard_queued_drops_only_old_timeline_and_ramps_cleanly() {
+        let ring = Arc::new(Ring::new());
+        let mut r = Resampler::new(ring.clone(), RATE);
+        // Push old timeline (+0.5 constant, marked long-tick) and prime playback.
+        ring.push(&vec![[16_384i16, 16_384i16]; 2000], true);
+        let mut pre = Vec::new();
+        r.fill(128, |s| pre.push(s));
+        assert!(r.primed);
+        assert!((pre.last().unwrap()[0] - 0.5).abs() < 1e-3);
+
+        // Switch timelines: discard queued old samples, then push new timeline (-0.5).
+        ring.discard_queued();
+        ring.push(&vec![[-16_384i16, -16_384i16]; 2000], false);
+
+        // First callback after cutoff re-primes on the NEW timeline (-0.5) with a fade-in from 0
+        // and never plays the abandoned old +0.5 samples.
+        let mut post = Vec::new();
+        r.fill(128, |s| post.push(s));
+        assert!(r.primed);
+        assert!(
+            post.iter().all(|s| s[0] <= 1e-4),
+            "old timeline leaked past discard_queued: first={:?}",
+            &post[..8]
+        );
+        // First sample starts at 0.0 (fade-in) and ramps smoothly to -0.5.
+        assert!(
+            post[0][0].abs() < 1e-4,
+            "expected fade-in start near 0, got {:?}",
+            post[0]
+        );
+        assert!(
+            (post.last().unwrap()[0] - (-0.5)).abs() < 1e-3,
+            "expected settled new timeline -0.5, got {:?}",
+            post.last()
+        );
     }
 }

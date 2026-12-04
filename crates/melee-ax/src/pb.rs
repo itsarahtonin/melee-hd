@@ -68,29 +68,44 @@ impl Pb {
     /// Reads the PB at `addr`; without `has_lpf`, memory skips the low-pass filter's words.
     pub fn read(bus: &dyn Bus, addr: u32, has_lpf: bool) -> Self {
         let mut w = [0u16; WORDS];
-        let words = |addr: u32, out: &mut [u16]| {
-            let mut b = vec![0; out.len() * 2];
-            bus.read(addr, &mut b);
+        let mut buf = [0u8; WORDS * 2];
+        let words = |addr: u32, out: &mut [u16], buf: &mut [u8]| {
+            let b = &mut buf[..out.len() * 2];
+            bus.read(addr, b);
             for (i, o) in out.iter_mut().enumerate() {
                 *o = u16::from_be_bytes([b[2 * i], b[2 * i + 1]]);
             }
         };
         if has_lpf {
-            words(addr, &mut w);
+            words(addr, &mut w, &mut buf);
         } else {
-            words(addr, &mut w[..LPF]);
-            words(addr + 2 * LPF as u32, &mut w[LOOP_COUNTER..]);
+            words(addr, &mut w[..LPF], &mut buf);
+            words(addr + 2 * LPF as u32, &mut w[LOOP_COUNTER..], &mut buf);
         }
         Pb { w }
     }
 
     pub fn write(&self, bus: &mut dyn Bus, addr: u32, has_lpf: bool) {
-        let bytes = |w: &[u16]| w.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+        let mut buf = [0u8; WORDS * 2];
+        let write_words = |bus: &mut dyn Bus, addr: u32, w: &[u16], buf: &mut [u8]| {
+            let b = &mut buf[..w.len() * 2];
+            for (i, &v) in w.iter().enumerate() {
+                let be = v.to_be_bytes();
+                b[2 * i] = be[0];
+                b[2 * i + 1] = be[1];
+            }
+            bus.write(addr, b);
+        };
         if has_lpf {
-            bus.write(addr, &bytes(&self.w));
+            write_words(bus, addr, &self.w, &mut buf);
         } else {
-            bus.write(addr, &bytes(&self.w[..LPF]));
-            bus.write(addr + 2 * LPF as u32, &bytes(&self.w[LOOP_COUNTER..]));
+            write_words(bus, addr, &self.w[..LPF], &mut buf);
+            write_words(
+                bus,
+                addr + 2 * LPF as u32,
+                &self.w[LOOP_COUNTER..],
+                &mut buf,
+            );
         }
     }
 

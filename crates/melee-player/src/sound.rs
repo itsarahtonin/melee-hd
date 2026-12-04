@@ -239,9 +239,12 @@ impl Sound {
     }
 
     /// Goes on from `kept` ([`Sound::keep`], earlier): the mix from then is the one mixed after
-    /// it was kept. The samples played fade in ([`Sound::fade_in`]).
+    /// it was kept. Discards abandoned pre-seek PCM in the ring and fades in the new timeline.
     pub fn restore(&mut self, kept: &Mixer) {
         self.mixer.restore(kept);
+        if let Some(out) = &self.output {
+            out.discard_queued();
+        }
         self.fade_in();
     }
 
@@ -297,11 +300,14 @@ fn faded(s: [i16; 2], at: usize) -> [i16; 2] {
 
 /// Hands `from`'s output device to `to` (a replay played from the panel takes Melee's, and
 /// gives it back), so the player never holds two: an exclusive one can't be opened twice.
+/// Discards queued PCM from `from`'s timeline and fades in `to`.
 pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
     if let (Some(from), Some(to)) = (from, to)
-        && from.output.is_some()
+        && let Some(out) = from.output.take()
     {
-        to.output = from.output.take();
+        out.discard_queued();
+        to.output = Some(out);
+        to.fade_in();
     }
 }
 

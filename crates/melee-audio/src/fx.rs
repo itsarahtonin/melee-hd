@@ -33,13 +33,33 @@ impl BootMemory<'_> {
 }
 
 /// `AXFX_REVSTD_DELAYLINE`: positions and length in bytes, inputs as float bits.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct DelayLine {
     in_point: usize,
     out_point: usize,
     length: usize,
     inputs: Vec<u32>,
     last_output: f64,
+}
+
+impl Clone for DelayLine {
+    fn clone(&self) -> Self {
+        Self {
+            in_point: self.in_point,
+            out_point: self.out_point,
+            length: self.length,
+            inputs: self.inputs.clone(),
+            last_output: self.last_output,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.in_point = source.in_point;
+        self.out_point = source.out_point;
+        self.length = source.length;
+        self.inputs.clone_from(&source.inputs);
+        self.last_output = source.last_output;
+    }
 }
 
 impl DelayLine {
@@ -91,7 +111,7 @@ impl DelayLine {
 }
 
 /// `AXFX_REVERBSTD`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ReverbStd {
     ap: [DelayLine; 6],
     c: [DelayLine; 6],
@@ -104,6 +124,44 @@ pub struct ReverbStd {
     pre_delay_line: [Vec<u32>; 3],
     pre_delay_ptr: [usize; 3],
     temp_disable_fx: bool,
+}
+
+impl Clone for ReverbStd {
+    fn clone(&self) -> Self {
+        Self {
+            ap: self.ap.clone(),
+            c: self.c.clone(),
+            all_pass_coeff: self.all_pass_coeff,
+            comb_coef: self.comb_coef,
+            lp_lastout: self.lp_lastout,
+            level: self.level,
+            damping: self.damping,
+            pre_delay_time: self.pre_delay_time,
+            pre_delay_line: self.pre_delay_line.clone(),
+            pre_delay_ptr: self.pre_delay_ptr,
+            temp_disable_fx: self.temp_disable_fx,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        for (dst, src) in self.ap.iter_mut().zip(&source.ap) {
+            dst.clone_from(src);
+        }
+        for (dst, src) in self.c.iter_mut().zip(&source.c) {
+            dst.clone_from(src);
+        }
+        self.all_pass_coeff = source.all_pass_coeff;
+        self.comb_coef = source.comb_coef;
+        self.lp_lastout = source.lp_lastout;
+        self.level = source.level;
+        self.damping = source.damping;
+        self.pre_delay_time = source.pre_delay_time;
+        for (dst, src) in self.pre_delay_line.iter_mut().zip(&source.pre_delay_line) {
+            dst.clone_from(src);
+        }
+        self.pre_delay_ptr = source.pre_delay_ptr;
+        self.temp_disable_fx = source.temp_disable_fx;
+    }
 }
 
 /// `AXFX_REVERBSTD`'s parameters.
@@ -279,13 +337,35 @@ impl ReverbStd {
 }
 
 /// `AXFX_DELAY`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Delay {
     size: [u32; 3],
     pos: [u32; 3],
     feedback: [u32; 3],
     output: [u32; 3],
     lines: [Vec<i32>; 3],
+}
+
+impl Clone for Delay {
+    fn clone(&self) -> Self {
+        Self {
+            size: self.size,
+            pos: self.pos,
+            feedback: self.feedback,
+            output: self.output,
+            lines: self.lines.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.size = source.size;
+        self.pos = source.pos;
+        self.feedback = source.feedback;
+        self.output = source.output;
+        for (dst, src) in self.lines.iter_mut().zip(&source.lines) {
+            dst.clone_from(src);
+        }
+    }
 }
 
 /// `AXFX_DELAY`'s parameters: each bus's delay in milliseconds and its feedback and output
@@ -358,13 +438,32 @@ impl Delay {
 }
 
 /// An aux bus's effect.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Effect {
     ReverbStd(Box<ReverbStd>),
     Delay(Box<Delay>),
     /// A callback the mixer doesn't have (`AXFXReverbHiCallback`, `AXFXChorusCallback`), by
     /// address: its bus comes back unprocessed.
     Unknown(u32),
+}
+
+impl Clone for Effect {
+    fn clone(&self) -> Self {
+        match self {
+            Effect::ReverbStd(r) => Effect::ReverbStd(r.clone()),
+            Effect::Delay(d) => Effect::Delay(d.clone()),
+            Effect::Unknown(a) => Effect::Unknown(*a),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        match (self, source) {
+            (Effect::ReverbStd(dst), Effect::ReverbStd(src)) => dst.clone_from(src),
+            (Effect::Delay(dst), Effect::Delay(src)) => dst.clone_from(src),
+            (Effect::Unknown(dst), Effect::Unknown(src)) => *dst = *src,
+            (dst, src) => *dst = src.clone(),
+        }
+    }
 }
 
 impl Effect {

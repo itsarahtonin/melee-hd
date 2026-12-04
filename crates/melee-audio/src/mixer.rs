@@ -111,9 +111,20 @@ impl Music {
 /// ARAM's image, in pages a mixer shares with its copies until one of them writes to a page
 /// ([`Mixer::clone`]): a replay viewer's keyframes each keep a mixer, and of its 16 MB only the
 /// pages the music streams into and the banks loaded since change between them.
-#[derive(Clone)]
 struct Aram {
     pages: Vec<Arc<Vec<u8>>>,
+}
+
+impl Clone for Aram {
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.pages.clone_from(&source.pages);
+    }
 }
 
 impl Aram {
@@ -157,11 +168,26 @@ impl Aram {
 
 /// Main memory as the DSP sees it: the parameter blocks and the stand-in's buffers; other
 /// addresses read zero.
-#[derive(Clone)]
 struct Mem {
     pb_base: u32,
     pbs: Vec<u8>,
     scratch: Vec<u8>,
+}
+
+impl Clone for Mem {
+    fn clone(&self) -> Self {
+        Self {
+            pb_base: self.pb_base,
+            pbs: self.pbs.clone(),
+            scratch: self.scratch.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.pb_base = source.pb_base;
+        self.pbs.clone_from(&source.pbs);
+        self.scratch.clone_from(&source.scratch);
+    }
 }
 
 impl Mem {
@@ -303,7 +329,10 @@ pub struct Stats {
 struct RollbackSeam {
     /// Last stereo sample emitted to the listener before the rollback began.
     from: [i16; 2],
-    /// Per-channel step (`from - first_new_sample`), computed lazily on the first emitted sample
+    /// Last stereo sample computed by the corrected timeline during silent catch-up (`mix_silent`),
+    /// matching the sample index of `from` so an audio-identical rollback detects zero jump.
+    caught_up_last: Option<[i16; 2]>,
+    /// Per-channel step (`from - anchor`), computed lazily on the first emitted sample
     /// after rollback so silent ticks never consume the fade.
     diff: Option<[f32; 2]>,
     /// Samples of the fade applied so far (`0..ROLLBACK_FADE_SAMPLES`).
@@ -322,7 +351,6 @@ impl Stats {
 /// Mixes the simulation's audio frames into samples. A clone is the mixer's state to go on
 /// from as it stands (a replay viewer's keyframe, [`Mixer::restore`]), its ARAM shared page by
 /// page until either writes.
-#[derive(Clone)]
 pub struct Mixer {
     ax: melee_ax::Ax,
     aram: Aram,
@@ -358,6 +386,60 @@ pub struct Mixer {
     /// Pending de-click fade armed by [`Mixer::rollback_restore`].
     seam: Option<RollbackSeam>,
     pub stats: Stats,
+}
+
+impl Clone for Mixer {
+    fn clone(&self) -> Self {
+        Self {
+            ax: self.ax.clone(),
+            aram: self.aram.clone(),
+            mem: self.mem.clone(),
+            prev: self.prev.clone(),
+            have_prev: self.have_prev,
+            spb: self.spb,
+            aux_write: self.aux_write,
+            effects: self.effects.clone(),
+            boot_groups: self.boot_groups.clone(),
+            music: self.music,
+            scaled: self.scaled,
+            early: self.early,
+            lead: self.lead,
+            moved: self.moved,
+            next_list: self.next_list,
+            last_out: self.last_out,
+            seam: self.seam,
+            stats: self.stats.clone(),
+        }
+    }
+
+    /// Reuses existing heap allocations (ARAM page vector, DSP memory buffers, PB snapshot box,
+    /// and aux reverb/delay lines) so `Mixer::restore` and `Mixer::rollback_restore` avoid
+    /// ~170 KB of churn per restore.
+    fn clone_from(&mut self, source: &Self) {
+        self.ax.clone_from(&source.ax);
+        self.aram.clone_from(&source.aram);
+        self.mem.clone_from(&source.mem);
+        *self.prev = *source.prev;
+        self.have_prev = source.have_prev;
+        self.spb = source.spb;
+        self.aux_write = source.aux_write;
+        for (dst, src) in self.effects.iter_mut().zip(&source.effects) {
+            match (dst, src) {
+                (Some(d), Some(s)) => d.clone_from(s),
+                (dst, src) => *dst = src.clone(),
+            }
+        }
+        self.boot_groups.clone_from(&source.boot_groups);
+        self.music = source.music;
+        self.scaled = source.scaled;
+        self.early = source.early;
+        self.lead = source.lead;
+        self.moved = source.moved;
+        self.next_list = source.next_list;
+        self.last_out = source.last_out;
+        self.seam = source.seam;
+        self.stats.clone_from(&source.stats);
+    }
 }
 
 impl Default for Mixer {
@@ -502,14 +584,15 @@ impl Mixer {
         self.last_out = from;
         self.seam = active.then_some(RollbackSeam {
             from,
+            caught_up_last: None,
             diff: None,
             pos: 0,
         });
     }
 
-    /// Applies any armed rollback de-click seam in place across `slice`. When the rollback left
-    /// the boundary sample unchanged (`from == slice[0]`), clears the seam without altering a
-    /// single sample.
+    /// Applies any armed rollback de-click seam in place across `slice`. When silent catch-up
+    /// reached the exact sample previously emitted (`from == caught_up_last`), clears the seam
+    /// without altering a single sample.
     fn apply_seam(&mut self, slice: &mut [[i16; 2]]) {
         let Some(mut seam) = self.seam else {
             return;
@@ -520,6 +603,12 @@ impl Mixer {
         let diff = match seam.diff {
             Some(d) => d,
             None => {
+                // If silent catch-up landed on the exact sample previously emitted, the rollback
+                // did not change audio at the boundary — leave the resumed waveform untouched.
+                if seam.caught_up_last == Some(seam.from) {
+                    self.seam = None;
+                    return;
+                }
                 let d = [
                     f32::from(seam.from[0]) - f32::from(slice[0][0]),
                     f32::from(seam.from[1]) - f32::from(slice[0][1]),
@@ -684,23 +773,15 @@ impl Mixer {
         let stream = Music::stream(&audio.synth.stream);
         let on: &Audio = audio;
         let start = out.len();
-        let mut write_idx = 0;
-        for i in 0..limit {
-            while write_idx < log.aram.len() && log.aram[write_idx].frame as usize <= i {
-                let w = log.aram[write_idx];
-                self.aram_write(on, data, &w);
-                write_idx += 1;
-            }
-            let between = log
-                .aram
-                .get(write_idx)
-                .is_some_and(|w| w.frame as usize == i + 1);
-            let next = (self.early && !between).then(|| Next {
-                frame: &log.frames[i + 1],
-                stream: stream.as_ref(),
-            });
-            self.frame(&log.frames[i], next, music.as_ref(), Some(out));
-        }
+        let write_idx = self.walk_frames(
+            &log.frames,
+            limit,
+            &log.aram,
+            music.as_ref(),
+            stream.as_ref(),
+            Some(out),
+            &mut |m, w| m.aram_write(on, data, w),
+        );
         log.frames.drain(..limit);
         log.aram.drain(..write_idx);
         for w in &mut log.aram {
@@ -715,6 +796,38 @@ impl Mixer {
         limit
     }
 
+    /// Walks the first `limit` frames of `frames`, applying any `writes` up to each frame before
+    /// mixing it and suppressing early starts whenever an ARAM write lands between `i` and `i+1`.
+    /// Returns how many entries of `writes` were consumed.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_frames(
+        &mut self,
+        frames: &[MixFrame],
+        limit: usize,
+        writes: &[AramWrite],
+        music: Option<&Music>,
+        stream: Option<&Music>,
+        mut out: Option<&mut Vec<[i16; 2]>>,
+        write: &mut dyn FnMut(&mut Mixer, &AramWrite),
+    ) -> usize {
+        let mut write_idx = 0;
+        for i in 0..limit {
+            while write_idx < writes.len() && writes[write_idx].frame as usize <= i {
+                write(self, &writes[write_idx]);
+                write_idx += 1;
+            }
+            let between = writes
+                .get(write_idx)
+                .is_some_and(|w| w.frame as usize == i + 1);
+            let next = frames
+                .get(i + 1)
+                .filter(|_| self.early && !between)
+                .map(|frame| Next { frame, stream });
+            self.frame(&frames[i], next, music, out.as_deref_mut());
+        }
+        write_idx
+    }
+
     /// A tick's frames, each after the ARAM writes before it (`write`). With the early starts
     /// on, each frame but the last sees the next, unless an ARAM write comes between them (a
     /// sound started before it could read samples not there yet).
@@ -724,22 +837,11 @@ impl Mixer {
         writes: &[AramWrite],
         music: Option<&Music>,
         stream: Option<&Music>,
-        mut out: Option<&mut Vec<[i16; 2]>>,
+        out: Option<&mut Vec<[i16; 2]>>,
         write: &mut dyn FnMut(&mut Mixer, &AramWrite),
     ) {
-        let mut writes = writes.iter().peekable();
-        for (i, f) in frames.iter().enumerate() {
-            while let Some(w) = writes.next_if(|w| w.frame as usize <= i) {
-                write(self, w);
-            }
-            let between = writes.peek().is_some_and(|w| w.frame as usize == i + 1);
-            let next = frames
-                .get(i + 1)
-                .filter(|_| self.early && !between)
-                .map(|frame| Next { frame, stream });
-            self.frame(f, next, music, out.as_deref_mut());
-        }
-        for w in writes {
+        let consumed = self.walk_frames(frames, frames.len(), writes, music, stream, out, write);
+        for w in &writes[consumed..] {
             write(self, w);
         }
     }
@@ -884,7 +986,7 @@ impl Mixer {
             mem: &mut self.mem,
             aram: &self.aram,
         };
-        self.ax.run(&mut bus, LIST, list.len() as u16);
+        self.ax.run(&mut bus, LIST, list_len as u16);
         for (i, pb) in f.pbs.iter().enumerate() {
             self.mem.words(pb.curr, &mut self.prev[i]);
         }
@@ -895,6 +997,11 @@ impl Mixer {
             self.mem.samples(OUTPUT, &mut s);
             // Each pair is right then left.
             out.extend(s.iter().map(|&p| [p as i16, (p >> 16) as i16]));
+        } else if let Some(seam) = &mut self.seam {
+            let mut last = [0i32; 1];
+            self.mem
+                .samples(OUTPUT + ((FRAME_SAMPLES - 1) * 4) as u32, &mut last);
+            seam.caught_up_last = Some([last[0] as i16, (last[0] >> 16) as i16]);
         }
     }
 
@@ -1057,7 +1164,9 @@ fn copy(aram: &mut Aram, dest: u32, size: u32, src: &[u8]) {
     let n = (size as usize).min(ARAM_SIZE - dest);
     aram.write(dest, n, |from, out| {
         let have = src.len().saturating_sub(from).min(out.len());
-        out[..have].copy_from_slice(&src[from..from + have]);
+        if have > 0 {
+            out[..have].copy_from_slice(&src[from..from + have]);
+        }
         out[have..].fill(0);
     });
 }
@@ -1933,15 +2042,8 @@ mod tests {
                 .extend_from_slice(chunk);
             rb.mix_silent(&mut rb_audio, &data);
         }
-        // Inject exact match at boundary by comparing against straight run.
-        // Note: on identical timeline, `last_out` is tick 2's final sample, while tick 3's first
-        // sample is the natural next sample; test exact zero-diff path via a constant-level frame.
-        rb.last_out = straight_tick3[0];
-        rb.seam = Some(RollbackSeam {
-            from: straight_tick3[0],
-            diff: None,
-            pos: 0,
-        });
+        // Without any injected seam state, silent catch-up must recognize the identical boundary
+        // sample on a non-constant waveform and emit tick 3 bit-for-bit identically.
         rb_audio
             .mix
             .as_mut()
@@ -1952,6 +2054,52 @@ mod tests {
         rb.mix(&mut rb_audio, &data, &mut rb_tick3);
         assert_eq!(rb_tick3, straight_tick3);
         assert!(rb.seam.is_none());
+    }
+
+    /// Zero-fill (`AramSource::Zero`) or short-source ARAM writes crossing a page boundary must
+    /// zero-fill cleanly instead of panicking on out-of-range slice indexing.
+    #[test]
+    fn zero_fill_aram_write_crossing_page_boundary_does_not_panic() {
+        let mut aram = Aram::new();
+        let addr = (PAGE - 16) as u32;
+        copy(&mut aram, addr, 64, &[0xAA; 64]);
+        assert_eq!(aram.get(PAGE - 16), 0xAA);
+        assert_eq!(aram.get(PAGE + 16), 0xAA);
+
+        // Empty source (as `AramSource::Zero` passes) spanning across `PAGE`.
+        copy(&mut aram, addr, 64, &[]);
+        for off in 0..64 {
+            assert_eq!(aram.get(addr as usize + off), 0);
+        }
+
+        // Short source exhausting before the page boundary.
+        copy(&mut aram, addr, 64, &[0x55; 8]);
+        for off in 0..8 {
+            assert_eq!(aram.get(addr as usize + off), 0x55);
+        }
+        for off in 8..64 {
+            assert_eq!(aram.get(addr as usize + off), 0);
+        }
+    }
+
+    /// `Mixer::restore` reuses existing heap allocations (ARAM page vec, DSP scratch/PB buffers,
+    /// `prev` box) in place instead of reallocating them on every restore.
+    #[test]
+    fn mixer_restore_reuses_buffers_in_place() {
+        let mut m = Mixer::new();
+        m.mem.pbs = vec![1; VOICES * PB_BYTES as usize + 0x40];
+        let snap = m.clone();
+        let pbs_ptr = m.mem.pbs.as_ptr();
+        let scratch_ptr = m.mem.scratch.as_ptr();
+        let prev_ptr: *const _ = &*m.prev;
+        let pages_ptr = m.aram.pages.as_ptr();
+        m.mem.pbs[0] = 99;
+        m.restore(&snap);
+        assert_eq!(m.mem.pbs[0], 1);
+        assert_eq!(m.mem.pbs.as_ptr(), pbs_ptr);
+        assert_eq!(m.mem.scratch.as_ptr(), scratch_ptr);
+        assert_eq!(&*m.prev as *const _, prev_ptr);
+        assert_eq!(m.aram.pages.as_ptr(), pages_ptr);
     }
 
     /// Empty ticks and back-to-back rollbacks before audio is emitted preserve the true last

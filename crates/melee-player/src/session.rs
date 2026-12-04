@@ -481,7 +481,9 @@ impl Session {
         present::saver().register_replay(live_replay.saver());
         let replay_saver = recording::BackgroundSaver::default();
         present::saver().register_replay_drain(replay_saver.waiter());
-        let play = args.bench.is_none() && !args.mute;
+        let play = args.bench.is_none()
+            && !args.mute
+            && setup.dsp == melee_sim::audio::dsp::DspModel::Samples;
         let step = Instant::now();
         let (s, sound) = sound::power_on(setup, play)?;
         progress::took("power-on: the sound started", step);
