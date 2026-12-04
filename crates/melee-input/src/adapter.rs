@@ -481,12 +481,11 @@ impl Adapter {
         }
         match (&mut s.phob[port], profile) {
             (slot, None) => {
-                let was_some = slot.is_some();
-                *slot = None;
-                if was_some {
+                if slot.is_some() {
+                    *slot = None;
                     s.diag_gen[port] = s.diag_gen[port].wrapping_add(1);
+                    s.diag[port].reset();
                 }
-                s.diag[port].reset();
             }
             (Some(p), Some(profile)) => p.processor.set_profile(profile),
             (slot, Some(profile)) => {

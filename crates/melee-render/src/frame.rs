@@ -282,6 +282,7 @@ impl Frames {
         self.built += 1;
         self.hsd.debug_dl = debug_dl_frame() == Some(self.built - 1);
         let blend = blend.filter(|b| b.from.is_filled());
+        self.hsd.motion.clear_frame();
         if blend.is_some() {
             self.hsd.motion.start();
         }

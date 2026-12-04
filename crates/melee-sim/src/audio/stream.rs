@@ -52,6 +52,18 @@ impl Audio {
         (id > 0 && self.synth.nodes[i].id == id).then_some(i)
     }
 
+    /// Aborts a malformed or oversized stream load cleanly: stops and frees any active stream
+    /// node, clears `busy`, and realigns `reading` with `playing` so later starts are not wedged.
+    fn stream_abort(&mut self) {
+        if let Some(n) = self.stream_node() {
+            self.synth_stop_node(n);
+        }
+        let s = &mut self.synth.stream;
+        s.node = 0;
+        s.busy = 0;
+        s.reading = s.playing;
+    }
+
     /// `HSD_SynthPStreamStart`: waits for a box read in flight to come in (the game spins on
     /// it while the disc's interrupts run, as ssbm-rs's hook on the function waits a quarter
     /// millisecond at a time), keys the last stream off, takes a voice for the new one at the
@@ -152,13 +164,13 @@ impl Audio {
             return;
         };
         if entry.len() < 16 {
-            self.synth.stream.busy = 0;
+            self.stream_abort();
             return;
         }
         let word = |i: usize| u32::from_be_bytes(entry[4 * i..4 * i + 4].try_into().unwrap());
         let voice_count = word(3);
         if !(1..=2).contains(&voice_count) || entry.len() < 16 + (voice_count as usize) * 56 {
-            self.synth.stream.busy = 0;
+            self.stream_abort();
             return;
         }
         self.synth.nodes[n].voice_count = voice_count as u8;
@@ -203,7 +215,7 @@ impl Audio {
         let s = self.synth.stream;
         let size = hako_word(&s.hako[s.reading as usize], 0);
         if size > 0x1_0000 {
-            self.synth.stream.busy = 0;
+            self.stream_abort();
             return;
         }
         let dest = s.base.wrapping_add(s.reading << 16);
@@ -292,7 +304,7 @@ impl Audio {
         let s = self.synth.stream;
         let size = hako_word(&s.hako[s.reading as usize], 0);
         if size > 0x1_0000 {
-            self.synth.stream.busy = 0;
+            self.stream_abort();
             return;
         }
         let dest = s.base.wrapping_add(s.reading << 16);

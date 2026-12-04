@@ -424,26 +424,46 @@ fn parse_dep_info(text: &str) -> Vec<PathBuf> {
     deps
 }
 
-/// Checks Cargo's `.d` dep-info file (plus `Cargo.lock`) for `exe`, returning the first input
-/// file modified after `exe` was built, if any.
-fn stale_input(root: &Path, exe: &Path) -> Option<String> {
+/// Checks Cargo's `.d` dep-info file, `Cargo.lock`, and every manifest/source file tracked by
+/// `tree` (selective crates, whole crates, and harness sources) against `exe`'s mtime, returning
+/// the first input file modified after `exe` was built, if any.
+fn stale_input(tree: &Tree, exe: &Path) -> Option<String> {
     let built = std::fs::metadata(exe).and_then(|m| m.modified()).ok()?;
-    let dep_text = std::fs::read_to_string(exe.with_extension("d")).ok()?;
-    let mut deps = parse_dep_info(&dep_text);
-    deps.push(root.join("Cargo.lock"));
-    for path in deps {
-        let full = if path.is_absolute() {
-            path
-        } else {
-            root.join(path)
-        };
-        if std::fs::metadata(&full)
+    let check = |full: &Path| -> Option<String> {
+        std::fs::metadata(full)
             .and_then(|m| m.modified())
             .ok()
             .is_some_and(|t| t > built)
-        {
-            let shown = full.strip_prefix(root).unwrap_or(&full);
-            return Some(shown.display().to_string());
+            .then(|| {
+                let shown = full.strip_prefix(&tree.root).unwrap_or(full);
+                shown.display().to_string()
+            })
+    };
+    if let Some(changed) = check(&tree.root.join("Cargo.lock")) {
+        return Some(changed);
+    }
+    for rel in tree
+        .layout
+        .manifests
+        .iter()
+        .chain(&tree.whole)
+        .map(String::as_str)
+        .chain(tree.index.files.iter().map(|f| f.rel.as_str()))
+    {
+        if let Some(changed) = check(&tree.root.join(rel)) {
+            return Some(changed);
+        }
+    }
+    if let Ok(dep_text) = std::fs::read_to_string(exe.with_extension("d")) {
+        for path in parse_dep_info(&dep_text) {
+            let full = if path.is_absolute() {
+                path
+            } else {
+                tree.root.join(path)
+            };
+            if let Some(changed) = check(&full) {
+                return Some(changed);
+            }
         }
     }
     None
@@ -461,7 +481,7 @@ pub fn run_all(
 ) -> bool {
     let stale_binary = exes
         .get(crate::crates::BINARY)
-        .and_then(|exe| stale_input(&tree.root, exe));
+        .and_then(|exe| stale_input(tree, exe));
     let queue = Mutex::new(jobs.iter().rev().collect::<Vec<_>>());
     let ok = Mutex::new(true);
     std::thread::scope(|s| {

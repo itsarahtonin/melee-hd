@@ -201,9 +201,13 @@ pub struct Motion {
     /// Blended Fountain of Dreams reflection projection+view matrix (pre-widescreen) when the
     /// reflection camera blended this frame.
     pub reflection_mtx: Option<Mtx34>,
-    /// Presentation-only FOV ratio (`tan(b_fov/2) / tan(drawn_fov/2)`) captured when
-    /// `RefractCopy` runs under a blended perspective camera whose FOV differs from B's.
-    pub refract_fov_scale: Option<f32>,
+    /// Blended shadow texture projection+view matrices built from the actual drawn shadow camera
+    /// when `ShadowCopy` ran under a blended camera this frame.
+    pub shadow_mtxs: Vec<(melee_sim::hsd::shadow::ShadowId, Mtx34)>,
+    /// Presentation-only refraction texture projection matrix built directly from the drawn
+    /// camera (already widened if widescreen is active) when `RefractCopy` ran under a blended
+    /// camera this frame.
+    pub refract_mtx: Option<Mtx34>,
     /// Per-frame memo of `Blend::joint_and_turn` keyed by base-relative `JObjId` slot and
     /// `joint_memo_gen` so enveloped shapes don't re-decompose/slerp the same joint dozens of
     /// times per blended frame.
@@ -219,14 +223,21 @@ pub struct Motion {
 }
 
 impl Motion {
-    /// A new frame: nothing drawn yet.
-    pub fn start(&mut self) {
+    /// Clears per-frame presentation matrices and camera-cut tracking (must run on every frame,
+    /// blended or unblended, so unblended frames never inherit stale matrices from a prior frame).
+    pub fn clear_frame(&mut self) {
         self.camera_b = None;
         self.camera_blends = false;
         self.joints = false;
         self.cut_cameras.clear();
         self.reflection_mtx = None;
-        self.refract_fov_scale = None;
+        self.shadow_mtxs.clear();
+        self.refract_mtx = None;
+    }
+
+    /// A new blended frame: nothing drawn yet.
+    pub fn start(&mut self) {
+        self.clear_frame();
         self.joint_memo_gen = self.joint_memo_gen.wrapping_add(1);
         if self.joint_memo_gen == 0 {
             self.joint_memo.iter_mut().for_each(|e| e.0 = 0);

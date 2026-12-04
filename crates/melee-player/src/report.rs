@@ -123,31 +123,41 @@ fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Finds the newest `melee-hd*.log` file in `logs_dir`, falling back to legacy `melee-hd.log`.
-fn find_fallback_log(folder: &Path) -> Option<PathBuf> {
+/// Candidate `melee-hd*.log` files in `logs/` (newest first) followed by legacy `melee-hd.log`,
+/// excluding `exclude` (such as this run's already-tried active log path).
+fn fallback_logs(folder: &Path, exclude: Option<&Path>) -> Vec<PathBuf> {
     let logs_dir = folder.join("logs");
-    let newest_in_logs = std::fs::read_dir(&logs_dir).ok().and_then(|rd| {
-        rd.flatten()
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                if !name.starts_with("melee-hd") || !name.ends_with(".log") {
-                    return None;
-                }
-                let path = e.path();
-                let sm = std::fs::symlink_metadata(&path).ok()?;
-                if is_link(&sm) || !sm.is_file() {
-                    return None;
-                }
-                let mtime = sm.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                Some((mtime, path))
-            })
-            .max_by_key(|(m, _)| *m)
-            .map(|(_, p)| p)
-    });
-    newest_in_logs.or_else(|| {
-        let legacy = folder.join("melee-hd.log");
-        legacy.exists().then_some(legacy)
-    })
+    let mut found: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&logs_dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    if !name.starts_with("melee-hd") || !name.ends_with(".log") {
+                        return None;
+                    }
+                    let path = e.path();
+                    if exclude.is_some_and(|ex| ex == path) {
+                        return None;
+                    }
+                    let sm = std::fs::symlink_metadata(&path).ok()?;
+                    if is_link(&sm) || !sm.is_file() {
+                        return None;
+                    }
+                    let mtime = sm.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    Some((mtime, path))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out: Vec<PathBuf> = found.into_iter().map(|(_, p)| p).collect();
+    let legacy = folder.join("melee-hd.log");
+    if exclude.is_none_or(|ex| ex != legacy)
+        && std::fs::symlink_metadata(&legacy).is_ok_and(|sm| !is_link(&sm) && sm.is_file())
+    {
+        out.push(legacy);
+    }
+    out
 }
 
 /// Writes the report to `path`, from the settings folder `folder`, streaming directly into a
@@ -224,36 +234,70 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
     // The log: this run's active log when there's no console, else an earlier run's (in `logs`,
     // or before 2026-11-14 in the settings folder itself). Fall back to an earlier log if the
     // active log path cannot be read, and label it accurately.
-    let active_log = crate::console::log_path();
-    let active_read = active_log.map(|p| (p, read_regular_capped(p, MAX_FILE_BYTES)));
-    let chosen_log = match active_read {
-        Some((_, Ok(bytes))) => Some((true, Ok(bytes))),
-        Some((active_path, Err(active_err))) => match find_fallback_log(folder) {
-            Some(fb) if fb != active_path => {
-                Some((false, read_regular_capped(&fb, MAX_FILE_BYTES)))
+    enum LogChoice {
+        ThisRun(Vec<u8>),
+        EarlierConsole(Vec<u8>),
+        EarlierFallback(Vec<u8>, String),
+        Skipped(String),
+        None,
+    }
+    let read_fallback = |exclude: Option<&Path>| -> Option<Result<Vec<u8>, String>> {
+        let mut first_err = None;
+        for cand in fallback_logs(folder, exclude) {
+            match read_regular_capped(&cand, MAX_FILE_BYTES) {
+                Ok(bytes) => return Some(Ok(bytes)),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
-            _ => Some((true, Err(active_err))),
-        },
-        None => {
-            find_fallback_log(folder).map(|fb| (false, read_regular_capped(&fb, MAX_FILE_BYTES)))
         }
+        first_err.map(Err)
+    };
+    let active_log = crate::console::log_path();
+    let chosen_log = match active_log {
+        Some(active_path) => match read_regular_capped(active_path, MAX_FILE_BYTES) {
+            Ok(bytes) => LogChoice::ThisRun(bytes),
+            Err(active_err) => match read_fallback(Some(active_path)) {
+                Some(Ok(bytes)) => LogChoice::EarlierFallback(bytes, active_err),
+                _ => LogChoice::Skipped(active_err),
+            },
+        },
+        None => match read_fallback(None) {
+            Some(Ok(bytes)) => LogChoice::EarlierConsole(bytes),
+            Some(Err(err)) => LogChoice::Skipped(err),
+            None => LogChoice::None,
+        },
     };
     match chosen_log {
-        Some((is_this_run, Ok(bytes))) => {
+        LogChoice::ThisRun(bytes) => {
             let redacted = redact(&String::from_utf8_lossy(&bytes));
             add_capped(&mut zip, &mut skipped, "melee-hd.log", redacted.as_bytes())
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            notes.push(if is_this_run {
-                "log: melee-hd.log, this run's".to_owned()
-            } else {
-                "log: melee-hd.log, from an earlier run (this run printed to a console)".to_owned()
-            });
+            notes.push("log: melee-hd.log, this run's".to_owned());
         }
-        Some((_, Err(why))) => {
+        LogChoice::EarlierConsole(bytes) => {
+            let redacted = redact(&String::from_utf8_lossy(&bytes));
+            add_capped(&mut zip, &mut skipped, "melee-hd.log", redacted.as_bytes())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            notes.push(
+                "log: melee-hd.log, from an earlier run (this run printed to a console)".to_owned(),
+            );
+        }
+        LogChoice::EarlierFallback(bytes, active_err) => {
+            let redacted = redact(&String::from_utf8_lossy(&bytes));
+            add_capped(&mut zip, &mut skipped, "melee-hd.log", redacted.as_bytes())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            notes.push(format!(
+                "log: melee-hd.log, from an earlier run (this run's log was unreadable: {active_err})"
+            ));
+        }
+        LogChoice::Skipped(why) => {
             skipped.push(format!("melee-hd.log ({why})"));
             notes.push(format!("log: skipped ({why})"));
         }
-        None => notes.push("log: none (this run printed to a console)".to_owned()),
+        LogChoice::None => notes.push("log: none (this run printed to a console)".to_owned()),
     }
     let settings_path = folder.join(crate::front::FILE);
     if settings_path.exists() {

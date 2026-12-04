@@ -523,7 +523,18 @@ impl PhobPanel {
         let old_file = self.disk_file_for(old);
         let new_file = file_name(&new);
         let profile_text = profile.to_text();
-        if old_file != new_file {
+        let old_path = self.folder.join(&old_file);
+        let new_path = self.folder.join(&new_file);
+        // For a distinct, unused destination keep the old file intact on disk until `ports.txt`
+        // commits (so a crash mid-rename never strands the port pointing at a deleted file). Use
+        // the two-step temp swap when the destination already exists (e.g. case-only or
+        // Unicode-normalizing renames on NTFS/APFS).
+        let distinct_new = old_file != new_file && !new_path.exists();
+        if distinct_new {
+            if !self.write(&new_file, &profile_text) {
+                return Err(Text::PhobSaveFailed);
+            }
+        } else if old_file != new_file {
             if !self.write_rename(&old_file, &new_file, &profile_text) {
                 return Err(Text::PhobSaveFailed);
             }
@@ -544,10 +555,15 @@ impl PhobPanel {
         if !self.save_ports() {
             self.ports = prev_ports;
             self.offline_profile = prev_offline;
-            if old_file != new_file {
+            if distinct_new {
+                let _ = std::fs::remove_file(&new_path);
+            } else if old_file != new_file {
                 let _ = self.write_rename(&new_file, &old_file, &profile_text);
             }
             return Err(Text::PhobSaveFailed);
+        }
+        if distinct_new {
+            let _ = std::fs::remove_file(&old_path);
         }
         self.profiles.remove(old);
         self.profiles.insert(new.clone(), profile);

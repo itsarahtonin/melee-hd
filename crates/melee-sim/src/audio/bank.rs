@@ -192,18 +192,27 @@ impl Audio {
             .checked_mul(8)
             .and_then(|v| v.checked_add(NODE))
         else {
+            self.synth.banks.cancelling = 1;
+            self.synth.banks.block = 0;
+            self.sfx_samples_loaded(data);
             return;
         };
         let Some(total) = alloc
             .checked_add(header)
             .and_then(|v| v.checked_next_multiple_of(32))
         else {
+            self.synth.banks.cancelling = 1;
+            self.synth.banks.block = 0;
+            self.sfx_samples_loaded(data);
             return;
         };
         let Some(sample_off) = header
             .checked_add(0x10)
             .and_then(|v| v.checked_next_multiple_of(32))
         else {
+            self.synth.banks.cancelling = 1;
+            self.synth.banks.block = 0;
+            self.sfx_samples_loaded(data);
             return;
         };
         let block = self.audio_malloc(total);

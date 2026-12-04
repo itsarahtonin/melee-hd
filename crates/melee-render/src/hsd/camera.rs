@@ -414,6 +414,28 @@ impl Ctx<'_> {
 
     /// `HSD_ShadowEndRender`'s copy into the shadow's texture.
     pub fn shadow_copy(&mut self, s: ShadowId) {
+        if self.blend.is_some()
+            && self.hsd.motion.camera_blends
+            && let Some(v) = self.hsd.camera
+        {
+            let sh = &self.game.objs.shadows[s.0];
+            let p = v.projection;
+            let (ss, st, ts, tt) = (sh.scale_s, sh.scale_t, sh.trans_s, sh.trans_t);
+            let prj = match v.projection_type {
+                cobj::PERSPECTIVE => Some(Mtx34::light_perspective(p[0], p[1], ss, st, ts, tt)),
+                cobj::FRUSTUM => Some(Mtx34::light_frustum(
+                    p[0], p[1], p[2], p[3], v.near, ss, st, ts, tt,
+                )),
+                cobj::ORTHO => Some(Mtx34::light_ortho(p[0], p[1], p[2], p[3], ss, st, ts, tt)),
+                _ => None,
+            };
+            if let Some(prj) = prj {
+                self.hsd
+                    .motion
+                    .shadow_mtxs
+                    .push((s, prj.concat(&v.view_mtx)));
+            }
+        }
         self.shadow_init(s);
         let img = self.game.objs.shadows[s.0].image;
         let size = crate::gx::get_tex_buffer_size(img.width, img.height, img.format, 0, 0);

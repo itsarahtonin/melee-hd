@@ -368,6 +368,19 @@ impl<'a> Ctx<'a> {
             },
             tobj::COORD_SHADOW => {
                 let is_reflection = matches!(o.imagedesc, Some(ImageRef::Data(d)) if self.reflection_image(d).is_some());
+                let shadow_blended = if self.blend.is_some()
+                    && let Some(ImageRef::Shadow(s)) = o.imagedesc
+                {
+                    self.hsd
+                        .motion
+                        .shadow_mtxs
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| *id == s)
+                        .map(|(_, sm)| *sm)
+                } else {
+                    None
+                };
                 let shadow_camera_cut = matches!(
                     o.imagedesc,
                     Some(ImageRef::Shadow(s))
@@ -375,8 +388,10 @@ impl<'a> Ctx<'a> {
                             .camera
                             .is_some_and(|c| self.hsd.motion.cut_cameras.contains(&c))
                 );
-                let mut m = if is_reflection {
+                let mut m = if is_reflection && self.blend.is_some() {
                     self.hsd.motion.reflection_mtx.unwrap_or(m)
+                } else if let Some(sm) = shadow_blended {
+                    sm
                 } else if shadow_camera_cut {
                     m
                 } else {
@@ -1310,17 +1325,19 @@ impl<'a> Ctx<'a> {
         let unshake = self.hsd.no_screen_shake;
         let camera_blends = self.hsd.motion.camera_blends;
 
-        let shape_decision = |ctx: &mut Ctx<'_>, s: &Draw| -> (bool, Mtx34) {
+        let joint_blends = camera_blends && b.has_joint(&self.game.objs, j);
+        self.hsd.motion.joints = joint_blends;
+
+        let shape_vmtx = |ctx: &mut Ctx<'_>, s: &Draw| -> Mtx34 {
             let &Draw::Shape {
                 jobj, dobj, pobj, ..
             } = s
             else {
-                return (false, default_vmtx);
+                return default_vmtx;
             };
             let key = (jobj, dobj, pobj);
             let occ = ctx.hsd.motion.next_shape(key);
-            let blends = camera_blends && b.has_shape(&ctx.game.objs, key, occ);
-            let shape_vmtx = if blends {
+            if camera_blends && b.has_shape(&ctx.game.objs, key, occ) {
                 b.shape_view(
                     key,
                     occ,
@@ -1332,32 +1349,30 @@ impl<'a> Ctx<'a> {
                 )
             } else {
                 default_vmtx
-            };
-            (blends, shape_vmtx)
+            }
         };
 
         let mut seg_start = 0;
-        let mut cur = shape_decision(self, &run[0]);
+        let mut cur = shape_vmtx(self, &run[0]);
         while seg_start < run.len() {
             let mut seg_end = seg_start + 1;
             let mut next = None;
             while seg_end < run.len() {
-                let d = shape_decision(self, &run[seg_end]);
-                if d == cur {
+                let v = shape_vmtx(self, &run[seg_end]);
+                if v == cur {
                     seg_end += 1;
                 } else {
-                    next = Some(d);
+                    next = Some(v);
                     break;
                 }
             }
-            self.hsd.motion.joints = cur.0;
-            let posed_vmtx = self.hsd.posed(cur.1);
+            let posed_vmtx = self.hsd.posed(cur);
             let pmtx = self.joint_position_mtx(j, &posed_vmtx);
             self.clear_mtx_mark(0);
             self.dispatch_dobj_run(j, &run[seg_start..seg_end], &posed_vmtx, &pmtx, rendermode);
             seg_start = seg_end;
-            if let Some(d) = next {
-                cur = d;
+            if let Some(v) = next {
+                cur = v;
             }
         }
         self.hsd.motion.joints = false;

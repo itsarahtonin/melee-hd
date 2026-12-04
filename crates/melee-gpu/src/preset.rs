@@ -141,11 +141,45 @@ fn read_text_file_capped(path: &Path, limit: usize) -> Result<Option<String>, St
     }))
 }
 
+/// Strips GLSL `//` line comments and `/* ... */` block comments so identifiers mentioned only in
+/// comments do not trigger preflight rejections.
+#[cfg(any(feature = "presets", test))]
+fn strip_glsl_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Rejects shaders naming `OriginalHistory<N>` or `OriginalHistorySize<N>` with `N >
 /// MAX_HISTORY_FRAMES`, preventing unbounded host-side history framebuffer allocation inside
 /// `librashader-runtime-wgpu`.
 #[cfg(any(feature = "presets", test))]
 fn check_history_indices(text: &str, path: &Path) -> Result<(), String> {
+    let stripped = strip_glsl_comments(text);
+    let text = stripped.as_str();
     const NEEDLE: &str = "OriginalHistory";
     let bytes = text.as_bytes();
     let mut from = 0;
@@ -244,6 +278,12 @@ fn scan_preset_file(
             let target = extract_path_token(ref_rest);
             if let Some(rel) = target {
                 let ref_path = base_dir.join(rel);
+                // Librashader expands `$...$` preset path wildcards (e.g. `$PRESET$`,
+                // `$PRESET_DIR$`) before loading; skip preflight missing-file errors for wildcard
+                // references that do not exist literally so valid wildcard presets are not rejected.
+                if rel.contains('$') && !ref_path.exists() {
+                    continue;
+                }
                 scan_preset_file(
                     &ref_path,
                     preset_stack,
@@ -839,6 +879,28 @@ mod tests {
         let err = check_preset_includes(&hist_p, &cancelled)
             .expect_err("excessive OriginalHistory index must fail");
         assert!(err.contains("OriginalHistory999999"), "{err}");
+
+        // Excessive `OriginalHistory` mentioned only in GLSL comments must NOT be rejected.
+        let comment_s = dir.join("comment.slang");
+        std::fs::write(
+            &comment_s,
+            "// OriginalHistory999\n/* OriginalHistorySize1000 */\nuniform sampler2D OriginalHistory2;\n",
+        )
+        .unwrap();
+        let comment_p = dir.join("comment.slangp");
+        std::fs::write(&comment_p, "shaders = 1\nshader0 = comment.slang\n").unwrap();
+        check_preset_includes(&comment_p, &cancelled)
+            .expect("commented OriginalHistory must not reject valid shader");
+
+        // Wildcard `#reference` paths (expanded by librashader) must not fail preflight as missing.
+        let wild_p = dir.join("wild.slangp");
+        std::fs::write(
+            &wild_p,
+            "#reference \"$PRESET_DIR$/base.slangp\"\nshaders = 0\n",
+        )
+        .unwrap();
+        check_preset_includes(&wild_p, &cancelled)
+            .expect("wildcard #reference must pass preflight");
 
         // Pre-set cancellation returns immediately.
         let stop = AtomicBool::new(true);

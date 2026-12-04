@@ -34,9 +34,19 @@ pub enum DiscError {
 }
 
 impl DiscError {
-    /// Whether this error originated from a host I/O failure rather than a damaged or invalid disc.
+    /// Whether this error originated from a transient host I/O failure rather than a damaged,
+    /// truncated, or invalid disc (`UnexpectedEof` and `InvalidData` indicate corrupt media).
     pub fn is_io(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::Nod(nod::Error::Io(..)))
+        let transient = |e: &std::io::Error| {
+            !matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+            )
+        };
+        match self {
+            Self::Io(e) | Self::Nod(nod::Error::Io(_, e)) => transient(e),
+            _ => false,
+        }
     }
 }
 
