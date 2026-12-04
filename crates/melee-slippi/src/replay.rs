@@ -108,6 +108,8 @@ pub struct Replay {
     /// The frame of the last `FRAME_START` or `PRE_FRAME` event (0 when none), matching Slippi
     /// Dolphin's `GetLatestIndex`.
     pub latest_index: i32,
+    /// Whether the `.slp` file's UBJSON `raw` length is still 0 (a live recording in progress).
+    pub raw_live: bool,
     /// Whether `PAYLOAD_SIZES` declares Slippi 3.7+ 8-byte `FRAME_BOOKEND` finalization payloads.
     pub has_bookend_finalization: bool,
     /// The highest finalized frame reported by `FRAME_BOOKEND` (Slippi >= 3.7.0), if any.
@@ -336,6 +338,7 @@ impl LiveParser {
         let mut replay = Replay {
             header: vec![0; GAME_INFO_HEADER_WORDS],
             language: 1,
+            raw_live: raw_offset == 15 && raw_end.is_none(),
             ..Replay::default()
         };
         let valid_len = parser.validate_raw(raw, &replay.frames)?;
@@ -344,18 +347,21 @@ impl LiveParser {
         if !parser.has_game_start {
             return Err(ReplayError::Truncated);
         }
-        // Defer booting a live replay while a split message (such as split `GECKO_LIST`) is still
-        // in flight, or while a declared `GECKO_LIST` has not yet arrived before any frames.
-        if !parser.split.is_empty()
-            || (raw_end.is_none()
-                && parser.sizes[usize::from(event::GECKO_LIST)].is_some()
-                && replay.gecko_codes.is_empty()
-                && replay.frames.is_empty()
-                && !replay.game_ended)
+        // Defer booting a growing live replay while a split message (such as split `GECKO_LIST`)
+        // is still in flight, or while a declared `GECKO_LIST` has not yet arrived before any
+        // frames. Closed files (`raw_end.is_some()`) salvage their complete prefix immediately.
+        if raw_end.is_none()
+            && (!parser.split.is_empty()
+                || (parser.sizes[usize::from(event::GECKO_LIST)].is_some()
+                    && replay.gecko_codes.is_empty()
+                    && replay.frames.is_empty()
+                    && !replay.game_ended))
         {
             return Err(ReplayError::Truncated);
         }
-        if let Some((unlocks, played_on)) = crate::metadata::parse_unlocks_and_played_on(file) {
+        if raw_end.is_some()
+            && let Some((unlocks, played_on)) = crate::metadata::parse_unlocks_and_played_on(file)
+        {
             replay.unlocks = unlocks;
             replay.played_on = played_on;
             parser.metadata_parsed = true;
@@ -441,38 +447,41 @@ impl LiveParser {
             }
         }
 
-        // Once the file's raw length is finalized, parse the trailing UBJSON metadata suffix so
-        // `unlocks` and `played_on` match a full `Replay::parse_playback`.
-        if let Some(raw_end) = self.raw_end
-            && !self.metadata_parsed
-            && file_len > raw_end as u64
-        {
-            let tail_len =
-                usize::try_from(file_len - raw_end as u64).map_err(|_| LiveError::Reset)?;
-            let mut meta_buf = Vec::with_capacity(tail_len.saturating_add(1));
-            meta_buf.push(b'{');
-            meta_buf.resize(tail_len + 1, 0);
-            file.seek(SeekFrom::Start(raw_end as u64))?;
-            let mut filled = 0;
-            while filled < tail_len {
-                let n = file.read(&mut meta_buf[1 + filled..])?;
-                if n == 0 {
-                    break;
-                }
-                filled += n;
-            }
-            meta_buf.truncate(1 + filled);
-            if let Some((unlocks, played_on)) =
-                crate::metadata::parse_unlocks_and_played_on(&meta_buf)
-            {
-                if unlocks.is_some() {
-                    replay.unlocks = unlocks;
-                }
-                if played_on.is_some() {
-                    replay.played_on = played_on;
-                }
-                self.metadata_parsed = true;
+        // Once the file's raw length is finalized, mark the stream closed and parse the trailing
+        // UBJSON metadata suffix so `unlocks` and `played_on` match a full `Replay::parse_playback`.
+        if let Some(raw_end) = self.raw_end {
+            if replay.raw_live && file_len >= raw_end as u64 {
+                replay.raw_live = false;
                 progressed = true;
+            }
+            if !self.metadata_parsed && file_len > raw_end as u64 {
+                let tail_len =
+                    usize::try_from(file_len - raw_end as u64).map_err(|_| LiveError::Reset)?;
+                let mut meta_buf = Vec::with_capacity(tail_len.saturating_add(1));
+                meta_buf.push(b'{');
+                meta_buf.resize(tail_len + 1, 0);
+                file.seek(SeekFrom::Start(raw_end as u64))?;
+                let mut filled = 0;
+                while filled < tail_len {
+                    let n = file.read(&mut meta_buf[1 + filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                meta_buf.truncate(1 + filled);
+                if let Some((unlocks, played_on)) =
+                    crate::metadata::parse_unlocks_and_played_on(&meta_buf)
+                {
+                    if unlocks.is_some() {
+                        replay.unlocks = unlocks;
+                    }
+                    if played_on.is_some() {
+                        replay.played_on = played_on;
+                    }
+                    self.metadata_parsed = true;
+                    progressed = true;
+                }
             }
         }
 
@@ -623,9 +632,14 @@ impl Replay {
     fn parse_inner(file: &[u8], keep_events: bool) -> Result<Self, ReplayError> {
         let file = &*crate::slpz::slp(file)?;
         let raw = raw_events(file)?;
+        let raw_live = file.len() >= 15
+            && file[0] == b'{'
+            && &file[3..6] == b"raw"
+            && u32::from_be_bytes(file[11..15].try_into().unwrap()) == 0;
         let mut replay = Replay {
             header: vec![0; GAME_INFO_HEADER_WORDS],
             language: 1,
+            raw_live,
             ..Replay::default()
         };
         let mut has_game_start = false;
@@ -692,7 +706,13 @@ impl Replay {
                 let frame = r.u32() as i32;
                 let seed = r.u32();
                 self.latest_index = frame;
-                self.frame_mut(frame)?.random_seed = Some(seed);
+                // A rollback retry re-emits `FRAME_START` for an existing frame index; reset the
+                // slot so stale leader/follower inputs or `complete` from the discarded attempt
+                // cannot bleed into the finalized frame.
+                *self.frame_mut(frame)? = Frame {
+                    random_seed: Some(seed),
+                    ..Frame::default()
+                };
             }
             event::PRE_FRAME => {
                 if payload.len() < MIN_PRE_FRAME_BYTES {
@@ -1264,6 +1284,94 @@ mod tests {
         let mut f = std::fs::File::open(&tmp).unwrap();
         assert!(parser.extend_file(&mut replay, &mut f).unwrap());
         assert_eq!(replay.played_on.as_deref(), Some("melee-hd"));
+        assert!(!replay.raw_live);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn rollback_frame_start_clears_stale_follower_and_closed_split_prefix_loads() {
+        let gs_len = MIN_GAME_START_BYTES as u16;
+        let sm_len = (SPLIT_MESSAGE_DATA_LEN + 4) as u16;
+        let mut raw = vec![
+            event::PAYLOAD_SIZES,
+            19,
+            event::GAME_START,
+            (gs_len >> 8) as u8,
+            (gs_len & 0xFF) as u8,
+            event::FRAME_START,
+            0,
+            8,
+            event::PRE_FRAME,
+            0,
+            MIN_PRE_FRAME_BYTES as u8,
+            event::POST_FRAME,
+            0,
+            MIN_POST_FRAME_BYTES as u8,
+            event::FRAME_BOOKEND,
+            0,
+            8,
+            event::SPLIT_MESSAGE,
+            (sm_len >> 8) as u8,
+            (sm_len & 0xFF) as u8,
+        ];
+        let mut gs = vec![0u8; MIN_GAME_START_BYTES];
+        gs[0] = 3;
+        gs[1] = 14;
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&gs);
+        // Attempt 1 for frame 5: leader + follower (Nana) + POST_FRAME.
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&5i32.to_be_bytes());
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        let mut pre_leader = vec![0u8; MIN_PRE_FRAME_BYTES];
+        pre_leader[..4].copy_from_slice(&5i32.to_be_bytes());
+        pre_leader[4] = 0;
+        pre_leader[5] = 0;
+        raw.push(event::PRE_FRAME);
+        raw.extend_from_slice(&pre_leader);
+        let mut pre_follower = vec![0u8; MIN_PRE_FRAME_BYTES];
+        pre_follower[..4].copy_from_slice(&5i32.to_be_bytes());
+        pre_follower[4] = 0;
+        pre_follower[5] = 1;
+        raw.push(event::PRE_FRAME);
+        raw.extend_from_slice(&pre_follower);
+        raw.push(event::POST_FRAME);
+        raw.extend_from_slice(&5i32.to_be_bytes());
+        raw.extend_from_slice(&[0, 0, 0]);
+        // Rollback retry for frame 5: only leader arrives (Nana absent on corrected timeline),
+        // followed by a trailing unfinished split chunk inside a closed file with no metadata key.
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&5i32.to_be_bytes());
+        raw.extend_from_slice(&2u32.to_be_bytes());
+        raw.push(event::PRE_FRAME);
+        raw.extend_from_slice(&pre_leader);
+        let mut unfinished = vec![0u8; SPLIT_MESSAGE_DATA_LEN + 4];
+        unfinished[SPLIT_MESSAGE_DATA_LEN..SPLIT_MESSAGE_DATA_LEN + 2]
+            .copy_from_slice(&4u16.to_be_bytes());
+        unfinished[SPLIT_MESSAGE_DATA_LEN + 2] = event::GECKO_LIST;
+        unfinished[SPLIT_MESSAGE_DATA_LEN + 3] = 0;
+        raw.push(event::SPLIT_MESSAGE);
+        raw.extend_from_slice(&unfinished);
+
+        let mut slp = b"{U\x03raw[$U#l".to_vec();
+        slp.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        slp.extend_from_slice(&raw);
+        slp.push(b'}'); // complete top-level object with no metadata key
+
+        let (replay, parser) =
+            LiveParser::start(&slp).expect("closed file salvages prefix past unfinished split");
+        assert!(!replay.raw_live);
+        assert!(parser.metadata_parsed);
+        let f5 = replay.frames.get(&5).expect("frame 5 present");
+        assert_eq!(f5.random_seed, Some(2));
+        assert!(f5.players[0].is_some());
+        assert!(
+            f5.followers[0].is_none(),
+            "rollback FRAME_START must clear stale follower input from discarded attempt"
+        );
+        assert!(
+            !f5.complete,
+            "rollback FRAME_START must clear stale complete flag until replacement POST_FRAME"
+        );
     }
 }

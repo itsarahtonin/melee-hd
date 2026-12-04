@@ -89,9 +89,10 @@ struct Shared {
     /// The latest report, while the adapter is open, and when it came.
     report: Option<([u8; REPORT_LEN], Instant)>,
     ports: [Port; 4],
-    /// The motors the game wants on, and those the adapter was last told.
+    /// The motors the game wants on, and those the adapter was last confirmed told (`None` until
+    /// an initial rumble write succeeds on the current connection).
     rumble: [bool; 4],
-    sent: [bool; 4],
+    sent: Option<[bool; 4]>,
     /// Reports read, for the polling rate.
     reports: u64,
     /// When the last second's reports came, oldest first, for [`Adapter::rate`].
@@ -291,7 +292,7 @@ impl Inner {
                 let Err(e) = self.read(&info);
                 let was_open = {
                     let mut s = self.lock();
-                    s.sent = [false; 4];
+                    s.sent = None;
                     s.arrivals.clear();
                     s.ports = Default::default();
                     for d in &mut s.diag {
@@ -340,8 +341,11 @@ impl Inner {
             Err(e) => return Err(e),
         };
         // Explicitly silence motors on (re)open so a motor left running across reconnect/crash
-        // doesn't stay stuck on while `s.sent` starts all-false.
-        let _ = link.send(&[RUMBLE, 0, 0, 0, 0]);
+        // doesn't stay stuck on; leave `s.sent` as `None` if this write fails so the loop retries.
+        self.lock().sent = None;
+        if link.send(&[RUMBLE, 0, 0, 0, 0]).is_ok() {
+            self.lock().sent = Some([false; 4]);
+        }
         let mut first = true;
         let mut data = [0; MAX_REPORT];
         let mut last_valid = Instant::now();
@@ -367,7 +371,7 @@ impl Inner {
                 let mut s = self.lock();
                 s.report = None;
                 s.ports = Default::default();
-                s.sent = [false; 4];
+                s.sent = None;
                 drop(s);
                 let _ = link.send(&[RUMBLE, 0, 0, 0, 0]);
                 return Err(if first {
@@ -394,11 +398,11 @@ impl Inner {
                 for (w, p) in want.iter_mut().zip(&s.ports) {
                     *w &= p.connected && !p.wireless;
                 }
-                (want != s.sent).then_some(want)
+                (s.sent != Some(want)).then_some(want)
             };
             if let Some(m) = rumble {
                 link.send(&[RUMBLE, m[0] as u8, m[1] as u8, m[2] as u8, m[3] as u8])?;
-                self.lock().sent = m;
+                self.lock().sent = Some(m);
             }
         }
     }

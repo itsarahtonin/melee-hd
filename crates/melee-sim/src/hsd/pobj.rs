@@ -533,7 +533,7 @@ impl Clone for PObjs {
             if let Binding::Envelopes(t_list) = &t.u
                 && !matches!(self.pool.stored()[i].u, Binding::Envelopes(_))
             {
-                let recycled = self.take_list(t_list.len());
+                let recycled = self.take_list(t_list.joints().len());
                 self.pool.stored_mut()[i].u = Binding::Envelopes(recycled);
             }
         }
@@ -541,6 +541,7 @@ impl Clone for PObjs {
         self.default_class = source.default_class;
         if self.refract_rev != source.refract_rev
             || self.refract_patches.len() != source.refract_patches.len()
+            || (self.refract_rev == 0 && self.refract_patches != source.refract_patches)
         {
             self.refract_patches.clear();
             self.refract_patches

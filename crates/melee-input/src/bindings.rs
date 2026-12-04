@@ -482,10 +482,11 @@ impl<S: GamepadState> Reader for GamepadReader<'_, S> {
                 Reading {
                     axis: if held { reach } else { value * 127.0 },
                     trigger: travel(value),
-                    // An analog trigger clicks at the end of its travel, as a GameCube trigger's
-                    // does; digital buttons mapped to L/R click use `held` so latched taps fire.
-                    pressed: if click && analog_trigger {
-                        value > 0.95
+                    // Analog triggers and axis-backed shoulders (e.g. Wii Classic adapter) click
+                    // past 95% travel; digital buttons (value == 1.0 when held, or value == 0.0
+                    // with a latched tap between ticks) fire on `held`.
+                    pressed: if click {
+                        value > 0.95 || (value == 0.0 && held && !analog_trigger)
                     } else {
                         held
                     },
@@ -1089,18 +1090,20 @@ mod tests {
     #[test]
     fn trigger_click_uses_taps_for_digital_buttons_and_threshold_for_analog_triggers_and_axes() {
         struct FakePad {
+            l1: f32,
+            l1_pressed: bool,
             l2: f32,
             axis: f32,
         }
         impl GamepadState for FakePad {
-            fn is_pressed(&self, _b: gilrs::Button) -> bool {
-                false
+            fn is_pressed(&self, b: gilrs::Button) -> bool {
+                b == gilrs::Button::LeftTrigger && self.l1_pressed
             }
             fn button_value(&self, b: gilrs::Button) -> f32 {
-                if b == gilrs::Button::LeftTrigger2 {
-                    self.l2
-                } else {
-                    0.0
+                match b {
+                    gilrs::Button::LeftTrigger => self.l1,
+                    gilrs::Button::LeftTrigger2 => self.l2,
+                    _ => 0.0,
                 }
             }
             fn axis_value(&self, _a: gilrs::Axis) -> f32 {
@@ -1108,7 +1111,12 @@ mod tests {
             }
         }
 
-        let pad = FakePad { l2: 0.7, axis: 0.7 };
+        let pad = FakePad {
+            l1: 0.8,
+            l1_pressed: true,
+            l2: 0.7,
+            axis: 0.7,
+        };
         let reader = GamepadReader {
             state: &pad,
             taps: &[gilrs::Button::South, gilrs::Button::LeftTrigger2],
@@ -1118,6 +1126,13 @@ mod tests {
         assert!(
             reader
                 .read(&Source::Button(gilrs::Button::South), true, 127.0)
+                .pressed
+        );
+        // Axis-backed shoulder (e.g. Wii Classic L at 80% travel where gilrs sets is_pressed)
+        // must wait until > 0.95 travel to click.
+        assert!(
+            !reader
+                .read(&Source::Button(gilrs::Button::LeftTrigger), true, 127.0)
                 .pressed
         );
         // Analog trigger requires > 0.95 travel to click, even if tapped.
@@ -1139,6 +1154,8 @@ mod tests {
         );
 
         let full = FakePad {
+            l1: 0.98,
+            l1_pressed: true,
             l2: 0.98,
             axis: 0.98,
         };
@@ -1147,6 +1164,11 @@ mod tests {
             taps: &[],
             exact: false,
         };
+        assert!(
+            full_reader
+                .read(&Source::Button(gilrs::Button::LeftTrigger), true, 127.0)
+                .pressed
+        );
         assert!(
             full_reader
                 .read(&Source::Button(gilrs::Button::LeftTrigger2), true, 127.0)

@@ -84,9 +84,9 @@ pub fn unlocks_and_played_on(file: &[u8]) -> (Option<Unlocks>, Option<String>) {
     parse_unlocks_and_played_on(file).unwrap_or((None, None))
 }
 
-/// Like [`unlocks_and_played_on`], returning `None` when the file does not yet hold a complete
-/// top-level UBJSON object containing a `metadata` object (e.g. a live `.slp` whose trailing
-/// metadata is still being written).
+/// Like [`unlocks_and_played_on`], returning `None` when the buffer does not yet hold a complete
+/// top-level UBJSON object (e.g. a live `.slp` whose trailing metadata is still being written),
+/// and `Some((None, None))` when the top-level object is complete but omits `metadata`.
 pub(crate) fn parse_unlocks_and_played_on(
     file: &[u8],
 ) -> Option<(Option<Unlocks>, Option<String>)> {
@@ -94,8 +94,8 @@ pub(crate) fn parse_unlocks_and_played_on(
     let Value::Object(top) = r.value()? else {
         return None;
     };
-    let Value::Object(meta) = field(&top, "metadata")? else {
-        return None;
+    let Some(Value::Object(meta)) = field(&top, "metadata") else {
+        return Some((None, None));
     };
     Some((unlocks_from(meta), played_on_from(meta)))
 }

@@ -218,6 +218,7 @@ pub fn read_past(m: &[u8], carried: &[bool]) -> Heap {
         image: Default::default(),
         carried: vec![false; Kind::COUNT],
         imported: false,
+        loan_token: 0,
     }
 }
 

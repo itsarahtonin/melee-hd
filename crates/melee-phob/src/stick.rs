@@ -447,8 +447,8 @@ pub fn target_notch(step: i32, measured: &[f32; NOTCHES]) -> Option<(usize, f32)
 
 /// `linearizeCal`: fits the cubic that maps the centre, the cardinals and the diagonals of the
 /// cleaned points to their ideal coordinates, offset so the centre is 0, into `p`'s fit; the
-/// points linearized by it. Points with the centre at exactly 0 (nothing measured) leave `p`
-/// as it was and zero some of the outputs, as upstream's does.
+/// points linearized by it. Points with the centre at exactly 0 (nothing measured) zero `p`'s
+/// fit coefficients (so callers fall back to passthrough) and zero the outputs as upstream does.
 pub fn linearize_cal(
     in_x: &[f32; NOTCHES + 1],
     in_y: &[f32; NOTCHES + 1],

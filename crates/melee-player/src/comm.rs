@@ -486,6 +486,12 @@ impl Settings {
     }
 }
 
+struct DeferWait {
+    path: String,
+    stat: Option<(u64, Option<SystemTime>)>,
+    since: Instant,
+}
+
 /// The comm file as the playback Dolphin follows it (`SlippiReplayComm`).
 pub struct Comm {
     path: PathBuf,
@@ -500,6 +506,10 @@ pub struct Comm {
     pub current: Watch,
     /// The last reason the file couldn't be read, said once.
     said: Option<String>,
+    /// Tracks a live file whose `LiveParser::start` was deferred (e.g. mid-split `GECKO_LIST`)
+    /// so a crashed/stalled recording still falls back after [`PATIENCE`] instead of blocking a
+    /// queue indefinitely.
+    defer_wait: Option<DeferWait>,
 }
 
 impl Comm {
@@ -514,6 +524,7 @@ impl Comm {
             queue_was_empty: true,
             current: Watch::default(),
             said: None,
+            defer_wait: None,
         }
     }
 
@@ -593,7 +604,44 @@ impl Comm {
 
     fn load_game_live(&mut self) -> Option<(Replay, Option<LiveParser>)> {
         let path = self.replay_path().to_owned();
-        let (replay, parser) = read_replay_live(Path::new(&path)).ok()?;
+        let (replay, parser) = match read_replay_live(Path::new(&path)) {
+            Ok(loaded) => {
+                self.defer_wait = None;
+                loaded
+            }
+            Err(LiveReadError::Deferred(bytes)) => {
+                let stat = std::fs::metadata(&path)
+                    .map(|m| (m.len(), m.modified().ok()))
+                    .ok();
+                let now = Instant::now();
+                let stalled = match &mut self.defer_wait {
+                    Some(w) if w.path == path => {
+                        if w.stat != stat {
+                            w.stat = stat;
+                            w.since = now;
+                            false
+                        } else {
+                            now.saturating_duration_since(w.since) > PATIENCE
+                        }
+                    }
+                    slot => {
+                        *slot = Some(DeferWait {
+                            path: path.clone(),
+                            stat,
+                            since: now,
+                        });
+                        false
+                    }
+                };
+                if !stalled {
+                    return None;
+                }
+                self.defer_wait = None;
+                let r = Replay::parse_playback(&bytes).ok()?;
+                (r, None)
+            }
+            Err(LiveReadError::Failed) => return None,
+        };
         self.previous_replay = path.clone();
         self.previous_command = self.settings.command_id.clone();
         if self.settings.queue_mode()
@@ -634,18 +682,46 @@ pub fn read_replay(path: &Path) -> Result<Replay, String> {
     Replay::parse_playback(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+enum LiveReadError {
+    Deferred(Vec<u8>),
+    Failed,
+}
+
 /// Reads a replay file and, when uncompressed `.slp`, returns an incremental [`LiveParser`] so
 /// subsequent live-growth polls read only newly appended bytes.
-fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveReadError> {
+    let bytes = std::fs::read(path).map_err(|_| LiveReadError::Failed)?;
     if melee_slippi::slpz::is_slpz(&bytes) {
         Replay::parse_playback(&bytes)
             .map(|r| (r, None))
-            .map_err(|e| format!("{}: {e}", path.display()))
+            .map_err(|_| LiveReadError::Failed)
     } else {
-        LiveParser::start(&bytes)
-            .map(|(r, p)| (r, Some(p)))
-            .map_err(|e| format!("{}: {e}", path.display()))
+        match LiveParser::start(&bytes) {
+            Ok((r, p)) => Ok((r, Some(p))),
+            Err(melee_slippi::replay::ReplayError::Truncated) => {
+                Err(LiveReadError::Deferred(bytes))
+            }
+            Err(_) => Err(LiveReadError::Failed),
+        }
+    }
+}
+
+/// Whether live Slippi 3.7+ `FRAME_BOOKEND` finalization gating applies to `r`.
+/// Applies only to growing live recordings (`raw_live`) so closed/truncated files without
+/// `GAME_END` or `FRAME_BOOKEND` play every complete frame they contain.
+fn finalization_gated(r: &Replay) -> bool {
+    !r.game_ended && r.raw_live && r.has_bookend_finalization && r.version_at_least(3, 7)
+}
+
+/// The newest frame index that playback can currently feed without waiting: equals
+/// [`latest_index`] except during live Slippi 3.7+ netplay where unfinalized rollback frames
+/// are held behind `latest_finalized_frame` so mirror fast-forward clears at the finalized edge.
+pub fn playable_latest(r: &Replay) -> i32 {
+    if finalization_gated(r) {
+        r.latest_finalized_frame
+            .map_or(r.latest_index, |fin| r.latest_index.min(fin))
+    } else {
+        r.latest_index
     }
 }
 
@@ -675,7 +751,8 @@ pub fn stdout() -> Box<dyn Write + Send> {
 struct LiveWait {
     next: i32,
     since: Instant,
-    last_progress: (i32, Option<i32>),
+    last_latest: i32,
+    last_finalized: Option<i32>,
     last_stat: Option<(u64, Option<SystemTime>)>,
 }
 
@@ -867,18 +944,21 @@ impl Player {
             return true;
         }
         let path = PathBuf::from(&self.comm.current.path);
-        let progress_before = (latest_index(replay), replay.latest_finalized_frame);
+        let latest_before = latest_index(replay);
+        let finalized_before = replay.latest_finalized_frame;
         let wait = self.live_wait.get_or_insert(LiveWait {
             next: index,
             since: now,
-            last_progress: progress_before,
+            last_latest: latest_before,
+            last_finalized: finalized_before,
             last_stat: None,
         });
         if wait.next != index {
             *wait = LiveWait {
                 next: index,
                 since: now,
-                last_progress: progress_before,
+                last_latest: latest_before,
+                last_finalized: finalized_before,
                 last_stat: None,
             };
         }
@@ -895,10 +975,12 @@ impl Player {
                 return true;
             }
         }
-        let progress = (latest_index(replay), replay.latest_finalized_frame);
+        let latest = latest_index(replay);
+        let finalized = replay.latest_finalized_frame;
         let wait = self.live_wait.as_mut().expect("live wait");
-        if progress > wait.last_progress {
-            wait.last_progress = progress;
+        if latest > wait.last_latest || finalized > wait.last_finalized {
+            wait.last_latest = wait.last_latest.max(latest);
+            wait.last_finalized = wait.last_finalized.max(finalized);
             wait.since = now;
         }
         if now.saturating_duration_since(wait.since) > PATIENCE {
@@ -956,16 +1038,18 @@ pub fn step(
     use melee_sim::game::playback::Playback;
     let next = Playback::next_index(&m.game);
     if !holds(replay, next) && !player.ends_at(next) {
-        let mut since = (
-            Instant::now(),
-            (latest_index(replay), replay.latest_finalized_frame),
-        );
+        let mut since = Instant::now();
+        let mut last_latest = latest_index(replay);
+        let mut last_finalized = replay.latest_finalized_frame;
         player.wait_for(replay, next, |replay| {
-            let progress = (latest_index(replay), replay.latest_finalized_frame);
-            if progress > since.1 {
-                since = (Instant::now(), progress);
+            let latest = latest_index(replay);
+            let finalized = replay.latest_finalized_frame;
+            if latest > last_latest || finalized > last_finalized {
+                last_latest = last_latest.max(latest);
+                last_finalized = last_finalized.max(finalized);
+                since = Instant::now();
             }
-            since.0.elapsed() > PATIENCE
+            since.elapsed() > PATIENCE
         });
     }
     step_now(m, replay, player)
@@ -990,7 +1074,8 @@ pub fn step_now(
         (Some((bi, bf)), Some((ai, af))) if ai != bi && (af != bf || !decided) => Some(ai),
         _ => None,
     };
-    (f, read.map(|i| (i, player.read(i, player.latest))))
+    let playable = playable_latest(replay);
+    (f, read.map(|i| (i, player.read(i, playable))))
 }
 
 /// The command line with Dolphin's `--name=value` long options split in two, as its parser
@@ -1021,16 +1106,13 @@ pub fn split_long_values(args: Vec<String>) -> Vec<String> {
 }
 
 /// Whether the replay answers a read of frame `index` without waiting: it holds the frame
-/// complete (and finalized when Slippi 3.7+ `FRAME_BOOKEND` finalization is active), or its game
-/// ended (reads past it end the replay).
+/// complete (and finalized when live Slippi 3.7+ `FRAME_BOOKEND` finalization is active), or its
+/// game ended (reads past it end the replay).
 pub fn holds(r: &Replay, index: i32) -> bool {
     if r.game_ended {
         return true;
     }
-    if r.has_bookend_finalization
-        && r.version_at_least(3, 7)
-        && r.latest_finalized_frame.is_none_or(|fin| index > fin)
-    {
+    if finalization_gated(r) && r.latest_finalized_frame.is_none_or(|fin| index > fin) {
         return false;
     }
     r.frames.get(&index).is_some_and(|f| f.complete)
@@ -1542,7 +1624,9 @@ mod tests {
     fn holds_waits_for_bookend_finalization_on_live_slippi_3_7_streams() {
         let mut r = Replay {
             version: [3, 14, 0, 0],
+            raw_live: true,
             has_bookend_finalization: true,
+            latest_index: 14,
             ..Replay::default()
         };
         let frame = melee_slippi::replay::Frame {
@@ -1556,10 +1640,20 @@ mod tests {
         // Bookend finalized only through frame 9: frame 10 is still held back.
         r.latest_finalized_frame = Some(9);
         assert!(!holds(&r, 10));
-        // Bookend finalized through frame 10: now safe to feed.
+        assert_eq!(playable_latest(&r), 9);
+        // Bookend finalized through frame 10: now safe to feed, and playable_latest matches 10
+        // so mirror fast-forward clears even while latest_index is ahead at 14.
         r.latest_finalized_frame = Some(10);
         assert!(holds(&r, 10));
-        // GAME_END overrides waiting for further bookends.
+        assert_eq!(playable_latest(&r), 10);
+        // Closed file (raw_live == false) without GAME_END plays complete frames without waiting
+        // on bookend finalization.
+        r.raw_live = false;
+        r.latest_finalized_frame = None;
+        assert!(holds(&r, 10));
+        assert_eq!(playable_latest(&r), 14);
+        // GAME_END overrides waiting for further bookends even on live streams.
+        r.raw_live = true;
         r.latest_finalized_frame = Some(8);
         r.game_ended = true;
         assert!(holds(&r, 10));

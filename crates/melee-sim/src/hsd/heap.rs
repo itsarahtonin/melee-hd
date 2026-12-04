@@ -691,6 +691,12 @@ pub struct Heap {
     /// comparison and hash leave it out.
     #[state_eq(skip)]
     pub imported: bool,
+    /// Non-zero while this `Heap` is actively lent via [`Lent::take`], surviving moves of the
+    /// owning `Heap` so [`Lent::give_back`] catches cross-heap misuse without false panics on move.
+    #[state_eq(skip)]
+    #[clone_from(keep)]
+    #[doc(hidden)]
+    pub loan_token: u64,
 }
 
 /// `HSD_MemoryEntry`'s size.
@@ -741,6 +747,7 @@ impl Heap {
             image: Default::default(),
             carried: vec![false; Kind::COUNT],
             imported: false,
+            loan_token: 0,
         }
     }
 
@@ -1385,12 +1392,14 @@ impl Heap {
     }
 }
 
+static NEXT_LOAN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 // The model while a step has lent it out ([`Lent`]), how many steps are running, and the
 // operations recorded for tools.
 thread_local! {
     static LENT: RefCell<Option<Heap>> = const { RefCell::new(None) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
-    static OWNER: Cell<usize> = const { Cell::new(0) };
+    static OWNER: Cell<u64> = const { Cell::new(0) };
     static LOG: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     static IMAGE_ON: Cell<bool> = const { Cell::new(false) };
     static RULED_OUT: Cell<bool> = const { Cell::new(false) };
@@ -1617,24 +1626,25 @@ impl Lent {
     /// `Game::models_memory`, the one test): when it doesn't, nothing is lent and the state's
     /// model stays where it is, and reaching the model stops by name ([`with`]).
     pub fn take(heap: &mut Heap, models: bool) -> Lent {
-        let addr = std::ptr::from_mut(heap) as usize;
         let depth = DEPTH.with(Cell::get);
         if depth > 0 {
             let owner = OWNER.with(Cell::get);
             assert!(
-                owner == addr && RULED_OUT.with(Cell::get) == !models,
+                owner != 0 && heap.loan_token == owner && RULED_OUT.with(Cell::get) == !models,
                 "nested heap loan for a different Heap (or modelling mode) while another loan is active"
             );
         }
         DEPTH.with(|d| d.set(depth + 1));
         let outer = depth == 0;
         if outer {
-            OWNER.with(|o| o.set(addr));
+            let token = NEXT_LOAN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            OWNER.with(|o| o.set(token));
             RULED_OUT.with(|o| o.set(!models));
             if models {
                 IMAGE_ON.with(|o| o.set(heap.image.on));
                 LENT.with(|l| *l.borrow_mut() = Some(std::mem::take(heap)));
             }
+            heap.loan_token = token;
         }
         Lent {
             outer,
@@ -1644,14 +1654,17 @@ impl Lent {
     }
 
     pub fn give_back(self, heap: &mut Heap) {
-        assert_eq!(
-            OWNER.with(Cell::get),
-            std::ptr::from_mut(heap) as usize,
+        let owner = OWNER.with(Cell::get);
+        assert!(
+            owner != 0 && heap.loan_token == owner,
             "returning a heap loan to a different Heap than it was taken from"
         );
         if self.lent {
             IMAGE_ON.with(|o| o.set(false));
             *heap = LENT.with(|l| l.borrow_mut().take()).unwrap_or_default();
+        }
+        if self.outer {
+            heap.loan_token = 0;
         }
     }
 }
@@ -1774,5 +1787,13 @@ mod tests {
         outer.give_back(&mut a);
         assert_eq!(a.os.allocated.len(), 1);
         assert_eq!(b.os.allocated.len(), 0);
+
+        // Moving the owning Heap while a loan is active must still return cleanly without a
+        // false owner panic.
+        let loan = Lent::take(&mut a, true);
+        let mut moved = Box::new(a);
+        assert_ne!(mem_alloc(0x40), 0);
+        loan.give_back(&mut moved);
+        assert_eq!(moved.os.allocated.len(), 2);
     }
 }
