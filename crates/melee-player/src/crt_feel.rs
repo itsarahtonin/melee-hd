@@ -262,7 +262,7 @@ pub fn show(ui: &mut egui::Ui, settings: &mut Settings, telemetry: &Telemetry) {
                         }
                     });
                     ui.add_space(3.0);
-                    crate::latency::draw_pacing_bars(ui, &telemetry.pacing, 54.0, false);
+                    crate::latency::draw_pacing_graph(ui, &telemetry.pacing, 58.0, false);
                     ui.add_space(8.0);
 
                     // 2. Normal-contrast auto-detected hardware telemetry strip.

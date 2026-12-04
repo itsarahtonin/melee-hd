@@ -319,8 +319,11 @@ impl Log {
     }
 }
 
-/// Number of recent frames retained in the rolling frame-pacing bar graph.
-pub const PACING_HISTORY_LEN: usize = 60;
+/// Wall-clock duration shown across the scrolling frame-pacing line graph (2.5 seconds).
+pub const PACING_WINDOW: Duration = Duration::from_millis(2500);
+
+/// Hard cap on stored frame intervals (covers up to 480 Hz over [`PACING_WINDOW`]).
+const PACING_MAX_SAMPLES: usize = 1200;
 
 /// F3 performance and latency overlay mode (cycles Off -> Compact -> Full -> Off).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -345,21 +348,26 @@ impl OverlayMode {
     }
 }
 
-/// One presented frame's pacing interval for the scrolling frame-time bar graph.
+/// One presented frame's timestamped pacing interval for the scrolling frame-time line graph.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameSample {
+    /// Seconds elapsed between this frame and the newest sample in the snapshot (`0.0` = newest).
+    pub age_secs: f32,
     /// Elapsed time since the previous presented frame, in milliseconds.
     pub dt_ms: f32,
     /// True if this frame missed its target refresh or suffered a major pacing spike.
     pub missed: bool,
 }
 
-/// Snapshot of recent frame-to-frame pacing intervals and summary jitter stats.
+/// Snapshot of recent frame-to-frame pacing intervals and summary jitter stats over a fixed time
+/// window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PacingSnapshot {
-    /// Chronological frame intervals (oldest first, newest last; up to [`PACING_HISTORY_LEN`]).
+    /// Chronological frame intervals (oldest first, newest last) across `window_secs`.
     pub samples: Vec<FrameSample>,
-    /// Target interval between presented frames in milliseconds (e.g. 16.67 at 60 Hz, 4.17 at 240 Hz).
+    /// Horizontal time span represented by the graph in seconds (default `2.5`).
+    pub window_secs: f32,
+    /// Target interval between presented frames in milliseconds (e.g. 16.67 at 60 Hz, 6.94 at 144 Hz).
     pub target_ms: f32,
     /// Mean frame interval across `samples` (ms).
     pub mean_ms: f32,
@@ -383,8 +391,8 @@ pub struct Live {
     gpu: VecDeque<(Instant, FrameGpu)>,
     /// Timestamp of the last presented frame for interval calculation (cleared across pauses).
     last_frame_at: Option<Instant>,
-    /// Rolling window of recent frame intervals for the scrolling pacing graph.
-    pacing_history: VecDeque<FrameSample>,
+    /// Rolling time-windowed history of raw presented frame intervals `(at, dt_ms, missed)`.
+    pacing_history: VecDeque<(Instant, f32, bool)>,
 }
 
 /// Keeps the last second of `v`, up to `now`.
@@ -478,10 +486,17 @@ impl Live {
             if dt_ms > 0.05 && dt_ms <= 250.0 {
                 let target = target_ms.max(1.0);
                 let missed = missed_hint || dt_ms > target * 1.45;
-                if self.pacing_history.len() == PACING_HISTORY_LEN {
+                while self
+                    .pacing_history
+                    .front()
+                    .is_some_and(|(t, _, _)| at.saturating_duration_since(*t) > PACING_WINDOW)
+                {
                     self.pacing_history.pop_front();
                 }
-                self.pacing_history.push_back(FrameSample { dt_ms, missed });
+                if self.pacing_history.len() >= PACING_MAX_SAMPLES {
+                    self.pacing_history.pop_front();
+                }
+                self.pacing_history.push_back((at, dt_ms, missed));
             }
         }
         self.last_frame_at = Some(at);
@@ -492,17 +507,27 @@ impl Live {
         self.last_frame_at = None;
     }
 
-    /// Snapshot of the last [`PACING_HISTORY_LEN`] frame intervals and jitter stats.
+    /// Snapshot of all raw frame intervals across [`PACING_WINDOW`] and their jitter stats.
     pub fn pacing_snapshot(&self, target_ms: f32) -> PacingSnapshot {
         let target_ms = target_ms.max(1.0);
-        let samples: Vec<FrameSample> = self.pacing_history.iter().copied().collect();
-        if samples.is_empty() {
+        let window_secs = PACING_WINDOW.as_secs_f32();
+        let Some(&(newest, _, _)) = self.pacing_history.back() else {
             return PacingSnapshot {
-                samples,
+                samples: Vec::new(),
+                window_secs,
                 target_ms,
                 ..PacingSnapshot::default()
             };
-        }
+        };
+        let samples: Vec<FrameSample> = self
+            .pacing_history
+            .iter()
+            .map(|&(at, dt_ms, missed)| FrameSample {
+                age_secs: newest.saturating_duration_since(at).as_secs_f32(),
+                dt_ms,
+                missed,
+            })
+            .collect();
         let n = samples.len();
         let mean_ms = samples.iter().map(|s| s.dt_ms).sum::<f32>() / n as f32;
         let jitter_ms = samples
@@ -517,6 +542,7 @@ impl Live {
         let missed = samples.iter().filter(|s| s.missed).count();
         PacingSnapshot {
             samples,
+            window_secs,
             target_ms,
             mean_ms,
             jitter_ms,
@@ -663,15 +689,41 @@ impl Live {
     }
 }
 
-// Scrolling frame-pacing bar colors (warm steady gold, amber jitter, red spike/miss).
-const COL_BAR_STEADY: egui::Color32 = egui::Color32::from_rgb(0xD9, 0x9B, 0x66);
-const COL_BAR_JITTER: egui::Color32 = egui::Color32::from_rgb(0xF0, 0x7D, 0x3A);
-const COL_BAR_SPIKE: egui::Color32 = egui::Color32::from_rgb(0xE8, 0x4A, 0x4A);
+// Scrolling frame-pacing line/area colors (warm steady gold, amber jitter, coral-red spike/miss).
+const COL_TRACE_STEADY: egui::Color32 = egui::Color32::from_rgb(0xE2, 0xA8, 0x6B);
+const COL_TRACE_JITTER: egui::Color32 = egui::Color32::from_rgb(0xF2, 0x80, 0x38);
+const COL_TRACE_SPIKE: egui::Color32 = egui::Color32::from_rgb(0xEC, 0x4E, 0x4E);
 
-/// Draws the scrolling vertical-bar frame-pacing graph (oldest on left, newest on right).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SampleSeverity {
+    Steady = 0,
+    Jitter = 1,
+    Spike = 2,
+}
+
+fn sample_severity(sample: FrameSample, target_ms: f32, jitter_warn: f32) -> SampleSeverity {
+    if sample.missed || sample.dt_ms > target_ms * 1.35 || sample.dt_ms < target_ms * 0.65 {
+        SampleSeverity::Spike
+    } else if (sample.dt_ms - target_ms).abs() > jitter_warn {
+        SampleSeverity::Jitter
+    } else {
+        SampleSeverity::Steady
+    }
+}
+
+fn severity_color(sev: SampleSeverity) -> egui::Color32 {
+    match sev {
+        SampleSeverity::Steady => COL_TRACE_STEADY,
+        SampleSeverity::Jitter => COL_TRACE_JITTER,
+        SampleSeverity::Spike => COL_TRACE_SPIKE,
+    }
+}
+
+/// Draws the scrolling time-based frame-pacing line/area graph (every raw frame plotted at its
+/// actual wall-clock timestamp over `pacing.window_secs`, oldest on left, newest on right).
 /// Used by both the Settings CRT latency guide (`hud_style = false`) and the F3 overlay
 /// (`hud_style = true`).
-pub fn draw_pacing_bars(ui: &mut egui::Ui, pacing: &PacingSnapshot, height: f32, hud_style: bool) {
+pub fn draw_pacing_graph(ui: &mut egui::Ui, pacing: &PacingSnapshot, height: f32, hud_style: bool) {
     let width = ui.available_width().max(220.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter_at(rect);
@@ -691,7 +743,7 @@ pub fn draw_pacing_bars(ui: &mut egui::Ui, pacing: &PacingSnapshot, height: f32,
     } else {
         ui.visuals().weak_text_color()
     };
-    let rule_col = weak_col.gamma_multiply(0.45);
+    let rule_col = weak_col.gamma_multiply(0.42);
 
     painter.rect_filled(rect, 4.0, bg);
 
@@ -704,6 +756,11 @@ pub fn draw_pacing_bars(ui: &mut egui::Ui, pacing: &PacingSnapshot, height: f32,
     );
     let target_ms = pacing.target_ms.max(1.0);
     let target_hz = (1000.0 / target_ms).round();
+    let window_secs = if pacing.window_secs > 0.1 {
+        pacing.window_secs
+    } else {
+        PACING_WINDOW.as_secs_f32()
+    };
 
     // Header row inside the top of the graph box: target rate on left, live jitter on right.
     painter.text(
@@ -720,7 +777,7 @@ pub fn draw_pacing_bars(ui: &mut egui::Ui, pacing: &PacingSnapshot, height: f32,
             format!("±{:.2} ms", pacing.jitter_ms)
         };
         let right_col = if pacing.missed > 0 {
-            COL_BAR_SPIKE
+            COL_TRACE_SPIKE
         } else {
             text_col
         };
@@ -733,13 +790,20 @@ pub fn draw_pacing_bars(ui: &mut egui::Ui, pacing: &PacingSnapshot, height: f32,
         );
     }
 
-    // Scale: target line sits near 72% height so steady frames reach it cleanly while spikes
-    // still have visible headroom above it before clamping at the top edge.
-    let scale_max_ms = target_ms * 1.40;
-    let target_frac = (target_ms / scale_max_ms).clamp(0.1, 0.95);
-    let target_y = plot.bottom() - target_frac * plot.height();
+    // Y scale: target line sits near 54% height so steady frames sit cleanly in the middle while
+    // 1.5x-1.85x spikes rise clearly above the target line without cramping normal motion.
+    let scale_max_ms = target_ms * 1.85;
+    let y_of = |dt_ms: f32| -> f32 {
+        let frac = (dt_ms / scale_max_ms).clamp(0.0, 1.0);
+        plot.bottom() - frac * plot.height()
+    };
+    let x_of = |age_secs: f32| -> f32 {
+        let frac = (age_secs / window_secs).clamp(0.0, 1.0);
+        plot.right() - frac * plot.width()
+    };
+    let target_y = y_of(target_ms);
 
-    // Baseline and horizontal target rule.
+    // Baseline and dashed horizontal target rule.
     painter.line_segment(
         [
             egui::pos2(plot.left(), plot.bottom()),
@@ -747,13 +811,15 @@ pub fn draw_pacing_bars(ui: &mut egui::Ui, pacing: &PacingSnapshot, height: f32,
         ],
         egui::Stroke::new(1.0, rule_col),
     );
-    painter.line_segment(
-        [
-            egui::pos2(plot.left(), target_y),
-            egui::pos2(plot.right(), target_y),
-        ],
-        egui::Stroke::new(1.0, rule_col),
-    );
+    let mut dash_x = plot.left();
+    while dash_x < plot.right() {
+        let seg_end = (dash_x + 4.0).min(plot.right());
+        painter.line_segment(
+            [egui::pos2(dash_x, target_y), egui::pos2(seg_end, target_y)],
+            egui::Stroke::new(1.0, rule_col),
+        );
+        dash_x += 7.0;
+    }
 
     if pacing.samples.is_empty() {
         let waiting = if hud_style {
@@ -771,73 +837,116 @@ pub fn draw_pacing_bars(ui: &mut egui::Ui, pacing: &PacingSnapshot, height: f32,
         return;
     }
 
-    let slots = PACING_HISTORY_LEN;
-    let slot_w = plot.width() / slots as f32;
-    let gap = (slot_w * 0.28).clamp(1.0, 2.5);
-    let bar_w = (slot_w - gap).max(1.5);
     let jitter_warn = (target_ms * 0.12).max(0.8);
-    let n = pacing.samples.len();
-    let start_slot = slots.saturating_sub(n);
-
-    let hover_pos = response.hover_pos();
-    let mut tooltip: Option<String> = None;
-
-    for (i, sample) in pacing.samples.iter().enumerate() {
-        let slot = start_slot + i;
-        let x0 = plot.left() + slot as f32 * slot_w + gap * 0.5;
-        let x1 = x0 + bar_w;
-        let frac = (sample.dt_ms / scale_max_ms).clamp(0.04, 1.0);
-        let bar_h = (frac * plot.height()).max(2.0);
-        let bar_rect = egui::Rect::from_min_max(
-            egui::pos2(x0, plot.bottom() - bar_h),
-            egui::pos2(x1, plot.bottom()),
-        );
-
-        let delta = (sample.dt_ms - target_ms).abs();
-        let base_col = if sample.missed
-            || sample.dt_ms > target_ms * 1.35
-            || sample.dt_ms < target_ms * 0.65
-        {
-            COL_BAR_SPIKE
-        } else if delta > jitter_warn {
-            COL_BAR_JITTER
-        } else {
-            COL_BAR_STEADY
-        };
-
-        // Gentle left-edge fade across the oldest 6 slots so bars appear to scroll smoothly off
-        // the left side.
-        let fade = if slot < 6 {
-            0.22 + (slot as f32 / 6.0) * 0.78
+    let fade_span = (window_secs * 0.12).min(0.3);
+    let left_fade = |age_secs: f32| -> f32 {
+        let remaining = (window_secs - age_secs).max(0.0);
+        if remaining < fade_span {
+            0.15 + (remaining / fade_span) * 0.85
         } else {
             1.0
-        };
-        let col = base_col.gamma_multiply(fade);
-        painter.rect_filled(bar_rect, 1.0, col);
-
-        if !hud_style
-            && hover_pos.is_some_and(|p| {
-                p.x >= plot.left() + slot as f32 * slot_w
-                    && p.x <= plot.left() + (slot + 1) as f32 * slot_w
-                    && p.y >= plot.top()
-                    && p.y <= plot.bottom()
-            })
-        {
-            let age = n - 1 - i;
-            let miss_str = if sample.missed { " — missed" } else { "" };
-            tooltip = Some(format!(
-                "Frame -{age}: {:.2} ms (target {target_ms:.2} ms){miss_str}",
-                sample.dt_ms
-            ));
         }
+    };
+
+    // Single mesh for the translucent gradient fill beneath the continuous frametime curve,
+    // followed by crisp anti-aliased line segments painted on top.
+    let mut fill_mesh = egui::Mesh::default();
+    let mut segments: Vec<(egui::Pos2, egui::Pos2, f32, egui::Color32)> =
+        Vec::with_capacity(pacing.samples.len());
+    let mut prev: Option<(FrameSample, egui::Pos2, SampleSeverity, f32)> = None;
+
+    for &sample in &pacing.samples {
+        let pos = egui::pos2(x_of(sample.age_secs), y_of(sample.dt_ms));
+        let sev = sample_severity(sample, target_ms, jitter_warn);
+        let fade = left_fade(sample.age_secs);
+
+        if let Some((p_sample, p_pos, p_sev, p_fade)) = prev {
+            // Break the curve cleanly across pauses (> 250 ms timestamp gap) so we don't draw a
+            // misleading line across paused time.
+            let gap_secs = (p_sample.age_secs - sample.age_secs).abs();
+            if gap_secs <= 0.25 {
+                let seg_sev = p_sev.max(sev);
+                let col = severity_color(seg_sev);
+                let seg_fade = p_fade.min(fade);
+
+                let top_alpha0 = ((if hud_style { 50.0 } else { 42.0 }) * p_fade) as u8;
+                let top_alpha1 = ((if hud_style { 50.0 } else { 42.0 }) * fade) as u8;
+                let bot_alpha0 = (6.0 * p_fade) as u8;
+                let bot_alpha1 = (6.0 * fade) as u8;
+
+                let top0 =
+                    egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), top_alpha0);
+                let top1 =
+                    egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), top_alpha1);
+                let bot0 =
+                    egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), bot_alpha0);
+                let bot1 =
+                    egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), bot_alpha1);
+
+                let base = fill_mesh.vertices.len() as u32;
+                fill_mesh.colored_vertex(p_pos, top0);
+                fill_mesh.colored_vertex(pos, top1);
+                fill_mesh.colored_vertex(egui::pos2(pos.x, plot.bottom()), bot1);
+                fill_mesh.colored_vertex(egui::pos2(p_pos.x, plot.bottom()), bot0);
+                fill_mesh.add_triangle(base, base + 1, base + 2);
+                fill_mesh.add_triangle(base, base + 2, base + 3);
+
+                let stroke_w = match seg_sev {
+                    SampleSeverity::Steady => 1.5,
+                    SampleSeverity::Jitter => 1.75,
+                    SampleSeverity::Spike => 2.0,
+                };
+                segments.push((p_pos, pos, stroke_w, col.gamma_multiply(seg_fade)));
+            }
+        }
+        prev = Some((sample, pos, sev, fade));
     }
 
-    if let Some(tip) = tooltip {
-        response.on_hover_text(tip);
+    if !fill_mesh.is_empty() {
+        painter.add(egui::Shape::mesh(fill_mesh));
+    }
+    for (p0, p1, stroke_w, col) in segments {
+        painter.line_segment([p0, p1], egui::Stroke::new(stroke_w, col));
+    }
+
+    if pacing.samples.len() == 1
+        && let Some((_, pos, sev, _)) = prev
+    {
+        painter.circle_filled(pos, 2.0, severity_color(sev));
+    }
+
+    // Interactive crosshair + tooltip in Settings (`!hud_style`).
+    if !hud_style
+        && let Some(hover) = response.hover_pos()
+        && plot.contains(hover)
+    {
+        let nearest = pacing.samples.iter().copied().min_by(|a, b| {
+            (x_of(a.age_secs) - hover.x)
+                .abs()
+                .total_cmp(&(x_of(b.age_secs) - hover.x).abs())
+        });
+        if let Some(sample) = nearest {
+            let sx = x_of(sample.age_secs);
+            let sy = y_of(sample.dt_ms);
+            if (sx - hover.x).abs() <= 10.0 {
+                let sev = sample_severity(sample, target_ms, jitter_warn);
+                let col = severity_color(sev);
+                painter.line_segment(
+                    [egui::pos2(sx, plot.top()), egui::pos2(sx, plot.bottom())],
+                    egui::Stroke::new(1.0, weak_col.gamma_multiply(0.55)),
+                );
+                painter.circle_filled(egui::pos2(sx, sy), 3.0, col);
+                let miss_str = if sample.missed { " — missed" } else { "" };
+                response.on_hover_text(format!(
+                    "-{:.2} s: {:.2} ms (target {target_ms:.2} ms){miss_str}",
+                    sample.age_secs, sample.dt_ms
+                ));
+            }
+        }
     }
 }
 
-/// Draws the F3 performance/latency overlay (scrolling pacing bar graph + Compact or Full text)
+/// Draws the F3 performance/latency overlay (scrolling pacing line graph + Compact or Full text)
 /// in the frame's top left corner, over the game frame.
 #[allow(clippy::too_many_arguments)]
 pub fn overlay(
@@ -866,12 +975,12 @@ pub fn overlay(
                             OverlayMode::Full | OverlayMode::Off => 340.0,
                         };
                         let graph_h = match mode {
-                            OverlayMode::Compact => 44.0,
-                            OverlayMode::Full | OverlayMode::Off => 48.0,
+                            OverlayMode::Compact => 48.0,
+                            OverlayMode::Full | OverlayMode::Off => 52.0,
                         };
                         ui.set_min_width(graph_w);
                         ui.allocate_ui(egui::vec2(graph_w, graph_h), |ui| {
-                            draw_pacing_bars(ui, pacing, graph_h, true);
+                            draw_pacing_graph(ui, pacing, graph_h, true);
                         });
                         ui.add_space(4.0);
                         ui.add(
@@ -1095,24 +1204,24 @@ mod tests {
     }
 
     #[test]
-    fn pacing_history_tracks_jitter_ignores_pauses_and_caps_len() {
+    fn pacing_history_tracks_jitter_ignores_pauses_and_keeps_time_window() {
         let mut live = Live::default();
         let mut t = Instant::now();
-        let target = 16.667_f32;
+        let target = 1000.0 / 144.0;
         live.frame_with_target(t, target, false);
-        for i in 0..80u64 {
-            // Alternate 16.0 ms and 17.0 ms, with one 28 ms spike at i == 50.
-            let step_us = if i == 50 {
-                28_000
+        // Simulate 4 seconds at ~144 Hz (~576 frames), with one 14 ms hitch near the end.
+        for i in 0..576u64 {
+            let step_us = if i == 500 {
+                14_000
             } else if i % 2 == 0 {
-                16_000
+                6_700
             } else {
-                17_000
+                7_200
             };
             t += Duration::from_micros(step_us);
             live.frame_with_target(t, target, false);
         }
-        // A 2-second pause gap must not add a giant bar.
+        // A 2-second pause gap must not add a giant spike.
         t += Duration::from_secs(2);
         live.frame_with_target(t, target, false);
         // Nor should an explicit pause reset drop history.
@@ -1121,15 +1230,23 @@ mod tests {
         live.frame_with_target(t, target, false);
 
         let snap = live.pacing_snapshot(target);
-        assert_eq!(snap.samples.len(), PACING_HISTORY_LEN);
-        assert_eq!(snap.missed, 1);
-        assert!((snap.mean_ms - 16.7).abs() < 0.3, "mean={}", snap.mean_ms);
+        // 2.5 s at 144 Hz holds ~360 raw frames (not capped at 60).
         assert!(
-            snap.jitter_ms > 0.4 && snap.jitter_ms < 1.2,
+            snap.samples.len() > 300 && snap.samples.len() <= 370,
+            "samples={}",
+            snap.samples.len()
+        );
+        assert_eq!(snap.missed, 1);
+        assert!((snap.window_secs - 2.5).abs() < 1e-3);
+        assert!(snap.samples.first().unwrap().age_secs <= 2.51);
+        assert!(snap.samples.last().unwrap().age_secs.abs() < 1e-4);
+        assert!((snap.mean_ms - 6.97).abs() < 0.15, "mean={}", snap.mean_ms);
+        assert!(
+            snap.jitter_ms > 0.2 && snap.jitter_ms < 0.6,
             "jitter={}",
             snap.jitter_ms
         );
-        assert!((snap.p99_ms - 28.0).abs() < 0.2, "p99={}", snap.p99_ms);
+        assert!(snap.p99_ms >= 7.1, "p99={}", snap.p99_ms);
 
         let compact = live.compact_text(1, 0.25, &snap);
         assert!(compact.contains("1 missed"), "{compact}");

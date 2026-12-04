@@ -235,7 +235,7 @@ texts! {
     CrtGuideHeading = "CRT latency guide";
     CrtPacingHeading = "Frame pacing";
     CrtPacingLive = "Live";
-    CrtPacingPaused = "Last 60 frames (paused)";
+    CrtPacingPaused = "Last 2.5 s (paused)";
     CrtPacingWaiting = "Waiting for frames\u{2026}";
     CrtDetectedLine = "Detected: {display} \u{00b7} {poll} \u{00b7} {pipeline} pipeline";
     CrtBarReference = "GameCube + CRT";
