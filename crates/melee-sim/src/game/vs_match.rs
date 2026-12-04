@@ -473,14 +473,14 @@ pub struct Match {
     fp_mode: gekko_fp::FpMode,
 }
 
-/// Temporarily sets the thread-local `gekko_fp` mode for a `Match` operation and restores the
-/// caller's prior mode on drop (including across panics).
-struct FpModeGuard {
+/// Temporarily sets the thread-local `gekko_fp` mode for a `Match` or `Session` operation and
+/// restores the caller's prior mode on drop (including across panics).
+pub(crate) struct FpModeGuard {
     prev: gekko_fp::FpMode,
 }
 
 impl FpModeGuard {
-    fn enter(mode: gekko_fp::FpMode) -> Self {
+    pub(crate) fn enter(mode: gekko_fp::FpMode) -> Self {
         let prev = gekko_fp::fp_mode();
         if prev != mode {
             gekko_fp::set_fp_mode(mode);
@@ -1420,6 +1420,13 @@ fn read_anim_file(
     (bytes.len() as u32).next_multiple_of(32)
 }
 
+#[derive(Clone, Debug)]
+struct CachedOpponents {
+    characters: [i8; super::gm::opponents::LIST_LEN],
+    costumes: [i8; super::gm::opponents::LIST_LEN],
+    names: Vec<(std::borrow::Cow<'static, str>, bool)>,
+}
+
 /// The files a session's frontend read for opponents joining mid-match
 /// ([`load_joiner_files`]), outside the game's state: a tick played again after a rollback
 /// takes the same archives rather than reading them again.
@@ -1428,6 +1435,9 @@ pub struct JoinerFiles {
     /// Each file by name: its disc entry and size, and its archive or, for an animation file,
     /// its animations.
     pub files: Vec<(String, i32, u32, JoinerFile)>,
+    /// Cached deduplicated file manifest for the last seen `opponents.(characters, costumes)` pair,
+    /// avoiding per-tick allocation and quadratic dedup during horde matches.
+    last_opponents: Option<CachedOpponents>,
 }
 
 #[derive(Clone, Debug)]
@@ -1457,58 +1467,77 @@ pub fn load_joiner_files(
     if o.flags & JOINING == 0 || o.left == 0 {
         return;
     }
-    let mut names: Vec<(std::borrow::Cow<'static, str>, bool)> = Vec::new();
-    for i in 0..LIST_LEN {
-        let (ckind, color) = (o.characters[i], o.costumes[i]);
-        if ckind == END || color == END {
-            break;
-        }
-        if !(0..NONE).contains(&ckind) {
-            continue;
-        }
-        let m = super::pl::player::mapping(CharacterKind::from_raw(i32::from(ckind)));
-        for kind in [m.internal_id, m.extra_internal_id] {
-            if kind < 0 {
+    let cache_hit = read
+        .last_opponents
+        .as_ref()
+        .is_some_and(|c| c.characters == o.characters && c.costumes == o.costumes);
+    let cached = if cache_hit {
+        read.last_opponents.take()
+    } else {
+        let mut names = read.last_opponents.take().map_or_else(Vec::new, |mut c| {
+            c.names.clear();
+            c.names
+        });
+        for i in 0..LIST_LEN {
+            let (ckind, color) = (o.characters[i], o.costumes[i]);
+            if ckind == END || color == END {
+                break;
+            }
+            if !(0..NONE).contains(&ckind) {
                 continue;
             }
-            let t = kind_tables(FighterKind::from_raw(i32::from(kind)));
-            let c = usize::try_from(color).unwrap_or(0);
-            let c = if c >= usize::from(t.costume_count) {
-                0
-            } else {
-                c
-            };
-            for name in [
-                (
-                    std::borrow::Cow::Borrowed(
-                        t.dat_file.expect("a fighter kind without a data file"),
-                    ),
-                    false,
-                ),
-                (
-                    t.costumes[c].disc_file().expect("a costume without a file"),
-                    false,
-                ),
-                (
-                    std::borrow::Cow::Borrowed(
-                        t.anim_file.expect("a fighter kind without animations"),
-                    ),
-                    true,
-                ),
-            ] {
-                if !names.contains(&name) {
-                    names.push(name);
+            let m = super::pl::player::mapping(CharacterKind::from_raw(i32::from(ckind)));
+            for kind in [m.internal_id, m.extra_internal_id] {
+                if kind < 0 {
+                    continue;
                 }
-            }
-            if let Some(Some((ef, _))) = super::ef::FILES.get(usize::from(t.effect_file)) {
-                let entry = (std::borrow::Cow::Borrowed(*ef), false);
-                if !names.contains(&entry) {
-                    names.push(entry);
+                let t = kind_tables(FighterKind::from_raw(i32::from(kind)));
+                let c = usize::try_from(color).unwrap_or(0);
+                let c = if c >= usize::from(t.costume_count) {
+                    0
+                } else {
+                    c
+                };
+                for name in [
+                    (
+                        std::borrow::Cow::Borrowed(
+                            t.dat_file.expect("a fighter kind without a data file"),
+                        ),
+                        false,
+                    ),
+                    (
+                        t.costumes[c].disc_file().expect("a costume without a file"),
+                        false,
+                    ),
+                    (
+                        std::borrow::Cow::Borrowed(
+                            t.anim_file.expect("a fighter kind without animations"),
+                        ),
+                        true,
+                    ),
+                ] {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                if let Some(Some((ef, _))) = super::ef::FILES.get(usize::from(t.effect_file)) {
+                    let entry = (std::borrow::Cow::Borrowed(*ef), false);
+                    if !names.contains(&entry) {
+                        names.push(entry);
+                    }
                 }
             }
         }
+        Some(CachedOpponents {
+            characters: o.characters,
+            costumes: o.costumes,
+            names,
+        })
+    };
+    if let Some(cached) = cached {
+        give_files(game, data, read, &cached.names, load, after);
+        read.last_opponents = Some(cached);
     }
-    give_files(game, data, read, names, load, after);
 }
 
 /// Gives the match every costume's file of fighter kinds `kinds`, with their data and
@@ -1545,7 +1574,7 @@ pub fn load_kind_files(
             names.push((std::borrow::Cow::Borrowed(*ef), false));
         }
     }
-    give_files(game, data, read, names, load, after);
+    give_files(game, data, read, &names, load, after);
 }
 
 /// Gives the match Kirby's copy archives (`PlKbCp*.dat`, `PlKb*Cp*.dat`, and copy effect
@@ -1584,7 +1613,7 @@ pub fn load_kirby_copy_pairs(
             }
         }
     }
-    give_files(game, data, read, names, load, after);
+    give_files(game, data, read, &names, load, after);
 }
 
 /// Gives the match the copy files Kirby's hats on Green Greens load (`ftLib_LoadKirbyHats`, for
@@ -1624,24 +1653,21 @@ fn give_files(
     game: &mut Game,
     data: &mut Archives,
     read: &mut JoinerFiles,
-    names: Vec<(std::borrow::Cow<'static, str>, bool)>,
+    names: &[(std::borrow::Cow<'static, str>, bool)],
     load: &mut dyn FnMut(&str) -> DiscFile,
     after: &mut dyn FnMut(&str) -> Vec<u8>,
 ) {
     for (name, anim) in names {
+        let anim = *anim;
+        let name: &str = name.as_ref();
         let have = if anim {
-            game.ft
-                .data
-                .files
-                .anim_files
-                .iter()
-                .any(|(n, _)| *n == *name)
+            game.ft.data.files.anim_files.iter().any(|(n, _)| n == name)
         } else {
-            game.ft.data.files.archive_id(&name).is_some()
+            game.ft.data.files.archive_id(name).is_some()
         };
         if have {
             if !anim
-                && let Some(id) = game.ft.data.files.archive_id(&name)
+                && let Some(id) = game.ft.data.files.archive_id(name)
                 && let Some(i) = super::ef::FILES
                     .iter()
                     .position(|f| f.is_some_and(|(n, _)| n == name))
@@ -1650,10 +1676,10 @@ fn give_files(
             }
             continue;
         }
-        if !read.files.iter().any(|f| *f.0 == *name) {
+        if !read.files.iter().any(|f| f.0 == name) {
             let mut scratch = super::ft::data::LoadedFiles::default();
             let (entrynum, len, file) = if anim {
-                read_anim_file(&mut scratch, data, &name, 0, load, None);
+                read_anim_file(&mut scratch, data, name, 0, load, None);
                 let (_, f) = scratch
                     .anim_files
                     .pop()
@@ -1661,8 +1687,8 @@ fn give_files(
                 let (_, e, len) = scratch.entries[0];
                 (e, len, JoinerFile::Anims(f.anims))
             } else {
-                let f = load(&name);
-                let a = Archive::parse_in(&f.bytes, &after(&name))
+                let f = load(name);
+                let a = Archive::parse_in(&f.bytes, &after(name))
                     .unwrap_or_else(|e| panic!("{name}: {e:?}"));
                 (
                     f.entrynum,
@@ -1670,12 +1696,12 @@ fn give_files(
                     JoinerFile::Archive(data.add(a)),
                 )
             };
-            read.files.push((name.to_string(), entrynum, len, file));
+            read.files.push((name.to_owned(), entrynum, len, file));
         }
         let (n, entrynum, len, file) = read
             .files
             .iter()
-            .find(|f| *f.0 == *name)
+            .find(|f| f.0 == name)
             .expect("the file just read");
         if !game.ft.data.files.entries.iter().any(|e| e.0 == *n) {
             game.ft

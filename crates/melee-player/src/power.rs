@@ -69,19 +69,7 @@ impl Run {
     pub fn recycle(&mut self, f: Frame) {
         match self {
             Run::Match(m) => m.recycle(f),
-            Run::Console(s) => {
-                let g = &mut s.game;
-                let (mut events, mut draws) = (f.events, f.draws);
-                events.clear();
-                draws.clear();
-                if g.events.is_empty() && g.events.capacity() < events.capacity() {
-                    g.events = events;
-                }
-                let d = &mut g.objs.display.draws;
-                if d.is_empty() && d.capacity() < draws.capacity() {
-                    *d = draws;
-                }
-            }
+            Run::Console(s) => s.recycle(f),
         }
     }
 }

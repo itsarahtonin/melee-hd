@@ -1496,13 +1496,8 @@ impl Image {
     /// The allocators write a word into memory no owner holds now (a free list's link).
     pub fn free_word(&mut self, at: u32, w: u32) {
         if self.on {
-            let bytes = w.to_be_bytes().into();
-            write(
-                &mut self.overlay,
-                at,
-                at + 4,
-                Src::Bytes { bytes, offset: 0 },
-            );
+            let word = w.to_be_bytes();
+            write(&mut self.overlay, at, at + 4, Src::Word { word, offset: 0 });
         }
     }
 

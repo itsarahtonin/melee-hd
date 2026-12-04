@@ -295,6 +295,10 @@ pub struct Session {
     /// memo of the disc's file table, so a tick whose song the music stream has already asks
     /// the disc nothing.
     pub song_read: Option<([u8; 0x40], i32)>,
+    /// Digest of `(image_reads, active preload cache entries, loaded archive count)` last ensured
+    /// by [`Session::ensure_image_preload_reads`]: not state, lets steady-state ticks skip
+    /// scanning the 80-entry preload table and archive list.
+    preload_image_digest: Option<u64>,
 }
 
 /// The menus' session set aside across a live match's scene ([`Session::aside`]): its game
@@ -551,13 +555,13 @@ impl Session {
             live_model: false,
             follow_playback_camera: false,
             song_read: None,
+            preload_image_digest: None,
         }
     }
 
     /// Takes up a session from a state: one imported from a trace tick's end, say. Its
     /// timeline takes the setup's clock at power-on.
     pub fn resume(mut game: Game, data: Archives, setup: Setup) -> Session {
-        gekko_fp::set_fp_mode(setup.ruleset.fp_mode());
         // The ruleset's gameplay rules, which no import reads (its general codes and UCF's
         // buffer come from the state's memory).
         game.ruleset = setup.ruleset;
@@ -579,6 +583,7 @@ impl Session {
             live_model: false,
             follow_playback_camera: false,
             song_read: None,
+            preload_image_digest: None,
         }
     }
 
@@ -729,8 +734,7 @@ impl Session {
     /// `CARDInit` and `OSInitAlarm` set up the console's own libraries, which the platform
     /// replaces: what they would read is the session's inputs.
     pub fn boot(&mut self, console: &mut dyn Console) {
-        // The ruleset's floating point for the whole session (the thread's mode).
-        gekko_fp::set_fp_mode(self.setup.ruleset.fp_mode());
+        let _fp = super::vs_match::FpModeGuard::enter(self.setup.ruleset.fp_mode());
         let g = &mut self.game;
         g.gm.launch_buttons = launch_buttons(console);
         g.gm.db_level = db_level(g.gm.db_level, console);
@@ -784,6 +788,7 @@ impl Session {
     /// ([`Session::render`]). When the last tick ended its scene, the modes' loops first run
     /// to the next scene.
     pub fn step_tick(&mut self, console: &mut dyn Console) -> (Frame, bool) {
+        let _fp = super::vs_match::FpModeGuard::enter(self.setup.ruleset.fp_mode());
         if self.aside.is_some() {
             if self.game.scene.ending == 0 {
                 return self.live_tick(console);
@@ -849,6 +854,7 @@ impl Session {
     /// deferred archives, banks, songs, movies, and trophy models right before they are used,
     /// then the pad alarm's reads meanwhile and the scene loop's start.
     fn enter_next_scene(&mut self, console: &mut dyn Console) {
+        self.preload_image_digest = None;
         // 1. End the current scene in three steps: run the scene's `on_exit` first (e.g.
         //    `charsel_on_exit`, which queues background character `.ssm` banks), load wanted banks
         //    before the mode state's `on_exit` runs (1P CSS exits call `load_announcer_bank` ->
@@ -1874,8 +1880,28 @@ impl Session {
         let Some(d) = self.game.audio.dvd.as_ref() else {
             return;
         };
-        let mut needed: Vec<String> = Vec::new();
         let f = &self.game.ft.data.files;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(f.archives.len() as u64);
+        mix(d.image_reads.len() as u64);
+        for &(_, _, entry) in &d.image_reads {
+            mix(entry as u64);
+        }
+        for e in &d.cache.entries {
+            if e.state != 0 && e.load_score > 0 && e.entry_num >= 0 && matches!(e.kind, 2..=4) {
+                mix(((e.entry_num as u64) << 16)
+                    | (u64::from(e.kind as u8) << 8)
+                    | u64::from(e.state as u8));
+            }
+        }
+        if self.preload_image_digest == Some(h) {
+            return;
+        }
+        let mut needed: Vec<String> = Vec::new();
         let mut collect = |entry: i32| {
             if entry < 0 {
                 return;
@@ -1899,9 +1925,11 @@ impl Session {
                 collect(i32::from(e.entry_num));
             }
         }
+        let loaded_any = !needed.is_empty();
         for name in needed {
             self.ensure_archive(&name, console);
         }
+        self.preload_image_digest = if loaded_any { None } else { Some(h) };
     }
 
     /// Loads any `.ssm` sound banks currently wanted or queued in `audio.lb` / `synth.banks`.
@@ -2728,6 +2756,7 @@ impl Session {
                 }
             }
         }
+        self.preload_image_digest = None;
         self.game.go_on_from(at, &theirs, &mut self.data);
     }
 
@@ -2742,8 +2771,29 @@ impl Session {
         self.aside.is_some()
     }
 
+    /// Takes a frame's buffers back once the frontend is done with it, so later frames fill
+    /// them rather than allocating new ones. Changes nothing the game reads.
+    pub fn recycle(&mut self, mut frame: Frame) {
+        frame.events.clear();
+        // The texts' draws keep their storage for the next frame's layouts.
+        let spares = &mut self.game.objs.display.spare_texts;
+        for d in frame.draws.drain(..) {
+            if let crate::hsd::display::Draw::SisText(t) = d {
+                spares.push(t);
+            }
+        }
+        if self.game.events.is_empty() && self.game.events.capacity() < frame.events.capacity() {
+            self.game.events = frame.events;
+        }
+        let draws = &mut self.game.objs.display.draws;
+        if draws.is_empty() && draws.capacity() < frame.draws.capacity() {
+            *draws = frame.draws;
+        }
+    }
+
     /// The frame's display pass after [`Session::step_tick`]: its draw commands.
     pub fn render(&mut self) -> Vec<crate::hsd::display::Draw> {
+        let _fp = super::vs_match::FpModeGuard::enter(self.setup.ruleset.fp_mode());
         if self.aside.is_some() {
             // A live match's, as playback's match renders ([`super::vs_match::Match::render`]);
             // the pass's wait can take the pad alarm.
@@ -2957,6 +3007,11 @@ fn read_song(game: &mut Game, data: &mut Archives, console: &mut dyn Console) ->
         return None;
     }
     let path = std::str::from_utf8(&stem[1..len]).expect("a music path");
+    if let Some(entrynum) = console.entrynum(path)
+        && game.audio.devcom.files.iter().any(|f| f.0 == entrynum)
+    {
+        return Some(entrynum);
+    }
     let file = console.file(path);
     if !game.audio.devcom.files.iter().any(|f| f.0 == file.entrynum) {
         // A song read again after a rollback's restore (`session-sync`) takes the archive
@@ -3100,15 +3155,19 @@ impl Running<'_> {
 /// times). Holding B asks for the progressive scan prompt (`gm_801A4510`).
 #[doc(alias = "db_GetGameLaunchButtonState")]
 fn launch_buttons(console: &mut dyn Console) -> u16 {
-    let status = loop {
-        let status = console.read_pads();
+    // Real consoles settle pad polling within a few retraces; bound the loop so a finite recorded
+    // input stream whose tail stays ERR_NOT_READY / ERR_TRANSFER cannot hang boot forever.
+    const MAX_POLLS: usize = 600;
+    let mut status = [crate::input::pad::PadStatus::default(); 4];
+    for _ in 0..MAX_POLLS {
+        status = console.read_pads();
         if !status
             .iter()
             .any(|s| s.err == ERR_NOT_READY || s.err == ERR_TRANSFER)
         {
-            break status;
+            break;
         }
-    };
+    }
     status
         .iter()
         .find(|s| s.err == ERR_NONE)
@@ -4691,5 +4750,111 @@ mod tests {
             .filter(|n| s.game.ft.data.files.archive_id(n).is_none())
             .count();
         assert!(still_deferred >= 9, "non-neighbor trophies remain deferred");
+    }
+
+    #[test]
+    fn launch_buttons_bounds_stuck_not_ready_poll() {
+        struct StuckConsole {
+            reads: usize,
+        }
+        impl Console for StuckConsole {
+            fn read_pads(&mut self) -> PadData {
+                self.reads += 1;
+                let mut p = [crate::input::pad::PadStatus::default(); 4];
+                p[0].err = ERR_NOT_READY;
+                p
+            }
+            fn unread(&mut self, _: usize) {}
+            fn entrynum(&mut self, _: &str) -> Option<i32> {
+                None
+            }
+            fn file(&mut self, p: &str) -> DiscFile {
+                panic!("unexpected file read: {p}");
+            }
+            fn file_after(&mut self, p: &str) -> Vec<u8> {
+                panic!("unexpected file_after: {p}");
+            }
+        }
+        let mut c = StuckConsole { reads: 0 };
+        assert_eq!(launch_buttons(&mut c), 0);
+        assert_eq!(c.reads, 600);
+    }
+
+    #[test]
+    fn read_song_skips_disc_read_when_entrynum_already_loaded() {
+        struct SongConsole {
+            file_reads: usize,
+        }
+        impl Console for SongConsole {
+            fn read_pads(&mut self) -> PadData {
+                Default::default()
+            }
+            fn unread(&mut self, _: usize) {}
+            fn entrynum(&mut self, path: &str) -> Option<i32> {
+                (path == "audio/menumain.hps").then_some(42)
+            }
+            fn file(&mut self, p: &str) -> DiscFile {
+                self.file_reads += 1;
+                panic!("unexpected disc read for already-loaded song: {p}");
+            }
+            fn file_after(&mut self, p: &str) -> Vec<u8> {
+                panic!("unexpected file_after: {p}");
+            }
+        }
+        let mut game = Game::default();
+        let mut data = Archives::default();
+        let id = data.add(Archive::raw_owned(vec![1, 2, 3, 4]));
+        game.audio.devcom.files.push((42, id));
+        game.audio.lb.stem = stem("/audio/menumain.hps");
+        let mut c = SongConsole { file_reads: 0 };
+        assert_eq!(read_song(&mut game, &mut data, &mut c), Some(42));
+        assert_eq!(c.file_reads, 0);
+    }
+
+    #[test]
+    fn session_recycle_reclaims_sis_text_boxes() {
+        let mut s = Session::new(Setup::default());
+        let text = Box::new(crate::hsd::sis::TextDraw::empty());
+        let frame = Frame {
+            events: Vec::with_capacity(4),
+            pads: Default::default(),
+            ended: false,
+            draws: vec![crate::hsd::display::Draw::SisText(text)],
+        };
+        s.recycle(frame);
+        assert_eq!(s.game.objs.display.spare_texts.len(), 1);
+        assert!(s.game.objs.display.draws.capacity() >= 1);
+    }
+
+    #[test]
+    fn session_render_enforces_and_restores_fp_mode() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let prev = gekko_fp::fp_mode();
+                gekko_fp::set_fp_mode(gekko_fp::FpMode::Slippi);
+                let mut s = Session::new(Setup {
+                    ruleset: Ruleset::Vanilla,
+                    ..Setup::default()
+                });
+                assert_eq!(s.setup.ruleset.fp_mode(), gekko_fp::FpMode::Hardware);
+                // `Session::new` must not clobber the caller's thread FP mode.
+                assert_eq!(gekko_fp::fp_mode(), gekko_fp::FpMode::Slippi);
+                // `Session::render` enforces the session's FP mode while running and restores on exit.
+                let _ = s.render();
+                assert_eq!(gekko_fp::fp_mode(), gekko_fp::FpMode::Slippi);
+                // `Session::resume` must likewise leave caller mode intact.
+                let Session {
+                    game, data, setup, ..
+                } = s;
+                let mut s = Session::resume(game, data, setup);
+                assert_eq!(gekko_fp::fp_mode(), gekko_fp::FpMode::Slippi);
+                let _ = s.render();
+                assert_eq!(gekko_fp::fp_mode(), gekko_fp::FpMode::Slippi);
+                gekko_fp::set_fp_mode(prev);
+            })
+            .expect("spawn fp_mode test thread")
+            .join()
+            .expect("fp_mode test thread");
     }
 }

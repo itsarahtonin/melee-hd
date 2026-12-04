@@ -561,7 +561,7 @@ impl<K: Kinds> Geometry<K> {
         joint_only: i32,
         filter: Option<&mut dyn FnMut(i32) -> bool>,
     ) -> Option<Hit> {
-        self.search_r5(
+        self.search_impl::<false>(
             surface, segment, y_offset, line_skip, joint_skip, joint_only, filter,
         )
         .0
@@ -571,6 +571,22 @@ impl<K: Kinds> Geometry<K> {
     /// code leaves it ([`FloorR5`]).
     #[allow(clippy::too_many_arguments)]
     fn search_r5(
+        &mut self,
+        surface: Surface,
+        segment: (f32, f32, f32, f32),
+        y_offset: f32,
+        line_skip: i32,
+        joint_skip: i32,
+        joint_only: i32,
+        filter: Option<&mut dyn FnMut(i32) -> bool>,
+    ) -> (Option<Hit>, FloorR5) {
+        self.search_impl::<true>(
+            surface, segment, y_offset, line_skip, joint_skip, joint_only, filter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_impl<const NEED_R5: bool>(
         &mut self,
         surface: Surface,
         (ax, ay, bx, by): (f32, f32, f32, f32),
@@ -617,16 +633,22 @@ impl<K: Kinds> Geometry<K> {
                             0.0
                         };
                         if misses_box(a.x, a.y, b.x, b.y, yo, seg) {
-                            passed = Some(id);
+                            if NEED_R5 {
+                                passed = Some(id);
+                            }
                             continue;
                         }
                         self.tested_ends(surface, id, y_offset)
                     }
                     Surface::LeftWall | Surface::RightWall => self.line_ends(id),
                 };
-                passed = None;
+                if NEED_R5 {
+                    passed = None;
+                }
                 let (crossed, flag) = surface.cross_r5(x0, y0, x1, y1, ax, ay, bx, by);
-                r5 = flag.map_or(FloorR5::OwnSlot, FloorR5::Flag);
+                if NEED_R5 {
+                    r5 = flag.map_or(FloorR5::OwnSlot, FloorR5::Flag);
+                }
                 let Some((ix, iy, sloped)) = crossed else {
                     continue;
                 };
@@ -648,7 +670,7 @@ impl<K: Kinds> Geometry<K> {
                 }
             }
         }
-        if let Some(id) = passed {
+        if NEED_R5 && let Some(id) = passed {
             let (x0, y0, x1, y1) = self.tested_ends(surface, id, y_offset);
             let flag = surface.cross_r5(x0, y0, x1, y1, ax, ay, bx, by).1;
             r5 = flag.map_or(FloorR5::OwnSlot, FloorR5::Flag);

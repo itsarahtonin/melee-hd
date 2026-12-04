@@ -2113,7 +2113,10 @@ pub fn update_cobj(game: &mut Game, gobj: GObjId) {
     };
     match mode {
         STANDARD | FIXED | FREE => {
-            aim(game, Some(c), Which::Main);
+            let objs = &mut game.objs;
+            cobj::set_fov(&mut objs.cobjs, Some(c), v.fov);
+            cobj::set_interest(objs, c, v.interest);
+            cobj::set_eye_position(objs, c, v.eye);
             if mode != FREE {
                 aim(game, game.camera.cobj_copy, Which::Copy);
             }

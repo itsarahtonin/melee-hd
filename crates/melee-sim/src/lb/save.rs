@@ -1434,24 +1434,23 @@ impl Running<'_> {
     #[doc(alias = "lb_8001C600")]
     #[doc(alias = "lbSnap_8001D2BC")]
     pub fn card_alarm_probes(&mut self) {
-        let Some(times) = self
-            .game
+        let game = &mut *self.game;
+        let Some(times) = game
             .audio
             .clock
             .as_mut()
             .and_then(|c| c.alarm_times.as_mut())
-            .map(std::mem::take)
         else {
             return;
         };
-        for p in times {
-            let g = &mut self.game.card_game;
+        for p in times.drain(..) {
+            let g = &mut game.card_game;
             if p.card != g.probe_status {
                 g.card_swapped = true;
             }
             g.probe_status = p.card;
             for (chan, card) in [p.card, p.card_b].into_iter().enumerate() {
-                let s = &mut self.game.snap;
+                let s = &mut game.snap;
                 if i32::from(card) != s.card_state[chan] {
                     s.state_changed[chan] = 1;
                 }
