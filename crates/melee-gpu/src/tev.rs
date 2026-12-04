@@ -812,23 +812,34 @@ fn make_pipeline_dedup(
     key: PipelineKey,
     fragment: &wgpu::ShaderModule,
     primed: &Mutex<bool>,
+    blocking: bool,
 ) -> wgpu::RenderPipeline {
     if maker.dedup_shader_compile {
-        let mut done = primed.lock().unwrap_or_else(|e| e.into_inner());
-        if !*done {
-            let p = crate::make_pipeline(
-                &maker.device,
-                &maker.layout,
-                maker.cache.as_ref(),
-                maker.samples,
-                key,
-                &maker.uber,
-                fragment,
-            );
-            *done = true;
-            return p;
+        let guard = if blocking {
+            Some(primed.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            match primed.try_lock() {
+                Ok(g) => Some(g),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            }
+        };
+        if let Some(mut done) = guard {
+            if !*done {
+                let p = crate::make_pipeline(
+                    &maker.device,
+                    &maker.layout,
+                    maker.cache.as_ref(),
+                    maker.samples,
+                    key,
+                    &maker.uber,
+                    fragment,
+                );
+                *done = true;
+                return p;
+            }
+            drop(done);
         }
-        drop(done);
     }
     crate::make_pipeline(
         &maker.device,
@@ -841,7 +852,7 @@ fn make_pipeline_dedup(
     )
 }
 
-fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
+fn make(maker: &Maker, modules: &Modules, job: &Job, blocking: bool) -> Made {
     let start = Instant::now();
     let pipeline = if job.id == UBER {
         let early = maker.uber_early.is_some() && job.key.early_z;
@@ -855,7 +866,7 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
                 .unwrap_or_else(|e| e.into_inner())
                 .uber_primed[usize::from(early)]
             .clone();
-            make_pipeline_dedup(maker, job.key, fragment, &primed)
+            make_pipeline_dedup(maker, job.key, fragment, &primed, blocking)
         } else {
             crate::make_pipeline(
                 &maker.device,
@@ -891,7 +902,7 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
                     .finish(mkey, m)
             })
         };
-        make_pipeline_dedup(maker, job.key, &entry.module, &entry.primed)
+        make_pipeline_dedup(maker, job.key, &entry.module, &entry.primed, blocking)
     };
     Made {
         key: job.key,
@@ -1135,7 +1146,7 @@ impl Specializer {
                             queue.hold(&job);
                             let result =
                                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    make(&maker, &modules, &job)
+                                    make(&maker, &modules, &job, true)
                                 })) {
                                     Ok(made) => WorkResult::Made(made),
                                     Err(_) => WorkResult::Failed {
@@ -1272,7 +1283,7 @@ impl Specializer {
             aniso,
         };
         if self.mode == TevMode::Sync {
-            let made = make(&self.maker, &self.modules, &job);
+            let made = make(&self.maker, &self.modules, &job, false);
             self.note(made);
             return id;
         }
@@ -1393,7 +1404,7 @@ impl Specializer {
             uid: Uid([0; UID_WORDS]),
             aniso: false,
         };
-        let made = make(&self.maker, &self.modules, &job);
+        let made = make(&self.maker, &self.modules, &job, false);
         self.note(made);
         self.stats.uber_waited += 1;
         crate::made::add(crate::made::What::Pipeline, start);
@@ -1547,7 +1558,12 @@ impl Specializer {
                 jobs.needed.remove(at)
             });
             let made = match job {
-                Some(j) => Some(WorkResult::Made(make(&self.maker, &self.modules, &j))),
+                Some(j) => Some(WorkResult::Made(make(
+                    &self.maker,
+                    &self.modules,
+                    &j,
+                    false,
+                ))),
                 None => match (&self.workers, &mut patience) {
                     (Some(w), Some(until)) => {
                         let until = *until.get_or_insert_with(|| Instant::now() + THREAD_PATIENCE);
@@ -1583,7 +1599,7 @@ impl Specializer {
                             uid,
                             aniso,
                         };
-                        let m = make(&self.maker, &self.modules, &job);
+                        let m = make(&self.maker, &self.modules, &job, false);
                         self.note(m);
                     }
                 }

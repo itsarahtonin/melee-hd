@@ -797,7 +797,9 @@ impl Renderer {
                 .skip(1)
                 .filter_map(|(i, e)| e.as_ref().map(|e| (i, e.last_used, e.decoded)))
                 .collect();
-            let gone = to_evict(&entries, self.frame, TEXTURE_BUDGET);
+            // `evict()` runs after `self.frame += 1` at end of frame, so pass the just-finished
+            // frame number to protect decoded textures drawn in the frame that just completed.
+            let gone = to_evict(&entries, self.frame.saturating_sub(1), TEXTURE_BUDGET);
             for &slot in &gone {
                 if let Some(entry) = self.textures[slot].take() {
                     self.decoded_bytes -= entry.decoded;

@@ -71,6 +71,7 @@ pub(crate) fn copy(state: &State, value: u32, efb: &[u8], rect: [u32; 4]) -> Fra
             texture: None,
         };
     }
+    let out_height = out_height.min(8192);
     // A row of YUYV pairs (Y, U or V) per pixel, from the EFB's rows about it.
     let encode = |y: u32, out: &mut [(u8, u8)], scanline: &mut [Yuv]| {
         let y_prev = (y as i32 - 1).max(if clamp_top { top as i32 } else { 0 }) as u32;
@@ -914,5 +915,13 @@ mod tests {
         // Empty rectangle on CPU returns an empty frame without underflow or panic.
         let empty = copy(&s1, v1, &efb, [10, 10, 10, 20]);
         assert_eq!((empty.width, empty.height, empty.rgba.len()), (0, 0, 0));
+
+        // Malformed BP 0x4E = 1 with invert bit set (y_scale = 256) clamps output height instead
+        // of allocating hundreds of megabytes.
+        let s_huge = make_state(1);
+        let huge = copy(&s_huge, v_inv, &efb, rect1);
+        assert_eq!(huge.width, 64);
+        assert_eq!(huge.height, 8192);
+        assert_eq!(huge.rgba.len(), (64 * 8192 * 4) as usize);
     }
 }

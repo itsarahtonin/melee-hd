@@ -352,12 +352,17 @@ impl Renderer {
         let (width, height) = (self.width, EFB_HEIGHT * self.scale);
         // Rows padded to what a copy to a buffer needs (an EFB as wide as 73:60's 584 isn't).
         let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("efb readback"),
-            size: u64::from(row * height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let size = u64::from(row * height);
+        if self.efb_readback.as_ref().is_none_or(|(s, _)| *s != size) {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("efb readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.efb_readback = Some((size, buffer));
+        }
+        let buffer = &self.efb_readback.as_ref().unwrap().1;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -367,7 +372,7 @@ impl Renderer {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
+                buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row),
@@ -502,6 +507,7 @@ impl Renderer {
         self.efb_msaa_dirty = false;
         self.known = Known::new();
         (self.scale, self.width) = (scale, width);
+        self.efb_readback = None;
         for (_, c) in self.gpu_copies.drain() {
             if let Some(id) = c.id
                 && let Some(e) = self.textures[id as usize].take()

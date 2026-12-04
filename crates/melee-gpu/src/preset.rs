@@ -16,7 +16,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(feature = "presets")]
 use std::sync::Arc;
-#[cfg(feature = "presets")]
+#[cfg(any(feature = "presets", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
@@ -81,22 +81,140 @@ pub(crate) fn active_loaders() -> usize {
 #[cfg(any(feature = "presets", test))]
 const MAX_INCLUDE_DEPTH: usize = 32;
 
-/// Pre-scans a `.slangp` preset (following `#reference` chains) and its referenced `.slang`
-/// shaders for cyclic or overly deep `#include` / `#pragma include_optional` directives so
-/// malformed presets return `Err` instead of overflowing the stack inside `librashader-preprocess`.
+/// Maximum bytes read from any single `.slangp` or `.slang` file during preflight scanning.
 #[cfg(any(feature = "presets", test))]
-pub(crate) fn check_preset_includes(preset_path: &Path) -> Result<(), String> {
+const MAX_PRESET_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum total expanded source bytes allowed for a single shader's `#include` DAG so an acyclic
+/// diamond graph cannot cause exponential preprocessing blowup.
+#[cfg(any(feature = "presets", test))]
+const MAX_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum `OriginalHistory<N>` / `OriginalHistorySize<N>` index allowed in a shader before
+/// librashader allocates host-side history framebuffer storage.
+#[cfg(any(feature = "presets", test))]
+const MAX_HISTORY_FRAMES: usize = 64;
+
+/// Reads a regular file up to `limit` bytes, refusing special files (FIFOs, `/dev/zero`, Windows
+/// device names like `CONIN$`) and lossily decoding non-UTF-8 (e.g. Windows-1252) text so Latin-1
+/// shader files are still scanned for `#include` cycles and history bounds.
+#[cfg(any(feature = "presets", test))]
+fn read_text_file_capped(path: &Path, limit: usize) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if meta.len() > limit as u64 {
+        return Err(format!(
+            "preset/shader file exceeds {} MiB: {}",
+            limit / (1024 * 1024),
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .is_file()
+    {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    let mut buf = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if buf.len() > limit {
+        return Err(format!(
+            "preset/shader file exceeds {} MiB: {}",
+            limit / (1024 * 1024),
+            path.display()
+        ));
+    }
+    Ok(Some(match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }))
+}
+
+/// Rejects shaders naming `OriginalHistory<N>` or `OriginalHistorySize<N>` with `N >
+/// MAX_HISTORY_FRAMES`, preventing unbounded host-side history framebuffer allocation inside
+/// `librashader-runtime-wgpu`.
+#[cfg(any(feature = "presets", test))]
+fn check_history_indices(text: &str, path: &Path) -> Result<(), String> {
+    const NEEDLE: &str = "OriginalHistory";
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(NEEDLE) {
+        let start = from + pos;
+        let prev_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after = start + NEEDLE.len();
+        from = after;
+        if !prev_ok {
+            continue;
+        }
+        let rest = &text[after..];
+        let digits_str = rest.strip_prefix("Size").unwrap_or(rest);
+        let digits_len = digits_str
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            continue;
+        }
+        let end = digits_str.as_bytes().get(digits_len).copied();
+        if end.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let idx = digits_str[..digits_len]
+            .parse::<usize>()
+            .unwrap_or(usize::MAX);
+        if idx > MAX_HISTORY_FRAMES {
+            return Err(format!(
+                "shader requests OriginalHistory{idx} (exceeds limit of {MAX_HISTORY_FRAMES}): {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-scans a `.slangp` preset (following `#reference` chains) and its referenced `.slang`
+/// shaders for cyclic/deep `#include` graphs, exponential expansion, excessive `OriginalHistory`
+/// indices, and non-regular/oversized files so malformed presets return `Err` cleanly.
+#[cfg(any(feature = "presets", test))]
+pub(crate) fn check_preset_includes(
+    preset_path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
     let mut preset_stack = Vec::new();
-    let mut shader_heights = rustc_hash::FxHashMap::default();
-    scan_preset_file(preset_path, &mut preset_stack, &mut shader_heights)
+    let mut scanned_presets = rustc_hash::FxHashSet::default();
+    let mut shader_stats = rustc_hash::FxHashMap::default();
+    scan_preset_file(
+        preset_path,
+        &mut preset_stack,
+        &mut scanned_presets,
+        &mut shader_stats,
+        cancelled,
+    )
 }
 
 #[cfg(any(feature = "presets", test))]
 fn scan_preset_file(
     preset_path: &Path,
     preset_stack: &mut Vec<PathBuf>,
-    shader_heights: &mut rustc_hash::FxHashMap<PathBuf, usize>,
+    scanned_presets: &mut rustc_hash::FxHashSet<PathBuf>,
+    shader_stats: &mut rustc_hash::FxHashMap<PathBuf, (usize, usize)>,
+    cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("cancelled".to_owned());
+    }
     let key = canonical_or_normalized(preset_path);
     if preset_stack.contains(&key) {
         return Err(format!(
@@ -110,17 +228,29 @@ fn scan_preset_file(
             preset_path.display()
         ));
     }
-    let text = std::fs::read_to_string(preset_path)
-        .map_err(|e| format!("{}: {e}", preset_path.display()))?;
-    preset_stack.push(key);
+    if scanned_presets.contains(&key) {
+        return Ok(());
+    }
+    let text = read_text_file_capped(preset_path, MAX_PRESET_FILE_BYTES)?
+        .ok_or_else(|| format!("{}: file not found", preset_path.display()))?;
+    preset_stack.push(key.clone());
     let base_dir = preset_path.parent().unwrap_or_else(|| Path::new("."));
     for raw_line in text.lines() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
+        }
         let trimmed = raw_line.trim_start();
         if let Some(ref_rest) = trimmed.strip_prefix("#reference") {
             let target = extract_path_token(ref_rest);
             if let Some(rel) = target {
                 let ref_path = base_dir.join(rel);
-                scan_preset_file(&ref_path, preset_stack, shader_heights)?;
+                scan_preset_file(
+                    &ref_path,
+                    preset_stack,
+                    scanned_presets,
+                    shader_stats,
+                    cancelled,
+                )?;
             }
             continue;
         }
@@ -141,9 +271,10 @@ fn scan_preset_file(
         }
         let shader_path = base_dir.join(rel);
         let mut stack = Vec::new();
-        scan_shader_includes(&shader_path, &mut stack, shader_heights)?;
+        scan_shader_includes(&shader_path, &mut stack, shader_stats, cancelled)?;
     }
     preset_stack.pop();
+    scanned_presets.insert(key);
     Ok(())
 }
 
@@ -181,8 +312,12 @@ fn extract_include_target(line: &str) -> Option<&str> {
 fn scan_shader_includes(
     path: &Path,
     stack: &mut Vec<PathBuf>,
-    heights: &mut rustc_hash::FxHashMap<PathBuf, usize>,
-) -> Result<usize, String> {
+    stats: &mut rustc_hash::FxHashMap<PathBuf, (usize, usize)>,
+    cancelled: &AtomicBool,
+) -> Result<(usize, usize), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("cancelled".to_owned());
+    }
     let key = canonical_or_normalized(path);
     if stack.contains(&key) {
         return Err(format!("cyclic shader include: {}", path.display()));
@@ -193,34 +328,44 @@ fn scan_shader_includes(
             path.display()
         ));
     }
-    if let Some(&subtree_height) = heights.get(&key) {
+    if let Some(&(subtree_height, expanded_bytes)) = stats.get(&key) {
         if stack.len() + subtree_height > MAX_INCLUDE_DEPTH {
             return Err(format!(
                 "shader include depth exceeds {MAX_INCLUDE_DEPTH}: {}",
                 path.display()
             ));
         }
-        return Ok(subtree_height);
+        return Ok((subtree_height, expanded_bytes));
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(text) = read_text_file_capped(path, MAX_PRESET_FILE_BYTES)? else {
         // Missing files are reported by librashader with its own diagnostics (and optional
         // includes may legitimately not exist).
-        return Ok(1);
+        return Ok((1, 0));
     };
+    check_history_indices(&text, path)?;
     stack.push(key.clone());
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut max_child = 0usize;
+    let mut total_bytes = text.len();
     for line in text.lines() {
         if let Some(target) = extract_include_target(line) {
             let next = dir.join(target);
-            let child_h = scan_shader_includes(&next, stack, heights)?;
+            let (child_h, child_bytes) = scan_shader_includes(&next, stack, stats, cancelled)?;
             max_child = max_child.max(child_h);
+            total_bytes = total_bytes.saturating_add(child_bytes);
+            if total_bytes > MAX_EXPANDED_BYTES {
+                return Err(format!(
+                    "shader include expansion exceeds {} MiB: {}",
+                    MAX_EXPANDED_BYTES / (1024 * 1024),
+                    path.display()
+                ));
+            }
         }
     }
     stack.pop();
-    let height = 1 + max_child;
-    heights.insert(key, height);
-    Ok(height)
+    let result = (1 + max_child, total_bytes);
+    stats.insert(key, result);
+    Ok(result)
 }
 
 #[cfg(feature = "presets")]
@@ -292,7 +437,7 @@ mod chain {
                 .map_err(|e| format!("its files couldn't be written in {}: {e}", dir.display()))?,
         };
         let path = path.as_path();
-        check_preset_includes(path)?;
+        check_preset_includes(path, cancelled)?;
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
         }
@@ -592,7 +737,8 @@ mod tests {
         std::fs::write(&a, "#version 450\n#include \"b.slang\"\n").unwrap();
         std::fs::write(&b, "#pragma include_optional \"a.slang\"\n").unwrap();
         std::fs::write(&p, "shaders = 1\nshader0 = a.slang\n").unwrap();
-        let err = check_preset_includes(&p).expect_err("cyclic include must fail");
+        let cancelled = AtomicBool::new(false);
+        let err = check_preset_includes(&p, &cancelled).expect_err("cyclic include must fail");
         assert!(err.contains("cyclic shader include"), "{err}");
 
         // Inherited `#reference` preset pointing to a bare-path include cycle must also fail.
@@ -604,7 +750,8 @@ mod tests {
         std::fs::write(&bare_b, "#include bare_a.slang\n").unwrap();
         std::fs::write(&base_p, "shaders = 1\nshader0 = bare_a.slang\n").unwrap();
         std::fs::write(&child_p, "#reference \"base.slangp\"\n").unwrap();
-        let err = check_preset_includes(&child_p).expect_err("inherited bare cycle must fail");
+        let err = check_preset_includes(&child_p, &cancelled)
+            .expect_err("inherited bare cycle must fail");
         assert!(err.contains("cyclic shader include"), "{err}");
 
         // Shared subtree first visited at shallow depth must still reject a deeper path > MAX_INCLUDE_DEPTH.
@@ -636,9 +783,68 @@ mod tests {
             "shaders = 2\nshader0 = shared_0.slang\nshader1 = deep_0.slang\n",
         )
         .unwrap();
-        let err = check_preset_includes(&shared_p)
+        let err = check_preset_includes(&shared_p, &cancelled)
             .expect_err("shared subtree reached past MAX_INCLUDE_DEPTH must fail");
         assert!(err.contains("exceeds"), "{err}");
+
+        // Exponential `#reference` diamond DAG must complete in linear time (memoized presets).
+        for i in 0..25 {
+            let body = if i + 1 < 25 {
+                format!(
+                    "#reference \"dag_{}.slangp\"\n#reference \"dag_{}.slangp\"\n",
+                    i + 1,
+                    i + 1
+                )
+            } else {
+                String::from("shaders = 0\n")
+            };
+            std::fs::write(dir.join(format!("dag_{i}.slangp")), body).unwrap();
+        }
+        check_preset_includes(&dir.join("dag_0.slangp"), &cancelled)
+            .expect("memoized diamond preset references must finish quickly");
+
+        // Non-UTF-8 (Windows-1252) shader with cyclic include must still be caught.
+        let latin_a = dir.join("latin_a.slang");
+        let latin_b = dir.join("latin_b.slang");
+        std::fs::write(&latin_a, b"// caf\xe9\n#include \"latin_b.slang\"\n").unwrap();
+        std::fs::write(&latin_b, b"// na\xefve\n#include \"latin_a.slang\"\n").unwrap();
+        let latin_p = dir.join("latin.slangp");
+        std::fs::write(&latin_p, "shaders = 1\nshader0 = latin_a.slang\n").unwrap();
+        let err = check_preset_includes(&latin_p, &cancelled)
+            .expect_err("Windows-1252 cyclic include must fail");
+        assert!(err.contains("cyclic shader include"), "{err}");
+
+        // Acyclic exponential `#include` DAG must be rejected by MAX_EXPANDED_BYTES.
+        let payload = "x".repeat(4096);
+        std::fs::write(dir.join("exp_14.slang"), format!("// {payload}\n")).unwrap();
+        for i in (0..14).rev() {
+            let next = i + 1;
+            std::fs::write(
+                dir.join(format!("exp_{i}.slang")),
+                format!("#include \"exp_{next}.slang\"\n#include \"exp_{next}.slang\"\n"),
+            )
+            .unwrap();
+        }
+        let exp_p = dir.join("exp.slangp");
+        std::fs::write(&exp_p, "shaders = 1\nshader0 = exp_0.slang\n").unwrap();
+        let err = check_preset_includes(&exp_p, &cancelled)
+            .expect_err("exponential acyclic include expansion must fail");
+        assert!(err.contains("expansion exceeds"), "{err}");
+
+        // Excessive `OriginalHistory` index must be rejected before librashader host allocation.
+        let hist_s = dir.join("hist.slang");
+        std::fs::write(&hist_s, "uniform sampler2D OriginalHistory999999;\n").unwrap();
+        let hist_p = dir.join("hist.slangp");
+        std::fs::write(&hist_p, "shaders = 1\nshader0 = hist.slang\n").unwrap();
+        let err = check_preset_includes(&hist_p, &cancelled)
+            .expect_err("excessive OriginalHistory index must fail");
+        assert!(err.contains("OriginalHistory999999"), "{err}");
+
+        // Pre-set cancellation returns immediately.
+        let stop = AtomicBool::new(true);
+        let err = check_preset_includes(&dir.join("dag_0.slangp"), &stop)
+            .expect_err("cancelled scan must fail");
+        assert_eq!(err, "cancelled");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

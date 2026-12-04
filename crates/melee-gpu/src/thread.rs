@@ -247,6 +247,10 @@ pub struct Threaded {
     before: VecDeque<(u64, u32, Vec<u8>)>,
     /// Copy formats also written back to memory (`Renderer::copies_to_memory`).
     copies_to_memory: Vec<u32>,
+    /// Current normalized EFB dimensions mirrored from the render thread so a no-op resize does
+    /// not discard copy tracking while the render thread keeps its existing EFB copies.
+    efb_scale: u32,
+    efb_width: u32,
     /// Whether meshes are drawn with their vertices transformed on the GPU
     /// (`Renderer::gpu_transforms`).
     gpu_transforms: bool,
@@ -282,6 +286,8 @@ impl Threaded {
         let gpu_transforms = renderer.gpu_transforms;
         let copies_to_memory = renderer.copies_to_memory.clone();
         let on_cpu = renderer.on_cpu.clone();
+        let efb_scale = renderer.scale;
+        let efb_width = renderer.width;
         // Both threads number the copies to textures as the renderer does (copy::Gone).
         let copies = renderer.copies_made;
         renderer.flush_at = std::env::var("MELEE_GPU_FLUSH_AT")
@@ -362,6 +368,8 @@ impl Threaded {
             copies,
             before: VecDeque::new(),
             copies_to_memory,
+            efb_scale,
+            efb_width,
             gpu_transforms,
             waited: std::time::Duration::ZERO,
         }
@@ -471,9 +479,14 @@ impl Threaded {
             width,
             clear_default: false,
         });
-        self.footprints = copy::Footprints::default();
-        self.gpu_copies.clear();
-        self.on_cpu.clear();
+        let (norm_scale, norm_width) = (scale.clamp(1, 8), width.max(1));
+        if (norm_scale, norm_width) != (self.efb_scale, self.efb_width) {
+            self.efb_scale = norm_scale;
+            self.efb_width = norm_width;
+            self.footprints = copy::Footprints::default();
+            self.gpu_copies.clear();
+            self.on_cpu.clear();
+        }
     }
 
     /// Makes the renderer's EFB `scale` times the console's tall and `width` wide before any
@@ -485,9 +498,14 @@ impl Threaded {
             width,
             clear_default: true,
         });
-        self.footprints = copy::Footprints::default();
-        self.gpu_copies.clear();
-        self.on_cpu.clear();
+        let (norm_scale, norm_width) = (scale.clamp(1, 8), width.max(1));
+        if (norm_scale, norm_width) != (self.efb_scale, self.efb_width) {
+            self.efb_scale = norm_scale;
+            self.efb_width = norm_width;
+            self.footprints = copy::Footprints::default();
+            self.gpu_copies.clear();
+            self.on_cpu.clear();
+        }
     }
 
     /// Has the copies in `formats` also handed back to the host from the next copy on

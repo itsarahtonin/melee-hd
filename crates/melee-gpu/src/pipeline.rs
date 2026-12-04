@@ -488,14 +488,14 @@ pub(crate) fn make_pipeline(
 ) -> wgpu::RenderPipeline {
     let blend = key.blend.map(|(src, dst, subtract)| {
         let component = |is_alpha: bool| {
-            if subtract {
+            if is_alpha && key.const_alpha {
+                wgpu::BlendComponent::REPLACE
+            } else if subtract {
                 wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::One,
                     dst_factor: wgpu::BlendFactor::One,
                     operation: wgpu::BlendOperation::ReverseSubtract,
                 }
-            } else if is_alpha && key.const_alpha {
-                wgpu::BlendComponent::REPLACE
             } else {
                 wgpu::BlendComponent {
                     src_factor: blend_factor(src, true),

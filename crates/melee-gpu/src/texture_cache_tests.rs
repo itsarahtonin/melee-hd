@@ -135,3 +135,23 @@ fn evict_over_bind_group_cap_keeps_just_finished_frame_entries() {
     assert!(r.bind_groups.contains_key(&active_a));
     assert!(r.bind_groups.contains_key(&active_b));
 }
+
+/// Decoded textures used in the frame that just finished must NOT be evicted when `evict()` runs
+/// right after `self.frame += 1` even if total decoded bytes exceed `TEXTURE_BUDGET`.
+#[test]
+fn evict_after_frame_increment_protects_just_finished_frame_decoded_textures() {
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    r.frame = 60;
+    let id = r.add_texture(4, 4, &[vec![0x80; 64]]);
+    // Simulate over-budget decoded cache by inflating the entry's accounted decoded bytes.
+    r.textures[id as usize].as_mut().unwrap().decoded = (128 << 20) + 1024;
+    r.decoded_bytes = (128 << 20) + 1024;
+    r.frame += 1;
+    r.evict();
+    assert!(
+        r.textures[id as usize].is_some(),
+        "decoded texture drawn in the just-finished frame must not be evicted"
+    );
+}

@@ -641,15 +641,15 @@ impl Renderer {
                 entry.1 = frame;
             }
         }
-        let vbytes: &[u8] = bytemuck::cast_slice(&self.vertices);
+        let vbytes_len = (self.vertices.len() * 4) as u64;
         if place.is_none()
             && self
                 .vertex_buffer
                 .as_ref()
-                .is_none_or(|(b, _)| b.size() < vbytes.len() as u64)
+                .is_none_or(|(b, _)| b.size() < vbytes_len)
         {
             let made = std::time::Instant::now();
-            let req = (vbytes.len() as u64).max(16);
+            let req = vbytes_len.max(16);
             let max_binding = self.device.limits().max_storage_buffer_binding_size;
             let rounded = req.next_power_of_two();
             let alloc = if req <= max_binding && rounded > max_binding {
@@ -701,17 +701,17 @@ impl Renderer {
             self.uniform_buffer = Some((buffer, group));
             made::add(made::What::Buffer, made);
         }
-        let ibytes: &[u8] = bytemuck::cast_slice(&self.indices);
+        let ibytes_len = (self.indices.len() * 4) as u64;
         if place.is_none()
             && self
                 .index_buffer
                 .as_ref()
-                .is_none_or(|b| b.size() < ibytes.len() as u64)
+                .is_none_or(|b| b.size() < ibytes_len)
         {
             let made = std::time::Instant::now();
             self.index_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("indices"),
-                size: (ibytes.len() as u64).max(16).next_power_of_two(),
+                size: ibytes_len.max(16).next_power_of_two(),
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
@@ -727,8 +727,8 @@ impl Renderer {
             _ => {
                 let (vbuf, vgroup) = self.vertex_buffer.as_ref().unwrap();
                 let ibuf = self.index_buffer.as_ref().unwrap();
-                self.queue.write_buffer(vbuf, 0, vbytes);
-                self.queue.write_buffer(ibuf, 0, ibytes);
+                self.queue.write_words(vbuf, 0, &mut self.vertices);
+                self.queue.write_words(ibuf, 0, &mut self.indices);
                 (vgroup, ibuf, (0, 0))
             }
         };
