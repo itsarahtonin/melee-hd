@@ -273,6 +273,10 @@ impl Kept {
         if all_ok {
             self.image.clear();
             self.image.extend_from_slice(image);
+        } else {
+            // Invalidate the image fast path after a partial write so a later retry with the
+            // baseline image still reconciles any files that diverged on disk.
+            self.image.clear();
         }
         (written, all_ok)
     }
@@ -416,27 +420,54 @@ fn verdict_words(v: &Verdict) -> &'static str {
     }
 }
 
-/// Replaces the folder's files with an import's, each old file kept in the backups. Files the
-/// import doesn't have (the old snapshots) move to the backups too. If any operation fails,
-/// restores the previous files so the folder is never left with a partial mix of old and new.
+/// Replaces the folder's files with an import's, preserving any existing `.bak` backups until the
+/// new primaries are committed and quarantining a damaged active save rather than rotating it over
+/// the last good `.bak`. If any write fails, restores the previous active files and leaves `.bak`
+/// untouched.
 pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     let previous = read_dir(dir);
+    let active_save_damaged = previous.contains_key(SAVE_FILE) && judge(&previous).is_err();
+    let backup_dir = backups(dir);
+    let mut staged_baks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut written_new = Vec::new();
+    let mut removed_old = Vec::new();
     let res: std::io::Result<()> = (|| {
+        // Stage backups of healthy previous files under `.bak.new` so existing `.bak` files are
+        // never overwritten before the new primary files succeed.
+        for (name, old_bytes) in &previous {
+            if active_save_damaged && name == SAVE_FILE {
+                continue;
+            }
+            std::fs::create_dir_all(&backup_dir)?;
+            let tmp_bak = backup_dir.join(format!("{name}.bak.new"));
+            let final_bak = backup_dir.join(format!("{name}.bak"));
+            melee_save::card::write_atomic(&tmp_bak, old_bytes)?;
+            staged_baks.push((tmp_bak, final_bak));
+        }
+        if active_save_damaged {
+            let _ = quarantine_damaged(dir, SAVE_FILE);
+        }
         for (name, bytes) in &import.files {
-            write_keeping(dir, name, bytes)?;
+            write_without_backup(dir, name, bytes)?;
             if !previous.contains_key(name) {
                 written_new.push(name.clone());
             }
         }
         for name in previous.keys() {
             if !import.files.contains_key(name) {
-                back_up(dir, name)?;
+                let p = dir.join(name);
+                if p.exists() {
+                    std::fs::remove_file(&p)?;
+                    removed_old.push(name.clone());
+                }
             }
         }
         Ok(())
     })();
     if let Err(err) = res {
+        for (tmp_bak, _) in staged_baks {
+            let _ = std::fs::remove_file(tmp_bak);
+        }
         for name in written_new {
             let _ = std::fs::remove_file(dir.join(name));
         }
@@ -444,6 +475,14 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
             let _ = melee_save::card::write_atomic(dir.join(name), bytes);
         }
         return Err(err);
+    }
+    let _ = removed_old;
+    // Commit staged backups now that the new primary files are in place.
+    for (tmp_bak, final_bak) in staged_baks {
+        if let Err(e) = std::fs::rename(&tmp_bak, &final_bak) {
+            eprintln!("couldn't promote backup {}: {e}", final_bak.display());
+            let _ = std::fs::remove_file(&tmp_bak);
+        }
     }
     Ok(())
 }
@@ -581,6 +620,48 @@ mod tests {
             std::fs::read(&good_bak).unwrap(),
             b"last-good-save",
             "last good .bak must not be overwritten by damaged quarantine"
+        );
+        let quarantined: Vec<_> = std::fs::read_dir(backups(&dir))
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{SAVE_FILE}.damaged-"))
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_with_damaged_active_save_preserves_existing_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-saves-replace-damaged-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(backups(&dir)).unwrap();
+        let good_bak = backups(&dir).join(format!("{SAVE_FILE}.bak"));
+        std::fs::write(&good_bak, b"last-good-save").unwrap();
+        let mut damaged = vec![0u8; 0x40 + 0x2000];
+        damaged[0..4].copy_from_slice(b"GALE");
+        damaged[4..6].copy_from_slice(b"01");
+        damaged[8..8 + FILENAME.len()].copy_from_slice(FILENAME);
+        std::fs::write(dir.join(SAVE_FILE), &damaged).unwrap();
+
+        let mut files = BTreeMap::new();
+        files.insert(SAVE_FILE.to_string(), b"replacement-save".to_vec());
+        let imp = Import { files };
+        replace(&dir, &imp).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join(SAVE_FILE)).unwrap(),
+            b"replacement-save"
+        );
+        assert_eq!(
+            std::fs::read(&good_bak).unwrap(),
+            b"last-good-save",
+            "replace() must not overwrite last good .bak with a damaged active save"
         );
         let quarantined: Vec<_> = std::fs::read_dir(backups(&dir))
             .unwrap()

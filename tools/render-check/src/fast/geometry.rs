@@ -390,8 +390,20 @@ pub fn vertex_error(
         ..none
     };
     // Reject mismatched non-finite clip coordinates (e.g. NaN z with finite x/y/w) before the
-    // angular fallback, which ignores z.
+    // angular fallback, which ignores z, while accepting matching same-class non-finite values.
     if reference.iter().any(|v| !v.is_finite()) || test.iter().any(|v| !v.is_finite()) {
+        let same_non_finite_class = reference.iter().zip(test.iter()).all(|(&a, &b)| {
+            if a.is_nan() && b.is_nan() {
+                true
+            } else if a.is_infinite() || b.is_infinite() {
+                a == b
+            } else {
+                a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits()
+            }
+        });
+        if same_non_finite_class && same_viewport(vp, vp_test) {
+            return none;
+        }
         return VertexError {
             ratio: f64::INFINITY,
             ..none

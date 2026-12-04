@@ -1409,9 +1409,9 @@ impl Specializer {
         self.uber_pending > 0
     }
 
-    /// Whether any background shader job failed since this specializer started.
-    pub(crate) fn had_failures(&self) -> bool {
-        self.had_failures
+    /// Whether any background shader job failed since the last `pipeline::ready` scan.
+    pub(crate) fn take_failures(&mut self) -> bool {
+        std::mem::take(&mut self.had_failures)
     }
 
     /// Every uber pipeline asked for, made or not, in the order first asked for.

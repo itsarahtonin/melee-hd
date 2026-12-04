@@ -339,6 +339,7 @@ pub fn birdo_sweep(args: &[&str]) -> ExitCode {
                             if birdo(&s.game).is_none() {
                                 break;
                             }
+                            let _fp = s.fp_guard();
                             let lent = s.game.lend_model();
                             {
                                 let mut r = Running {

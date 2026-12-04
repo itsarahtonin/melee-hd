@@ -492,9 +492,15 @@ impl Window {
         self.state.handle_platform_output(&shown.window, platform);
         let painter = &mut self.painter;
         painter.clear = true;
+        let mut out = Some(out);
         shown.paint(gpu, |view, w, h| {
-            painter.paint(gpu, out, view, w, h);
+            if let Some(out) = out.take() {
+                painter.paint(gpu, out, view, w, h);
+            }
         });
+        if let Some(out) = out {
+            painter.defer_deltas(out.textures_delta);
+        }
         painter.clear = false;
     }
 

@@ -85,11 +85,13 @@ pub fn gather(r: &Report) -> Result<(PathBuf, u64), String> {
 fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
     let mut zip = Zip::new(r.now);
     let mut notes = Vec::new();
-    // The sessions: the one named, and the newest others.
+    // The sessions: the one named, and the newest others (skipping symlinks/reparse points).
     let sessions = sessions(&crate::session_rec::dir(), r.session);
     for p in &sessions {
         for f in [p.clone(), p.with_extension("card")] {
-            if let Ok(bytes) = std::fs::read(&f) {
+            if std::fs::symlink_metadata(&f).is_ok_and(|m| !is_link(&m) && m.is_file())
+                && let Ok(bytes) = std::fs::read(&f)
+            {
                 zip.add(&format!("sessions/{}", file_name(&f)), &bytes);
             }
         }
@@ -214,6 +216,7 @@ fn sessions(dir: &Path, current: Option<&Path>) -> Vec<PathBuf> {
             r.flatten()
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|x| x == "inputs"))
+                .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !is_link(&m) && m.is_file()))
                 .filter(|p| Some(p.as_path()) != current)
                 .collect()
         })

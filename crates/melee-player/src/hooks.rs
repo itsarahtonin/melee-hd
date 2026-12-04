@@ -121,10 +121,15 @@ fn centred(p: &PadStatus) -> bool {
 /// The routes' state, per port.
 #[derive(Default)]
 pub struct Hooks {
-    /// Buttons held back until let go.
+    /// Buttons held back until let go (from Z-to-open-settings in `apply`).
     held: [u16; 4],
-    /// The stick reads centred until it comes back.
+    /// Buttons held back from closing the settings panel until let go on fresh reads.
+    close_held: [u16; 4],
+    /// The stick reads centred until it comes back after closing the settings panel.
     stick: [bool; 4],
+    /// Set when `mask_held` already updated `close_held`/`stick` on the fresh read this tick
+    /// (added input delay > 0) so a queued neutral delayed frame cannot prematurely disarm it.
+    close_masked_fresh: bool,
     /// Z held at the last read, as the controller holds it.
     z_before: [bool; 4],
     /// Reads Z has been held in the lists.
@@ -141,11 +146,12 @@ impl Hooks {
 
     /// [`Hooks::apply`] at `place`, with the held route on or off.
     fn apply_at(&mut self, place: Place, holding: bool, mut pads: PadData) -> PadData {
+        let masked_fresh = std::mem::take(&mut self.close_masked_fresh);
         for (i, p) in pads.iter_mut().enumerate() {
             let z = p.button & TRIGGER_Z != 0;
             let pressed = z && !self.z_before[i];
             self.z_before[i] = z;
-            let back = self.held[i] & TRIGGER_Z != 0;
+            let back = (self.held[i] | self.close_held[i]) & TRIGGER_Z != 0;
             if place == Place::Options && pressed {
                 self.held[i] |= TRIGGER_Z;
                 self.ask("Z on the Options list", i);
@@ -156,17 +162,29 @@ impl Hooks {
                     self.ask("Z held in the main menu", i);
                 }
             }
-            if !z || place == Place::Elsewhere || self.held[i] & TRIGGER_Z != 0 {
+            if !z
+                || place == Place::Elsewhere
+                || (self.held[i] | self.close_held[i]) & TRIGGER_Z != 0
+            {
                 self.z_ticks[i] = 0;
             }
             // A button let go is the game's again.
             self.held[i] &= p.button;
             p.button &= !self.held[i];
-            if self.stick[i] {
-                if centred(p) {
+            if !masked_fresh {
+                if p.err != 0 {
+                    self.close_held[i] = 0;
                     self.stick[i] = false;
                 } else {
-                    (p.stick_x, p.stick_y) = (0, 0);
+                    self.close_held[i] &= p.button;
+                    p.button &= !self.close_held[i];
+                    if self.stick[i] {
+                        if centred(p) {
+                            self.stick[i] = false;
+                        } else {
+                            (p.stick_x, p.stick_y) = (0, 0);
+                        }
+                    }
                 }
             }
         }
@@ -186,14 +204,15 @@ impl Hooks {
     /// Masks buttons and stick deflection still held from closing the settings panel on fresh
     /// controller reads *before* they enter an added-input-delay queue.
     pub fn mask_held(&mut self, pads: &mut PadData) {
+        self.close_masked_fresh = true;
         for (i, p) in pads.iter_mut().enumerate() {
             if p.err != 0 {
-                self.held[i] = 0;
+                self.close_held[i] = 0;
                 self.stick[i] = false;
                 continue;
             }
-            self.held[i] &= p.button;
-            p.button &= !self.held[i];
+            self.close_held[i] &= p.button;
+            p.button &= !self.close_held[i];
             if self.stick[i] {
                 if centred(p) {
                     self.stick[i] = false;
@@ -210,7 +229,7 @@ impl Hooks {
         for (i, p) in pads.iter().enumerate() {
             self.z_before[i] = p.button & TRIGGER_Z != 0;
             if drove[i] && p.err == 0 {
-                self.held[i] |= p.button & BUTTONS;
+                self.close_held[i] |= p.button & BUTTONS;
                 self.stick[i] |= !centred(p);
             }
         }
@@ -437,5 +456,39 @@ mod tests {
         let mut fresh = pressing(0, BUTTON_B);
         h.mask_held(&mut fresh);
         assert_eq!(fresh[0].button, BUTTON_B);
+    }
+
+    /// With non-zero input delay, neutral frames queued while Settings was open pass through
+    /// `apply_at` after `mask_held` already saw the fresh post-close read; those delayed frames
+    /// must not disarm `close_held` / `stick` before the player actually releases the controls.
+    #[test]
+    fn delayed_neutral_frame_does_not_disarm_close_mask() {
+        let mut h = Hooks::default();
+        let mut live = pressing(0, BUTTON_B);
+        live[0].stick_x = 90;
+        h.after_panel(&live, [true, false, false, false]);
+
+        // Tick 1: fresh read still holds B and stick right; delayed read handed to game is neutral.
+        let mut live_t1 = live;
+        h.mask_held(&mut live_t1);
+        assert_eq!(live_t1[0].button, 0);
+        assert_eq!(live_t1[0].stick_x, 0);
+        let delayed_neutral = pressing(0, 0);
+        let _ = run(&mut h, Place::Elsewhere, delayed_neutral);
+
+        // Tick 2: player still hasn't released B or stick; mask_held must keep suppressing them!
+        let mut live_t2 = live;
+        h.mask_held(&mut live_t2);
+        assert_eq!(live_t2[0].button, 0);
+        assert_eq!(live_t2[0].stick_x, 0);
+
+        // Tick 3: once the fresh read actually releases B and centers the stick, the next press passes.
+        let mut live_rel = pressing(0, 0);
+        h.mask_held(&mut live_rel);
+        let mut live_fresh = pressing(0, BUTTON_B);
+        live_fresh[0].stick_x = 90;
+        h.mask_held(&mut live_fresh);
+        assert_eq!(live_fresh[0].button, BUTTON_B);
+        assert_eq!(live_fresh[0].stick_x, 90);
     }
 }

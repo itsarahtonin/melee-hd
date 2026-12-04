@@ -186,9 +186,10 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()
                 // Leave guard active so the temp link is removed cleanly on drop.
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                // Filesystems without hard links (e.g. FAT32/exFAT): create_new atomically
-                // prevents overwrites; temp guard cleans up the staged file on return.
+            Err(_) => {
+                // Filesystems or mounts without hard links (e.g. FAT32/exFAT/SMB/FUSE may return
+                // Unsupported, PermissionDenied/EPERM, or OS-specific errors): `create_new`
+                // atomically prevents overwrites; temp guard cleans up the staged file on return.
                 let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
                 if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
                     drop(f);
@@ -196,7 +197,6 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()
                     return Err(err);
                 }
             }
-            Err(e) => return Err(e),
         }
     }
     #[cfg(unix)]

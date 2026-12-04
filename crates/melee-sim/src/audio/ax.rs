@@ -271,7 +271,7 @@ impl Pb {
             0,
             0,
         ]);
-        debug_assert_eq!(out.at, PB_WORDS);
+        assert_eq!(out.at, PB_WORDS);
         out.w
     }
 

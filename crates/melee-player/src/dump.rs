@@ -406,11 +406,15 @@ impl Video {
 impl Drop for Video {
     fn drop(&mut self) {
         if let Video::Ffmpeg { child, input, .. } = self {
-            // Drop stdin first so ffmpeg sees EOF, then poll briefly before killing so a stalled
-            // encoder cannot hang player shutdown indefinitely.
-            drop(input.take());
+            // Close stdin without blocking on a synchronous flush so a stalled encoder cannot hang
+            // before the deadline starts, then give ffmpeg up to 3 s to finalize any trailer before
+            // killing and reaping it.
+            if let Some(bw) = input.take() {
+                let (stdin, _) = bw.into_parts();
+                drop(stdin);
+            }
             if let Some(mut c) = child.take() {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
                 loop {
                     match c.try_wait() {
                         Ok(Some(_)) | Err(_) => return,

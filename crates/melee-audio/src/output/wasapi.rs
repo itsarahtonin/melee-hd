@@ -136,7 +136,9 @@ impl IMMNotificationClient_Impl for Notify_Impl {
 /// Off-render-thread watcher that resolves endpoint notifications / option changes without
 /// blocking the Pro Audio render loop with mutex locks, COM calls, or CPAL device enumeration.
 struct DeviceWatch {
-    active: std::sync::Mutex<Option<(String, bool)>>,
+    /// `(generation, active_endpoint)`: generation bumps on every `set_active` so a stale watcher
+    /// comparison from an earlier stream can never force a spurious reopen of its replacement.
+    active: std::sync::Mutex<(u64, Option<(String, bool)>)>,
     reopen: std::sync::atomic::AtomicBool,
     stop: std::sync::atomic::AtomicBool,
 }
@@ -144,14 +146,16 @@ struct DeviceWatch {
 impl DeviceWatch {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            active: std::sync::Mutex::new(None),
+            active: std::sync::Mutex::new((0, None)),
             reopen: std::sync::atomic::AtomicBool::new(false),
             stop: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     fn set_active(&self, active: Option<(String, bool)>) {
-        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = active;
+        let mut slot = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        slot.0 = slot.0.wrapping_add(1);
+        slot.1 = active;
         self.reopen.store(false, Ordering::Release);
     }
 
@@ -171,7 +175,7 @@ impl DeviceWatch {
                         };
                     while !watch.stop.load(Ordering::Relaxed) && !control.stopping() {
                         if control.recheck.swap(false, Ordering::Acquire) {
-                            let active = watch
+                            let (gen_seen, active) = watch
                                 .active
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -182,8 +186,16 @@ impl DeviceWatch {
                                 if options.exclusive != cur_excl
                                     || wanted_id.as_deref() != Ok(cur_id.as_str())
                                 {
-                                    watch.reopen.store(true, Ordering::Release);
+                                    let slot =
+                                        watch.active.lock().unwrap_or_else(|e| e.into_inner());
+                                    if slot.0 == gen_seen && slot.1.is_some() {
+                                        watch.reopen.store(true, Ordering::Release);
+                                    }
                                 }
+                            } else {
+                                // Stream is currently opening/inactive: keep the recheck pending
+                                // so device/option changes during `Device::open` are never lost.
+                                control.recheck.store(true, Ordering::Release);
                             }
                         }
                         std::thread::sleep(Duration::from_millis(50));
@@ -249,6 +261,9 @@ unsafe fn keep(
                         break;
                     }
                     watch.set_active(Some((d.id.clone(), d.options.exclusive)));
+                    // Force a fresh check once active in case the user changed device/options
+                    // while `Device::open` was in flight.
+                    control.recheck.store(true, Ordering::Release);
                     let started_at = std::time::Instant::now();
                     let play_res = d.play(ring, control, &watch);
                     watch.set_active(None);

@@ -1886,7 +1886,11 @@ impl Session {
             h ^= v;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         };
+        mix(f.entries.len() as u64);
         mix(f.archives.len() as u64);
+        for &(_, id) in &f.archives {
+            mix(id.0 as u64);
+        }
         mix(d.image_reads.len() as u64);
         for &(_, _, entry) in &d.image_reads {
             mix(entry as u64);
@@ -2769,6 +2773,12 @@ impl Session {
     /// game and archives are the match's.
     pub fn in_live_match(&self) -> bool {
         self.aside.is_some()
+    }
+
+    /// Enters this session's `gekko_fp` mode for direct simulation calls outside `boot`/`step_tick`/`render`,
+    /// restoring the caller's prior mode when the guard drops.
+    pub fn fp_guard(&self) -> super::vs_match::FpModeGuard {
+        super::vs_match::FpModeGuard::enter(self.setup.ruleset.fp_mode())
     }
 
     /// Takes a frame's buffers back once the frontend is done with it, so later frames fill

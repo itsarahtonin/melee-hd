@@ -475,12 +475,12 @@ pub struct Match {
 
 /// Temporarily sets the thread-local `gekko_fp` mode for a `Match` or `Session` operation and
 /// restores the caller's prior mode on drop (including across panics).
-pub(crate) struct FpModeGuard {
+pub struct FpModeGuard {
     prev: gekko_fp::FpMode,
 }
 
 impl FpModeGuard {
-    pub(crate) fn enter(mode: gekko_fp::FpMode) -> Self {
+    pub fn enter(mode: gekko_fp::FpMode) -> Self {
         let prev = gekko_fp::fp_mode();
         if prev != mode {
             gekko_fp::set_fp_mode(mode);

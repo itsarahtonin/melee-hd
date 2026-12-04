@@ -327,11 +327,14 @@ pub struct Stats {
 /// Active raised-cosine difference-decay de-click across a rollback seam.
 #[derive(Clone, Copy, Debug)]
 struct RollbackSeam {
-    /// Last stereo sample emitted to the listener before the rollback began.
+    /// Last stereo sample emitted to the listener before the rollback began, and the timeline
+    /// frame count (`mixed_frames`) at which it was emitted.
     from: [i16; 2],
-    /// Last stereo sample computed by the corrected timeline during silent catch-up (`mix_silent`),
-    /// matching the sample index of `from` so an audio-identical rollback detects zero jump.
-    caught_up_last: Option<[i16; 2]>,
+    from_frame: u64,
+    /// Last `(mixed_frames, sample)` computed by the corrected timeline during silent catch-up
+    /// (`mix_silent`), so an audio-identical rollback only skips the de-click when both timeline
+    /// position and sample match `from`.
+    caught_up_last: Option<(u64, [i16; 2])>,
     /// Per-channel step (`from - anchor`), computed lazily on the first emitted sample
     /// after rollback so silent ticks never consume the fade.
     diff: Option<[f32; 2]>,
@@ -380,6 +383,8 @@ pub struct Mixer {
     /// The simulation's `MixLog::pending_list()` after the last mixed frame, captured in clones so
     /// [`Mixer::rollback_restore`] restores exact command-list continuity.
     next_list: Option<List>,
+    /// Number of AX frames mixed along this timeline (cloned and restored with snapshots).
+    mixed_frames: u64,
     /// Last stereo sample emitted to an output buffer (`mix` / `mix_ready`), preserved across
     /// [`Mixer::rollback_restore`] to bridge waveform discontinuities without clicks.
     last_out: [i16; 2],
@@ -406,6 +411,7 @@ impl Clone for Mixer {
             lead: self.lead,
             moved: self.moved,
             next_list: self.next_list,
+            mixed_frames: self.mixed_frames,
             last_out: self.last_out,
             seam: self.seam,
             stats: self.stats.clone(),
@@ -436,6 +442,7 @@ impl Clone for Mixer {
         self.lead = source.lead;
         self.moved = source.moved;
         self.next_list = source.next_list;
+        self.mixed_frames = source.mixed_frames;
         self.last_out = source.last_out;
         self.seam = source.seam;
         self.stats.clone_from(&source.stats);
@@ -470,6 +477,7 @@ impl Mixer {
             lead: 0,
             moved: 0,
             next_list: None,
+            mixed_frames: 0,
             last_out: [0, 0],
             seam: None,
             stats: Stats::default(),
@@ -504,6 +512,7 @@ impl Mixer {
         self.have_prev = false;
         (self.lead, self.moved) = (0, 0);
         self.next_list = None;
+        self.mixed_frames = 0;
         self.last_out = [0, 0];
         self.seam = None;
         let Some(m) = boot else {
@@ -571,9 +580,9 @@ impl Mixer {
     /// aux effects catch up without emitting duplicate sound effects, then call [`Mixer::mix`] on
     /// the present tick `T_now` to emit smoothly bridged audio.
     pub fn rollback_restore(&mut self, kept: &Mixer, audio: &mut Audio) {
-        let from = match self.seam {
-            Some(s) if s.pos == 0 => s.from,
-            _ => self.last_out,
+        let (from, from_frame) = match self.seam {
+            Some(s) if s.pos == 0 => (s.from, s.from_frame),
+            _ => (self.last_out, self.mixed_frames),
         };
         let active = self.have_prev || self.seam.is_some() || from != [0, 0];
         self.restore(kept);
@@ -584,6 +593,7 @@ impl Mixer {
         self.last_out = from;
         self.seam = active.then_some(RollbackSeam {
             from,
+            from_frame,
             caught_up_last: None,
             diff: None,
             pos: 0,
@@ -591,7 +601,7 @@ impl Mixer {
     }
 
     /// Applies any armed rollback de-click seam in place across `slice`. When silent catch-up
-    /// reached the exact sample previously emitted (`from == caught_up_last`), clears the seam
+    /// reached the exact sample previously emitted at the same timeline frame, clears the seam
     /// without altering a single sample.
     fn apply_seam(&mut self, slice: &mut [[i16; 2]]) {
         let Some(mut seam) = self.seam else {
@@ -603,9 +613,9 @@ impl Mixer {
         let diff = match seam.diff {
             Some(d) => d,
             None => {
-                // If silent catch-up landed on the exact sample previously emitted, the rollback
-                // did not change audio at the boundary — leave the resumed waveform untouched.
-                if seam.caught_up_last == Some(seam.from) {
+                // If silent catch-up landed on the exact sample previously emitted at the same
+                // timeline frame, the rollback did not change audio at the boundary — leave untouched.
+                if seam.caught_up_last == Some((seam.from_frame, seam.from)) {
                     self.seam = None;
                     return;
                 }
@@ -728,6 +738,15 @@ impl Mixer {
         );
         self.stats.rollback_frames += n as u64;
         self.next_list = log.pending_list();
+        if n > 0
+            && let Some(seam) = &mut self.seam
+        {
+            let mut last = [0i32; 1];
+            self.mem
+                .samples(OUTPUT + ((FRAME_SAMPLES - 1) * 4) as u32, &mut last);
+            seam.caught_up_last =
+                Some((self.mixed_frames, [last[0] as i16, (last[0] >> 16) as i16]));
+        }
         log.clear();
         audio.mix = Some(log);
         n
@@ -895,6 +914,7 @@ impl Mixer {
         out: Option<&mut Vec<[i16; 2]>>,
     ) {
         self.stats.frames += 1;
+        self.mixed_frames += 1;
         // `__AXDepopVoice`, with the DSP's blocks as the last mix left them.
         if self.have_prev {
             for i in 0..VOICES {
@@ -997,11 +1017,6 @@ impl Mixer {
             self.mem.samples(OUTPUT, &mut s);
             // Each pair is right then left.
             out.extend(s.iter().map(|&p| [p as i16, (p >> 16) as i16]));
-        } else if let Some(seam) = &mut self.seam {
-            let mut last = [0i32; 1];
-            self.mem
-                .samples(OUTPUT + ((FRAME_SAMPLES - 1) * 4) as u32, &mut last);
-            seam.caught_up_last = Some([last[0] as i16, (last[0] >> 16) as i16]);
         }
     }
 
