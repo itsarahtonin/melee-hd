@@ -1085,14 +1085,27 @@ impl Renderer {
             };
             match encode::encode(state, value, &efb) {
                 Some(e) => {
-                    let end = e.address + e.rows.len() as u32 * e.stride;
+                    let row_bytes = e.rows.first().map_or(0, |r| r.len() as u32);
+                    let written = copy::Footprint {
+                        address: e.address,
+                        stride: e.stride,
+                        row_bytes,
+                        rows: e.rows.len() as u32,
+                    };
+                    let (w_start, w_end) = written.span();
+                    let w_contiguous = written.is_contiguous();
                     self.materials
-                        .forget(e.address & PHYS_MASK, end & PHYS_MASK);
+                        .forget(w_start & PHYS_MASK, w_end & PHYS_MASK);
                     let overlaps: Vec<(u32, bool)> = self
                         .gpu_copies
                         .iter()
-                        .filter(|(_, c)| c.footprint.overlaps_range(e.address, end))
-                        .map(|(&a, c)| (a, c.footprint.covered_by_range(e.address, end)))
+                        .filter(|(_, c)| c.footprint.overlaps(&written))
+                        .map(|(&a, c)| {
+                            (
+                                a,
+                                w_contiguous && c.footprint.covered_by_range(w_start, w_end),
+                            )
+                        })
                         .collect();
                     for (addr, covered) in overlaps {
                         if covered {
@@ -1140,7 +1153,7 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         if let Some(slot) = self.render_slot.take() {
-            self.queue.drain();
+            self.queue.drain_no_panic();
             drop(slot);
         }
     }

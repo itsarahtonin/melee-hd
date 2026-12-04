@@ -2043,6 +2043,11 @@ impl App {
                 let before = capture::Regs::of(&gpu.state);
                 let fifo = self.frames.frame_blended(m.game, m.data, draws, None);
                 let images = gpu.run(&self.frames.space, m.data, &fifo, None);
+                if let Some(t) = &self.gpu.timer {
+                    for _ in 0..images.len() {
+                        t.discard_render();
+                    }
+                }
                 let after = capture::Regs::of(&gpu.state);
                 if let Some(tex) = images.last().and_then(|f| f.texture.as_ref())
                     && let Some(dir) = self.capture_next.take()
@@ -2126,7 +2131,7 @@ impl App {
         let frame = images.into_iter().last()?;
         if let Some(t) = &self.gpu.timer {
             for _ in 1..image_count {
-                t.discard_render();
+                t.discard_oldest_render();
             }
         }
         if self.unshown || panel_pauses {
@@ -2160,7 +2165,12 @@ impl App {
         } else {
             None
         };
-        let shown = self.shown.as_mut()?;
+        let Some(shown) = self.shown.as_mut() else {
+            if let Some(t) = &self.gpu.timer {
+                t.discard_render();
+            }
+            return None;
+        };
         // The menus' gate note, an F12 capture's note, or a non-blocking modified-disc boot note.
         let note = (m.refused)
             .filter(|(_, at)| at.elapsed() < gates::NOTE)
@@ -2299,7 +2309,12 @@ impl App {
         {
             self.capture_next = Some(dir.join("after"));
         }
-        let presented = presented?;
+        let Some(presented) = presented else {
+            if let Some(t) = &self.gpu.timer {
+                t.discard_render();
+            }
+            return None;
+        };
         if let Some(p) = &mut self.probe {
             p.presented(presented.presented, presented.number);
         }

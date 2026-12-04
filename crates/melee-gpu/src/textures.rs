@@ -543,16 +543,23 @@ impl Renderer {
     /// which draws sample (`copy::Copied::scaled`), as Dolphin's scaled EFB copies are.
     pub(crate) fn gpu_copy(&mut self, r: &copy::Request) {
         let address = r.footprint.address;
-        // Retire or materialize any other GPU-resident copy whose block rows overlap this copy so
-        // sampling an earlier copy at its base address can never serve stale pre-overwrite pixels.
+        // Retire or materialize any GPU-resident copy whose block rows overlap this copy (including
+        // a larger previous copy at the same base address whose tail won't be overwritten) so
+        // sampling an earlier copy can never serve stale pre-overwrite pixels or lose its tail.
         let (new_start, new_end) = r.footprint.span();
-        let new_packed = r.footprint.is_packed();
+        let new_contiguous = r.footprint.is_contiguous();
         let overlaps: Vec<(u32, bool)> = self
             .gpu_copies
             .iter()
-            .filter(|&(&a, c)| a != address && c.footprint.overlaps(&r.footprint))
+            .filter(|&(&a, c)| {
+                if a == address {
+                    !(new_contiguous && c.footprint.covered_by_range(new_start, new_end))
+                } else {
+                    c.footprint.overlaps(&r.footprint)
+                }
+            })
             .map(|(&a, c)| {
-                let covered = new_packed && c.footprint.covered_by_range(new_start, new_end);
+                let covered = new_contiguous && c.footprint.covered_by_range(new_start, new_end);
                 (a, covered)
             })
             .collect();

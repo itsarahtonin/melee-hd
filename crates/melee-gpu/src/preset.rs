@@ -81,17 +81,50 @@ pub(crate) fn active_loaders() -> usize {
 #[cfg(any(feature = "presets", test))]
 const MAX_INCLUDE_DEPTH: usize = 32;
 
-/// Pre-scans a `.slangp` preset and its referenced `.slang` shaders for cyclic or overly deep
-/// `#include` / `#pragma include_optional` directives so malformed presets return `Err` instead
-/// of overflowing the stack inside `librashader-preprocess`.
+/// Pre-scans a `.slangp` preset (following `#reference` chains) and its referenced `.slang`
+/// shaders for cyclic or overly deep `#include` / `#pragma include_optional` directives so
+/// malformed presets return `Err` instead of overflowing the stack inside `librashader-preprocess`.
 #[cfg(any(feature = "presets", test))]
 pub(crate) fn check_preset_includes(preset_path: &Path) -> Result<(), String> {
+    let mut preset_stack = Vec::new();
+    let mut shader_heights = rustc_hash::FxHashMap::default();
+    scan_preset_file(preset_path, &mut preset_stack, &mut shader_heights)
+}
+
+#[cfg(any(feature = "presets", test))]
+fn scan_preset_file(
+    preset_path: &Path,
+    preset_stack: &mut Vec<PathBuf>,
+    shader_heights: &mut rustc_hash::FxHashMap<PathBuf, usize>,
+) -> Result<(), String> {
+    let key = canonical_or_normalized(preset_path);
+    if preset_stack.contains(&key) {
+        return Err(format!(
+            "cyclic preset reference: {}",
+            preset_path.display()
+        ));
+    }
+    if preset_stack.len() >= MAX_INCLUDE_DEPTH {
+        return Err(format!(
+            "preset reference depth exceeds {MAX_INCLUDE_DEPTH}: {}",
+            preset_path.display()
+        ));
+    }
     let text = std::fs::read_to_string(preset_path)
         .map_err(|e| format!("{}: {e}", preset_path.display()))?;
+    preset_stack.push(key);
     let base_dir = preset_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut visited_ok = rustc_hash::FxHashSet::default();
     for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let trimmed = raw_line.trim_start();
+        if let Some(ref_rest) = trimmed.strip_prefix("#reference") {
+            let target = extract_path_token(ref_rest);
+            if let Some(rel) = target {
+                let ref_path = base_dir.join(rel);
+                scan_preset_file(&ref_path, preset_stack, shader_heights)?;
+            }
+            continue;
+        }
+        let line = trimmed.split('#').next().unwrap_or("").trim();
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
@@ -108,14 +141,27 @@ pub(crate) fn check_preset_includes(preset_path: &Path) -> Result<(), String> {
         }
         let shader_path = base_dir.join(rel);
         let mut stack = Vec::new();
-        scan_shader_includes(&shader_path, &mut stack, &mut visited_ok)?;
+        scan_shader_includes(&shader_path, &mut stack, shader_heights)?;
     }
+    preset_stack.pop();
     Ok(())
 }
 
 #[cfg(any(feature = "presets", test))]
 fn canonical_or_normalized(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(any(feature = "presets", test))]
+fn extract_path_token(rest: &str) -> Option<&str> {
+    let rest = rest.trim_start();
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        after_quote.split('"').next().filter(|s| !s.is_empty())
+    } else if let Some(after_angle) = rest.strip_prefix('<') {
+        after_angle.split('>').next().filter(|s| !s.is_empty())
+    } else {
+        rest.split_whitespace().next().filter(|s| !s.is_empty())
+    }
 }
 
 #[cfg(any(feature = "presets", test))]
@@ -128,22 +174,15 @@ fn extract_include_target(line: &str) -> Option<&str> {
             .strip_prefix("#pragma")
             .and_then(|s| s.trim_start().strip_prefix("include_optional"))?
     };
-    let rest = rest.trim_start();
-    if let Some(after_quote) = rest.strip_prefix('"') {
-        after_quote.split('"').next().filter(|s| !s.is_empty())
-    } else if let Some(after_angle) = rest.strip_prefix('<') {
-        after_angle.split('>').next().filter(|s| !s.is_empty())
-    } else {
-        None
-    }
+    extract_path_token(rest)
 }
 
 #[cfg(any(feature = "presets", test))]
 fn scan_shader_includes(
     path: &Path,
     stack: &mut Vec<PathBuf>,
-    visited_ok: &mut rustc_hash::FxHashSet<PathBuf>,
-) -> Result<(), String> {
+    heights: &mut rustc_hash::FxHashMap<PathBuf, usize>,
+) -> Result<usize, String> {
     let key = canonical_or_normalized(path);
     if stack.contains(&key) {
         return Err(format!("cyclic shader include: {}", path.display()));
@@ -154,25 +193,34 @@ fn scan_shader_includes(
             path.display()
         ));
     }
-    if visited_ok.contains(&key) {
-        return Ok(());
+    if let Some(&subtree_height) = heights.get(&key) {
+        if stack.len() + subtree_height > MAX_INCLUDE_DEPTH {
+            return Err(format!(
+                "shader include depth exceeds {MAX_INCLUDE_DEPTH}: {}",
+                path.display()
+            ));
+        }
+        return Ok(subtree_height);
     }
     let Ok(text) = std::fs::read_to_string(path) else {
         // Missing files are reported by librashader with its own diagnostics (and optional
         // includes may legitimately not exist).
-        return Ok(());
+        return Ok(1);
     };
     stack.push(key.clone());
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut max_child = 0usize;
     for line in text.lines() {
         if let Some(target) = extract_include_target(line) {
             let next = dir.join(target);
-            scan_shader_includes(&next, stack, visited_ok)?;
+            let child_h = scan_shader_includes(&next, stack, heights)?;
+            max_child = max_child.max(child_h);
         }
     }
     stack.pop();
-    visited_ok.insert(key);
-    Ok(())
+    let height = 1 + max_child;
+    heights.insert(key, height);
+    Ok(height)
 }
 
 #[cfg(feature = "presets")]
@@ -252,27 +300,47 @@ mod chain {
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
         }
-        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let options = options::FilterChainOptionsWgpu {
-            force_no_mipmaps: false,
-            enable_cache: false,
-            adapter_info: None,
+        // `wgpu` error scopes are thread-local while `librashader-runtime-wgpu`'s `init_passes`
+        // and texture loader use Rayon's `into_par_iter()`. Running inside a dedicated 1-thread
+        // Rayon pool keeps every GPU resource allocation on the single scoped thread so Validation
+        // and OutOfMemory errors are captured instead of hitting the uncaptured-error handler.
+        static SCOPED_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> =
+            std::sync::OnceLock::new();
+        let pool = SCOPED_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .thread_name(|_| "preset-wgpu".to_owned())
+                .build()
+                .ok()
+        });
+        let run_scoped = || {
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let options = options::FilterChainOptionsWgpu {
+                force_no_mipmaps: false,
+                enable_cache: false,
+                adapter_info: None,
+            };
+            let chain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                FilterChainWgpu::load_from_path(
+                    path,
+                    librashader_presets::ShaderFeatures::NONE,
+                    device,
+                    queue,
+                    Some(&options),
+                )
+                .map_err(|e| message(&e))
+            }));
+            let oom_err = pollster::block_on(oom_scope.pop());
+            let val_err = pollster::block_on(val_scope.pop());
+            (chain, val_err.or(oom_err))
         };
-        let chain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            FilterChainWgpu::load_from_path(
-                path,
-                librashader_presets::ShaderFeatures::NONE,
-                device,
-                queue,
-                Some(&options),
-            )
-            .map_err(|e| message(&e))
-        }));
-        let oom_err = pollster::block_on(oom_scope.pop());
-        let val_err = pollster::block_on(val_scope.pop());
+        let (chain, scope_err) = match pool {
+            Some(p) => p.install(run_scoped),
+            None => run_scoped(),
+        };
         drop(_scope_guard);
-        match (chain, val_err.or(oom_err)) {
+        match (chain, scope_err) {
             (_, Some(e)) => Err(message(&e)),
             (Ok(Ok(chain)), None) => Ok(chain),
             (Ok(Err(e)), None) => Err(e),
@@ -526,6 +594,52 @@ mod tests {
         std::fs::write(&p, "shaders = 1\nshader0 = a.slang\n").unwrap();
         let err = check_preset_includes(&p).expect_err("cyclic include must fail");
         assert!(err.contains("cyclic shader include"), "{err}");
+
+        // Inherited `#reference` preset pointing to a bare-path include cycle must also fail.
+        let bare_a = dir.join("bare_a.slang");
+        let bare_b = dir.join("bare_b.slang");
+        let base_p = dir.join("base.slangp");
+        let child_p = dir.join("child.slangp");
+        std::fs::write(&bare_a, "#include bare_b.slang\n").unwrap();
+        std::fs::write(&bare_b, "#include bare_a.slang\n").unwrap();
+        std::fs::write(&base_p, "shaders = 1\nshader0 = bare_a.slang\n").unwrap();
+        std::fs::write(&child_p, "#reference \"base.slangp\"\n").unwrap();
+        let err = check_preset_includes(&child_p).expect_err("inherited bare cycle must fail");
+        assert!(err.contains("cyclic shader include"), "{err}");
+
+        // Shared subtree first visited at shallow depth must still reject a deeper path > MAX_INCLUDE_DEPTH.
+        // Build a 20-node chain shared_0 -> ... -> shared_19 (height 20), plus a 15-node prefix
+        // deep_0 -> ... -> deep_14 -> shared_0 (total depth 35 > 32).
+        for i in 0..20 {
+            let content = if i + 1 < 20 {
+                format!("#include \"shared_{}.slang\"\n", i + 1)
+            } else {
+                String::from("// leaf\n")
+            };
+            std::fs::write(dir.join(format!("shared_{i}.slang")), content).unwrap();
+        }
+        for i in 0..15 {
+            let next = if i + 1 < 15 {
+                format!("deep_{}.slang", i + 1)
+            } else {
+                "shared_0.slang".to_owned()
+            };
+            std::fs::write(
+                dir.join(format!("deep_{i}.slang")),
+                format!("#include \"{next}\"\n"),
+            )
+            .unwrap();
+        }
+        let shared_p = dir.join("shared_depth.slangp");
+        std::fs::write(
+            &shared_p,
+            "shaders = 2\nshader0 = shared_0.slang\nshader1 = deep_0.slang\n",
+        )
+        .unwrap();
+        let err = check_preset_includes(&shared_p)
+            .expect_err("shared subtree reached past MAX_INCLUDE_DEPTH must fail");
+        assert!(err.contains("exceeds"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

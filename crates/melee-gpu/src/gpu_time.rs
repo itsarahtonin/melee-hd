@@ -387,10 +387,19 @@ impl GpuTimer {
     }
 
     /// Retires the most recently finished unpresented render slot (for example, an unshown
-    /// replay-seek warm-up frame) so it is not paired with a later unrelated present.
+    /// replay-seek warm-up frame or a failed present) so it is not paired with a later present.
     pub fn discard_render(&self) {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ReadyRender::Slot(r)) = inner.ready_render.pop_back() {
+            inner.slots[r].reset();
+        }
+    }
+
+    /// Retires the oldest finished unpresented render slot (for example, earlier images in a
+    /// multi-image tick where only the last image is presented).
+    pub fn discard_oldest_render(&self) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ReadyRender::Slot(r)) = inner.ready_render.pop_front() {
             inner.slots[r].reset();
         }
     }
@@ -794,5 +803,83 @@ mod tests {
             "present must pair with the shown frame (1 scene pass), not the discarded unshown frame (2 scene passes)"
         );
         assert_eq!(frames[0].passes[Stage::Present as usize], 1);
+
+        // Multi-image batch: 2 scene passes queued first (older unshown image), then 1 scene pass
+        // queued second (newest shown image). `discard_oldest_render` must drop the older slot.
+        let mut older = timer.begin_render_slot();
+        let mut enc = device.create_command_encoder(&Default::default());
+        for _ in 0..2 {
+            let p = older.pass(Stage::Scene);
+            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("older unshown"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: writes(&p),
+                ..Default::default()
+            });
+        }
+        queue.submit([enc.finish()]);
+        older.finish();
+
+        let mut newest = timer.begin_render_slot();
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let p = newest.pass(Stage::Scene);
+            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("newest shown"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: writes(&p),
+                ..Default::default()
+            });
+        }
+        queue.submit([enc.finish()]);
+        newest.finish();
+
+        timer.discard_oldest_render();
+
+        let mut present_enc = device.create_command_encoder(&Default::default());
+        {
+            let p = timer.pass(Stage::Present);
+            let _rp = present_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present 2"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: writes(&p),
+                ..Default::default()
+            });
+        }
+        let resolved = timer.end_frame_into(&mut present_enc);
+        queue.submit([present_enc.finish()]);
+        resolved.map();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let frames = timer.collect();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].passes[Stage::Scene as usize],
+            1,
+            "discard_oldest_render must drop the older 2-pass slot and keep the newest 1-pass slot"
+        );
     }
 }

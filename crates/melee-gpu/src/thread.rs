@@ -649,8 +649,33 @@ impl Sink for Threaded {
             if let Some(r) = request
                 && !self.on_cpu.contains_key(&r.footprint.address)
             {
+                let address = r.footprint.address;
+                let (new_start, new_end) = r.footprint.span();
+                let new_contiguous = r.footprint.is_contiguous();
+                let overlaps: Vec<(u32, bool, (u32, u32))> = self
+                    .gpu_copies
+                    .iter()
+                    .filter(|&(&a, c)| {
+                        if a == address {
+                            !(new_contiguous && c.footprint.covered_by_range(new_start, new_end))
+                        } else {
+                            c.footprint.overlaps(&r.footprint)
+                        }
+                    })
+                    .map(|(&a, c)| {
+                        let covered =
+                            new_contiguous && c.footprint.covered_by_range(new_start, new_end);
+                        (a, covered, c.footprint.span())
+                    })
+                    .collect();
+                for (other, covered, span) in overlaps {
+                    self.gpu_copies.remove(&other);
+                    if !covered {
+                        self.on_cpu.insert(other, span);
+                    }
+                }
                 self.gpu_copies.insert(
-                    r.footprint.address,
+                    address,
                     TrackedGpuCopy {
                         copy: self.copies,
                         format: r.format,
@@ -661,8 +686,23 @@ impl Sink for Threaded {
                     },
                 );
             } else {
-                let (start, end) = f.span();
-                self.gpu_copies.retain(|&a, _| !(start..end).contains(&a));
+                let (w_start, w_end) = f.span();
+                let w_contiguous = f.is_contiguous();
+                let overlaps: Vec<(u32, bool, (u32, u32))> = self
+                    .gpu_copies
+                    .iter()
+                    .filter(|(_, c)| c.footprint.overlaps(&f))
+                    .map(|(&a, c)| {
+                        let covered = w_contiguous && c.footprint.covered_by_range(w_start, w_end);
+                        (a, covered, c.footprint.span())
+                    })
+                    .collect();
+                for (other, covered, span) in overlaps {
+                    self.gpu_copies.remove(&other);
+                    if !covered {
+                        self.on_cpu.insert(other, span);
+                    }
+                }
             }
             self.footprints.record(f, self.copies, mem);
         }

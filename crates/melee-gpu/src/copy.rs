@@ -54,6 +54,9 @@ impl Footprint {
 
     /// The memory from its first byte to past its last.
     pub fn span(&self) -> (u32, u32) {
+        if self.rows == 0 || self.row_bytes == 0 {
+            return (self.address, self.address);
+        }
         let end = self.address + self.rows.saturating_sub(1) * self.stride + self.row_bytes;
         (self.address, end)
     }
@@ -63,6 +66,12 @@ impl Footprint {
     /// so sampling reads the interleaved memory layout accurately.
     pub fn is_packed(&self) -> bool {
         self.rows <= 1 || self.stride == self.row_bytes
+    }
+
+    /// Whether the copied block rows leave no unwritten gaps across [`Self::span`] (tightly
+    /// packed or overlapping rows with `stride <= row_bytes`).
+    pub fn is_contiguous(&self) -> bool {
+        self.rows <= 1 || self.stride <= self.row_bytes
     }
 
     /// Whether any block row of this copy overlaps `[start, end)`.

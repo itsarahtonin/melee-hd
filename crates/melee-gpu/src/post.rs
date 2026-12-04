@@ -570,10 +570,11 @@ impl Post {
         self.set_params(queue, 0, span, [x, y], [vw, vh], sharpness);
         let frame_group = self.frame_bind_group(device, frame, 0);
         let pass_time = || timer.and_then(|t| t.pass(Stage::Present));
+        let downscale = span[0] > 1.0 + 1e-4 || span[1] > 1.0 + 1e-4;
         let (pipeline, source) = if filters.sharpening.is_some() {
             let mid = mid_texture(&mut self.mid, device, mid_size);
             let time = pass_time();
-            let pipeline = if filters.supersampling > 1 {
+            let pipeline = if downscale {
                 &self.down_mid
             } else {
                 &self.plain_mid
@@ -588,7 +589,7 @@ impl Post {
             );
             let mid_group = mid.bind_group(device, &self.layout, &self.sampler, &self.params[0], 0);
             (&self.sharpen, mid_group)
-        } else if filters.supersampling > 1 {
+        } else if downscale {
             (&self.down, frame_group)
         } else {
             (&self.plain, frame_group)

@@ -253,6 +253,21 @@ impl Ordered {
             t.report_dead();
         }
     }
+
+    /// Waits until everything sent is submitted without panicking if the worker has already
+    /// stopped or panicked (safe to call from `Drop` during unwinding).
+    pub(crate) fn drain_no_panic(&self) {
+        let Some(t) = &self.thread else {
+            return;
+        };
+        let Some(tx) = t.tx.as_ref() else {
+            return;
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if tx.send(Op::Sync(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -310,5 +325,33 @@ mod tests {
                 data[k * 256]
             );
         }
+    }
+
+    #[test]
+    fn drain_no_panic_survives_disconnected_worker() {
+        let Some((_device, queue)) = crate::testing::device(crate::testing::FeatureSet::Plain)
+        else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        let (_, spare) = std::sync::mpsc::channel();
+        let (_, spare_words) = std::sync::mpsc::channel();
+        let ordered = Ordered {
+            queue,
+            thread: Some(super::Thread {
+                tx: Some(tx),
+                spare,
+                spare_words,
+                thread: std::sync::Mutex::new(None),
+                times: std::sync::Arc::new(std::array::from_fn(|_| {
+                    std::sync::atomic::AtomicU64::new(0)
+                })),
+            }),
+        };
+        // Must not panic (unlike `drain`), so calling from `Renderer::drop` during unwinding
+        // cannot trigger a double-panic abort.
+        ordered.drain_no_panic();
+        drop(ordered);
     }
 }
