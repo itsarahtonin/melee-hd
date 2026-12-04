@@ -121,30 +121,43 @@ impl Game {
             .unwrap_or_else(|| panic!("character kind {ckind} reads past the names' table"))
     }
 
+    /// Like [`Game::name_text`], returning the Shift-JIS bytes in an inline stack buffer without
+    /// allocating a `Vec`.
+    pub fn name_text_inline(&mut self, slot: u8) -> Option<crate::inline_vec::InlineVec<u8, 8>> {
+        let t = self.game_data.name_tag(usize::from(slot));
+        if t.namedata[0] == 0 {
+            return None;
+        }
+        let mut out = crate::inline_vec::InlineVec::empty();
+        for &b in &t.namedata {
+            let b = b as u8;
+            if b == 0 {
+                return Some(out);
+            }
+            out.push(b);
+        }
+        if t.name_end == 0 {
+            return Some(out);
+        }
+        panic!("name tag {slot}'s name runs past its terminator");
+    }
+
     /// Name tag `slot`'s name (`GetNameText`), none for an empty slot (`IsNameValid`: its
     /// first byte the terminator): its Shift-JIS bytes up to the terminator, which the
     /// name's 8 bytes leave to the byte after them.
     #[doc(alias = "GetNameText")]
     #[doc(alias = "IsNameValid")]
     pub fn name_text(&mut self, slot: u8) -> Option<Vec<u8>> {
-        let t = self.game_data.name_tag(usize::from(slot));
-        if t.namedata[0] == 0 {
-            return None;
-        }
-        let mut out: Vec<u8> = t.namedata.iter().map(|&b| b as u8).collect();
-        out.push(t.name_end as u8);
-        let end = out
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or_else(|| panic!("name tag {slot}'s name runs past its terminator"));
-        out.truncate(end);
-        Some(out)
+        self.name_text_inline(slot).map(|b| b.to_vec())
     }
 
     /// Whether every name tag slot has a name, `IsNameListFull` (`GetNumNameList`).
     #[doc(alias = "IsNameListFull")]
     pub fn name_list_full(&mut self) -> bool {
-        (0..120u8).filter(|&i| self.name_text(i).is_some()).count() >= 0x78
+        (0..120u8)
+            .filter(|&i| self.name_text_inline(i).is_some())
+            .count()
+            >= 0x78
     }
 }
 

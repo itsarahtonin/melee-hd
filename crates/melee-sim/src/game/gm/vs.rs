@@ -716,8 +716,8 @@ impl Game {
 
     /// Counts down the platforms' respawn timers, the inline head of `fn_8016CFE0`: the
     /// players whose timers ran out, to respawn in slot order.
-    pub(super) fn respawns_due(&mut self) -> Vec<(i32, i32)> {
-        let mut due = Vec::new();
+    pub(super) fn respawns_due(&mut self) -> crate::inline_vec::InlineVec<(i32, i32), 6> {
+        let mut due = crate::inline_vec::InlineVec::empty();
         for (i, f) in self.vs.state.fighters.iter_mut().enumerate() {
             if f.respawn_timer != 0 {
                 f.respawn_timer -= 1;
@@ -821,7 +821,7 @@ impl Running<'_> {
         }
         let g = &mut *self.game;
         // The loop only counts down; its sounds play in its order.
-        let mut sounds = Vec::new();
+        let mut sounds = crate::inline_vec::InlineVec::<i32, 4>::empty();
         for i in 0..4 {
             let f = &mut g.vs.state.fighters[i];
             if f.entry_timer == 0 {
@@ -845,7 +845,7 @@ impl Running<'_> {
                 sounds.push(0x7C852);
             }
         }
-        for id in sounds {
+        for &id in sounds.iter() {
             self.sfx_play_track(id, 0x7F, 0x40, 0x19);
         }
     }
@@ -1058,7 +1058,7 @@ impl Running<'_> {
             self.vs_end();
             self.game.end_scene();
         }
-        for (slot, sub) in self.game.respawns_due() {
+        for &(slot, sub) in self.game.respawns_due().iter() {
             self.respawn(slot, sub);
         }
         self.spawn_opponents();

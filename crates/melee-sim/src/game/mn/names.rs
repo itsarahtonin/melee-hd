@@ -231,12 +231,25 @@ fn set_name_byte(d: &mut NameTagData, k: usize, v: u8) {
     }
 }
 
+/// A name tag's name, to its terminator, decoded into a fixed-size stack buffer (at most 12 bytes
+/// before `name_byte` panics).
+fn name_of_buf(d: &NameTagData) -> ([u8; 12], usize) {
+    let mut buf = [0u8; 12];
+    let mut len = 0usize;
+    loop {
+        let c = name_byte(d, len);
+        if c == 0 {
+            return (buf, len);
+        }
+        buf[len] = c;
+        len += 1;
+    }
+}
+
 /// A name tag's name, to its terminator.
 fn name_of(d: &NameTagData) -> Vec<u8> {
-    (0..)
-        .map(|k| name_byte(d, k))
-        .take_while(|&c| c != 0)
-        .collect()
+    let (buf, len) = name_of_buf(d);
+    buf[..len].to_vec()
 }
 
 /// A full-width space or more to a string's end (`checkStringRest`).
@@ -417,14 +430,24 @@ impl Running<'_> {
             }
             return;
         }
+        let mut valid = [false; SLOTS];
+        let mut decoded = [([0u8; 12], 0usize); SLOTS];
+        for slot in 0..SLOTS {
+            let v = self.name_valid(slot as u8);
+            valid[slot] = v;
+            if v {
+                decoded[slot] = name_of_buf(self.name_tag(slot as u8));
+            }
+        }
         for i in 0..SLOTS {
             for j in i + 1..SLOTS {
                 let o = self.names().display_order;
-                let (a, b) = (o[i], o[j]);
-                let (va, vb) = (self.name_valid(a), self.name_valid(b));
-                let result = match (va, vb) {
+                let (a, b) = (usize::from(o[i]), usize::from(o[j]));
+                let result = match (valid[a], valid[b]) {
                     (true, true) => {
-                        compare_names(&name_of(self.name_tag(a)), &name_of(self.name_tag(b)))
+                        let (ba, la) = &decoded[a];
+                        let (bb, lb) = &decoded[b];
+                        compare_names(&ba[..*la], &bb[..*lb])
                     }
                     (false, false) => 0,
                     (false, true) => 1,

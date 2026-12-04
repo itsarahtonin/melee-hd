@@ -330,7 +330,7 @@ impl Running<'_> {
             self.vs_end();
             self.game.end_scene();
         }
-        for (slot, sub) in self.game.respawns_due() {
+        for &(slot, sub) in self.game.respawns_due().iter() {
             self.respawn(slot, sub);
         }
         self.game.vs_tick_platforms();

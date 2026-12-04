@@ -503,10 +503,14 @@ impl Drop for EntrySoundsOff {
 /// Runs `f` as the VS scene's entry (`gm::vs`'s `vs_on_enter`): the sounds it starts are the
 /// entry's ([`EntrySounds`]).
 pub fn in_entry<R>(f: impl FnOnce() -> R) -> R {
-    let was = IN_ENTRY.replace(true);
-    let r = f();
-    IN_ENTRY.set(was);
-    r
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_ENTRY.set(self.0);
+        }
+    }
+    let _restore = Restore(IN_ENTRY.replace(true));
+    f()
 }
 
 /// Runs `f`, the console's scene change into the VS scene ([`Running::next_scene`] on a copy
@@ -1445,5 +1449,18 @@ mod tests {
         let missing = std::panic::catch_unwind(|| with_entry_sounds(kept.clone(), || {}));
         assert!(missing.is_err(), "a sound the match's entry didn't start");
         assert_eq!(entry_sound_handle(7), None, "off after a stop");
+        // An unwind directly out of `in_entry` outside the recording wrappers must restore
+        // `IN_ENTRY` to false so subsequent `record_entry_sounds` calls don't capture outside sounds.
+        let unwound = std::panic::catch_unwind(|| {
+            in_entry(|| {
+                panic!("simulated stop during VS entry");
+            })
+        });
+        assert!(unwound.is_err());
+        let ((), leaked) = record_entry_sounds(|| entry(&[(99, 0x201)]));
+        assert!(
+            leaked.is_empty(),
+            "IN_ENTRY must be restored after unwind from in_entry"
+        );
     }
 }

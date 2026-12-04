@@ -406,6 +406,7 @@ pub fn retail_kinds(start: &StartMeleeData) -> Result<(), CodeError> {
         let kind = p.ckind.raw() as u8;
         if kind > CharacterKind::NONE
             || (kind == CharacterKind::NONE && p.slot_type != PlayerKind::None)
+            || (slot >= 4 && p.slot_type != PlayerKind::None)
         {
             return Err(CodeError::ModdedCharacter {
                 slot: slot as u8,
@@ -1951,6 +1952,14 @@ mod tests {
         assert_eq!(
             with(ckind(0), CharacterKind::NONE),
             Some(CodeError::ModdedCharacter { slot: 0, kind: 33 })
+        );
+        // Active slots 5 and 6 (indices 4..6) exceed Slippi's 4-port frame data and must be refused.
+        let mut extra_port = retail.clone();
+        extra_port.info[ckind(4)] = 2; // Fox
+        extra_port.info[ckind(4) + 1] = 0; // Human
+        assert_eq!(
+            Settings::from_replay(&extra_port).err(),
+            Some(CodeError::ModdedCharacter { slot: 4, kind: 2 })
         );
         // The last retail character, Sandbag.
         assert_eq!(with(ckind(0), 32), None);

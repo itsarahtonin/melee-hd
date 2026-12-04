@@ -76,22 +76,28 @@ impl CodeListHeap {
     /// replace 4 bytes, an `06` its length.
     pub fn of(codes: &[u8]) -> CodeListHeap {
         let word = |at: usize| u32::from_be_bytes(codes[at..at + 4].try_into().unwrap());
-        let (mut at, mut backup) = (0, 4u32);
+        let (mut at, mut backup) = (0usize, 4u32);
         while at + 8 <= codes.len() {
             let (w0, w1) = (word(at), word(at + 4));
-            let (len, replaced) = match (w0 >> 24) & 0xFE {
-                0xC0 => (8 + w1 * 8, 0),
-                0xC2 => (8 + w1 * 8, 4),
+            let (len, replaced): (u64, u32) = match (w0 >> 24) & 0xFE {
+                0xC0 => (8 + u64::from(w1) * 8, 0),
+                0xC2 => (8 + u64::from(w1) * 8, 4),
                 0x04 => (8, 4),
-                0x06 => (8 + (w1.wrapping_add(7) & !7), w1),
+                0x06 => (8 + ((u64::from(w1) + 7) & !7), w1),
                 0x08 => (16, 0),
                 _ if w0.rotate_left(4) & 0x0FFF_FFFF == 0xF && w1 == 0 => break,
                 _ => (8, 0),
             };
             if replaced != 0 {
-                backup += 8 + replaced;
+                backup = backup.saturating_add(8u32.saturating_add(replaced));
             }
-            at += len as usize;
+            let Ok(step) = usize::try_from(len) else {
+                break;
+            };
+            let Some(next) = at.checked_add(step) else {
+                break;
+            };
+            at = next;
         }
         CodeListHeap {
             list: codes.len() as u32,
@@ -758,5 +764,25 @@ impl Running<'_> {
         audio.lb_start_bank_loads(data);
         self.lb_audio_call(1);
         self.game.audio.lb_resume_channels();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_list_heap_handles_overflowing_line_counts_without_hanging() {
+        // C2 with w1 = 0x1FFF_FFFF previously wrapped `8 + w1 * 8` to 0 in u32 and looped forever.
+        let c2_wrap = [0xC2, 0x1C, 0x15, 0x4C, 0x1F, 0xFF, 0xFF, 0xFF];
+        let heap = CodeListHeap::of(&c2_wrap);
+        assert_eq!(heap.list, 8);
+        assert_eq!(heap.backup, 4 + 8 + 4);
+
+        // 06 with w1 = 0xFFFF_FFF8 previously wrapped `8 + ((w1 + 7) & !7)` to 0 in u32.
+        let write_wrap = [0x06, 0x1C, 0x15, 0x4C, 0xFF, 0xFF, 0xFF, 0xF8];
+        let heap = CodeListHeap::of(&write_wrap);
+        assert_eq!(heap.list, 8);
+        assert_eq!(heap.backup, u32::MAX);
     }
 }

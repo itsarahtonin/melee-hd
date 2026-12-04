@@ -772,7 +772,7 @@ impl Running<'_> {
                     .sis
                     .replace_string(self.data, tag.name_list, j + 2, None);
             } else {
-                let name = self.game.name_text(row as u8);
+                let name = self.game.name_text_inline(row as u8);
                 self.game
                     .sis
                     .replace_string(self.data, tag.name_list, j + 2, name.as_deref());
