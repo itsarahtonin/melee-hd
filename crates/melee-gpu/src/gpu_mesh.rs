@@ -397,10 +397,17 @@ fn ensure(
     if slot.as_ref().is_some_and(|b| b.size() >= size) {
         return false;
     }
+    let max_binding = device.limits().max_storage_buffer_binding_size;
+    let rounded = size.next_power_of_two();
+    let alloc = if size <= max_binding && rounded > max_binding {
+        max_binding
+    } else {
+        rounded
+    };
     let made = std::time::Instant::now();
     *slot = Some(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: size.next_power_of_two(),
+        size: alloc,
         usage,
         mapped_at_creation: false,
     }));

@@ -59,8 +59,18 @@ pub(crate) fn copy(state: &State, value: u32, efb: &[u8], rect: [u32; 4]) -> Fra
         let _ = format;
         [u32::from(p[0]), u32::from(p[1]), u32::from(p[2])]
     };
-    let width = right - left;
-    let height = bottom - top;
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    let y_scale = y_scale_of(state.bp[0x4E], value);
+    let out_height = ((height as f32) * y_scale) as u32;
+    if width == 0 || height == 0 || out_height == 0 {
+        return Frame {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+            texture: None,
+        };
+    }
     // A row of YUYV pairs (Y, U or V) per pixel, from the EFB's rows about it.
     let encode = |y: u32, out: &mut [(u8, u8)], scanline: &mut [Yuv]| {
         let y_prev = (y as i32 - 1).max(if clamp_top { top as i32 } else { 0 }) as u32;
@@ -81,7 +91,7 @@ pub(crate) fn copy(state: &State, value: u32, efb: &[u8], rect: [u32; 4]) -> Fra
             scanline[i + 1] = to_yuv(rgb[0], rgb[1], rgb[2]);
         }
         scanline[0] = scanline[1];
-        scanline[(right + 1) as usize] = scanline[right as usize];
+        scanline[width as usize + 1] = scanline[width as usize];
         let mut i = 1usize;
         let mut x = 0usize;
         while x + 1 < width as usize + 1 && i + 1 < scanline.len() {
@@ -106,12 +116,6 @@ pub(crate) fn copy(state: &State, value: u32, efb: &[u8], rect: [u32; 4]) -> Fra
             || vec![Yuv::default(); (EFB_WIDTH + 2) as usize],
             |scanline, (r, out)| encode(top + r as u32, out, scanline),
         );
-    let y_scale = if bits(value, 10, 1) != 0 {
-        256.0 / bits(state.bp[0x4E], 0, 9) as f32
-    } else {
-        bits(state.bp[0x4E], 0, 9) as f32 / 256.0
-    };
-    let out_height = ((height as f32) * y_scale) as u32;
     // Back to RGB as the video interface shows it.
     let decode = |oy: u32, out: &mut [u8]| {
         let sy = ((oy as f32 / y_scale) as u32).min(height - 1);
@@ -150,6 +154,20 @@ pub(crate) fn copy(state: &State, value: u32, efb: &[u8], rect: [u32; 4]) -> Fra
         height: out_height,
         rgba,
         texture: None,
+    }
+}
+
+/// Decodes GX's Y-scale register (`BP 0x4E`, 9 bits): a zero register is treated as 1.0 (256)
+/// so an uninitialized or malformed FIFO cannot divide by zero into `u32::MAX` output rows.
+fn y_scale_of(bp4e: u32, value: u32) -> f32 {
+    let raw = match bits(bp4e, 0, 9) {
+        0 => 256,
+        n => n,
+    };
+    if bits(value, 10, 1) != 0 {
+        256.0 / raw as f32
+    } else {
+        raw as f32 / 256.0
     }
 }
 
@@ -489,7 +507,8 @@ impl GpuXfb {
         let x = |v: u32| (u64::from(v) * u64::from(efb_width) / u64::from(crate::EFB_WIDTH)) as u32;
         let [left, right] = [x(rect[0]), x(rect[2])];
         let [top, bottom] = [rect[1] * scale, rect[3] * scale];
-        let (width, height) = (right - left, bottom - top);
+        let width = right.saturating_sub(left).max(1);
+        let height = bottom.saturating_sub(top).max(1);
         let gamma = [1.0f32, 1.7, 2.2, 1.0][bits(value, 7, 2) as usize];
         let (lo, hi) = (state.bp[0x53], state.bp[0x54]);
         let w = [
@@ -506,7 +525,8 @@ impl GpuXfb {
             bottom
         } else {
             crate::EFB_HEIGHT * scale
-        } - 1;
+        }
+        .saturating_sub(1);
         let encode_key = EncodeKey {
             left,
             top,
@@ -541,12 +561,9 @@ impl GpuXfb {
             );
             self.decode_width = Some(width);
         }
-        let y_scale = if bits(value, 10, 1) != 0 {
-            256.0 / bits(state.bp[0x4E], 0, 9) as f32
-        } else {
-            bits(state.bp[0x4E], 0, 9) as f32 / 256.0
-        };
-        let out_height = ((height as f32) * y_scale) as u32;
+        let y_scale = y_scale_of(state.bp[0x4E], value);
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let out_height = (((height as f32) * y_scale) as u32).clamp(1, max_dim);
         let rows_key = (height, out_height, y_scale.to_bits());
         if self.rows_key != Some(rows_key) {
             let rows: Vec<u32> = (0..out_height)
@@ -860,5 +877,42 @@ mod tests {
             &yuyv_tex_1,
             "size change must recreate yuyv"
         );
+
+        // Odd-width crop with nonzero left must agree between CPU and GPU at the right edge.
+        let rect_odd = [9, 4, 72, 52]; // 63x48
+        let (to, wo, ho) = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s1,
+            v1,
+            rect_odd,
+            (1, ew),
+            [None, None],
+        );
+        assert_eq!((wo, ho), (63, 48));
+        let po = r.read_texture(&to, wo, ho);
+        let cpuo = copy(&s1, v1, &efb, rect_odd);
+        assert_eq!(po, cpuo.rgba, "odd-width nonzero-left crop must match CPU");
+
+        // Zero Y-scale register with invert bit set must not divide by zero or explode out_height.
+        let s_zero = make_state(0);
+        let v_inv = copy_val(0, true);
+        let (tz, wz, hz) = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s_zero,
+            v_inv,
+            rect1,
+            (1, ew),
+            [None, None],
+        );
+        assert_eq!((wz, hz), (64, 48));
+        let pz = r.read_texture(&tz, wz, hz);
+        let cpuz = copy(&s_zero, v_inv, &efb, rect1);
+        assert_eq!(pz, cpuz.rgba, "zero Y-scale register must default to 1.0");
+
+        // Empty rectangle on CPU returns an empty frame without underflow or panic.
+        let empty = copy(&s1, v1, &efb, [10, 10, 10, 20]);
+        assert_eq!((empty.width, empty.height, empty.rgba.len()), (0, 0, 0));
     }
 }

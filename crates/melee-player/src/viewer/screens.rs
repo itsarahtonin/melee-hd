@@ -133,18 +133,24 @@ impl Screens {
     }
 
     /// Whether the straight run still holds screen `x`'s copy as tick `a` draws: copied before,
-    /// and copied or sampled (shown in a frame drawn) within [`melee_gpu::COPY_KEPT_FOR`] frames.
+    /// with no gap longer than [`melee_gpu::COPY_KEPT_FOR`] drawn frames between consecutive
+    /// copies/showings from that copy through tick `a`.
     fn alive(&self, x: u8, a: u64) -> bool {
-        let mut frames = 0;
+        let mut frames = u64::from(self.at(a) & DREW != 0);
         for t in (1..a).rev() {
+            if frames > melee_gpu::COPY_KEPT_FOR {
+                return false;
+            }
             let b = self.at(t);
-            if b & (1 << x) != 0 || (b & DREW != 0 && b >> SHOWN_SHIFT & 3 == x + 1) {
-                // Frames from that one's to tick a's.
-                return frames + u64::from(self.at(a) & DREW != 0) <= melee_gpu::COPY_KEPT_FOR
-                    && self.last_copy(x, t + 1).is_some();
+            if b & (1 << x) != 0 {
+                return true;
             }
             if b & DREW != 0 {
-                frames += 1;
+                if b >> SHOWN_SHIFT & 3 == x + 1 {
+                    frames = 1;
+                } else {
+                    frames += 1;
+                }
             }
         }
         false
@@ -313,5 +319,20 @@ mod tests {
         assert_eq!(s.plan(250), vec![(236, 250)]);
         // Its run starting 11 frames back: from its start, with nothing before (never copied).
         assert_eq!(s.plan(110), vec![(100, 110)]);
+    }
+
+    #[test]
+    fn evicted_copy_is_not_resurrected_by_later_showing() {
+        // Screen 1 is copied at tick 10, then untouched for COPY_KEPT_FOR + 10 drawn frames so it
+        // is evicted, then shown again at tick 150. At tick 155 it must still be reported dead.
+        let mut t = vec![b(1, Some(0)); 200];
+        t[9] = b(0b011, Some(1));
+        t[149] = b(1, Some(1));
+        let s = screens(&t);
+        assert_eq!(
+            s.dead(155) & 0b010,
+            0b010,
+            "showing an evicted screen must not resurrect it"
+        );
     }
 }

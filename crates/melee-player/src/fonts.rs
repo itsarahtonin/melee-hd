@@ -136,8 +136,11 @@ fn fontconfig_list(text: &str) -> Vec<(PathBuf, u32)> {
         .filter_map(|l| {
             let (file, index) = l.split_once('\t')?;
             let lower = file.to_ascii_lowercase();
+            // Fontconfig encodes variable-font named instances in the upper 16 bits of `%{index}`;
+            // mask to the 16-bit TTC face index so egui / ab_glyph never gets an out-of-range face.
+            let face_index = index.trim().parse::<u32>().unwrap_or(0) & 0xFFFF;
             (lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf"))
-                .then(|| (PathBuf::from(file), index.trim().parse().unwrap_or(0)))
+                .then(|| (PathBuf::from(file), face_index))
         })
         .collect();
     // Sans fonts first: the panel's own font is a sans.
@@ -179,7 +182,9 @@ fn font(s: Script) -> Option<&'static Font> {
             let mut tried = s.candidates();
             let try_read = |list: &[(PathBuf, u32)]| -> Option<Font> {
                 for (path, index) in list {
-                    if let Some(bytes) = read_font_cached(path) {
+                    if let Some(bytes) = read_font_cached(path)
+                        && Vertical::of(bytes, *index).is_some()
+                    {
                         eprintln!(
                             "fonts: {} from {} ({} MB) in {:.0} ms",
                             s.name(),
@@ -331,18 +336,31 @@ impl Vertical {
         let u16_at = |at: usize| Some(u16::from_be_bytes(file.get(at..at + 2)?.try_into().ok()?));
         let u32_at = |at: usize| Some(u32::from_be_bytes(file.get(at..at + 4)?.try_into().ok()?));
         let face = if file.get(..4) == Some(b"ttcf") {
-            u32_at(12 + 4 * index as usize)? as usize
+            let count = u32_at(8)?;
+            if index >= count {
+                return None;
+            }
+            let off = 12usize.checked_add(4usize.checked_mul(index as usize)?)?;
+            u32_at(off)? as usize
         } else {
+            if index != 0 {
+                return None;
+            }
             0
         };
         let table = |tag: &[u8; 4]| {
-            (0..usize::from(u16_at(face + 4)?))
-                .map(|i| face + 12 + 16 * i)
-                .find(|&at| file.get(at..at + 4) == Some(tag))
-                .and_then(|at| u32_at(at + 8))
+            (0..usize::from(u16_at(face.checked_add(4)?)?))
+                .map(|i| face.checked_add(12)?.checked_add(16 * i))
+                .find(|at| at.is_some_and(|at| file.get(at..at + 4) == Some(tag)))
+                .flatten()
+                .and_then(|at| u32_at(at.checked_add(8)?))
                 .map(|o| o as usize)
         };
-        let em = f32::from(u16_at(table(b"head")? + 18)?);
+        let em_raw = u16_at(table(b"head")?.checked_add(18)?)?;
+        if em_raw == 0 {
+            return None;
+        }
+        let em = f32::from(em_raw);
         let i16_at = |at: usize| Some(f32::from(u16_at(at)? as i16) / em);
         if let Some(os2) = table(b"OS/2")
             && u16_at(os2 + 62)? & 0x80 != 0
@@ -409,7 +427,7 @@ mod tests {
     /// formats and broken lines dropped.
     #[test]
     fn fontconfig_lists_files_and_faces() {
-        let list = "/a/NotoSerifCJK-Regular.ttc\t2\n/b/NotoSansCJK-Regular.ttc\t1\n/c/font.pcf.gz\t0\nnonsense\n/d/x.otf\t\n";
+        let list = "/a/NotoSerifCJK-Regular.ttc\t2\n/b/NotoSansCJK-Regular.ttc\t65537\n/c/font.pcf.gz\t0\nnonsense\n/d/x.otf\t\n";
         assert_eq!(
             fontconfig_list(list),
             [
@@ -417,6 +435,13 @@ mod tests {
                 (PathBuf::from("/a/NotoSerifCJK-Regular.ttc"), 2),
                 (PathBuf::from("/d/x.otf"), 0),
             ]
+        );
+        let defs = egui::FontDefinitions::default();
+        let ubuntu = &defs.font_data["Ubuntu-Light"];
+        assert_eq!(
+            Vertical::of(&ubuntu.font, 1),
+            None,
+            "nonzero face index must be rejected for non-collection fonts"
         );
     }
 

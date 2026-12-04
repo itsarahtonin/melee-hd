@@ -64,10 +64,15 @@ fn restored(path: &Path) -> Option<PathBuf> {
     restored_in(&crate::pipelines::dir()?, path)
 }
 
-/// [`restored`] with the cache folder `cache`.
+/// [`restored`] with the cache folder `cache`: verifies that the cached RVZ actually opens as a
+/// disc so a corrupt/truncated cached file cannot permanently block NKit recovery.
 fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     let header = Header::of(path).ok().flatten()?;
-    Some(rvz_in(cache, header.crc32)).filter(|p| p.is_file())
+    let rvz = rvz_in(cache, header.crc32);
+    if !rvz.is_file() {
+        return None;
+    }
+    melee_data::disc::Disc::open(&rvz).ok().map(|_| rvz)
 }
 
 /// The file to open as the disc at `path`: the RVZ an NKit image was restored to, else `path`.
@@ -202,7 +207,11 @@ mod tests {
             restored_in(&cache, &other),
         );
         let rvz = cache.join("discs").join("GALE01-2-0123ABCD.rvz");
+        // A broken/empty cached file must not suppress NKit recovery.
         std::fs::write(&rvz, b"").unwrap();
+        assert_eq!(restored_in(&cache, &nkit), None);
+        // Once a readable Melee NTSC 1.02 image is present at the cache path, it is reused.
+        std::fs::copy(&plain, &rvz).unwrap();
         let then = (
             restored_in(&cache, &nkit),
             restored_in(&cache, &plain),

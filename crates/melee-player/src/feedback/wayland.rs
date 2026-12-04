@@ -54,10 +54,8 @@ struct State {
     clock: Option<u32>,
     /// The frames shown since the last poll.
     shown: Vec<Displayed>,
-    /// The latest refresh a frame was shown at (with the vsync flag), and the output's
-    /// refresh period.
-    refreshed: Option<Instant>,
-    period: Option<Duration>,
+    /// The latest refresh phase and output period from the same valid vsync event.
+    grid: Option<Grid>,
 }
 
 impl Presentation {
@@ -115,9 +113,9 @@ impl Presentation {
 
     /// The output's refreshes, from the latest frame shown at one.
     pub fn grid(&self) -> Option<Grid> {
-        let (phase, period) = (self.state.refreshed?, self.state.period?);
-        (Instant::now().saturating_duration_since(phase) < Duration::from_secs(1))
-            .then_some(Grid { phase, period })
+        let grid = self.state.grid?;
+        (Instant::now().saturating_duration_since(grid.phase) < Duration::from_secs(1))
+            .then_some(grid)
     }
 }
 
@@ -209,11 +207,13 @@ impl Dispatch<WpPresentationFeedback, u64> for State {
         let vsync = flags
             .into_result()
             .is_ok_and(|f| f.contains(wp_presentation_feedback::Kind::Vsync));
-        if refresh > 0 {
-            state.period = Some(Duration::from_nanos(u64::from(refresh)));
-        }
-        if vsync {
-            state.refreshed = Some(at);
+        if refresh == 0 {
+            state.grid = None;
+        } else if vsync {
+            state.grid = Some(Grid {
+                phase: at,
+                period: Duration::from_nanos(u64::from(refresh)),
+            });
         }
         state.shown.push(Displayed {
             number: *n,

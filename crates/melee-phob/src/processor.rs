@@ -205,12 +205,23 @@ impl Processor {
         let (cal, p) = self.cal_and_params();
         let Some(cal) = cal else { return };
         if let Some(done) = cal.advance(point, &s, p) {
-            match stick {
-                WhichStick::A => self.profile.a = Some(done),
-                WhichStick::C => self.profile.c = Some(done),
-            }
+            let fit_ok = !p.fit_coeffs_x.iter().all(|&v| v == 0.0)
+                && !p.fit_coeffs_y.iter().all(|&v| v == 0.0);
             self.cal = None;
-            self.revision += 1;
+            if fit_ok {
+                match stick {
+                    WhichStick::A => self.profile.a = Some(done),
+                    WhichStick::C => self.profile.c = Some(done),
+                }
+                self.revision += 1;
+            } else {
+                // Reject a singular/failed fit instead of saving a calibration with a dead axis;
+                // restore the previous calibration parameters (or raw passthrough if none).
+                match stick {
+                    WhichStick::A => self.a = params(&self.profile.a),
+                    WhichStick::C => self.c = params(&self.profile.c),
+                }
+            }
         }
     }
 

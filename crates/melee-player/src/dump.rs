@@ -203,13 +203,28 @@ impl Wav {
     }
 
     pub fn write(&mut self, samples: &[[i16; 2]]) -> std::io::Result<()> {
+        let n = u32::try_from(samples.len().saturating_mul(4)).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the audio dump passed WAV's 4 GB limit",
+            )
+        })?;
+        let next = self
+            .bytes
+            .checked_add(n)
+            .filter(|&b| b <= u32::MAX - 36)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "the audio dump passed WAV's 4 GB limit",
+                )
+            })?;
         for s in samples {
             self.file.write_all(&s[0].to_le_bytes())?;
             self.file.write_all(&s[1].to_le_bytes())?;
         }
-        let n = (samples.len() * 4) as u32;
-        self.bytes += n;
-        self.since += n;
+        self.bytes = next;
+        self.since = self.since.saturating_add(n);
         if self.since >= WAV_RESIZE {
             self.since = 0;
             self.resize()?;
@@ -304,11 +319,17 @@ impl Video {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        let spawned = Command::new("ffmpeg")
-            .args(ffmpeg_args(config, size, path))
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(ffmpeg_args(config, size, path))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn();
+            .stdout(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let spawned = cmd.spawn();
         match spawned {
             Ok(mut child) => {
                 let input = child.stdin.take().map(BufWriter::new);
@@ -385,8 +406,19 @@ impl Video {
 impl Drop for Video {
     fn drop(&mut self) {
         if let Video::Ffmpeg { child, input, .. } = self {
+            // Drop stdin first so ffmpeg sees EOF, then poll briefly before killing so a stalled
+            // encoder cannot hang player shutdown indefinitely.
             drop(input.take());
             if let Some(mut c) = child.take() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                loop {
+                    match c.try_wait() {
+                        Ok(Some(_)) | Err(_) => return,
+                        Ok(None) if std::time::Instant::now() >= deadline => break,
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    }
+                }
+                let _ = c.kill();
                 let _ = c.wait();
             }
         }
@@ -420,8 +452,16 @@ const HEADER_LEN: u64 = 0x1EC;
 
 impl Avi {
     pub fn create(path: &Path, (width, height): (u32, u32)) -> std::io::Result<Avi> {
-        let stride = (width * 3).next_multiple_of(4);
-        let frame = stride * height;
+        let stride = width
+            .checked_mul(3)
+            .and_then(|w| w.checked_next_multiple_of(4))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too wide")
+            })?;
+        let frame = stride.checked_mul(height).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large")
+        })?;
+        let max_bytes_per_sec = u64::from(frame).saturating_mul(60).min(u64::from(u32::MAX)) as u32;
         let mut h = Vec::with_capacity(HEADER_LEN as usize);
         let u32s = |h: &mut Vec<u8>, v: &[u32]| {
             for x in v {
@@ -436,7 +476,7 @@ impl Avi {
             &[
                 56,
                 (1_000_000u64 * u64::from(FPS.1) / u64::from(FPS.0)) as u32,
-                frame * 60,
+                max_bytes_per_sec,
                 0,
                 0x10, // AVIF_TRUSTCKTYPE
                 0,

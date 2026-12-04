@@ -925,6 +925,9 @@ pub(crate) struct Specializer {
     uber_order: Vec<PipelineKey>,
     /// How many of `uber` aren't made yet.
     uber_pending: usize,
+    /// Set if any background shader job panicked so `pipeline::ready` re-verifies every draw
+    /// instead of trusting `uber_pending == 0`.
+    had_failures: bool,
     workers: Option<Workers>,
     modules: Modules,
     /// Pipelines other renderers on the device made, and this one's for them.
@@ -1079,6 +1082,7 @@ impl Specializer {
             uber: FxHashMap::default(),
             uber_order: Vec::new(),
             uber_pending: 0,
+            had_failures: false,
             workers: None,
             modules: Arc::default(),
             shared: None,
@@ -1176,6 +1180,7 @@ impl Specializer {
     /// Clears a pending pipeline entry whose background compilation panicked so `finish` and
     /// `make_now` cannot deadlock waiting for a completion that will never arrive.
     fn note_failed(&mut self, key: PipelineKey, id: u32) {
+        self.had_failures = true;
         if id == UBER {
             if self.uber.get(&key).is_some_and(|u| u.pipeline.is_none()) {
                 self.uber.remove(&key);
@@ -1402,6 +1407,11 @@ impl Specializer {
     /// Whether any uber pipeline asked for isn't made yet.
     pub(crate) fn uber_pending(&self) -> bool {
         self.uber_pending > 0
+    }
+
+    /// Whether any background shader job failed since this specializer started.
+    pub(crate) fn had_failures(&self) -> bool {
+        self.had_failures
     }
 
     /// Every uber pipeline asked for, made or not, in the order first asked for.

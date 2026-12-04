@@ -433,10 +433,15 @@ fn lowest_priority() {
     }
 }
 
-/// A rewind's states: after `from` ticks and every [`REWIND_EVERY`] after, up to where the
-/// rewind started.
+/// Maximum snapshots kept in a single rewind span so long replays with wide keyframe gaps cannot
+/// allocate hundreds of megabytes of `Run` clones on the window thread.
+const MAX_REWIND_STATES: usize = 32;
+
+/// A rewind's states: after `from` ticks and every `step` ticks after, up to where the rewind
+/// started.
 struct Rewind {
     from: u64,
+    step: u64,
     states: Vec<Run>,
 }
 
@@ -904,30 +909,34 @@ impl Viewer {
         }
         s.game_mut().audio.mix = None;
         let none = [PadStatus::default(); 4];
-        let covered = self.rewind.as_ref().is_some_and(|r| {
-            r.from < target && target <= r.from + REWIND_EVERY * r.states.len() as u64
-        });
+        let covered = self
+            .rewind
+            .as_ref()
+            .is_some_and(|r| r.from < target && target <= r.from + r.step * r.states.len() as u64);
         if !covered {
             let k = self.keyframes.at_or_before(target - 1)?;
             restore(s, &k.run);
             let from = k.tick;
+            let step = (target - from)
+                .div_ceil(MAX_REWIND_STATES as u64)
+                .max(REWIND_EVERY);
             let mut states = vec![s.run.clone()];
             s.game_mut().objs.display.state_only = true;
             for t in from + 1..target {
                 let f = s.tick(none);
                 s.recycle(f);
-                if (t - from).is_multiple_of(REWIND_EVERY) {
+                if (t - from).is_multiple_of(step) {
                     states.push(s.run.clone());
                 }
             }
             s.game_mut().objs.display.state_only = false;
-            self.rewind = Some(Rewind { from, states });
+            self.rewind = Some(Rewind { from, step, states });
         }
         let r = self.rewind.as_ref().expect("the rewind's states");
-        let i = ((target - 1 - r.from) / REWIND_EVERY) as usize;
+        let i = ((target - 1 - r.from) / r.step) as usize;
         let i = i.min(r.states.len() - 1);
         restore(s, &r.states[i]);
-        let at = r.from + REWIND_EVERY * i as u64;
+        let at = r.from + r.step * i as u64;
         s.game_mut().objs.display.state_only = true;
         for _ in at + 1..target {
             let f = s.tick(none);

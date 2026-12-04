@@ -226,14 +226,36 @@ fn sessions(dir: &Path, current: Option<&Path>) -> Vec<PathBuf> {
     keep
 }
 
+/// Whether `meta` is a symlink (or Windows reparse point such as a directory junction), skipped so
+/// bug reports never follow links outside the capture folder.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// The capture folders in `base` made since `since`, at most the newest three.
 fn captures(base: &Path, since: SystemTime) -> Vec<PathBuf> {
     let mut found: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(base)
         .map(|r| {
             r.flatten()
                 .filter_map(|e| {
-                    let t = e.metadata().ok()?.modified().ok()?;
-                    (e.path().is_dir() && t >= since).then(|| (t, e.path()))
+                    let path = e.path();
+                    let meta = std::fs::symlink_metadata(&path).ok()?;
+                    if is_link(&meta) || !meta.is_dir() {
+                        return None;
+                    }
+                    let t = meta.modified().ok()?;
+                    (t >= since).then_some((t, path))
                 })
                 .collect()
         })
@@ -248,7 +270,7 @@ fn captures(base: &Path, since: SystemTime) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every file under `dir`, with its path from `dir` (`/`-separated).
+/// Every regular file under `dir`, with its path from `dir` (`/`-separated), skipping links.
 fn files_under(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let mut todo = vec![(String::new(), dir.to_path_buf())];
@@ -259,10 +281,16 @@ fn files_under(dir: &Path) -> Vec<(String, PathBuf)> {
         let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_link(&meta) {
+                continue;
+            }
             let name = format!("{rel}{}", file_name(&p));
-            if p.is_dir() {
+            if meta.is_dir() {
                 todo.push((format!("{name}/"), p));
-            } else {
+            } else if meta.is_file() {
                 out.push((name, p));
             }
         }
@@ -427,8 +455,21 @@ impl Zip {
 
     fn add(&mut self, name: &str, data: &[u8]) {
         let crc = crc32fast::hash(data);
-        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        let deflated = e.write_all(data).and_then(|()| e.finish()).ok();
+        let precompressed = data.starts_with(b"\x89PNG\r\n\x1a\n")
+            || data.starts_with(b"\xff\xd8\xff")
+            || data.starts_with(b"PK\x03\x04")
+            || data.starts_with(b"\x1f\x8b")
+            || data.starts_with(b"\x28\xb5\x2f\xfd")
+            || name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("slpz"));
+        let deflated = if precompressed {
+            None
+        } else {
+            let mut e =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).and_then(|()| e.finish()).ok()
+        };
         let (method, body) = match &deflated {
             Some(d) if d.len() < data.len() => (8u16, d.as_slice()),
             _ => (0, data),

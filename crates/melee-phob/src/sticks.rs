@@ -127,8 +127,12 @@ impl Sticks {
         let (ax, ay, cx, cy) = (clamp(ax), clamp(ay), clamp(cx), clamp(cy));
         let unfiltered = [clamp(ax_u), clamp(ay_u), clamp(cx_u), clamp(cy_u)];
 
-        let a_raw = currently_raw || (a.fit_coeffs_x[0] == 0.0 && a.fit_coeffs_y[0] == 0.0);
-        let c_raw = currently_raw || (c.fit_coeffs_x[0] == 0.0 && c.fit_coeffs_y[0] == 0.0);
+        let a_raw = currently_raw
+            || a.fit_coeffs_x.iter().all(|&v| v == 0.0)
+            || a.fit_coeffs_y.iter().all(|&v| v == 0.0);
+        let c_raw = currently_raw
+            || c.fit_coeffs_x.iter().all(|&v| v == 0.0)
+            || c.fit_coeffs_y.iter().all(|&v| v == 0.0);
         let raw_out = |v: f32| {
             if !v.is_finite() {
                 INT_ORIGIN

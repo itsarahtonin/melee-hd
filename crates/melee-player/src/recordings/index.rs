@@ -73,8 +73,29 @@ impl Index {
             return index;
         }
         for line in lines {
-            let f: Vec<&str> = line.split('\t').collect();
-            let [path, size, written, players, stage, last, refused, names] = f[..] else {
+            let mut cols = line.split('\t');
+            let (
+                Some(path),
+                Some(size),
+                Some(written),
+                Some(players),
+                Some(stage),
+                Some(last),
+                Some(refused),
+                Some(names),
+                None,
+            ) = (
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+            )
+            else {
                 continue;
             };
             let (Ok(size), Ok(written)) = (size.parse(), written.parse()) else {

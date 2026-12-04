@@ -80,10 +80,16 @@ impl Stats {
         let Ok(count) = (unsafe { sc.GetLastPresentCount() }) else {
             return;
         };
-        // A new swap chain counts from the start again.
-        if self.presents.back().is_some_and(|&(c, _, _)| c >= count) {
-            self.presents.clear();
-            self.last = None;
+        // A new swap chain counts from the start again; an equal count means a present did not
+        // advance the counter (e.g., occluded), so update the latest entry rather than wiping
+        // the whole history.
+        if let Some(&(c, _, _)) = self.presents.back() {
+            if c > count {
+                self.presents.clear();
+                self.last = None;
+            } else if c == count {
+                self.presents.pop_back();
+            }
         }
         if self.presents.len() == KEPT {
             self.presents.pop_front();

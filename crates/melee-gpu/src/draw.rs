@@ -649,9 +649,17 @@ impl Renderer {
                 .is_none_or(|(b, _)| b.size() < vbytes.len() as u64)
         {
             let made = std::time::Instant::now();
+            let req = (vbytes.len() as u64).max(16);
+            let max_binding = self.device.limits().max_storage_buffer_binding_size;
+            let rounded = req.next_power_of_two();
+            let alloc = if req <= max_binding && rounded > max_binding {
+                max_binding
+            } else {
+                rounded
+            };
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vertices"),
-                size: (vbytes.len() as u64).max(16).next_power_of_two(),
+                size: alloc,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -753,7 +761,11 @@ impl Renderer {
                             uber_calls += 1;
                             made::count(made::What::UberDraw);
                         }
-                        let p = self.tev.uber(c.pipeline).expect("a pipeline made");
+                        let Some(p) = self.tev.uber(c.pipeline) else {
+                            // Both specialized and uber pipelines failed to compile; skip this draw
+                            // rather than panicking the renderer loop.
+                            continue;
+                        };
                         (tev::UBER, p)
                     }
                 };

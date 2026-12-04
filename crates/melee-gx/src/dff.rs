@@ -228,21 +228,38 @@ pub struct File {
 impl File {
     pub fn read(bytes: &[u8]) -> Result<File, String> {
         let u32_at = |at: usize| -> Result<u32, String> {
+            let end = at
+                .checked_add(4)
+                .ok_or_else(|| format!("truncated at {at:#x}"))?;
             bytes
-                .get(at..at + 4)
+                .get(at..end)
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .ok_or_else(|| format!("truncated at {at:#x}"))
         };
         let u64_at = |at: usize| -> Result<u64, String> {
-            Ok(u64::from(u32_at(at)?) | u64::from(u32_at(at + 4)?) << 32)
+            let hi_at = at
+                .checked_add(4)
+                .ok_or_else(|| format!("truncated at {at:#x}"))?;
+            Ok(u64::from(u32_at(at)?) | u64::from(u32_at(hi_at)?) << 32)
+        };
+        let offset = |at: u64| -> Result<usize, String> {
+            usize::try_from(at).map_err(|_| format!("truncated block at {at:#x}"))
         };
         let slice = |at: u64, len: usize| -> Result<&[u8], String> {
+            let start = offset(at)?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| format!("truncated block at {at:#x}"))?;
             bytes
-                .get(at as usize..at as usize + len)
+                .get(start..end)
                 .ok_or_else(|| format!("truncated block at {at:#x}"))
         };
         let words = |at: u64, n: u32| -> Result<Vec<u32>, String> {
-            Ok(slice(at, n as usize * 4)?
+            let len = usize::try_from(n)
+                .ok()
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| format!("truncated block at {at:#x}"))?;
+            Ok(slice(at, len)?
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -257,21 +274,41 @@ impl File {
         let mut xf = words(u64_at(36)?, u32_at(44)?)?;
         xf.resize(0x1000, 0);
         xf.extend(words(u64_at(48)?, u32_at(56)?)?);
-        let frame_list = u64_at(60)?;
-        let count = u32_at(68)?;
-        let tmem = slice(u64_at(76)?, u32_at(84)? as usize)?.to_vec();
+        let frame_list = offset(u64_at(60)?)?;
+        let count = usize::try_from(u32_at(68)?).map_err(|_| "truncated frame table".to_owned())?;
+        let tmem_len = usize::try_from(u32_at(84)?).map_err(|_| "truncated tmem".to_owned())?;
+        let tmem = slice(u64_at(76)?, tmem_len)?.to_vec();
         let mut frames = Vec::new();
-        for i in 0..count as usize {
-            let info = frame_list as usize + i * FRAME_INFO_SIZE as usize;
-            let fifo = slice(u64_at(info)?, u32_at(info + 8)? as usize)?.to_vec();
-            let table = u64_at(info + 20)? as usize;
+        for i in 0..count {
+            let info = i
+                .checked_mul(FRAME_INFO_SIZE as usize)
+                .and_then(|d| frame_list.checked_add(d))
+                .ok_or_else(|| format!("truncated frame info {i}"))?;
+            let fifo_len =
+                usize::try_from(u32_at(info.checked_add(8).ok_or("truncated frame info")?)?)
+                    .map_err(|_| "truncated fifo".to_owned())?;
+            let fifo = slice(u64_at(info)?, fifo_len)?.to_vec();
+            let table = offset(u64_at(info.checked_add(20).ok_or("truncated frame info")?)?)?;
+            let update_count =
+                usize::try_from(u32_at(info.checked_add(28).ok_or("truncated frame info")?)?)
+                    .map_err(|_| "truncated updates".to_owned())?;
             let mut updates = Vec::new();
-            for k in 0..u32_at(info + 28)? as usize {
-                let e = table + k * UPDATE_SIZE as usize;
+            for k in 0..update_count {
+                let e = k
+                    .checked_mul(UPDATE_SIZE as usize)
+                    .and_then(|d| table.checked_add(d))
+                    .ok_or_else(|| format!("truncated update {k}"))?;
+                let data_len =
+                    usize::try_from(u32_at(e.checked_add(16).ok_or("truncated update")?)?)
+                        .map_err(|_| "truncated update data".to_owned())?;
                 updates.push(MemoryUpdate {
                     position: u32_at(e)?,
-                    address: u32_at(e + 4)?,
-                    data: slice(u64_at(e + 8)?, u32_at(e + 16)? as usize)?.to_vec(),
+                    address: u32_at(e.checked_add(4).ok_or("truncated update")?)?,
+                    data: slice(
+                        u64_at(e.checked_add(8).ok_or("truncated update")?)?,
+                        data_len,
+                    )?
+                    .to_vec(),
                 });
             }
             frames.push(FrameData { fifo, updates });
@@ -283,5 +320,20 @@ impl File {
             tmem,
             frames,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_offsets_return_err_instead_of_panicking() {
+        let mut buf = vec![0u8; 96];
+        buf[0..4].copy_from_slice(&FILE_ID.to_le_bytes());
+        // Huge offset and word count that would overflow `at as usize + len`.
+        buf[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+        buf[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(File::read(&buf).is_err());
     }
 }

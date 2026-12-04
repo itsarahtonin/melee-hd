@@ -480,7 +480,7 @@ pub fn linearize_cal(
     let output = [27.5, 53.2537879754, 127.5, 201.7462120246, 227.5];
     let mut cx = [0f64; FIT_ORDER + 1];
     let mut cy = [0f64; FIT_ORDER + 1];
-    if fit_curve(FIT_ORDER, &fit_x, &output, FIT_ORDER + 1, &mut cx).is_ok()
+    let x_ok = if fit_curve(FIT_ORDER, &fit_x, &output, FIT_ORDER + 1, &mut cx).is_ok()
         && cx.iter().all(|v| (*v as f32).is_finite())
     {
         for i in 0..FIT_ORDER + 1 {
@@ -489,13 +489,14 @@ pub fn linearize_cal(
         let x_zero = linearize(fit_x[2] as f32, &p.fit_coeffs_x);
         if x_zero.is_finite() && (p.fit_coeffs_x[3] - x_zero).is_finite() {
             p.fit_coeffs_x[3] -= x_zero;
+            true
         } else {
-            p.fit_coeffs_x = [0.0; FIT_ORDER + 1];
+            false
         }
     } else {
-        p.fit_coeffs_x = [0.0; FIT_ORDER + 1];
-    }
-    if fit_curve(FIT_ORDER, &fit_y, &output, FIT_ORDER + 1, &mut cy).is_ok()
+        false
+    };
+    let y_ok = if fit_curve(FIT_ORDER, &fit_y, &output, FIT_ORDER + 1, &mut cy).is_ok()
         && cy.iter().all(|v| (*v as f32).is_finite())
     {
         for i in 0..FIT_ORDER + 1 {
@@ -504,10 +505,17 @@ pub fn linearize_cal(
         let y_zero = linearize(fit_y[2] as f32, &p.fit_coeffs_y);
         if y_zero.is_finite() && (p.fit_coeffs_y[3] - y_zero).is_finite() {
             p.fit_coeffs_y[3] -= y_zero;
+            true
         } else {
-            p.fit_coeffs_y = [0.0; FIT_ORDER + 1];
+            false
         }
     } else {
+        false
+    };
+    // Never leave a stick half-calibrated with one dead axis: if either axis failed to fit, zero
+    // both axes so the stick cleanly falls back to raw passthrough and calibration rejects it.
+    if !x_ok || !y_ok {
+        p.fit_coeffs_x = [0.0; FIT_ORDER + 1];
         p.fit_coeffs_y = [0.0; FIT_ORDER + 1];
     }
     for i in 0..=NOTCHES {
@@ -717,5 +725,25 @@ pub(crate) mod tests {
         assert!(p.boundary_angles.iter().all(|v| v.is_finite()));
         let (ox, oy) = notch_remap(0.0, 0.0, &p, -1, &Settings::default(), WhichStick::A);
         assert!(ox.is_finite() && oy.is_finite());
+    }
+
+    #[test]
+    fn single_axis_fit_failure_zeroes_both_axes() {
+        // Distinct X values so X fits cleanly, but constant Y so Y's fit is singular.
+        let mut in_x = [0.5f32; NOTCHES + 1];
+        let in_y = [0.5f32; NOTCHES + 1];
+        in_x[9] = 0.1;
+        in_x[7] = 0.3;
+        in_x[11] = 0.3;
+        in_x[0] = 0.5;
+        in_x[3] = 0.7;
+        in_x[15] = 0.7;
+        in_x[1] = 0.9;
+        let mut p = StickParams::default();
+        let _ = linearize_cal(&in_x, &in_y, &mut p);
+        assert!(
+            p.fit_coeffs_x.iter().all(|&v| v == 0.0) && p.fit_coeffs_y.iter().all(|&v| v == 0.0),
+            "a failed Y fit must zero both axes so the stick stays raw rather than half-dead"
+        );
     }
 }
