@@ -136,7 +136,7 @@ pub trait Hooks {
 }
 
 /// `HSD_Particle`.
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, melee_derive::StateEq)]
 pub struct Particle {
     pub next: Option<ParticleId>,
     pub kind: u32,

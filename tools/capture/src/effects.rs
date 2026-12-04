@@ -925,7 +925,7 @@ impl Comparer<'_> {
         };
         for (i, &(g, tg)) in gens.iter().enumerate() {
             let path = format!("generator {i}");
-            let o = objs.generators[g].clone();
+            let o = objs.generators[g];
             let theirs_list = self.u32(tg + 0x20);
             // A list in a file its scene let go of compares by where it was.
             use melee_sim::game::mirror::Cx;
@@ -990,7 +990,7 @@ impl Comparer<'_> {
                     (Some(p), tp) if tp != 0 => {
                         where_t.insert(tp, (link as u32) << 20 | i);
                         where_o.insert(p, (link as u32) << 20 | i);
-                        let o_ = objs.particles[p].clone();
+                        let o_ = objs.particles[p];
                         self.particle(&path, &o_, tp, &gt, &go);
                         let ts = self.u32(tp + 0x8C);
                         srt_label(self, &path, o_.appsrt, ts);

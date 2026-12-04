@@ -228,7 +228,7 @@ impl T<'_> {
         );
         Identity::default().check(theirs, ours.map(|c| c.0), what);
         let Some(c) = ours else { return };
-        let o = self.hsd.objs.cobjs[c].clone();
+        let o = self.hsd.objs.cobjs[c];
         let r16 = |off| ctx.read_u16(theirs + off);
         let f = |v: &[f32]| hsd::f32_bits(v);
         assert_eq!(

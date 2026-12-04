@@ -100,6 +100,48 @@ impl Accelerator {
         }
         self.current &= CURRENT_MASK;
     }
+    /// Advances the accelerator by `steps` sample reads, using closed-form integer arithmetic when
+    /// the address stays strictly below `end - 1` and `< 0x4000_0000`, falling back to [`Self::step`]
+    /// near loop/end boundaries or unusual address/format combinations.
+    fn advance(&mut self, steps: u64, pb: &mut Pb) {
+        if steps == 0 || self.stopped {
+            return;
+        }
+        let decode = (self.format >> 2) & 3;
+        if decode == 0 {
+            let c = self.current;
+            if c < 0x4000_0000 && (c & 15) >= 2 && self.end >= 2 {
+                let r = u64::from((c & 15) - 2);
+                if let Some(t) = r.checked_add(steps) {
+                    let next = u64::from(c & !15) + (t / 14) * 16 + (t % 14) + 2;
+                    if next < u64::from(self.end - 1) && next < 0x4000_0000 {
+                        self.current = next as u32;
+                        return;
+                    }
+                }
+            }
+        } else if decode == 1 {
+            if self.current != self.end.wrapping_add(1) {
+                return;
+            }
+        } else {
+            let c = self.current;
+            if c < 0x4000_0000
+                && let Some(next) = u64::from(c).checked_add(steps)
+                && next < u64::from(self.end) + 1
+                && next < 0x4000_0000
+            {
+                self.current = next as u32;
+                return;
+            }
+        }
+        for _ in 0..steps {
+            self.step(pb);
+            if self.stopped {
+                break;
+            }
+        }
+    }
 }
 
 /// One millisecond of a voice: the resampler's input steps, the volume envelope and the
@@ -112,24 +154,28 @@ fn voice_ms(pb: &mut Pb) {
     let ratio = pb.src.ratio;
     let mut pos = u32::from(pb.src.current_address_frac);
     if pb.src_select <= 1 {
-        for _ in 0..SAMPLES {
-            pos = pos.wrapping_add(ratio);
-            while pos >= 0x10000 {
-                acc.step(pb);
-                pos -= 0x10000;
+        if ratio <= 0xFFFE_FFFF {
+            let total = u64::from(pos) + (SAMPLES as u64) * u64::from(ratio);
+            pos = (total & 0xFFFF) as u32;
+            acc.advance(total >> 16, pb);
+        } else {
+            for _ in 0..SAMPLES {
+                pos = pos.wrapping_add(ratio);
+                while pos >= 0x10000 {
+                    acc.step(pb);
+                    pos -= 0x10000;
+                }
             }
         }
     } else {
-        for _ in 0..SAMPLES {
-            acc.step(pb);
-        }
+        acc.advance(SAMPLES as u64, pb);
     }
     pb.src.current_address_frac = (pos & 0xFFFF) as u16;
     pb.addr.current_address = acc.current;
     let ve = &mut pb.ve;
-    for _ in 0..SAMPLES {
-        ve.current_volume = ve.current_volume.wrapping_add(ve.current_delta as u16);
-    }
+    ve.current_volume = ve
+        .current_volume
+        .wrapping_add((ve.current_delta as u16).wrapping_mul(SAMPLES as u16));
     let ctrl = pb.mixer_ctrl;
     if ctrl & 8 != 0 {
         let m = &mut pb.mix;
@@ -167,6 +213,134 @@ impl Ax {
             at = (next != 0).then(|| (next.wrapping_sub(base) / 0xC0) as usize);
             seen += 1;
             assert!(seen <= super::ax::VOICES, "the DSP's block list loops");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn voice_ms_ref(pb: &mut Pb) {
+        if pb.state != 1 {
+            return;
+        }
+        let mut acc = Accelerator::new(pb);
+        let ratio = pb.src.ratio;
+        let mut pos = u32::from(pb.src.current_address_frac);
+        if pb.src_select <= 1 {
+            for _ in 0..SAMPLES {
+                pos = pos.wrapping_add(ratio);
+                while pos >= 0x10000 {
+                    acc.step(pb);
+                    pos -= 0x10000;
+                }
+            }
+        } else {
+            for _ in 0..SAMPLES {
+                acc.step(pb);
+            }
+        }
+        pb.src.current_address_frac = (pos & 0xFFFF) as u16;
+        pb.addr.current_address = acc.current;
+        let ve = &mut pb.ve;
+        for _ in 0..SAMPLES {
+            ve.current_volume = ve.current_volume.wrapping_add(ve.current_delta as u16);
+        }
+        let ctrl = pb.mixer_ctrl;
+        if ctrl & 8 != 0 {
+            let m = &mut pb.mix;
+            let vols = [
+                (&mut m.l, m.delta_l),
+                (&mut m.r, m.delta_r),
+                (&mut m.aux_a_l, m.delta_aux_a_l),
+                (&mut m.aux_a_r, m.delta_aux_a_r),
+                (&mut m.aux_b_l, m.delta_aux_b_l),
+                (&mut m.aux_b_r, m.delta_aux_b_r),
+                (&mut m.aux_b_s, m.delta_aux_b_s),
+                (&mut m.s, m.delta_s),
+                (&mut m.aux_a_s, m.delta_aux_a_s),
+            ];
+            for ((v, d), on) in vols.into_iter().zip(mixed_buses(ctrl)) {
+                if on {
+                    *v = v.wrapping_add(d.wrapping_mul(SAMPLES as u16));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voice_ms_closed_form_matches_step_loop_bit_for_bit() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let formats = [0u16, 4, 8, 10, 12, 25];
+        let ratios = [
+            0u32,
+            1,
+            0x8000,
+            0x1_0000,
+            0x1_8001,
+            0x4_3210,
+            0x0100_0000,
+            0xFFFE_FFFF,
+            0xFFFF_0000,
+            0xFFFF_FFFF,
+        ];
+        for i in 0..20_000 {
+            let mut pb = Pb {
+                state: 1,
+                src_select: (i % 3) as u16,
+                ..Pb::default()
+            };
+            pb.addr.format = formats[i % formats.len()];
+            pb.addr.loop_flag = (next() & 1) as u16;
+            pb.addr.loop_address = (next() as u32) & 0x3FFF_FFFF;
+            let end = match i % 8 {
+                0 => 0,
+                1 => 1,
+                2 => 0x10,
+                3 => 0x11,
+                4 => 0x3FFF_FFFF,
+                _ => ((next() as u32) & 0x000F_FFFF).max(2),
+            };
+            pb.addr.end_address = end;
+            pb.addr.current_address = match i % 6 {
+                0 => end.saturating_sub(4) + (i as u32 % 8),
+                1 => 0x3FFF_FFE0 + (i as u32 % 40),
+                2 => 0x8000_0002 + (i as u32 % 32),
+                _ => (next() as u32) % end.max(1),
+            };
+            pb.src.ratio = if i % 4 == 0 {
+                ratios[(i / 4) % ratios.len()]
+            } else {
+                (next() as u32) & 0x0003_FFFF
+            };
+            pb.src.current_address_frac = next() as u16;
+            pb.ve.current_volume = next() as u16;
+            pb.ve.current_delta = next() as i16;
+            pb.mixer_ctrl = (next() as u16) & 0x1F;
+            pb.mix.l = next() as u16;
+            pb.mix.delta_l = next() as u16;
+
+            let mut expected = pb;
+            voice_ms(&mut pb);
+            voice_ms_ref(&mut expected);
+            assert_eq!(pb.state, expected.state, "case {i}");
+            assert_eq!(
+                pb.addr.current_address, expected.addr.current_address,
+                "case {i}"
+            );
+            assert_eq!(
+                pb.src.current_address_frac, expected.src.current_address_frac,
+                "case {i}"
+            );
+            assert_eq!(pb.ve.current_volume, expected.ve.current_volume, "case {i}");
+            assert_eq!(pb.mix.l, expected.mix.l, "case {i}");
         }
     }
 }

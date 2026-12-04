@@ -257,7 +257,7 @@ impl Hsd {
                 break;
             };
             assert_ne!(tr, 0, "{what}: RObj lists' lengths");
-            let ro = self.objs.robjs[r].clone();
+            let ro = self.objs.robjs[r];
             let limit = match ro.u {
                 Ref::Limit(l) => l.to_bits(),
                 _ => 0,

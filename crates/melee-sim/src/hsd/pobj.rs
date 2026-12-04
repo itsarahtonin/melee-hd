@@ -462,7 +462,7 @@ pub(crate) struct ShapeScratch {
 }
 
 /// The PObj pool.
-#[derive(melee_derive::CloneFrom, Debug, Default, melee_derive::StateEq)]
+#[derive(Debug, Default, melee_derive::StateEq)]
 pub struct PObjs {
     pub pool: Pool<PObj>,
     /// The class new shapes load as (`HSD_PObjSetDefaultClass`).
@@ -472,8 +472,8 @@ pub struct PObjs {
     /// list's byte length, vertex stride, and the two indexes' offsets in a vertex, for the
     /// display pass to apply.
     pub refract_patches: std::collections::HashMap<DataRef, (u32, u8, u8, u8)>,
-    /// Monotonic revision bumped whenever [`Self::refract_patches`] gains or updates a patch, so
-    /// renderers detect updates even when map length is unchanged.
+    /// Process-monotonic revision token bumped whenever [`Self::refract_patches`] gains or updates
+    /// a patch, so renderers detect updates even across rollback forks with equal patch counts.
     #[state_eq(skip)]
     pub refract_rev: u64,
     /// Envelope lists freed shapes leave, emptied, for later shapes' to reuse: no state, so a
@@ -489,6 +489,67 @@ pub struct PObjs {
     /// `drawShapeAnim`), 0 until then; the heap's amnesia forgets them (`PObjAmnesia`).
     pub vertex_buffer: u32,
     pub normal_buffer: u32,
+}
+
+static NEXT_REFRACT_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Clone for PObjs {
+    fn clone(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            default_class: self.default_class,
+            refract_patches: self.refract_patches.clone(),
+            refract_rev: self.refract_rev,
+            spare_lists: Vec::new(),
+            shape_scratch: None,
+            vertex_buffer: self.vertex_buffer,
+            normal_buffer: self.normal_buffer,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        // Recycle `EnvelopeList` buffers whenever a PObj slot changes `Binding` variant across a
+        // rollback so restoring never drops and reallocates envelope vectors.
+        let theirs = source.pool.stored();
+        let ours = self.pool.stored_mut();
+        for (i, p) in ours.iter_mut().enumerate() {
+            if matches!(p.u, Binding::Envelopes(_))
+                && !theirs
+                    .get(i)
+                    .is_some_and(|t| matches!(t.u, Binding::Envelopes(_)))
+                && let Binding::Envelopes(mut list) =
+                    std::mem::replace(&mut p.u, Binding::Skin(None))
+                && self.spare_lists.len() < SPARES
+            {
+                list.clear();
+                if self.spare_lists.capacity() == 0 {
+                    self.spare_lists.reserve_exact(SPARES);
+                }
+                self.spare_lists.push(list);
+            }
+        }
+        let pairs = self.pool.stored().len().min(theirs.len());
+        for (i, t) in theirs.iter().enumerate().take(pairs) {
+            if let Binding::Envelopes(t_list) = &t.u
+                && !matches!(self.pool.stored()[i].u, Binding::Envelopes(_))
+            {
+                let recycled = self.take_list(t_list.len());
+                self.pool.stored_mut()[i].u = Binding::Envelopes(recycled);
+            }
+        }
+        self.pool.clone_from(&source.pool);
+        self.default_class = source.default_class;
+        if self.refract_rev != source.refract_rev
+            || self.refract_patches.len() != source.refract_patches.len()
+        {
+            self.refract_patches.clear();
+            self.refract_patches
+                .extend(source.refract_patches.iter().map(|(&k, &v)| (k, v)));
+        }
+        self.refract_rev = source.refract_rev;
+        self.vertex_buffer = source.vertex_buffer;
+        self.normal_buffer = source.normal_buffer;
+    }
 }
 
 /// How many spare envelope lists a [`PObjs`] keeps at most.
@@ -611,7 +672,7 @@ pub fn load_desc(pobjs: &mut PObjs, data: &Archives, desc: Option<DataRef>) -> O
         let len = u32::from(pobjs[p].n_display) << 5;
         let entry = (len, patch.0, patch.1, patch.2);
         if pobjs.refract_patches.insert(display, entry) != Some(entry) {
-            pobjs.refract_rev = pobjs.refract_rev.wrapping_add(1);
+            pobjs.refract_rev = NEXT_REFRACT_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if super::heap::image_on() {
             let list = refract_list(data, display, pobjs[p].n_display, patch);

@@ -1607,6 +1607,9 @@ pub fn start_scene_lent(layout: &Layout) {
 pub struct Lent {
     outer: bool,
     lent: bool,
+    /// Ties the loan to its owning thread: `Lent` moves the heap into thread-local storage, so it
+    /// must be neither `Send` nor `Sync`.
+    _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 impl Lent {
@@ -1636,10 +1639,16 @@ impl Lent {
         Lent {
             outer,
             lent: outer && models,
+            _not_send: std::marker::PhantomData,
         }
     }
 
     pub fn give_back(self, heap: &mut Heap) {
+        assert_eq!(
+            OWNER.with(Cell::get),
+            std::ptr::from_mut(heap) as usize,
+            "returning a heap loan to a different Heap than it was taken from"
+        );
         if self.lent {
             IMAGE_ON.with(|o| o.set(false));
             *heap = LENT.with(|l| l.borrow_mut().take()).unwrap_or_default();

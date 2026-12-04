@@ -112,7 +112,7 @@ pub fn id_value_addr(jobjs: &JObjs, j: JObjId) -> u32 {
 }
 
 /// `HSD_JObj`.
-#[derive(melee_derive::CloneFrom, Debug, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, PartialEq, melee_derive::StateEq)]
 pub struct JObj {
     /// `HSD_Obj`'s reference counts: by owners (`u16::MAX` for none) and by individual
     /// references (constraints, instances, the current joint).

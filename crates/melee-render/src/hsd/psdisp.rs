@@ -954,7 +954,7 @@ impl<'a> Ctx<'a> {
             let blended;
             let p = match self.blend {
                 Some(b) if self.hsd.motion.camera_blends && kind & TORNADO == 0 => {
-                    let mut q = p.clone();
+                    let mut q = *p;
                     let m = b.particle(
                         id,
                         p.idnum,

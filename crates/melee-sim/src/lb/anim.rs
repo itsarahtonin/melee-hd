@@ -79,7 +79,7 @@ pub fn copy_srt(jobjs: &mut JObjs, src: JObjId, dst: JObjId) {
 /// Euler angles within 0.0001 of each other, when `a`'s are kept.
 #[doc(alias = "lb_8000C490")]
 pub fn blend(jobjs: &mut JObjs, a: JObjId, b: JObjId, out: JObjId, t: f64, t_inv: f64) {
-    let (ja, jb) = (jobjs[a].clone(), jobjs[b].clone());
+    let (ja, jb) = (jobjs[a], jobjs[b]);
     let lerp = |x: f32, y: f32| mem(fp::fmadds(reg(x), t, fp::fmuls(reg(y), t_inv)));
     {
         let o = &mut jobjs[out];
@@ -157,7 +157,7 @@ pub fn blend_from_desc(
     t_inv: f64,
 ) {
     let (ra, sa, ta) = joint_srt(data, desc);
-    let jb = jobjs[b].clone();
+    let jb = jobjs[b];
     let lerp = |x: f32, y: f32| mem(fp::fmadds(reg(x), t, fp::fmuls(reg(y), t_inv)));
     {
         let o = &mut jobjs[out];

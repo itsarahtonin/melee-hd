@@ -57,7 +57,7 @@ pub const NO_LEFT_VECTOR: Vec3 = Vec3::new(1.0, 0.0, 0.0);
 const DEG_TO_RAD: f32 = 0.017_453_292;
 
 /// `HSD_CObj`.
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, melee_derive::StateEq)]
 pub struct CObj {
     pub ref_count: RefCount,
     pub flags: u32,

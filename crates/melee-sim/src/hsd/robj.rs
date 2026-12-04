@@ -69,7 +69,7 @@ pub struct Exp {
 }
 
 /// `HSD_RObj`.
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, melee_derive::StateEq)]
 pub struct RObj {
     pub next: Option<RObjId>,
     pub flags: u32,

@@ -46,7 +46,7 @@ pub const RAW_PARAM: u16 = 1 << 6;
 pub const MAX_GXLIGHT: usize = 9;
 
 /// `HSD_LObj`.
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, melee_derive::StateEq)]
 pub struct LObj {
     pub ref_count: RefCount,
     pub flags: u16,

@@ -457,8 +457,13 @@ fn extend_ends(
 /// true for coordinates that aren't finite.
 fn misses_box(x0: f32, y0: f32, x1: f32, y1: f32, y_offset: f32, seg: [f64; 4]) -> bool {
     const MARGIN: f64 = 4.0;
+    const MAX_COORD: f64 = 1_048_576.0; // 2^20: keeps f32/fadds rounding well inside MARGIN
     let v = [x0, y0, x1, y1, y_offset].map(f64::from);
-    if !v.iter().chain(&seg).all(|x| x.is_finite()) {
+    if !v
+        .iter()
+        .chain(&seg)
+        .all(|x| x.is_finite() && x.abs() < MAX_COORD)
+    {
         return false;
     }
     let [x0, y0, x1, y1, yo] = v;
@@ -472,6 +477,66 @@ fn misses_box(x0: f32, y0: f32, x1: f32, y1: f32, y_offset: f32, seg: [f64; 4]) 
         || lo_x - MARGIN > seg[1]
         || hi_y + yo + MARGIN < seg[2]
         || lo_y + yo - MARGIN > seg[3]
+}
+
+/// Precomputed bounds for [`Geometry::sweep`] so wall vertices whose remapped-to-current
+/// segment cannot overlap `c–d` skip [`remap`].
+struct SweepBox {
+    cd: [f64; 4],
+    disp: [f64; 4],
+}
+
+impl SweepBox {
+    const MAX_COORD: f64 = 1_048_576.0;
+    const MARGIN: f64 = 4.0;
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> Option<Self> {
+        if ![ax, ay, bx, by, cx, cy, dx, dy]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() < Self::MAX_COORD)
+        {
+            return None;
+        }
+        let d0x = cx - ax;
+        let d0y = cy - ay;
+        let d1x = dx - bx;
+        let d1y = dy - by;
+        // Covers `remap`'s degenerate (`abs <= 0.0001`) branch: `px + (cx - ax) + (dx - ax)`.
+        let d2x = d0x + (dx - ax);
+        let d2y = d0y + (dy - ay);
+        Some(Self {
+            cd: [cx.min(dx), cx.max(dx), cy.min(dy), cy.max(dy)],
+            disp: [
+                d0x.min(d1x).min(d2x),
+                d0x.max(d1x).max(d2x),
+                d0y.min(d1y).min(d2y),
+                d0y.max(d1y).max(d2y),
+            ],
+        })
+    }
+
+    #[inline]
+    fn misses(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+        if ![x0, y0, x1, y1]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() < Self::MAX_COORD)
+        {
+            return false;
+        }
+        let rx_lo = x1 + self.disp[0] - Self::MARGIN;
+        let rx_hi = x1 + self.disp[1] + Self::MARGIN;
+        let ry_lo = y1 + self.disp[2] - Self::MARGIN;
+        let ry_hi = y1 + self.disp[3] + Self::MARGIN;
+        let seg_x_lo = x0.min(rx_lo);
+        let seg_x_hi = x0.max(rx_hi);
+        let seg_y_lo = y0.min(ry_lo);
+        let seg_y_hi = y0.max(ry_hi);
+        seg_x_hi < self.cd[0]
+            || seg_x_lo > self.cd[1]
+            || seg_y_hi < self.cd[2]
+            || seg_y_lo > self.cd[3]
+    }
 }
 
 /// What `mpCheckFloor` leaves in r5, which a computer player's DI with no knockback reads
@@ -702,6 +767,12 @@ impl<K: Kinds> Geometry<K> {
         }
         let (old_x, old_y) = (reg(ax), reg(ay));
         let (bx, by) = (reg(bx), reg(by));
+        let seg = [old_x.min(bx), old_x.max(bx), old_y.min(by), old_y.max(by)];
+        let yo_cull = if matches!(surface, Surface::Floor) {
+            y_offset
+        } else {
+            0.0
+        };
         let mut min_dist2 = f64::from(f32::MAX);
         let mut best = None;
         for joint in self.searched_joints(joint_skip, joint_only) {
@@ -715,6 +786,16 @@ impl<K: Kinds> Geometry<K> {
                 }
                 if line_skip == id || !searchable(self.lines[l].flags, surface.kind()) {
                     continue;
+                }
+                if !moving {
+                    let line = &self.lines[l];
+                    let (a, b) = (
+                        self.vertices[line.v0 as usize].pos,
+                        self.vertices[line.v1 as usize].pos,
+                    );
+                    if misses_box(a.x, a.y, b.x, b.y, yo_cull, seg) {
+                        continue;
+                    }
                 }
                 let (x0, y0, x1, y1) = match surface {
                     Surface::Floor => {
@@ -1022,6 +1103,7 @@ impl<K: Kinds> Geometry<K> {
         let r = |v: f32| reg(v);
         let (ax, ay, bx, by, cx, cy, dx, dy) =
             (r(ax), r(ay), r(bx), r(by), r(cx), r(cy), r(dx), r(dy));
+        let sweep_box = SweepBox::new(ax, ay, bx, by, cx, cy, dx, dy);
         let mut min_dist2 = f64::from(f32::MAX);
         let mut found = None;
         for joint in self.searched_joints(joint_skip, joint_only) {
@@ -1034,6 +1116,12 @@ impl<K: Kinds> Geometry<K> {
                     let vtx = self.vertices[v as usize];
                     let (x0, y0) = (reg(vtx.pos.x), reg(vtx.pos.y));
                     let (x1, y1) = (reg(vtx.prev.x), reg(vtx.prev.y));
+                    if sweep_box
+                        .as_ref()
+                        .is_some_and(|sb| sb.misses(x0, y0, x1, y1))
+                    {
+                        continue;
+                    }
                     let (x, y) = remap(ax, ay, bx, by, cx, cy, dx, dy, x1, y1);
                     let (x, y) = (reg(x), reg(y));
                     let vdx = fp::fsubs(x0, x);
@@ -1611,5 +1699,61 @@ mod tests {
         let mut r5 = true;
         intersect_r5(0.0, 0.0, 10.0, 5.0, 20.0, 10.0, 30.0, 9.0, &mut r5);
         assert!(!r5);
+    }
+
+    /// Extreme magnitudes (`>= 2^20`) never trigger `misses_box` (preventing f32 rounding from
+    /// discarding a valid hit at `y = 2^27, offset = 7`), and [`SweepBox::misses`] never skips
+    /// a vertex whose remapped-to-current segment intersects `c–d`.
+    #[test]
+    fn extreme_magnitudes_and_sweep_box_preserve_exact_hits() {
+        let big = (1u32 << 27) as f32;
+        let seg = [0.0f64, 10.0, f64::from(big) - 10.0, f64::from(big)];
+        assert!(!misses_box(0.0, big, 10.0, big, 7.0, seg));
+
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut coord = |scale: f32| (next() % 2_000_001) as f32 / 1_000_000.0 * scale - scale;
+        let (mut skipped, mut hits) = (0usize, 0usize);
+        for i in 0..200_000 {
+            let scale = [3.0, 12.0, 80.0][i % 3];
+            let (ax, ay) = (coord(scale), coord(scale));
+            // Exercise both normal and degenerate (`a ≈ b`, `abs <= 0.0001`) remap branches.
+            let (bx, by) = if i % 5 == 0 {
+                (ax + coord(0.005), ay + coord(0.005))
+            } else {
+                (coord(scale), coord(scale))
+            };
+            let (cx, cy, dx, dy) = (coord(scale), coord(scale), coord(scale), coord(scale));
+            let (x0, y0, x1, y1) = (coord(scale), coord(scale), coord(scale), coord(scale));
+            let (ax, ay, bx, by, cx, cy, dx, dy) = (
+                reg(ax),
+                reg(ay),
+                reg(bx),
+                reg(by),
+                reg(cx),
+                reg(cy),
+                reg(dx),
+                reg(dy),
+            );
+            let (x0, y0, x1, y1) = (reg(x0), reg(y0), reg(x1), reg(y1));
+            let sb = SweepBox::new(ax, ay, bx, by, cx, cy, dx, dy).expect("in range");
+            let (rx, ry) = remap(ax, ay, bx, by, cx, cy, dx, dy, x1, y1);
+            let hit = intersect(cx, cy, dx, dy, reg(rx), reg(ry), x0, y0);
+            if sb.misses(x0, y0, x1, y1) {
+                skipped += 1;
+                assert!(
+                    hit.is_none(),
+                    "SweepBox skipped an intersecting vertex on case {i}: {hit:?}"
+                );
+            } else if hit.is_some() {
+                hits += 1;
+            }
+        }
+        assert!(skipped > 20_000 && hits > 5_000, "{skipped} {hits}");
     }
 }

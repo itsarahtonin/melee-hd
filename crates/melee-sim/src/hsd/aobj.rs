@@ -33,7 +33,7 @@ pub const LOOP: u32 = 1 << 29;
 pub const NO_ANIM: u32 = 1 << 30;
 
 /// `HSD_AObj`.
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, melee_derive::StateEq)]
 pub struct AObj {
     pub flags: u32,
     pub curr_frame: f32,

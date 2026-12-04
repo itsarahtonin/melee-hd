@@ -994,7 +994,7 @@ impl Game {
     ) -> Option<crate::vec::Vec3> {
         use crate::hsd::cobj;
         let objs = &mut self.objs;
-        let kept = objs.cobjs[c].clone();
+        let kept = objs.cobjs[c];
         let wobjs = [kept.eyepos, kept.interest].map(|w| w.map(|w| (w, objs.wobjs[w.0].clone())));
         cobj::set_fov(&mut objs.cobjs, Some(c), view.fov);
         cobj::set_interest(objs, c, view.interest);
@@ -1034,7 +1034,7 @@ impl Game {
         let view = super::camera::followed_view(self, super::camera::Which::Copy)?;
         let c = self.camera.cobj_copy()?;
         let objs = &mut self.objs;
-        let kept = objs.cobjs[c].clone();
+        let kept = objs.cobjs[c];
         let wobjs = [kept.eyepos, kept.interest].map(|w| w.map(|w| (w, objs.wobjs[w.0].clone())));
         cobj::set_fov(&mut objs.cobjs, Some(c), view.fov);
         cobj::set_interest(objs, c, view.interest);

@@ -83,7 +83,7 @@ const OP_SLP: u8 = 5;
 const OP_KEY: u8 = 6;
 
 /// `HSD_FObj`.
-#[derive(melee_derive::CloneFrom, Debug, Default, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, Default, melee_derive::StateEq)]
 pub struct FObj {
     pub next: Option<FObjId>,
     /// The archive holding the keyframe data.
@@ -869,7 +869,7 @@ mod tests {
             let at = rng.next() % 30_000;
             let len = 1 + rng.next() % 40;
             let o = fobj(&mut rng, at, len);
-            let mut later = o.clone();
+            let mut later = o;
             later.time = mem(fp::fadds(reg(o.time), 1.5));
             let variants: [(usize, &FObj, f32, bool, FpMode); 5] = [
                 (4, &o, 1.0, true, FpMode::Hardware),

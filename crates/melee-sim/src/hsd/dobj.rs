@@ -22,7 +22,7 @@ pub const DOBJ_ANIM: u32 = 0x2;
 pub const ALL_ANIM: u32 = 0x7FF;
 
 /// `HSD_DObj`.
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, melee_derive::StateEq)]
 pub struct DObj {
     pub next: Option<DObjId>,
     pub mobj: Option<MObjId>,

@@ -43,7 +43,7 @@ pub const JOINT_APP_SCALE: u16 = 1 << 12;
 /// a line's end (0 to 2), a tornado's speed (0), a box's size (0 to 2) and axes (3 to 11,
 /// by row), a sphere's speed and latitude and longitude ranges (0 to 4). `callback` is never
 /// read or set, so it isn't kept.
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, melee_derive::StateEq)]
 pub struct Generator {
     pub next: Option<GeneratorId>,
     pub kind: u32,

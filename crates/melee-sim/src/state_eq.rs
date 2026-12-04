@@ -556,6 +556,14 @@ impl<T: StateEq> StateEq for VecDeque<T> {
 
 impl<K: Ord + Hash + Debug, V: StateEq> StateEq for BTreeMap<K, V> {
     fn state_diff(&self, other: &Self) -> Option<Diff> {
+        if self.len() == other.len()
+            && self
+                .iter()
+                .zip(other.iter())
+                .all(|((k1, v1), (k2, v2))| k1 == k2 && v1.state_diff(v2).is_none())
+        {
+            return None;
+        }
         map(self.len(), other.len(), self.iter(), |k| other.get(k))
             .or_else(|| map(other.len(), self.len(), other.iter(), |k| self.get(k)))
     }

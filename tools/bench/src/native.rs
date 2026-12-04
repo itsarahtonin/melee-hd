@@ -493,16 +493,16 @@ pub fn snapshots(args: &[String]) {
         println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
         for (tick, f, snap) in &kept {
             let game = &snap.game;
-            let (copy, allocs, bytes) = counted(|| game.clone());
+            let (copy, allocs, bytes) = counted(|| (**game).clone());
             let size = std::mem::size_of::<Game>() + bytes;
             let clone_us = median_us(200, || {
-                std::hint::black_box(game.clone());
+                std::hint::black_box((**game).clone());
             });
             let mut target = copy.clone();
             let restore_us = median_us(200, || {
-                target.clone_from(std::hint::black_box(game));
+                target.clone_from(std::hint::black_box(game.as_ref()));
             });
-            let ((), restore_allocs, _) = counted(|| target.clone_from(game));
+            let ((), restore_allocs, _) = counted(|| target.clone_from(game.as_ref()));
             // A restore, then the ticks after it: the rollback's work.
             let mut work = snap.clone();
             let mut tick_allocs = Vec::new();

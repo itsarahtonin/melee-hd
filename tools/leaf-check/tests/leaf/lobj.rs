@@ -209,7 +209,7 @@ impl T<'_> {
         let ctx = self.ctx;
         ids.check(theirs, ours.map(|l| l.0), what);
         let Some(l) = ours else { return };
-        let o = self.hsd.objs.lobjs[l].clone();
+        let o = self.hsd.objs.lobjs[l];
         let r16 = |off| ctx.read_u16(theirs + off);
         let mut ours_words = vec![
             u32::from(o.ref_count.0),
