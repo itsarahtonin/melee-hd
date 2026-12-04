@@ -1000,26 +1000,40 @@ fn shape_anim_buffers(objs: &mut Objects, data: &Archives, p: PObjId) {
     if !crate::hsd::heap::image_on() {
         return;
     }
-    let Binding::ShapeSet(set) = &objs.pobjs[p].u else {
-        unreachable!()
-    };
-    let (vertices, normals) = super::pobj::blend_shape(data, set);
+    let mut scratch = objs
+        .pobjs
+        .shape_scratch
+        .take()
+        .unwrap_or_else(|| Box::new(super::pobj::ShapeScratch::default()));
+    {
+        let Binding::ShapeSet(set) = &objs.pobjs[p].u else {
+            unreachable!()
+        };
+        super::pobj::blend_shape_into(data, set, &mut scratch.vertices, &mut scratch.normals);
+    }
     assert!(
-        normals.len() <= MAX_SHAPE_NORMALS as usize,
+        scratch.normals.len() <= MAX_SHAPE_NORMALS as usize,
         "the original's assertion failed: normal_buffer_size >= shape_set->nb_normal_index"
     );
-    let bytes = |v: &[[f32; 3]]| -> Vec<u8> {
-        v.iter()
-            .flat_map(|c| c.iter().flat_map(|x| x.to_bits().to_be_bytes()))
-            .collect()
+    let serialize = |src: &[[f32; 3]], dst: &mut Vec<u8>| {
+        dst.clear();
+        dst.reserve(src.len() * 12);
+        for c in src {
+            for &x in c {
+                dst.extend_from_slice(&x.to_bits().to_be_bytes());
+            }
+        }
     };
     let (vb, nb) = (objs.pobjs.vertex_buffer, objs.pobjs.normal_buffer);
     crate::hsd::heap::with(|h| {
-        h.image.put(vb, &bytes(&vertices));
-        if !normals.is_empty() {
-            h.image.put(nb, &bytes(&normals));
+        serialize(&scratch.vertices, &mut scratch.bytes);
+        h.image.put(vb, &scratch.bytes);
+        if !scratch.normals.is_empty() {
+            serialize(&scratch.normals, &mut scratch.bytes);
+            h.image.put(nb, &scratch.bytes);
         }
     });
+    objs.pobjs.shape_scratch = Some(scratch);
 }
 
 /// The joint a skinned joint's envelopes are relative to, the inline `HSD_JObjFindSkeleton`.

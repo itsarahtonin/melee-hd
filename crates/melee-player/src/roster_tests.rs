@@ -287,7 +287,7 @@ fn live_slow_mo_keeps_its_sounds() {
                 "a live match has no playback"
             );
             let after = session.game().scene.game_ticks as i32;
-            for h in shadow.tick_end(after.wrapping_sub(1)) {
+            for &h in &shadow.tick_end(after.wrapping_sub(1)) {
                 would_stop += 1;
                 if session.game().audio.sfx_check(h) {
                     playing += 1;

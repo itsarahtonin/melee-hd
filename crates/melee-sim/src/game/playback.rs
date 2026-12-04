@@ -370,9 +370,9 @@ impl SoundLog {
     /// tick counted last: for a frame logged before, the sounds it logged and didn't play
     /// this time, to stop; then its played sounds become its logged ones, and a new frame
     /// becomes the last.
-    pub fn tick_end(&mut self, frame: i32) -> Vec<i32> {
+    pub fn tick_end(&mut self, frame: i32) -> crate::inline_vec::InlineVec<i32, 16> {
         let s = self.slot(frame);
-        let mut stop = Vec::new();
+        let mut stop = crate::inline_vec::InlineVec::empty();
         if frame <= self.last {
             let slot = &self.slots[s];
             let played = &slot.played.entries[..usize::from(slot.played.count)];

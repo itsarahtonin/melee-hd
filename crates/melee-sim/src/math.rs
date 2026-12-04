@@ -48,18 +48,10 @@ const PI_2: u32 = 0x3FC90FDB;
 const NAN: u32 = 0x7FFFFFFF;
 const INF: u32 = 0x7F800000;
 
-/// A float as a register holds it after `lfs`.
-fn reg(x: f32) -> f64 {
-    fp::lfs(x.to_bits())
-}
+use crate::fpu::{mem, reg};
 
 fn reg_bits(bits: u32) -> f64 {
     fp::lfs(bits)
-}
-
-/// A register stored with `stfs`.
-fn mem(r: f64) -> f32 {
-    f32::from_bits(fp::stfs(r))
 }
 
 /// A store to the stack and a load back, as the original does between steps.

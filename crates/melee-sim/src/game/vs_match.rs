@@ -468,6 +468,33 @@ pub struct Match {
     /// The archives the match's start loaded, by file name (an animation's as
     /// `FILE@OFFSET`), for tools that find them in the original's memory.
     pub files: Vec<(String, ArchiveId)>,
+    /// The `gekko_fp` semantic mode captured when this match started or resumed, re-established
+    /// around every step and render so cross-thread or interleaved runs stay deterministic.
+    fp_mode: gekko_fp::FpMode,
+}
+
+/// Temporarily sets the thread-local `gekko_fp` mode for a `Match` operation and restores the
+/// caller's prior mode on drop (including across panics).
+struct FpModeGuard {
+    prev: gekko_fp::FpMode,
+}
+
+impl FpModeGuard {
+    fn enter(mode: gekko_fp::FpMode) -> Self {
+        let prev = gekko_fp::fp_mode();
+        if prev != mode {
+            gekko_fp::set_fp_mode(mode);
+        }
+        Self { prev }
+    }
+}
+
+impl Drop for FpModeGuard {
+    fn drop(&mut self) {
+        if gekko_fp::fp_mode() != self.prev {
+            gekko_fp::set_fp_mode(self.prev);
+        }
+    }
 }
 
 // The game stays boxed: a match is moved and copied on test threads' stacks.
@@ -819,6 +846,7 @@ impl Match {
             game,
             data,
             files: names,
+            fp_mode: gekko_fp::fp_mode(),
         };
         m.game.rumble_data = table.map(|offset| melee_data::archive::DataRef {
             archive: rumble,
@@ -931,13 +959,24 @@ impl Match {
     }
 
     /// Takes up a match from a state: one imported from a capture of the original, say, at
-    /// the start of an engine tick.
+    /// the start of an engine tick. Captures the calling thread's current `gekko_fp` mode.
     pub fn resume(game: Box<Game>, data: Archives) -> Match {
         Match {
             game,
             data,
             files: Vec::new(),
+            fp_mode: gekko_fp::fp_mode(),
         }
+    }
+
+    /// The `gekko_fp` mode carried by this match.
+    pub fn fp_mode(&self) -> gekko_fp::FpMode {
+        self.fp_mode
+    }
+
+    /// Overrides the `gekko_fp` mode used when stepping or rendering this match.
+    pub fn set_fp_mode(&mut self, mode: gekko_fp::FpMode) {
+        self.fp_mode = mode;
     }
 
     fn running(&mut self) -> Running<'_> {
@@ -961,14 +1000,17 @@ impl Match {
     /// [`Match::step_replay`] up to the frame's display pass, where ssbm-rs's state traces
     /// sample the original: whether the pass is due, which [`Match::render`] runs.
     pub fn step_replay_tick(&mut self, source: &mut dyn playback::Source) -> (Frame, bool) {
+        let _fp = FpModeGuard::enter(self.fp_mode);
+        // Query the caller-supplied replay source BEFORE lending this match's heap so a reentrant
+        // source callback cannot observe or clobber this match's thread-local heap loan.
+        let answers = Playback::answers(&self.game, source);
         let lent = self.game.lend_model();
-        let out = self.step_replay_tick_lent(source);
+        let out = self.step_replay_tick_lent(answers);
         lent.give_back(&mut self.game.objs.heap);
         out
     }
 
-    fn step_replay_tick_lent(&mut self, source: &mut dyn playback::Source) -> (Frame, bool) {
-        let answers = Playback::answers(&self.game, source);
+    fn step_replay_tick_lent(&mut self, answers: playback::Answers) -> (Frame, bool) {
         self.game
             .playback
             .as_mut()
@@ -991,6 +1033,7 @@ impl Match {
 
     /// The frame's display pass after [`Match::step_replay_tick`]: its draw commands.
     pub fn render(&mut self) -> Vec<crate::hsd::display::Draw> {
+        let _fp = FpModeGuard::enter(self.fp_mode);
         let lent = self.game.lend_model();
         scene::render_screen(&mut self.running());
         lent.give_back(&mut self.game.objs.heap);
@@ -1022,6 +1065,7 @@ impl Match {
     /// next read from `reads` (the loop's own, when it finds none queued, too). Whether the
     /// pass is due, which [`Match::render`] runs.
     pub fn step_live_tick(&mut self, reads: &mut dyn FnMut() -> PadData) -> (Frame, bool) {
+        let _fp = FpModeGuard::enter(self.fp_mode);
         let lent = self.game.lend_model();
         let (t, render) = scene::step_session_tick(&mut self.running(), reads, false);
         lent.give_back(&mut self.game.objs.heap);
@@ -1038,6 +1082,7 @@ impl Match {
     /// original: the tick's frame without draws, and whether the pass is due, which
     /// [`Match::render`] runs.
     pub fn step_tick(&mut self, pads: PadData) -> (Frame, bool) {
+        let _fp = FpModeGuard::enter(self.fp_mode);
         let lent = self.game.lend_model();
         let (t, render) = scene::step_tick(&mut self.running(), pads, false);
         lent.give_back(&mut self.game.objs.heap);
@@ -1052,6 +1097,7 @@ impl Match {
 
     /// One frame: the controllers' poll queued, then one engine tick.
     pub fn step(&mut self, pads: PadData) -> Frame {
+        let _fp = FpModeGuard::enter(self.fp_mode);
         let lent = self.game.lend_model();
         let t = scene::step(&mut self.running(), pads, false);
         lent.give_back(&mut self.game.objs.heap);
@@ -1925,5 +1971,29 @@ mod tests {
             &crate::game::state::Rules::slippi_online(),
             &start
         ));
+    }
+
+    #[test]
+    fn match_carries_fp_mode_across_threads_and_restores_caller_mode() {
+        let prev = gekko_fp::fp_mode();
+        gekko_fp::set_fp_mode(gekko_fp::FpMode::Slippi);
+        let m = super::Match::resume(Box::default(), Default::default());
+        assert_eq!(m.fp_mode(), gekko_fp::FpMode::Slippi);
+        gekko_fp::set_fp_mode(prev);
+
+        // Moving `m` to a fresh thread (defaulting to Hardware) keeps `m.fp_mode() == Slippi` and
+        // `FpModeGuard` restores the thread's prior mode on exit.
+        let observed = std::thread::spawn(move || {
+            assert_eq!(gekko_fp::fp_mode(), gekko_fp::FpMode::Hardware);
+            let inside = {
+                let _g = super::FpModeGuard::enter(m.fp_mode());
+                gekko_fp::fp_mode()
+            };
+            assert_eq!(gekko_fp::fp_mode(), gekko_fp::FpMode::Hardware);
+            inside
+        })
+        .join()
+        .unwrap();
+        assert_eq!(observed, gekko_fp::FpMode::Slippi);
     }
 }

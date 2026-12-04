@@ -1390,6 +1390,7 @@ impl Heap {
 thread_local! {
     static LENT: RefCell<Option<Heap>> = const { RefCell::new(None) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    static OWNER: Cell<usize> = const { Cell::new(0) };
     static LOG: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     static IMAGE_ON: Cell<bool> = const { Cell::new(false) };
     static RULED_OUT: Cell<bool> = const { Cell::new(false) };
@@ -1613,11 +1614,19 @@ impl Lent {
     /// `Game::models_memory`, the one test): when it doesn't, nothing is lent and the state's
     /// model stays where it is, and reaching the model stops by name ([`with`]).
     pub fn take(heap: &mut Heap, models: bool) -> Lent {
-        let outer = DEPTH.with(|d| {
-            d.set(d.get() + 1);
-            d.get() == 1
-        });
+        let addr = std::ptr::from_mut(heap) as usize;
+        let depth = DEPTH.with(Cell::get);
+        if depth > 0 {
+            let owner = OWNER.with(Cell::get);
+            assert!(
+                owner == addr && RULED_OUT.with(Cell::get) == !models,
+                "nested heap loan for a different Heap (or modelling mode) while another loan is active"
+            );
+        }
+        DEPTH.with(|d| d.set(depth + 1));
+        let outer = depth == 0;
         if outer {
+            OWNER.with(|o| o.set(addr));
             RULED_OUT.with(|o| o.set(!models));
             if models {
                 IMAGE_ON.with(|o| o.set(heap.image.on));
@@ -1642,6 +1651,7 @@ impl Drop for Lent {
     fn drop(&mut self) {
         DEPTH.with(|d| d.set(d.get() - 1));
         if self.outer {
+            OWNER.with(|o| o.set(0));
             IMAGE_ON.with(|o| o.set(false));
             RULED_OUT.with(|o| o.set(false));
             LENT.with(|l| l.borrow_mut().take());
@@ -1734,5 +1744,26 @@ mod tests {
         assert_eq!(heap.os.allocated.len(), 1);
         // Outside a step nothing is modelled and nothing stops.
         assert!(with(|_| ()).is_none());
+    }
+
+    #[test]
+    fn nested_loan_allows_same_heap_and_rejects_other_heap() {
+        let mut a = Heap::start_scene(&Layout::slippi_playback());
+        let mut b = Heap::start_scene(&Layout::slippi_playback());
+        let outer = Lent::take(&mut a, true);
+        // Same heap nesting succeeds and leaves the outer loan intact.
+        let inner = Lent::take(&mut a, true);
+        inner.give_back(&mut a);
+        // Attempting to lend a different heap on the same thread panics before altering TLS.
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _bad = Lent::take(&mut b, true);
+        }));
+        assert!(err.is_err(), "cross-heap nested loan must panic");
+        // Outer loan is still healthy and restores cleanly.
+        assert!(modelled());
+        assert_ne!(mem_alloc(0x40), 0);
+        outer.give_back(&mut a);
+        assert_eq!(a.os.allocated.len(), 1);
+        assert_eq!(b.os.allocated.len(), 0);
     }
 }

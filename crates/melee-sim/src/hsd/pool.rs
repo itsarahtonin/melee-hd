@@ -673,6 +673,33 @@ fn seq_diff<V: StateEq>(
     (lens.0 != lens.1).then(|| Diff::new(format!("length {} != {}", lens.0, lens.1)))
 }
 
+/// Appends every difference between two index-addressed sequences to `out`, matching `seq_diff`'s
+/// paths and order.
+fn seq_diffs<V: StateEq>(
+    lens: (u32, u32),
+    a: impl Fn(u32) -> V,
+    b: impl Fn(u32) -> V,
+    out: &mut Vec<Diff>,
+) {
+    for i in 0..lens.0.min(lens.1) {
+        let start = out.len();
+        a(i).state_diffs(&b(i), out);
+        for d in &mut out[start..] {
+            *d = std::mem::replace(d, Diff::new(String::new())).index(i);
+        }
+    }
+    if lens.0 != lens.1 {
+        out.push(Diff::new(format!("length {} != {}", lens.0, lens.1)));
+    }
+}
+
+/// Tags every diff appended to `out` since `start` with `.field(name)`.
+fn tag_field(out: &mut [Diff], start: usize, name: &'static str) {
+    for d in &mut out[start..] {
+        *d = std::mem::replace(d, Diff::new(String::new())).field(name);
+    }
+}
+
 /// Hashes a sequence of `len` values given by index, as a vector's hash does.
 fn seq_hash<V: StateEq>(len: u32, h: &mut StateHasher, v: impl Fn(u32) -> V) {
     h.word(u64::from(len));
@@ -739,6 +766,81 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
                     .state_diff(&other.limit)
                     .map(|d| d.field("limit"))
             })
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
+        let n = |p: &Self| p.store.len() as u32;
+        let lens = (n(self), n(other));
+        let (sb, ob) = (self.base, other.base);
+
+        let s = out.len();
+        match (&self.gone, &other.gone) {
+            (None, None) => {
+                if sb != ob {
+                    out.push(Diff::new(format!("length {sb} != {ob}")));
+                }
+            }
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            (Some(a), Some(b)) => a.state_diffs(b, out),
+            _ => seq_diffs(
+                (sb, ob),
+                |i| self.gone.as_deref().map_or(0, |g| g[i as usize]),
+                |i| other.gone.as_deref().map_or(0, |g| g[i as usize]),
+                out,
+            ),
+        }
+        tag_field(out, s, "gone");
+
+        let s = out.len();
+        self.store.state_diffs(&other.store, out);
+        tag_field(out, s, "slots");
+
+        let s = out.len();
+        self.free.state_diffs(&other.free, out);
+        tag_field(out, s, "free");
+
+        let s = out.len();
+        self.fresh.state_diffs(&other.fresh, out);
+        tag_field(out, s, "fresh");
+
+        let s = out.len();
+        self.used.state_diffs(&other.used, out);
+        tag_field(out, s, "used");
+
+        let s = out.len();
+        self.peak.state_diffs(&other.peak, out);
+        tag_field(out, s, "peak");
+
+        let s = out.len();
+        seq_diffs(
+            lens,
+            |i| self.was_freed(sb + i),
+            |i| other.was_freed(ob + i),
+            out,
+        );
+        tag_field(out, s, "ever_freed");
+
+        let s = out.len();
+        seq_diffs(
+            lens,
+            |i| self.meta[i as usize].addr,
+            |i| other.meta[i as usize].addr,
+            out,
+        );
+        tag_field(out, s, "addrs");
+
+        let s = out.len();
+        seq_diffs(
+            lens,
+            |i| self.free_at(sb + i),
+            |i| other.free_at(ob + i),
+            out,
+        );
+        tag_field(out, s, "free_at");
+
+        let s = out.len();
+        self.limit.state_diffs(&other.limit, out);
+        tag_field(out, s, "limit");
     }
 
     fn state_hash(&self, h: &mut StateHasher) {
@@ -988,5 +1090,37 @@ mod tests {
         ));
         assert!(p.state_diff(&snap).is_none());
         assert_eq!(hash(&p), hash(&snap));
+    }
+
+    #[test]
+    fn state_diffs_reports_all_differences_without_masking_later_fields_or_slots() {
+        #[derive(Clone, Default, melee_derive::StateEq)]
+        struct Entry {
+            flags: u32,
+            pos_x: f32,
+        }
+        let mut a: Pool<Entry> = Pool::default();
+        let s0 = a.alloc(Entry {
+            flags: 1,
+            pos_x: 10.0,
+        });
+        let s1 = a.alloc(Entry {
+            flags: 2,
+            pos_x: 20.0,
+        });
+        let mut b = a.clone();
+        // Mutate an earlier "cosmetic-like" field AND a later "gameplay-like" field in both slots.
+        b[s0].flags = 9;
+        b[s0].pos_x = 11.0;
+        b[s1].pos_x = 25.0;
+
+        let mut diffs = Vec::new();
+        a.state_diffs(&b, &mut diffs);
+        let paths: Vec<String> = diffs.iter().map(|d| d.path()).collect();
+        assert_eq!(
+            paths,
+            vec![".slots[0].flags", ".slots[0].pos_x", ".slots[1].pos_x"],
+            "{paths:?}"
+        );
     }
 }

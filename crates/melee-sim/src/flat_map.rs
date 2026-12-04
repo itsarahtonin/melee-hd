@@ -156,9 +156,10 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for FlatMap<K, V> {
 /// As `BTreeMap`'s: entries by key, and the hash of the entries in key order.
 impl<K: Ord + Hash + fmt::Debug, V: StateEq> StateEq for FlatMap<K, V> {
     fn state_diff(&self, other: &Self) -> Option<Diff> {
-        crate::state_eq::map(self.len(), other.len(), self.iter(), |k| other.get(k)).or_else(|| {
-            crate::state_eq::map(other.len(), self.len(), other.iter(), |k| self.get(k))
-        })
+        // `state_eq::map` checks every key of `self` in `other` and then compares lengths; if it
+        // returns `None`, both maps have equal length and identical keys/values, so a reverse pass
+        // can never find a difference.
+        crate::state_eq::map(self.len(), other.len(), self.iter(), |k| other.get(k))
     }
 
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {

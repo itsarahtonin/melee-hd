@@ -275,8 +275,10 @@ fn close_sound_log(r: &mut Running) {
         .game
         .playback
         .as_mut()
-        .map_or_else(Vec::new, |p| p.sounds.tick_end(frame));
-    for h in stops {
+        .map_or_else(crate::inline_vec::InlineVec::empty, |p| {
+            p.sounds.tick_end(frame)
+        });
+    for &h in &stops {
         r.sfx_stop(h);
     }
 }

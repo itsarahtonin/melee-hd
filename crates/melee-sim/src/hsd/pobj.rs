@@ -56,17 +56,33 @@ const GX_F32: u32 = 4;
 #[doc(alias = "get_shape_vertex_xyz")]
 #[doc(alias = "get_shape_normal_xyz")]
 pub fn blend_shape(data: &Archives, set: &ShapeSet) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let mut vertices = Vec::new();
+    let mut normals = Vec::new();
+    blend_shape_into(data, set, &mut vertices, &mut normals);
+    (vertices, normals)
+}
+
+/// Like [`blend_shape`], reusing `vertices` and `normals` scratch buffers to avoid per-draw
+/// allocations when writing blended shape buffers into the heap image.
+pub(crate) fn blend_shape_into(
+    data: &Archives,
+    set: &ShapeSet,
+    vertices: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+) {
     use crate::fpu::{mem, reg};
     use gekko_fp as fp;
     let nbt = set.normal_desc.is_some_and(|d| data.u32(d) == GX_VA_NBT);
     let per = if nbt { 9 } else { 3 };
-    let mut vertices = vec![[0.0f32; 3]; set.nb_vertex_index.max(0) as usize];
+    vertices.clear();
+    vertices.resize(set.nb_vertex_index.max(0) as usize, [0.0f32; 3]);
     let normals_n = if set.normal_desc.is_some() {
         set.nb_normal_index.max(0) as usize
     } else {
         0
     };
-    let mut normals = vec![[0.0f32; 3]; normals_n * per / 3];
+    normals.clear();
+    normals.resize(normals_n * per / 3, [0.0f32; 3]);
     let last = i32::from(set.nb_shape) - 1;
     // `get_shape_vertex_xyz`, `get_shape_normal_xyz` and `get_shape_nbt_xyz`: shape `shape`'s
     // `n` components of entry `i`, decoded as single floats in registers.
@@ -128,16 +144,10 @@ pub fn blend_shape(data: &Archives, set: &ShapeSet) -> (Vec<[f32; 3]>, Vec<[f32;
                 }
             };
         if let (Some(desc), Some(list)) = (set.vertex_desc, set.vertex_idx_list) {
-            mix(
-                &mut vertices,
-                desc,
-                list,
-                set.nb_vertex_index.max(0) as usize,
-                3,
-            );
+            mix(vertices, desc, list, set.nb_vertex_index.max(0) as usize, 3);
         }
         if let (Some(desc), Some(list)) = (set.normal_desc, set.normal_idx_list) {
-            mix(&mut normals, desc, list, normals_n, per);
+            mix(normals, desc, list, normals_n, per);
         }
     } else {
         assert!(
@@ -164,19 +174,12 @@ pub fn blend_shape(data: &Archives, set: &ShapeSet) -> (Vec<[f32; 3]>, Vec<[f32;
                 }
             };
         if let (Some(desc), Some(list)) = (set.vertex_desc, set.vertex_idx_list) {
-            add(
-                &mut vertices,
-                desc,
-                list,
-                set.nb_vertex_index.max(0) as usize,
-                3,
-            );
+            add(vertices, desc, list, set.nb_vertex_index.max(0) as usize, 3);
         }
         if let (Some(desc), Some(list)) = (set.normal_desc, set.normal_idx_list) {
-            add(&mut normals, desc, list, normals_n, per);
+            add(normals, desc, list, normals_n, per);
         }
     }
-    (vertices, normals)
 }
 
 /// One joint's weight in an envelope (`HSD_Envelope`).
@@ -450,6 +453,14 @@ impl PObj {
     }
 }
 
+/// Reusable scratch storage for `display::shape_anim_buffers` when the heap image is active.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShapeScratch {
+    pub vertices: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub bytes: Vec<u8>,
+}
+
 /// The PObj pool.
 #[derive(melee_derive::CloneFrom, Debug, Default, melee_derive::StateEq)]
 pub struct PObjs {
@@ -464,6 +475,10 @@ pub struct PObjs {
     /// restore keeps the target's and a snapshot starts without.
     #[clone_from(keep)]
     pub spare_lists: Vec<EnvelopeList>,
+    /// Scratch buffers reused by `display::shape_anim_buffers` so morphing draws do not allocate
+    /// temporary vertex, normal, and serialization vectors every frame.
+    #[clone_from(keep)]
+    pub(crate) shape_scratch: Option<Box<ShapeScratch>>,
     /// `vertex_buffer` and `normal_buffer`: the blocks of the scene's heap the first shape
     /// animation drawn in a scene takes for its blended vertices and normals (2,000 of each,
     /// `drawShapeAnim`), 0 until then; the heap's amnesia forgets them (`PObjAmnesia`).

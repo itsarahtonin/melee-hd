@@ -739,8 +739,8 @@ pub struct Image {
     /// (`HSD_IDInsertToTable`), so the order gives the chains' links.
     id_order: Vec<u32>,
     /// The parts of the next piece its owner writes, if not all ([`Image::claim_next`]), as
-    /// offsets.
-    claim_parts: Option<Vec<(u32, u32)>>,
+    /// offsets. Held inline (callers pass 1 or 2 ranges) to avoid per-object allocations.
+    claim_parts: Option<crate::inline_vec::InlineVec<(u32, u32), 4>>,
     /// Whether the last object an `HSD_ObjAlloc` pool handed out came new from the heap (the
     /// pool grew), where the image knows its block, or again from the pool's free list.
     pub pool_grew: bool,
@@ -897,7 +897,7 @@ impl StateEq for Image {
         }
         let (a, w) = self.taken.unwrap_or((0, 0));
         h.word(u64::from(a) << 32 | u64::from(w));
-        for &(a, b) in self.claim_parts.iter().flatten() {
+        for &(a, b) in self.claim_parts.as_deref().unwrap_or(&[]) {
             h.word(u64::from(a) << 32 | u64::from(b));
         }
         h.word(self.id_order.len() as u64);
@@ -1475,7 +1475,9 @@ impl Image {
     /// The next piece's owner writes only `parts` of it (offsets).
     pub fn claim_next(&mut self, parts: &[(u32, u32)]) {
         if self.on {
-            self.claim_parts = Some(parts.to_vec());
+            let mut v = crate::inline_vec::InlineVec::empty();
+            v.extend(parts.iter().copied());
+            self.claim_parts = Some(v);
         }
     }
 
@@ -1483,7 +1485,7 @@ impl Image {
     pub fn claim_piece(&mut self, p: u32, size: u32, owner: &'static str) {
         match self.claim_parts.take() {
             Some(parts) => {
-                for (a, b) in parts {
+                for &(a, b) in &parts {
                     self.claim(p + a, p + b.min(size), owner);
                 }
             }
