@@ -33,6 +33,9 @@ pub struct Painter {
     fonts: u32,
     /// Whether this painter registers system CJK fallback fonts (false for ASCII-only overlays).
     system_fonts: bool,
+    /// Texture deltas carried over from frames whose swapchain acquisition returned `None`
+    /// (`Outdated` / `Timeout` / `Occluded`), so font-atlas uploads are never lost.
+    pending_deltas: egui::TexturesDelta,
 }
 
 /// egui's temporary data key for whether the focus is kept in view ([`keep_focus_shown`]).
@@ -182,7 +185,14 @@ impl Painter {
             cancel: false,
             fonts,
             system_fonts,
+            pending_deltas: egui::TexturesDelta::default(),
         }
+    }
+
+    /// Preserves `deltas` from a prepared frame whose swapchain acquire was skipped so the next
+    /// painted frame uploads them before rendering.
+    pub fn defer_deltas(&mut self, deltas: egui::TexturesDelta) {
+        self.pending_deltas.append(deltas);
     }
 
     /// Runs the panel over a frame's input, over the game dimmed, with the wait's meter over it
@@ -234,8 +244,10 @@ impl Painter {
             crate::fonts::sync(&self.ctx, &mut self.fonts);
         }
         let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        for (id, deltas) in &out.textures_delta.set {
-            for delta in deltas {
+        let mut deltas = std::mem::take(&mut self.pending_deltas);
+        deltas.append(out.textures_delta);
+        for (id, updates) in &deltas.set {
+            for delta in updates {
                 self.renderer.update_texture(device, queue, *id, delta);
             }
         }
@@ -283,7 +295,7 @@ impl Painter {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
             queue.submit(buffers)
         };
-        for id in &out.textures_delta.free {
+        for id in &deltas.free {
             self.renderer.free_texture(id);
         }
         submission
@@ -531,6 +543,11 @@ impl Window {
         self.painter.paint(gpu, out, view, w, h)
     }
 
+    /// Preserves texture deltas if a prepared frame was not painted (e.g. skipped swapchain acquire).
+    pub fn defer_deltas(&mut self, deltas: egui::TexturesDelta) {
+        self.painter.defer_deltas(deltas);
+    }
+
     /// Draws the panel in the window over `under` (the last frame shown, else black); what
     /// was pressed.
     pub fn redraw(
@@ -541,20 +558,28 @@ impl Window {
         under: Option<&melee_gpu::Frame>,
     ) -> Option<Action> {
         let (action, out) = self.prepare(shown, panel);
+        let mut pending = Some(out);
         let painter = &mut self.painter;
         match under {
             Some(frame) => {
                 let _ = shown.present(gpu, frame, None, |view, w, h| {
-                    Some(painter.paint(gpu, out, view, w, h))
+                    pending
+                        .take()
+                        .map(|out| painter.paint(gpu, out, view, w, h))
                 });
             }
             None => {
                 painter.clear = true;
                 shown.paint(gpu, |view, w, h| {
-                    painter.paint(gpu, out, view, w, h);
+                    if let Some(out) = pending.take() {
+                        painter.paint(gpu, out, view, w, h);
+                    }
                 });
                 painter.clear = false;
             }
+        }
+        if let Some(unpainted) = pending {
+            painter.defer_deltas(unpainted.textures_delta);
         }
         action
     }

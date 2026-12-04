@@ -6,6 +6,9 @@ use std::collections::VecDeque;
 
 use melee_sim::input::pad::PadStatus;
 
+/// Maximum deliberate input delay in frames (matches Settings UI limit).
+pub const MAX_FRAMES: u32 = 15;
+
 /// Hands each tick the controllers read `frames` ticks before.
 #[derive(Clone, Debug, Default)]
 pub struct Delay {
@@ -14,10 +17,24 @@ pub struct Delay {
 }
 
 impl Delay {
+    /// Maximum deliberate input delay in frames (matches Settings UI limit).
+    pub const MAX_FRAMES: u32 = MAX_FRAMES;
+
     pub fn new(frames: u32) -> Delay {
-        Delay {
-            frames,
-            queue: VecDeque::with_capacity(frames as usize + 1),
+        let frames = frames.min(MAX_FRAMES);
+        let queue = if frames == 0 {
+            VecDeque::new()
+        } else {
+            VecDeque::with_capacity(frames as usize + 1)
+        };
+        Delay { frames, queue }
+    }
+
+    /// Overwrites any queued reads with `neutral` (preserving delay depth), so opening a UI
+    /// overlay immediately stops pre-overlay gameplay inputs from draining into ticks.
+    pub fn neutralize(&mut self, neutral: [PadStatus; 4]) {
+        for slot in &mut self.queue {
+            *slot = neutral;
         }
     }
 
@@ -86,5 +103,21 @@ mod tests {
             }
         }
         assert_eq!(d.next(), Some(pads(4)));
+    }
+
+    #[test]
+    fn delay_clamps_to_max_frames_and_neutralize_clears_queued_inputs() {
+        let d = Delay::new(100);
+        assert_eq!(d.frames(), MAX_FRAMES);
+
+        let mut d = Delay::new(3);
+        assert_eq!(d.apply(pads(0x0100)), pads(0x0100));
+        assert_eq!(d.apply(pads(0x0200)), pads(0x0100));
+        let neutral = pads(0);
+        d.neutralize(neutral);
+        // Every remaining queued slot now drains as neutral instead of pre-panel inputs.
+        assert_eq!(d.apply(neutral), neutral);
+        assert_eq!(d.apply(neutral), neutral);
+        assert_eq!(d.apply(neutral), neutral);
     }
 }

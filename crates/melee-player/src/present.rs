@@ -1298,8 +1298,13 @@ impl Shown {
     }
 
     fn poll_displayed(&mut self) {
+        const MAX_DISPLAYED: usize = 64;
         let got = self.feedback.poll(&self.surface, self.fixed_period);
         self.displayed.extend(got);
+        if self.displayed.len() > MAX_DISPLAYED {
+            let excess = self.displayed.len() - MAX_DISPLAYED;
+            self.displayed.drain(..excess);
+        }
     }
 
     /// Reconfigures the swap chain under the GPU watchdog, skipped once the device is lost.

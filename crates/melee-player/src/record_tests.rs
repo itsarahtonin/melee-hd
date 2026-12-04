@@ -524,6 +524,7 @@ fn live_settings_from(s: &Settings) -> (melee_sim::game::vs_match::ReplayStart, 
         rules: Rules::slippi_online(),
         ..Default::default()
     };
+    g.gm.unlocks = melee_sim::game::gm::Unlocks::slippi();
     g.objs.rng.seed = s.seed;
     g.machine.routing.curr_mode = melee_sim::game::gm::GameMode::Vs.id();
     g.machine.routing.curr_state_id = 2;

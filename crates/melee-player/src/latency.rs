@@ -393,6 +393,8 @@ pub struct Live {
     last_frame_at: Option<Instant>,
     /// Rolling time-windowed history of raw presented frame intervals `(at, dt_ms, missed)`.
     pacing_history: VecDeque<(Instant, f32, bool)>,
+    /// Reusable scratch buffer for p99 selection inside [`Live::pacing_snapshot`].
+    p99_scratch: Vec<f32>,
 }
 
 /// Keeps the last second of `v`, up to `now`.
@@ -470,7 +472,8 @@ impl Live {
     }
 
     /// A frame presented `at` against expected `target_ms`, with `missed_hint` when presentation
-    /// feedback reported a missed refresh. Gaps over 250 ms (pauses, loads) are skipped.
+    /// feedback reported a missed refresh. Gaps over 2000 ms (OS sleeps/suspends) are skipped;
+    /// intentional pauses call [`Live::reset_pacing_gap`].
     pub fn frame_with_target(&mut self, at: Instant, target_ms: f32, missed_hint: bool) {
         while self
             .frames
@@ -483,7 +486,9 @@ impl Live {
 
         if let Some(prev) = self.last_frame_at {
             let dt_ms = at.saturating_duration_since(prev).as_secs_f32() * 1000.0;
-            if dt_ms > 0.05 && dt_ms <= 250.0 {
+            // Pause and load boundaries call `reset_pacing_gap`; keep up to 2 s hitches visible
+            // in the graph, p99, and missed count while still filtering multi-second OS sleeps.
+            if dt_ms > 0.05 && dt_ms <= 2000.0 {
                 let target = target_ms.max(1.0);
                 let missed = missed_hint || dt_ms > target * 1.45;
                 while self
@@ -508,7 +513,7 @@ impl Live {
     }
 
     /// Snapshot of all raw frame intervals across [`PACING_WINDOW`] and their jitter stats.
-    pub fn pacing_snapshot(&self, target_ms: f32) -> PacingSnapshot {
+    pub fn pacing_snapshot(&mut self, target_ms: f32) -> PacingSnapshot {
         let target_ms = target_ms.max(1.0);
         let window_secs = PACING_WINDOW.as_secs_f32();
         let Some(&(newest, _, _)) = self.pacing_history.back() else {
@@ -535,10 +540,13 @@ impl Live {
             .map(|s| (s.dt_ms - mean_ms).abs())
             .sum::<f32>()
             / n as f32;
-        let mut sorted: Vec<f32> = samples.iter().map(|s| s.dt_ms).collect();
-        sorted.sort_by(f32::total_cmp);
+        self.p99_scratch.clear();
+        self.p99_scratch.extend(samples.iter().map(|s| s.dt_ms));
         let p99_idx = ((n as f64 * 0.99).ceil() as usize).clamp(1, n) - 1;
-        let p99_ms = sorted[p99_idx];
+        let (_, p99, _) = self
+            .p99_scratch
+            .select_nth_unstable_by(p99_idx, f32::total_cmp);
+        let p99_ms = *p99;
         let missed = samples.iter().filter(|s| s.missed).count();
         PacingSnapshot {
             samples,
@@ -1221,8 +1229,8 @@ mod tests {
             t += Duration::from_micros(step_us);
             live.frame_with_target(t, target, false);
         }
-        // A 2-second pause gap must not add a giant spike.
-        t += Duration::from_secs(2);
+        // A 3-second OS sleep gap must not add a giant spike, while a real 400 ms hitch does.
+        t += Duration::from_secs(3);
         live.frame_with_target(t, target, false);
         // Nor should an explicit pause reset drop history.
         live.reset_pacing_gap();
@@ -1251,5 +1259,14 @@ mod tests {
         let compact = live.compact_text(1, 0.25, &snap);
         assert!(compact.contains("1 missed"), "{compact}");
         assert!(compact.contains("delay 1+0.25f"), "{compact}");
+
+        // A real 400 ms shader/hitch stall (previously hidden by the 250 ms filter) is recorded
+        // (the earlier 3 s sleep pushed the previous hitch outside the 2.5 s window).
+        t += Duration::from_millis(400);
+        live.frame_with_target(t, target, false);
+        let snap2 = live.pacing_snapshot(target);
+        assert_eq!(snap2.missed, 1);
+        assert!(snap2.samples.last().unwrap().dt_ms >= 399.0);
+        assert!(snap2.p99_ms >= 399.0, "p99={}", snap2.p99_ms);
     }
 }

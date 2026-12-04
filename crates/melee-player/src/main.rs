@@ -522,11 +522,22 @@ struct App {
     live: latency::Live,
     overlay: Option<ui::Painter>,
     overlay_mode: latency::OverlayMode,
-    /// Action emitted by the Settings overlay while composited over live frames, dispatched in
+    /// Actions emitted by the Settings overlay while composited over live frames, dispatched in
     /// `about_to_wait` where `&ActiveEventLoop` is available.
-    pending_panel_action: Option<front::Action>,
+    pending_panel_actions: VecDeque<front::Action>,
+    /// True while `self.session` is temporarily lent out (`draw_frame`, `draw_now`, `tick_beside`)
+    /// so `has_session` / `panel_pauses` do not misread a lent session as paused/missing.
+    session_lent: bool,
+    /// Set when the live Settings overlay drew a frame; flushed safely in `about_to_wait` instead
+    /// of mutating pacing/clock state mid-draw or mid-`tick_beside`.
+    panel_settings_dirty: bool,
+    /// Per-port controller connection status (`ERR_NONE` / `ERR_NO_CONTROLLER`) cached from real
+    /// reads while Settings is open so neutral gameplay pads never report unplugged ports plugged in.
+    panel_port_err: [i8; 4],
     /// Last controller poll timestamp while Settings is open and unpaused.
     last_panel_poll: Instant,
+    /// Last Controllers-tab `inputs.look()` refresh timestamp (throttled to `pad_nav::POLL`).
+    last_controllers_look: Instant,
     /// Whether the currently open Settings panel paused Melee (so `close_panel` knows whether to
     /// reset clocks/pacing on close).
     panel_was_paused: bool,
@@ -678,7 +689,16 @@ struct LoadState {
 
 impl App {
     fn has_session(&self) -> bool {
-        self.session.is_some() || self.loading.is_some()
+        self.session.is_some() || self.loading.is_some() || self.session_lent
+    }
+
+    /// Neutral controller inputs while Settings is open, preserving each port's real connection
+    /// status (`ERR_NO_CONTROLLER` for empty ports) instead of reporting all four ports plugged in.
+    fn neutral_pads(&self) -> [melee_sim::input::pad::PadStatus; 4] {
+        std::array::from_fn(|i| melee_sim::input::pad::PadStatus {
+            err: self.panel_port_err[i],
+            ..melee_sim::input::pad::PadStatus::default()
+        })
     }
 
     fn panel_open(&self) -> bool {
@@ -859,15 +879,21 @@ impl App {
     fn start_async_load(&mut self, plan: jit::Plan) {
         let held = self.hold.take();
         self.show_held(held);
-        let session = self.session.take().expect("a console session");
+        let mut session = self.session.take().expect("a console session");
         if self.mode.paced() {
             self.paced.make_current(&session.run);
         }
-        let raw = if self.panel_open() {
-            Default::default()
+        let mut raw = if self.panel_open() {
+            self.neutral_pads()
         } else {
             self.inputs.read()
         };
+        if !self.panel_open()
+            && self.delay.frames() > 0
+            && let Some(p) = session.console.as_mut()
+        {
+            p.hooks.mask_held(&mut raw);
+        }
         let mut pads = self.delay.apply(raw);
         if let Some(h) = &self.args.holds {
             pads = h.at(self.ticks);
@@ -981,7 +1007,7 @@ impl App {
                         return poll_at;
                     }
                     let pads = if self.panel_open() {
-                        Default::default()
+                        self.neutral_pads()
                     } else {
                         self.inputs.read()
                     };
@@ -1027,15 +1053,21 @@ impl App {
         let held = self.hold.take();
         self.show_held(held);
         let start = Instant::now();
-        let raw_pads = if self.panel_open() {
+        let mut raw_pads = if self.panel_open() {
             self.pending_sample = None;
-            Default::default()
+            self.neutral_pads()
         } else {
             self.pending_sample
                 .take()
                 .filter(|(t, _)| *t == self.ticks)
                 .map_or_else(|| self.inputs.read(), |(_, p)| p)
         };
+        if !self.panel_open()
+            && self.delay.frames() > 0
+            && let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut())
+        {
+            p.hooks.mask_held(&mut raw_pads);
+        }
         let mut pads = self.delay.apply(raw_pads);
         if let Some(h) = &self.args.holds {
             pads = h.at(self.ticks);
@@ -1078,13 +1110,14 @@ impl App {
         let held = self.hold.take();
         self.show_held(held);
         let mut session = self.session.take().expect("a match");
+        self.session_lent = true;
         // The frames meanwhile draw a copy of what the latest tick left: made now if that tick
         // ran on this thread.
         self.paced.make_current(&session.run);
         let neutral = self.panel_open();
+        let neutral_pads = self.neutral_pads();
         let mut inputs = (!neutral).then(|| self.inputs.lend());
-        let added = self.delay.frames();
-        let mut delay = std::mem::replace(&mut self.delay, melee_input::Delay::new(added));
+        let mut delay = std::mem::take(&mut self.delay);
         let sim_delay = self.sim_delay;
         let presampled = if neutral {
             self.pending_sample = None;
@@ -1102,10 +1135,10 @@ impl App {
         let ticker = self.ticker.take().unwrap_or_default();
         let (ran, drawn) = ticker.beside(
             || {
-                let raw_pads = match (&mut inputs, presampled) {
+                let mut raw_pads = match (&mut inputs, presampled) {
                     (None, _) => {
                         timing::sleep_until(plan.start);
-                        Default::default()
+                        neutral_pads
                     }
                     (_, Some(p)) => {
                         timing::sleep_until(plan.start);
@@ -1123,6 +1156,12 @@ impl App {
                         inp.read()
                     }
                 };
+                if !neutral
+                    && delay.frames() > 0
+                    && let Some(p) = session.console.as_mut()
+                {
+                    p.hooks.mask_held(&mut raw_pads);
+                }
                 let start = Instant::now();
                 let mut pads = delay.apply(raw_pads);
                 if let Some(h) = holds {
@@ -1153,6 +1192,7 @@ impl App {
         );
         self.ticker = Some(ticker);
         self.session = Some(session);
+        self.session_lent = false;
         if let Some(inputs) = inputs {
             self.inputs.give_back(inputs);
         }
@@ -1676,8 +1716,10 @@ impl App {
                     // No tick beside the frames: the session as the latest tick left it.
                     None => {
                         let s = self.session.take()?;
+                        self.session_lent = true;
                         let drawn = self.draw_frame_of(&Scene::of(&s), draws, now, Some(blend));
                         self.session = Some(s);
+                        self.session_lent = false;
                         Some(drawn)
                     }
                 })
@@ -1770,7 +1812,11 @@ impl App {
 
     /// The display may have changed its rate (another monitor, fullscreen).
     fn update_refresh(&mut self) {
+        let prev_hz = self.monitor_hz;
         let (refresh, fifo) = self.display_refresh();
+        if self.monitor_hz != prev_hz {
+            self.grid = None;
+        }
         if let Some(p) = &mut self.pacer {
             if p.refresh() != refresh {
                 eprintln!("display at {:.2} Hz", 1.0 / refresh.as_secs_f64());
@@ -1788,8 +1834,10 @@ impl App {
         blend: Option<Blend<'_>>,
     ) -> Option<(latency::FrameTimes, present::Presented)> {
         let session = self.session.take().expect("a match");
+        self.session_lent = true;
         let drawn = self.draw_frame_of(&Scene::of(&session), draws, start, blend);
         self.session = Some(session);
+        self.session_lent = false;
         drawn
     }
 
@@ -2010,8 +2058,17 @@ impl App {
         let panel_pauses = self.panel_pauses();
         let live_panel = panel_open && !panel_pauses && !self.unshown;
         let target_ms = self.target_frame_ms();
+        let overlay_mode = self.overlay_mode;
+        let need_overlay = self.overlay.is_some() && overlay_mode.is_open();
+        let need_panel_pacing = live_panel
+            && self
+                .front
+                .as_ref()
+                .is_some_and(|f| f.panel.tab == front::Tab::Advanced);
+        let shared_pacing =
+            (need_overlay || need_panel_pacing).then(|| self.live.pacing_snapshot(target_ms));
         if live_panel {
-            self.sync_panel_state();
+            self.sync_panel_state(shared_pacing.as_ref());
         }
         let frame = images.into_iter().last()?;
         if self.unshown || panel_pauses {
@@ -2019,9 +2076,8 @@ impl App {
             self.last_image = Some(frame);
             return None;
         }
-        let overlay_mode = self.overlay_mode;
-        let overlay_data = (self.overlay.is_some() && overlay_mode.is_open()).then(|| {
-            let pacing = self.live.pacing_snapshot(target_ms);
+        let overlay_data = if need_overlay {
+            let pacing = shared_pacing.unwrap_or_else(|| self.live.pacing_snapshot(target_ms));
             let present_str = self
                 .shown
                 .as_ref()
@@ -2038,8 +2094,10 @@ impl App {
                     &display_text(self.grid, self.monitor_hz, &self.vrr),
                 ),
             };
-            (pacing, text)
-        });
+            Some((pacing, text))
+        } else {
+            None
+        };
         let shown = self.shown.as_mut()?;
         // The menus' gate note, for three seconds after a refusal, or an F12 capture's note.
         let note = (m.refused)
@@ -2087,7 +2145,7 @@ impl App {
         let bar_painter = &mut self.bar_painter;
         let front = &mut self.front;
         let restoring = &self.restoring;
-        let panel_out = if live_panel
+        let mut panel_out = if live_panel
             && let Some(f) = front.as_mut()
             && let Some(w) = &mut f.window
         {
@@ -2097,8 +2155,8 @@ impl App {
             {
                 r.wait.cancel();
             }
-            if action.is_some() {
-                self.pending_panel_action = action;
+            if let Some(action) = action {
+                self.pending_panel_actions.push_back(action);
             }
             Some(out)
         } else {
@@ -2141,7 +2199,7 @@ impl App {
                     }
                     _ => {}
                 }
-                if let (Some(out), Some(f)) = (panel_out, front.as_mut())
+                if let (Some(out), Some(f)) = (panel_out.take(), front.as_mut())
                     && let Some(pw) = &mut f.window
                 {
                     sub = Some(pw.paint_over(gpu, out, view, w, h));
@@ -2155,6 +2213,11 @@ impl App {
         } else {
             shown.present_frame(gpu, &frame, scan)
         };
+        if let (Some(out), Some(f)) = (panel_out, self.front.as_mut())
+            && let Some(pw) = &mut f.window
+        {
+            pw.defer_deltas(out.textures_delta);
+        }
         self.cursor.set_bar_rect(drawn_bar);
         if self.last_image.is_none()
             && !FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -2188,7 +2251,7 @@ impl App {
             },
         );
         if live_panel {
-            self.apply_live_panel_settings();
+            self.panel_settings_dirty = true;
         }
         Some((
             latency::FrameTimes {
@@ -2478,7 +2541,8 @@ impl App {
         self.console_view = None;
         self.last_image = None;
         self.still = None;
-        self.pending_panel_action = None;
+        self.pending_panel_actions.clear();
+        self.panel_settings_dirty = false;
         self.panel_was_paused = false;
         self.sync_cursor(Instant::now());
     }
@@ -2510,12 +2574,19 @@ impl App {
         self.inputs.keyboard = Default::default();
         self.inputs.rumble([false; 4]);
         self.pending_sample = None;
-        self.pending_panel_action = None;
+        self.pending_panel_actions.clear();
+        self.panel_settings_dirty = false;
         // End any active replay rewind: its release event won't reach the viewer once paneled.
         self.cancel_rewind();
-        // What the controllers hold as it opens (the Z that opened it) does nothing in it.
-        self.pad_nav.reset(&self.inputs.read());
-        self.last_panel_poll = Instant::now();
+        // What the controllers hold as it opens (the Z that opened it) does nothing in it, and
+        // any delayed inputs already queued for Melee are replaced with connected-port neutral.
+        let pads = self.inputs.read();
+        self.panel_port_err = pads.map(|p| p.err);
+        self.delay.neutralize(self.neutral_pads());
+        self.pad_nav.reset(&pads);
+        let now = Instant::now();
+        self.last_panel_poll = now;
+        self.last_controllers_look = now - pad_nav::POLL;
         self.panel_was_paused = self.panel_pauses();
         if self.panel_was_paused {
             self.live.reset_pacing_gap();
@@ -2534,16 +2605,17 @@ impl App {
         f.panel.controllers.stop();
         let s = f.panel.settings.clone();
         s.keep();
-        self.pending_panel_action = None;
+        self.pending_panel_actions.clear();
+        self.panel_settings_dirty = false;
         let was_paused = std::mem::take(&mut self.panel_was_paused);
         if was_paused {
             self.apply(&s);
         } else {
-            // Unpaused Settings already live-applied display/audio/latency/pacing changes; finish
-            // any pending renderer rebuild and sync controller/recording settings without resetting
-            // clocks or queues needlessly.
+            // Unpaused Settings already live-applied display/audio/latency/pacing changes; poll
+            // any ready renderer rebuild without stalling live gameplay, and sync controller and
+            // recording settings without resetting clocks or queues needlessly.
             self.apply_live_panel_settings();
-            self.follow_kind(true);
+            self.follow_kind(false);
             self.inputs.set_config(s.controllers.clone());
             self.args.record = s.record;
             self.args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
@@ -2605,9 +2677,17 @@ impl App {
             f.panel.tab == front::Tab::Controllers && f.panel.controllers.phob_stick_live()
         });
         let inputs = &mut self.inputs;
-        let navs = self
-            .pad_nav
-            .poll(capturing, ignore_stick, || inputs.read(), Instant::now());
+        let port_err = &mut self.panel_port_err;
+        let navs = self.pad_nav.poll(
+            capturing,
+            ignore_stick,
+            || {
+                let pads = inputs.read();
+                *port_err = pads.map(|p| p.err);
+                pads
+            },
+            Instant::now(),
+        );
         let (Some(f), Some(shown)) = (&mut self.front, &self.shown) else {
             return;
         };
@@ -2686,6 +2766,9 @@ impl App {
             if sh.fullscreen() != new.fullscreen {
                 sh.set_fullscreen(new.fullscreen);
             }
+        }
+        if change.present {
+            self.update_refresh();
         }
         self.redraw |= change.redraws();
         self.displayed = Some(new);
@@ -2851,10 +2934,20 @@ impl App {
 
     /// Populates the panel's live view state (session info, wait meter, CRT telemetry + pacing
     /// snapshot, and Controllers devices) prior to drawing either paused or composited live.
-    fn sync_panel_state(&mut self) {
+    fn sync_panel_state(&mut self, shared_pacing: Option<&latency::PacingSnapshot>) {
         let live_running = self.panel_open() && !self.panel_pauses();
         let target_ms = self.target_frame_ms();
-        let pacing = self.live.pacing_snapshot(target_ms);
+        let on_advanced = self
+            .front
+            .as_ref()
+            .is_some_and(|f| f.panel.tab == front::Tab::Advanced);
+        let pacing = if let Some(p) = shared_pacing {
+            p.clone()
+        } else if on_advanced {
+            self.live.pacing_snapshot(target_ms)
+        } else {
+            latency::PacingSnapshot::default()
+        };
         let (measured_input_ms, measured_shown_ms, shown_measured, live_adapter_hz) =
             self.live.snapshot();
         let refresh_hz = self
@@ -2906,9 +2999,14 @@ impl App {
             live_running,
         };
         // The Controllers tab: the devices there are now, and what the one being rebound holds.
+        // Throttled to `pad_nav::POLL` so live high-refresh rendering doesn't re-enumerate USB/SDL
+        // every present.
         if f.panel.tab == front::Tab::Controllers
             && let Some(inputs) = self.inputs.as_mut()
+            && (now >= self.last_controllers_look + pad_nav::POLL
+                || f.panel.controllers.capturing().is_some())
         {
+            self.last_controllers_look = now;
             let c = &mut f.panel.controllers;
             c.devices = inputs.look(&f.panel.settings.controllers);
             c.adapter.clone_from(&inputs.adapter);
@@ -3000,12 +3098,14 @@ impl App {
         if self.front.is_none() || self.shown.is_none() {
             return;
         }
-        self.sync_panel_state();
+        self.sync_panel_state(None);
         let (Some(f), Some(shown)) = (&mut self.front, &mut self.shown) else {
             return;
         };
         let Some(w) = &mut f.window else { return };
         let action = w.redraw(&self.gpu, shown, &mut f.panel, self.last_image.as_ref());
+        // Drain OS present-feedback completions while paused so they don't pile up.
+        let _ = shown.displayed();
         if w.take_cancel()
             && let Some(r) = &self.restoring
         {
@@ -3167,6 +3267,7 @@ impl App {
         if self.booting.is_some() {
             return;
         }
+        self.finish_loading();
         if self.replay.is_some() {
             self.drop_session();
         } else {
@@ -3505,6 +3606,7 @@ impl App {
         // The state the frames go on from is the session's as the viewer left it.
         self.paced.state_changed();
         self.hold = jit::Hold::default();
+        self.live.reset_pacing_gap();
         self.start_clock();
         self.start_pacing(self.pacing_mode());
         self.viewer_sound();
@@ -3532,6 +3634,7 @@ impl App {
             self.queue_row(None, p);
         }
         self.hold = jit::Hold::default();
+        self.live.reset_pacing_gap();
         self.viewer_sound();
     }
 
@@ -4369,18 +4472,22 @@ impl ApplicationHandler for App {
             return;
         }
         self.sync_cursor(Instant::now());
-        if let Some(action) = self.pending_panel_action.take() {
+        if std::mem::take(&mut self.panel_settings_dirty) {
+            self.apply_live_panel_settings();
+        }
+        while let Some(action) = self.pending_panel_actions.pop_front() {
             self.act(action, event_loop);
             if self.quit {
                 return;
             }
         }
-        // While Settings is open and unpaused, poll controller navigation and renderer rebuilds
-        // alongside live gameplay.
+        // Poll any background renderer rebuild unconditionally so closing unpaused Settings
+        // still picks up the rebuilt renderer once ready without stalling gameplay.
+        if self.rebuild.busy() {
+            self.follow_kind(false);
+        }
+        // While Settings is open and unpaused, poll controller navigation alongside live gameplay.
         if self.panel_open() && !self.panel_pauses() {
-            if self.rebuild.busy() {
-                self.follow_kind(false);
-            }
             let now = Instant::now();
             if now >= self.last_panel_poll + pad_nav::POLL {
                 self.last_panel_poll = now;
@@ -4428,13 +4535,20 @@ impl ApplicationHandler for App {
                 let next_tick = self.run_due();
                 if self.ended()
                     || self.panel_asked()
-                    || self.pending_panel_action.is_some()
+                    || !self.pending_panel_actions.is_empty()
+                    || self.panel_settings_dirty
                     || self.panel_pauses()
                 {
                     break;
                 }
                 let next = self.draw_due().map_or(next_tick, |f| f.min(next_tick));
-                if self.pending_panel_action.is_some() || self.panel_pauses() {
+                if !self.pending_panel_actions.is_empty()
+                    || self.panel_settings_dirty
+                    || self.panel_pauses()
+                {
+                    break;
+                }
+                if self.panel_open() && Instant::now() >= self.last_panel_poll + pad_nav::POLL {
                     break;
                 }
                 // A frame held through a scene's load shows when the load's length has passed.
@@ -4467,7 +4581,10 @@ impl ApplicationHandler for App {
                 }
                 timing::sleep_until(next);
             }
-            if let Some(action) = self.pending_panel_action.take() {
+            if std::mem::take(&mut self.panel_settings_dirty) {
+                self.apply_live_panel_settings();
+            }
+            while let Some(action) = self.pending_panel_actions.pop_front() {
                 self.act(action, event_loop);
                 if self.quit {
                     return;
@@ -5045,8 +5162,12 @@ fn run(
         live: latency::Live::default(),
         overlay: None,
         overlay_mode: latency::OverlayMode::Off,
-        pending_panel_action: None,
+        pending_panel_actions: VecDeque::new(),
+        session_lent: false,
+        panel_settings_dirty: false,
+        panel_port_err: [melee_sim::input::pad::ERR_NO_CONTROLLER; 4],
         last_panel_poll: Instant::now(),
+        last_controllers_look: Instant::now(),
         panel_was_paused: false,
         last_live_audio: None,
         probe: args.probe_flash.then(probe::Flash::new),

@@ -183,6 +183,27 @@ impl Hooks {
         self.asked = true;
     }
 
+    /// Masks buttons and stick deflection still held from closing the settings panel on fresh
+    /// controller reads *before* they enter an added-input-delay queue.
+    pub fn mask_held(&mut self, pads: &mut PadData) {
+        for (i, p) in pads.iter_mut().enumerate() {
+            if p.err != 0 {
+                self.held[i] = 0;
+                self.stick[i] = false;
+                continue;
+            }
+            self.held[i] &= p.button;
+            p.button &= !self.held[i];
+            if self.stick[i] {
+                if centred(p) {
+                    self.stick[i] = false;
+                } else {
+                    (p.stick_x, p.stick_y) = (0, 0);
+                }
+            }
+        }
+    }
+
     /// The panel closed with the controllers at `pads`: the ports in `drove`, the ones that
     /// worked the panel, hand the game none of what they still hold.
     pub fn after_panel(&mut self, pads: &PadData, drove: [bool; 4]) {
@@ -398,5 +419,23 @@ mod tests {
         let out = run(&mut h, Place::Options, pressing(0, TRIGGER_Z));
         assert_eq!(out[0].button, 0);
         assert!(!h.asked);
+    }
+
+    /// Masking held inputs works directly on `PadData` (used by unpaused Settings ticks).
+    #[test]
+    fn mask_held_suppresses_post_panel_buttons_without_touching_place() {
+        let mut h = Hooks::default();
+        let mut pads = pressing(0, BUTTON_B);
+        pads[0].stick_x = 90;
+        h.after_panel(&pads, [true, false, false, false]);
+        h.mask_held(&mut pads);
+        assert_eq!(pads[0].button, 0);
+        assert_eq!(pads[0].stick_x, 0);
+        // Once released, a fresh press passes through.
+        let mut released = pressing(0, 0);
+        h.mask_held(&mut released);
+        let mut fresh = pressing(0, BUTTON_B);
+        h.mask_held(&mut fresh);
+        assert_eq!(fresh[0].button, BUTTON_B);
     }
 }

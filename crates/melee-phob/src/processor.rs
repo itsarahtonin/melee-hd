@@ -113,9 +113,10 @@ impl Processor {
     }
 
     /// Takes another profile (or the same one changed): the filters keep their history; a
-    /// calibration in progress is cancelled and the calibration revision resets to 0.
+    /// calibration in progress is cancelled (restoring saved stick parameters before comparing)
+    /// and the calibration revision resets to 0.
     pub fn set_profile(&mut self, profile: Profile) {
-        self.cal = None;
+        self.cancel_calibration();
         self.revision = 0;
         if profile.a != self.profile.a {
             self.a = params(&profile.a);
@@ -606,5 +607,19 @@ mod tests {
             (reset_angle - base_angle).abs() < 1e-4,
             "B should reset notch to baseline live: base={base_angle}, reset={reset_angle}"
         );
+    }
+
+    #[test]
+    fn set_profile_cancels_in_progress_calibration() {
+        let mut p = Processor::new(Profile::default());
+        p.calibrate(WhichStick::A);
+        assert!(p.calibration().is_some());
+        let other = Profile {
+            a: Some(StickCal::default()),
+            ..Profile::default()
+        };
+        p.set_profile(other.clone());
+        assert!(p.calibration().is_none());
+        assert_eq!(p.profile(), &other);
     }
 }

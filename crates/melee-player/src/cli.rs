@@ -364,7 +364,14 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
                 a.given.present = true;
             }
             "--added-delay" => {
-                a.added_delay = value()?.parse().map_err(|_| "--added-delay FRAMES")?;
+                let f: u32 = value()?.parse().map_err(|_| "--added-delay 0..=15")?;
+                if f > melee_input::Delay::MAX_FRAMES {
+                    return Err(format!(
+                        "--added-delay must be 0..={}",
+                        melee_input::Delay::MAX_FRAMES
+                    ));
+                }
+                a.added_delay = f;
                 a.given.added_delay = true;
             }
             "--sim-delay" => {

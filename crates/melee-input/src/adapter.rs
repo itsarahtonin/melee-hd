@@ -334,14 +334,29 @@ impl Inner {
         };
         let mut first = true;
         let mut data = [0; MAX_REPORT];
+        let mut timeouts = 0u32;
         loop {
             if self.stop.load(Ordering::Acquire) {
                 let _ = link.send(&[RUMBLE, 0, 0, 0, 0]);
                 return Err("closed".into());
             }
             let Some((len, at)) = link.next(&mut data)? else {
+                timeouts += 1;
+                // Five consecutive 100 ms timeouts (~500 ms with zero HID/USB reports): treat the
+                // endpoint as stalled, clear cached inputs so held sticks/buttons release, and
+                // reconnect instead of holding stale gameplay inputs indefinitely.
+                if !first && timeouts >= 5 {
+                    let mut s = self.lock();
+                    s.report = None;
+                    s.ports = Default::default();
+                    s.sent = [false; 4];
+                    drop(s);
+                    let _ = link.send(&[RUMBLE, 0, 0, 0, 0]);
+                    return Err("adapter stalled (no reports for 500 ms)".into());
+                }
                 continue;
             };
+            timeouts = 0;
             let data = &data[..len];
             let rumble = {
                 let mut s = self.lock();
