@@ -265,6 +265,18 @@ pub const STOPS: &[(&str, &str)] = &[
         "the box being played is one of the bracket's 64",
     ),
     (
+        "fn_8018F74C past the bracket",
+        "the box being updated is one of the bracket's 64",
+    ),
+    (
+        "fn_8018F888 past the bracket",
+        "the box being queried is one of the bracket's 64",
+    ),
+    (
+        "fn_8018FA24 past the bracket",
+        "the box being queried is one of the bracket's 64",
+    ),
+    (
         "the debug menu's Global Data Edit past the card data",
         "debug code, reached only at a raised debug level (milestone 5's task 19, the developer setting), which the player doesn't raise",
     ),
