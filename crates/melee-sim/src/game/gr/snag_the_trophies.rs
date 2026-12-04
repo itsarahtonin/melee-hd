@@ -289,7 +289,7 @@ pub fn done(game: &mut Game, stand: Option<GObjId>) -> bool {
 /// The coins' touches of the stand's collision joint in a collision pass, applied after it in
 /// order ([`CoinTouch::apply`]).
 #[derive(Default)]
-pub struct CoinTouch(Vec<(GroundId, GObjId, f32)>);
+pub struct CoinTouch(crate::inline_vec::InlineVec<Option<(GroundId, GObjId, f32)>, 4>);
 
 impl CoinTouch {
     /// An item's collision (`x34_flags.b1234` 5) at `x` touching the stand `g`'s joint.
@@ -302,7 +302,7 @@ impl CoinTouch {
         x: f32,
     ) {
         if let (5, Some(o), true) = (coll_kind, owner, item) {
-            self.0.push((g, o, x));
+            self.0.push(Some((g, o, x)));
         }
     }
 
@@ -312,7 +312,7 @@ impl CoinTouch {
     #[doc(alias = "grFigureGet_80219B10")]
     pub fn apply(self, r: &mut Running) {
         use super::super::it::kinds::trophycoin;
-        for (g, coin, x) in self.0 {
+        for &(g, coin, x) in self.0.iter().flatten() {
             if super::super::it::item(r.game, coin).kind != ItKind::Trophy
                 || r.game.grounds[g.0].u.figureget().coins_landed >= 3
             {

@@ -510,12 +510,10 @@ impl Running<'_> {
         } else {
             self.game.tou.tm.stage as i32
         };
-        let players: Vec<(u8, i32, u8)> = (0..4)
-            .map(|i| {
-                let m = self.game.tou.tm.match_players[i];
-                (m.slot_type, ckind_of(i32::from(m.icon)), m.color)
-            })
-            .collect();
+        let players: [(u8, i32, u8); 4] = std::array::from_fn(|i| {
+            let m = self.game.tou.tm.match_players[i];
+            (m.slot_type, ckind_of(i32::from(m.icon)), m.color)
+        });
         self.tou_preload_match(stage, &players, true);
     }
 

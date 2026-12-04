@@ -952,7 +952,9 @@ pub fn arena_event(game: &mut Game, arg: i32) -> bool {
 /// in order. Its only effects are the maze's two flags, which nothing in a pass reads, so they
 /// happen in the original's order.
 #[derive(Debug, Default)]
-pub struct SymbolTouch(Vec<(super::super::handles::GroundId, Option<GObjId>)>);
+pub struct SymbolTouch(
+    crate::inline_vec::InlineVec<Option<(super::super::handles::GroundId, Option<GObjId>)>, 4>,
+);
 
 impl SymbolTouch {
     /// A fighter's collision (`x34_flags.b1234` 1) standing on a symbol's floor (ground kind 2)
@@ -965,7 +967,7 @@ impl SymbolTouch {
         kind: i32,
     ) {
         if coll_kind == 1 && kind == 2 {
-            self.0.push((g, owner));
+            self.0.push(Some((g, owner)));
         }
     }
 
@@ -974,7 +976,7 @@ impl SymbolTouch {
     /// `xCC`.
     #[doc(alias = "onJointCollision@8020AD58")]
     pub fn apply(self, game: &mut Game) {
-        for (g, owner) in self.0 {
+        for &(g, owner) in self.0.iter().flatten() {
             let owner = owner.expect("a symbol's floor touched by no fighter");
             let slot = i32::from(game.fighter(owner).player_idx);
             if Some(owner) == game.player_entity(slot) {

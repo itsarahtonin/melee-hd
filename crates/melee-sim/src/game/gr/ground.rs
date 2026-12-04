@@ -1162,22 +1162,24 @@ pub fn trophy_point(game: &mut Game, data: &Archives) -> i32 {
         return -1;
     }
     let tables = tables.expect("ground.c: a point list");
-    let mut vals = Vec::new();
+    let mut vals = [0i32; 32];
+    let mut count = 0usize;
     for i in 0..n as u32 {
         let e = tables.at(12 * i);
         let max = data.u32(e.at(8)) as i32;
         for j in 0..max.max(0) as u32 {
             let p = data.ptr(e.at(4)).expect("ground.c: a point list's ids");
             let val = i32::from(data.u16(p.at(4 * j + 2)) as i16);
-            if (220..252).contains(&val) && vals.len() < 32 {
-                vals.push(val);
+            if (220..252).contains(&val) && count < 32 {
+                vals[count] = val;
+                count += 1;
             }
         }
     }
-    if vals.is_empty() {
+    if count == 0 {
         return -1;
     }
-    let i = game.objs.rng.below(vals.len() as i32);
+    let i = game.objs.rng.below(count as i32);
     vals[i as usize]
 }
 

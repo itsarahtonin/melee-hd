@@ -676,7 +676,7 @@ pub fn break_block(r: &mut Running, gobj: GObjId, ix: usize) {
 /// collision stays, and a pass draws no random numbers, makes no effects and plays no sounds),
 /// so they happen in the original's order.
 #[derive(Debug, Default)]
-pub struct Bumps(Vec<u8>);
+pub struct Bumps(crate::inline_vec::InlineVec<u8, 8>);
 
 impl Bumps {
     /// A brick block's ceiling touched, `fn_801FBEB8`: a block hit from below fast enough
@@ -696,7 +696,7 @@ impl Bumps {
 
     /// Gives the bumps, in order.
     pub fn apply(self, r: &mut Running) {
-        for id in self.0 {
+        for &id in self.0.iter() {
             let gobj = map_gobj(r.game, MAP_STAGE).expect("Ground_GetMapGObj(3)");
             give_up(r, gobj, id.into());
             break_block(r, gobj, id.into());

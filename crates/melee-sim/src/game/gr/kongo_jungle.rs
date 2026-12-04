@@ -514,7 +514,7 @@ pub fn bridge(r: &mut Running, gobj: GObjId, _first: bool) {
 /// given their kicks once the pass returns: the callback runs mid-pass with the stage's state
 /// out of reach, and nothing in a pass reads a plank's speed.
 #[derive(Debug, Default)]
-pub struct Kicks(Vec<u8>);
+pub struct Kicks(crate::inline_vec::InlineVec<u8, 8>);
 
 impl Kicks {
     /// The bridge's landing callback, `fn_801D7700`: a fighter or an item (collision kind 1
@@ -548,7 +548,7 @@ impl Kicks {
             return;
         }
         let kick = reg(param(game).f(data, KICK));
-        for i in self.0 {
+        for &i in self.0.iter() {
             let pl = &mut game.gr.kongo.planks[i as usize];
             pl.speed = mem(fp::fmadds(reg(DEG_TO_RAD), kick, reg(pl.speed)));
         }

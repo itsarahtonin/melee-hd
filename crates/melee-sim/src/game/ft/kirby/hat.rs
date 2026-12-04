@@ -54,11 +54,12 @@ impl Running<'_> {
     fn kb_load_hat(&mut self, gobj: GObjId, kind: i32) {
         let f = self.game.fighter_id(gobj);
         let copy = self.game.ft.kirby.copies[kind as usize].expect("a copy without its data");
-        let list = DObjListId(
-            self.game
-                .fighter_dobj_lists
-                .alloc(vec![None; MAX_SECOND_DOBJS]),
-        );
+        let list = DObjListId(self.game.fighter_dobj_lists.alloc_stale(Vec::new()));
+        {
+            let slots = &mut self.game.fighter_dobj_lists[list.0];
+            slots.resize(MAX_SECOND_DOBJS, None);
+            slots.fill(None);
+        }
         let addr = crate::hsd::heap::obj_alloc(crate::hsd::heap::Kind::FighterX2040);
         self.game.fighter_dobj_lists.set_addr(list.0, addr);
         self.game.fighters[f.0]
@@ -384,11 +385,12 @@ impl Running<'_> {
         let copy = self.game.ft.kirby.copies[kind as usize].expect("a copy without its data");
         self.kb_hat_add_parts(f, kind, copy);
         for off in [u::HAT_DOBJS, u::HAT_DOBJS2] {
-            let l = DObjListId(
-                self.game
-                    .fighter_dobj_lists
-                    .alloc(vec![None; MAX_SECOND_DOBJS]),
-            );
+            let l = DObjListId(self.game.fighter_dobj_lists.alloc_stale(Vec::new()));
+            {
+                let slots = &mut self.game.fighter_dobj_lists[l.0];
+                slots.resize(MAX_SECOND_DOBJS, None);
+                slots.fill(None);
+            }
             let addr = crate::hsd::heap::obj_alloc(crate::hsd::heap::Kind::FighterX2040);
             self.game.fighter_dobj_lists.set_addr(l.0, addr);
             self.game.fighters[f.0].u.set_dobj_list_at(off, Some(l));

@@ -609,11 +609,16 @@ pub fn draw_speed(r: &mut Running, g: GroundId) -> (i32, i32) {
     let stkind = super::stage::stkind(r.game);
     let prm = param(r.game);
     let rest = r.game.grounds[g.0].u.icemt_scroll().speed_rests;
-    let list: Vec<i32> = (0..12)
-        .filter(|&i| rest[i as usize] == 0 && (stkind != super::StKind::Icemt212 || i >= 4))
-        .collect();
-    assert!(!list.is_empty(), "gricemt.c: 2077: max");
-    let n = list.len() as i32;
+    let mut list = [0i32; 12];
+    let mut n = 0usize;
+    for i in 0..12 {
+        if rest[i as usize] == 0 && (stkind != super::StKind::Icemt212 || i >= 4) {
+            list[n] = i;
+            n += 1;
+        }
+    }
+    assert!(n > 0, "gricemt.c: 2077: max");
+    let n = n as i32;
     let chosen = list[if n != 0 {
         r.game.objs.rng.below(n) as usize
     } else {
@@ -976,8 +981,11 @@ pub fn make_blocks(r: &mut Running, gobj: GObjId, parts: &[i32]) {
         parts.len() <= 20,
         "gricemt.c: 2004: block_num<=BLOCK_COLL_JOBJ_MAX"
     );
-    let parents: Vec<Option<JObjId>> = parts.iter().map(|&d| nth_joint(r.game, gobj, d)).collect();
-    for (i, parent) in parents.into_iter().enumerate() {
+    let mut parents = [None; 20];
+    for (slot, &d) in parents.iter_mut().zip(parts.iter()) {
+        *slot = nth_joint(r.game, gobj, d);
+    }
+    for (i, &parent) in parents[..parts.len()].iter().enumerate() {
         assert!(parent.is_some(), "gricemt.c: 2019: coll_jobj");
         let block = jobj::load_joint(&mut r.game.objs, r.data, desc);
         assert!(block.is_some(), "gricemt.c: 2022: block_jobj");

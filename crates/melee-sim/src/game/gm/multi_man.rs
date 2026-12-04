@@ -913,8 +913,8 @@ impl Running<'_> {
             let t = (i as i32) - r.multi_man_in().0;
             t.max(0) + r.game.multi_man.kos_early
         };
-        self.game.multi_man.record.kos = kos(self) as i16 as u16;
         let k = kos(self);
+        self.game.multi_man.record.kos = k as i16 as u16;
         self.multi_man_counter(mode, k);
         let next = self.game.multi_man.table[i].wait_for;
         if next == WAITING {

@@ -821,6 +821,9 @@ impl Running<'_> {
                 let b = &self.game.tou.bracket[idx];
                 let seat = (0..4).find(|&i| b.slots[i].rank == 0).unwrap_or(4);
                 let src_i = self.tou_current_box();
+                if src_i >= 64 {
+                    crate::game::code::unported_call("fn_8018F74C past the bracket");
+                }
                 self.tou_winner_moves_on(src_i, seat);
                 self.game.tou.tm.cur_option = 0x27;
             }
@@ -1166,11 +1169,17 @@ impl Running<'_> {
     #[doc(alias = "fn_8018F888")]
     pub fn tou_light_box(&mut self) {
         let i = self.tou_current_box();
+        if i >= 64 {
+            crate::game::code::unported_call("fn_8018F888 past the bracket");
+        }
         self.game.tou.bracket[i].color[1] = 0;
         if self.game.tou.tm.rank != 5 {
             return;
         }
         let i = self.tou_current_box();
+        if i + 1 >= 64 {
+            crate::game::code::unported_call("fn_8018F888 past the bracket");
+        }
         self.game.tou.bracket[i + 1].color[1] = 0;
     }
 
@@ -1179,6 +1188,9 @@ impl Running<'_> {
     #[doc(alias = "fn_8018FA24")]
     pub fn tou_match_players(&mut self) {
         let i = self.tou_current_box();
+        if i >= 64 {
+            crate::game::code::unported_call("fn_8018FA24 past the bracket");
+        }
         let mut count = 0u8;
         for p in 0..4 {
             let s = self.game.tou.bracket[i].slots[p];

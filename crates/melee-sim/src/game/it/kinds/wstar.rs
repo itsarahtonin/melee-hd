@@ -111,7 +111,12 @@ fn attr(r: &Running, gobj: GObjId, off: u32) -> melee_data::archive::DataRef {
 pub fn ride_anim(r: &mut Running, gobj: GObjId) -> Option<melee_data::archive::DataRef> {
     let count = r.data.u32(attr(r, gobj, 0x24)) as i32;
     let last = i32::from(r.game.it.warp_star_last_anim);
-    let candidates: Vec<i32> = (0..count).filter(|&i| i != last).collect();
+    let mut candidates = crate::inline_vec::InlineVec::<i32, 8>::empty();
+    for i in 0..count {
+        if i != last {
+            candidates.push(i);
+        }
+    }
     let n = candidates.len() as i32;
     let picked = candidates[r.game.objs.rng.below(n) as usize];
     r.game.it.warp_star_last_anim = picked as i8;

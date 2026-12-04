@@ -16,7 +16,7 @@ use crate::vec::Vec3;
 /// A kind drawn from the table without containers, `it_8026F3AC`.
 #[doc(alias = "it_8026F3AC")]
 pub fn pick(game: &mut Game) -> i32 {
-    super::spawn::pick_kind(game, |g| &mut g.it.spawn.no_containers)
+    super::spawn::pick_kind(game, |s| &mut s.no_containers)
 }
 
 /// What [`drop_contents`] dropped (`it_8026F3D4_arg1_t`): whether it stopped at a kind that
@@ -37,7 +37,7 @@ pub fn drop_contents(r: &mut Running, gobj: GObjId, n: i32, same: bool) -> Dropp
         kind: -1,
         gobj: None,
     };
-    let mut kinds = Vec::new();
+    let mut kinds = crate::inline_vec::InlineVec::<i32, 8>::empty();
     let pos = item(r.game, gobj).pos;
     for _ in 0..n {
         if !same || out.kind == -1 {
@@ -132,8 +132,7 @@ pub fn drop_monster(
     if r.game.objs.rng.below(chance) != 0 {
         return None;
     }
-    let table = r.game.it.spawn.monsters.clone();
-    let kind = super::spawn::pick(r.game, &table);
+    let kind = super::spawn::pick_with_rng(&mut r.game.objs.rng, &r.game.it.spawn.monsters);
     let g = spawn_at(r, gobj, ItKind::from_raw(kind), pos)?;
     let vel = vel.unwrap_or_else(|| random_pop(r.game, r.data, g));
     item_mut(r.game, g).vel = vel;

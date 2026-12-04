@@ -482,19 +482,15 @@ pub fn shut(r: &mut Running, gobj: GObjId, on: bool) {
     let Some(j) = nth_joint(r.game, gobj, 0x53) else {
         return;
     };
-    let mut items = Vec::new();
-    let mut cur = r.game.world.first_in(super::super::it::P_LINK_ITEM);
-    while let Some(c) = cur {
-        items.push(c);
-        cur = r.game.world.gobj(c).next;
-    }
     if on {
         jobj::clear_flags_all(&mut r.game.objs.jobjs, Some(j), jobj::HIDDEN);
         r.game.geometry_mut().enable_joint(0x3C);
         r.game.geometry_mut().enable_joint(0x33);
-        for item in items {
-            if super::super::it::item(r.game, item).kind == ItKind::StageHurtbox {
-                material::item_hurtbox_on(r.game, item);
+        let mut cur = r.game.world.first_in(super::super::it::P_LINK_ITEM);
+        while let Some(c) = cur {
+            cur = r.game.world.gobj(c).next;
+            if super::super::it::item(r.game, c).kind == ItKind::StageHurtbox {
+                material::item_hurtbox_on(r.game, c);
             }
         }
         for id in 0xC..=0xF {
@@ -504,9 +500,11 @@ pub fn shut(r: &mut Running, gobj: GObjId, on: bool) {
         jobj::set_flags_all(&mut r.game.objs.jobjs, Some(j), jobj::HIDDEN);
         r.game.geometry_mut().disable_joint(0x3C);
         r.game.geometry_mut().disable_joint(0x33);
-        for item in items {
-            if super::super::it::item(r.game, item).kind == ItKind::StageHurtbox {
-                material::item_hurtbox_off(r.game, item);
+        let mut cur = r.game.world.first_in(super::super::it::P_LINK_ITEM);
+        while let Some(c) = cur {
+            cur = r.game.world.gobj(c).next;
+            if super::super::it::item(r.game, c).kind == ItKind::StageHurtbox {
+                material::item_hurtbox_off(r.game, c);
             }
         }
         for id in 0xC..=0xF {

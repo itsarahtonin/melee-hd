@@ -1288,16 +1288,19 @@ pub fn remove_splash(r: &mut Running, gobj: GObjId) {
 pub fn show_pop(r: &mut Running) -> bool {
     let z = &r.game.gr.zebes;
     let stale = &mut r.game.objs.stale_reads;
-    let candidates: Vec<usize> = (0..20)
-        .filter(|&i| {
-            let b = &z.bubbles[i];
-            b.state == 1 && i != 0 && i != 6 && b.pop(stale).is_none()
-        })
-        .collect();
-    if candidates.is_empty() {
+    let mut candidates = [0usize; 20];
+    let mut n = 0usize;
+    for i in 0..20 {
+        let b = &z.bubbles[i];
+        if b.state == 1 && i != 0 && i != 6 && b.pop(stale).is_none() {
+            candidates[n] = i;
+            n += 1;
+        }
+    }
+    if n == 0 {
         return false;
     }
-    let pick = r.game.objs.rng.below(candidates.len() as i32);
+    let pick = r.game.objs.rng.below(n as i32);
     let sel = candidates[pick as usize];
     let Some(pop) = super::ground::load_map_joint(r.game, r.data, 2, 0) else {
         return false;

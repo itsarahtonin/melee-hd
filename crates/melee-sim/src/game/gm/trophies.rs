@@ -190,7 +190,10 @@ impl Running<'_> {
     #[doc(alias = "Toy_80305058")]
     pub fn toy_draw(&mut self, class: i32, also: i32, marked: i32, chance: f32) -> i32 {
         let t = self.trophy_tables();
-        let (mut held, mut new) = (Vec::new(), Vec::new());
+        let mut held = [0i32; TROPHY_COUNT];
+        let mut held_len = 0usize;
+        let mut new = [0i32; TROPHY_COUNT];
+        let mut new_len = 0usize;
         for i in 0..TROPHY_COUNT {
             if !self.trophy_winnable(&t, i) {
                 continue;
@@ -209,15 +212,17 @@ impl Running<'_> {
                 continue;
             }
             if f as u8 != 0 {
-                held.push(i as i32);
+                held[held_len] = i as i32;
+                held_len += 1;
             } else {
-                new.push(i as i32);
+                new[new_len] = i as i32;
+                new_len += 1;
             }
         }
-        if held.is_empty() && new.is_empty() {
+        if held_len == 0 && new_len == 0 {
             return -1;
         }
-        let use_new = if reg(chance) >= reg(100.0) || held.is_empty() {
+        let use_new = if reg(chance) >= reg(100.0) || held_len == 0 {
             true
         } else {
             let rng = &mut self.game.objs.rng;
@@ -225,10 +230,10 @@ impl Running<'_> {
             let n = rng.below(100);
             fp::fadds(fp::frsp(f64::from(n)), reg(f)) < reg(chance)
         };
-        let from = if use_new && !new.is_empty() {
-            &new
+        let from = if use_new && new_len != 0 {
+            &new[..new_len]
         } else {
-            &held
+            &held[..held_len]
         };
         let idx = self.game.objs.rng.below(from.len() as i32);
         from[if idx > from.len() as i32 {

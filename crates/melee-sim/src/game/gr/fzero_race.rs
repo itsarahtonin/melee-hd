@@ -458,19 +458,21 @@ pub fn reset_cars(r: &mut Running, gobj: GObjId) {
 #[doc(alias = "grBigBlueRoute_8020C530")]
 pub fn pick_car(r: &mut Running, gobj: GObjId) -> i32 {
     let g = ground_of(r.game, gobj);
-    let free = |r: &mut Running| -> Vec<usize> {
+    let count = {
         let v = r.game.grounds[g.0].u.bigblueroute_cars();
-        (0..CARS).filter(|&i| !v.cars[i].out()).collect()
+        (0..CARS).filter(|&i| !v.cars[i].out()).count() as i32
     };
-    let count = free(r).len() as i32;
     if count == 0 {
         return -1;
     }
     let mut n = r.game.objs.rng.below(count);
-    for i in free(r) {
-        n -= 1;
-        if n < 0 {
-            return i as i32;
+    let v = r.game.grounds[g.0].u.bigblueroute_cars();
+    for i in 0..CARS {
+        if !v.cars[i].out() {
+            n -= 1;
+            if n < 0 {
+                return i as i32;
+            }
         }
     }
     panic!("grbigblueroute.c:741: 0");

@@ -103,7 +103,12 @@ pub fn bisect(val: i32, weights: &[u16], lo: i32, hi: i32) -> i32 {
 /// A weighted draw from a table, `it_8026C65C`.
 #[doc(alias = "it_8026C65C")]
 pub fn pick(game: &mut Game, table: &PickTable) -> i32 {
-    let val = game.objs.rng.below(i32::from(table.total));
+    pick_with_rng(&mut game.objs.rng, table)
+}
+
+/// Like [`pick`], borrowing `rng` and `table` separately so callers don't clone `PickTable`.
+pub fn pick_with_rng(rng: &mut crate::rng::Rng, table: &PickTable) -> i32 {
+    let val = rng.below(i32::from(table.total));
     let i = bisect(
         val,
         table.weights.as_deref().expect("a table without weights"),
@@ -123,9 +128,9 @@ pub fn poke_balls_full(game: &Game) -> bool {
 /// Draws a kind from a table, `it_8026C75C`; -1 for none. While no more Poké Balls may
 /// appear, a table ending in one draws without it.
 #[doc(alias = "it_8026C75C")]
-pub fn pick_kind(game: &mut Game, which: fn(&mut Game) -> &mut PickTable) -> i32 {
+pub fn pick_kind(game: &mut Game, which: fn(&mut Tables) -> &mut PickTable) -> i32 {
     let full = poke_balls_full(game);
-    let t = which(game);
+    let t = which(&mut game.it.spawn);
     if t.total == 0 {
         return -1;
     }
@@ -142,11 +147,9 @@ pub fn pick_kind(game: &mut Game, which: fn(&mut Game) -> &mut PickTable) -> i32
             t.size = t.size.wrapping_sub(1);
         }
     }
-    let table = which(game).clone();
-    let kind = pick(game, &table);
+    let kind = pick_with_rng(&mut game.objs.rng, t);
     match saved {
         Some(total) => {
-            let t = which(game);
             t.total = total;
             t.size = t.size.wrapping_add(1);
             if kind == ItKind::PokeBall { -1 } else { kind }
@@ -169,7 +172,7 @@ pub fn proc_spawn(r: &mut Running, _gobj: GObjId) {
     if sp.timer != 0 {
         return;
     }
-    let kind = pick_kind(r.game, |g| &mut g.it.spawn.spawner.table);
+    let kind = pick_kind(r.game, |s| &mut s.spawner.table);
     if kind != -1
         && let Some(pos) = spawn_point(r.game, r.data)
     {

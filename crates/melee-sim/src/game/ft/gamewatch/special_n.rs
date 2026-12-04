@@ -97,8 +97,15 @@ impl Running<'_> {
             let (var1, var2) = (p.u + u::CHEF_VAR1, p.u + u::CHEF_VAR2);
             let fp = self.game.fighter(gobj);
             let (last, before) = (fp.u_i32(var1), fp.u_i32(var2));
-            let choices: Vec<i32> = (0..5).filter(|&i| i != last && i != before).collect();
-            let pick = self.game.objs.rng.below(choices.len() as i32);
+            let mut choices = [0i32; 5];
+            let mut n_choices = 0usize;
+            for i in 0..5 {
+                if i != last && i != before {
+                    choices[n_choices] = i;
+                    n_choices += 1;
+                }
+            }
+            let pick = self.game.objs.rng.below(n_choices as i32);
             let sausage = choices[pick as usize];
             let fp = self.game.fighter_mut(gobj);
             fp.set_u_i32(var2, last);
