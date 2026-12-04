@@ -456,6 +456,8 @@ pub fn linearize_cal(
 ) -> ([f32; NOTCHES + 1], [f32; NOTCHES + 1]) {
     let (mut out_x, mut out_y) = (*in_x, *in_y);
     if in_x[0] == 0.0 && in_y[0] == 0.0 {
+        p.fit_coeffs_x = [0.0; FIT_ORDER + 1];
+        p.fit_coeffs_y = [0.0; FIT_ORDER + 1];
         for i in [0, 1, 3, 4, 5] {
             out_x[i] = 0.0;
             out_y[i] = 0.0;

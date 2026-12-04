@@ -475,11 +475,20 @@ impl<S: GamepadState> Reader for GamepadReader<'_, S> {
             Source::Button(b) => {
                 let value = self.state.button_value(b);
                 let held = self.state.is_pressed(b) || self.taps.contains(&b);
+                let analog_trigger = matches!(
+                    b,
+                    gilrs::Button::LeftTrigger2 | gilrs::Button::RightTrigger2
+                );
                 Reading {
                     axis: if held { reach } else { value * 127.0 },
                     trigger: travel(value),
-                    // A trigger clicks at the end of its travel, as a GameCube trigger's does.
-                    pressed: if click { value > 0.95 } else { held },
+                    // An analog trigger clicks at the end of its travel, as a GameCube trigger's
+                    // does; digital buttons mapped to L/R click use `held` so latched taps fire.
+                    pressed: if click && analog_trigger {
+                        value > 0.95
+                    } else {
+                        held
+                    },
                 }
             }
             Source::Axis(a, pos) => {
@@ -494,7 +503,7 @@ impl<S: GamepadState> Reader for GamepadReader<'_, S> {
                 Reading {
                     axis,
                     trigger: travel(half),
-                    pressed: half >= 0.5,
+                    pressed: if click { half > 0.95 } else { half >= 0.5 },
                 }
             }
             Source::Key(_) | Source::Gc(_) => Reading::default(),
@@ -1074,6 +1083,79 @@ mod tests {
         assert_eq!(
             Source::parse("axis:LeftStickX-"),
             Some(Source::Axis(gilrs::Axis::LeftStickX, false))
+        );
+    }
+
+    #[test]
+    fn trigger_click_uses_taps_for_digital_buttons_and_threshold_for_analog_triggers_and_axes() {
+        struct FakePad {
+            l2: f32,
+            axis: f32,
+        }
+        impl GamepadState for FakePad {
+            fn is_pressed(&self, _b: gilrs::Button) -> bool {
+                false
+            }
+            fn button_value(&self, b: gilrs::Button) -> f32 {
+                if b == gilrs::Button::LeftTrigger2 {
+                    self.l2
+                } else {
+                    0.0
+                }
+            }
+            fn axis_value(&self, _a: gilrs::Axis) -> f32 {
+                self.axis
+            }
+        }
+
+        let pad = FakePad { l2: 0.7, axis: 0.7 };
+        let reader = GamepadReader {
+            state: &pad,
+            taps: &[gilrs::Button::South, gilrs::Button::LeftTrigger2],
+            exact: false,
+        };
+        // Digital button mapped to L/R click fires on latched tap even when current value is 0.
+        assert!(
+            reader
+                .read(&Source::Button(gilrs::Button::South), true, 127.0)
+                .pressed
+        );
+        // Analog trigger requires > 0.95 travel to click, even if tapped.
+        assert!(
+            !reader
+                .read(&Source::Button(gilrs::Button::LeftTrigger2), true, 127.0)
+                .pressed
+        );
+        // Axis mapped to L/R click requires > 0.95 (not 0.5), while normal digital button uses >= 0.5.
+        assert!(
+            !reader
+                .read(&Source::Axis(gilrs::Axis::LeftZ, true), true, 127.0)
+                .pressed
+        );
+        assert!(
+            reader
+                .read(&Source::Axis(gilrs::Axis::LeftZ, true), false, 127.0)
+                .pressed
+        );
+
+        let full = FakePad {
+            l2: 0.98,
+            axis: 0.98,
+        };
+        let full_reader = GamepadReader {
+            state: &full,
+            taps: &[],
+            exact: false,
+        };
+        assert!(
+            full_reader
+                .read(&Source::Button(gilrs::Button::LeftTrigger2), true, 127.0)
+                .pressed
+        );
+        assert!(
+            full_reader
+                .read(&Source::Axis(gilrs::Axis::LeftZ, true), true, 127.0)
+                .pressed
         );
     }
 }

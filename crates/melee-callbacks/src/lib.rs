@@ -505,9 +505,6 @@ impl Gen<'_> {
         {
             body_tokens = quote!({ let #b: u32 = #raw; #body_tokens });
         }
-        if self.sig.code_ref && idents(&body_tokens).contains(&addr.to_string()) {
-            body_tokens = quote!({ let #addr = crate::game::handles::CodeRef(#raw); #body_tokens });
-        }
         let body_tokens = rename_self(body_tokens);
         // The preamble statements the body names, and what they name in turn.
         let mut used: Vec<String> = idents(&body_tokens);
@@ -538,12 +535,18 @@ impl Gen<'_> {
                 s => rename_self(s.to_token_stream()),
             })
             .collect();
-        let all: Vec<String> = {
+        let mut all: Vec<String> = {
             let mut v = used.clone();
             for p in &pre {
                 v.extend(idents(p));
             }
             v
+        };
+        let addr_bind = if self.sig.code_ref && all.contains(&addr.to_string()) {
+            all.push(raw.to_string());
+            quote!(let #addr = crate::game::handles::CodeRef(#raw);)
+        } else {
+            quote!()
         };
         let params: Vec<Tokens> = self
             .sig
@@ -562,12 +565,12 @@ impl Gen<'_> {
         let value = match value {
             Value::Then(t) => {
                 let t = rename_self(t.clone());
-                quote!({ #(#pre)* #body_tokens; #t })
+                quote!({ #addr_bind #(#pre)* #body_tokens; #t })
             }
-            Value::Plain => quote!({ #(#pre)* #body_tokens }),
+            Value::Plain => quote!({ #addr_bind #(#pre)* #body_tokens }),
             Value::Some => {
                 let kind = self.kind.to_string();
-                quote!({ #(#pre)* ::core::option::Option::expect(#body_tokens, #kind) })
+                quote!({ #addr_bind #(#pre)* ::core::option::Option::expect(#body_tokens, #kind) })
             }
         };
         quote_spanned! {body.span()=> |#(#params),*| #value }

@@ -337,11 +337,13 @@ fn poll_resets_hard_ffw_between_replays_and_poll_wait_is_nonblocking() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench/fox-fox-fd.slp");
     let full = std::fs::read(&bench).unwrap();
     let raw_len = u32::from_be_bytes(full[11..15].try_into().unwrap()) as usize;
-    let mut partial = full[..4096.min(15 + raw_len)].to_vec();
+    let mut partial_mid_gecko = full[..4096.min(15 + raw_len)].to_vec();
+    partial_mid_gecko[11..15].copy_from_slice(&0u32.to_be_bytes());
+    let mut partial = full[..65536.min(15 + raw_len)].to_vec();
     partial[11..15].copy_from_slice(&0u32.to_be_bytes());
     let slp_a = dir.join("live.slp");
     let slp_b = dir.join("next.slp");
-    std::fs::write(&slp_a, &partial).unwrap();
+    std::fs::write(&slp_a, &partial_mid_gecko).unwrap();
     std::fs::write(&slp_b, &full).unwrap();
 
     let comm_path = dir.join("comm.json");
@@ -355,7 +357,16 @@ fn poll_resets_hard_ffw_between_replays_and_poll_wait_is_nonblocking() {
     )
     .unwrap();
     let mut player = crate::comm::Player::new(&comm_path, false, Box::new(Vec::<u8>::new()));
+    assert!(
+        player.poll().is_none(),
+        "mirror replay must defer loading while split GECKO_LIST is incomplete"
+    );
+    std::fs::write(&slp_a, &partial).unwrap();
     let loaded_a = player.poll().expect("load mirror replay A");
+    assert!(
+        !loaded_a.replay.gecko_codes.is_empty(),
+        "loaded mirror replay must carry its complete Gecko list"
+    );
     // Mirror mode starts fast-forwarding; read an earlier frame so hard_ffw stays true.
     assert!(player.read(-123, 50));
 

@@ -315,10 +315,29 @@ pub fn derive(input: DeriveInput) -> syn::Result<Tokens> {
         None => quote!(None),
     };
     // A tail's pads, like its fields, give the C struct's offsets.
-    let pads = opts.pads.iter().map(|(a, n)| {
-        let a = a - opts.from * 8;
-        quote!((#a, #n))
-    });
+    let base_bits = opts
+        .from
+        .checked_mul(8)
+        .ok_or_else(|| syn::Error::new_spanned(name, "`from` bit offset overflows u32"))?;
+    let size_bits = size
+        .checked_mul(8)
+        .ok_or_else(|| syn::Error::new_spanned(name, "`size` bit length overflows u32"))?;
+    let mut pads = Vec::with_capacity(opts.pads.len());
+    for &(a, n) in &opts.pads {
+        let rel = a.checked_sub(base_bits).ok_or_else(|| {
+            syn::Error::new_spanned(
+                name,
+                format!("pad bit offset {a} precedes `from` ({base_bits} bits)"),
+            )
+        })?;
+        if rel.checked_add(n).is_none_or(|end| end > size_bits) {
+            return Err(syn::Error::new_spanned(
+                name,
+                format!("pad ({a}, {n}) runs past struct size ({size_bits} bits)"),
+            ));
+        }
+        pads.push(quote!((#rel, #n)));
+    }
     let checks = spans.iter().enumerate().map(|(i, (start, end, fname))| {
         let past = format!("{name}.{fname} runs past the struct's size");
         let into = format!(

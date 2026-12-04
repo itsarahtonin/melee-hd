@@ -108,6 +108,10 @@ pub struct Replay {
     /// The frame of the last `FRAME_START` or `PRE_FRAME` event (0 when none), matching Slippi
     /// Dolphin's `GetLatestIndex`.
     pub latest_index: i32,
+    /// Whether `PAYLOAD_SIZES` declares Slippi 3.7+ 8-byte `FRAME_BOOKEND` finalization payloads.
+    pub has_bookend_finalization: bool,
+    /// The highest finalized frame reported by `FRAME_BOOKEND` (Slippi >= 3.7.0), if any.
+    pub latest_finalized_frame: Option<i32>,
     /// The first byte of the last `GAME_END` event, if one was present.
     pub game_end_method: Option<u8>,
 }
@@ -340,11 +344,22 @@ impl LiveParser {
         if !parser.has_game_start {
             return Err(ReplayError::Truncated);
         }
-        let (unlocks, played_on) = crate::metadata::unlocks_and_played_on(file);
-        replay.unlocks = unlocks;
-        replay.played_on = played_on;
-        parser.metadata_parsed =
-            raw_end.is_some() && file.len() > raw_end.unwrap_or(0) && file.last() == Some(&b'}');
+        // Defer booting a live replay while a split message (such as split `GECKO_LIST`) is still
+        // in flight, or while a declared `GECKO_LIST` has not yet arrived before any frames.
+        if !parser.split.is_empty()
+            || (raw_end.is_none()
+                && parser.sizes[usize::from(event::GECKO_LIST)].is_some()
+                && replay.gecko_codes.is_empty()
+                && replay.frames.is_empty()
+                && !replay.game_ended)
+        {
+            return Err(ReplayError::Truncated);
+        }
+        if let Some((unlocks, played_on)) = crate::metadata::parse_unlocks_and_played_on(file) {
+            replay.unlocks = unlocks;
+            replay.played_on = played_on;
+            parser.metadata_parsed = true;
+        }
         Ok((replay, parser))
     }
 
@@ -447,8 +462,9 @@ impl LiveParser {
                 filled += n;
             }
             meta_buf.truncate(1 + filled);
-            if meta_buf.last() == Some(&b'}') {
-                let (unlocks, played_on) = crate::metadata::unlocks_and_played_on(&meta_buf);
+            if let Some((unlocks, played_on)) =
+                crate::metadata::parse_unlocks_and_played_on(&meta_buf)
+            {
                 if unlocks.is_some() {
                     replay.unlocks = unlocks;
                 }
@@ -633,7 +649,7 @@ impl Replay {
     }
 
     fn frame_mut(&mut self, frame: i32) -> Result<&mut Frame, ReplayError> {
-        if !self.frames.contains_key(&frame) && self.frames.len() >= MAX_FRAMES {
+        if self.frames.len() >= MAX_FRAMES && !self.frames.contains_key(&frame) {
             return Err(ReplayError::TooLarge);
         }
         Ok(self.frames.entry(frame).or_default())
@@ -650,6 +666,17 @@ impl Replay {
             at: 0,
         };
         match command {
+            event::PAYLOAD_SIZES => {
+                if let Some(table) = payload.get(1..) {
+                    for entry in table.as_chunks::<3>().0 {
+                        if entry[0] == event::FRAME_BOOKEND
+                            && u16::from_be_bytes([entry[1], entry[2]]) >= 8
+                        {
+                            self.has_bookend_finalization = true;
+                        }
+                    }
+                }
+            }
             event::GAME_START => {
                 if payload.len() < MIN_GAME_START_BYTES {
                     return Err(ReplayError::Truncated);
@@ -694,6 +721,16 @@ impl Replay {
                     self.sheik_start[port] = true;
                 }
                 self.frame_mut(frame)?.complete = true;
+            }
+            event::FRAME_BOOKEND => {
+                if payload.len() >= 8 {
+                    let _frame = r.u32() as i32;
+                    let finalized = r.u32() as i32;
+                    self.latest_finalized_frame = Some(
+                        self.latest_finalized_frame
+                            .map_or(finalized, |prev| prev.max(finalized)),
+                    );
+                }
             }
             event::GAME_END => {
                 self.game_ended = true;
@@ -993,14 +1030,28 @@ mod tests {
 
         let tmp =
             std::env::temp_dir().join(format!("melee_slippi_live_test_{}.slp", std::process::id()));
-        // Start with the first ~4 KiB (past PAYLOAD_SIZES + GAME_START, mid-event).
+        // Start at 4 KiB (past PAYLOAD_SIZES + GAME_START, mid-split GECKO_LIST): `LiveParser::start`
+        // must defer until the split Gecko list completes so playback never boots without codes.
         let mut written = 4096.min(live_bytes.len());
-        std::fs::write(&tmp, &live_bytes[..written]).unwrap();
-        let (mut replay, mut parser) =
-            LiveParser::start(&std::fs::read(&tmp).unwrap()).expect("live start");
+        let mut step = 137usize;
+        let (mut replay, mut parser) = loop {
+            std::fs::write(&tmp, &live_bytes[..written]).unwrap();
+            match LiveParser::start(&live_bytes[..written]) {
+                Ok(started) => break started,
+                Err(ReplayError::Truncated) if written < live_bytes.len() => {
+                    written = (written + step).min(live_bytes.len());
+                    step = (step * 3 + 17).min(16384);
+                }
+                Err(e) => panic!("live start: {e:?}"),
+            }
+        };
+        assert_eq!(
+            replay.gecko_codes, expected.gecko_codes,
+            "live replay must have the complete Gecko list before starting playback"
+        );
 
         // Append uneven chunks (137, 251, 997, 8192 bytes...) to cut right through events.
-        let mut step = 137usize;
+        step = 137;
         while written < live_bytes.len() {
             let next = (written + step).min(live_bytes.len());
             {
@@ -1104,6 +1155,115 @@ mod tests {
             parser.extend_file(&mut replay, &mut f),
             Err(LiveError::Reset)
         ));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn live_parser_defers_split_gecko_waits_for_full_metadata_and_tracks_bookend() {
+        let gs_len = MIN_GAME_START_BYTES as u16;
+        let sm_len = (SPLIT_MESSAGE_DATA_LEN + 4) as u16;
+        let raw_header = vec![
+            event::PAYLOAD_SIZES,
+            19,
+            event::GAME_START,
+            (gs_len >> 8) as u8,
+            (gs_len & 0xFF) as u8,
+            event::GECKO_LIST,
+            0,
+            0,
+            event::SPLIT_MESSAGE,
+            (sm_len >> 8) as u8,
+            (sm_len & 0xFF) as u8,
+            event::POST_FRAME,
+            0,
+            MIN_POST_FRAME_BYTES as u8,
+            event::FRAME_BOOKEND,
+            0,
+            8,
+            event::GAME_END,
+            0,
+            2,
+        ];
+        let mut gs = vec![0u8; MIN_GAME_START_BYTES];
+        gs[0] = 3;
+        gs[1] = 14;
+
+        // 1. Live file with GECKO_LIST declared in PAYLOAD_SIZES but not yet written defers start.
+        let mut slp = b"{U\x03raw[$U#l\0\0\0\0".to_vec();
+        slp.extend_from_slice(&raw_header);
+        slp.push(event::GAME_START);
+        slp.extend_from_slice(&gs);
+        assert!(matches!(
+            LiveParser::start(&slp),
+            Err(ReplayError::Truncated)
+        ));
+
+        // 2. Partial split GECKO_LIST (last_message = 0) still defers start.
+        let mut sm1 = vec![0u8; SPLIT_MESSAGE_DATA_LEN + 4];
+        sm1[..4].copy_from_slice(&[0xC2, 0x01, 0x02, 0x03]);
+        sm1[SPLIT_MESSAGE_DATA_LEN..SPLIT_MESSAGE_DATA_LEN + 2]
+            .copy_from_slice(&4u16.to_be_bytes());
+        sm1[SPLIT_MESSAGE_DATA_LEN + 2] = event::GECKO_LIST;
+        sm1[SPLIT_MESSAGE_DATA_LEN + 3] = 0;
+        slp.push(event::SPLIT_MESSAGE);
+        slp.extend_from_slice(&sm1);
+        assert!(matches!(
+            LiveParser::start(&slp),
+            Err(ReplayError::Truncated)
+        ));
+
+        // 3. Final split chunk completes GECKO_LIST and allows LiveParser::start.
+        let mut sm2 = vec![0u8; SPLIT_MESSAGE_DATA_LEN + 4];
+        sm2[..4].copy_from_slice(&[0x04, 0x05, 0x06, 0x07]);
+        sm2[SPLIT_MESSAGE_DATA_LEN..SPLIT_MESSAGE_DATA_LEN + 2]
+            .copy_from_slice(&4u16.to_be_bytes());
+        sm2[SPLIT_MESSAGE_DATA_LEN + 2] = event::GECKO_LIST;
+        sm2[SPLIT_MESSAGE_DATA_LEN + 3] = 1;
+        slp.push(event::SPLIT_MESSAGE);
+        slp.extend_from_slice(&sm2);
+        let (mut replay, mut parser) = LiveParser::start(&slp).expect("complete gecko starts live");
+        assert_eq!(
+            replay.gecko_codes,
+            vec![0xC2, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
+        );
+        assert!(replay.has_bookend_finalization);
+        assert_eq!(replay.latest_finalized_frame, None);
+
+        // 4. Append POST_FRAME(-123) and FRAME_BOOKEND(-123, -124) then FRAME_BOOKEND(-122, -123).
+        let tmp = std::env::temp_dir().join(format!(
+            "melee_slippi_live_bookend_meta_{}.slp",
+            std::process::id()
+        ));
+        slp.push(event::POST_FRAME);
+        slp.extend_from_slice(&GAME_FIRST_FRAME.to_be_bytes());
+        slp.extend_from_slice(&[0, 0, 0]);
+        slp.push(event::FRAME_BOOKEND);
+        slp.extend_from_slice(&GAME_FIRST_FRAME.to_be_bytes());
+        slp.extend_from_slice(&(GAME_FIRST_FRAME - 1).to_be_bytes());
+        std::fs::write(&tmp, &slp).unwrap();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        assert!(parser.extend_file(&mut replay, &mut f).unwrap());
+        assert_eq!(replay.latest_finalized_frame, Some(GAME_FIRST_FRAME - 1));
+
+        slp.push(event::FRAME_BOOKEND);
+        slp.extend_from_slice(&(GAME_FIRST_FRAME + 1).to_be_bytes());
+        slp.extend_from_slice(&GAME_FIRST_FRAME.to_be_bytes());
+        // Finalize raw length, then write a partial metadata object ending on an inner `}`.
+        let raw_len = (slp.len() - 15) as u32;
+        slp[11..15].copy_from_slice(&raw_len.to_be_bytes());
+        slp.extend_from_slice(b"U\x08metadata{U\x07players{}");
+        std::fs::write(&tmp, &slp).unwrap();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        assert!(parser.extend_file(&mut replay, &mut f).unwrap());
+        assert_eq!(replay.latest_finalized_frame, Some(GAME_FIRST_FRAME));
+        assert_eq!(replay.played_on, None);
+
+        // Completing the metadata object later must still parse `playedOn`.
+        slp.extend_from_slice(b"U\x08playedOnSU\x08melee-hd}}");
+        std::fs::write(&tmp, &slp).unwrap();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        assert!(parser.extend_file(&mut replay, &mut f).unwrap());
+        assert_eq!(replay.played_on.as_deref(), Some("melee-hd"));
         let _ = std::fs::remove_file(&tmp);
     }
 }

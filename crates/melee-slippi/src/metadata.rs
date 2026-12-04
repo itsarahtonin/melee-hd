@@ -81,14 +81,23 @@ pub fn played_on(file: &[u8]) -> Option<String> {
 
 /// Both `unlocks` and `playedOn` from a `.slp` file's metadata in a single UBJSON pass.
 pub fn unlocks_and_played_on(file: &[u8]) -> (Option<Unlocks>, Option<String>) {
+    parse_unlocks_and_played_on(file).unwrap_or((None, None))
+}
+
+/// Like [`unlocks_and_played_on`], returning `None` when the file does not yet hold a complete
+/// top-level UBJSON object containing a `metadata` object (e.g. a live `.slp` whose trailing
+/// metadata is still being written).
+pub(crate) fn parse_unlocks_and_played_on(
+    file: &[u8],
+) -> Option<(Option<Unlocks>, Option<String>)> {
     let mut r = Ubjson::new(file);
-    let Some(Value::Object(top)) = r.value() else {
-        return (None, None);
+    let Value::Object(top) = r.value()? else {
+        return None;
     };
-    let Some(Value::Object(meta)) = field(&top, "metadata") else {
-        return (None, None);
+    let Value::Object(meta) = field(&top, "metadata")? else {
+        return None;
     };
-    (unlocks_from(meta), played_on_from(meta))
+    Some((unlocks_from(meta), played_on_from(meta)))
 }
 
 fn unlocks_from(meta: &[(String, Value)]) -> Option<Unlocks> {

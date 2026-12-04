@@ -151,7 +151,7 @@ pub fn compress(slp: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::InvalidSlp);
     }
     let others_at = start_end;
-    if meta_at < others_at {
+    if meta_at < others_at || meta_at - others_at > MAX_EVENTS_SIZE {
         return Err(Error::InvalidSlp);
     }
 

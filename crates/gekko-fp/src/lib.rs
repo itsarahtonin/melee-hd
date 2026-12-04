@@ -161,7 +161,7 @@ pub(crate) fn round_c(c: f64) -> f64 {
     } else {
         (0xFFFF_FFFF_F800_0000, 0x800_0000)
     };
-    f64::from_bits((bits & keep) + (bits & round))
+    f64::from_bits((bits & keep).wrapping_add(bits & round))
 }
 
 /// Which fused multiply-add [`mul_add`] takes: [`UNDETECTED`] before the first, then
@@ -636,5 +636,21 @@ pub fn stfs_ftz(x: f64) -> u32 {
         (((x >> 32) & 0xC000_0000) | ((x >> 29) & 0x3FFF_FFFF)) as u32
     } else {
         ((x >> 32) & 0x8000_0000) as u32
+    }
+}
+
+#[cfg(test)]
+mod round_c_tests {
+    use super::*;
+
+    #[test]
+    fn round_c_does_not_overflow_on_max_nan_bits() {
+        let prev = fp_mode();
+        let max_nan = f64::from_bits(u64::MAX);
+        for mode in [FpMode::Hardware, FpMode::Slippi] {
+            set_fp_mode(mode);
+            assert_eq!(round_c(max_nan).to_bits(), 0);
+        }
+        set_fp_mode(prev);
     }
 }

@@ -638,11 +638,14 @@ pub fn read_replay(path: &Path) -> Result<Replay, String> {
 /// subsequent live-growth polls read only newly appended bytes.
 fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    match LiveParser::start(&bytes) {
-        Ok((replay, parser)) => Ok((replay, Some(parser))),
-        Err(_) => Replay::parse_playback(&bytes)
+    if melee_slippi::slpz::is_slpz(&bytes) {
+        Replay::parse_playback(&bytes)
             .map(|r| (r, None))
-            .map_err(|e| format!("{}: {e}", path.display())),
+            .map_err(|e| format!("{}: {e}", path.display()))
+    } else {
+        LiveParser::start(&bytes)
+            .map(|(r, p)| (r, Some(p)))
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -672,7 +675,7 @@ pub fn stdout() -> Box<dyn Write + Send> {
 struct LiveWait {
     next: i32,
     since: Instant,
-    last_latest: i32,
+    last_progress: (i32, Option<i32>),
     last_stat: Option<(u64, Option<SystemTime>)>,
 }
 
@@ -864,18 +867,18 @@ impl Player {
             return true;
         }
         let path = PathBuf::from(&self.comm.current.path);
-        let latest_before = latest_index(replay);
+        let progress_before = (latest_index(replay), replay.latest_finalized_frame);
         let wait = self.live_wait.get_or_insert(LiveWait {
             next: index,
             since: now,
-            last_latest: latest_before,
+            last_progress: progress_before,
             last_stat: None,
         });
         if wait.next != index {
             *wait = LiveWait {
                 next: index,
                 since: now,
-                last_latest: latest_before,
+                last_progress: progress_before,
                 last_stat: None,
             };
         }
@@ -892,10 +895,10 @@ impl Player {
                 return true;
             }
         }
-        let latest = latest_index(replay);
+        let progress = (latest_index(replay), replay.latest_finalized_frame);
         let wait = self.live_wait.as_mut().expect("live wait");
-        if latest > wait.last_latest {
-            wait.last_latest = latest;
+        if progress > wait.last_progress {
+            wait.last_progress = progress;
             wait.since = now;
         }
         if now.saturating_duration_since(wait.since) > PATIENCE {
@@ -953,11 +956,14 @@ pub fn step(
     use melee_sim::game::playback::Playback;
     let next = Playback::next_index(&m.game);
     if !holds(replay, next) && !player.ends_at(next) {
-        let mut since = (Instant::now(), latest_index(replay));
+        let mut since = (
+            Instant::now(),
+            (latest_index(replay), replay.latest_finalized_frame),
+        );
         player.wait_for(replay, next, |replay| {
-            let latest = latest_index(replay);
-            if latest > since.1 {
-                since = (Instant::now(), latest);
+            let progress = (latest_index(replay), replay.latest_finalized_frame);
+            if progress > since.1 {
+                since = (Instant::now(), progress);
             }
             since.0.elapsed() > PATIENCE
         });
@@ -1015,9 +1021,19 @@ pub fn split_long_values(args: Vec<String>) -> Vec<String> {
 }
 
 /// Whether the replay answers a read of frame `index` without waiting: it holds the frame
-/// complete, or its game ended (reads past it end the replay).
+/// complete (and finalized when Slippi 3.7+ `FRAME_BOOKEND` finalization is active), or its game
+/// ended (reads past it end the replay).
 pub fn holds(r: &Replay, index: i32) -> bool {
-    r.game_ended || r.frames.get(&index).is_some_and(|f| f.complete)
+    if r.game_ended {
+        return true;
+    }
+    if r.has_bookend_finalization
+        && r.version_at_least(3, 7)
+        && r.latest_finalized_frame.is_none_or(|fin| index > fin)
+    {
+        return false;
+    }
+    r.frames.get(&index).is_some_and(|f| f.complete)
 }
 
 /// The device's answers for a replay played from the comm file: the replay's, but the end past
@@ -1520,5 +1536,32 @@ mod tests {
         assert!(c.is_new_replay());
         assert!(c.load_game().is_some());
         assert_eq!(c.current.game_station, "Stream A");
+    }
+
+    #[test]
+    fn holds_waits_for_bookend_finalization_on_live_slippi_3_7_streams() {
+        let mut r = Replay {
+            version: [3, 14, 0, 0],
+            has_bookend_finalization: true,
+            ..Replay::default()
+        };
+        let frame = melee_slippi::replay::Frame {
+            complete: true,
+            ..Default::default()
+        };
+        r.frames.insert(10, frame);
+
+        // Before any FRAME_BOOKEND arrives, frame 10 is still rollbackable.
+        assert!(!holds(&r, 10));
+        // Bookend finalized only through frame 9: frame 10 is still held back.
+        r.latest_finalized_frame = Some(9);
+        assert!(!holds(&r, 10));
+        // Bookend finalized through frame 10: now safe to feed.
+        r.latest_finalized_frame = Some(10);
+        assert!(holds(&r, 10));
+        // GAME_END overrides waiting for further bookends.
+        r.latest_finalized_frame = Some(8);
+        r.game_ended = true;
+        assert!(holds(&r, 10));
     }
 }

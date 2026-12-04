@@ -291,15 +291,17 @@ impl Processor {
             let raw_out = self
                 .sticks
                 .read(raw, true, true, &s, &n, &self.a, &self.c, step, false);
+            let a_ready = self.profile.a.is_some() && usable_fit(&self.a);
+            let c_ready = self.profile.c.is_some() && usable_fit(&self.c);
             let a_cal = if stick == WhichStick::A {
-                !measuring || self.profile.a.is_some()
+                (!measuring && usable_fit(&self.a)) || a_ready
             } else {
-                self.profile.a.is_some()
+                a_ready
             };
             let c_cal = if stick == WhichStick::C {
-                !measuring || self.profile.c.is_some()
+                (!measuring && usable_fit(&self.c)) || c_ready
             } else {
-                self.profile.c.is_some()
+                c_ready
             };
             let mut sticks = self.sticks.out;
             for (cal, k) in [(a_cal, 0), (c_cal, 2)] {
@@ -347,8 +349,11 @@ impl Processor {
                 .sticks
                 .read(raw, true, true, &s, &n, &self.a, &self.c, -1, false);
             let mut sticks = self.sticks.out;
-            // An uncalibrated stick sends the controller's own values, about its origin.
-            for (cal, k) in [(self.profile.a.is_some(), 0), (self.profile.c.is_some(), 2)] {
+            let a_ready = self.profile.a.is_some() && usable_fit(&self.a);
+            let c_ready = self.profile.c.is_some() && usable_fit(&self.c);
+            // An uncalibrated stick (or one whose polynomial fit failed) sends the controller's
+            // own values about its origin rather than a zero-fit output offset to +50/+50.
+            for (cal, k) in [(a_ready, 0), (c_ready, 2)] {
                 if !cal {
                     sticks[k] = passthrough(k);
                     sticks[k + 1] = passthrough(k + 1);
@@ -359,12 +364,12 @@ impl Processor {
             let a = [sticks[0] as i32 - 127, sticks[1] as i32 - 127];
             let c = [sticks[2] as i32 - 127, sticks[3] as i32 - 127];
             let u = raw_out.unfiltered;
-            let a_unfiltered = if self.profile.a.is_some() {
+            let a_unfiltered = if a_ready {
                 [u[0], u[1]]
             } else {
                 [a[0] as f32, a[1] as f32]
             };
-            let c_unfiltered = if self.profile.c.is_some() {
+            let c_unfiltered = if c_ready {
                 [u[2], u[3]]
             } else {
                 [c[0] as f32, c[1] as f32]
@@ -387,6 +392,13 @@ impl Processor {
             }
         }
     }
+}
+
+/// Whether `p` holds a usable non-zero polynomial linearization fit on both axes.
+/// A failed or uninitialized calibration leaves `fit_coeffs_*` all zero, which would map any
+/// raw coordinate to `0.0` before the `linearize` shift and produce a stuck `+50/+50` output.
+fn usable_fit(p: &StickParams) -> bool {
+    !p.fit_coeffs_x.iter().all(|&v| v == 0.0) && !p.fit_coeffs_y.iter().all(|&v| v == 0.0)
 }
 
 #[cfg(test)]
@@ -659,6 +671,27 @@ mod tests {
             p.revision(),
             3,
             "disconnect reset must preserve completed calibration revision so UI still persists it"
+        );
+    }
+
+    #[test]
+    fn failed_or_zero_fit_calibration_falls_back_to_passthrough() {
+        let profile = Profile {
+            a: Some(StickCal::default()),
+            ..Profile::default()
+        };
+        let mut p = Processor::new(profile);
+        let input = Input {
+            buttons: 0,
+            sticks: [128, 128, 128, 128],
+            sliders: [0, 0],
+            origin: [128, 128, 128, 128],
+        };
+        let out = p.process(&input, 8.0);
+        assert_eq!(
+            (out.sticks[0], out.sticks[1]),
+            (127, 127),
+            "degenerate all-zero calibration must pass through centered origin instead of +50/+50"
         );
     }
 }

@@ -339,6 +339,9 @@ impl Inner {
             #[cfg(not(target_os = "macos"))]
             Err(e) => return Err(e),
         };
+        // Explicitly silence motors on (re)open so a motor left running across reconnect/crash
+        // doesn't stay stuck on while `s.sent` starts all-false.
+        let _ = link.send(&[RUMBLE, 0, 0, 0, 0]);
         let mut first = true;
         let mut data = [0; MAX_REPORT];
         let mut last_valid = Instant::now();
@@ -391,13 +394,11 @@ impl Inner {
                 for (w, p) in want.iter_mut().zip(&s.ports) {
                     *w &= p.connected && !p.wireless;
                 }
-                (want != s.sent).then(|| {
-                    s.sent = want;
-                    want
-                })
+                (want != s.sent).then_some(want)
             };
             if let Some(m) = rumble {
                 link.send(&[RUMBLE, m[0] as u8, m[1] as u8, m[2] as u8, m[3] as u8])?;
+                self.lock().sent = m;
             }
         }
     }

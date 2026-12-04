@@ -957,8 +957,8 @@ impl Mounted<'_> {
     }
 
     fn copy_system(&mut self, from: usize, to: usize) {
-        let src = self.work[from * SECTOR..(from + 1) * SECTOR].to_vec();
-        self.work[to * SECTOR..(to + 1) * SECTOR].copy_from_slice(&src);
+        self.work
+            .copy_within(from * SECTOR..(from + 1) * SECTOR, to * SECTOR);
     }
 
     /// `__CARDVerify`, the mount's check: 0, or Broken or Encoding.
@@ -1090,8 +1090,7 @@ impl Mounted<'_> {
         let (s, i) = checksum(&self.work[at..at + SECTOR - 4]);
         put16(&mut self.work, at + 0x1FFC, s);
         put16(&mut self.work, at + 0x1FFE, i);
-        let sector = self.work[at..at + SECTOR].to_vec();
-        self.card.program(1 + cur, &sector);
+        self.card.program(1 + cur, &self.work[at..at + SECTOR]);
         self.copy_system(1 + cur, 1 + (cur ^ 1));
         self.cur_dir = Some(cur ^ 1);
     }
@@ -1105,8 +1104,7 @@ impl Mounted<'_> {
         let (s, i) = checksum(&self.work[at + 4..at + SECTOR]);
         put16(&mut self.work, at, s);
         put16(&mut self.work, at + 2, i);
-        let sector = self.work[at..at + SECTOR].to_vec();
-        self.card.program(3 + cur, &sector);
+        self.card.program(3 + cur, &self.work[at..at + SECTOR]);
         self.copy_system(3 + cur, 3 + (cur ^ 1));
         self.cur_fat = Some(cur ^ 1);
     }

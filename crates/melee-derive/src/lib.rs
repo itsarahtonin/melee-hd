@@ -53,6 +53,9 @@ pub fn derive_clone_from(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let (clone, clone_from) = match &data {
         Data::Struct(s) => {
+            if let Err(err) = check_clone_from_attrs(&s.fields, true) {
+                return err.to_compile_error().into();
+            }
             let (ctor, from) = fields(quote!(#name), &s.fields, quote!(self.), quote!(source.));
             (ctor, from)
         }
@@ -60,6 +63,17 @@ pub fn derive_clone_from(input: TokenStream) -> TokenStream {
             let mut clone_arms = Vec::new();
             let mut from_arms = Vec::new();
             for v in &e.variants {
+                if let Some(attr) = v.attrs.iter().find(|a| a.path().is_ident("clone_from")) {
+                    return syn::Error::new_spanned(
+                        attr,
+                        "#[clone_from(...)] is only supported on named struct fields",
+                    )
+                    .to_compile_error()
+                    .into();
+                }
+                if let Err(err) = check_clone_from_attrs(&v.fields, false) {
+                    return err.to_compile_error().into();
+                }
                 let vname = &v.ident;
                 let path = quote!(#name::#vname);
                 match &v.fields {
@@ -182,6 +196,51 @@ fn fields(ctor: Tokens, f: &Fields, ours: Tokens, theirs: Tokens) -> (Tokens, To
         }
         Fields::Unit => (quote!(#ctor), quote!()),
     }
+}
+
+/// Rejects `#[clone_from(...)]` attributes placed where `CloneFrom` ignores them (enum variants,
+/// tuple structs) or carrying an unrecognized option name.
+fn check_clone_from_attrs(fields: &Fields, allow_named: bool) -> syn::Result<()> {
+    match fields {
+        Fields::Named(f) if allow_named => {
+            for field in &f.named {
+                for attr in &field.attrs {
+                    if !attr.path().is_ident("clone_from") {
+                        continue;
+                    }
+                    let opt = attr.parse_args::<syn::Ident>()?;
+                    if opt != "keep" && opt != "if_changed" && opt != "refill" {
+                        return Err(syn::Error::new_spanned(
+                            opt,
+                            "unknown #[clone_from(...)] option; expected keep, if_changed, or refill",
+                        ));
+                    }
+                }
+            }
+        }
+        Fields::Named(f) => {
+            for field in &f.named {
+                if let Some(attr) = field.attrs.iter().find(|a| a.path().is_ident("clone_from")) {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "#[clone_from(...)] is only supported on named struct fields",
+                    ));
+                }
+            }
+        }
+        Fields::Unnamed(f) => {
+            for field in &f.unnamed {
+                if let Some(attr) = field.attrs.iter().find(|a| a.path().is_ident("clone_from")) {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "#[clone_from(...)] is only supported on named struct fields",
+                    ));
+                }
+            }
+        }
+        Fields::Unit => {}
+    }
+    Ok(())
 }
 
 /// Whether a field is marked `#[clone_from(NAME)]`.
