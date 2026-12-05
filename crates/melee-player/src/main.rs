@@ -4806,6 +4806,9 @@ impl ApplicationHandler for App {
     /// display connection (Wayland's, which its objects live on) still does; the window and the
     /// rest go after `run_app` returns.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(f) = &mut self.front {
+            f.panel.phob.flush_pending_saves_now();
+        }
         self.drain_loading();
         end_feedback(&mut self.shown);
     }
@@ -4813,6 +4816,9 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.quit {
             return;
+        }
+        if let Some(f) = &mut self.front {
+            f.panel.phob.flush_pending_saves();
         }
         if self.lose_at.is_some_and(|t| self.ticks >= t) {
             self.lose_at = None;

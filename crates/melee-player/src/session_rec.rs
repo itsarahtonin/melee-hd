@@ -375,9 +375,14 @@ fn prune_old(dir: &Path, keep: Option<&Path>, now: std::time::SystemTime) {
             Ok(f) => match f.try_lock() {
                 Ok(()) => Some(f),
                 Err(std::fs::TryLockError::WouldBlock) => return,
-                Err(std::fs::TryLockError::Error(_)) => None,
+                Err(std::fs::TryLockError::Error(e))
+                    if e.kind() == std::io::ErrorKind::Unsupported =>
+                {
+                    None
+                }
+                Err(std::fs::TryLockError::Error(_)) => return,
             },
-            Err(_) => None,
+            Err(_) => return,
         }
     };
     let mut old: Vec<(std::time::SystemTime, String, PathBuf)> = std::fs::read_dir(dir)
@@ -444,19 +449,11 @@ fn prune_old(dir: &Path, keep: Option<&Path>, now: std::time::SystemTime) {
         #[cfg(unix)]
         drop(lock_file);
     }
+    // Leave the zero-byte `.prune.lock` in place and release by dropping the file handle:
+    // unlinking a lockfile while held on Unix allows concurrent pruners to lock different inodes.
     if let Some(f) = _prune_lock {
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&prune_lock_path);
-            let _ = f.unlock();
-            drop(f);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = f.unlock();
-            drop(f);
-            let _ = std::fs::remove_file(&prune_lock_path);
-        }
+        let _ = f.unlock();
+        drop(f);
     }
 }
 

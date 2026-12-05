@@ -298,8 +298,11 @@ pub struct State {
     buf: Vec<u8>,
     /// Display lists being run.
     depth: u32,
-    /// Cumulative display-list bytes executed in the current top-level `run`.
+    /// Cumulative display-list bytes executed in the current top-level `run` or `run_records`.
     list_bytes: usize,
+    /// True while executing inside `run_records`, so embedded `Op::Stream` blocks do not reset
+    /// the batch's cumulative display-list byte budget.
+    in_records: bool,
     tracking: std::cell::RefCell<Tracking>,
     fetched: Vec<u8>,
     /// Reusable scratch buffer for `textures_digest` when `Memory::view` returns `None`.
@@ -365,6 +368,7 @@ impl State {
             buf: Vec::new(),
             depth: 0,
             list_bytes: 0,
+            in_records: false,
             tracking: Default::default(),
             fetched: Vec::new(),
             tex_scratch: Vec::new(),
@@ -637,7 +641,7 @@ impl State {
         out: &mut Vec<Produced>,
         digests: bool,
     ) -> usize {
-        if self.depth == 0 {
+        if self.depth == 0 && !self.in_records {
             self.list_bytes = 0;
         }
         if digests && !self.hashing {
@@ -682,15 +686,16 @@ impl State {
                     if rest.len() < 9 {
                         break;
                     }
-                    let (addr, size) = (be32(&rest[1..]), be32(&rest[5..]));
-                    if !digests && mem.draws() && mem.call(self, addr & 0x03FF_FFFF, size) {
+                    let (addr, size) = (be32(&rest[1..]) & 0x03FF_FFFF, be32(&rest[5..]));
+                    self.charge_display_list(addr, size);
+                    if !digests && mem.draws() && mem.call(self, addr, size) {
                         if self.depth == 0 {
                             mem.command(&rest[..9]);
                         }
                         at += 9;
                         continue;
                     }
-                    self.run_list(mem, addr & 0x03FF_FFFF, size, out, digests);
+                    self.run_list_charged(mem, addr, size, out, digests);
                     9
                 }
                 0x61 => {
@@ -772,15 +777,9 @@ impl State {
         });
     }
 
-    /// Runs the display list of `size` bytes at `addr` as the stream's commands.
-    fn run_list(
-        &mut self,
-        mem: &dyn Memory,
-        addr: u32,
-        size: u32,
-        out: &mut Vec<Produced>,
-        digests: bool,
-    ) {
+    /// Validates display-list nesting depth, single-list size, and cumulative per-batch bytes
+    /// before dispatching to either a cached host call (`Memory::call*`) or `run_list_charged`.
+    pub(crate) fn charge_display_list(&mut self, addr: u32, size: u32) {
         assert!(
             self.depth < MAX_DISPLAY_LIST_DEPTH,
             "display list nesting at {addr:#010X} exceeded limit ({MAX_DISPLAY_LIST_DEPTH})"
@@ -795,6 +794,17 @@ impl State {
             "cumulative display list bytes ({}) exceeded limit ({MAX_DISPLAY_LIST_BYTES_PER_RUN})",
             self.list_bytes
         );
+    }
+
+    /// Runs the already-validated display list of `size` bytes at `addr` as the stream's commands.
+    pub(crate) fn run_list_charged(
+        &mut self,
+        mem: &dyn Memory,
+        addr: u32,
+        size: u32,
+        out: &mut Vec<Produced>,
+        digests: bool,
+    ) {
         // The list where the host holds it, else read out.
         let read;
         let list = match mem.view(addr, size as usize) {
@@ -807,11 +817,22 @@ impl State {
             }
         };
         // A display list holds whole commands; the FIFO's parse state is untouched.
+        // Restore depth and FIFO buffer via a drop guard so a caught panic never wedges `depth`.
+        struct ListGuard<'a> {
+            state: &'a mut State,
+            saved: Vec<u8>,
+        }
+        impl Drop for ListGuard<'_> {
+            fn drop(&mut self) {
+                self.state.depth -= 1;
+                self.state.buf = std::mem::take(&mut self.saved);
+            }
+        }
         let saved = std::mem::take(&mut self.buf);
         self.depth += 1;
-        let used = self.run(mem, list, out, digests);
-        self.depth -= 1;
-        self.buf = saved;
+        let guard = ListGuard { state: self, saved };
+        let used = guard.state.run(mem, list, out, digests);
+        drop(guard);
         assert!(
             list[used..].iter().all(|&b| b == 0),
             "display list at {addr:#010X} ends in the middle of a command"

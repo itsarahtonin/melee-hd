@@ -233,35 +233,52 @@ impl State {
         digests: bool,
         counts: &mut Counts,
     ) {
-        if digests && !self.hashing {
-            self.start_hashing();
+        struct RecordsGuard<'a> {
+            state: &'a mut State,
+            prev: bool,
+        }
+        impl Drop for RecordsGuard<'_> {
+            fn drop(&mut self) {
+                self.state.in_records = self.prev;
+            }
+        }
+        if self.depth == 0 && !self.in_records {
+            self.list_bytes = 0;
+        }
+        let prev = self.in_records;
+        self.in_records = true;
+        let guard = RecordsGuard { state: self, prev };
+        let s = &mut *guard.state;
+        if digests && !s.hashing {
+            s.start_hashing();
         }
         for op in &r.ops {
             match *op {
-                Op::Bp(v) => self.write_bp(v, mem, out, digests),
-                Op::Cp(reg, v) => self.write_cp(reg, v),
+                Op::Bp(v) => s.write_bp(v, mem, out, digests),
+                Op::Cp(reg, v) => s.write_cp(reg, v),
                 Op::Xf { addr, len, at } => {
                     let words = &r.words[at as usize..(at + u32::from(len)) as usize];
                     for (i, &w) in words.iter().enumerate() {
-                        self.write_xf(usize::from(addr) + i, w);
+                        s.write_xf(usize::from(addr) + i, w);
                     }
                 }
-                Op::XfIndexed(code, v) => self.indexed_xf_load(code, v, mem),
+                Op::XfIndexed(code, v) => s.indexed_xf_load(code, v, mem),
                 Op::Draw { op, count, at, len } => {
                     let bytes = &r.bytes[at as usize..(at + len) as usize];
-                    self.primitive(mem, op, count, bytes, out, digests);
+                    s.primitive(mem, op, count, bytes, out, digests);
                     counts.draws += 1;
                 }
                 Op::Call { addr, size, name } => {
                     let addr = addr & 0x03FF_FFFF;
+                    s.charge_display_list(addr, size);
                     if !digests && mem.draws() {
                         match name.checked_sub(1) {
-                            Some(i) if mem.call_named(self, addr, size, r.names[i as usize]) => {
+                            Some(i) if mem.call_named(s, addr, size, r.names[i as usize]) => {
                                 counts.named += 1;
                                 mem.op();
                                 continue;
                             }
-                            None if mem.call(self, addr, size) => {
+                            None if mem.call(s, addr, size) => {
                                 counts.by_address += 1;
                                 mem.op();
                                 continue;
@@ -270,12 +287,12 @@ impl State {
                         }
                     }
                     counts.streamed += 1;
-                    self.run_list(mem, addr, size, out, digests);
+                    s.run_list_charged(mem, addr, size, out, digests);
                 }
                 Op::Nops(_) | Op::Single(_) => {}
                 Op::Stream { at, len } => {
                     let bytes = &r.bytes[at as usize..(at + len) as usize];
-                    let used = self.run(mem, bytes, out, digests);
+                    let used = s.run(mem, bytes, out, digests);
                     assert_eq!(used, bytes.len(), "records' stream ends inside a command");
                     counts.stream_bytes += u64::from(len);
                 }
@@ -422,5 +439,59 @@ mod tests {
             let lens: u32 = r.ops.iter().map(Op::encoded_len).sum();
             assert_eq!(lens as usize, r.encode().len());
         }
+    }
+
+    #[test]
+    fn run_records_resets_display_list_budget_per_batch() {
+        struct ZeroMem;
+        impl Memory for ZeroMem {
+            fn read(&self, _addr: u32, out: &mut [u8]) {
+                out.fill(0);
+            }
+            fn view(&self, _addr: u32, _len: usize) -> Option<&[u8]> {
+                None
+            }
+        }
+        // Each batch streams 8 MiB of NOPs; 10 batches = 80 MiB (> 64 MiB per-run cap) must succeed.
+        let mut r = Records::default();
+        r.ops.push(Op::Call {
+            addr: 0x1000,
+            size: 8 << 20,
+            name: 0,
+        });
+        let mut s = State::new();
+        let mut out = Vec::new();
+        let mut counts = Counts::default();
+        for _ in 0..10 {
+            s.run_records(&ZeroMem, &r, &mut out, false, &mut counts);
+        }
+        assert_eq!(counts.streamed, 10);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeded limit")]
+    fn run_records_validates_call_size_before_host_dispatch() {
+        struct PanicIfCalled;
+        impl Memory for PanicIfCalled {
+            fn read(&self, _addr: u32, out: &mut [u8]) {
+                out.fill(0);
+            }
+            fn draws(&self) -> bool {
+                true
+            }
+            fn call(&self, _state: &State, _addr: u32, _size: u32) -> bool {
+                panic!("host Memory::call must not run for an oversized display list");
+            }
+        }
+        let mut r = Records::default();
+        r.ops.push(Op::Call {
+            addr: 0x1000,
+            size: (16 << 20) + 32,
+            name: 0,
+        });
+        let mut s = State::new();
+        let mut out = Vec::new();
+        let mut counts = Counts::default();
+        s.run_records(&PanicIfCalled, &r, &mut out, false, &mut counts);
     }
 }

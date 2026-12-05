@@ -249,6 +249,36 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
         }
         let fst = Fst::new(&raw_fst).map_err(DiscError::InvalidFst)?;
         let _ = walk_fst_files(&fst)?;
+        // Validate every file entry's logical and physical TGC extent before `nod` translates
+        // `offset - gcm_files_start + user_off` in u32.
+        let user_off_u32 =
+            u32::try_from(user_off).map_err(|_| invalid("TGC user_off exceeds u32"))?;
+        for &node in fst.nodes.iter().skip(1) {
+            if node.is_dir() {
+                continue;
+            }
+            let off = u32::try_from(node.offset(false))
+                .map_err(|_| invalid("corrupt TGC file offset exceeds u32"))?;
+            let len = node.length();
+            let rel = off
+                .checked_sub(gcm_files_start)
+                .ok_or_else(|| invalid("corrupt TGC file offset before gcm_files_start"))?;
+            let logical_end = u64::from(rel)
+                .checked_add(u64::from(len))
+                .ok_or_else(|| invalid("corrupt TGC file extent overflow"))?;
+            if logical_end > u64::from(user_size) {
+                return Err(invalid("corrupt TGC file extent past user_size"));
+            }
+            let phys = user_off_u32
+                .checked_add(rel)
+                .ok_or_else(|| invalid("corrupt TGC physical offset overflow"))?;
+            let phys_end = phys
+                .checked_add(len)
+                .ok_or_else(|| invalid("corrupt TGC physical extent overflow"))?;
+            if u64::from(phys_end) > file_len {
+                return Err(invalid("corrupt TGC file extent past EOF"));
+            }
+        }
     } else if magic == NFS_MAGIC {
         if file_len < 0x200 {
             return Err(invalid("truncated NFS header"));
@@ -1015,6 +1045,25 @@ mod tests {
         let tgc_bad_fst_path = dir.join("bad-fst.tgc");
         std::fs::write(&tgc_bad_fst_path, &tgc_bad_fst).unwrap();
         assert!(Disc::open(&tgc_bad_fst_path).is_err());
+
+        // TGC with valid FST tree shape but a file entry whose offset falls before gcm_files_start.
+        let mut tgc_bad_file = vec![0u8; 0x10_0200];
+        tgc_bad_file[0..4].copy_from_slice(&[0xAE, 0x0F, 0x38, 0xA2]);
+        tgc_bad_file[0x08..0x0C].copy_from_slice(&0x40u32.to_be_bytes()); // header_offset
+        tgc_bad_file[0x10..0x14].copy_from_slice(&0x10_0040u32.to_be_bytes()); // fst_offset
+        tgc_bad_file[0x14..0x18].copy_from_slice(&0x40u32.to_be_bytes()); // fst_size
+        tgc_bad_file[0x24..0x28].copy_from_slice(&0x10_0100u32.to_be_bytes()); // user_off
+        tgc_bad_file[0x28..0x2C].copy_from_slice(&0x100u32.to_be_bytes()); // user_size
+        tgc_bad_file[0x34..0x38].copy_from_slice(&0x2000u32.to_be_bytes()); // gcm_files_start
+        let mut valid_shape_fst = Vec::new();
+        valid_shape_fst.extend_from_slice(&fst_entry(true, 0, 0, 2));
+        valid_shape_fst.extend_from_slice(&fst_entry(false, 0, 0x100, 16)); // < gcm_files_start
+        valid_shape_fst.extend_from_slice(b"a.dat\0");
+        tgc_bad_file[0x10_0040..0x10_0040 + valid_shape_fst.len()]
+            .copy_from_slice(&valid_shape_fst);
+        let tgc_bad_file_path = dir.join("bad-file-offset.tgc");
+        std::fs::write(&tgc_bad_file_path, &tgc_bad_file).unwrap();
+        assert!(preflight_disc_image(&tgc_bad_file_path).is_err());
 
         let mut nfs = vec![0u8; 0x200];
         nfs[0..4].copy_from_slice(b"EGGS");

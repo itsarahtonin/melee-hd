@@ -369,12 +369,17 @@ impl LiveParser {
         {
             return Err(ReplayError::Truncated);
         }
-        if raw_end.is_some()
-            && let Some((unlocks, played_on)) = crate::metadata::parse_unlocks_and_played_on(file)
-        {
-            replay.unlocks = unlocks;
-            replay.played_on = played_on;
-            parser.metadata_parsed = true;
+        if let Some(raw_end) = raw_end {
+            let tail_len = file.len().saturating_sub(raw_end);
+            if tail_len as u64 > MAX_LIVE_METADATA_BYTES {
+                parser.metadata_parsed = true;
+            } else if let Some((unlocks, played_on)) =
+                crate::metadata::parse_unlocks_and_played_on(file)
+            {
+                replay.unlocks = unlocks;
+                replay.played_on = played_on;
+                parser.metadata_parsed = true;
+            }
         }
         Ok((replay, parser))
     }
@@ -478,7 +483,11 @@ impl LiveParser {
             if !self.metadata_parsed && file_len > raw_end as u64 {
                 let tail_u64 = file_len - raw_end as u64;
                 if tail_u64 > MAX_LIVE_METADATA_BYTES {
-                    return Err(LiveError::Replay(ReplayError::TooLarge));
+                    // Metadata (`unlocks`/`played_on`) is optional: mark it skipped rather than
+                    // failing the poll so already-consumed events remain visible and callers do
+                    // not tear down `LiveParser` to re-read the entire oversized file.
+                    self.metadata_parsed = true;
+                    return Ok(progressed);
                 }
                 let tail_len = usize::try_from(tail_u64).map_err(|_| LiveError::Reset)?;
                 let mut meta_buf = Vec::with_capacity(tail_len.saturating_add(1));
@@ -1464,7 +1473,7 @@ mod tests {
         assert_eq!(parser.file_offset(), before_pos);
 
         // Finalize with an oversized trailing metadata suffix (> MAX_LIVE_METADATA_BYTES) and
-        // verify it rejects cleanly with TooLarge instead of allocating the huge suffix.
+        // verify it skips optional metadata cleanly without erroring or re-reading on later polls.
         {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
@@ -1474,8 +1483,10 @@ mod tests {
                 .unwrap();
         }
         let mut f = std::fs::File::open(&tmp).unwrap();
-        let err = parser.extend_file(&mut replay, &mut f).unwrap_err();
-        assert!(matches!(err, LiveError::Replay(ReplayError::TooLarge)));
+        assert!(parser.extend_file(&mut replay, &mut f).unwrap());
+        assert!(!replay.raw_live);
+        assert!(parser.metadata_parsed);
+        assert!(!parser.extend_file(&mut replay, &mut f).unwrap());
         let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -439,28 +439,69 @@ fn verdict_words(v: &Verdict) -> &'static str {
 }
 
 /// Replaces the folder's files with an import's, preserving any existing `.bak` backups until the
-/// new primaries are committed and quarantining a damaged active save rather than rotating it over
-/// the last good `.bak`. If any write fails, restores the previous active files and leaves `.bak`
+/// new primaries are committed and quarantining a damaged active save (including one with a
+/// corrupt `.gci` header) rather than rotating it over the last good `.bak` or discarding it.
+/// If any read or write fails, aborts or restores the exact previous files and leaves `.bak`
 /// untouched.
 pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
-    let previous = read_dir(dir);
     let import_lower: std::collections::BTreeSet<String> = import
         .files
         .keys()
         .map(|k| k.to_ascii_lowercase())
         .collect();
-    let active_save_damaged = previous.contains_key(SAVE_FILE) && judge(&previous).is_err();
+    // Read raw bytes of every existing `.gci` file in `dir` directly (aborting on I/O errors other
+    // than `NotFound`) so a canonical save with a damaged `.gci` header or an existing destination
+    // file is never silently skipped, overwritten unbacked, or deleted on rollback.
+    let mut previous_melee: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut previous_restore: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut corrupt_canonical: Option<(String, Vec<u8>)> = None;
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let p = entry.path();
+                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gci")) {
+                    continue;
+                }
+                let Some(name_os) = p.file_name() else {
+                    continue;
+                };
+                let name = name_os.to_string_lossy().into_owned();
+                let bytes = match std::fs::read(&p) {
+                    Ok(b) => b,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if melee_file(&bytes) {
+                    previous_melee.insert(name.clone(), bytes.clone());
+                    previous_restore.insert(name, bytes);
+                } else {
+                    let lower = name.to_ascii_lowercase();
+                    if name.eq_ignore_ascii_case(SAVE_FILE) {
+                        corrupt_canonical = Some((name.clone(), bytes.clone()));
+                        previous_restore.insert(name, bytes);
+                    } else if import_lower.contains(&lower) {
+                        previous_restore.insert(name, bytes);
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let active_save_damaged =
+        previous_melee.contains_key(SAVE_FILE) && judge(&previous_melee).is_err();
     let backup_dir = backups(dir);
     let mut staged_baks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut written_new = Vec::new();
     let mut removed_old = Vec::new();
     let res: std::io::Result<()> = (|| {
-        // Stage backups of healthy previous files under `.bak.new` (and a damaged primary save
-        // under `.damaged-<ts>.new`) BEFORE replacing primaries so an unwritable backup directory
-        // aborts cleanly without destroying any previous save, and rollback deletes staged temps.
-        for (name, old_bytes) in &previous {
-            std::fs::create_dir_all(&backup_dir)?;
-            if active_save_damaged && name == SAVE_FILE {
+        // Stage backups of healthy previous files under `.bak.new` (and any damaged primary save,
+        // including one with a corrupt header, under `.damaged-<ts>.new`) BEFORE replacing primaries
+        // so an unwritable backup directory aborts cleanly without destroying any previous save.
+        let stage_damaged =
+            |old_bytes: &[u8], staged_baks: &mut Vec<(PathBuf, PathBuf)>| -> std::io::Result<()> {
+                std::fs::create_dir_all(&backup_dir)?;
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
@@ -479,6 +520,15 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
                 let tmp_damaged = PathBuf::from(tmp_os);
                 melee_save::card::write_atomic(&tmp_damaged, old_bytes)?;
                 staged_baks.push((tmp_damaged, final_damaged));
+                Ok(())
+            };
+        if let Some((_, old_bytes)) = &corrupt_canonical {
+            stage_damaged(old_bytes, &mut staged_baks)?;
+        }
+        for (name, old_bytes) in &previous_melee {
+            std::fs::create_dir_all(&backup_dir)?;
+            if active_save_damaged && name == SAVE_FILE {
+                stage_damaged(old_bytes, &mut staged_baks)?;
                 continue;
             }
             let tmp_bak = backup_dir.join(format!("{name}.bak.new"));
@@ -488,11 +538,17 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         }
         // Remove omitted old files (matching case-insensitively so case-only replacements on
         // Windows/macOS never delete the newly written file afterward).
-        for name in previous.keys() {
+        for name in previous_restore.keys() {
             let lower = name.to_ascii_lowercase();
             let case_only_rename =
                 import_lower.contains(&lower) && !import.files.contains_key(name);
-            if !import_lower.contains(&lower) || case_only_rename {
+            let is_melee = previous_melee.contains_key(name);
+            let is_corrupt_canonical = corrupt_canonical
+                .as_ref()
+                .is_some_and(|(cname, _)| cname == name);
+            if ((is_melee || is_corrupt_canonical) && !import_lower.contains(&lower))
+                || case_only_rename
+            {
                 let p = dir.join(name);
                 if p.exists() {
                     std::fs::remove_file(&p)?;
@@ -502,7 +558,7 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         }
         for (name, bytes) in &import.files {
             write_without_backup(dir, name, bytes)?;
-            if !previous.contains_key(name) {
+            if !previous_restore.contains_key(name) {
                 written_new.push(name.clone());
             }
         }
@@ -515,7 +571,7 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         for name in written_new {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        for (name, bytes) in &previous {
+        for (name, bytes) in &previous_restore {
             let _ = melee_save::card::write_atomic(dir.join(name), bytes);
         }
         return Err(err);
@@ -563,7 +619,7 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
             let _ = std::fs::remove_file(dir.join(name));
         }
         let mut all_restored = true;
-        for (name, bytes) in &previous {
+        for (name, bytes) in &previous_restore {
             if melee_save::card::write_atomic(dir.join(name), bytes).is_err() {
                 all_restored = false;
             }
@@ -953,6 +1009,37 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.join(a_name)).unwrap(), a_active);
         assert_eq!(std::fs::read(dir.join(b_name)).unwrap(), b_active);
+
+        // 3. A canonical save with a corrupt `.gci` header (rejected by `melee_file`) must still
+        // be quarantined on import without clobbering `.bak`, and restored verbatim on rollback.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(backups(&dir)).unwrap();
+        let corrupt_header = b"NOT_A_VALID_GCI_HEADER_0123456789".to_vec();
+        let good_bak = b"LAST_KNOWN_GOOD_BACKUP".to_vec();
+        std::fs::write(dir.join(SAVE_FILE), &corrupt_header).unwrap();
+        std::fs::write(backups(&dir).join(format!("{SAVE_FILE}.bak")), &good_bak).unwrap();
+
+        let new_save = make_gci(FILENAME, b"IMP3");
+        let mut imp3 = BTreeMap::new();
+        imp3.insert(SAVE_FILE.to_owned(), new_save.clone());
+        replace(&dir, &Import { files: imp3 }).unwrap();
+        assert_eq!(std::fs::read(dir.join(SAVE_FILE)).unwrap(), new_save);
+        assert_eq!(
+            std::fs::read(backups(&dir).join(format!("{SAVE_FILE}.bak"))).unwrap(),
+            good_bak,
+            "corrupt-header canonical save must not overwrite last good .bak"
+        );
+        let quarantined: Vec<_> = std::fs::read_dir(backups(&dir))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".damaged-"))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            std::fs::read(quarantined[0].path()).unwrap(),
+            corrupt_header
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

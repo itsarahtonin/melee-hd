@@ -632,9 +632,25 @@ impl PhobPanel {
         }
     }
 
-    /// Retries any profile whose calibration save previously failed (independent of which port is
-    /// selected or enabled).
-    fn flush_pending_saves(&mut self) {
+    /// Retries any profile whose calibration save previously failed (independent of which port or
+    /// tab is currently shown).
+    pub(crate) fn flush_pending_saves(&mut self) {
+        self.flush_pending_saves_inner(false);
+    }
+
+    /// Retries all pending calibration saves immediately regardless of backoff (for clean exit).
+    pub(crate) fn flush_pending_saves_now(&mut self) {
+        self.flush_pending_saves_inner(true);
+        if !self.pending_saves.is_empty() {
+            let names: Vec<&str> = self.pending_saves.keys().map(String::as_str).collect();
+            eprintln!(
+                "phob: unsaved calibration changes could not be written on exit: {}",
+                names.join(", ")
+            );
+        }
+    }
+
+    fn flush_pending_saves_inner(&mut self, force: bool) {
         const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
         if self.pending_saves.is_empty() {
             return;
@@ -643,7 +659,7 @@ impl PhobPanel {
         let due: Vec<String> = self
             .pending_saves
             .iter()
-            .filter(|&(_, &at)| now >= at)
+            .filter(|&(_, &at)| force || now >= at)
             .map(|(name, _)| name.clone())
             .collect();
         for name in due {

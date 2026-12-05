@@ -174,17 +174,17 @@ fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     }
     match melee_data::nkit::verify_file(&rvz, header.crc32) {
         Ok(()) => {
-            if let Some(id) = before
-                && file_identity(&rvz) == Some(id)
-            {
-                if can_mutate {
-                    write_stamp_for(&rvz, id, header.crc32);
-                } else {
-                    verified_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert((rvz.clone(), id.0, id.1, id.2, header.crc32));
-                }
+            let id = before?;
+            if file_identity(&rvz) != Some(id) {
+                return None;
+            }
+            if can_mutate {
+                write_stamp_for(&rvz, id, header.crc32);
+            } else {
+                verified_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((rvz.clone(), id.0, id.1, id.2, header.crc32));
             }
             Some(rvz)
         }
