@@ -410,7 +410,21 @@ impl LiveParser {
         replay: &mut Replay,
         file: &mut std::fs::File,
     ) -> Result<bool, LiveError> {
+        self.extend_file_capped(replay, file, u64::MAX)
+    }
+
+    /// Like [`LiveParser::extend_file`], but rejects files larger than `max_bytes` with
+    /// `LiveError::Replay(ReplayError::TooLarge)` before reading appended bytes.
+    pub fn extend_file_capped(
+        &mut self,
+        replay: &mut Replay,
+        file: &mut std::fs::File,
+        max_bytes: u64,
+    ) -> Result<bool, LiveError> {
         let file_len = file.metadata()?.len();
+        if file_len > max_bytes {
+            return Err(LiveError::Replay(ReplayError::TooLarge));
+        }
         let offset = self.file_offset();
         if file_len < offset || file_len < self.header_prefix.len() as u64 {
             return Err(LiveError::Reset);
@@ -1628,5 +1642,46 @@ mod tests {
             Replay::parse_playback(&full),
             Err(ReplayError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn extend_file_capped_enforces_max_bytes_before_reading() {
+        let mut raw = Vec::new();
+        raw.push(event::PAYLOAD_SIZES);
+        raw.push(1 + 2 * 3);
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&(MIN_GAME_START_BYTES as u16).to_be_bytes());
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&8u16.to_be_bytes());
+        raw.push(event::GAME_START);
+        raw.resize(raw.len() + MIN_GAME_START_BYTES, 0);
+        let mut slp = b"{U\x03raw[$U#l\0\0\0\0".to_vec();
+        slp.extend_from_slice(&raw);
+        let tmp = std::env::temp_dir().join(format!(
+            "melee-hd-extend-file-cap-{}.slp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &slp).unwrap();
+        let (mut replay, mut parser) = LiveParser::start(&slp).unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&tmp).unwrap();
+            f.write_all(&[event::FRAME_START, 0, 0, 0, 1, 0, 0, 0, 2])
+                .unwrap();
+        }
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        let cap = slp.len() as u64;
+        assert!(matches!(
+            parser.extend_file_capped(&mut replay, &mut f, cap),
+            Err(LiveError::Replay(ReplayError::TooLarge))
+        ));
+        assert!(replay.frames.is_empty());
+        assert!(
+            parser
+                .extend_file_capped(&mut replay, &mut f, cap + 64)
+                .unwrap()
+        );
+        assert!(replay.frames.contains_key(&1));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

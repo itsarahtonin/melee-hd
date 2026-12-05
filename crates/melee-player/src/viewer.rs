@@ -1287,6 +1287,16 @@ const PAD_BUTTONS: u16 = BUTTON_A
     | TRIGGER_R
     | BUTTON_START;
 
+/// One edge/repeat event observed by [`Pads::poll`], applied one-by-one via [`Pads::apply`] so
+/// interleaved controls (such as a seek cancelling rewind or Settings opening mid-poll) keep
+/// controller rewind port ownership exact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadEvent {
+    Control(Control),
+    RewindPress(u8),
+    RewindRelease(u8),
+}
+
 impl Pads {
     /// What's held now is held from before.
     pub fn reset(&mut self, pads: &[PadStatus; 4]) {
@@ -1298,14 +1308,15 @@ impl Pads {
         self.rewinding = 0;
     }
 
-    /// Clears tracked active rewind ports when rewind is cancelled externally (focus loss or
-    /// settings panel open).
+    /// Clears tracked active rewind ports when rewind is cancelled externally (focus loss,
+    /// seek, or settings panel open).
     pub fn clear_rewind(&mut self) {
         self.rewinding = 0;
     }
 
-    /// The controls from the controllers as read at `now`.
-    pub fn read(&mut self, pads: &[PadStatus; 4], now: Instant) -> Vec<Control> {
+    /// Polls controller button edges and repeats at `now` without mutating rewind ownership yet;
+    /// callers dispatch each returned [`PadEvent`] through [`Pads::apply`] in order.
+    pub fn poll(&mut self, pads: &[PadStatus; 4], now: Instant) -> Vec<PadEvent> {
         let mut out = Vec::new();
         for (i, p) in pads.iter().enumerate() {
             let b = buttons(p);
@@ -1319,22 +1330,14 @@ impl Pads {
                 (BUTTON_START, Control::Settings),
             ] {
                 if pressed & bit != 0 {
-                    out.push(c);
+                    out.push(PadEvent::Control(c));
                 }
             }
-            let port_bit = 1u8 << i;
             if pressed & BUTTON_LEFT != 0 {
-                self.rewinding |= port_bit;
-                // Always emit `Rewind(true)` on a fresh Left press so another port can start
-                // rewinding even if an earlier rewind was stopped externally (e.g. by a seek or
-                // keyboard Comma release) while another port was still holding Left.
-                out.push(Control::Rewind(true));
+                out.push(PadEvent::RewindPress(i as u8));
             }
-            if released & BUTTON_LEFT != 0 && self.rewinding & port_bit != 0 {
-                self.rewinding &= !port_bit;
-                if self.rewinding == 0 {
-                    out.push(Control::Rewind(false));
-                }
+            if released & BUTTON_LEFT != 0 {
+                out.push(PadEvent::RewindRelease(i as u8));
             }
             for (bit, c) in [
                 (BUTTON_RIGHT, Control::Step),
@@ -1342,14 +1345,14 @@ impl Pads {
                 (TRIGGER_R, Control::SeekBy(SEEK_STEP)),
             ] {
                 if pressed & bit != 0 {
-                    out.push(c);
+                    out.push(PadEvent::Control(c));
                     self.repeat[i] = Some((bit, now + PAD_FIRST_REPEAT));
                 } else if b & bit != 0
                     && let Some((r, at)) = self.repeat[i]
                     && r == bit
                     && now >= at
                 {
-                    out.push(c);
+                    out.push(PadEvent::Control(c));
                     self.repeat[i] = Some((bit, now + PAD_REPEAT));
                 }
             }
@@ -1358,6 +1361,41 @@ impl Pads {
             }
         }
         out
+    }
+
+    /// Applies one polled [`PadEvent`] to rewind port ownership and yields the viewer [`Control`]
+    /// to dispatch, if any.
+    pub fn apply(&mut self, event: PadEvent) -> Option<Control> {
+        match event {
+            PadEvent::Control(c) => Some(c),
+            PadEvent::RewindPress(port) => {
+                self.rewinding |= 1u8 << port;
+                // Always emit `Rewind(true)` on a fresh Left press so another port can start
+                // rewinding even if an earlier rewind was stopped externally (e.g. by a seek or
+                // keyboard Comma release) while another port was still holding Left.
+                Some(Control::Rewind(true))
+            }
+            PadEvent::RewindRelease(port) => {
+                let port_bit = 1u8 << port;
+                if self.rewinding & port_bit != 0 {
+                    self.rewinding &= !port_bit;
+                    if self.rewinding == 0 {
+                        return Some(Control::Rewind(false));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// The controls from the controllers as read at `now` (convenience wrapper when no external
+    /// cancellation interleaves between events of the same poll).
+    #[cfg(test)]
+    pub fn read(&mut self, pads: &[PadStatus; 4], now: Instant) -> Vec<Control> {
+        self.poll(pads, now)
+            .into_iter()
+            .filter_map(|ev| self.apply(ev))
+            .collect()
     }
 }
 
@@ -1908,5 +1946,54 @@ mod tests {
             assert!(parse_script(bad).is_err(), "{bad} should fail cleanly");
         }
         assert!(parse_script("1.5:pause,2:seek+60,3:seek-60").is_ok());
+    }
+
+    #[test]
+    fn pads_poll_and_apply_keep_rewind_ownership_across_same_poll_seek_and_handoff() {
+        let t0 = Instant::now();
+        let pad = |button| PadStatus {
+            button,
+            ..PadStatus::default()
+        };
+        let none = PadStatus::default();
+
+        // Case 1: Port 0 presses Trigger L (seek -> clears rewind) and Port 1 presses Left in the
+        // same poll. Port 1's rewind press is applied AFTER the seek clears rewind, so releasing
+        // Port 1 on the next poll cleanly emits `Rewind(false)`.
+        let mut pads = Pads::default();
+        let events = pads.poll(&[pad(TRIGGER_L), pad(BUTTON_LEFT), none, none], t0);
+        let mut dispatched = Vec::new();
+        for ev in events {
+            if let Some(c) = pads.apply(ev) {
+                if matches!(c, Control::SeekBy(_)) {
+                    pads.clear_rewind();
+                }
+                dispatched.push(c);
+            }
+        }
+        assert_eq!(
+            dispatched,
+            vec![Control::SeekBy(-SEEK_STEP), Control::Rewind(true)]
+        );
+        assert_eq!(
+            pads.read(&[pad(TRIGGER_L), none, none, none], t0 + PAD_REPEAT / 2),
+            vec![Control::Rewind(false)]
+        );
+
+        // Case 2: Port 1 is already rewinding; in the same poll Port 0 presses Left and Port 1
+        // releases Left. Applying Port 0's press before Port 1's release keeps rewind active.
+        let mut pads = Pads::default();
+        assert_eq!(
+            pads.read(&[none, pad(BUTTON_LEFT), none, none], t0),
+            vec![Control::Rewind(true)]
+        );
+        assert_eq!(
+            pads.read(&[pad(BUTTON_LEFT), none, none, none], t0 + PAD_REPEAT / 2),
+            vec![Control::Rewind(true)]
+        );
+        assert_eq!(
+            pads.read(&[none, none, none, none], t0 + PAD_REPEAT),
+            vec![Control::Rewind(false)]
+        );
     }
 }

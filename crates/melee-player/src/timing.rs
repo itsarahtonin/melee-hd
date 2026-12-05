@@ -92,18 +92,23 @@ impl Guard {
 /// The display's refreshes, where the system says when they come (the compositor on Windows,
 /// else `window`, the window's presentation feedback's) and the period matches `expected` (the
 /// window's monitor's refresh period) within 1%.
+#[cfg(test)]
 pub fn refresh_grid(expected: Option<Duration>, window: Option<Grid>) -> Option<Grid> {
-    refresh_grid_checked(expected, window).0
+    refresh_grid_checked(expected, window, true).0
 }
 
 /// [`refresh_grid`], plus the raw mismatched period when both OS and window candidates disagreed
 /// with `expected` by more than 1% (used to detect runtime display refresh-rate switches without
-/// letting a wrong-monitor compositor grid mask a valid window grid).
+/// letting a wrong-monitor compositor grid mask a valid window grid). When `use_os` is `false`
+/// (e.g., on Windows when the window is on a non-primary monitor whose vblank phase differs from
+/// DWM's primary-display timing), the OS-wide grid is skipped so per-window feedback or cadence
+/// pacing is used instead.
 pub fn refresh_grid_checked(
     expected: Option<Duration>,
     window: Option<Grid>,
+    use_os: bool,
 ) -> (Option<Grid>, Option<Duration>) {
-    let os_grid = os::refresh_grid();
+    let os_grid = use_os.then(os::refresh_grid).flatten();
     if let Some(g) = os_grid.and_then(|g| of_monitor(g, expected)) {
         return (Some(g), None);
     }
@@ -326,11 +331,19 @@ mod tests {
             phase: before,
             period: one_forty_four,
         };
-        let (matched, mismatch) = refresh_grid_checked(Some(one_forty_four), Some(win_144));
+        let (matched, mismatch) = refresh_grid_checked(Some(one_forty_four), Some(win_144), true);
         assert!(matched.is_some());
         assert_eq!(mismatch, None);
-        let (none, mismatch) = refresh_grid_checked(Some(Duration::from_secs(1)), Some(win_144));
+        let (none, mismatch) =
+            refresh_grid_checked(Some(Duration::from_secs(1)), Some(win_144), true);
         assert_eq!(none, None);
         assert!(mismatch.is_some());
+        // With `use_os = false` (secondary monitor on Windows), the OS grid is skipped so the
+        // window grid is returned directly and `None` window yields `(None, None)`.
+        assert_eq!(
+            refresh_grid_checked(Some(one_forty_four), Some(win_144), false),
+            (Some(win_144), None)
+        );
+        assert_eq!(refresh_grid_checked(sixty, None, false), (None, None));
     }
 }

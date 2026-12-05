@@ -157,14 +157,54 @@ impl Flusher {
 impl Writer {
     /// Starts the recording at `path` with the card the session starts with beside it.
     pub fn create(path: &Path, setup: &Setup) -> std::io::Result<Writer> {
+        let card_path = path.with_extension("card");
+        if setup.card.is_some() {
+            if card_path == path
+                || path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("card"))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "session recording path must not use the .card extension reserved for its memory card sidecar",
+                ));
+            }
+            if card_path.exists() && !path.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to overwrite existing sidecar card {} when {} does not exist",
+                        card_path.display(),
+                        path.display()
+                    ),
+                ));
+            }
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        if let Some(card) = &setup.card {
-            melee_save::card::write_atomic(path.with_extension("card"), card)?;
+        let path_existed = path.exists();
+        let file = File::create(path)?;
+        if let Some(card) = &setup.card
+            && let Err(e) = melee_save::card::write_atomic(&card_path, card)
+        {
+            drop(file);
+            if !path_existed {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(e);
         }
-        let mut out = BufWriter::new(File::create(path)?);
-        out.write_all(&header(setup, setup.card.is_some()))?;
+        let mut out = BufWriter::new(file);
+        if let Err(e) = out.write_all(&header(setup, setup.card.is_some())) {
+            drop(out);
+            if !path_existed {
+                let _ = std::fs::remove_file(path);
+                if setup.card.is_some() {
+                    let _ = std::fs::remove_file(&card_path);
+                }
+            }
+            return Err(e);
+        }
         Ok(Writer {
             out: Some(Arc::new(Mutex::new(Some(out)))),
             last: None,
@@ -657,6 +697,52 @@ mod tests {
         assert!(!auto_files[2].exists() && !auto_files[2].with_extension("card").exists());
         assert!(auto_files[3..].iter().all(|p| p.is_file()));
         drop(live_writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_rejects_card_extension_and_foreign_sidecar_clobber() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-session-rec-create-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let setup_a = crate::power::setup(vec![0xAA; 16], 1, 0, Ruleset::Vanilla, false);
+        let setup_b = crate::power::setup(vec![0xBB; 16], 2, 0, Ruleset::Vanilla, false);
+
+        // Naming the recording `*.card` must fail rather than truncating its own `.card` sidecar.
+        let bad_card_path = dir.join("match.card");
+        let err = Writer::create(&bad_card_path, &setup_a)
+            .err()
+            .expect("must reject .card output path");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!bad_card_path.exists());
+
+        // Creating `match.inputs` writes `match.card`; recording to a different extension
+        // (`match.capture`) must refuse to overwrite `match.card`.
+        let inputs_path = dir.join("match.inputs");
+        let card_path = dir.join("match.card");
+        {
+            let _w = Writer::create(&inputs_path, &setup_a).unwrap();
+        }
+        assert_eq!(std::fs::read(&card_path).unwrap(), vec![0xAA; 16]);
+
+        let capture_path = dir.join("match.capture");
+        let err = Writer::create(&capture_path, &setup_b)
+            .err()
+            .expect("must refuse to clobber foreign sidecar .card");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!capture_path.exists());
+        assert_eq!(std::fs::read(&card_path).unwrap(), vec![0xAA; 16]);
+
+        // Re-recording to the existing `match.inputs` path intentionally updates both files.
+        {
+            let _w = Writer::create(&inputs_path, &setup_b).unwrap();
+        }
+        assert_eq!(std::fs::read(&card_path).unwrap(), vec![0xBB; 16]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -489,6 +489,9 @@ struct App {
     /// The window's current monitor identity so moving between equal-rate monitors still resets
     /// VRR/refresh phase state.
     monitor_id: Option<MonitorId>,
+    /// Whether the window is on the primary monitor (or the primary monitor is unknown), gating
+    /// Windows DWM's primary-display vblank timing.
+    on_primary_monitor: bool,
     /// How early the event loop's wait ends for the precise wait.
     guard: timing::Guard,
     /// Whether the display is variable-refresh, from when frames reached the screen, and the
@@ -886,7 +889,8 @@ impl App {
     fn sync(&mut self) -> (jit::Policy, Option<jit::Grid>) {
         let mut expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
         let window = self.shown.as_ref().and_then(|s| s.feedback().grid());
-        let (mut grid, mismatched_period) = timing::refresh_grid_checked(expected, window);
+        let (mut grid, mismatched_period) =
+            timing::refresh_grid_checked(expected, window, self.on_primary_monitor);
         if let Some(period) = mismatched_period
             && self.args.refresh.is_none()
         {
@@ -914,7 +918,7 @@ impl App {
                         (self.mismatch_backoff * 2).min(Duration::from_secs(30));
                 }
                 expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
-                grid = timing::refresh_grid(expected, window);
+                grid = timing::refresh_grid_checked(expected, window, self.on_primary_monitor).0;
             }
         } else {
             self.grid_mismatch_streak = 0;
@@ -1986,6 +1990,10 @@ impl App {
             return (pacing::refresh_period(None), false);
         };
         let mon = s.window.current_monitor();
+        self.on_primary_monitor = match (&mon, s.window.primary_monitor()) {
+            (Some(cur), Some(pri)) => *cur == pri,
+            _ => true,
+        };
         self.monitor_id = mon.as_ref().map(|m| {
             let pos = m.position();
             let size = m.size();
@@ -4255,10 +4263,12 @@ impl App {
         if !paneled && self.pads_read.is_none_or(|t| now >= t + pad_nav::POLL) {
             self.pads_read = Some(now);
             let pads = self.inputs.read();
-            for c in self.viewer_pads.read(&pads, now) {
-                self.viewer_control(c);
-                if self.front.as_ref().is_some_and(|f| f.panel.open) {
-                    return None;
+            for ev in self.viewer_pads.poll(&pads, now) {
+                if let Some(c) = self.viewer_pads.apply(ev) {
+                    self.viewer_control(c);
+                    if self.front.as_ref().is_some_and(|f| f.panel.open) {
+                        return None;
+                    }
                 }
             }
         }
@@ -5669,6 +5679,7 @@ fn run(
         grid: None,
         monitor_hz: None,
         monitor_id: None,
+        on_primary_monitor: true,
         guard: timing::Guard::default(),
         vrr: feedback::Vrr::default(),
         vrr_said: None,

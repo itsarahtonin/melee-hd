@@ -958,7 +958,11 @@ impl Player {
                 }
                 Err(_) => return RefreshOutcome::RetryableIo,
             };
-            match parser.extend_file(Arc::make_mut(replay), &mut file) {
+            match parser.extend_file_capped(
+                Arc::make_mut(replay),
+                &mut file,
+                crate::recordings::MAX_REPLAY_BYTES,
+            ) {
                 Ok(progressed) => {
                     self.live_failed_stat = None;
                     self.latest = latest_index(replay);
@@ -977,7 +981,12 @@ impl Player {
                     // Don't fall back to a full-file read on an oversized stream, and stay latched
                     // even if further bytes are appended until the file shrinks or is replaced.
                     self.live_parser = None;
-                    self.live_too_large_len = stat.map(|(len, _)| len);
+                    self.live_too_large_len = file
+                        .metadata()
+                        .ok()
+                        .map(|m| m.len())
+                        .or_else(|| stat.map(|(len, _)| len))
+                        .or(Some(crate::recordings::MAX_REPLAY_BYTES.saturating_add(1)));
                     self.live_failed_stat = stat;
                     return RefreshOutcome::Idle;
                 }
