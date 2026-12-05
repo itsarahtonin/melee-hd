@@ -399,7 +399,8 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
                 break;
             }
             let entry_name = format!("captures/{top}/{rel}");
-            match read_regular_capped(&f, MAX_FILE_BYTES) {
+            let remaining_bytes = MAX_TOTAL_BYTES.saturating_sub(zip.written);
+            match read_regular_capped(&f, MAX_FILE_BYTES.min(remaining_bytes)) {
                 Ok(bytes) => {
                     add_capped(
                         &mut zip,
@@ -553,17 +554,30 @@ fn captures(base: &Path, since: SystemTime) -> Vec<PathBuf> {
 }
 
 /// Up to `limit` regular files under `dir`, with paths from `dir` (`/`-separated), skipping links.
-/// Returns `(files, truncated)` where `truncated` is true if more regular files exist past `limit`.
+/// Also bounds total directory entries visited (wide directories or trees of empty subdirectories)
+/// so adversarial or huge capture trees cannot stall report generation.
+/// Returns `(files, truncated)` where `truncated` is true if more entries exist past the budget.
 fn files_under_capped(dir: &Path, limit: usize) -> (Vec<(String, PathBuf)>, bool) {
+    let visit_budget = limit.saturating_mul(8).max(64);
+    let mut visited = 0usize;
     let mut out = Vec::new();
     let mut todo = vec![(String::new(), dir.to_path_buf())];
     while let Some((rel, d)) = todo.pop() {
         let Ok(entries) = std::fs::read_dir(&d) else {
             continue;
         };
-        let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for p in entries {
+        let mut batch = Vec::new();
+        let mut hit_budget = false;
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > visit_budget {
+                hit_budget = true;
+                break;
+            }
+            batch.push(entry.path());
+        }
+        batch.sort();
+        for p in batch {
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
@@ -579,6 +593,9 @@ fn files_under_capped(dir: &Path, limit: usize) -> (Vec<(String, PathBuf)>, bool
                 }
                 out.push((name, p));
             }
+        }
+        if hit_budget {
+            return (out, true);
         }
     }
     (out, false)

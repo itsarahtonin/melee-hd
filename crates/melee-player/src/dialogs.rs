@@ -81,15 +81,12 @@ pub fn import() -> bool {
     // Largest GameCube memory card is 2043 blocks (16 MiB); refuse oversized files before reading
     // so selecting a disc image under "All files" cannot freeze or exhaust memory on the UI thread.
     const MAX_SAVE_IMPORT_BYTES: u64 = 16 << 20;
-    let found = std::fs::metadata(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|m| {
-            if !m.is_file() {
-                Err("it's not a regular file".to_owned())
-            } else if m.len() > MAX_SAVE_IMPORT_BYTES {
-                Err("it's too large to be a GameCube save or memory card (over 16 MiB)".to_owned())
-            } else {
-                std::fs::read(&path).map_err(|e| e.to_string())
+    let found = crate::recordings::read_regular_capped(&path, MAX_SAVE_IMPORT_BYTES)
+        .map_err(|e| match e {
+            crate::recordings::ReadCappedError::Io(io) => io.to_string(),
+            crate::recordings::ReadCappedError::NotRegular => "it's not a regular file".to_owned(),
+            crate::recordings::ReadCappedError::TooLarge(_) => {
+                "it's too large to be a GameCube save or memory card (over 16 MiB)".to_owned()
             }
         })
         .and_then(|b| saves::import(&b));

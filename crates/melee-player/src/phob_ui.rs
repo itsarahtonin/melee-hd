@@ -533,9 +533,23 @@ impl PhobPanel {
         let new_path = self.folder.join(&new_file);
         // For a distinct, unused destination keep the old file intact on disk until `ports.txt`
         // commits (so a crash mid-rename never strands the port pointing at a deleted file). Use
-        // the two-step temp swap when the destination already exists (e.g. case-only or
-        // Unicode-normalizing renames on NTFS/APFS).
-        let distinct_new = old_file != new_file && !new_path.exists();
+        // the two-step temp swap only when `new_path` already resolves to the same file as
+        // `old_path` (e.g. case-only or Unicode-normalizing renames on NTFS/APFS); refuse to
+        // overwrite an unrelated existing file that wasn't loaded as a profile.
+        let dest_exists = new_path.exists();
+        if old_file != new_file && dest_exists {
+            let same_file = match (
+                std::fs::canonicalize(&old_path),
+                std::fs::canonicalize(&new_path),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            if !same_file {
+                return Err(Text::PhobNameExists);
+            }
+        }
+        let distinct_new = old_file != new_file && !dest_exists;
         if distinct_new {
             if !self.write(&new_file, &profile_text) {
                 return Err(Text::PhobSaveFailed);
@@ -584,26 +598,54 @@ impl PhobPanel {
     }
 
     /// Deletes `name` when at least one other profile remains, reassigning any ports using it.
+    /// Persists the updated port assignments and deletes the old profile file before committing
+    /// in-memory removal so I/O failures never leave disk and memory diverged.
     pub(crate) fn delete_profile(&mut self, name: &str, adapter: Option<&Adapter>) -> bool {
         if self.profiles.len() <= 1 || !self.profiles.contains_key(name) {
             return false;
         }
+        self.take_all_calibrations(adapter);
         let Some(fallback) = self.profiles.keys().find(|k| k.as_str() != name).cloned() else {
             return false;
         };
         let old_file = self.disk_file_for(name);
+        let prev_ports = self.ports.clone();
+        let prev_offline = self.offline_profile.clone();
+        for p in &mut self.ports {
+            if p.profile == name {
+                p.profile = fallback.clone();
+            }
+        }
+        if self.offline_profile == name {
+            self.offline_profile = fallback.clone();
+        }
+        if !self.save_ports() {
+            self.ports = prev_ports;
+            self.offline_profile = prev_offline;
+            self.save_error = Some(Text::PhobSaveFailed);
+            return false;
+        }
+        let old_path = self.folder.join(&old_file);
+        if let Err(e) = std::fs::remove_file(&old_path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("phob: couldn't delete {}: {e}", old_path.display());
+            self.ports = prev_ports;
+            self.offline_profile = prev_offline;
+            let _ = self.save_ports();
+            self.save_error = Some(Text::PhobSaveFailed);
+            return false;
+        }
         self.profiles.remove(name);
         self.disk_files.remove(name);
         self.pending_saves.remove(name);
         if self.pending_saves.is_empty() {
             self.save_error = None;
         }
-        let _ = std::fs::remove_file(self.folder.join(old_file));
-        for (i, p) in self.ports.iter_mut().enumerate() {
-            if p.profile == name {
-                p.profile = fallback.clone();
+        for (i, (prev, cur)) in prev_ports.iter().zip(self.ports.iter()).enumerate() {
+            if prev.profile == name && cur.profile == fallback {
                 self.diag[i].last_capture = None;
-                if p.on
+                if cur.on
                     && let Some(a) = adapter
                     && let Some(prof) = self.profiles.get(&fallback)
                 {
@@ -612,10 +654,6 @@ impl PhobPanel {
                 }
             }
         }
-        if self.offline_profile == name {
-            self.offline_profile = fallback;
-        }
-        self.save_ports();
         true
     }
 
@@ -691,6 +729,14 @@ impl PhobPanel {
         }
     }
 
+    /// Harvests completed calibrations across all four adapter ports so finishing calibration on a
+    /// non-visible port or tab is never dropped on exit or overwritten by a sibling port update.
+    pub(crate) fn take_all_calibrations(&mut self, adapter: Option<&Adapter>) {
+        for port in 0..4 {
+            self.take_calibration(port, adapter);
+        }
+    }
+
     /// Picks up a calibration the processor finished: updates the in-memory profile and sibling
     /// ports, queues persistence by profile name, and retries with bounded backoff until written.
     fn take_calibration(&mut self, port: usize, adapter: Option<&Adapter>) {
@@ -711,8 +757,15 @@ impl PhobPanel {
             let stored = stored.clone();
             for (i, p) in self.ports.iter().enumerate() {
                 if i != port && p.on && p.profile == name {
-                    adapter.set_phob(i, Some(stored.clone()));
-                    self.saved[i] = adapter.phob(i, |proc| proc.revision()).unwrap_or(0);
+                    // Don't overwrite a sibling port that also has an unharvested calibration; it
+                    // will be harvested next in `take_all_calibrations`.
+                    let sibling_dirty = adapter
+                        .phob(i, |proc| proc.revision() != self.saved[i])
+                        .unwrap_or(false);
+                    if !sibling_dirty {
+                        adapter.set_phob(i, Some(stored.clone()));
+                        self.saved[i] = adapter.phob(i, |proc| proc.revision()).unwrap_or(0);
+                    }
                 }
             }
             self.pending_saves.insert(name, std::time::Instant::now());
@@ -743,11 +796,17 @@ impl PhobPanel {
         if self.ports[port].on == on {
             return;
         }
+        self.take_all_calibrations(adapter);
+        let prev = self.ports[port].clone();
         if on && !self.ensure_port_profile(port) {
             return;
         }
         self.ports[port].on = on;
-        self.save_ports();
+        if !self.save_ports() {
+            self.ports[port] = prev;
+            self.save_error = Some(Text::PhobSaveFailed);
+            return;
+        }
         self.sync_port_profile(port, adapter);
     }
 
@@ -830,7 +889,7 @@ impl PhobPanel {
 
     /// Two-pane live PhobGCC workspace for adapter port `port` (0..4).
     pub fn show(&mut self, ui: &mut egui::Ui, port: usize, adapter: Option<&Adapter>) {
-        self.take_calibration(port, adapter);
+        self.take_all_calibrations(adapter);
 
         let on = self.ports[port].on;
         let cal_info = adapter.and_then(|a| {
@@ -1031,11 +1090,17 @@ impl PhobPanel {
             calibration_badge(ui, a_cal, c_cal);
         });
         if chosen != self.ports[port].profile {
+            self.take_all_calibrations(adapter);
+            let prev = self.ports[port].profile.clone();
             self.ports[port].profile = chosen;
-            self.save_ports();
-            self.sync_port_profile(port, adapter);
-            self.renaming = None;
-            self.deleting = None;
+            if !self.save_ports() {
+                self.ports[port].profile = prev;
+                self.save_error = Some(Text::PhobSaveFailed);
+            } else {
+                self.sync_port_profile(port, adapter);
+                self.renaming = None;
+                self.deleting = None;
+            }
         }
         // Calibration trigger buttons.
         if !is_calibrating {
@@ -1426,7 +1491,11 @@ impl PhobPanel {
         }
 
         if profile.settings != before {
-            self.save_profile(name);
+            if !self.save_profile(name) {
+                self.pending_saves
+                    .insert(name.to_owned(), std::time::Instant::now());
+                self.save_error = Some(Text::PhobSaveFailed);
+            }
             self.push(name, adapter, true);
         }
     }
@@ -2834,6 +2903,29 @@ mod tests {
 
         let reloaded = PhobPanel::load(dir.clone());
         assert!(!reloaded.profiles.contains_key("My.Profile"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_refuses_to_overwrite_unrelated_existing_file() {
+        let dir =
+            std::env::temp_dir().join(format!("melee_phob_rename_collide_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Alpha.txt");
+        let unrelated = dir.join("Occupied.txt");
+        std::fs::write(&src, Profile::default().to_text()).unwrap();
+        // Non-UTF-8 bytes so `PhobPanel::load` skips it rather than loading it as a profile.
+        std::fs::write(&unrelated, [0xFFu8, 0xFE, 0x00, 0x42]).unwrap();
+
+        let mut panel = PhobPanel::load(dir.clone());
+        assert!(panel.profiles.contains_key("Alpha"));
+        assert!(!panel.profiles.contains_key("Occupied"));
+        assert_eq!(
+            panel.rename_profile("Alpha", "Occupied"),
+            Err(Text::PhobNameExists)
+        );
+        assert_eq!(std::fs::read(&unrelated).unwrap(), [0xFF, 0xFE, 0x00, 0x42]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

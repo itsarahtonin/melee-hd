@@ -1524,14 +1524,27 @@ impl Shown {
         match tex {
             wgpu::CurrentSurfaceTexture::Success(t) => {
                 self.timeout_retries = 0;
+                self.surface_retry_at = None;
                 Some(t)
             }
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
                 self.timeout_retries = 0;
-                self.reconfigure_needed = true;
+                self.surface_retry_at = None;
+                // Only schedule a reconfigure when the clamped window size actually differs from
+                // the configured swap chain; some Vulkan drivers report `Suboptimal` persistently
+                // (e.g. compositor pre-transform mismatch) and reconfiguring every frame would
+                // invoke an unbounded `vkDeviceWaitIdle` every frame.
+                let size = self.window.inner_size();
+                if size.width > 0 && size.height > 0 {
+                    let (w, h) = clamp_surface_size(gpu, size.width, size.height);
+                    if (w, h) != (self.config.width, self.config.height) {
+                        self.reconfigure_needed = true;
+                    }
+                }
                 Some(t)
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface_retry_at = None;
                 let size = self.window.inner_size();
                 if size.width == 0 || size.height == 0 {
                     return None;
@@ -1554,6 +1567,10 @@ impl Shown {
                 if self.timeout_retries < 3 {
                     self.timeout_retries += 1;
                     self.window.request_redraw();
+                } else {
+                    // After three immediate timeouts, schedule a bounded timed retry rather than
+                    // leaving an idle surface permanently silent or calling `surface.configure`.
+                    self.surface_retry_at = Some(Instant::now() + Duration::from_millis(200));
                 }
                 None
             }

@@ -524,8 +524,8 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
                     value()?
                         .parse()
                         .ok()
-                        .filter(|&hz: &f64| hz >= 1.0)
-                        .ok_or("--refresh HZ")?,
+                        .filter(|&hz: &f64| hz.is_finite() && (1.0..=1000.0).contains(&hz))
+                        .ok_or("--refresh HZ (1 to 1000)")?,
                 )
             }
             "--seed" => a.seed = Some(value()?.parse().map_err(|_| "--seed N")?),
@@ -620,6 +620,16 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         return Err(
             "--resize-at is not supported with --high-refresh interpolate|extrapolate".into(),
         );
+    }
+    if let Some(ticks) = a.bench {
+        const MAX_BENCH_FRAMES: u32 = 10_000_000;
+        let total = ticks.checked_mul(a.frames_per_tick);
+        if total.is_none_or(|n| n > MAX_BENCH_FRAMES) {
+            return Err(format!(
+                "--bench ({ticks}) * --frames-per-tick ({}) exceeds the {MAX_BENCH_FRAMES} frame limit",
+                a.frames_per_tick
+            ));
+        }
     }
     Ok(a)
 }
@@ -1479,5 +1489,24 @@ mod tests {
         let ok = parse(&["--bench", "10", "--resize-at", "5:1920x1080"])
             .expect("--resize-at with high-refresh off");
         assert_eq!(ok.resize_at, vec![(5, (1920, 1080))]);
+    }
+
+    #[test]
+    fn refresh_and_bench_frame_count_bounds_are_enforced() {
+        for bad in ["inf", "NaN", "-60", "0", "0.5", "1001", "1e9"] {
+            assert!(
+                parse(&["--refresh", bad]).is_err(),
+                "--refresh {bad} should be rejected"
+            );
+        }
+        assert_eq!(parse(&["--refresh", "240"]).unwrap().refresh, Some(240.0));
+        assert!(
+            parse(&["--bench", "65536", "--frames-per-tick", "65536"]).is_err(),
+            "overflowing bench * frames_per_tick must be rejected"
+        );
+        assert!(
+            parse(&["--bench", "5000000", "--frames-per-tick", "3"]).is_err(),
+            "excessive bench frame count must be rejected"
+        );
     }
 }

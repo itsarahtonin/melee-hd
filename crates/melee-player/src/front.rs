@@ -1399,6 +1399,9 @@ pub struct Panel {
     /// Folder whose last preset scan timed out or disconnected: prevents per-frame respawn while
     /// keeping `presets` uncached (`None`) so reopening or calling `look_at_presets` retries cleanly.
     presets_timed_out: Option<String>,
+    /// Set by background scan workers after publishing their result and clearing their busy flag,
+    /// so even scans that finish past the 5 s repaint polling timeout wake an idle open panel.
+    scan_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Live display & latency telemetry for the CRT latency guide chart.
     pub latency_telemetry: crate::crt_feel::Telemetry,
     /// Measured `(scroll_rect, footer_rect)` from the last [`Panel::show`] call, for layout tests.
@@ -1442,6 +1445,7 @@ impl Panel {
             presets_rx: None,
             presets_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             presets_timed_out: None,
+            scan_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             latency_telemetry: crate::crt_feel::Telemetry::default(),
             #[cfg(test)]
             last_layout: None,
@@ -1495,17 +1499,22 @@ impl Panel {
         }
         self.save_pending = false;
         let busy = std::sync::Arc::clone(&self.save_busy);
+        let done = std::sync::Arc::clone(&self.scan_done);
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("save-status".into())
             .spawn(move || {
-                struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                struct ClearOnDrop(
+                    std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    std::sync::Arc<std::sync::atomic::AtomicBool>,
+                );
                 impl Drop for ClearOnDrop {
                     fn drop(&mut self) {
                         self.0.store(false, std::sync::atomic::Ordering::Release);
+                        self.1.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
-                let _guard = ClearOnDrop(busy);
+                let _guard = ClearOnDrop(busy, done);
                 let _ = tx.send(Self::read_save_status());
             })
             .is_ok()
@@ -1515,6 +1524,13 @@ impl Panel {
             self.save_busy
                 .store(false, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Returns `true` once after any background scan worker completes so the event loop can
+    /// request a repaint even if the scan finished after the 5 s polling window elapsed.
+    pub fn take_scan_ready(&self) -> bool {
+        self.scan_done
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Lists the Screen filter's presets again when the panel shows them next.
@@ -1546,17 +1562,22 @@ impl Panel {
         }
         self.devices_pending = false;
         let busy = std::sync::Arc::clone(&self.devices_busy);
+        let done = std::sync::Arc::clone(&self.scan_done);
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("audio-devices".into())
             .spawn(move || {
-                struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                struct ClearOnDrop(
+                    std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    std::sync::Arc<std::sync::atomic::AtomicBool>,
+                );
                 impl Drop for ClearOnDrop {
                     fn drop(&mut self) {
                         self.0.store(false, std::sync::atomic::Ordering::Release);
+                        self.1.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
-                let _guard = ClearOnDrop(busy);
+                let _guard = ClearOnDrop(busy, done);
                 let _ = tx.send(melee_audio::output::devices());
             })
             .is_ok()
@@ -2096,11 +2117,13 @@ impl Panel {
                                 let folder = s.preset_folder.clone();
                                 let scan_dir = std::path::PathBuf::from(&folder);
                                 let busy = std::sync::Arc::clone(&self.presets_busy);
+                                let done = std::sync::Arc::clone(&self.scan_done);
                                 let (tx, rx) = std::sync::mpsc::channel();
                                 if std::thread::Builder::new()
                                     .name("presets-scan".into())
                                     .spawn(move || {
                                         struct ClearOnDrop(
+                                            std::sync::Arc<std::sync::atomic::AtomicBool>,
                                             std::sync::Arc<std::sync::atomic::AtomicBool>,
                                         );
                                         impl Drop for ClearOnDrop {
@@ -2109,9 +2132,13 @@ impl Panel {
                                                     false,
                                                     std::sync::atomic::Ordering::Release,
                                                 );
+                                                self.1.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
                                             }
                                         }
-                                        let _guard = ClearOnDrop(busy);
+                                        let _guard = ClearOnDrop(busy, done);
                                         let _ = tx.send(presets_in(&scan_dir));
                                     })
                                     .is_ok()

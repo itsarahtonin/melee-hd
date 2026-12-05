@@ -360,6 +360,7 @@ impl Inner {
         let mut rumble_disabled = false;
         let mut rumble_pending = Some([false; 4]);
         let handle_send_outcome = |res: Result<(), SendError>,
+                                   link: &mut dyn Link,
                                    pending: &mut Option<[bool; 4]>,
                                    backoff: &mut Duration,
                                    retry_at: &mut Option<Instant>,
@@ -382,9 +383,18 @@ impl Inner {
                     *failures = failures.saturating_add(1);
                     if *failures >= MAX_RUMBLE_FAILURES {
                         // Repeated OUT failures (e.g. grey USB plug unplugged): disable rumble
-                        // for the rest of this session rather than retrying indefinitely.
+                        // for the rest of this session rather than retrying indefinitely. If a
+                        // motor was previously commanded on, try one bounded silence so it is not
+                        // left stuck vibrating.
                         *disabled = true;
                         *retry_at = None;
+                        let motor_on = self.lock().sent.is_some_and(|m| m.iter().any(|&on| on));
+                        if motor_on {
+                            link.cancel_send();
+                            if link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]).is_ok() {
+                                self.lock().sent = Some([false; 4]);
+                            }
+                        }
                     } else {
                         *backoff = if backoff.is_zero() {
                             RUMBLE_BACKOFF_MIN
@@ -401,6 +411,7 @@ impl Inner {
         if let Some(res) = link.send_async(&[RUMBLE, 0, 0, 0, 0]) {
             handle_send_outcome(
                 res,
+                link.as_mut(),
                 &mut rumble_pending,
                 &mut rumble_backoff,
                 &mut rumble_retry_at,
@@ -414,14 +425,13 @@ impl Inner {
         loop {
             if self.stop.load(Ordering::Acquire) {
                 link.cancel_send();
-                if !rumble_disabled {
-                    let _ = link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]);
-                }
+                let _ = link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]);
                 return Err("closed".into());
             }
             if let Some(res) = link.poll_send() {
                 handle_send_outcome(
                     res,
+                    link.as_mut(),
                     &mut rumble_pending,
                     &mut rumble_backoff,
                     &mut rumble_retry_at,
@@ -449,9 +459,7 @@ impl Inner {
                 s.sent = None;
                 drop(s);
                 link.cancel_send();
-                if !rumble_disabled {
-                    let _ = link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]);
-                }
+                let _ = link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]);
                 return Err(if first {
                     "adapter stalled (no valid report after start)".into()
                 } else {
@@ -489,6 +497,7 @@ impl Inner {
                 {
                     handle_send_outcome(
                         res,
+                        link.as_mut(),
                         &mut rumble_pending,
                         &mut rumble_backoff,
                         &mut rumble_retry_at,
@@ -787,6 +796,10 @@ trait Link {
 struct Usb {
     out: nusb::Endpoint<Interrupt, Out>,
     out_submitted_at: Option<Instant>,
+    /// True after a timed-out OUT transfer was cancelled and its completion has not yet been
+    /// reaped from `self.out`. While true, `send_in_flight()` stays true so no second transfer is
+    /// submitted and the late cancelled completion is never attributed to a subsequent command.
+    out_cancelling: bool,
     input: nusb::Endpoint<Interrupt, In>,
 }
 
@@ -809,6 +822,7 @@ impl Usb {
         let mut usb = Usb {
             out,
             out_submitted_at: None,
+            out_cancelling: false,
             input,
         };
         usb.send(&[START]).map_err(SendError::into_string)?;
@@ -817,6 +831,16 @@ impl Usb {
             usb.input.submit(Buffer::new(len));
         }
         Ok(usb)
+    }
+
+    fn drain_out_pending(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.out.pending() > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if self.out.wait_next_complete(rem).is_none() {
+                break;
+            }
+        }
     }
 
     fn map_out_status(status: Result<(), nusb::transfer::TransferError>) -> Result<(), SendError> {
@@ -839,14 +863,28 @@ impl Link for Usb {
     }
 
     fn send_async(&mut self, bytes: &[u8]) -> Option<Result<(), SendError>> {
+        if self.out.pending() > 0 {
+            return Some(Err(SendError::Recoverable(
+                "previous rumble transfer still draining".into(),
+            )));
+        }
         let mut b = Buffer::new(bytes.len());
         b.extend_from_slice(bytes);
         self.out.submit(b);
         self.out_submitted_at = Some(Instant::now());
+        self.out_cancelling = false;
         None
     }
 
     fn poll_send(&mut self) -> Option<Result<(), SendError>> {
+        if self.out_cancelling {
+            while self.out.pending() > 0 {
+                self.out.wait_next_complete(Duration::ZERO)?;
+            }
+            self.out_cancelling = false;
+            self.out_submitted_at = None;
+            return None;
+        }
         let submitted_at = self.out_submitted_at?;
         if let Some(c) = self.out.wait_next_complete(Duration::ZERO) {
             self.out_submitted_at = None;
@@ -854,8 +892,9 @@ impl Link for Usb {
         }
         if submitted_at.elapsed() >= Duration::from_millis(250) {
             self.out.cancel_all();
-            let _ = self.out.wait_next_complete(Duration::from_millis(5));
+            self.drain_out_pending(Duration::from_millis(5));
             self.out_submitted_at = None;
+            self.out_cancelling = self.out.pending() > 0;
             return Some(Err(SendError::Recoverable(
                 "rumble transfer timed out".into(),
             )));
@@ -864,24 +903,43 @@ impl Link for Usb {
     }
 
     fn send_in_flight(&self) -> bool {
-        self.out_submitted_at.is_some()
+        self.out_submitted_at.is_some() || self.out_cancelling || self.out.pending() > 0
     }
 
     fn cancel_send(&mut self) {
-        if self.out_submitted_at.take().is_some() {
+        if self.out_submitted_at.take().is_some() || self.out_cancelling || self.out.pending() > 0 {
             self.out.cancel_all();
-            let _ = self.out.wait_next_complete(Duration::from_millis(10));
+            self.drain_out_pending(Duration::from_millis(15));
+            self.out_cancelling = self.out.pending() > 0;
         }
     }
 
     fn send_close_silence(&mut self, bytes: &[u8]) -> Result<(), SendError> {
+        if self.out.pending() > 0 {
+            self.out.cancel_all();
+            self.drain_out_pending(Duration::from_millis(10));
+        }
+        if self.out.pending() > 0 {
+            self.out_cancelling = true;
+            return Err(SendError::Recoverable(
+                "rumble endpoint busy while closing".into(),
+            ));
+        }
+        self.out_cancelling = false;
+        self.out_submitted_at = None;
         let mut b = Buffer::new(bytes.len());
         b.extend_from_slice(bytes);
-        Self::map_out_status(
-            self.out
-                .transfer_blocking(b, Duration::from_millis(20))
-                .status,
-        )
+        self.out.submit(b);
+        if let Some(c) = self.out.wait_next_complete(Duration::from_millis(20)) {
+            Self::map_out_status(c.status)
+        } else {
+            self.out.cancel_all();
+            self.drain_out_pending(Duration::from_millis(5));
+            self.out_cancelling = self.out.pending() > 0;
+            Err(SendError::Recoverable(
+                "close silence transfer timed out".into(),
+            ))
+        }
     }
 
     fn next(&mut self, out: &mut [u8; MAX_REPORT]) -> Result<Option<(usize, Instant)>, String> {
@@ -1451,5 +1509,74 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, "unplugged");
         assert_eq!(b.reports(), 0);
+    }
+
+    #[test]
+    fn rumble_disable_and_close_still_attempt_silence_when_motor_was_on() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DisableMockLink {
+            inner: Arc<Inner>,
+            step: usize,
+            silence_attempts: Arc<AtomicUsize>,
+        }
+
+        impl Link for DisableMockLink {
+            fn send(&mut self, bytes: &[u8]) -> Result<(), SendError> {
+                if self.step == 0 {
+                    // Initial silence succeeds.
+                    return Ok(());
+                }
+                if bytes == [RUMBLE, 1, 0, 0, 0] && self.step <= 2 {
+                    // Turning motor ON succeeds once.
+                    return Ok(());
+                }
+                Err(SendError::Recoverable("transient timeout".into()))
+            }
+
+            fn send_close_silence(&mut self, bytes: &[u8]) -> Result<(), SendError> {
+                assert_eq!(bytes, [RUMBLE, 0, 0, 0, 0]);
+                self.silence_attempts.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn next(
+                &mut self,
+                out: &mut [u8; MAX_REPORT],
+            ) -> Result<Option<(usize, Instant)>, String> {
+                self.step += 1;
+                if self.step == 3 {
+                    // Turn motor off so repeated OUT attempts fail and trip `rumble_disabled`.
+                    self.inner.lock().rumble = [false; 4];
+                }
+                if self.step > 12 {
+                    self.inner.stop.store(true, Ordering::Release);
+                    return Ok(None);
+                }
+                if self.step >= 4 {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                let report = one(0x0100, [150, 128, 128, 128, 0, 0]);
+                out[..REPORT_LEN].copy_from_slice(&report);
+                Ok(Some((REPORT_LEN, Instant::now())))
+            }
+        }
+
+        let a = adapter();
+        a.rumble([true, false, false, false]);
+        let silence_attempts = Arc::new(AtomicUsize::new(0));
+        let err = a
+            .inner
+            .read_link(Box::new(DisableMockLink {
+                inner: a.inner.clone(),
+                step: 0,
+                silence_attempts: silence_attempts.clone(),
+            }))
+            .unwrap_err();
+        assert_eq!(err, "closed");
+        assert!(
+            silence_attempts.load(Ordering::Relaxed) >= 1,
+            "expected close/disable silence attempt even when rumble was disabled"
+        );
     }
 }

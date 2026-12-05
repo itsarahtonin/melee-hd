@@ -444,6 +444,7 @@ fn verdict_words(v: &Verdict) -> &'static str {
 /// If any read or write fails, aborts or restores the exact previous files and leaves `.bak`
 /// untouched.
 pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
+    let _import_lock = acquire_import_lock(dir)?;
     let import_lower: std::collections::BTreeSet<String> = import
         .files
         .keys()
@@ -512,7 +513,6 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     let txn_stamp = (txn_nanos / 1_000_000_000) as u64;
     let txn_tag = format!("{txn_nanos}-{txn_pid}-{txn_id}");
     let backup_dir = backups(dir);
-    let _import_lock = acquire_import_lock(dir)?;
     let mut staged_baks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     let mut written_new = Vec::new();
     let mut removed_old = Vec::new();
@@ -687,44 +687,28 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
 }
 
 struct ImportLock {
-    path: PathBuf,
-}
-
-impl Drop for ImportLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    _file: std::fs::File,
 }
 
 /// Serializes concurrent save imports targeting the same save directory (including across separate
-/// player processes) via an atomic `create_new` lock file under `backups(dir)`.
+/// player processes) via an OS-level exclusive advisory lock on a persistent `.import.lock` file
+/// under `backups(dir)`. Never deletes the lock file so two processes can never race on unlink,
+/// and the OS releases the lock immediately if a process exits or crashes.
 fn acquire_import_lock(dir: &Path) -> std::io::Result<ImportLock> {
     let lock_dir = backups(dir);
     std::fs::create_dir_all(&lock_dir)?;
     let path = lock_dir.join(".import.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                use std::io::Write;
-                let _ = writeln!(f, "pid={}", std::process::id());
-                return Ok(ImportLock { path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Reclaim a stale lock left behind by a crashed process after 60 s.
-                if let Ok(meta) = std::fs::metadata(&path)
-                    && let Ok(modified) = meta.modified()
-                    && modified
-                        .elapsed()
-                        .is_ok_and(|age| age > std::time::Duration::from_secs(60))
-                {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
+        match file.try_lock() {
+            Ok(()) => return Ok(ImportLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
@@ -733,7 +717,7 @@ fn acquire_import_lock(dir: &Path) -> std::io::Result<ImportLock> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Err(e) => return Err(e),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
     }
 }
@@ -764,9 +748,21 @@ fn rollback_displaced_baks(
                     preserved = true;
                     break;
                 }
-                if !recovery.exists() && std::fs::rename(&final_bak, &recovery).is_ok() {
-                    preserved = true;
-                    break;
+                if let Ok(mut dst) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&recovery)
+                {
+                    let copied = std::fs::File::open(&final_bak)
+                        .and_then(|mut src| std::io::copy(&mut src, &mut dst))
+                        .and_then(|_| dst.sync_all());
+                    drop(dst);
+                    if copied.is_ok() {
+                        let _ = std::fs::remove_file(&final_bak);
+                        preserved = true;
+                        break;
+                    }
+                    let _ = std::fs::remove_file(&recovery);
                 }
             }
             if !preserved {

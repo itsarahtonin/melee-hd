@@ -659,19 +659,20 @@ impl Live {
         sim_delay: f32,
         display: &str,
     ) -> String {
-        let mean = |v: Vec<Duration>| -> Option<f64> {
-            (!v.is_empty()).then(|| ms(v.iter().sum::<Duration>()) / v.len() as f64)
-        };
+        fn mean_iter(iter: impl Iterator<Item = Duration>) -> Option<f64> {
+            let (sum, n) = iter.fold((Duration::ZERO, 0usize), |(s, n), d| (s + d, n + 1));
+            (n > 0).then(|| ms(sum) / n as f64)
+        }
         let show = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.1} ms"));
         let r = &self.recent;
         let (input, shown, shown_measured, adapter_hz) = self.snapshot();
-        let presented = mean(r.iter().filter_map(|t| Some(t.frame?.presented)).collect());
+        let presented = mean_iter(r.iter().filter_map(|t| Some(t.frame?.presented)));
         let how = if shown_measured {
             "measured"
         } else {
             "estimated"
         };
-        let audio = mean(r.iter().filter_map(|t| Some(t.audio?.total())).collect());
+        let audio = mean_iter(r.iter().filter_map(|t| Some(t.audio?.total())));
         let underruns = r.back().and_then(|t| t.audio).map_or(0, |a| a.underruns);
         let rate = adapter_hz.map_or(String::new(), |hz| format!(", {hz:.0} Hz"));
         // Events a second over the span from the first to the last.

@@ -763,6 +763,7 @@ struct LiveWait {
     last_latest: i32,
     last_finalized: Option<i32>,
     last_stat: Option<(u64, Option<SystemTime>)>,
+    last_attempted_stat: Option<(u64, Option<SystemTime>)>,
     retry_after: Option<Instant>,
 }
 
@@ -928,8 +929,15 @@ impl Player {
             return RefreshOutcome::Idle;
         }
         if let Some(parser) = &mut self.live_parser {
-            let mut file = match std::fs::File::open(path) {
+            let mut file = match crate::recordings::open_regular(path) {
                 Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                    // Path was replaced with a non-regular file (e.g. FIFO/directory): drop the
+                    // live parser and latch the stat so polling never blocks or retries tightly.
+                    self.live_parser = None;
+                    self.live_failed_stat = stat;
+                    return RefreshOutcome::Idle;
+                }
                 Err(_) => return RefreshOutcome::RetryableIo,
             };
             match parser.extend_file(Arc::make_mut(replay), &mut file) {
@@ -1019,6 +1027,7 @@ impl Player {
             last_latest: latest_before,
             last_finalized: finalized_before,
             last_stat: None,
+            last_attempted_stat: None,
             retry_after: None,
         });
         if wait.next != index {
@@ -1028,23 +1037,27 @@ impl Player {
                 last_latest: latest_before,
                 last_finalized: finalized_before,
                 last_stat: None,
+                last_attempted_stat: None,
                 retry_after: None,
             };
         }
         let stat = std::fs::metadata(&path)
             .map(|m| (m.len(), m.modified().ok()))
             .ok();
-        let changed = stat != wait.last_stat;
+        let changed = stat != wait.last_stat && stat != wait.last_attempted_stat;
         let retry_due = wait.retry_after.is_some_and(|t| now >= t);
         if changed || retry_due {
             let outcome = self.refresh_live(replay, &path);
             let wait = self.live_wait.as_mut().expect("live wait");
             if outcome == RefreshOutcome::RetryableIo {
-                // Keep `last_stat` uncommitted and schedule a short retry so a transient sharing
-                // violation or AV lock cannot strand the final frame under an unchanged stat.
+                // Keep `last_stat` uncommitted and record `last_attempted_stat` so a transient
+                // sharing violation or AV lock retries on the 50 ms backoff rather than hammering
+                // `open` every tick, while a fresh stat change still retries immediately.
+                wait.last_attempted_stat = stat;
                 wait.retry_after = Some(now + std::time::Duration::from_millis(50));
             } else {
                 wait.last_stat = stat;
+                wait.last_attempted_stat = None;
                 wait.retry_after = None;
             }
             if holds(replay, index) || self.ends_at(index) {
@@ -1081,24 +1094,29 @@ impl Player {
     ) {
         let path = PathBuf::from(&self.comm.current.path);
         let mut last_stat = None;
+        let mut last_attempted_stat = None;
         let mut retry_after: Option<Instant> = None;
         while !holds(replay, index) && !self.ends_at(index) {
             let stat = std::fs::metadata(&path)
                 .map(|m| (m.len(), m.modified().ok()))
                 .ok();
             let now = Instant::now();
-            if stat != last_stat || retry_after.is_some_and(|t| now >= t) {
+            let changed = stat != last_stat && stat != last_attempted_stat;
+            if changed || retry_after.is_some_and(|t| now >= t) {
                 match self.refresh_live(replay, &path) {
                     RefreshOutcome::Progressed => {
                         last_stat = stat;
+                        last_attempted_stat = None;
                         retry_after = None;
                         continue;
                     }
                     RefreshOutcome::Idle => {
                         last_stat = stat;
+                        last_attempted_stat = None;
                         retry_after = None;
                     }
                     RefreshOutcome::RetryableIo => {
+                        last_attempted_stat = stat;
                         retry_after = Some(now + std::time::Duration::from_millis(20));
                     }
                 }

@@ -359,7 +359,7 @@ impl FfmpegPipe {
                             {
                                 st.err = Some(e.to_string());
                             }
-                            if st.spare.len() + st.queue.len() < FFMPEG_PIPE_CAPACITY {
+                            if st.spare.len() + st.queue.len() <= FFMPEG_PIPE_CAPACITY {
                                 st.spare.push(buf);
                             }
                             cvar.notify_all();
@@ -733,8 +733,7 @@ impl Video {
                         Ok(err) => err,
                         Err(()) => {
                             if let Some(mut c) = child.take() {
-                                let _ = c.kill();
-                                let _ = c.wait();
+                                kill_and_reap_bounded(&mut c, Duration::from_millis(500));
                             }
                             p.abort();
                             p.join_bounded(Duration::from_millis(500));
@@ -764,10 +763,25 @@ impl Video {
     }
 }
 
+fn kill_and_reap_bounded(child: &mut Child, timeout: Duration) {
+    let _ = child.kill();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 fn kill_and_join_ffmpeg(child: &mut Option<Child>, pipe: &mut Option<FfmpegPipe>) {
     if let Some(mut c) = child.take() {
-        let _ = c.kill();
-        let _ = c.wait();
+        kill_and_reap_bounded(&mut c, Duration::from_millis(500));
     }
     if let Some(mut p) = pipe.take() {
         p.abort();
@@ -799,8 +813,7 @@ fn wait_or_kill(
                     }
                 }
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap_bounded(child, Duration::from_millis(500));
                     return Err(format!(
                         "ffmpeg timed out after {} s without output progress while finalizing",
                         idle_timeout.as_secs()
@@ -823,8 +836,7 @@ impl Drop for Video {
                 p.abort();
                 if p.close_and_wait(Duration::from_millis(500), None).is_err() {
                     if let Some(mut c) = child.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
+                        kill_and_reap_bounded(&mut c, Duration::from_millis(500));
                     }
                     p.join_bounded(Duration::from_millis(500));
                 }

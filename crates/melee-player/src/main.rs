@@ -4815,6 +4815,9 @@ impl ApplicationHandler for App {
     /// rest go after `run_app` returns.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(f) = &mut self.front {
+            f.panel
+                .phob
+                .take_all_calibrations(self.inputs.adapter.as_deref());
             f.panel.phob.flush_pending_saves_now();
         }
         self.drain_loading();
@@ -4826,6 +4829,9 @@ impl ApplicationHandler for App {
             return;
         }
         if let Some(f) = &mut self.front {
+            f.panel
+                .phob
+                .take_all_calibrations(self.inputs.adapter.as_deref());
             f.panel.phob.flush_pending_saves();
         }
         if self.lose_at.is_some_and(|t| self.ticks >= t) {
@@ -5172,6 +5178,14 @@ impl ApplicationHandler for App {
             }
         }
         if paneled {
+            if self
+                .front
+                .as_ref()
+                .is_some_and(|f| f.panel.take_scan_ready())
+                && let Some(s) = &self.shown
+            {
+                s.window.request_redraw();
+            }
             self.poll_pads(event_loop);
             if !self.front.as_ref().is_some_and(|f| f.panel.open) {
                 // Closed from a controller: the ticks go on at once.
@@ -6058,7 +6072,8 @@ fn main() -> ExitCode {
         };
     }
     if let Some(path) = &args.import_save {
-        let r = std::fs::read(path)
+        const MAX_SAVE_IMPORT_BYTES: u64 = 16 << 20;
+        let r = recordings::read_regular_capped(std::path::Path::new(path), MAX_SAVE_IMPORT_BYTES)
             .map_err(|e| e.to_string())
             .and_then(|b| saves::import(&b))
             .and_then(|i| {

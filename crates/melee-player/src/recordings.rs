@@ -256,7 +256,7 @@ impl std::fmt::Display for ReadCappedError {
 }
 
 /// Opens `path` only if it is a regular file (never blocking on a Unix FIFO / named pipe).
-fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1222,7 +1222,9 @@ impl Recordings {
         }
         // Never pile up blocked directory-walker threads on slow shares: if a previous walker is
         // still in flight, remember the latest requested folder and launch it once the active
-        // walker clears `lister_busy`.
+        // walker clears `lister_busy`. If the user switched to a different folder, invalidate the
+        // in-flight walker's sequence and clear the old folder's rows immediately so stale entries
+        // are never shown or clickable under the new folder's heading.
         if self
             .lister_busy
             .compare_exchange(
@@ -1233,6 +1235,19 @@ impl Recordings {
             )
             .is_err()
         {
+            if self.listed.as_deref() != Some(folder) {
+                self.list_seq = self.list_seq.wrapping_add(1);
+                self.listed = None;
+                self.chosen = None;
+                self.entries.clear();
+                self.total = 0;
+                self.truncated = false;
+                self.incomplete = false;
+                self.error = None;
+                self.reader = None;
+                self.queued = None;
+                self.view.clear();
+            }
             self.lister_pending = Some(folder.to_owned());
             return;
         }
