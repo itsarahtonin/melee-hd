@@ -476,6 +476,7 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
         (0, 0, 0, 0, 0, 0);
     let mut differ = Vec::new();
     let mut at: Option<(usize, u32)> = None;
+    let mut anchor: Option<(usize, u32)> = None;
     let mut first = None;
     let mut parted = None;
     let mut key_buf: PlacementKey = Vec::new();
@@ -483,16 +484,22 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
         key_buf.clear();
         key_buf.extend(fighters.iter().map(|a| (a.0, a.1, a.2, a.3, a.4)));
         let candidates: &[usize] = by_placement.get(&key_buf).map_or(&[], Vec::as_slice);
-        // Maximum drift from the scene-frame-count-predicted tick before treating a frame as
-        // unplaced rather than re-anchoring across a divergent span.
+        // Maximum drift from both the previous frame's prediction and the stable segment anchor
+        // so per-frame drift cannot ratchet arbitrarily far across a divergent span.
         const MAX_TICK_DRIFT: i64 = 2;
         let expected = at.map(|(t, c)| (t, t as i64 + i64::from(count.wrapping_sub(c) as i32)));
+        let anchored = anchor.map(|(t, c)| t as i64 + i64::from(count.wrapping_sub(c) as i32));
         let tick = match expected {
             Some((prev_t, e)) if !candidates.is_empty() => {
                 // `candidates` is sorted ascending; pick the nearest admissible tick strictly
-                // after `prev_t` within `MAX_TICK_DRIFT` of `e`, preferring earlier on exact ties.
+                // after `prev_t` within `MAX_TICK_DRIFT` of both `e` and the segment anchor,
+                // preferring earlier on exact ties.
                 let hi = candidates.partition_point(|&t| (t as i64) < e);
-                let admissible = |t: usize| t > prev_t && (t as i64 - e).abs() <= MAX_TICK_DRIFT;
+                let admissible = |t: usize| {
+                    t > prev_t
+                        && (t as i64 - e).abs() <= MAX_TICK_DRIFT
+                        && anchored.is_none_or(|ae| (t as i64 - ae).abs() <= MAX_TICK_DRIFT)
+                };
                 let lo = hi
                     .checked_sub(1)
                     .map(|i| candidates[i])
@@ -530,6 +537,7 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
                 if candidates.len() == 1 {
                     let t = candidates[0];
                     first = Some((*frame, t));
+                    anchor = Some((t, *count));
                     anchored_here = true;
                     t
                 } else {
