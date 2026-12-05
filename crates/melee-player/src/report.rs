@@ -183,14 +183,31 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
     let mut zip = Zip::new(r.now, std::io::BufWriter::new(file));
     let mut notes = Vec::new();
     let mut skipped = Vec::new();
+    let mut skipped_overflow: usize = 0;
+    const MAX_SKIPPED_NAMES: usize = 32;
+    let push_skipped = |skipped: &mut Vec<String>, skipped_overflow: &mut usize, msg: String| {
+        if skipped.len() < MAX_SKIPPED_NAMES {
+            skipped.push(msg);
+        } else {
+            *skipped_overflow += 1;
+        }
+    };
+    let at_entry_cap = |zip: &Zip<std::io::BufWriter<std::fs::File>>| {
+        zip.entries as usize >= MAX_ENTRIES.saturating_sub(1)
+    };
     let add_capped = |zip: &mut Zip<std::io::BufWriter<std::fs::File>>,
                       skipped: &mut Vec<String>,
+                      skipped_overflow: &mut usize,
                       entry_name: &str,
                       data: &[u8]| {
         if zip.entries as usize >= MAX_ENTRIES.saturating_sub(1)
             || zip.written.saturating_add(data.len() as u64) > MAX_TOTAL_BYTES
         {
-            skipped.push(format!("{entry_name} (archive limit)"));
+            push_skipped(
+                skipped,
+                skipped_overflow,
+                format!("{entry_name} (archive limit)"),
+            );
             return Ok(());
         }
         zip.add(entry_name, data)
@@ -203,13 +220,27 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
             if !f.exists() {
                 continue;
             }
+            if at_entry_cap(&zip) {
+                skipped_overflow += 1;
+                continue;
+            }
             let entry_name = format!("sessions/{}", file_name(&f));
             match read_regular_capped(&f, MAX_FILE_BYTES) {
                 Ok(bytes) => {
-                    add_capped(&mut zip, &mut skipped, &entry_name, &bytes)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    add_capped(
+                        &mut zip,
+                        &mut skipped,
+                        &mut skipped_overflow,
+                        &entry_name,
+                        &bytes,
+                    )
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 }
-                Err(why) => skipped.push(format!("{entry_name} ({why})")),
+                Err(why) => push_skipped(
+                    &mut skipped,
+                    &mut skipped_overflow,
+                    format!("{entry_name} ({why})"),
+                ),
             }
         }
     }
@@ -273,60 +304,116 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
     match chosen_log {
         LogChoice::ThisRun(bytes) => {
             let redacted = redact(&String::from_utf8_lossy(&bytes));
-            add_capped(&mut zip, &mut skipped, "melee-hd.log", redacted.as_bytes())
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            add_capped(
+                &mut zip,
+                &mut skipped,
+                &mut skipped_overflow,
+                "melee-hd.log",
+                redacted.as_bytes(),
+            )
+            .map_err(|e| format!("{}: {e}", path.display()))?;
             notes.push("log: melee-hd.log, this run's".to_owned());
         }
         LogChoice::EarlierConsole(bytes) => {
             let redacted = redact(&String::from_utf8_lossy(&bytes));
-            add_capped(&mut zip, &mut skipped, "melee-hd.log", redacted.as_bytes())
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            add_capped(
+                &mut zip,
+                &mut skipped,
+                &mut skipped_overflow,
+                "melee-hd.log",
+                redacted.as_bytes(),
+            )
+            .map_err(|e| format!("{}: {e}", path.display()))?;
             notes.push(
                 "log: melee-hd.log, from an earlier run (this run printed to a console)".to_owned(),
             );
         }
         LogChoice::EarlierFallback(bytes, active_err) => {
             let redacted = redact(&String::from_utf8_lossy(&bytes));
-            add_capped(&mut zip, &mut skipped, "melee-hd.log", redacted.as_bytes())
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            add_capped(
+                &mut zip,
+                &mut skipped,
+                &mut skipped_overflow,
+                "melee-hd.log",
+                redacted.as_bytes(),
+            )
+            .map_err(|e| format!("{}: {e}", path.display()))?;
             notes.push(format!(
                 "log: melee-hd.log, from an earlier run (this run's log was unreadable: {active_err})"
             ));
         }
         LogChoice::Skipped(why) => {
-            skipped.push(format!("melee-hd.log ({why})"));
+            push_skipped(
+                &mut skipped,
+                &mut skipped_overflow,
+                format!("melee-hd.log ({why})"),
+            );
             notes.push(format!("log: skipped ({why})"));
         }
         LogChoice::None => notes.push("log: none (this run printed to a console)".to_owned()),
     }
     let settings_path = folder.join(crate::front::FILE);
     if settings_path.exists() {
-        match read_regular_capped(&settings_path, MAX_FILE_BYTES) {
-            Ok(bytes) => {
-                let redacted = redact(&String::from_utf8_lossy(&bytes));
-                add_capped(
-                    &mut zip,
+        if at_entry_cap(&zip) {
+            skipped_overflow += 1;
+        } else {
+            match read_regular_capped(&settings_path, MAX_FILE_BYTES) {
+                Ok(bytes) => {
+                    let redacted = redact(&String::from_utf8_lossy(&bytes));
+                    add_capped(
+                        &mut zip,
+                        &mut skipped,
+                        &mut skipped_overflow,
+                        crate::front::FILE,
+                        redacted.as_bytes(),
+                    )
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                Err(why) => push_skipped(
                     &mut skipped,
-                    crate::front::FILE,
-                    redacted.as_bytes(),
-                )
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                    &mut skipped_overflow,
+                    format!("{} ({why})", crate::front::FILE),
+                ),
             }
-            Err(why) => skipped.push(format!("{} ({why})", crate::front::FILE)),
         }
     }
-    // The captures this run took.
+    // The captures this run took: stop walking and reading once the archive's entry cap (leaving
+    // one slot for `report.txt`) is reached.
     let captures = captures(&crate::capture::base(), r.started);
+    let mut captures_truncated = false;
     for dir in &captures {
+        let remaining_slots = MAX_ENTRIES
+            .saturating_sub(1)
+            .saturating_sub(zip.entries as usize);
+        if remaining_slots == 0 {
+            captures_truncated = true;
+            break;
+        }
         let top = file_name(dir);
-        for (rel, f) in files_under(dir) {
+        let (files, truncated) = files_under_capped(dir, remaining_slots);
+        captures_truncated |= truncated;
+        for (rel, f) in files {
+            if at_entry_cap(&zip) {
+                captures_truncated = true;
+                break;
+            }
             let entry_name = format!("captures/{top}/{rel}");
             match read_regular_capped(&f, MAX_FILE_BYTES) {
                 Ok(bytes) => {
-                    add_capped(&mut zip, &mut skipped, &entry_name, &bytes)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    add_capped(
+                        &mut zip,
+                        &mut skipped,
+                        &mut skipped_overflow,
+                        &entry_name,
+                        &bytes,
+                    )
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 }
-                Err(why) => skipped.push(format!("{entry_name} ({why})")),
+                Err(why) => push_skipped(
+                    &mut skipped,
+                    &mut skipped_overflow,
+                    format!("{entry_name} ({why})"),
+                ),
             }
         }
     }
@@ -341,6 +428,12 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
                 .join(", ")
         ),
     });
+    if skipped_overflow > 0 {
+        skipped.push(format!("{skipped_overflow} more files (archive limit)"));
+    }
+    if captures_truncated {
+        skipped.push("more capture files (archive limit)".to_owned());
+    }
     if !skipped.is_empty() {
         notes.push(format!("skipped: {}", skipped.join(", ")));
     }
@@ -458,8 +551,9 @@ fn captures(base: &Path, since: SystemTime) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every regular file under `dir`, with its path from `dir` (`/`-separated), skipping links.
-fn files_under(dir: &Path) -> Vec<(String, PathBuf)> {
+/// Up to `limit` regular files under `dir`, with paths from `dir` (`/`-separated), skipping links.
+/// Returns `(files, truncated)` where `truncated` is true if more regular files exist past `limit`.
+fn files_under_capped(dir: &Path, limit: usize) -> (Vec<(String, PathBuf)>, bool) {
     let mut out = Vec::new();
     let mut todo = vec![(String::new(), dir.to_path_buf())];
     while let Some((rel, d)) = todo.pop() {
@@ -479,11 +573,14 @@ fn files_under(dir: &Path) -> Vec<(String, PathBuf)> {
             if meta.is_dir() {
                 todo.push((format!("{name}/"), p));
             } else if meta.is_file() {
+                if out.len() >= limit {
+                    return (out, true);
+                }
                 out.push((name, p));
             }
         }
     }
-    out
+    (out, false)
 }
 
 fn file_name(p: &Path) -> String {
@@ -905,6 +1002,23 @@ mod tests {
             [names[1], names[2], names[3]].map(|n| format!("{n}.inputs"))
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_under_capped_stops_walking_past_entry_limit() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-report-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.join(format!("f{i:02}.bin")), b"x").unwrap();
+        }
+        let (files, truncated) = files_under_capped(&dir, 4);
+        assert_eq!(files.len(), 4);
+        assert!(truncated);
+        let (all, truncated_all) = files_under_capped(&dir, 10);
+        assert_eq!(all.len(), 10);
+        assert!(!truncated_all);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A report from the settings folder `MELEE_HD_SETTINGS` names, its session the newest

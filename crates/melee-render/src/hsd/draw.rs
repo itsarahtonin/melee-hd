@@ -1071,25 +1071,33 @@ impl<'a> Ctx<'a> {
     /// skeleton's space to its own.
     #[doc(alias = "_HSD_mkEnvelopeModelNodeMtx")]
     fn envelope_model_node_mtx(&mut self, j: JObjId) -> Mtx34 {
-        let objs = &self.game.objs;
-        let x = std::iter::successors(Some(j), |&x| objs.jobjs[x].parent)
-            .find(|&x| objs.jobjs[x].flags & (jobj::SKELETON | jobj::SKELETON_ROOT) != 0)
-            .expect("an enveloped shape's joint without a skeleton");
-        let x_flags = objs.jobjs[x].flags;
-        let x_env = objs.jobjs.envelopemtx(x);
-        let mut m = if x == j {
-            x_env
-                .expect("a skeleton without an envelope matrix")
-                .inverse()
-                .unwrap_or_default()
-        } else if x_flags & jobj::SKELETON_ROOT != 0 {
-            let mx = self.jmtx(x);
-            let mj = self.jmtx(j);
-            mx.hsd_inverse_concat(&mj)
+        let blended = self.blend.is_some() && self.hsd.motion.joints;
+        let base = self.game.objs.jobjs.pool.base();
+        let mut m = if let Some(cached) = self.hsd.motion.env_node_get(base, j, blended) {
+            cached
         } else {
-            let n = self.jmtx(x).concat(&x_env.expect("no envelope matrix"));
-            let mj = self.jmtx(j);
-            n.hsd_inverse_concat(&mj)
+            let objs = &self.game.objs;
+            let x = std::iter::successors(Some(j), |&x| objs.jobjs[x].parent)
+                .find(|&x| objs.jobjs[x].flags & (jobj::SKELETON | jobj::SKELETON_ROOT) != 0)
+                .expect("an enveloped shape's joint without a skeleton");
+            let x_flags = objs.jobjs[x].flags;
+            let x_env = objs.jobjs.envelopemtx(x);
+            let computed = if x == j {
+                x_env
+                    .expect("a skeleton without an envelope matrix")
+                    .inverse()
+                    .unwrap_or_default()
+            } else if x_flags & jobj::SKELETON_ROOT != 0 {
+                let mx = self.jmtx(x);
+                let mj = self.jmtx(j);
+                mx.hsd_inverse_concat(&mj)
+            } else {
+                let n = self.jmtx(x).concat(&x_env.expect("no envelope matrix"));
+                let mj = self.jmtx(j);
+                n.hsd_inverse_concat(&mj)
+            };
+            self.hsd.motion.env_node_put(base, j, blended, computed);
+            computed
         };
         if crate::mutation::on("_HSD_mkEnvelopeModelNodeMtx") {
             m.m[0][3] += 1.0;
@@ -1345,6 +1353,7 @@ impl<'a> Ctx<'a> {
                     named_unshaken,
                     &current_view,
                     &current_b,
+                    ctx.hsd.motion.current_camera,
                     unshake,
                     Some(&ctx.hsd.pass_cameras),
                 )

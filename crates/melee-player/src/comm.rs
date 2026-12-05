@@ -774,6 +774,9 @@ pub struct Player {
     /// Set once a live replay file is replaced by a different match (different header or seed), so
     /// subsequent polls never splice the replacement match into the active simulation state.
     live_replaced: bool,
+    /// File `(len, modified)` latched after a live parse failure so polling does not repeatedly
+    /// full-reparse an unchanged oversized or malformed file.
+    live_failed_stat: Option<(u64, Option<SystemTime>)>,
     /// Active non-blocking live-wait state for windowed playback.
     live_wait: Option<LiveWait>,
     /// One-shot frame index certified ready (or timed out) by [`Player::poll_wait`], consumed by
@@ -798,6 +801,7 @@ impl Player {
             latest: GAME_FIRST_FRAME,
             live_parser: None,
             live_replaced: false,
+            live_failed_stat: None,
             live_wait: None,
             ready_for: None,
         }
@@ -813,6 +817,7 @@ impl Player {
         let (replay, parser) = self.comm.load_game_live()?;
         self.live_parser = parser;
         self.live_replaced = false;
+        self.live_failed_stat = None;
         self.live_wait = None;
         self.ready_for = None;
         let watch = self.comm.current.clone();
@@ -887,19 +892,33 @@ impl Player {
         if self.live_replaced {
             return false;
         }
+        let stat = std::fs::metadata(path)
+            .map(|m| (m.len(), m.modified().ok()))
+            .ok();
+        if self.live_parser.is_none() && stat.is_some() && stat == self.live_failed_stat {
+            return false;
+        }
         if let Some(parser) = &mut self.live_parser
             && let Ok(mut file) = std::fs::File::open(path)
         {
             match parser.extend_file(Arc::make_mut(replay), &mut file) {
                 Ok(progressed) => {
+                    self.live_failed_stat = None;
                     self.latest = latest_index(replay);
                     return progressed;
                 }
                 Err(melee_slippi::replay::LiveError::Io(_)) => return false,
-                Err(melee_slippi::replay::LiveError::Reset) => {
+                Err(melee_slippi::replay::LiveError::Replay(
+                    melee_slippi::replay::ReplayError::TooLarge,
+                )) => {
+                    // Don't fall back to a full-file `std::fs::read` on an oversized stream; wait
+                    // until the file's `(len, modified)` changes before retrying.
                     self.live_parser = None;
+                    self.live_failed_stat = stat;
+                    return false;
                 }
-                Err(melee_slippi::replay::LiveError::Replay(_)) => {
+                Err(melee_slippi::replay::LiveError::Reset)
+                | Err(melee_slippi::replay::LiveError::Replay(_)) => {
                     self.live_parser = None;
                 }
             }
@@ -911,13 +930,16 @@ impl Player {
             if r.header != replay.header || r.random_seed != replay.random_seed {
                 self.live_replaced = true;
                 self.live_parser = None;
+                self.live_failed_stat = None;
                 return false;
             }
             *replay = Arc::new(r);
             self.live_parser = parser;
+            self.live_failed_stat = None;
             self.latest = latest_index(replay);
             true
         } else {
+            self.live_failed_stat = stat;
             false
         }
     }
@@ -1657,5 +1679,69 @@ mod tests {
         r.latest_finalized_frame = Some(8);
         r.game_ended = true;
         assert!(holds(&r, 10));
+    }
+
+    #[test]
+    fn refresh_live_latches_failed_stat_on_oversized_split_without_full_reparse() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-comm-failed-stat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slp_path = dir.join("live.slp");
+        let comm_path = dir.join("comm.json");
+
+        let gs_len = 4 + 78 * 4usize;
+        let split_len = 516u16;
+        let mut raw = vec![
+            melee_slippi::replay::event::PAYLOAD_SIZES,
+            7,
+            melee_slippi::replay::event::GAME_START,
+            (gs_len >> 8) as u8,
+            (gs_len & 0xFF) as u8,
+            melee_slippi::replay::event::SPLIT_MESSAGE,
+            (split_len >> 8) as u8,
+            (split_len & 0xFF) as u8,
+        ];
+        raw.push(melee_slippi::replay::event::GAME_START);
+        let mut gs = vec![0u8; gs_len];
+        gs[0] = 3;
+        gs[1] = 14;
+        raw.extend_from_slice(&gs);
+        let mut slp = b"{U\x03raw[$U#l\0\0\0\0".to_vec();
+        slp.extend_from_slice(&raw);
+        std::fs::write(&slp_path, &slp).unwrap();
+
+        let (replay, parser) = melee_slippi::replay::LiveParser::start(&slp).unwrap();
+        let mut replay = Arc::new(replay);
+        let mut player = Player::new(&comm_path, false, Box::new(Vec::new()));
+        player.live_parser = Some(parser);
+
+        // Append > 1 MiB of unterminated SPLIT_MESSAGE chunks so extend_file returns TooLarge.
+        let mut chunk = vec![0u8; 516];
+        chunk[512..514].copy_from_slice(&512u16.to_be_bytes());
+        chunk[514] = melee_slippi::replay::event::GECKO_LIST;
+        chunk[515] = 0;
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&slp_path)
+                .unwrap();
+            for _ in 0..2049 {
+                f.write_all(&[melee_slippi::replay::event::SPLIT_MESSAGE])
+                    .unwrap();
+                f.write_all(&chunk).unwrap();
+            }
+        }
+
+        assert!(!player.refresh_live(&mut replay, &slp_path));
+        assert!(player.live_parser.is_none());
+        assert!(player.live_failed_stat.is_some());
+        // Polling again while file is unchanged short-circuits without resetting live_failed_stat.
+        let latched = player.live_failed_stat;
+        assert!(!player.refresh_live(&mut replay, &slp_path));
+        assert_eq!(player.live_failed_stat, latched);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -28,6 +28,9 @@ pub const NAMETAG_HALVES: usize = 8;
 pub const DISPLAY_NAME_BYTES: usize = 31;
 pub const GAME_FIRST_FRAME: i32 = -123;
 const SPLIT_MESSAGE_DATA_LEN: usize = 512;
+/// Maximum cumulative bytes assembled for a single `SPLIT_MESSAGE` event (valid Gecko lists are a
+/// few KiB), preventing unbounded memory growth from unterminated `SPLIT_MESSAGE` streams.
+const MAX_SPLIT_MESSAGE_BYTES: usize = 1 << 20;
 const GAME_SHEIK_INTERNAL: u8 = 0x07;
 /// Maximum distinct frame entries retained from one replay (~4.6 hours at 60 Hz), preventing
 /// memory blowup from sparse/corrupt frame indices even within the `.slpz` byte cap.
@@ -222,6 +225,9 @@ fn visit_events(
             ]));
             if block > SPLIT_MESSAGE_DATA_LEN {
                 return Err(ReplayError::Truncated);
+            }
+            if split.len().saturating_add(block) > MAX_SPLIT_MESSAGE_BYTES {
+                return Err(ReplayError::TooLarge);
             }
             split.extend_from_slice(&payload[..block]);
             if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
@@ -598,6 +604,9 @@ impl LiveParser {
                 if block > SPLIT_MESSAGE_DATA_LEN {
                     return Err(ReplayError::Truncated);
                 }
+                if split_buf.len().saturating_add(block) > MAX_SPLIT_MESSAGE_BYTES {
+                    return Err(ReplayError::TooLarge);
+                }
                 split_buf.extend_from_slice(&payload[..block]);
                 if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
                     let inner_cmd = payload[SPLIT_MESSAGE_DATA_LEN + 2];
@@ -632,6 +641,9 @@ impl LiveParser {
                 ]));
                 if block > SPLIT_MESSAGE_DATA_LEN {
                     return Err(ReplayError::Truncated);
+                }
+                if self.split.len().saturating_add(block) > MAX_SPLIT_MESSAGE_BYTES {
+                    return Err(ReplayError::TooLarge);
                 }
                 self.split.extend_from_slice(&payload[..block]);
                 if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
@@ -1487,6 +1499,69 @@ mod tests {
         assert!(!replay.raw_live);
         assert!(parser.metadata_parsed);
         assert!(!parser.extend_file(&mut replay, &mut f).unwrap());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn oversized_split_message_is_rejected_in_full_and_live_parsers() {
+        let gs_len = MIN_GAME_START_BYTES as u16;
+        let split_len = (SPLIT_MESSAGE_DATA_LEN + 4) as u16;
+        let mut raw = vec![
+            event::PAYLOAD_SIZES,
+            7,
+            event::GAME_START,
+            (gs_len >> 8) as u8,
+            (gs_len & 0xFF) as u8,
+            event::SPLIT_MESSAGE,
+            (split_len >> 8) as u8,
+            (split_len & 0xFF) as u8,
+        ];
+        raw.push(event::GAME_START);
+        let mut gs = vec![0u8; MIN_GAME_START_BYTES];
+        gs[0] = 3;
+        gs[1] = 14;
+        raw.extend_from_slice(&gs);
+
+        let mut chunk = vec![0u8; SPLIT_MESSAGE_DATA_LEN + 4];
+        chunk[SPLIT_MESSAGE_DATA_LEN..SPLIT_MESSAGE_DATA_LEN + 2]
+            .copy_from_slice(&(SPLIT_MESSAGE_DATA_LEN as u16).to_be_bytes());
+        chunk[SPLIT_MESSAGE_DATA_LEN + 2] = event::GECKO_LIST;
+        chunk[SPLIT_MESSAGE_DATA_LEN + 3] = 0; // never terminated
+
+        // Full parser rejects once split bytes exceed MAX_SPLIT_MESSAGE_BYTES.
+        let mut full = raw.clone();
+        let chunks_to_overflow = (MAX_SPLIT_MESSAGE_BYTES / SPLIT_MESSAGE_DATA_LEN) + 1;
+        for _ in 0..chunks_to_overflow {
+            full.push(event::SPLIT_MESSAGE);
+            full.extend_from_slice(&chunk);
+        }
+        assert!(matches!(
+            Replay::parse_playback(&full),
+            Err(ReplayError::TooLarge)
+        ));
+
+        // Live parser starts cleanly on valid prefix, then rejects oversized appended split stream
+        // without leaving partial state mutated.
+        let mut slp = b"{U\x03raw[$U#l\0\0\0\0".to_vec();
+        slp.extend_from_slice(&raw);
+        let tmp =
+            std::env::temp_dir().join(format!("melee-hd-split-cap-{}.slp", std::process::id()));
+        std::fs::write(&tmp, &slp).unwrap();
+        let (mut replay, mut parser) = LiveParser::start(&slp).unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&tmp).unwrap();
+            for _ in 0..chunks_to_overflow {
+                f.write_all(&[event::SPLIT_MESSAGE]).unwrap();
+                f.write_all(&chunk).unwrap();
+            }
+        }
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        assert!(matches!(
+            parser.extend_file(&mut replay, &mut f),
+            Err(LiveError::Replay(ReplayError::TooLarge))
+        ));
+        assert!(parser.split.len() <= MAX_SPLIT_MESSAGE_BYTES);
         let _ = std::fs::remove_file(&tmp);
     }
 }

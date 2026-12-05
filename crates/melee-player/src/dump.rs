@@ -32,10 +32,13 @@
 //! program once the last frame's line is printed (as slp2mp4 stops the playback Dolphin) keeps
 //! everything.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Frames a second, as a fraction: a frame a tick, 60 a second (`TICK_RATE`, the rate Melee's
 /// clock and its mix run at).
@@ -179,9 +182,10 @@ pub fn efb_scale(v: i32) -> Option<u32> {
 
 /// A 16-bit stereo WAV whose sizes are written again as it grows.
 pub struct Wav {
-    file: BufWriter<File>,
+    file: File,
     bytes: u32,
     since: u32,
+    scratch: Vec<u8>,
 }
 
 /// How many bytes of samples go between rewrites of the sizes: about a second.
@@ -192,13 +196,14 @@ impl Wav {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let mut file = BufWriter::new(File::create(path)?);
+        let mut file = File::create(path)?;
         file.write_all(&wav_header(0))?;
         file.flush()?;
         Ok(Wav {
             file,
             bytes: 0,
             since: 0,
+            scratch: Vec::new(),
         })
     }
 
@@ -219,9 +224,15 @@ impl Wav {
                     "the audio dump passed WAV's 4 GB limit",
                 )
             })?;
+        self.scratch.clear();
+        self.scratch.reserve(n as usize);
         for s in samples {
-            self.file.write_all(&s[0].to_le_bytes())?;
-            self.file.write_all(&s[1].to_le_bytes())?;
+            self.scratch.extend_from_slice(&s[0].to_le_bytes());
+            self.scratch.extend_from_slice(&s[1].to_le_bytes());
+        }
+        if let Err(e) = self.file.write_all(&self.scratch) {
+            self.truncate_to_committed();
+            return Err(e);
         }
         self.bytes = next;
         self.since = self.since.saturating_add(n);
@@ -232,12 +243,19 @@ impl Wav {
         Ok(())
     }
 
+    /// Trims any uncommitted partial bytes written by a failed `write_all` so the file length
+    /// always matches `44 + self.bytes` (complete stereo frames) before a subsequent `resize()`.
+    fn truncate_to_committed(&mut self) {
+        let valid_len = 44 + u64::from(self.bytes);
+        let _ = self.file.set_len(valid_len);
+        let _ = self.file.seek(SeekFrom::Start(valid_len));
+    }
+
     fn resize(&mut self) -> std::io::Result<()> {
         self.file.flush()?;
-        let f = self.file.get_mut();
-        f.seek(SeekFrom::Start(0))?;
-        f.write_all(&wav_header(self.bytes))?;
-        f.seek(SeekFrom::End(0))?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&wav_header(self.bytes))?;
+        self.file.seek(SeekFrom::End(0))?;
         Ok(())
     }
 
@@ -265,13 +283,254 @@ fn wav_header(data: u32) -> [u8; 44] {
     h
 }
 
+/// Bounded message queue feeding `ffmpeg`'s standard input on a dedicated writer thread so a
+/// wedged encoder that stops draining stdin times out and gets killed instead of blocking
+/// `Video::frame`, `Dump::flush`, or `Video::finish` indefinitely.
+pub struct FfmpegPipe {
+    state: Arc<(Mutex<PipeShared>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+const FFMPEG_PIPE_CAPACITY: usize = 4;
+const FFMPEG_DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+enum PipeMsg {
+    Frame(Vec<u8>),
+    Flush(u64),
+}
+
+struct PipeShared {
+    queue: VecDeque<PipeMsg>,
+    spare: Vec<Vec<u8>>,
+    flushed_seq: u64,
+    next_seq: u64,
+    close: bool,
+    done: bool,
+    err: Option<String>,
+}
+
+impl FfmpegPipe {
+    fn new(stdin: ChildStdin) -> Self {
+        let state = Arc::new((
+            Mutex::new(PipeShared {
+                queue: VecDeque::with_capacity(FFMPEG_PIPE_CAPACITY),
+                spare: Vec::with_capacity(FFMPEG_PIPE_CAPACITY),
+                flushed_seq: 0,
+                next_seq: 0,
+                close: false,
+                done: false,
+                err: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker = Arc::clone(&state);
+        let thread = match std::thread::Builder::new()
+            .name("ffmpeg-stdin".into())
+            .spawn(move || {
+                let mut writer = BufWriter::new(stdin);
+                let (lock, cvar) = &*worker;
+                loop {
+                    let msg = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.queue.is_empty() && !st.close {
+                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(m) = st.queue.pop_front() {
+                            cvar.notify_all();
+                            Some(m)
+                        } else {
+                            None
+                        }
+                    };
+                    match msg {
+                        Some(PipeMsg::Frame(buf)) => {
+                            let res = writer.write_all(&buf);
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Err(e) = res
+                                && st.err.is_none()
+                            {
+                                st.err = Some(e.to_string());
+                            }
+                            if st.spare.len() < FFMPEG_PIPE_CAPACITY {
+                                st.spare.push(buf);
+                            }
+                            cvar.notify_all();
+                        }
+                        Some(PipeMsg::Flush(seq)) => {
+                            let res = writer.flush();
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Err(e) = res
+                                && st.err.is_none()
+                            {
+                                st.err = Some(e.to_string());
+                            }
+                            st.flushed_seq = seq;
+                            cvar.notify_all();
+                        }
+                        None => {
+                            let res = writer.flush();
+                            drop(writer);
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Err(e) = res
+                                && st.err.is_none()
+                            {
+                                st.err = Some(e.to_string());
+                            }
+                            st.done = true;
+                            cvar.notify_all();
+                            break;
+                        }
+                    }
+                }
+            }) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                let (lock, cvar) = &*state;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.err = Some(format!("failed to spawn ffmpeg stdin writer: {e}"));
+                st.done = true;
+                cvar.notify_all();
+                None
+            }
+        };
+        Self { state, thread }
+    }
+
+    fn send_frame(&self, rgba: &[u8], timeout: Duration) -> Result<(), PipeWaitError> {
+        let (lock, cvar) = &*self.state;
+        let deadline = Instant::now() + timeout;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.queue.len() >= FFMPEG_PIPE_CAPACITY && !st.done && st.err.is_none() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(PipeWaitError::TimedOut);
+            };
+            let (guard, _) = cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        if let Some(e) = st.err.clone() {
+            return Err(PipeWaitError::Io(e));
+        }
+        if st.done || st.close {
+            return Err(PipeWaitError::Closed);
+        }
+        let mut buf = st.spare.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(rgba);
+        st.queue.push_back(PipeMsg::Frame(buf));
+        cvar.notify_all();
+        Ok(())
+    }
+
+    fn flush(&self, timeout: Duration) -> Result<(), PipeWaitError> {
+        let (lock, cvar) = &*self.state;
+        let deadline = Instant::now() + timeout;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = st.err.clone() {
+            return Err(PipeWaitError::Io(e));
+        }
+        if st.done || st.close {
+            return Err(PipeWaitError::Closed);
+        }
+        st.next_seq += 1;
+        let target = st.next_seq;
+        st.queue.push_back(PipeMsg::Flush(target));
+        cvar.notify_all();
+        while st.flushed_seq < target && !st.done && st.err.is_none() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(PipeWaitError::TimedOut);
+            };
+            let (guard, _) = cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        if let Some(e) = st.err.clone() {
+            Err(PipeWaitError::Io(e))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Signals EOF, waits up to `idle_timeout` (extending while `progress_path` grows) for the
+    /// writer thread to flush and close stdin, and returns `Ok(first_io_err)` or `Err(())` on
+    /// timeout.
+    fn close_and_wait(
+        &mut self,
+        idle_timeout: Duration,
+        progress_path: Option<&Path>,
+    ) -> Result<Option<String>, ()> {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.close = true;
+            cvar.notify_all();
+        }
+        let start = Instant::now();
+        let max_total = Duration::from_secs(600);
+        let mut deadline = start + idle_timeout;
+        let mut last_size = progress_path.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.done {
+            let now = Instant::now();
+            if let Some(p) = progress_path
+                && let Ok(meta) = std::fs::metadata(p)
+            {
+                let len = meta.len();
+                if last_size != Some(len) {
+                    last_size = Some(len);
+                    deadline = (now + idle_timeout).min(start + max_total);
+                }
+            }
+            let Some(rem) = deadline.checked_duration_since(now) else {
+                return Err(());
+            };
+            let step = rem.min(Duration::from_millis(50));
+            let (guard, _) = cvar
+                .wait_timeout(st, step)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        let err = st.err.take();
+        drop(st);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        Ok(err)
+    }
+
+    /// Aborts any pending frames and closes the queue; caller should kill the child first if the
+    /// writer thread may be blocked on a full OS pipe, then call `join`.
+    fn abort(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.queue.clear();
+        st.close = true;
+        cvar.notify_all();
+    }
+
+    fn join(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+enum PipeWaitError {
+    TimedOut,
+    Closed,
+    Io(String),
+}
+
 /// The video's writer: `ffmpeg`'s standard input, or melee-hd's uncompressed AVI.
 pub enum Video {
     Ffmpeg {
         child: Option<Child>,
-        input: Option<BufWriter<ChildStdin>>,
+        pipe: Option<FfmpegPipe>,
         out_path: PathBuf,
         size: (u32, u32),
+        pipe_timeout: Duration,
     },
     Avi(Avi),
 }
@@ -333,13 +592,14 @@ impl Video {
         let spawned = cmd.spawn();
         match spawned {
             Ok(mut child) => {
-                let input = child.stdin.take().map(BufWriter::new);
+                let pipe = child.stdin.take().map(FfmpegPipe::new);
                 eprintln!("dumping frames to {} through ffmpeg", path.display());
                 Ok(Video::Ffmpeg {
                     child: Some(child),
-                    input,
+                    pipe,
                     out_path: path.to_owned(),
                     size,
+                    pipe_timeout: FFMPEG_DEFAULT_TIMEOUT,
                 })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -372,12 +632,59 @@ impl Video {
     /// One frame, RGBA rows from the top.
     pub fn frame(&mut self, rgba: &[u8]) -> Result<(), String> {
         match self {
-            Video::Ffmpeg { input, .. } => input
-                .as_mut()
-                .ok_or("ffmpeg's input closed")?
-                .write_all(rgba)
-                .map_err(|e| format!("ffmpeg: {e}")),
+            Video::Ffmpeg {
+                child,
+                pipe,
+                pipe_timeout,
+                ..
+            } => {
+                let res = pipe
+                    .as_ref()
+                    .ok_or_else(|| "ffmpeg's input closed".to_owned())?
+                    .send_frame(rgba, *pipe_timeout);
+                match res {
+                    Ok(()) => Ok(()),
+                    Err(PipeWaitError::Closed) => Err("ffmpeg's input closed".into()),
+                    Err(PipeWaitError::Io(e)) => Err(format!("ffmpeg: {e}")),
+                    Err(PipeWaitError::TimedOut) => {
+                        kill_and_join_ffmpeg(child, pipe);
+                        Err(format!(
+                            "ffmpeg timed out after {} ms accepting frames",
+                            pipe_timeout.as_millis()
+                        ))
+                    }
+                }
+            }
             Video::Avi(a) => a.frame(rgba).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Flushes any queued frames to `ffmpeg`'s stdin (or updates AVI headers).
+    pub fn flush(&mut self) -> Result<(), String> {
+        match self {
+            Video::Ffmpeg {
+                child,
+                pipe,
+                pipe_timeout,
+                ..
+            } => {
+                let Some(p) = pipe.as_ref() else {
+                    return Ok(());
+                };
+                match p.flush(*pipe_timeout) {
+                    Ok(()) => Ok(()),
+                    Err(PipeWaitError::Closed) => Err("ffmpeg's input closed".into()),
+                    Err(PipeWaitError::Io(e)) => Err(format!("ffmpeg: {e}")),
+                    Err(PipeWaitError::TimedOut) => {
+                        kill_and_join_ffmpeg(child, pipe);
+                        Err(format!(
+                            "ffmpeg timed out after {} ms flushing frames",
+                            pipe_timeout.as_millis()
+                        ))
+                    }
+                }
+            }
+            Video::Avi(a) => a.resize().map_err(|e| e.to_string()),
         }
     }
 
@@ -386,20 +693,35 @@ impl Video {
         match &mut self {
             Video::Ffmpeg {
                 child,
-                input,
+                pipe,
                 out_path,
+                pipe_timeout,
                 ..
             } => {
-                // Flush and close stdin first so ffmpeg sees EOF, then wait while output makes
-                // forward progress so slow encoders can finish flushing while wedged ones still
-                // time out cleanly.
-                let flush_err = input.take().and_then(|mut i| i.flush().err());
+                // Flush and close stdin on the writer thread with a bounded timeout so a wedged
+                // encoder cannot hang `finish()` before `wait_or_kill`, then wait while output
+                // makes forward progress.
+                let flush_err = if let Some(mut p) = pipe.take() {
+                    match p.close_and_wait(*pipe_timeout, Some(out_path.as_path())) {
+                        Ok(err) => err,
+                        Err(()) => {
+                            if let Some(mut c) = child.take() {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                            }
+                            p.abort();
+                            p.join();
+                            return Err(format!(
+                                "ffmpeg timed out after {} ms flushing input",
+                                pipe_timeout.as_millis()
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let status = match child.take() {
-                    Some(mut c) => wait_or_kill(
-                        &mut c,
-                        std::time::Duration::from_secs(15),
-                        Some(out_path.as_path()),
-                    )?,
+                    Some(mut c) => wait_or_kill(&mut c, *pipe_timeout, Some(out_path.as_path()))?,
                     None => return Ok(()),
                 };
                 if !status.success() {
@@ -412,6 +734,17 @@ impl Video {
             }
             Video::Avi(a) => a.finish().map_err(|e| e.to_string()),
         }
+    }
+}
+
+fn kill_and_join_ffmpeg(child: &mut Option<Child>, pipe: &mut Option<FfmpegPipe>) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if let Some(mut p) = pipe.take() {
+        p.abort();
+        p.join();
     }
 }
 
@@ -455,16 +788,22 @@ fn wait_or_kill(
 
 impl Drop for Video {
     fn drop(&mut self) {
-        if let Video::Ffmpeg { child, input, .. } = self {
-            // Close stdin without blocking on a synchronous flush so a stalled encoder cannot hang
-            // before the deadline starts, then give ffmpeg up to 3 s to finalize any trailer before
-            // killing and reaping it.
-            if let Some(bw) = input.take() {
-                let (stdin, _) = bw.into_parts();
-                drop(stdin);
+        if let Video::Ffmpeg { child, pipe, .. } = self {
+            // Abort unsent queued frames and close stdin so a healthy encoder sees EOF cleanly;
+            // if the writer thread is wedged on a full pipe, kill the child to break the pipe and
+            // join the thread without hanging.
+            if let Some(mut p) = pipe.take() {
+                p.abort();
+                if p.close_and_wait(Duration::from_millis(500), None).is_err() {
+                    if let Some(mut c) = child.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    p.join();
+                }
             }
             if let Some(mut c) = child.take() {
-                let _ = wait_or_kill(&mut c, std::time::Duration::from_secs(3), None);
+                let _ = wait_or_kill(&mut c, Duration::from_secs(3), None);
             }
         }
     }
@@ -706,12 +1045,8 @@ impl Dump {
         if let Some(w) = &mut self.wav {
             w.resize().map_err(|e| format!("the audio dump: {e}"))?;
         }
-        match &mut self.video {
-            Some(Video::Ffmpeg { input: Some(i), .. }) => {
-                i.flush().map_err(|e| format!("ffmpeg: {e}"))?;
-            }
-            Some(Video::Avi(a)) => a.resize().map_err(|e| e.to_string())?,
-            _ => {}
+        if let Some(v) = &mut self.video {
+            v.flush()?;
         }
         Ok(())
     }
@@ -927,16 +1262,17 @@ mod tests {
             .spawn()
             .expect("spawn failing child");
         let mut stdout = child.stdout.take().expect("stdout");
-        let input = child.stdin.take().map(BufWriter::new);
+        let pipe = child.stdin.take().map(FfmpegPipe::new);
         let mut sink = Vec::new();
         let _ = stdout.read_to_end(&mut sink);
         let mut video = Video::Ffmpeg {
             child: Some(child),
-            input,
+            pipe,
             out_path: PathBuf::new(),
             size: (2, 2),
+            pipe_timeout: Duration::from_secs(5),
         };
-        // Buffer a small chunk inside BufWriter so `finish()` triggers a broken-pipe flush error.
+        // Queue a small chunk so `finish()` flushes into the broken pipe.
         let _ = video.frame(&[0u8; 64]);
         let err = video.finish().expect_err("non-zero child status");
         assert!(
@@ -959,13 +1295,80 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn stdin-reading child");
-        let wait_input = wait_child.stdin.take().map(BufWriter::new);
+        let wait_pipe = wait_child.stdin.take().map(FfmpegPipe::new);
         let dropped = Video::Ffmpeg {
             child: Some(wait_child),
-            input: wait_input,
+            pipe: wait_pipe,
             out_path: PathBuf::new(),
             size: (2, 2),
+            pipe_timeout: Duration::from_secs(5),
         };
         drop(dropped);
+    }
+
+    #[test]
+    fn ffmpeg_wedged_stdin_times_out_and_kills_child() {
+        // Spawn a child that keeps stdin open without ever reading from it, then push enough data
+        // to fill the OS pipe buffer + FfmpegPipe queue so `frame()` / `finish()` must time out
+        // and kill the child cleanly instead of deadlocking.
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 30"]);
+            c
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeping child");
+        let pipe = child.stdin.take().map(FfmpegPipe::new);
+        let mut video = Video::Ffmpeg {
+            child: Some(child),
+            pipe,
+            out_path: PathBuf::new(),
+            size: (256, 256),
+            pipe_timeout: Duration::from_millis(200),
+        };
+        let big_frame = vec![0x5Au8; 256 * 256 * 4];
+        let start = Instant::now();
+        let mut timed_out = false;
+        for _ in 0..16 {
+            if let Err(e) = video.frame(&big_frame) {
+                assert!(e.contains("timed out"), "unexpected error: {e}");
+                timed_out = true;
+                break;
+            }
+        }
+        if !timed_out {
+            let err = video.finish().expect_err("wedged child must time out");
+            assert!(err.contains("timed out"), "unexpected error: {err}");
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "wedged pipe did not abort promptly"
+        );
+    }
+
+    #[test]
+    fn wav_truncate_to_committed_restores_header_file_length_parity() {
+        let d = scratch("wav-partial");
+        let p = d.join("audio.wav");
+        let mut w = Wav::create(&p).unwrap();
+        w.write(&[[100, -100], [200, -200]]).unwrap();
+        // Simulate a partial write that appended 3 trailing bytes before failing.
+        w.file.write_all(&[1, 2, 3]).unwrap();
+        w.truncate_to_committed();
+        let frames = w.finish().unwrap();
+        assert_eq!(frames, 2);
+        let raw = std::fs::read(&p).unwrap();
+        assert_eq!(raw.len(), 44 + 8);
+        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 36 + 8);
+        assert_eq!(u32::from_le_bytes(raw[40..44].try_into().unwrap()), 8);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

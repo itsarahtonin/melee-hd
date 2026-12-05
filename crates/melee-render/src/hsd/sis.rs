@@ -39,6 +39,7 @@ impl Ctx<'_> {
                 d,
                 b_view,
                 n,
+                self.hsd.motion.current_camera,
                 self.hsd.no_screen_shake,
                 Some(&self.hsd.pass_cameras),
             ),

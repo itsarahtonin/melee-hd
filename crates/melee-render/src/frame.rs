@@ -645,6 +645,8 @@ impl Ctx<'_> {
                 if let Some(b) = self.blend {
                     let m = &mut self.hsd.motion;
                     let n = m.next_camera(*c);
+                    let cam_gen = self.game.objs.cobjs.pool.alloc_gen(c.0);
+                    m.current_camera = Some((*c, cam_gen, n));
                     m.camera_b = Some(v);
                     // While no screen shake or rollback camera smoothing shifted a recent pass,
                     // snap the tags camera to B's shifted positions so A's raw tag placement never
@@ -792,6 +794,7 @@ impl Ctx<'_> {
                             n,
                             &view,
                             scale,
+                            self.hsd.motion.current_camera,
                             unshake,
                             Some(&self.hsd.pass_cameras),
                         );

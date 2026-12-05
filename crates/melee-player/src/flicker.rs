@@ -121,6 +121,8 @@ fn mean(g: &[f32; CELLS]) -> f32 {
 #[derive(Default)]
 pub struct Detector {
     last: VecDeque<(u64, Grid, Meta)>,
+    /// Recycled grid buffers so steady-state scanning makes zero per-frame grid allocations.
+    spare: Vec<Grid>,
 }
 
 /// A hit: the three frames' numbers, grids and draws, and the measures.
@@ -132,14 +134,29 @@ pub struct Hit {
 }
 
 impl Detector {
+    /// Returns a recycled grid buffer if available, or allocates one during warmup.
+    pub fn take_grid(&mut self) -> Grid {
+        self.spare.pop().unwrap_or_else(|| Box::new([0.0; CELLS]))
+    }
+
+    fn recycle(&mut self, grid: Grid) {
+        if self.spare.len() < 4 {
+            self.spare.push(grid);
+        }
+    }
+
     /// Takes frame `frame`'s grid; a gap since the last frame starts over.
     pub fn push(&mut self, frame: u64, grid: Grid, meta: Meta) -> Option<Hit> {
         if self.last.back().is_some_and(|(f, ..)| *f + 1 != frame) {
-            self.last.clear();
+            while let Some((_, g, _)) = self.last.pop_front() {
+                self.recycle(g);
+            }
         }
         self.last.push_back((frame, grid, meta));
-        if self.last.len() > 3 {
-            self.last.pop_front();
+        if self.last.len() > 3
+            && let Some((_, old, _)) = self.last.pop_front()
+        {
+            self.recycle(old);
         }
         if self.last.len() < 3 {
             return None;
@@ -488,7 +505,10 @@ impl Scan {
             width.clamp(1, size.width - left),
             height.clamp(1, size.height - top),
         ];
-        let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut bytes = [0u8; 16];
+        for (chunk, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(params) {
+            *chunk = v.to_le_bytes();
+        }
         {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueWrite);
             gpu.queue.write_buffer(&self.params, 0, &bytes);
@@ -544,11 +564,13 @@ impl Scan {
             let (readback, frame, meta) = &self.readbacks[k];
             match readback.state() {
                 READY => {
-                    let mut grid: Grid = Box::new([0.0; CELLS]);
+                    let mut grid: Grid = self.detector.take_grid();
                     if let Ok(data) = readback.buffer.slice(..).get_mapped_range() {
                         for (g, b) in grid.iter_mut().zip(data.as_chunks::<4>().0) {
                             *g = f32::from_le_bytes(*b);
                         }
+                    } else {
+                        grid.fill(0.0);
                     }
                     readback.buffer.unmap();
                     readback.state.store(FREE, Ordering::Release);
@@ -908,5 +930,23 @@ mod tests {
         assert!(d.push(1, dropout(20.0), Meta::default()).is_none());
         // Frame 2 went unscanned: frame 1 has no next to judge it by.
         assert!(d.push(3, scene(1, 0.0), Meta::default()).is_none());
+    }
+
+    #[test]
+    fn detector_recycles_grid_buffers_in_steady_state() {
+        let mut d = Detector::default();
+        let mut seen = std::collections::HashSet::new();
+        for f in 0..20u64 {
+            let mut g = d.take_grid();
+            seen.insert(g.as_ptr() as usize);
+            g.fill(0.0);
+            assert!(d.push(f, g, Meta::default()).is_none());
+        }
+        // Only the 3-slot window plus at most 1 in-flight buffer should ever be allocated.
+        assert!(
+            seen.len() <= 4,
+            "expected steady-state buffer reuse (<= 4 unique grids), got {}",
+            seen.len()
+        );
     }
 }

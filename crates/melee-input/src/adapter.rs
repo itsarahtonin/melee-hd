@@ -331,7 +331,7 @@ impl Inner {
     /// macOS, where the system's HID driver holds the adapter and only a driver of its own
     /// (GCAdapterDriver) frees it for that, through the HID driver.
     fn read(&self, info: &nusb::DeviceInfo) -> Result<Infallible, String> {
-        let mut link: Box<dyn Link> = match Usb::open(info) {
+        let link: Box<dyn Link> = match Usb::open(info) {
             Ok(usb) => Box::new(usb),
             #[cfg(target_os = "macos")]
             Err(usb) => Box::new(
@@ -340,11 +340,27 @@ impl Inner {
             #[cfg(not(target_os = "macos"))]
             Err(e) => return Err(e),
         };
+        self.read_link(link)
+    }
+
+    /// Reads reports and updates rumble over an opened [`Link`] until the adapter disconnects,
+    /// stalls, or `self.stop` is set.
+    fn read_link(&self, mut link: Box<dyn Link>) -> Result<Infallible, String> {
+        const RUMBLE_BACKOFF_MIN: Duration = Duration::from_millis(50);
+        const RUMBLE_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
         // Explicitly silence motors on (re)open so a motor left running across reconnect/crash
         // doesn't stay stuck on; leave `s.sent` as `None` if this write fails so the loop retries.
         self.lock().sent = None;
-        if link.send(&[RUMBLE, 0, 0, 0, 0]).is_ok() {
-            self.lock().sent = Some([false; 4]);
+        let mut rumble_backoff = Duration::ZERO;
+        let mut rumble_retry_at: Option<Instant> = None;
+        match link.send(&[RUMBLE, 0, 0, 0, 0]) {
+            Ok(()) => self.lock().sent = Some([false; 4]),
+            Err(SendError::Disconnected(e)) => return Err(e),
+            Err(SendError::Recoverable(_)) => {
+                rumble_backoff = RUMBLE_BACKOFF_MIN;
+                rumble_retry_at = Some(Instant::now() + rumble_backoff);
+            }
         }
         let mut first = true;
         let mut data = [0; MAX_REPORT];
@@ -400,9 +416,28 @@ impl Inner {
                 }
                 (s.sent != Some(want)).then_some(want)
             };
-            if let Some(m) = rumble {
-                link.send(&[RUMBLE, m[0] as u8, m[1] as u8, m[2] as u8, m[3] as u8])?;
-                self.lock().sent = Some(m);
+            if let Some(m) = rumble
+                && rumble_retry_at.is_none_or(|t| Instant::now() >= t)
+            {
+                match link.send(&[RUMBLE, m[0] as u8, m[1] as u8, m[2] as u8, m[3] as u8]) {
+                    Ok(()) => {
+                        self.lock().sent = Some(m);
+                        rumble_backoff = Duration::ZERO;
+                        rumble_retry_at = None;
+                    }
+                    Err(SendError::Disconnected(e)) => return Err(e),
+                    Err(SendError::Recoverable(_)) => {
+                        // A stalled/unpowered OUT rumble transfer (e.g. grey USB plug unplugged)
+                        // must not tear down healthy IN controller polling: retry with bounded
+                        // backoff while leaving `s.sent` unconfirmed.
+                        rumble_backoff = if rumble_backoff.is_zero() {
+                            RUMBLE_BACKOFF_MIN
+                        } else {
+                            (rumble_backoff * 2).min(RUMBLE_BACKOFF_MAX)
+                        };
+                        rumble_retry_at = Some(Instant::now() + rumble_backoff);
+                    }
+                }
             }
         }
     }
@@ -637,11 +672,28 @@ pub fn is_adapter(vendor: u16, product: u16) -> bool {
     (vendor, product) == (VENDOR, PRODUCT)
 }
 
+/// Outcome of an OUT command sent to the adapter.
+enum SendError {
+    /// The adapter was physically removed / disconnected.
+    Disconnected(String),
+    /// A transient or OUT-only failure (timeout, stall, unpowered rumble rail) while IN reports
+    /// may still be healthy.
+    Recoverable(String),
+}
+
+impl SendError {
+    fn into_string(self) -> String {
+        match self {
+            SendError::Disconnected(s) | SendError::Recoverable(s) => s,
+        }
+    }
+}
+
 /// A way to the adapter: raw over USB ([`Usb`]), or macOS's HID driver ([`hid::Hid`]).
 trait Link {
     /// Sends a command: its first byte says which (`START`, `RUMBLE`), as the adapter's
     /// numbered reports do.
-    fn send(&mut self, bytes: &[u8]) -> Result<(), String>;
+    fn send(&mut self, bytes: &[u8]) -> Result<(), SendError>;
 
     /// The next report into `out`, its length and when it arrived (PhobGCC's filters step
     /// by the time between reports); none when none came within about 100 ms. An error when
@@ -672,7 +724,7 @@ impl Usb {
             .endpoint::<Interrupt, In>(0x81)
             .map_err(|e| e.to_string())?;
         let mut usb = Usb { out, input };
-        usb.send(&[START])?;
+        usb.send(&[START]).map_err(SendError::into_string)?;
         let len = usb.input.max_packet_size();
         for _ in 0..4 {
             usb.input.submit(Buffer::new(len));
@@ -682,13 +734,18 @@ impl Usb {
 }
 
 impl Link for Usb {
-    fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn send(&mut self, bytes: &[u8]) -> Result<(), SendError> {
         let mut b = Buffer::new(bytes.len());
         b.extend_from_slice(bytes);
         self.out
             .transfer_blocking(b, Duration::from_millis(100))
             .status
-            .map_err(|e| e.to_string())
+            .map_err(|e| match e {
+                nusb::transfer::TransferError::Disconnected => {
+                    SendError::Disconnected(e.to_string())
+                }
+                _ => SendError::Recoverable(e.to_string()),
+            })
     }
 
     fn next(&mut self, out: &mut [u8; MAX_REPORT]) -> Result<Option<(usize, Instant)>, String> {
@@ -1187,5 +1244,76 @@ mod tests {
         assert_eq!(buf.len(), 1);
         assert_eq!(buf[0].sliders, [140, 0]);
         assert!(buf[0].l);
+    }
+
+    #[test]
+    fn recoverable_rumble_error_keeps_in_polling_alive_with_backoff() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockLink {
+            inner: Arc<Inner>,
+            remaining: usize,
+            sends: Arc<AtomicUsize>,
+            fail_kind: fn() -> SendError,
+        }
+
+        impl Link for MockLink {
+            fn send(&mut self, _bytes: &[u8]) -> Result<(), SendError> {
+                self.sends.fetch_add(1, Ordering::Relaxed);
+                Err((self.fail_kind)())
+            }
+
+            fn next(
+                &mut self,
+                out: &mut [u8; MAX_REPORT],
+            ) -> Result<Option<(usize, Instant)>, String> {
+                if self.remaining == 0 {
+                    self.inner.stop.store(true, Ordering::Release);
+                    return Ok(None);
+                }
+                self.remaining -= 1;
+                let report = one(0x0100, [150, 128, 128, 128, 0, 0]);
+                out[..REPORT_LEN].copy_from_slice(&report);
+                Ok(Some((REPORT_LEN, Instant::now())))
+            }
+        }
+
+        // Recoverable OUT errors (e.g. unpowered rumble rail / timeout) must NOT kill IN polling.
+        let a = adapter();
+        a.rumble([true, false, false, false]);
+        let sends = Arc::new(AtomicUsize::new(0));
+        let err = a
+            .inner
+            .read_link(Box::new(MockLink {
+                inner: a.inner.clone(),
+                remaining: 25,
+                sends: sends.clone(),
+                fail_kind: || SendError::Recoverable("timeout".into()),
+            }))
+            .unwrap_err();
+        assert_eq!(err, "closed");
+        assert_eq!(a.reports(), 25);
+        assert!(a.plugged(0));
+        // Backoff bounds retries: initial silence + at most one stop-silence on close, not 25+.
+        assert!(
+            sends.load(Ordering::Relaxed) <= 3,
+            "expected backoff to bound retries, got {}",
+            sends.load(Ordering::Relaxed)
+        );
+
+        // Fatal Disconnected OUT error tears down immediately.
+        let b = adapter();
+        let sends_b = Arc::new(AtomicUsize::new(0));
+        let err = b
+            .inner
+            .read_link(Box::new(MockLink {
+                inner: b.inner.clone(),
+                remaining: 10,
+                sends: sends_b,
+                fail_kind: || SendError::Disconnected("unplugged".into()),
+            }))
+            .unwrap_err();
+        assert_eq!(err, "unplugged");
+        assert_eq!(b.reports(), 0);
     }
 }

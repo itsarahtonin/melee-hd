@@ -86,6 +86,9 @@ pub const TEXT_JUMP: f32 = 80.0;
 /// A shape as the display pass names it: its joint, display object and shape.
 pub type ShapeKey = (JObjId, DObjId, PObjId);
 
+/// Identity of an active camera pass: `(camera_id, alloc_gen, per_camera_occurrence)`.
+pub type CameraKey = Option<(CObjId, u16, u16)>;
+
 /// The view a shape drew in: one the display pass named for it, or the current camera's.
 #[derive(Clone, Copy)]
 struct ShapeView {
@@ -93,6 +96,8 @@ struct ShapeView {
     view: Mtx34,
     /// The current camera's place in [`Capture::cameras`] ([`NO_CAMERA`] before the first).
     camera: u16,
+    /// Identity of the camera pass that was active when A drew this shape.
+    camera_key: CameraKey,
     /// Allocation generations of `(jobj, dobj, pobj)` when A was captured so a replacement model
     /// allocated into freed slots with the same descriptor never inherits stale blend history.
     gens: [u16; 3],
@@ -181,12 +186,14 @@ struct CapturedAppSrt {
     view: Mtx34,
     scale: [f32; 2],
     camera: u16,
+    camera_key: CameraKey,
 }
 
 #[derive(Clone, Copy)]
 struct SisText {
     view: Option<Mtx34>,
     camera: u16,
+    camera_key: CameraKey,
     background: Option<[f32; 4]>,
     z: f32,
     codes_hash: u64,
@@ -225,6 +232,8 @@ pub struct Capture {
     /// Each camera's views in the order the pass drew them, with the shake no screen shake
     /// leaves out of them (`crate::cosmetic`), kept whether or not it's on.
     cameras: Vec<(CObjId, u16, CameraView, Option<Unshake>)>,
+    /// Per-camera draw occurrence counts while filling.
+    camera_drawn: Vec<(CObjId, u16)>,
     /// Each app-SRT view named, keyed by `(AppSrtId, occurrence)`, for O(1) lookup on blended
     /// frames.
     app_srts: FxHashMap<(AppSrtId, u16), CapturedAppSrt>,
@@ -275,6 +284,7 @@ impl Capture {
         self.shapes.clear();
         self.drawn.clear();
         self.cameras.clear();
+        self.camera_drawn.clear();
         self.app_srts.clear();
         self.app_srt_drawn.clear();
         self.shadow_tobjs.clear();
@@ -283,18 +293,28 @@ impl Capture {
         self.sis_rects.clear();
         let mut current = Mtx34::IDENTITY;
         let mut camera = NO_CAMERA;
+        let mut camera_key: CameraKey = None;
         for d in draws {
             match d {
                 Draw::Camera(c, i) => {
                     let v = objs.display.cameras[usize::from(*i)];
                     current = v.view_mtx;
                     camera = u16::try_from(self.cameras.len()).unwrap_or(NO_CAMERA);
-                    self.cameras.push((
-                        *c,
-                        objs.cobjs.pool.alloc_gen(c.0),
-                        v,
-                        Unshake::of(game, *c, &v.view_mtx),
-                    ));
+                    let alloc_gen = objs.cobjs.pool.alloc_gen(c.0);
+                    let occ = match self.camera_drawn.iter_mut().find(|(x, _)| *x == *c) {
+                        Some((_, n)) => {
+                            let cur = *n;
+                            *n += 1;
+                            cur
+                        }
+                        None => {
+                            self.camera_drawn.push((*c, 1));
+                            0
+                        }
+                    };
+                    camera_key = Some((*c, alloc_gen, occ));
+                    self.cameras
+                        .push((*c, alloc_gen, v, Unshake::of(game, *c, &v.view_mtx)));
                 }
                 Draw::Shape {
                     jobj,
@@ -309,6 +329,7 @@ impl Capture {
                         named: vmtx.is_some(),
                         view: vmtx.unwrap_or(current),
                         camera,
+                        camera_key,
                         gens: [
                             objs.jobjs.pool.alloc_gen(jobj.0),
                             objs.dobjs.pool.alloc_gen(dobj.0),
@@ -363,6 +384,7 @@ impl Capture {
                             view: *view,
                             scale: *scale,
                             camera,
+                            camera_key,
                         },
                     );
                 }
@@ -438,6 +460,7 @@ impl Capture {
                         SisText {
                             view: td.view,
                             camera,
+                            camera_key,
                             background: td.background.map(|(r, _)| r),
                             z: td.z,
                             codes_hash: glyph_codes_hash(&td.glyphs),
@@ -601,6 +624,45 @@ impl<'a> Blend<'a> {
         }
     }
 
+    /// Like [`Blend::joint_and_turn`], reusing cached `(Decomposed::of(a), Decomposed::of(b))`
+    /// across subframes (`t = 0.25, 0.5, 0.75`) of the same `(A, B)` tick pair. Bit-identical to
+    /// [`Blend::joint_and_turn`].
+    pub(crate) fn joint_and_turn_cached(
+        &self,
+        objs: &Objects,
+        j: JObjId,
+        cache: &mut JointDecompCache,
+    ) -> (Mtx34, f32) {
+        let b = &objs.jobjs[j];
+        let b_gen = objs.jobjs.pool.alloc_gen(j.0);
+        match self.from.joint_of(j) {
+            Some(a)
+                if a.alloc_gen == b_gen
+                    && a.id == b.id
+                    && distance(translation(&a.mtx), translation(&b.mtx)) <= JUMP =>
+            {
+                let m = if self.t >= 1.0 || (!mtx_finite(&a.mtx) && mtx_finite(&b.mtx)) {
+                    b.mtx
+                } else if self.t <= 0.0 {
+                    a.mtx
+                } else {
+                    let (da, db) = cache.get_or_compute(
+                        objs.jobjs.pool.base(),
+                        j,
+                        self.from.stamp,
+                        a.alloc_gen,
+                        b_gen,
+                        &a.mtx,
+                        &b.mtx,
+                    );
+                    blend_mtx_with(&a.mtx, &b.mtx, da, db, self.t)
+                };
+                (m, lerp_angle(a.rotate_z, b.rotate.z, self.t))
+            }
+            _ => (b.mtx, b.rotate.z),
+        }
+    }
+
     /// The view the `n`th drawing of a shape draws in at t, given the view the pass named for
     /// it in B (inside an instance joint), the current camera's as blended and as B has it
     /// (as drawn: B's with any presentation shift applied, as A's then is). Where both ticks drew
@@ -613,11 +675,12 @@ impl<'a> Blend<'a> {
         named: Option<Mtx34>,
         current: &Mtx34,
         current_b: &Mtx34,
+        current_camera: CameraKey,
         unshake: bool,
         passes: Option<&PassCameras>,
     ) -> Mtx34 {
         match (self.from.shapes.get(&(key, n)), named) {
-            (Some(a), _) if a.named || named.is_some() => {
+            (Some(a), _) if (a.named || named.is_some()) && a.camera_key == current_camera => {
                 let from = self.unshaken(a.view, a.camera, unshake, passes);
                 moving_mtx(&from, &named.unwrap_or(*current_b), self.t)
             }
@@ -707,11 +770,12 @@ impl<'a> Blend<'a> {
         n: u16,
         view: &Mtx34,
         scale: [f32; 2],
+        current_camera: CameraKey,
         unshake: bool,
         passes: Option<&PassCameras>,
     ) -> (Mtx34, [f32; 2]) {
         match self.from.app_srts.get(&(srt, n)) {
-            Some(&a) if a.idnum == idnum => (
+            Some(&a) if a.idnum == idnum && a.camera_key == current_camera => (
                 moving_mtx(
                     &self.unshaken(a.view, a.camera, unshake, passes),
                     view,
@@ -847,6 +911,7 @@ impl<'a> Blend<'a> {
         d: &TextDraw,
         b_view: Option<Mtx34>,
         n: u16,
+        current_camera: CameraKey,
         unshake: bool,
         passes: Option<&PassCameras>,
     ) -> Option<BlendedSisText<'a>> {
@@ -854,6 +919,9 @@ impl<'a> Blend<'a> {
             return None;
         }
         let a = self.from.sis_texts.get(&(d.text, n))?;
+        if a.camera_key != current_camera {
+            return None;
+        }
         let view = match (a.view, b_view) {
             (Some(av), Some(bv)) => {
                 let from = self.unshaken(av, a.camera, unshake, passes);
@@ -1133,7 +1201,17 @@ pub fn blend_mtx(a: &Mtx34, b: &Mtx34, t: f32) -> Mtx34 {
     if t <= 0.0 {
         return *a;
     }
-    let (Some(da), Some(db)) = (Decomposed::of(a), Decomposed::of(b)) else {
+    blend_mtx_with(a, b, Decomposed::of(a), Decomposed::of(b), t)
+}
+
+fn blend_mtx_with(
+    a: &Mtx34,
+    b: &Mtx34,
+    da: Option<Decomposed>,
+    db: Option<Decomposed>,
+    t: f32,
+) -> Mtx34 {
+    let (Some(da), Some(db)) = (da, db) else {
         return lerp_mtx(a, b, t);
     };
     if da.mirrored != db.mirrored {
@@ -1143,6 +1221,78 @@ pub fn blend_mtx(a: &Mtx34, b: &Mtx34, t: f32) -> Mtx34 {
     let u: [f32; 6] = std::array::from_fn(|i| lerp(da.u[i], db.u[i], t));
     let tr = lerp_vec(translation(a), translation(b), t);
     compose(q, u, tr)
+}
+
+fn mtx_bits(m: &Mtx34) -> [[u32; 4]; 3] {
+    std::array::from_fn(|r| std::array::from_fn(|c| m.m[r][c].to_bits()))
+}
+
+#[derive(Clone, Copy, Default)]
+struct JointDecompEntry {
+    capture_stamp: u32,
+    a_alloc_gen: u16,
+    b_alloc_gen: u16,
+    a_bits: [[u32; 4]; 3],
+    b_bits: [[u32; 4]; 3],
+    da: Option<Decomposed>,
+    db: Option<Decomposed>,
+}
+
+/// Cross-subframe cache of `Decomposed::of` pairs for blended joints so high-refresh subframes
+/// (`t = 0.25, 0.5, 0.75`) between the same `(A, B)` tick pair avoid repeating Gram-Schmidt and
+/// quaternion extraction.
+#[derive(Default)]
+pub(crate) struct JointDecompCache {
+    base: u32,
+    entries: Vec<JointDecompEntry>,
+}
+
+impl JointDecompCache {
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_compute(
+        &mut self,
+        base: u32,
+        j: JObjId,
+        capture_stamp: u32,
+        a_alloc_gen: u16,
+        b_alloc_gen: u16,
+        a: &Mtx34,
+        b: &Mtx34,
+    ) -> (Option<Decomposed>, Option<Decomposed>) {
+        if base != self.base {
+            self.entries.clear();
+            self.base = base;
+        }
+        let Some(slot) = j.0.checked_sub(base).map(|i| i as usize) else {
+            return (Decomposed::of(a), Decomposed::of(b));
+        };
+        let a_bits = mtx_bits(a);
+        let b_bits = mtx_bits(b);
+        if let Some(e) = self.entries.get(slot)
+            && e.capture_stamp == capture_stamp
+            && e.a_alloc_gen == a_alloc_gen
+            && e.b_alloc_gen == b_alloc_gen
+            && e.a_bits == a_bits
+            && e.b_bits == b_bits
+        {
+            return (e.da, e.db);
+        }
+        let da = Decomposed::of(a);
+        let db = Decomposed::of(b);
+        if self.entries.len() <= slot {
+            self.entries.resize(slot + 1, JointDecompEntry::default());
+        }
+        self.entries[slot] = JointDecompEntry {
+            capture_stamp,
+            a_alloc_gen,
+            b_alloc_gen,
+            a_bits,
+            b_bits,
+            da,
+            db,
+        };
+        (da, db)
+    }
 }
 
 /// A camera's view at t, or none on a cut (see the module's notes).
@@ -2027,7 +2177,7 @@ mod tests {
                 from: &capture,
                 t: 1.0
             }
-            .sis_text(&b_td, b_td.view, 0, false, None)
+            .sis_text(&b_td, b_td.view, 0, None, false, None)
             .is_none()
         );
         // At t = 0.0: exact A.
@@ -2035,7 +2185,7 @@ mod tests {
             from: &capture,
             t: 0.0,
         }
-        .sis_text(&b_td, b_td.view, 0, false, None)
+        .sis_text(&b_td, b_td.view, 0, None, false, None)
         .expect("blended");
         assert_eq!(at0.view, a_td.view);
         assert_eq!(at0.background, Some([10.0, 20.0, 110.0, 50.0]));
@@ -2049,7 +2199,7 @@ mod tests {
             from: &capture,
             t: 0.5,
         }
-        .sis_text(&b_td, b_td.view, 0, false, None)
+        .sis_text(&b_td, b_td.view, 0, None, false, None)
         .expect("blended");
         assert!(close(
             &at5.view.unwrap(),
@@ -2070,7 +2220,7 @@ mod tests {
             from: &capture,
             t: 0.5,
         }
-        .sis_text(&changed, changed.view, 0, false, None)
+        .sis_text(&changed, changed.view, 0, None, false, None)
         .expect("blended");
         assert!(ch5.from_rects.is_none());
         assert_eq!(ch5.background, Some([10.0, 16.0, 110.0, 46.0]));
@@ -2082,7 +2232,7 @@ mod tests {
             from: &capture,
             t: 0.5,
         }
-        .sis_text(&jumped, jumped.view, 0, false, None)
+        .sis_text(&jumped, jumped.view, 0, None, false, None)
         .expect("blended");
         assert!(jp5.from_rects.is_none());
     }
@@ -2460,5 +2610,150 @@ mod tests {
             shortest_angle(mid, std::f32::consts::PI).abs() < 1e-4,
             "expected wrap across pi seam, got mid={mid}"
         );
+    }
+
+    #[test]
+    fn shape_view_and_app_srt_snap_when_camera_identity_changes() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut game = Game::default();
+                let c = CObjId(game.objs.cobjs.pool.alloc(cobj::CObj::default()));
+                let gen0 = game.objs.cobjs.pool.alloc_gen(c.0);
+                let j = JObjId(game.objs.jobjs.pool.alloc(jobj::JObj::default()));
+                let d = DObjId(game.objs.dobjs.pool.alloc(Default::default()));
+                let p = PObjId(game.objs.pobjs.pool.alloc(melee_sim::hsd::pobj::PObj {
+                    next: None,
+                    verts: None,
+                    flags: 0,
+                    n_display: 0,
+                    display: None,
+                    u: Binding::Skin(None),
+                    class: Default::default(),
+                }));
+                let srt = AppSrtId(game.objs.app_srts.pool.alloc(Default::default()));
+                game.objs.app_srts[srt].idnum = 7;
+
+                let cam_view = CameraView {
+                    view_mtx: Mtx34::IDENTITY,
+                    projection_type: cobj::GX_PERSPECTIVE as u8,
+                    projection: [45.0, 4.0 / 3.0, 0.0, 0.0],
+                    near: 0.1,
+                    far: 1000.0,
+                    viewport: [0.0, 0.0, 640.0, 480.0],
+                    scissor: [0, 0, 640, 480],
+                };
+                game.objs.display.cameras.push(cam_view);
+                let view_a = trs(0.0, 0.0, [1.0, 1.0, 1.0]);
+                let view_b = trs(10.0, 0.0, [1.0, 1.0, 1.0]);
+                let mut cap = Capture::default();
+                cap.fill(
+                    &game,
+                    &[
+                        Draw::Camera(c, 0),
+                        Draw::Shape {
+                            jobj: j,
+                            dobj: d,
+                            pobj: p,
+                            trsp: 1,
+                            vmtx: Some(view_a),
+                            rendermode: 0,
+                        },
+                        Draw::AppSrt {
+                            srt,
+                            view: view_a,
+                            scale: [1.0, 1.0],
+                        },
+                    ],
+                );
+                let blend = Blend { from: &cap, t: 0.5 };
+                let same_cam = Some((c, gen0, 0));
+                let replaced_cam = Some((c, gen0.wrapping_add(1), 0));
+                let other_pass = Some((c, gen0, 1));
+
+                // Matching camera pass blends midway.
+                let sv_same = blend.shape_view(
+                    (j, d, p),
+                    0,
+                    Some(view_b),
+                    &Mtx34::IDENTITY,
+                    &Mtx34::IDENTITY,
+                    same_cam,
+                    false,
+                    None,
+                );
+                assert!(close(&sv_same, &trs(5.0, 0.0, [1.0, 1.0, 1.0]), 1e-4));
+                let (as_same, sc_same) =
+                    blend.app_srt(srt, 7, 0, &view_b, [3.0, 3.0], same_cam, false, None);
+                assert!(close(&as_same, &trs(5.0, 0.0, [1.0, 1.0, 1.0]), 1e-4));
+                assert_eq!(sc_same, [2.0, 2.0]);
+
+                // Replaced camera or different camera pass snaps cleanly to B.
+                for mismatched in [replaced_cam, other_pass] {
+                    assert_eq!(
+                        blend.shape_view(
+                            (j, d, p),
+                            0,
+                            Some(view_b),
+                            &Mtx34::IDENTITY,
+                            &Mtx34::IDENTITY,
+                            mismatched,
+                            false,
+                            None,
+                        ),
+                        view_b
+                    );
+                    assert_eq!(
+                        blend.app_srt(srt, 7, 0, &view_b, [3.0, 3.0], mismatched, false, None),
+                        (view_b, [3.0, 3.0])
+                    );
+                }
+            })
+            .expect("the test's thread")
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn joint_and_turn_cached_is_bit_identical_across_subframes_and_pose_changes() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut game = Game::default();
+                let j = JObjId(game.objs.jobjs.pool.alloc(jobj::JObj::default()));
+                game.objs.jobjs[j].mtx = trs(1.0, 0.25, [1.0, 1.2, 0.9]);
+                game.objs.jobjs[j].rotate.z = 0.2;
+                let mut cap = Capture::default();
+                cap.fill(
+                    &game,
+                    &[Draw::FighterJoint {
+                        jobj: j,
+                        vmtx: None,
+                    }],
+                );
+
+                // Move B to a second pose and verify all subframes match uncached bit-for-bit.
+                game.objs.jobjs[j].mtx = trs(6.0, 0.9, [1.1, 1.0, 1.05]);
+                game.objs.jobjs[j].rotate.z = 0.7;
+                let mut cache = JointDecompCache::default();
+                for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                    let b = Blend { from: &cap, t };
+                    let expected = b.joint_and_turn(&game.objs, j);
+                    let got = b.joint_and_turn_cached(&game.objs, j, &mut cache);
+                    assert_eq!(mtx_bits(&got.0), mtx_bits(&expected.0));
+                    assert_eq!(got.1.to_bits(), expected.1.to_bits());
+                }
+
+                // Mutate B's matrix without changing capture stamp: cache key checks b_bits.
+                game.objs.jobjs[j].mtx = trs(8.0, 1.4, [0.9, 1.3, 1.0]);
+                let b = Blend { from: &cap, t: 0.5 };
+                let expected = b.joint_and_turn(&game.objs, j);
+                let got = b.joint_and_turn_cached(&game.objs, j, &mut cache);
+                assert_eq!(mtx_bits(&got.0), mtx_bits(&expected.0));
+                assert_eq!(got.1.to_bits(), expected.1.to_bits());
+            })
+            .expect("the test's thread")
+            .join()
+            .unwrap();
     }
 }

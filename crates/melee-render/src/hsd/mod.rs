@@ -190,6 +190,10 @@ pub struct Motion {
     /// The current camera as B has it, before blending: views the pass derived from it (the
     /// lights') take the blended one.
     pub camera_b: Option<CameraView>,
+    /// Identity `(CObjId, alloc_gen, per_camera_occurrence)` of the active camera pass so named
+    /// shape views, App-SRTs, and SisText views never blend across a camera pass change or
+    /// reallocated camera slot.
+    pub current_camera: crate::blend::CameraKey,
     /// The current camera's draws blend: every camera except screen wipes and blur
     /// (`blend::camera_blends`).
     pub camera_blends: bool,
@@ -214,6 +218,15 @@ pub struct Motion {
     joint_memo_gen: u32,
     joint_memo_base: u32,
     joint_memo: Vec<(u32, Mtx34, f32)>,
+    /// Cross-subframe cache of `Decomposed::of` pairs for blended joints across subframes of the
+    /// same `(A, B)` tick pair.
+    joint_decomp: crate::blend::JointDecompCache,
+    /// Per-frame memo of `_HSD_mkEnvelopeModelNodeMtx` keyed by base-relative `JObjId` slot,
+    /// `env_node_gen`, and whether `joints` blending is active, so enveloped PObjs sharing a
+    /// non-root joint skip redundant ancestor walks and matrix inverses.
+    env_node_gen: u32,
+    env_node_base: u32,
+    env_node_memo: Vec<(u32, bool, Mtx34)>,
     /// How many times each camera has drawn this frame, each app-SRT's view been named,
     /// each shape drawn, and each SisText drawn.
     cameras: Vec<(melee_sim::hsd::cobj::CObjId, u16)>,
@@ -227,12 +240,18 @@ impl Motion {
     /// blended or unblended, so unblended frames never inherit stale matrices from a prior frame).
     pub fn clear_frame(&mut self) {
         self.camera_b = None;
+        self.current_camera = None;
         self.camera_blends = false;
         self.joints = false;
         self.cut_cameras.clear();
         self.reflection_mtx = None;
         self.shadow_mtxs.clear();
         self.refract_mtx = None;
+        self.env_node_gen = self.env_node_gen.wrapping_add(1);
+        if self.env_node_gen == 0 {
+            self.env_node_memo.iter_mut().for_each(|e| e.0 = 0);
+            self.env_node_gen = 1;
+        }
     }
 
     /// A new blended frame: nothing drawn yet.
@@ -270,12 +289,57 @@ impl Motion {
         {
             return (m, rz);
         }
-        let (m, rz) = b.joint_and_turn(objs, j);
+        let (m, rz) = b.joint_and_turn_cached(objs, j, &mut self.joint_decomp);
         if self.joint_memo.len() <= slot {
             self.joint_memo.resize(slot + 1, (0, Mtx34::IDENTITY, 0.0));
         }
         self.joint_memo[slot] = (self.joint_memo_gen, m, rz);
         (m, rz)
+    }
+
+    /// Looks up a per-frame memoized `_HSD_mkEnvelopeModelNodeMtx` for joint `j` and pose mode
+    /// `blended`.
+    #[inline]
+    pub fn env_node_get(
+        &mut self,
+        base: u32,
+        j: melee_sim::hsd::jobj::JObjId,
+        blended: bool,
+    ) -> Option<Mtx34> {
+        if base != self.env_node_base {
+            self.env_node_memo.clear();
+            self.env_node_base = base;
+            return None;
+        }
+        let slot = j.0.checked_sub(base)? as usize;
+        self.env_node_memo
+            .get(slot)
+            .filter(|&&(g, b, _)| g == self.env_node_gen && b == blended)
+            .map(|&(_, _, m)| m)
+    }
+
+    /// Stores a per-frame memoized `_HSD_mkEnvelopeModelNodeMtx` for joint `j` and pose mode
+    /// `blended`.
+    #[inline]
+    pub fn env_node_put(
+        &mut self,
+        base: u32,
+        j: melee_sim::hsd::jobj::JObjId,
+        blended: bool,
+        m: Mtx34,
+    ) {
+        if base != self.env_node_base {
+            self.env_node_memo.clear();
+            self.env_node_base = base;
+        }
+        let Some(slot) = j.0.checked_sub(base).map(|i| i as usize) else {
+            return;
+        };
+        if self.env_node_memo.len() <= slot {
+            self.env_node_memo
+                .resize(slot + 1, (0, false, Mtx34::IDENTITY));
+        }
+        self.env_node_memo[slot] = (self.env_node_gen, blended, m);
     }
 
     /// Memoized `Blend::joint` for the current blended frame.

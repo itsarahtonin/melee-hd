@@ -25,7 +25,7 @@ use objc2_io_kit::{
     kIOHIDProductIDKey, kIOHIDVendorIDKey, kIOReturnSuccess,
 };
 
-use super::{Link, MAX_REPORT, PRODUCT, START, VENDOR, as_sent};
+use super::{Link, MAX_REPORT, PRODUCT, START, SendError, VENDOR, as_sent};
 
 /// Reports kept between reads: the newest matter, and the reader keeps up.
 const KEPT: usize = 32;
@@ -134,13 +134,13 @@ impl Hid {
             mode,
             state,
         };
-        hid.send(&[START])?;
+        hid.send(&[START]).map_err(SendError::into_string)?;
         Ok(hid)
     }
 }
 
 impl Link for Hid {
-    fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn send(&mut self, bytes: &[u8]) -> Result<(), SendError> {
         let mut b = [0; MAX_REPORT];
         b[..bytes.len()].copy_from_slice(bytes);
         // SAFETY: `b` holds the report, its first byte its number, as IOKit asks of numbered
@@ -156,11 +156,14 @@ impl Link for Hid {
         if r == kIOReturnSuccess {
             Ok(())
         } else {
-            Err(format!(
-                "sending report {:#04x} failed ({})",
-                bytes[0],
-                code(r)
-            ))
+            let msg = format!("sending report {:#04x} failed ({})", bytes[0], code(r));
+            // `Hid::next` reports device unplug via IOKit's removal callback, so treat OUT report
+            // failures as recoverable unless the removal callback has already fired.
+            if unsafe { (*self.state.as_ptr()).removed } {
+                Err(SendError::Disconnected(msg))
+            } else {
+                Err(SendError::Recoverable(msg))
+            }
         }
     }
 
