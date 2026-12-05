@@ -934,7 +934,7 @@ impl Match {
                     .iter()
                     .any(|f| f.0 == file.entrynum)
                 {
-                    let id = m.data.add(Archive::raw(&file.bytes));
+                    let id = m.data.add(Archive::raw_owned(file.bytes));
                     m.game.audio.devcom.files.push((file.entrynum, id));
                 }
             }
@@ -958,7 +958,7 @@ impl Match {
                 .iter()
                 .any(|f| f.0 == file.entrynum)
             {
-                let id = m.data.add(Archive::raw(&file.bytes));
+                let id = m.data.add(Archive::raw_owned(file.bytes));
                 m.game.audio.devcom.files.push((file.entrynum, id));
             }
         }

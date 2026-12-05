@@ -591,21 +591,9 @@ impl Clone for PObjs {
                 }
             }
         }
-        let shared = self.shape_sets.len().min(src_sets);
-        super::pool::match_slot_capacities(
-            &mut self.shape_sets[..shared],
-            &source.shape_sets[..shared],
-            &mut self.spare_shape_blends,
-            |entry| &mut entry.set.blend,
-            |entry| entry.set.blend.len(),
-        );
-        for i in 0..shared {
-            self.shape_sets[i].clone_from(&source.shape_sets[i]);
-        }
-        for src in &source.shape_sets[shared..] {
-            let mut blend =
-                super::pool::take_spare_vec(&mut self.spare_shape_blends, src.set.blend.len());
-            blend.clone_from(&src.set.blend);
+        // Append empty-blend placeholders before capacity matching so newly grown slots
+        // participate in global buffer matching alongside the existing prefix and spares.
+        for src in &source.shape_sets[self.shape_sets.len()..src_sets] {
             let set = ShapeSet {
                 flags: src.set.flags,
                 nb_shape: src.set.nb_shape,
@@ -615,7 +603,7 @@ impl Clone for PObjs {
                 nb_normal_index: src.set.nb_normal_index,
                 normal_desc: src.set.normal_desc,
                 normal_idx_list: src.set.normal_idx_list,
-                blend,
+                blend: Vec::new(),
                 aobj: src.set.aobj,
                 addr: src.set.addr,
                 blend_addr: src.set.blend_addr,
@@ -624,6 +612,16 @@ impl Clone for PObjs {
                 set,
                 next_free: src.next_free,
             });
+        }
+        super::pool::match_slot_capacities(
+            &mut self.shape_sets,
+            &source.shape_sets,
+            &mut self.spare_shape_blends,
+            |entry| &mut entry.set.blend,
+            |entry| entry.set.blend.len(),
+        );
+        for i in 0..src_sets {
+            self.shape_sets[i].clone_from(&source.shape_sets[i]);
         }
         self.shape_sets_free_head = source.shape_sets_free_head;
         self.default_class = source.default_class;

@@ -596,27 +596,26 @@ impl Clone for TObjs {
                 }
             }
         }
-        let shared = self.tlut_tables.len().min(src_len);
+        // Append empty placeholders before capacity matching so newly grown slots participate in
+        // global buffer matching alongside the existing prefix and `spare_tluts`.
+        for src in &source.tlut_tables[self.tlut_tables.len()..src_len] {
+            self.tlut_tables.push(TlutTableEntry {
+                addrs: Vec::new(),
+                next_free: src.next_free,
+            });
+        }
         super::pool::match_slot_capacities(
-            &mut self.tlut_tables[..shared],
-            &source.tlut_tables[..shared],
+            &mut self.tlut_tables,
+            &source.tlut_tables,
             &mut self.spare_tluts,
             |entry| &mut entry.addrs,
             |entry| entry.addrs.len(),
         );
-        for i in 0..shared {
+        for i in 0..src_len {
             self.tlut_tables[i]
                 .addrs
                 .clone_from(&source.tlut_tables[i].addrs);
             self.tlut_tables[i].next_free = source.tlut_tables[i].next_free;
-        }
-        for src in &source.tlut_tables[shared..] {
-            let mut addrs = super::pool::take_spare_vec(&mut self.spare_tluts, src.addrs.len());
-            addrs.clone_from(&src.addrs);
-            self.tlut_tables.push(TlutTableEntry {
-                addrs,
-                next_free: src.next_free,
-            });
         }
         self.tlut_free_head = source.tlut_free_head;
         self.head = source.head;

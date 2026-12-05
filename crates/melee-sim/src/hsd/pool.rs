@@ -1651,4 +1651,24 @@ mod tests {
         assert!(dst[0].capacity() >= src[0].len());
         assert!(dst[64].capacity() >= src[64].len());
     }
+
+    #[test]
+    fn match_slot_capacities_reuses_buffers_when_destination_grows_with_spares() {
+        // Destination starts with 1 slot of cap 8, 1 spare of cap 4, and grows to match
+        // source lengths [4, 8] via an empty placeholder slot before matching: must swap
+        // cap 8 to slot 1 and cap 4 to slot 0 with zero reallocations.
+        let mut dst: Vec<Vec<u32>> = Vec::with_capacity(2);
+        dst.push(Vec::with_capacity(8));
+        dst.push(Vec::new());
+        let ptr_8 = dst[0].as_ptr();
+        let spare_4: Vec<u32> = Vec::with_capacity(4);
+        let ptr_4 = spare_4.as_ptr();
+        let mut spares = vec![spare_4];
+        let src = vec![vec![1u32; 4], vec![2u32; 8]];
+        super::match_slot_capacities(&mut dst, &src, &mut spares, |v| v, Vec::len);
+        assert_eq!(dst[0].as_ptr(), ptr_4);
+        assert_eq!(dst[1].as_ptr(), ptr_8);
+        assert!(dst[0].capacity() >= src[0].len());
+        assert!(dst[1].capacity() >= src[1].len());
+    }
 }
