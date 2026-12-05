@@ -97,7 +97,18 @@ fn on_cpu_fallback_returns_written_rows_instead_of_dropping() {
     let addr = 0x0004_0000;
     // Simulate a prior `materialize` having demoted this address to CPU encoding on the render
     // thread.
-    r.on_cpu.insert(addr, (addr, addr + 512, 0));
+    r.on_cpu.insert(
+        addr,
+        (
+            crate::copy::Footprint {
+                address: addr,
+                stride: 512,
+                row_bytes: 512,
+                rows: 1,
+            },
+            0,
+        ),
+    );
     let mut t = Threaded::spawn_synced(r);
     let ram = Ram(RefCell::new(vec![0x3C; 0x20_0000]));
     let (s, v) = copy_state(5, 16, 16, addr, 4 * 32);

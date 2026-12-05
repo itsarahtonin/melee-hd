@@ -358,8 +358,14 @@ impl Footprints {
         self.checked.clear();
     }
 
+    /// Whether no copy footprints are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Forgets the copy at `address` if the game has written its memory since, returning its
-    /// span and number.
+    /// invalidation.
+    #[cfg(test)]
     pub fn take_if_overwritten(&mut self, address: u32, mem: &dyn Memory) -> Option<Gone> {
         let (f, copy, hash, verified_gen) = *self.entries.get(&address)?;
         if self.checked.contains(&address) {
@@ -382,8 +388,42 @@ impl Footprints {
         Some(gone)
     }
 
-    /// Forgets the copies whose memory the game has written since, returning their spans and
-    /// numbers.
+    /// Forgets every tracked copy whose block rows overlap `[start, end)` and whose host memory
+    /// changed since it was recorded, returning their invalidations.
+    pub fn take_overwritten_in_range(
+        &mut self,
+        start: u32,
+        end: u32,
+        mem: &dyn Memory,
+    ) -> Vec<Gone> {
+        if self.entries.is_empty() || start >= end {
+            return Vec::new();
+        }
+        let write_gen = mem.write_generation();
+        let mut gone = Vec::new();
+        let checked = &mut self.checked;
+        let scratch = &mut self.scratch;
+        self.entries.retain(|addr, (f, copy, hash, verified_gen)| {
+            if checked.contains(addr) || !f.overlaps_range(start, end) {
+                return true;
+            }
+            if write_gen.is_some() && *verified_gen == write_gen {
+                checked.insert(*addr);
+                return true;
+            }
+            if hash_footprint(f, mem, scratch) == *hash {
+                *verified_gen = write_gen;
+                checked.insert(*addr);
+                true
+            } else {
+                gone.push(Gone::of(f, *copy));
+                false
+            }
+        });
+        gone
+    }
+
+    /// Forgets the copies whose memory the game has written since, returning their invalidations.
     pub fn take_overwritten(&mut self, mem: &dyn Memory) -> Vec<Gone> {
         let mut gone = Vec::new();
         let write_gen = mem.write_generation();
@@ -408,41 +448,85 @@ impl Footprints {
     }
 }
 
-/// A copy the game has written over: its span, and its number. What copies up to that number
-/// left in the span is gone; later copies there have footprints of their own.
+/// Memory region covered by a [`Gone`] invalidation: either a contiguous span
+/// (`Sink::forget_memory`) or a copy's exact [`Footprint`] so padded-stride overwrites do not
+/// evict unrelated copies sitting in unwritten stride gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GoneRegion {
+    Span(u32, u32),
+    Footprint(Footprint),
+}
+
+/// A copy the game has written over: its region, and its number. What copies up to that number
+/// left in the region is gone; later copies there have footprints of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Gone {
-    pub start: u32,
-    pub end: u32,
+    pub region: GoneRegion,
     pub copy: u64,
 }
 
 impl Gone {
-    fn of(f: &Footprint, copy: u64) -> Self {
-        let (start, end) = f.span();
-        Gone { start, end, copy }
+    pub(crate) fn of(f: &Footprint, copy: u64) -> Self {
+        Gone {
+            region: GoneRegion::Footprint(*f),
+            copy,
+        }
     }
 
     /// Every copy that left anything in `start..end`: memory that holds other bytes from now
     /// on (`Sink::forget_memory`).
     pub fn all(start: u32, end: u32) -> Self {
         Gone {
-            start,
-            end,
+            region: GoneRegion::Span(start, end),
             copy: u64::MAX,
+        }
+    }
+
+    /// Bounding `[start, end)` span of this invalidation (for coarse caches like materials).
+    pub fn span(&self) -> (u32, u32) {
+        match self.region {
+            GoneRegion::Span(start, end) => (start, end),
+            GoneRegion::Footprint(f) => f.span(),
+        }
+    }
+
+    /// Whether this invalidation overlaps `[start, end)` in physical memory (wrapping modulo
+    /// `PHYS_SPACE`).
+    pub fn overlaps_range(&self, start: u32, end: u32) -> bool {
+        if start >= end {
+            return false;
+        }
+        match self.region {
+            GoneRegion::Span(s, e) => {
+                s < e
+                    && crate::phys_ranges_overlap(
+                        start,
+                        u64::from(end.saturating_sub(start)),
+                        s,
+                        u64::from(e.saturating_sub(s)),
+                    )
+            }
+            GoneRegion::Footprint(f) => f.overlaps_range(start, end),
+        }
+    }
+
+    /// Whether this invalidation overlaps any block row of `other`.
+    pub fn overlaps_footprint(&self, other: &Footprint) -> bool {
+        match self.region {
+            GoneRegion::Span(s, e) => other.overlaps_range(s, e),
+            GoneRegion::Footprint(f) => f.overlaps(other),
         }
     }
 
     /// Whether copy number `copy` spanning `start..end` went with it (wrapping modulo
     /// `PHYS_SPACE`).
     pub fn takes(&self, start: u32, end: u32, copy: u64) -> bool {
-        copy <= self.copy
-            && crate::phys_ranges_overlap(
-                start,
-                u64::from(end.saturating_sub(start)),
-                self.start,
-                u64::from(self.end.saturating_sub(self.start)),
-            )
+        copy <= self.copy && self.overlaps_range(start, end)
+    }
+
+    /// Whether copy number `copy` with footprint `other` went with it.
+    pub fn takes_footprint(&self, other: &Footprint, copy: u64) -> bool {
+        copy <= self.copy && self.overlaps_footprint(other)
     }
 }
 

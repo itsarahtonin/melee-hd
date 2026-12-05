@@ -514,11 +514,15 @@ impl Renderer {
                 reg(SETIMAGE3),
                 reg(SETTLUT),
             ];
-            // As `texture_resolved` checks first: a copy the game has written over since is
-            // gone, even within the frame.
-            if self.track_copies {
-                let address = (regs[3] & 0x00FF_FFFF) << 5;
-                if let Some(gone) = self.footprints.take_if_overwritten(address, mem) {
+            // As `texture_resolved` checks first: any copy overlapping the sampled bytes that
+            // the game has written over since is gone, even within the frame.
+            if self.track_copies && !self.footprints.is_empty() {
+                let image = sampled_image(state, map);
+                let end = image.address.saturating_add(image.size().max(1));
+                for gone in self
+                    .footprints
+                    .take_overwritten_in_range(image.address, end, mem)
+                {
                     self.forget(gone);
                 }
             }

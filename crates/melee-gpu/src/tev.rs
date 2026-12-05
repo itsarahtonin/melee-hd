@@ -1295,20 +1295,36 @@ impl Specializer {
     fn note(&mut self, made: Made) {
         if made.id == UBER {
             self.failed_uber.remove(&made.key);
-            let Some(u) = self.uber.get_mut(&made.key) else {
-                return;
-            };
-            if u.pipeline.is_some() {
+            if let Some(u) = self.uber.get_mut(&made.key) {
+                if u.pipeline.is_some() {
+                    return;
+                }
+                if let Some(s) = &self.shared {
+                    s.put_uber(made.key, self.maker.samples, &made.pipeline);
+                }
+                u.pipeline = Some(made.pipeline);
+                self.uber_pending = self.uber_pending.saturating_sub(1);
+                if u.queued {
+                    u.queued = false;
+                    self.uber_queued = self.uber_queued.saturating_sub(1);
+                }
+                self.stats.uber_made += 1;
                 return;
             }
             if let Some(s) = &self.shared {
                 s.put_uber(made.key, self.maker.samples, &made.pipeline);
             }
-            u.pipeline = Some(made.pipeline);
-            self.uber_pending = self.uber_pending.saturating_sub(1);
-            if u.queued {
-                u.queued = false;
-                self.uber_queued = self.uber_queued.saturating_sub(1);
+            self.uber.insert(
+                made.key,
+                Uber {
+                    pipeline: Some(made.pipeline),
+                    needed: true,
+                    shipped: false,
+                    queued: false,
+                },
+            );
+            if !self.uber_order.contains(&made.key) {
+                self.uber_order.push(made.key);
             }
             self.stats.uber_made += 1;
             return;
@@ -2323,5 +2339,40 @@ mod tests {
         assert!(Arc::ptr_eq(&s1, &s2));
         assert_eq!(cache.cached_len(), 0);
         assert!(cache.uses.is_empty());
+    }
+
+    /// If an uber compile fails (removing its `uber` entry) and a concurrent worker compile for
+    /// the same key then succeeds, `Specializer::note` retains the working pipeline rather than
+    /// discarding it.
+    #[test]
+    fn note_retains_working_uber_pipeline_after_prior_failure() {
+        let Some(mut r) = crate::testing::renderer() else {
+            return;
+        };
+        let key = PipelineKey::of_state(&melee_gx::State::new());
+        let job = Job {
+            key,
+            id: UBER,
+            uid: Uid([0; UID_WORDS]),
+            aniso: false,
+        };
+        let WorkResult::Made(made) =
+            make_checked(&r.tev.maker, &r.tev.modules, &job, SlotMode::Blocking)
+        else {
+            panic!("expected uber compile to succeed");
+        };
+        r.tev.ask_uber(key, true);
+        r.tev.note_failed(key, UBER);
+        assert!(r.tev.is_failed(key, UBER));
+        assert!(r.tev.uber(key).is_none());
+        assert_eq!(r.tev.uber_pending, 0);
+        assert_eq!(r.tev.uber_queued, 0);
+
+        r.tev.note(made);
+        assert!(!r.tev.is_failed(key, UBER));
+        assert!(r.tev.uber(key).is_some());
+        assert_eq!(r.tev.uber_pending, 0);
+        assert_eq!(r.tev.uber_queued, 0);
+        assert!(r.tev.uber_keys().any(|&k| k == key));
     }
 }

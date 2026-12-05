@@ -739,21 +739,17 @@ impl GpuMeshes {
             }
         }
         let made = std::time::Instant::now();
-        let (stride, tri, lp_count, words, indices, mut runs, mut prim_runs) =
+        let (stride, tri, lp_count, mut words, mut indices, mut runs, mut prim_runs) =
             Resident::encode(mesh);
         debug_assert_eq!(words.len() as u64, words_len);
         debug_assert_eq!(indices.len() as u64, indices_len);
         let data = self.arena.alloc(device, queue, words_len)?;
         if !words.is_empty() {
-            queue.write_buffer(&self.arena.buffer, data * 4, bytemuck::cast_slice(&words));
+            queue.write_words(&self.arena.buffer, data * 4, &mut words);
         }
         let first = self.index.alloc(device, queue, indices_len)?;
         if !indices.is_empty() {
-            queue.write_buffer(
-                &self.index.buffer,
-                first * 4,
-                bytemuck::cast_slice(&indices),
-            );
+            queue.write_words(&self.index.buffer, first * 4, &mut indices);
         }
         let first_u32 = first as u32;
         for (_, r) in &mut runs {

@@ -238,8 +238,8 @@ pub struct Threaded {
     footprints: copy::Footprints,
     /// Conservative game-thread mirror of `Renderer::gpu_copies`.
     gpu_copies: FxHashMap<u32, TrackedGpuCopy>,
-    /// Conservative game-thread mirror of `Renderer::on_cpu` (`address -> (start, end, copy)`).
-    on_cpu: FxHashMap<u32, (u32, u32, u64)>,
+    /// Conservative game-thread mirror of `Renderer::on_cpu` (`address -> (footprint, copy)`).
+    on_cpu: FxHashMap<u32, (copy::Footprint, u64)>,
     /// Scratch buffer reused across mutable texture reads in `send_textures`.
     texture_scratch: Vec<u8>,
     /// Copies to textures sent.
@@ -733,7 +733,7 @@ impl Sink for Threaded {
                 let address = r.footprint.address;
                 let (new_start, new_end) = r.footprint.span();
                 let new_contiguous = r.footprint.is_contiguous();
-                let overlaps: Vec<(u32, bool, (u32, u32, u64))> = self
+                let overlaps: Vec<(u32, bool, (copy::Footprint, u64))> = self
                     .gpu_copies
                     .iter()
                     .filter_map(|(&a, c)| {
@@ -744,16 +744,13 @@ impl Sink for Threaded {
                         } else {
                             c.footprint.overlaps(&r.footprint)
                         };
-                        is_overlap.then(|| {
-                            let (cs, ce) = c.footprint.span();
-                            (a, covered, (cs, ce, c.copy))
-                        })
+                        is_overlap.then_some((a, covered, (c.footprint, c.copy)))
                     })
                     .collect();
-                for (other, covered, span) in overlaps {
+                for (other, covered, entry) in overlaps {
                     self.gpu_copies.remove(&other);
                     if !covered {
-                        self.on_cpu.insert(other, span);
+                        self.on_cpu.insert(other, entry);
                     }
                 }
                 self.gpu_copies.insert(
@@ -770,21 +767,20 @@ impl Sink for Threaded {
             } else {
                 let (w_start, w_end) = f.span();
                 let w_contiguous = f.is_contiguous();
-                let overlaps: Vec<(u32, bool, (u32, u32, u64))> = self
+                let overlaps: Vec<(u32, bool, (copy::Footprint, u64))> = self
                     .gpu_copies
                     .iter()
                     .filter(|(_, c)| c.footprint.overlaps(&f))
                     .map(|(&a, c)| {
                         let covered = c.footprint == f
                             || (w_contiguous && c.footprint.covered_by_range(w_start, w_end));
-                        let (cs, ce) = c.footprint.span();
-                        (a, covered, (cs, ce, c.copy))
+                        (a, covered, (c.footprint, c.copy))
                     })
                     .collect();
-                for (other, covered, span) in overlaps {
+                for (other, covered, entry) in overlaps {
                     self.gpu_copies.remove(&other);
                     if !covered {
-                        self.on_cpu.insert(other, span);
+                        self.on_cpu.insert(other, entry);
                     }
                 }
             }
@@ -908,11 +904,10 @@ impl Threaded {
 
     /// Mirrors `Renderer::forget` for the game-thread `gpu_copies` and `on_cpu` tracking.
     fn forget_tracked_copies(&mut self, gone: copy::Gone) {
-        self.gpu_copies.retain(|_, c| {
-            !(c.copy <= gone.copy && c.footprint.overlaps_range(gone.start, gone.end))
-        });
+        self.gpu_copies
+            .retain(|_, c| !gone.takes_footprint(&c.footprint, c.copy));
         self.on_cpu
-            .retain(|_, &mut (cs, ce, copy)| !gone.takes(cs, ce, copy));
+            .retain(|_, &mut (fp, copy)| !gone.takes_footprint(&fp, copy));
     }
 
     /// Sends the render thread the memory the draw's textures read, where it doesn't hold it.
@@ -926,10 +921,17 @@ impl Threaded {
             seen |= bit;
             let image = sampled_image(state, map);
             let range = (image.address, image.size());
-            // A copy there that the game has written over since is gone, even within the frame.
-            if let Some(gone) = self.footprints.take_if_overwritten(image.address, mem) {
-                self.forget_tracked_copies(gone);
-                self.batch.packets.push(Packet::Forget(gone));
+            let sample_end = range.0.saturating_add(range.1.max(1));
+            // Any copy overlapping the sampled bytes that the game has written over since is
+            // gone, even within the frame (including non-base samples inside an earlier copy).
+            if !self.footprints.is_empty() {
+                for gone in self
+                    .footprints
+                    .take_overwritten_in_range(range.0, sample_end, mem)
+                {
+                    self.forget_tracked_copies(gone);
+                    self.batch.packets.push(Packet::Forget(gone));
+                }
             }
             // A live packed GPU-resident EFB copy sampled in its own format and size is served
             // directly from `Renderer::gpu_copies`, so skip reading and hashing backing memory.
@@ -944,12 +946,31 @@ impl Threaded {
                     }
                     // Mismatched sample or padded stride will trigger `Renderer::materialize` and
                     // move future copies at this address onto the CPU path.
-                    let (cs, ce) = c.footprint.span();
-                    let copy = c.copy;
+                    let entry = (c.footprint, c.copy);
                     self.gpu_copies.remove(&image.address);
-                    self.on_cpu.insert(image.address, (cs, ce, copy));
+                    self.on_cpu.insert(image.address, entry);
                 } else {
                     self.gpu_copies.remove(&image.address);
+                }
+            }
+            // Any remaining GPU copy overlapping the sampled byte range will be materialized on
+            // the render thread (`Renderer::texture_resolved`); mirror that demotion to `on_cpu`.
+            if !self.gpu_copies.is_empty() {
+                let mut overlapping = Vec::new();
+                for (&addr, c) in &self.gpu_copies {
+                    if c.footprint.overlaps_range(range.0, sample_end) {
+                        overlapping.push((
+                            addr,
+                            crate::textures::copy_expired(c.last_used, self.frames),
+                            (c.footprint, c.copy),
+                        ));
+                    }
+                }
+                for (addr, expired, entry) in overlapping {
+                    self.gpu_copies.remove(&addr);
+                    if !expired {
+                        self.on_cpu.insert(addr, entry);
+                    }
                 }
             }
             // Bytes the host holds as they are never change: hashed once, sent when the render

@@ -476,7 +476,9 @@ pub struct Renderer {
     /// Copy addresses sampled another way than copied, whose copies are encoded into memory.
     /// Copy destinations that fell back to CPU bytes (address -> footprint `(start, end)`), so
     /// later copies there skip the GPU path until that span is forgotten.
-    on_cpu: FxHashMap<u32, (u32, u32, u64)>,
+    /// Copy addresses whose GPU copy was materialized to CPU rows (`address -> (footprint, copy)`),
+    /// so later copies there encode straight to CPU until evicted by an overlapping `Gone`.
+    on_cpu: FxHashMap<u32, (copy::Footprint, u64)>,
     scratch: Scratch,
     /// Scratch buffer reused across unfetched single-thread draws (`Sink for Renderer`).
     fetch_scratch: Vec<u8>,

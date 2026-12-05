@@ -747,11 +747,16 @@ impl Renderer {
             0
         };
         let size = image.size();
-        // A copy the game has written over since is gone, even within the frame.
-        if self.track_copies
-            && let Some(gone) = self.footprints.take_if_overwritten(image.address, mem)
-        {
-            self.forget(gone);
+        let sample_end = image.address.saturating_add(size.max(1));
+        // Any copy overlapping the sampled bytes that the game has written over since is gone,
+        // even within the frame (including non-base samples inside an earlier copy).
+        if self.track_copies && !self.footprints.is_empty() {
+            for gone in self
+                .footprints
+                .take_overwritten_in_range(image.address, sample_end, mem)
+            {
+                self.forget(gone);
+            }
         }
         if let Some(c) = self.gpu_copies.get(&image.address) {
             if c.footprint.is_packed()
@@ -783,7 +788,6 @@ impl Renderer {
         }
         // Any GPU-resident copy overlapping the sampled byte range (e.g. a later copy written into
         // the middle/tail of an earlier texture) must be materialized before hashing/reading RAM.
-        let sample_end = image.address.saturating_add(size);
         if self.gpu_copies.may_overlap_range(image.address, sample_end) {
             let mut overlapping = Vec::new();
             for (&addr, c) in self.gpu_copies.iter() {
@@ -1133,7 +1137,7 @@ impl Renderer {
         };
         // Its later copies go to memory too, rather than back and forth.
         let (start, end) = c.footprint.span();
-        self.on_cpu.insert(address, (start, end, c.copy));
+        self.on_cpu.insert(address, (c.footprint, c.copy));
         self.materials.forget(start, end);
         let Some(texels) = self.read_copy_texels(&c) else {
             return;
@@ -1157,35 +1161,18 @@ impl Renderer {
         self.forget(copy::Gone::all(start, end));
     }
 
-    /// Forgets what the copy `gone` and copies before it left in its span, which the game has
+    /// Forgets what the copy `gone` and copies before it left in its region, which the game has
     /// written over since. Later copies there stay: if the game writes over one of them, its own
     /// footprint shows it.
     pub(crate) fn forget(&mut self, gone: copy::Gone) {
-        let (start, end) = (gone.start, gone.end);
+        let (start, end) = gone.span();
         self.materials.forget(start, end);
         self.gpu_copies
-            .retain(|_, c| !(c.copy <= gone.copy && c.footprint.overlaps_range(start, end)));
+            .retain(|_, c| !gone.takes_footprint(&c.footprint, c.copy));
         self.on_cpu
-            .retain(|_, &mut (cs, ce, copy)| !gone.takes(cs, ce, copy));
-        if start < end {
-            let (s, e) = crate::phys_span(start, end);
-            let s = u64::from(s);
-            self.copies.retain(|(a, b, copy)| {
-                if *copy > gone.copy {
-                    return true;
-                }
-                let row_s = u64::from(*a);
-                let row_e = row_s + b.len() as u64;
-                if e <= crate::PHYS_SPACE {
-                    row_e <= s || row_s >= e
-                } else {
-                    let wrap_e = (e - crate::PHYS_SPACE).min(crate::PHYS_SPACE);
-                    let hits_hi = row_e > s && row_s < crate::PHYS_SPACE;
-                    let hits_lo = row_s < wrap_e;
-                    !hits_hi && !hits_lo
-                }
-            });
-        }
+            .retain(|_, &mut (fp, copy)| !gone.takes_footprint(&fp, copy));
+        self.copies
+            .retain(|(a, b, copy)| !gone.takes(*a, a.saturating_add(b.len() as u32), *copy));
         self.hashes.clear();
     }
 

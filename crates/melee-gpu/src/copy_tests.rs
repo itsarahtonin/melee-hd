@@ -461,14 +461,9 @@ fn a_newer_copy_outlives_an_older_one_written_over() {
     };
     footprints.record(new, 1, &ram);
     let gone = footprints.take_overwritten(&ram);
-    assert_eq!(
-        gone,
-        [copy::Gone {
-            start: 0x1000,
-            end: 0x2000,
-            copy: 0
-        }]
-    );
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].span(), (0x1000, 0x2000));
+    assert_eq!(gone[0].copy, 0);
     assert!(gone[0].takes(0x1000, 0x2000, 0));
     assert!(!gone[0].takes(0x1C00, 0x1D80, 1));
     // The newer copy goes when the game writes over it in turn.
@@ -476,14 +471,11 @@ fn a_newer_copy_outlives_an_older_one_written_over() {
     assert_eq!(footprints.take_if_overwritten(0x1C00, &ram), None);
     footprints.new_frame();
     ram.0.borrow_mut()[0x1D00] = 2;
-    assert_eq!(
-        footprints.take_if_overwritten(0x1C00, &ram),
-        Some(copy::Gone {
-            start: 0x1C00,
-            end: 0x1D80,
-            copy: 1
-        })
-    );
+    let gone2 = footprints
+        .take_if_overwritten(0x1C00, &ram)
+        .expect("second copy overwritten");
+    assert_eq!(gone2.span(), (0x1C00, 0x1D80));
+    assert_eq!(gone2.copy, 1);
     // Memory that holds other bytes takes every copy in it, however late.
     assert!(copy::Gone::all(0x1000, 0x2000).takes(0x1C00, 0x1D80, u64::MAX - 1));
 }
@@ -663,8 +655,7 @@ fn footprints_skip_hashing_when_write_generation_is_unchanged() {
 fn mid_copy_span_overlap_invalidates_gpu_copy_and_on_cpu() {
     // Pure `Gone::takes` span overlap check: copy spans 0x1000..0x2000, gone is 0x1800..0x2400.
     let gone = copy::Gone {
-        start: 0x1800,
-        end: 0x2400,
+        region: copy::GoneRegion::Span(0x1800, 0x2400),
         copy: 5,
     };
     assert!(
@@ -708,12 +699,28 @@ fn mid_copy_span_overlap_invalidates_gpu_copy_and_on_cpu() {
         },
     );
     let cpu_addr = 0x0003_0000;
-    r.on_cpu.insert(cpu_addr, (cpu_addr, cpu_addr + 0x800, 1));
+    let cpu_fp = copy::Footprint {
+        address: cpu_addr,
+        stride: 0x800,
+        row_bytes: 0x800,
+        rows: 1,
+    };
+    r.on_cpu.insert(cpu_addr, (cpu_fp, 1));
     // Also verify a newer overlapping `on_cpu` marker survives an older wraparound `Gone`.
-    r.on_cpu.insert(0x0000_0000, (0x0000_0000, 0x20, 2));
+    r.on_cpu.insert(
+        0x0000_0000,
+        (
+            copy::Footprint {
+                address: 0x0000_0000,
+                stride: 0x20,
+                row_bytes: 0x20,
+                rows: 1,
+            },
+            2,
+        ),
+    );
     r.forget(copy::Gone {
-        start: 0x03FF_FFE0,
-        end: 0x0400_0020,
+        region: copy::GoneRegion::Span(0x03FF_FFE0, 0x0400_0020),
         copy: 1,
     });
     assert!(
@@ -723,8 +730,7 @@ fn mid_copy_span_overlap_invalidates_gpu_copy_and_on_cpu() {
 
     // Mid-span invalidation at +0x400..+0x600 does not contain the start address of either entry.
     r.forget(copy::Gone {
-        start: addr + 0x400,
-        end: addr + 0x600,
+        region: copy::GoneRegion::Span(addr + 0x400, addr + 0x600),
         copy: 2,
     });
     assert!(
@@ -779,4 +785,112 @@ fn padded_stride_gpu_copy_materializes_on_sample() {
         "padded-stride copy should have materialized off gpu_copies"
     );
     assert!(r.on_cpu.contains_key(&addr));
+}
+
+/// Overwriting a padded-stride copy only invalidates its written rows, leaving unrelated older
+/// copies that sit inside its unwritten stride gap intact across `Gone`, `gpu_copies`, `on_cpu`,
+/// and `copies`.
+#[test]
+fn padded_gone_preserves_older_copy_in_stride_gap() {
+    let padded = copy::Footprint {
+        address: 0x1000,
+        stride: 0x100,
+        row_bytes: 0x20,
+        rows: 2, // writes 0x1000..0x1020 and 0x1100..0x1120; gap is 0x1020..0x1100
+    };
+    let in_gap = copy::Footprint {
+        address: 0x1080,
+        stride: 0x20,
+        row_bytes: 0x20,
+        rows: 1,
+    };
+    let gone = copy::Gone::of(&padded, 5);
+    assert!(!gone.takes_footprint(&in_gap, 1));
+    assert!(!gone.takes(0x1080, 0x10A0, 1));
+    assert!(gone.takes(0x1100, 0x1120, 1));
+
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    r.gpu_copies.insert(
+        in_gap.address,
+        copy::Copied {
+            id: None,
+            copy: 1,
+            format: 4,
+            width: 4,
+            height: 4,
+            footprint: in_gap,
+            scaled: None,
+        },
+    );
+    r.on_cpu.insert(
+        0x1040,
+        (
+            copy::Footprint {
+                address: 0x1040,
+                stride: 0x20,
+                row_bytes: 0x20,
+                rows: 1,
+            },
+            1,
+        ),
+    );
+    r.forget(gone);
+    assert!(
+        r.gpu_copies.contains_key(&in_gap.address),
+        "older GPU copy sitting entirely in padded stride gap must survive"
+    );
+    assert!(
+        r.on_cpu.contains_key(&0x1040),
+        "older on_cpu marker sitting entirely in padded stride gap must survive"
+    );
+}
+
+/// Sampling a texture from inside an overwritten EFB copy (at a non-base address like `A + 32`)
+/// must invalidate the overwritten copy before materializing or reading its stale GPU pixels.
+#[test]
+fn non_base_sample_invalidates_overwritten_efb_copy() {
+    use melee_gx::{
+        Memory, Sink,
+        texture::{SETIMAGE0, SETIMAGE3, reg},
+    };
+    struct Ram(std::cell::RefCell<Vec<u8>>);
+    impl Memory for Ram {
+        fn read(&self, phys: u32, out: &mut [u8]) {
+            let b = self.0.borrow();
+            let at = (phys & crate::PHYS_MASK) as usize;
+            out.copy_from_slice(&b[at..at + out.len()]);
+        }
+    }
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    let ram = Ram(std::cell::RefCell::new(vec![0u8; 0x10_0000]));
+    let base = 0x0004_0000;
+    // 16x16 RGB565 copy at `base`: spans `base..base + 512`.
+    let mut s = State::new();
+    s.bp[0x43] = 0; // RGB8_Z24
+    s.bp[0x4A] = 15 | (15 << 10);
+    s.bp[0x4B] = base >> 5;
+    s.bp[0x4D] = (4 * 32) >> 5;
+    let copy_val = (4 * 2) << 3 | 0x52 << 24;
+    r.copy(&s, copy_val, &ram);
+    assert!(r.gpu_copies.contains_key(&base));
+
+    // Host writes into `base + 32` without touching `base` itself, then the next draw samples at
+    // `base + 32` before frame end.
+    ram.0.borrow_mut()[(base + 32) as usize] = 0xAB;
+    let mut sample = State::new();
+    sample.bp[reg(SETIMAGE0, 0)] = 3 | (3 << 10) | (4 << 20); // 4x4 RGB565 = 32 bytes
+    sample.bp[reg(SETIMAGE3, 0)] = (base + 32) >> 5;
+    let _ = r.texture_resolved(&sample, 0, &ram);
+    assert!(
+        !r.gpu_copies.contains_key(&base),
+        "overwritten EFB copy must be forgotten on non-base sample"
+    );
+    assert!(
+        !r.on_cpu.contains_key(&base),
+        "overwritten EFB copy must be forgotten rather than materialized as stale pixels"
+    );
 }
