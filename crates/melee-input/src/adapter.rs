@@ -358,6 +358,9 @@ impl Inner {
         let mut rumble_retry_at: Option<Instant> = None;
         let mut rumble_failures: u32 = 0;
         let mut rumble_disabled = false;
+        // Assume motors may be on at open (e.g. left running by a prior crash) or after any
+        // non-off submission until an all-off command is acknowledged.
+        let mut motor_possibly_on = true;
         let mut rumble_pending = Some([false; 4]);
         let handle_send_outcome = |res: Result<(), SendError>,
                                    link: &mut dyn Link,
@@ -365,13 +368,15 @@ impl Inner {
                                    backoff: &mut Duration,
                                    retry_at: &mut Option<Instant>,
                                    failures: &mut u32,
-                                   disabled: &mut bool|
+                                   disabled: &mut bool,
+                                   possibly_on: &mut bool|
          -> Result<(), String> {
             let sent_target = pending.take();
             match res {
                 Ok(()) => {
                     if let Some(m) = sent_target {
                         self.lock().sent = Some(m);
+                        *possibly_on = m.iter().any(|&on| on);
                     }
                     *backoff = Duration::ZERO;
                     *retry_at = None;
@@ -384,15 +389,15 @@ impl Inner {
                     if *failures >= MAX_RUMBLE_FAILURES {
                         // Repeated OUT failures (e.g. grey USB plug unplugged): disable rumble
                         // for the rest of this session rather than retrying indefinitely. If a
-                        // motor was previously commanded on, try one bounded silence so it is not
-                        // left stuck vibrating.
+                        // motor may still be running (including an unconfirmed ON or pre-open
+                        // motor state), try one bounded silence so it isn't left stuck on.
                         *disabled = true;
                         *retry_at = None;
-                        let motor_on = self.lock().sent.is_some_and(|m| m.iter().any(|&on| on));
-                        if motor_on {
+                        if *possibly_on {
                             link.cancel_send();
                             if link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]).is_ok() {
                                 self.lock().sent = Some([false; 4]);
+                                *possibly_on = false;
                             }
                         }
                     } else {
@@ -417,6 +422,7 @@ impl Inner {
                 &mut rumble_retry_at,
                 &mut rumble_failures,
                 &mut rumble_disabled,
+                &mut motor_possibly_on,
             )?;
         }
         let mut first = true;
@@ -425,7 +431,9 @@ impl Inner {
         loop {
             if self.stop.load(Ordering::Acquire) {
                 link.cancel_send();
-                let _ = link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]);
+                if !rumble_disabled || motor_possibly_on {
+                    let _ = link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]);
+                }
                 return Err("closed".into());
             }
             if let Some(res) = link.poll_send() {
@@ -437,6 +445,7 @@ impl Inner {
                     &mut rumble_retry_at,
                     &mut rumble_failures,
                     &mut rumble_disabled,
+                    &mut motor_possibly_on,
                 )?;
             }
             let stall_limit = if first {
@@ -444,7 +453,16 @@ impl Inner {
             } else {
                 Duration::from_millis(500)
             };
-            let packet = link.next(&mut data)?;
+            let packet = match link.next(&mut data) {
+                Ok(p) => p,
+                Err(e) => {
+                    link.cancel_send();
+                    if motor_possibly_on {
+                        let _ = link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]);
+                    }
+                    return Err(e);
+                }
+            };
             let valid_report =
                 packet.is_some_and(|(len, _)| len == REPORT_LEN && data[0] == REPORT);
             if valid_report {
@@ -491,6 +509,9 @@ impl Inner {
                 && let Some(m) = rumble
                 && rumble_retry_at.is_none_or(|t| Instant::now() >= t)
             {
+                if m.iter().any(|&on| on) {
+                    motor_possibly_on = true;
+                }
                 rumble_pending = Some(m);
                 if let Some(res) =
                     link.send_async(&[RUMBLE, m[0] as u8, m[1] as u8, m[2] as u8, m[3] as u8])
@@ -503,6 +524,7 @@ impl Inner {
                         &mut rumble_retry_at,
                         &mut rumble_failures,
                         &mut rumble_disabled,
+                        &mut motor_possibly_on,
                     )?;
                 }
             }

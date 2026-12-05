@@ -246,6 +246,11 @@ impl Kept {
         if image == self.image.as_slice() {
             return (Vec::new(), true);
         }
+        // Serialize against concurrent save imports or unlocks without blocking gameplay ticks;
+        // if an import currently holds the directory lock, defer via the existing retry backoff.
+        let Ok(_lock) = try_acquire_import_lock(&self.dir) else {
+            return (Vec::new(), false);
+        };
         let now = files_of(image);
         let mut written = Vec::new();
         let mut all_ok = true;
@@ -690,6 +695,28 @@ struct ImportLock {
     _file: std::fs::File,
 }
 
+/// Non-blocking single attempt to acquire the save-directory lock (used by gameplay `Kept`
+/// writes so an in-progress import defers to `RETRY_BACKOFF` without stalling a tick).
+fn try_acquire_import_lock(dir: &Path) -> std::io::Result<ImportLock> {
+    let lock_dir = backups(dir);
+    std::fs::create_dir_all(&lock_dir)?;
+    let path = lock_dir.join(".import.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(ImportLock { _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "another save operation is already in progress",
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Serializes concurrent save imports targeting the same save directory (including across separate
 /// player processes) via an OS-level exclusive advisory lock on a persistent `.import.lock` file
 /// under `backups(dir)`. Never deletes the lock file so two processes can never race on unlink,
@@ -800,6 +827,7 @@ pub fn unlocked(dir: &Path) -> Option<bool> {
 /// writes it, at `now` (seconds since 2000-01-01, the clock's); the old save kept in the
 /// backups. Records stay.
 pub fn unlock_all(dir: &Path, now: u32) -> Result<(), String> {
+    let _import_lock = acquire_import_lock(dir).map_err(|e| e.to_string())?;
     let existing = read_dir(dir);
     judge(&existing).map_err(|why| format!("the save {why}"))?;
     let (mut card, _) = card_of(&existing);

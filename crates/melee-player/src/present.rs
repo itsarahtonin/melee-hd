@@ -815,9 +815,10 @@ pub fn draw_notice(
     painter.paint(gpu, out, view, w, h)
 }
 
-/// Maximum cached `(Texture -> (TextureView, BindGroup))` entries on [`Blit`]: matches
-/// `GpuXfb::SHOWN` (3) so same-resolution renderer swaps do not pin an orphaned XFB texture.
-const BLIT_CACHE_CAP: usize = 3;
+/// Maximum cached `(Texture -> (TextureView, BindGroup))` entries on [`Blit`]: sized to 4 so a
+/// rolling 3-frame consumer window (`AHEAD = 2` + `last_image` + rendering slot) stays 100% cache
+/// hit without pinning orphaned XFB textures across resolution changes.
+const BLIT_CACHE_CAP: usize = 4;
 
 struct BlitCacheEntry {
     texture: wgpu::Texture,
@@ -1505,6 +1506,9 @@ impl Shown {
             }
             return None;
         }
+        // Consume any prior `Timeout` retry deadline as soon as the retry runs so a subsequent
+        // `Occluded` or `Validation` result does not leave an expired deadline spinning redraws.
+        self.surface_retry_at = None;
         if self.reconfigure_needed {
             let size = self.window.inner_size();
             if size.width == 0 || size.height == 0 {
@@ -2613,7 +2617,7 @@ mod tests {
         let target = make_tex(64, 48);
         let target_view = target.create_view(&Default::default());
         let off = melee_gpu::post::Filters::OFF;
-        let frames: Vec<_> = (0..4).map(|_| make_tex(32, 24)).collect();
+        let frames: Vec<_> = (0..5).map(|_| make_tex(32, 24)).collect();
 
         // First draw of frames 0 and 1: 2 misses, 0 hits, each returning a SubmissionIndex.
         assert!(
@@ -2637,28 +2641,28 @@ mod tests {
             let c = blit.bind_cache.lock().unwrap();
             assert_eq!((c.misses, c.hits, c.entries.len()), (2, 2, 2));
         }
-        // Fill past BLIT_CACHE_CAP (3): frames[0] is LRU and gets evicted by frames[3].
-        for f in &frames[2..4] {
+        // Fill past BLIT_CACHE_CAP (4): frames[0] is LRU and gets evicted by frames[4].
+        for f in &frames[2..5] {
             blit.draw_filtered(&gpu, Some(f), &target_view, 64, 48, &off);
         }
         {
             let c = blit.bind_cache.lock().unwrap();
             assert_eq!(c.entries.len(), BLIT_CACHE_CAP);
-            assert_eq!((c.misses, c.hits), (4, 2));
+            assert_eq!((c.misses, c.hits), (5, 2));
         }
         // Drawing frames[1] still hits, while evicted frames[0] misses.
         blit.draw_filtered(&gpu, Some(&frames[1]), &target_view, 64, 48, &off);
         blit.draw_filtered(&gpu, Some(&frames[0]), &target_view, 64, 48, &off);
         {
             let c = blit.bind_cache.lock().unwrap();
-            assert_eq!((c.misses, c.hits, c.entries.len()), (5, 3, BLIT_CACHE_CAP));
+            assert_eq!((c.misses, c.hits, c.entries.len()), (6, 3, BLIT_CACHE_CAP));
         }
         // A resized frame evicts all old-resolution entries immediately.
         let resized = make_tex(64, 48);
         blit.draw_filtered(&gpu, Some(&resized), &target_view, 64, 48, &off);
         {
             let c = blit.bind_cache.lock().unwrap();
-            assert_eq!((c.misses, c.hits, c.entries.len()), (6, 3, 1));
+            assert_eq!((c.misses, c.hits, c.entries.len()), (7, 3, 1));
         }
         // Entering the filtered post path clears `bind_cache` so old XFB textures aren't pinned.
         let filtered = melee_gpu::post::Filters {

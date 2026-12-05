@@ -3418,14 +3418,14 @@ impl App {
             }
         }
         self.hide_cursor = s.hide_cursor;
-        let audio_key = (
-            s.volume,
-            s.music,
-            s.early_sfx,
-            s.audio_device.clone(),
-            s.audio_exclusive,
-        );
-        if self.last_live_audio.as_ref() != Some(&audio_key) {
+        let audio_changed = self.last_live_audio.as_ref().is_none_or(|prev| {
+            prev.0 != s.volume
+                || prev.1 != s.music
+                || prev.2 != s.early_sfx
+                || prev.3 != s.audio_device
+                || prev.4 != s.audio_exclusive
+        });
+        if audio_changed {
             sound::set_output(s.output());
             sound::set_volume(s.volume);
             sound::set_music(s.music);
@@ -3436,7 +3436,13 @@ impl App {
             } else if self.loading.is_some() {
                 self.audio_dirty_during_load = true;
             }
-            self.last_live_audio = Some(audio_key);
+            self.last_live_audio = Some((
+                s.volume,
+                s.music,
+                s.early_sfx,
+                s.audio_device.clone(),
+                s.audio_exclusive,
+            ));
         }
         // Handle live toggling of "Pause game in Settings" while the panel is open.
         if self.panel_open() {

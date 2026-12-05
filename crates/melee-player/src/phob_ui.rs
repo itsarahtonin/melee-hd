@@ -208,6 +208,9 @@ pub struct PhobPanel {
     disk_files: BTreeMap<String, String>,
     /// The processor's revision each port's profile was last absorbed into memory.
     saved: [u64; 4],
+    /// Per-stick `(a_rev, c_rev)` counters last absorbed from each port so two ports sharing one
+    /// profile merge their calibrated sticks independently without overwriting each other.
+    saved_sticks: [(u64, u64); 4],
     /// Profiles with unsaved in-memory calibration edits waiting for retry (keyed by profile name
     /// so switching/disabling a port never drops pending persistence), with next retry deadline.
     pending_saves: BTreeMap<String, std::time::Instant>,
@@ -330,6 +333,7 @@ impl PhobPanel {
             profiles,
             disk_files,
             saved: [0; 4],
+            saved_sticks: [(0, 0); 4],
             pending_saves: BTreeMap::new(),
             save_error: None,
             renaming: None,
@@ -664,9 +668,14 @@ impl PhobPanel {
         self.diag[port].last_capture = None;
         if let Some(a) = adapter {
             a.set_phob(port, self.profile_on(port).cloned());
-            self.saved[port] = a.phob(port, |p| p.revision()).unwrap_or(0);
+            let (rev, sticks) = a
+                .phob(port, |p| (p.revision(), p.stick_revisions()))
+                .unwrap_or((0, (0, 0)));
+            self.saved[port] = rev;
+            self.saved_sticks[port] = sticks;
         } else {
             self.saved[port] = 0;
+            self.saved_sticks[port] = (0, 0);
         }
     }
 
@@ -731,46 +740,64 @@ impl PhobPanel {
 
     /// Harvests completed calibrations across all four adapter ports so finishing calibration on a
     /// non-visible port or tab is never dropped on exit or overwritten by a sibling port update.
+    /// Reads only the integer revision under the adapter lock on the common unchanged path.
     pub(crate) fn take_all_calibrations(&mut self, adapter: Option<&Adapter>) {
-        for port in 0..4 {
-            self.take_calibration(port, adapter);
-        }
-    }
-
-    /// Picks up a calibration the processor finished: updates the in-memory profile and sibling
-    /// ports, queues persistence by profile name, and retries with bounded backoff until written.
-    fn take_calibration(&mut self, port: usize, adapter: Option<&Adapter>) {
-        self.flush_pending_saves();
-        let Some(adapter) = adapter else { return };
-        let Some((rev, profile)) = adapter.phob(port, |p| (p.revision(), p.profile().clone()))
-        else {
-            return;
-        };
-        if rev == self.saved[port] {
-            return;
-        }
-        self.saved[port] = rev;
-        let name = self.ports[port].profile.clone();
-        if let Some(stored) = self.profiles.get_mut(&name) {
-            stored.a = profile.a;
-            stored.c = profile.c;
-            let stored = stored.clone();
-            for (i, p) in self.ports.iter().enumerate() {
-                if i != port && p.on && p.profile == name {
-                    // Don't overwrite a sibling port that also has an unharvested calibration; it
-                    // will be harvested next in `take_all_calibrations`.
-                    let sibling_dirty = adapter
-                        .phob(i, |proc| proc.revision() != self.saved[i])
-                        .unwrap_or(false);
-                    if !sibling_dirty {
-                        adapter.set_phob(i, Some(stored.clone()));
-                        self.saved[i] = adapter.phob(i, |proc| proc.revision()).unwrap_or(0);
-                    }
+        if let Some(adapter) = adapter {
+            let mut changed_profiles = std::collections::BTreeSet::new();
+            for port in 0..4 {
+                if let Some(name) = self.take_calibration(port, adapter) {
+                    changed_profiles.insert(name);
                 }
             }
-            self.pending_saves.insert(name, std::time::Instant::now());
-            self.flush_pending_saves();
+            for name in changed_profiles {
+                if let Some(stored) = self.profiles.get(&name).cloned() {
+                    for (i, p) in self.ports.iter().enumerate() {
+                        if p.on && p.profile == name {
+                            let expected_rev = self.saved[i];
+                            adapter.phob(i, |proc| {
+                                if proc.revision() == expected_rev {
+                                    proc.sync_sibling_calibrations(stored.a, stored.c);
+                                }
+                            });
+                        }
+                    }
+                    self.pending_saves.insert(name, std::time::Instant::now());
+                }
+            }
         }
+        self.flush_pending_saves();
+    }
+
+    /// Picks up a calibration `port`'s processor finished, merging only the newly calibrated
+    /// stick(s) into the in-memory profile. Returns the updated profile name if anything changed.
+    fn take_calibration(&mut self, port: usize, adapter: &Adapter) -> Option<String> {
+        let prev_rev = self.saved[port];
+        let (prev_a, prev_c) = self.saved_sticks[port];
+        // Fast path: check revision under lock without cloning the 650-byte Profile.
+        let update = adapter.phob(port, |p| {
+            let rev = p.revision();
+            if rev == prev_rev {
+                return None;
+            }
+            let (a_rev, c_rev) = p.stick_revisions();
+            let new_a = (a_rev != prev_a).then_some(p.profile().a);
+            let new_c = (c_rev != prev_c).then_some(p.profile().c);
+            Some((rev, (a_rev, c_rev), new_a, new_c))
+        })??;
+        let (rev, sticks, new_a, new_c) = update;
+        self.saved[port] = rev;
+        self.saved_sticks[port] = sticks;
+        let name = self.ports[port].profile.clone();
+        if let Some(stored) = self.profiles.get_mut(&name) {
+            if let Some(a) = new_a {
+                stored.a = a;
+            }
+            if let Some(c) = new_c {
+                stored.c = c;
+            }
+            return Some(name);
+        }
+        None
     }
 
     /// Ensures `port` has a valid assigned profile when turning Software PhobGCC on. Returns

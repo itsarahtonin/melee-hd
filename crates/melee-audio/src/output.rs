@@ -47,7 +47,7 @@
 //! Letting the output go doesn't wait for a thread still in the backend either
 //! ([`CLOSE_WAIT`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -183,6 +183,9 @@ struct Ring {
     /// Producer-head cutoff for timeline switches (replay handoff / seek): the consumer discards
     /// only samples older than `cutoff` without dropping newly pushed samples after it.
     cutoff: AtomicUsize,
+    /// Monotonic generation bumped on every [`Ring::discard_queued`] so the consumer resets its
+    /// resampler/low-pass state and ramps even when `tail == cutoff` (exact drain boundary).
+    cutoff_gen: AtomicU64,
     /// What each sample is multiplied by as it's played (the volume), as `f32` bits: 1 plays
     /// the mix as it is.
     gain: AtomicU32,
@@ -200,6 +203,7 @@ impl Ring {
             tail: AtomicUsize::new(0),
             keep: AtomicUsize::new(0),
             cutoff: AtomicUsize::new(0),
+            cutoff_gen: AtomicU64::new(0),
             gain: AtomicU32::new(1.0f32.to_bits()),
             restart_asked: AtomicBool::new(false),
             meters: Meters::default(),
@@ -240,6 +244,7 @@ impl Ring {
     fn discard_queued(&self) {
         let w = self.head.load(Ordering::Relaxed);
         self.cutoff.fetch_max(w, Ordering::Release);
+        self.cutoff_gen.fetch_add(1, Ordering::Release);
         let _ = self
             .keep
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |k| {
@@ -444,6 +449,8 @@ struct Resampler {
     /// Smoothed playback gain and its per-frame linear ramp step (~10 ms full-scale).
     gain: f32,
     gain_step: f32,
+    /// Last observed [`Ring::cutoff_gen`] so exact-boundary timeline switches still reset state.
+    cutoff_gen: u64,
 }
 
 impl Resampler {
@@ -455,6 +462,7 @@ impl Resampler {
         let fade_len = (device_rate as usize / 1000).max(1);
         let gain_step = 1.0 / (device_rate as f32 * 0.010).max(1.0);
         let gain = ring.gain();
+        let cutoff_gen = ring.cutoff_gen.load(Ordering::Acquire);
         Ok(Resampler {
             ring,
             step: f64::from(RATE) / f64::from(device_rate),
@@ -479,6 +487,7 @@ impl Resampler {
             need_fade_in: false,
             gain,
             gain_step,
+            cutoff_gen,
         })
     }
 
@@ -542,12 +551,14 @@ impl Resampler {
         let w = ring.head.load(Ordering::Acquire);
         let keep = ring.keep.load(Ordering::Acquire);
         let mut r = ring.tail.load(Ordering::Relaxed);
+        let cutoff_gen = ring.cutoff_gen.load(Ordering::Acquire);
         let cutoff = ring.cutoff.load(Ordering::Acquire).min(w);
-        if r < cutoff {
+        if r < cutoff || cutoff_gen != self.cutoff_gen {
+            self.cutoff_gen = cutoff_gen;
             if self.primed && self.last_out != [0.0; 2] {
                 self.fade_out_rem = self.fade_len;
             }
-            r = cutoff;
+            r = r.max(cutoff);
             self.frac = 0.0;
             self.reset_filter();
             self.primed = false;
@@ -2180,6 +2191,64 @@ mod tests {
         assert!(
             (post.last().unwrap()[0] - (-0.5)).abs() < 1e-3,
             "expected settled -0.5 after ramp, got {:?}",
+            post.last()
+        );
+    }
+
+    /// Even when `tail == head` at the moment `discard_queued` runs, advancing `cutoff_gen` forces
+    /// the resampler to reset its filter/interpolation history and ramp smoothly into the new
+    /// timeline instead of leaking pre-cutoff state across the boundary.
+    #[test]
+    fn discard_queued_at_exact_drain_boundary_still_resets_resampler_and_ramps() {
+        let ring = Arc::new(Ring::new());
+        let mut r = Resampler::new(ring.clone(), 16_000);
+        // Push 1600 source samples (+0.5) and drain five 160-frame (10 ms) callbacks at 16 kHz
+        // (step = 2.0, 320 source samples per callback) so `tail` lands right on `head` while
+        // `r.primed` stays true with warm downsampling filter state.
+        ring.push(&vec![[16_384i16, 16_384i16]; 1600], false);
+        let mut pre = Vec::new();
+        for _ in 0..5 {
+            r.fill(160, |s| pre.push(s));
+        }
+        assert!(r.primed);
+        let drained = ring.head.load(Ordering::Relaxed);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), drained);
+        assert!(
+            (pre.last().unwrap()[0] - 0.5).abs() < 0.05,
+            "expected +0.5 before cutoff, got {:?}",
+            pre.last()
+        );
+
+        // Call `discard_queued` with `tail == head`, then immediately push the new timeline (-0.5).
+        ring.discard_queued();
+        ring.push(&vec![[-16_384i16, -16_384i16]; 2000], false);
+
+        let mut post = Vec::new();
+        r.fill(160, |s| post.push(s));
+        let fade_len = r.fade_len;
+        // Must fade out from +0.5 to 0 over `fade_len` and then ramp smoothly into -0.5 without
+        // emitting a hard ~1.0 discontinuity or leaking old +0.5 low-pass state past fade_len.
+        assert!(
+            post[fade_len - 1][0].abs() < 1e-4,
+            "expected fade-out to silence at exact drain cutoff, got {:?}",
+            post[fade_len - 1]
+        );
+        assert!(
+            post[fade_len..].iter().all(|s| s[0] <= 1e-4),
+            "pre-cutoff downsampler state leaked past exact-drain discard_queued: {:?}",
+            &post[fade_len..fade_len + 8]
+        );
+        let mut max_step = (post[0][0] - pre.last().unwrap()[0]).abs();
+        for w in post.windows(2) {
+            max_step = max_step.max((w[1][0] - w[0][0]).abs());
+        }
+        assert!(
+            max_step < 0.08,
+            "exact-drain discard_queued caused hard click step {max_step}"
+        );
+        assert!(
+            (post.last().unwrap()[0] - (-0.5)).abs() < 0.05,
+            "expected settled -0.5 after cutoff, got {:?}",
             post.last()
         );
     }

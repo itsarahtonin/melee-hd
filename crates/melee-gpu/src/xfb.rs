@@ -634,26 +634,13 @@ impl GpuXfb {
             let v = t.create_view(&Default::default());
             (t, v, std::sync::Arc::new(()))
         };
-        let slot = if self.shown.len() < SHOWN {
+        let mut slot = if self.shown.len() < SHOWN {
             self.shown.push(make_shown());
             self.shown.len() - 1
         } else {
-            // Reclaim excess slots beyond `SHOWN` once consumers drop burst-retained frames,
-            // keeping steady-state VRAM bounded to `SHOWN` slots.
-            while self.shown.len() > SHOWN {
-                if let Some(pos) = self
-                    .shown
-                    .iter()
-                    .rposition(|(_, _, lease)| std::sync::Arc::strong_count(lease) == 1)
-                {
-                    self.shown.remove(pos);
-                    if self.next_shown > pos {
-                        self.next_shown -= 1;
-                    }
-                } else {
-                    break;
-                }
-            }
+            // Probe for an unleased slot FIRST before shrinking excess slots, so a steady rolling
+            // window of 3 live frames (e.g. `AHEAD = 2` + `last_image`) reuses the 4th slot
+            // instead of freeing and reallocating a full-size XFB texture on every frame.
             let len = self.shown.len();
             let start = self.next_shown % len;
             if let Some(found) = (0..len)
@@ -668,6 +655,25 @@ impl GpuXfb {
                 self.shown.len() - 1
             }
         };
+        // Reclaim OTHER unleased excess slots beyond `SHOWN` once consumers drop burst-retained
+        // frames, keeping steady-state VRAM bounded without disturbing the slot we just selected.
+        while self.shown.len() > SHOWN {
+            if let Some(pos) = self
+                .shown
+                .iter()
+                .enumerate()
+                .rposition(|(idx, (_, _, lease))| {
+                    idx != slot && std::sync::Arc::strong_count(lease) == 1
+                })
+            {
+                self.shown.remove(pos);
+                if pos < slot {
+                    slot -= 1;
+                }
+            } else {
+                break;
+            }
+        }
         self.next_shown = (slot + 1) % self.shown.len();
         let (shown, shown_view, lease) = &self.shown[slot];
         let shown = shown.clone();
@@ -1029,5 +1035,51 @@ mod tests {
             SHOWN,
             "excess XFB slots should shrink back to SHOWN once leases drop"
         );
+
+        // A rolling window of 3 live frames (e.g. AHEAD=2 + last_image) must settle at 4 slots
+        // and reuse those exact 4 textures across subsequent copies without reallocating.
+        let mut rolling = std::collections::VecDeque::new();
+        for _ in 0..4 {
+            let (tex, lease, _, _) = r.gpu_xfb.as_mut().unwrap().copy(
+                &r.device,
+                &r.queue,
+                &s,
+                v,
+                rect,
+                (1, ew),
+                [None, None],
+            );
+            rolling.push_back((tex, lease));
+            if rolling.len() > 3 {
+                rolling.pop_front();
+            }
+        }
+        assert_eq!(r.gpu_xfb.as_ref().unwrap().shown.len(), 4);
+        let initial_textures: Vec<_> = r
+            .gpu_xfb
+            .as_ref()
+            .unwrap()
+            .shown
+            .iter()
+            .map(|(t, _, _)| t.clone())
+            .collect();
+        for _ in 0..10 {
+            let (tex, lease, _, _) = r.gpu_xfb.as_mut().unwrap().copy(
+                &r.device,
+                &r.queue,
+                &s,
+                v,
+                rect,
+                (1, ew),
+                [None, None],
+            );
+            assert!(
+                initial_textures.contains(&tex),
+                "rolling 3-frame hold reallocated an XFB texture instead of reusing the 4th slot"
+            );
+            rolling.push_back((tex, lease));
+            rolling.pop_front();
+        }
+        assert_eq!(r.gpu_xfb.as_ref().unwrap().shown.len(), 4);
     }
 }

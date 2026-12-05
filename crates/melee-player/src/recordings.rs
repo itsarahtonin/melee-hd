@@ -897,9 +897,13 @@ impl Lister {
                         self.0.store(false, std::sync::atomic::Ordering::Release);
                     }
                 }
-                let _guard = ClearOnDrop(busy);
+                let guard = ClearOnDrop(busy);
                 let loaded_index = index_file.as_deref().map(Index::load);
-                let _ = tx.send((list(&target), loaded_index));
+                let res = (list(&target), loaded_index);
+                // Clear `busy` before sending so a receiver that immediately kicks off a follow-up
+                // listing never races against thread unwind and sees a stale busy flag.
+                drop(guard);
+                let _ = tx.send(res);
             })
             .is_err()
         {
@@ -1235,7 +1239,8 @@ impl Recordings {
             )
             .is_err()
         {
-            if self.listed.as_deref() != Some(folder) {
+            let walking_same = self.lister.as_ref().is_some_and(|l| l.folder == folder);
+            if self.listed.as_deref() != Some(folder) && !walking_same {
                 self.list_seq = self.list_seq.wrapping_add(1);
                 self.listed = None;
                 self.chosen = None;

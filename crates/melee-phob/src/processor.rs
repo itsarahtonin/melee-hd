@@ -72,6 +72,8 @@ pub struct Processor {
     /// Bumped when the processor changes the profile itself (a calibration finished), so the
     /// one keeping it knows to save it.
     revision: u64,
+    a_rev: u64,
+    c_rev: u64,
     a: StickParams,
     c: StickParams,
     gains: FilterGains,
@@ -94,6 +96,8 @@ impl Processor {
             c: params(&profile.c),
             profile,
             revision: 0,
+            a_rev: 0,
+            c_rev: 0,
             gains: GAINS,
             gains_for: None,
             sticks: Sticks::default(),
@@ -112,12 +116,35 @@ impl Processor {
         self.revision
     }
 
+    /// Per-stick calibration revision counters `(a_rev, c_rev)` so callers sharing a profile
+    /// across ports merge only sticks newly calibrated on this port.
+    pub fn stick_revisions(&self) -> (u64, u64) {
+        (self.a_rev, self.c_rev)
+    }
+
+    /// Updates saved stick calibrations from a sibling port sharing the same profile without
+    /// cancelling an active calibration on this port (and skipping whichever stick is currently
+    /// being calibrated here).
+    pub fn sync_sibling_calibrations(&mut self, a: Option<StickCal>, c: Option<StickCal>) {
+        let active = self.cal.as_ref().map(|cal| cal.stick);
+        if active != Some(WhichStick::A) && self.profile.a != a {
+            self.profile.a = a;
+            self.a = params(&self.profile.a);
+        }
+        if active != Some(WhichStick::C) && self.profile.c != c {
+            self.profile.c = c;
+            self.c = params(&self.profile.c);
+        }
+    }
+
     /// Takes another profile (or the same one changed): the filters keep their history; a
     /// calibration in progress is cancelled (restoring saved stick parameters before comparing)
     /// and the calibration revision resets to 0.
     pub fn set_profile(&mut self, profile: Profile) {
         self.cancel_calibration();
         self.revision = 0;
+        self.a_rev = 0;
+        self.c_rev = 0;
         if profile.a != self.profile.a {
             self.a = params(&profile.a);
         }
@@ -223,8 +250,14 @@ impl Processor {
             self.cal = None;
             if fit_ok {
                 match stick {
-                    WhichStick::A => self.profile.a = Some(done),
-                    WhichStick::C => self.profile.c = Some(done),
+                    WhichStick::A => {
+                        self.profile.a = Some(done);
+                        self.a_rev += 1;
+                    }
+                    WhichStick::C => {
+                        self.profile.c = Some(done);
+                        self.c_rev += 1;
+                    }
                 }
                 self.revision += 1;
             } else {
@@ -692,6 +725,39 @@ mod tests {
             (out.sticks[0], out.sticks[1]),
             (127, 127),
             "degenerate all-zero calibration must pass through centered origin instead of +50/+50"
+        );
+    }
+
+    #[test]
+    fn sync_sibling_calibrations_preserves_active_calibration() {
+        let mut p = Processor::new(Profile::default());
+        let mut cal_a = StickCal::default();
+        cal_a.points_x[0] = 0.25;
+        let mut cal_c_local = StickCal::default();
+        cal_c_local.points_y[0] = 0.75;
+        let mut cal_c_sibling = StickCal::default();
+        cal_c_sibling.points_y[0] = 0.5;
+
+        // Active C calibration on this port: syncing sibling A + C must update A without
+        // cancelling C's calibration or overwriting C's stored calibration.
+        p.profile.c = Some(cal_c_local);
+        p.calibrate(WhichStick::C);
+        assert!(p.calibration().is_some());
+
+        p.sync_sibling_calibrations(Some(cal_a), Some(cal_c_sibling));
+        assert_eq!(
+            p.profile().a,
+            Some(cal_a),
+            "sibling A update must apply when A is not actively calibrating"
+        );
+        assert!(
+            p.calibration().is_some(),
+            "syncing sibling calibrations must not cancel an active C calibration"
+        );
+        assert_eq!(
+            p.profile().c,
+            Some(cal_c_local),
+            "sibling C update must be skipped while C is actively calibrating"
         );
     }
 }

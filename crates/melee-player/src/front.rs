@@ -1504,18 +1504,17 @@ impl Panel {
         if std::thread::Builder::new()
             .name("save-status".into())
             .spawn(move || {
-                struct ClearOnDrop(
-                    std::sync::Arc<std::sync::atomic::AtomicBool>,
-                    std::sync::Arc<std::sync::atomic::AtomicBool>,
-                );
+                struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
                 impl Drop for ClearOnDrop {
                     fn drop(&mut self) {
                         self.0.store(false, std::sync::atomic::Ordering::Release);
-                        self.1.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
-                let _guard = ClearOnDrop(busy, done);
-                let _ = tx.send(Self::read_save_status());
+                let guard = ClearOnDrop(busy);
+                let status = Self::read_save_status();
+                drop(guard);
+                let _ = tx.send(status);
+                done.store(true, std::sync::atomic::Ordering::Release);
             })
             .is_ok()
         {
@@ -1567,18 +1566,17 @@ impl Panel {
         if std::thread::Builder::new()
             .name("audio-devices".into())
             .spawn(move || {
-                struct ClearOnDrop(
-                    std::sync::Arc<std::sync::atomic::AtomicBool>,
-                    std::sync::Arc<std::sync::atomic::AtomicBool>,
-                );
+                struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
                 impl Drop for ClearOnDrop {
                     fn drop(&mut self) {
                         self.0.store(false, std::sync::atomic::Ordering::Release);
-                        self.1.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
-                let _guard = ClearOnDrop(busy, done);
-                let _ = tx.send(melee_audio::output::devices());
+                let guard = ClearOnDrop(busy);
+                let list = melee_audio::output::devices();
+                drop(guard);
+                let _ = tx.send(list);
+                done.store(true, std::sync::atomic::Ordering::Release);
             })
             .is_ok()
         {
@@ -2124,7 +2122,6 @@ impl Panel {
                                     .spawn(move || {
                                         struct ClearOnDrop(
                                             std::sync::Arc<std::sync::atomic::AtomicBool>,
-                                            std::sync::Arc<std::sync::atomic::AtomicBool>,
                                         );
                                         impl Drop for ClearOnDrop {
                                             fn drop(&mut self) {
@@ -2132,14 +2129,13 @@ impl Panel {
                                                     false,
                                                     std::sync::atomic::Ordering::Release,
                                                 );
-                                                self.1.store(
-                                                    true,
-                                                    std::sync::atomic::Ordering::Release,
-                                                );
                                             }
                                         }
-                                        let _guard = ClearOnDrop(busy, done);
-                                        let _ = tx.send(presets_in(&scan_dir));
+                                        let guard = ClearOnDrop(busy);
+                                        let list = presets_in(&scan_dir);
+                                        drop(guard);
+                                        let _ = tx.send(list);
+                                        done.store(true, std::sync::atomic::Ordering::Release);
                                     })
                                     .is_ok()
                                 {

@@ -492,6 +492,21 @@ fn rename_cache_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Exclusive advisory lock over the pipeline-list directory so concurrent player processes
+/// serialize read-merge-write updates to `pipelines.bin` and `specialized-pipelines.bin`.
+fn lock_list_dir(dir: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(dir).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".pipelines.lock"))
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 /// Keeps the tiny pipeline key lists (`pipelines.bin`, `specialized-pipelines.bin`) without
 /// synchronously serializing the 20–100 MB driver cache (`driver-pipelines.bin`), marking the
 /// driver cache dirty whenever new pipelines were compiled so [`save_driver_cache`] writes it
@@ -505,9 +520,10 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
     if let Some(s) = &summary {
         eprintln!("specialized shaders: {s}");
     }
-    let Some(_) = lists_dir() else {
+    let Some(dir) = lists_dir() else {
         return summary;
     };
+    let _lock = lock_list_dir(&dir);
     let on_disk = keys_path()
         .and_then(|p| std::fs::read(p).ok())
         .map_or_else(Vec::new, |b| pipeline_list(&b));

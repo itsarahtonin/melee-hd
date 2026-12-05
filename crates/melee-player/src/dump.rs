@@ -732,8 +732,8 @@ impl Video {
                     match p.close_and_wait(*pipe_timeout, Some(out_path.as_path())) {
                         Ok(err) => err,
                         Err(()) => {
-                            if let Some(mut c) = child.take() {
-                                kill_and_reap_bounded(&mut c, Duration::from_millis(500));
+                            if let Some(c) = child.take() {
+                                kill_and_reap_bounded(c, Duration::from_millis(500));
                             }
                             p.abort();
                             p.join_bounded(Duration::from_millis(500));
@@ -747,7 +747,7 @@ impl Video {
                     None
                 };
                 let status = match child.take() {
-                    Some(mut c) => wait_or_kill(&mut c, *pipe_timeout, Some(out_path.as_path()))?,
+                    Some(c) => wait_or_kill(c, *pipe_timeout, Some(out_path.as_path()))?,
                     None => return Ok(()),
                 };
                 if !status.success() {
@@ -763,7 +763,7 @@ impl Video {
     }
 }
 
-fn kill_and_reap_bounded(child: &mut Child, timeout: Duration) {
+fn kill_and_reap_bounded(mut child: Child, timeout: Duration) {
     let _ = child.kill();
     let deadline = Instant::now() + timeout;
     loop {
@@ -771,6 +771,13 @@ fn kill_and_reap_bounded(child: &mut Child, timeout: Duration) {
             Ok(Some(_)) | Err(_) => return,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    // On Unix, hand an unreaped child (e.g. stuck in uninterruptible I/O) to a
+                    // detached reaper thread so it cannot remain a zombie until process exit.
+                    let _ = std::thread::Builder::new()
+                        .name("ffmpeg-reap".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -780,8 +787,8 @@ fn kill_and_reap_bounded(child: &mut Child, timeout: Duration) {
 }
 
 fn kill_and_join_ffmpeg(child: &mut Option<Child>, pipe: &mut Option<FfmpegPipe>) {
-    if let Some(mut c) = child.take() {
-        kill_and_reap_bounded(&mut c, Duration::from_millis(500));
+    if let Some(c) = child.take() {
+        kill_and_reap_bounded(c, Duration::from_millis(500));
     }
     if let Some(mut p) = pipe.take() {
         p.abort();
@@ -790,7 +797,7 @@ fn kill_and_join_ffmpeg(child: &mut Option<Child>, pipe: &mut Option<FfmpegPipe>
 }
 
 fn wait_or_kill(
-    child: &mut Child,
+    mut child: Child,
     idle_timeout: std::time::Duration,
     progress_path: Option<&Path>,
 ) -> Result<std::process::ExitStatus, String> {
@@ -835,14 +842,14 @@ impl Drop for Video {
             if let Some(mut p) = pipe.take() {
                 p.abort();
                 if p.close_and_wait(Duration::from_millis(500), None).is_err() {
-                    if let Some(mut c) = child.take() {
-                        kill_and_reap_bounded(&mut c, Duration::from_millis(500));
+                    if let Some(c) = child.take() {
+                        kill_and_reap_bounded(c, Duration::from_millis(500));
                     }
                     p.join_bounded(Duration::from_millis(500));
                 }
             }
-            if let Some(mut c) = child.take() {
-                let _ = wait_or_kill(&mut c, Duration::from_secs(3), None);
+            if let Some(c) = child.take() {
+                let _ = wait_or_kill(c, Duration::from_secs(3), None);
             }
         }
     }
