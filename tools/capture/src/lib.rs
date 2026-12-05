@@ -94,11 +94,51 @@ pub struct Loaded {
     pub publics: Vec<(String, u32)>,
 }
 
+/// A shared slice into a disc archive file's backing buffer, avoiding duplicating sub-archives
+/// across `DiscIndex::by_header` and `DiscIndex::anim_bytes`.
+#[derive(Clone)]
+struct FileSlice {
+    bytes: std::sync::Arc<[u8]>,
+    start: usize,
+    end: usize,
+}
+
+impl FileSlice {
+    fn whole(bytes: std::sync::Arc<[u8]>) -> Self {
+        let end = bytes.len();
+        Self {
+            bytes,
+            start: 0,
+            end,
+        }
+    }
+
+    fn sub(bytes: &std::sync::Arc<[u8]>, start: usize, end: usize) -> Self {
+        Self {
+            bytes: std::sync::Arc::clone(bytes),
+            start,
+            end,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[self.start..self.end]
+    }
+}
+
+impl std::ops::Deref for FileSlice {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// The disc's archives by their headers' first three words, for [`find_archives_in`], and
 /// the fighters' animation files (`*AJ.dat`, one archive per animation, each loaded on its
 /// own).
 pub struct DiscIndex {
-    by_header: HashMap<[u32; 3], Vec<(String, Vec<u8>)>>,
+    by_header: HashMap<[u32; 3], Vec<(String, FileSlice)>>,
     /// A bit for each of `by_header`'s headers by [`header_bit`], to pass over the places in
     /// memory no file starts at without a lookup.
     header_bits: Box<[u64]>,
@@ -106,7 +146,7 @@ pub struct DiscIndex {
     /// file.
     anim_files: HashMap<String, Vec<(u32, u32)>>,
     /// The animation files whole, by name.
-    anim_bytes: HashMap<String, Vec<u8>>,
+    anim_bytes: HashMap<String, std::sync::Arc<[u8]>>,
 }
 
 /// The bits of [`DiscIndex::header_bits`].
@@ -127,7 +167,7 @@ impl DiscIndex {
 
     /// The animation file named `name` (`PlFxAJ.dat`), whole.
     pub fn anim_file(&self, name: &str) -> Option<&[u8]> {
-        self.anim_bytes.get(name).map(Vec::as_slice)
+        self.anim_bytes.get(name).map(|b| &**b)
     }
 }
 
@@ -171,14 +211,15 @@ pub fn disc_index(disc: &Disc) -> DiscIndex {
 
 /// Indexes archive files by name.
 fn index_files(files: impl Iterator<Item = (String, Vec<u8>)>) -> DiscIndex {
-    let mut by_header: HashMap<[u32; 3], Vec<(String, Vec<u8>)>> = HashMap::new();
+    let mut by_header: HashMap<[u32; 3], Vec<(String, FileSlice)>> = HashMap::new();
     let mut anim_files: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
-    let mut anim_bytes = HashMap::new();
-    for (name, bytes) in files {
+    let mut anim_bytes: HashMap<String, std::sync::Arc<[u8]>> = HashMap::new();
+    for (name, raw_bytes) in files {
         let name = &name;
-        if bytes.len() < 0x20 {
+        if raw_bytes.len() < 0x20 {
             continue;
         }
+        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(raw_bytes);
         let w = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
         if name.ends_with("AJ.dat") {
             // A fighter's animations: one archive per animation, each loaded on its own.
@@ -189,11 +230,13 @@ fn index_files(files: impl Iterator<Item = (String, Vec<u8>)>) -> DiscIndex {
                 if size < 0x20 || off + size > bytes.len() {
                     break;
                 }
-                let sub = bytes[off..off + size].to_vec();
                 by_header
                     .entry([w(off), w(off + 4), w(off + 8)])
                     .or_default()
-                    .push((format!("{name}@{off:#x}"), sub));
+                    .push((
+                        format!("{name}@{off:#x}"),
+                        FileSlice::sub(&bytes, off, off + size),
+                    ));
                 subs.push((off as u32, size as u32));
                 off = (off + size).next_multiple_of(32);
             }
@@ -214,7 +257,10 @@ fn index_files(files: impl Iterator<Item = (String, Vec<u8>)>) -> DiscIndex {
                 by_header
                     .entry([w(off), w(off + 4), w(off + 8)])
                     .or_default()
-                    .push((format!("{name}@{off:#x}"), bytes[off..off + size].to_vec()));
+                    .push((
+                        format!("{name}@{off:#x}"),
+                        FileSlice::sub(&bytes, off, off + size),
+                    ));
                 off = (off + size).next_multiple_of(32);
             }
         }
@@ -248,7 +294,10 @@ fn index_files(files: impl Iterator<Item = (String, Vec<u8>)>) -> DiscIndex {
                         by_header
                             .entry([w(off), w(off + 4), w(off + 8)])
                             .or_default()
-                            .push((format!("{name}@{off:#x}"), bytes[off..off + size].to_vec()));
+                            .push((
+                                format!("{name}@{off:#x}"),
+                                FileSlice::sub(&bytes, off, off + size),
+                            ));
                         off = (off + size).next_multiple_of(32);
                     }
                 }
@@ -257,7 +306,7 @@ fn index_files(files: impl Iterator<Item = (String, Vec<u8>)>) -> DiscIndex {
         by_header
             .entry([w(0), w(4), w(8)])
             .or_default()
-            .push((name.clone(), bytes));
+            .push((name.clone(), FileSlice::whole(bytes)));
     }
     let mut header_bits = vec![0u64; (1 << HEADER_BITS) / 64].into_boxed_slice();
     for &h in by_header.keys() {
@@ -555,7 +604,7 @@ impl Freed {
 }
 
 /// A disc file the scan placed in memory: where it starts, and the index's entry.
-type Placed<'i> = (usize, &'i (String, Vec<u8>));
+type Placed<'i> = (usize, &'i (String, FileSlice));
 
 /// The archives in main memory; `known` gives the id of one already added, by name and
 /// address. With `rescan`, only the pages it's told changed are gone over again.
@@ -864,12 +913,12 @@ impl Rescan {
 /// copy is the one the game loaded.
 fn best_match<'c>(
     index: &DiscIndex,
-    candidates: &'c [(String, Vec<u8>)],
+    candidates: &'c [(String, FileSlice)],
     mem1: &[u8],
     at: usize,
     prefer: &dyn Fn(&str) -> bool,
     live: &dyn Fn(usize) -> bool,
-) -> Option<&'c (String, Vec<u8>)> {
+) -> Option<&'c (String, FileSlice)> {
     let agreements: Vec<Option<Agreement>> = candidates
         .iter()
         .map(|(_, file)| {
@@ -884,13 +933,13 @@ fn best_match<'c>(
 #[allow(clippy::too_many_arguments)]
 fn choose<'c>(
     index: &DiscIndex,
-    candidates: &'c [(String, Vec<u8>)],
+    candidates: &'c [(String, FileSlice)],
     agreements: &[Option<Agreement>],
     mem1: &[u8],
     at: usize,
     prefer: &dyn Fn(&str) -> bool,
     live: &dyn Fn(usize) -> bool,
-) -> Option<&'c (String, Vec<u8>)> {
+) -> Option<&'c (String, FileSlice)> {
     candidates
         .iter()
         .zip(agreements)

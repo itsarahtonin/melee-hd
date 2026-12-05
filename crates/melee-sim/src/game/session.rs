@@ -299,6 +299,10 @@ pub struct Session {
     /// by [`Session::ensure_image_preload_reads`]: not state, lets steady-state ticks skip
     /// scanning the 80-entry preload table and archive list.
     preload_image_digest: Option<u64>,
+    /// Memo of `(TyDataf.dat serial, files.archives digest)` when all trophy model archives are
+    /// known present: not state, lets steady-state Trophy Lottery/Gallery ticks skip ~43k linear
+    /// archive name scans per tick.
+    trophy_models_all_present: Option<(u64, u64)>,
 }
 
 /// The menus' session set aside across a live match's scene ([`Session::aside`]): its game
@@ -555,6 +559,7 @@ impl Session {
             follow_playback_camera: false,
             song_read: None,
             preload_image_digest: None,
+            trophy_models_all_present: None,
         }
     }
 
@@ -583,6 +588,7 @@ impl Session {
             follow_playback_camera: false,
             song_read: None,
             preload_image_digest: None,
+            trophy_models_all_present: None,
         }
     }
 
@@ -854,6 +860,7 @@ impl Session {
     /// then the pad alarm's reads meanwhile and the scene loop's start.
     fn enter_next_scene(&mut self, console: &mut dyn Console) {
         self.preload_image_digest = None;
+        self.trophy_models_all_present = None;
         // 1. End the current scene in three steps: run the scene's `on_exit` first (e.g.
         //    `charsel_on_exit`, which queues background character `.ssm` banks), load wanted banks
         //    before the mode state's `on_exit` runs (1P CSS exits call `load_announcer_bank` ->
@@ -2028,7 +2035,7 @@ impl Session {
                 }
             }
             Some(GameScene::TrophyLottery) => {
-                if !any_trophy_model_missing(&self.game, &self.data) {
+                if !self.any_trophy_model_missing_cached() {
                     return;
                 }
                 let l = &self.game.toys.lottery;
@@ -2037,7 +2044,7 @@ impl Session {
                 self.pace_trophy_models(&models, 8, barrier, console);
             }
             Some(GameScene::TrophyGallery) => {
-                if !any_trophy_model_missing(&self.game, &self.data) {
+                if !self.any_trophy_model_missing_cached() {
                     return;
                 }
                 let g = &self.game.toys.gallery;
@@ -2760,7 +2767,26 @@ impl Session {
             }
         }
         self.preload_image_digest = None;
+        self.trophy_models_all_present = None;
         self.game.go_on_from(at, &theirs, &mut self.data);
+    }
+
+    /// Memoized [`any_trophy_model_missing`] keyed by `(TyDataf.dat serial, loaded archive digest)`.
+    fn any_trophy_model_missing_cached(&mut self) -> bool {
+        let Some(dataf) = self.game.ft.data.files.archive_id("TyDataf.dat") else {
+            self.trophy_models_all_present = None;
+            return false;
+        };
+        let key = (
+            self.data.get(dataf).serial(),
+            trophy_archives_digest(&self.game.ft.data.files.archives),
+        );
+        if self.trophy_models_all_present == Some(key) {
+            return false;
+        }
+        let missing = any_trophy_model_missing(&self.game, &self.data);
+        self.trophy_models_all_present = (!missing).then_some(key);
+        missing
     }
 
     /// Whether a memory card was inserted in either slot at power-on.
@@ -2911,6 +2937,17 @@ pub(crate) fn trophy_model_name(game: &Game, data: &Archives, trophy: i32) -> Op
         return Some(name);
     }
     find_in("tyModelFileTbl", super::ty::TROPHY_COUNT)
+}
+
+/// Fast digest of `files.archives` (length + archive IDs) used to validate the non-state
+/// `trophy_models_all_present` memo across archive loads or snapshot restores.
+fn trophy_archives_digest(archives: &[(String, melee_data::archive::ArchiveId)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (archives.len() as u64);
+    for &(_, id) in archives {
+        h ^= u64::from(id.0);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// Returns `true` if any trophy model archive listed in `TyDataf.dat` is not yet parsed into
