@@ -524,9 +524,10 @@ pub(crate) fn build_runs(
     let (outs, screens, clips) = (&s.outs, &s.screens, &s.clips);
     let mut note: Option<(&'static str, u64)> = None;
     let r0 = built.run_ends.len();
-    let emit_runs = per_primitive && !mesh.prim_runs.is_empty();
+    let runs = mesh.runs_for(per_primitive);
+    let emit_runs = per_primitive && runs.len() > 1;
     s.runs.clear();
-    for (kind, run) in mesh.runs_for(per_primitive) {
+    for (kind, run) in runs {
         let els = &mesh.elements[run.start as usize..run.end as usize];
         match kind {
             Kind::Triangles => {

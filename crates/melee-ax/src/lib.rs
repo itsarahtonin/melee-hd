@@ -148,6 +148,10 @@ impl Ax {
     /// Runs the command list of `size` words at `addr`.
     pub fn run(&mut self, bus: &mut dyn Bus, addr: u32, size: u16) {
         const MAX_LIST_LINKS: usize = 64;
+        const MAX_PBS: usize = 4096;
+        // Upper bound on accelerator sample reads across an entire 5 ms audio frame (~50x retail
+        // 64-voice max), shared across all `0x03` commands and `0x0D` list links.
+        const MAX_FRAME_READS: usize = 2_000_000;
         let mut inline_list = [0u16; 64];
         let mut heap_list = Vec::new();
         let mut list_len = usize::from(size);
@@ -160,6 +164,8 @@ impl Ax {
         let mut at = 0usize;
         let mut pb_addr = 0;
         let mut links = 0usize;
+        let mut pbs_left = MAX_PBS;
+        let mut reads_left = MAX_FRAME_READS;
         loop {
             let next =
                 |at: &mut usize, inline: &[u16; 64], heap: &[u16], len: usize| -> Option<u16> {
@@ -207,7 +213,7 @@ impl Ax {
                     };
                     pb_addr = a;
                 }
-                0x03 => self.process_pbs(bus, pb_addr),
+                0x03 => self.process_pbs(bus, pb_addr, &mut pbs_left, &mut reads_left),
                 0x04 | 0x05 => {
                     let Some(write) = next_u32(&mut at, &inline_list, &heap_list, list_len) else {
                         break;
@@ -410,17 +416,22 @@ impl Ax {
         r
     }
 
-    fn process_pbs(&mut self, bus: &mut dyn Bus, mut addr: u32) {
-        const MAX_PBS: usize = 4096;
-        // Upper bound on accelerator sample reads per 5 ms frame (~50x retail 64-voice max) so
-        // corrupt SRC ratios or cyclic PB lists cannot spin for billions of reads.
-        const MAX_FRAME_READS: usize = 2_000_000;
+    fn process_pbs(
+        &mut self,
+        bus: &mut dyn Bus,
+        mut addr: u32,
+        pbs_left: &mut usize,
+        reads_left: &mut usize,
+    ) {
         let has_lpf = self.crc != CRC_EARLY;
         let mut updates = [0u16; 64];
-        let mut count = 0usize;
-        let mut reads_left = MAX_FRAME_READS;
-        while addr != 0 && count < MAX_PBS && reads_left > 0 {
-            count += 1;
+        // Brent's cycle detector (O(1) space, zero allocations) stops any cyclic PB list (self-loop,
+        // 2-node A->B->A, or longer) promptly instead of mixing each PB thousands of times.
+        let mut tortoise = addr;
+        let mut power = 1usize;
+        let mut lam = 0usize;
+        while addr != 0 && *pbs_left > 0 && *reads_left > 0 {
+            *pbs_left -= 1;
             let mut pb = Pb::read(bus, addr, has_lpf);
             let has_updates = pb.w[pb::UPDATES_NUM..pb::UPDATES_NUM + 5]
                 .iter()
@@ -434,24 +445,30 @@ impl Ax {
                 for ms in 0..5 {
                     pb.apply_updates(ms, &updates);
                     let mctrl = self.mix_control(pb.w[pb::MIXER_CONTROL]);
-                    self.voice(bus, &mut pb, ms * 32, mctrl, &mut reads_left);
-                    if reads_left == 0 {
+                    self.voice(bus, &mut pb, ms * 32, mctrl, reads_left);
+                    if *reads_left == 0 {
                         break;
                     }
                 }
             } else if pb.w[pb::RUNNING] == 1 {
                 let mctrl = self.mix_control(pb.w[pb::MIXER_CONTROL]);
                 for ms in 0..5 {
-                    self.voice(bus, &mut pb, ms * 32, mctrl, &mut reads_left);
-                    if reads_left == 0 {
+                    self.voice(bus, &mut pb, ms * 32, mctrl, reads_left);
+                    if *reads_left == 0 {
                         break;
                     }
                 }
             }
             pb.write(bus, addr, has_lpf);
             let next = hilo(pb.w[pb::NEXT_PB], pb.w[pb::NEXT_PB + 1]);
-            if next == addr {
+            if next == addr || next == tortoise {
                 break;
+            }
+            lam += 1;
+            if lam == power {
+                tortoise = addr;
+                power *= 2;
+                lam = 0;
             }
             addr = next;
         }
@@ -838,5 +855,62 @@ mod tests {
         pb.apply_updates(0, &[]);
         pb.write(&mut mem, 0x100, true);
         ax_lpf.run(&mut mem, 0, 5);
+
+        // 5. 2-node PB cycle (0x100 -> 0x200 -> 0x100) and repeated 0x03 commands share the
+        // per-frame budget and stop promptly without thousands of repeated mixes.
+        struct CountingBus {
+            mem: Vec<u8>,
+            aram_reads: std::cell::Cell<usize>,
+        }
+        impl Bus for CountingBus {
+            fn read(&self, addr: u32, out: &mut [u8]) {
+                let start = addr as usize;
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = self.mem.get(start + i).copied().unwrap_or(0);
+                }
+            }
+            fn write(&mut self, addr: u32, bytes: &[u8]) {
+                let start = addr as usize;
+                for (i, &b) in bytes.iter().enumerate() {
+                    if let Some(slot) = self.mem.get_mut(start + i) {
+                        *slot = b;
+                    }
+                }
+            }
+            fn aram(&self, _: u32) -> u8 {
+                self.aram_reads.set(self.aram_reads.get() + 1);
+                0
+            }
+        }
+        let mut cbus = CountingBus {
+            mem: vec![0u8; 0x400],
+            aram_reads: std::cell::Cell::new(0),
+        };
+        // Command list with 0x02 (pb=0x100) followed by four 0x03 commands, then 0x0F.
+        for (i, w) in [
+            0x0002u16, 0x0000, 0x0100, 0x0003, 0x0003, 0x0003, 0x0003, 0x000F,
+        ]
+        .iter()
+        .enumerate()
+        {
+            cbus.mem[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
+        }
+        let mut pb_a = Pb { w: [0; pb::WORDS] };
+        pb_a.w[pb::NEXT_PB + 1] = 0x200;
+        pb_a.w[pb::RUNNING] = 1;
+        pb_a.w[pb::SRC_RATIO] = 1; // 1.0 ratio
+        pb_a.w[pb::SAMPLE_FORMAT] = 0x000A; // PCM16 (2 ARAM bytes/sample)
+        pb_a.w[pb::END_ADDR + 1] = 0xFFFF;
+        pb_a.write(&mut cbus, 0x100, false);
+        let mut pb_b = pb_a.clone();
+        pb_b.w[pb::NEXT_PB + 1] = 0x100;
+        pb_b.write(&mut cbus, 0x200, false);
+        ax.run(&mut cbus, 0, 8);
+        // Each 0x03 stops at 2-node cycle detection (<= 3 PB visits), far below 4096.
+        assert!(
+            cbus.aram_reads.get() < 10_000,
+            "2-node cycle was not stopped promptly: {} ARAM reads",
+            cbus.aram_reads.get()
+        );
     }
 }

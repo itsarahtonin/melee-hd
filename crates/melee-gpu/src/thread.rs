@@ -1013,7 +1013,7 @@ fn work(
                         mesh,
                         &mut scratch,
                         &mut built,
-                        !mesh.prim_runs.is_empty(),
+                        mesh.runs_for(true).len() > 1,
                     );
                     built.draws.push(d);
                 }

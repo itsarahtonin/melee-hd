@@ -15,14 +15,18 @@ use nod::read::{DiscOptions, DiscReader, PartitionMeta, PartitionOptions, Partit
 /// is under 40 MiB, leaving ample headroom for modded discs while blocking multi-GB OOMs).
 const MAX_DISC_FILE_BYTES: u32 = 256 * 1024 * 1024;
 
-/// Validates CISO, GCZ, WIA, and RVZ container headers before handing `path` to `nod`, catching
-/// zero block sizes, non-monotonic GCZ offset tables, and implausible table counts before `nod`
-/// divides by zero or allocates gigabytes.
+/// Validates CISO, GCZ, WIA, RVZ, WBFS, TGC, and NFS container headers before handing `path` to
+/// `nod`, catching zero/huge block sizes, shift overflows, non-monotonic offset tables, and
+/// implausible table counts before `nod` panics or allocates gigabytes.
 pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
     const CISO_MAGIC: [u8; 4] = *b"CISO";
     const GCZ_MAGIC: [u8; 4] = [0x01, 0xC0, 0x0B, 0xB1];
     const WIA_MAGIC: [u8; 4] = *b"WIA\x01";
     const RVZ_MAGIC: [u8; 4] = *b"RVZ\x01";
+    const WBFS_MAGIC: [u8; 4] = *b"WBFS";
+    const TGC_MAGIC: [u8; 4] = [0xAE, 0x0F, 0x38, 0xA2];
+    const NFS_MAGIC: [u8; 4] = *b"EGGS";
+    const NFS_END_MAGIC: [u8; 4] = *b"SGGE";
     const SECTOR_SIZE: u64 = 0x8000;
     const MAX_BLOCK_SIZE: u32 = 64 * 1024 * 1024;
     const MAX_GCZ_BLOCKS: u32 = 2_000_000;
@@ -31,6 +35,7 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
     const MAX_WIA_RAW_DATA: u32 = 65_536;
     const MAX_WIA_GROUPS: u32 = 2_000_000;
     const MAX_WIA_TABLE_BYTES: u32 = 32 * 1024 * 1024;
+    const MAX_TGC_SECTION: u32 = 64 * 1024 * 1024;
 
     let invalid = |msg: &'static str| {
         DiscError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
@@ -167,6 +172,85 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
                 .is_none_or(|end| end > file_len)
         {
             return Err(invalid("corrupt WIA/RVZ group table"));
+        }
+    } else if magic == WBFS_MAGIC {
+        if file_len < 12 {
+            return Err(invalid("truncated WBFS header"));
+        }
+        let mut hdr = [0u8; 12];
+        hdr[..4].copy_from_slice(&magic);
+        file.read_exact(&mut hdr[4..])?;
+        let num_sectors = be32(&hdr, 4);
+        let sector_shift = hdr[8];
+        let block_shift = hdr[9];
+        // Sector size must exceed the 12-byte header and stay bounded; block_shift >= 15 prevents
+        // underflow in `nod`'s `NUM_WII_SECTORS >> (block_size_shift - 15)`.
+        if !(9..=26).contains(&sector_shift) || !(15..=26).contains(&block_shift) {
+            return Err(invalid("invalid WBFS shift geometry"));
+        }
+        let sector_size = 1u64 << sector_shift;
+        let expected_len = u64::from(num_sectors)
+            .checked_mul(sector_size)
+            .ok_or_else(|| invalid("WBFS file size overflow"))?;
+        let max_blocks = (143_432u64 * 2) >> (block_shift - 15);
+        let lba_end = sector_size
+            .checked_add(0x100)
+            .and_then(|n| n.checked_add(max_blocks * 2))
+            .ok_or_else(|| invalid("WBFS LBA table overflow"))?;
+        if expected_len != file_len || lba_end > file_len {
+            return Err(invalid("invalid WBFS file size"));
+        }
+    } else if magic == TGC_MAGIC {
+        const GCM_HEADER_SIZE: u64 = 0x100000;
+        if file_len < 0x38 {
+            return Err(invalid("truncated TGC header"));
+        }
+        let mut hdr = [0u8; 0x38];
+        hdr[..4].copy_from_slice(&magic);
+        file.read_exact(&mut hdr[4..])?;
+        let header_off = u64::from(be32(&hdr, 0x08));
+        let fst_off = u64::from(be32(&hdr, 0x10));
+        let fst_size = be32(&hdr, 0x14);
+        let dol_off = u64::from(be32(&hdr, 0x1C));
+        let dol_size = be32(&hdr, 0x20);
+        let user_off = u64::from(be32(&hdr, 0x24));
+        let user_size = be32(&hdr, 0x28);
+        let gcm_files_start = be32(&hdr, 0x34);
+        if gcm_files_start.checked_add(user_size).is_none()
+            || header_off
+                .checked_add(GCM_HEADER_SIZE)
+                .is_none_or(|end| end > file_len)
+            || dol_size > MAX_TGC_SECTION
+            || dol_off
+                .checked_add(u64::from(dol_size))
+                .is_none_or(|end| end > file_len)
+            || !(12..=MAX_TGC_SECTION).contains(&fst_size)
+            || fst_off
+                .checked_add(u64::from(fst_size))
+                .is_none_or(|end| end > file_len)
+            || user_off
+                .checked_add(u64::from(user_size))
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(invalid("corrupt TGC header bounds"));
+        }
+    } else if magic == NFS_MAGIC {
+        if file_len < 0x200 {
+            return Err(invalid("truncated NFS header"));
+        }
+        let mut hdr = [0u8; 0x200];
+        hdr[..4].copy_from_slice(&magic);
+        file.read_exact(&mut hdr[4..])?;
+        let num_ranges = be32(&hdr, 0x10);
+        if num_ranges > 61 || hdr[0x1FC..0x200] != NFS_END_MAGIC {
+            return Err(invalid("invalid NFS header"));
+        }
+        let mut total_sectors = 0u32;
+        for i in 0..num_ranges as usize {
+            let num = be32(&hdr, 0x14 + i * 8 + 4);
+            total_sectors = total_sectors
+                .checked_add(num)
+                .ok_or_else(|| invalid("NFS LBA sector count overflow"))?;
         }
     }
     Ok(())
@@ -886,7 +970,33 @@ mod tests {
         std::fs::write(&rvz_path, &rvz).unwrap();
         assert!(Disc::open(&rvz_path).is_err());
 
-        // 4. Path-amplifying deeply nested FST (> 64 levels) rejected cleanly.
+        // 4. WBFS with shift overflow/underflow, TGC with huge DOL size, and NFS with sector overflow.
+        let mut wbfs = vec![0u8; 64];
+        wbfs[0..4].copy_from_slice(b"WBFS");
+        wbfs[8] = 63; // sector_size_shift overflow
+        wbfs[9] = 0; // block_size_shift < 15 underflow
+        let wbfs_path = dir.join("bad.wbfs");
+        std::fs::write(&wbfs_path, &wbfs).unwrap();
+        assert!(Disc::open(&wbfs_path).is_err());
+
+        let mut tgc = vec![0u8; 0x40];
+        tgc[0..4].copy_from_slice(&[0xAE, 0x0F, 0x38, 0xA2]);
+        tgc[0x20..0x24].copy_from_slice(&0x8000_0000u32.to_be_bytes()); // huge dol_size
+        let tgc_path = dir.join("bad.tgc");
+        std::fs::write(&tgc_path, &tgc).unwrap();
+        assert!(Disc::open(&tgc_path).is_err());
+
+        let mut nfs = vec![0u8; 0x200];
+        nfs[0..4].copy_from_slice(b"EGGS");
+        nfs[0x10..0x14].copy_from_slice(&2u32.to_be_bytes());
+        nfs[0x18..0x1C].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        nfs[0x20..0x24].copy_from_slice(&2u32.to_be_bytes());
+        nfs[0x1FC..0x200].copy_from_slice(b"SGGE");
+        let nfs_path = dir.join("bad.nfs");
+        std::fs::write(&nfs_path, &nfs).unwrap();
+        assert!(Disc::open(&nfs_path).is_err());
+
+        // 5. Path-amplifying deeply nested FST (> 64 levels) rejected cleanly.
         let depth = 80usize;
         let total = depth + 2;
         let mut raw = Vec::new();

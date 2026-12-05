@@ -907,7 +907,7 @@ impl Renderer {
         }
         let t = self.profile.is_some().then(std::time::Instant::now);
         self.draws_this_frame += 1;
-        let two_passes = !mesh.prim_runs.is_empty()
+        let two_passes = mesh.runs_for(true).len() > 1
             && DrawPlan::is_two_pass(state, |at| self.alpha_can_fail(at));
         let mut built = std::mem::take(&mut self.built);
         built.clear();
@@ -964,7 +964,7 @@ impl Renderer {
         }
         let tg = texgens(state) as u32;
         let frame = self.frame;
-        let two_passes = !mesh.prim_runs.is_empty()
+        let two_passes = mesh.runs_for(true).len() > 1
             && DrawPlan::is_two_pass(state, |at| self.alpha_can_fail(at));
         let mut runs = std::mem::take(&mut self.mesh_runs);
         self.take_made_ahead();
@@ -1048,7 +1048,7 @@ impl Renderer {
         if self.flush_at.is_some_and(|n| self.commands.len() >= n) {
             self.flush_unresolved();
         }
-        let two_passes = !mesh.prim_runs.is_empty()
+        let two_passes = mesh.runs_for(true).len() > 1
             && DrawPlan::is_two_pass(state, |at| self.alpha_can_fail(at));
         let mut built = std::mem::take(&mut self.built);
         built.clear();

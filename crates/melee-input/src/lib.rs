@@ -264,13 +264,13 @@ impl Inputs {
             if !self.pads.iter().any(|p| p.id == e.id) && !is_adapter(&g.gamepad(e.id)) {
                 self.connect(&g);
             }
-            let ev = if self.exact(e.id) {
-                Some(e)
-            } else {
-                Some(e)
+            let ev = match self.how_for(e.id) {
+                How::Box(_) => Some(e),
+                How::Pad { exact: true } => Some(e).filter_ev(&axis_dpad_to_button, &mut g),
+                How::Pad { exact: false } => Some(e)
                     .filter_ev(&axis_dpad_to_button, &mut g)
                     .filter_ev(&Jitter::new(), &mut g)
-                    .filter_ev(&deadzone, &mut g)
+                    .filter_ev(&deadzone, &mut g),
             };
             let Some(ev) = ev.filter(|ev| !ev.is_dropped()) else {
                 continue;
@@ -300,15 +300,15 @@ impl Inputs {
         newest
     }
 
-    /// Whether gilrs's gamepad `id` reads exact: a box read as one, or set to "No deadzone,
-    /// exact".
-    fn exact(&self, id: gilrs::GamepadId) -> bool {
-        self.pads.iter().find(|p| p.id == id).is_some_and(|p| {
-            match how(&self.config, &p.device, p.model) {
-                How::Box(_) => true,
-                How::Pad { exact } => exact,
-            }
-        })
+    /// How gilrs's gamepad `id` is read: a box read raw, or a standard gamepad (exact mode keeps
+    /// hat-to-D-pad-button conversion while bypassing jitter and deadzone filters).
+    fn how_for(&self, id: gilrs::GamepadId) -> How {
+        self.pads
+            .iter()
+            .find(|p| p.id == id)
+            .map_or(How::Pad { exact: false }, |p| {
+                how(&self.config, &p.device, p.model)
+            })
     }
 
     /// Takes in the gamepads connected now: a new one gets its identity (a box by its USB ids,

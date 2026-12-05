@@ -561,6 +561,52 @@ fn two_pass_early_z_preserves_primitive_order_and_pool_compaction_keeps_survivor
         "threaded F2 Packet::Mesh must match exact FIFO on two-pass early-Z overlapping primitives"
     );
 
+    // Mixed unlike primitives (triangle followed by a line across the center): `prim_runs` is
+    // empty because `runs` already has 2 distinct primitive runs, yet both serial F2 and threaded
+    // F2 must still emit per-run boundaries for two-pass early-Z draws.
+    let mut mixed_list = Vec::new();
+    push_tri(&mut mixed_list, -0.2, [255, 0, 0, 255]);
+    mixed_list.push(0xA8); // GX_DRAW_LINES, VAT 0
+    mixed_list.extend(2u16.to_be_bytes());
+    for [x, y] in [[-0.5f32, 0.0], [0.5, 0.0]] {
+        mixed_list.extend(x.to_be_bytes());
+        mixed_list.extend(y.to_be_bytes());
+        mixed_list.extend((-0.8f32).to_be_bytes());
+        mixed_list.extend([0u8, 0, 255, 0]);
+    }
+    mixed_list.resize(mixed_list.len().next_multiple_of(32), 0);
+    // Thick line (width 24 in 1/6px units = 4px) so it reliably covers the center pixel.
+    state.bp[0x22] = 24;
+    let mixed_mesh = Arc::new(Mesh::decode(&state.cp, &mixed_list, &mem).expect("mixed mesh"));
+    assert_eq!(mixed_mesh.runs.len(), 2);
+    assert!(mixed_mesh.prim_runs.is_empty());
+
+    serial_f2.clear_efb(&state);
+    serial_f2.draw_mesh(&state, &mixed_mesh, &mem);
+    serial_f2.flush();
+    assert_eq!(
+        &serial_f2.read_efb()[center..center + 3],
+        &[255, 0, 0],
+        "serial F2 must split unlike-primitive two-pass early-Z runs even when prim_runs is empty"
+    );
+
+    let Some(mut base_mixed_threaded) = crate::testing::renderer() else {
+        return;
+    };
+    base_mixed_threaded.clear_efb(&state);
+    let mut mixed_threaded = crate::Threaded::spawn_synced(base_mixed_threaded);
+    state.track_changes();
+    mixed_threaded.draw_mesh(&state, &mixed_mesh, &mem);
+    mixed_threaded.send_now();
+    let mut back_mixed = mixed_threaded.into_renderer();
+    back_mixed.flush();
+    assert_eq!(
+        &back_mixed.read_efb()[center..center + 3],
+        &[255, 0, 0],
+        "threaded F2 must split unlike-primitive two-pass early-Z runs even when prim_runs is empty"
+    );
+    state.bp[0x22] = 0;
+
     // Trigger GPU-to-GPU pool compaction with dead meshes uploaded FIRST (so the surviving mesh
     // starts at a nonzero offset and is remapped to 0), verify cached bind groups are cleared so
     // old pools are released immediately, and verify empty-survivor compaction works too.
