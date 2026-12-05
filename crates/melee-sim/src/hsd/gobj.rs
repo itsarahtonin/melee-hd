@@ -43,12 +43,56 @@ pub const GX_LINK_NONE: u8 = 0xFF;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, melee_derive::StateEq)]
 pub struct GObjId(pub u32);
 
+/// Compact 4-byte `Option<GObjId>` for dense scheduler link tables (`World::plink_*`,
+/// `World::gx_*`), halving their footprint while preserving identical `StateEq` diffs and hashes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OptGObjId(u32);
+
+impl OptGObjId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn some(g: GObjId) -> Self {
+        assert!(g.0 != u32::MAX, "GObjId slot overflow");
+        Self(g.0)
+    }
+
+    #[inline]
+    pub const fn get(self) -> Option<GObjId> {
+        if self.0 == u32::MAX {
+            None
+        } else {
+            Some(GObjId(self.0))
+        }
+    }
+}
+
+impl From<Option<GObjId>> for OptGObjId {
+    #[inline]
+    fn from(v: Option<GObjId>) -> Self {
+        match v {
+            Some(g) => Self::some(g),
+            None => Self::NONE,
+        }
+    }
+}
+
+impl crate::state_eq::StateEq for OptGObjId {
+    fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
+        self.get().state_diff(&other.get())
+    }
+
+    fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {
+        self.get().state_hash(h);
+    }
+}
+
 /// A process (`HSD_GObjProc`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, melee_derive::StateEq)]
 pub struct ProcId(pub u32);
 
-/// Compact 4-byte `Option<ProcId>` for dense scheduler tables (`World::proc_last`), halving its
-/// footprint (6.4 KiB saved per `World` and per snapshot/restore) while preserving identical
+/// Compact 4-byte `Option<ProcId>` for dense scheduler tables (`World::proc_last`,
+/// `World::proc_head`, `Proc` links), halving their footprint while preserving identical
 /// `StateEq` diffs and hashes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OptProcId(u32);
@@ -141,10 +185,10 @@ pub struct GObj<K: Kinds> {
 #[derive(melee_derive::CloneFrom, Debug, melee_derive::StateEq)]
 pub struct Proc<K: Kinds> {
     /// The owner's next older process.
-    pub child: Option<ProcId>,
+    pub child: OptProcId,
     /// Neighbours in the run order of this priority.
-    pub next: Option<ProcId>,
-    pub prev: Option<ProcId>,
+    pub next: OptProcId,
+    pub prev: OptProcId,
     pub s_link: u8,
     /// Paused (`HSD_GObj_80390C5C`).
     pub flags_1: bool,
@@ -214,11 +258,11 @@ impl Place {
 pub struct World<K: Kinds> {
     pub gobjs: Pool<GObj<K>, { pool_kind(Kind::GObj) }>,
     pub procs: Pool<Proc<K>, { pool_kind(Kind::GObjProc) }>,
-    pub plink_head: [Option<GObjId>; P_LINKS],
-    pub plink_tail: [Option<GObjId>; P_LINKS],
-    pub gx_head: [Option<GObjId>; GX_LINKS + 1],
-    pub gx_tail: [Option<GObjId>; GX_LINKS + 1],
-    pub proc_head: [Option<ProcId>; PROC_PRIORITIES],
+    pub plink_head: [OptGObjId; P_LINKS],
+    pub plink_tail: [OptGObjId; P_LINKS],
+    pub gx_head: [OptGObjId; GX_LINKS + 1],
+    pub gx_tail: [OptGObjId; GX_LINKS + 1],
+    pub proc_head: [OptProcId; PROC_PRIORITIES],
     /// Per priority and process link, the last queued process of that link
     /// (`HSD_GObj_ProcList`).
     pub proc_last: [OptProcId; PROC_PRIORITIES * P_LINKS],
@@ -277,11 +321,11 @@ impl<K: Kinds> World<K> {
         World {
             gobjs: Pool::default(),
             procs: Pool::default(),
-            plink_head: [None; P_LINKS],
-            plink_tail: [None; P_LINKS],
-            gx_head: [None; GX_LINKS + 1],
-            gx_tail: [None; GX_LINKS + 1],
-            proc_head: [None; PROC_PRIORITIES],
+            plink_head: [OptGObjId::NONE; P_LINKS],
+            plink_tail: [OptGObjId::NONE; P_LINKS],
+            gx_head: [OptGObjId::NONE; GX_LINKS + 1],
+            gx_tail: [OptGObjId::NONE; GX_LINKS + 1],
+            proc_head: [OptProcId::NONE; PROC_PRIORITIES],
             proc_last: [OptProcId::NONE; PROC_PRIORITIES * P_LINKS],
             phase: 0,
             current_proc: None,
@@ -313,22 +357,22 @@ impl<K: Kinds> World<K> {
 
     /// The first GObj of a process link (`HSD_GObjPLinkHead`).
     pub fn first_in(&self, p_link: u8) -> Option<GObjId> {
-        self.plink_head[p_link as usize]
+        self.plink_head[p_link as usize].get()
     }
 
     /// The last GObj of a process link (`plinklow_gobjs`).
     pub fn last_in(&self, p_link: u8) -> Option<GObjId> {
-        self.plink_tail[p_link as usize]
+        self.plink_tail[p_link as usize].get()
     }
 
     /// The first GObj of a render link (`HSD_GObjGXLinkHead`).
     pub fn first_rendered(&self, gx_link: u8) -> Option<GObjId> {
-        self.gx_head[gx_link as usize]
+        self.gx_head[gx_link as usize].get()
     }
 
     /// The first process of a priority (`HSD_GObj_GObjProcHead`).
     pub fn first_proc(&self, s_link: u8) -> Option<ProcId> {
-        self.proc_head[s_link as usize]
+        self.proc_head[s_link as usize].get()
     }
 
     /// The last queued process of a process link at a priority (`HSD_GObj_ProcList`).
@@ -355,12 +399,12 @@ impl<K: Kinds> World<K> {
             self.gobjs[g.0].next = self.gobjs[h.0].next;
             self.gobjs[h.0].next = Some(g);
         } else {
-            self.gobjs[g.0].next = self.plink_head[link];
-            self.plink_head[link] = Some(g);
+            self.gobjs[g.0].next = self.plink_head[link].get();
+            self.plink_head[link] = OptGObjId::some(g);
         }
         match self.gobjs[g.0].next {
             Some(n) => self.gobjs[n.0].prev = Some(g),
-            None => self.plink_tail[link] = Some(g),
+            None => self.plink_tail[link] = OptGObjId::some(g),
         }
     }
 
@@ -369,20 +413,20 @@ impl<K: Kinds> World<K> {
         let priority = self.gobjs[g.0].p_priority;
         match place {
             Place::FromTail => {
-                let mut at = self.plink_tail[link];
+                let mut at = self.plink_tail[link].get();
                 while let Some(a) = at.filter(|a| self.gobjs[a.0].p_priority > priority) {
                     at = self.gobjs[a.0].prev;
                 }
                 self.p_reorder(g, at);
             }
             Place::FromHead => {
-                let mut at = self.plink_head[link];
+                let mut at = self.plink_head[link].get();
                 while let Some(a) = at.filter(|a| self.gobjs[a.0].p_priority < priority) {
                     at = self.gobjs[a.0].next;
                 }
                 let before = match at {
                     Some(a) => self.gobjs[a.0].prev,
-                    None => self.plink_tail[link],
+                    None => self.plink_tail[link].get(),
                 };
                 self.p_reorder(g, before);
             }
@@ -401,11 +445,11 @@ impl<K: Kinds> World<K> {
         };
         match prev {
             Some(p) => self.gobjs[p.0].next = next,
-            None => self.plink_head[link] = next,
+            None => self.plink_head[link] = next.into(),
         }
         match next {
             Some(n) => self.gobjs[n.0].prev = prev,
-            None => self.plink_tail[link] = prev,
+            None => self.plink_tail[link] = prev.into(),
         }
     }
 
@@ -473,7 +517,7 @@ impl<K: Kinds> World<K> {
                         dst = Some(dp);
                         break 'gobjs;
                     }
-                    d = self.procs[dp.0].child;
+                    d = self.procs[dp.0].child.get();
                 }
                 cur = self.gobjs[c.0].prev;
             }
@@ -492,24 +536,24 @@ impl<K: Kinds> World<K> {
         match dst {
             Some(d) => {
                 self.procs[p.0].next = self.procs[d.0].next;
-                self.procs[d.0].next = Some(p);
-                self.procs[p.0].prev = Some(d);
+                self.procs[d.0].next = OptProcId::some(p);
+                self.procs[p.0].prev = OptProcId::some(d);
             }
             None => {
                 self.procs[p.0].next = self.proc_head[s_link as usize];
-                self.proc_head[s_link as usize] = Some(p);
-                self.procs[p.0].prev = None;
+                self.proc_head[s_link as usize] = OptProcId::some(p);
+                self.procs[p.0].prev = OptProcId::NONE;
             }
         }
-        if let Some(n) = self.procs[p.0].next {
-            self.procs[n.0].prev = Some(p);
+        if let Some(n) = self.procs[p.0].next.get() {
+            self.procs[n.0].prev = OptProcId::some(p);
         }
-        self.procs[p.0].child = self.gobjs[g.0].proc;
+        self.procs[p.0].child = self.gobjs[g.0].proc.into();
         self.gobjs[g.0].proc = Some(p);
         let pr = &self.procs[p.0];
         if self.delayed.in_delayed_proc
-            && pr.prev == self.current_proc
-            && pr.next == self.next_proc
+            && pr.prev.get() == self.current_proc
+            && pr.next.get() == self.next_proc
             && s_link as usize == self.current_s_link
         {
             self.next_proc = Some(p);
@@ -521,7 +565,7 @@ impl<K: Kinds> World<K> {
     fn unqueue_proc(&mut self, p: ProcId) {
         let (prev, next, s_link, g) = {
             let pr = &self.procs[p.0];
-            (pr.prev, pr.next, pr.s_link, pr.gobj)
+            (pr.prev.get(), pr.next.get(), pr.s_link, pr.gobj)
         };
         let p_link = self.gobjs[g.0].p_link;
         if self.delayed.in_delayed_proc && Some(p) == self.next_proc {
@@ -537,11 +581,11 @@ impl<K: Kinds> World<K> {
             };
         }
         match prev {
-            Some(pv) => self.procs[pv.0].next = next,
-            None => self.proc_head[s_link as usize] = next,
+            Some(pv) => self.procs[pv.0].next = next.into(),
+            None => self.proc_head[s_link as usize] = next.into(),
         }
         if let Some(n) = next {
-            self.procs[n.0].prev = prev;
+            self.procs[n.0].prev = prev.into();
         }
     }
 
@@ -552,12 +596,13 @@ impl<K: Kinds> World<K> {
         self.unqueue_proc(p);
         let child = self.procs[p.0].child;
         if self.gobjs[g.0].proc == Some(p) {
-            self.gobjs[g.0].proc = child;
+            self.gobjs[g.0].proc = child.get();
         } else {
             let mut cur = self.gobjs[g.0].proc.expect("the process's GObj lists it");
-            while self.procs[cur.0].child != Some(p) {
+            while self.procs[cur.0].child.get() != Some(p) {
                 cur = self.procs[cur.0]
                     .child
+                    .get()
                     .expect("the process's GObj lists it");
             }
             self.procs[cur.0].child = child;
@@ -574,9 +619,9 @@ impl<K: Kinds> World<K> {
         // Its flags' bitfields leave the byte's low bits, and the padding after it.
         super::heap::image(|i| i.claim_next(&[(0, 0xD), (0x10, 0x18)]));
         let p = ProcId(self.procs.alloc(Proc {
-            child: None,
-            next: None,
-            prev: None,
+            child: OptProcId::NONE,
+            next: OptProcId::NONE,
+            prev: OptProcId::NONE,
             s_link: priority,
             flags_1: false,
             flags_2: false,
@@ -605,7 +650,7 @@ impl<K: Kinds> World<K> {
     pub fn remove_all_procs(&mut self, g: GObjId) {
         let mut cur = self.gobjs[g.0].proc;
         while let Some(p) = cur {
-            cur = self.procs[p.0].child;
+            cur = self.procs[p.0].child.get();
             self.remove_proc(p);
         }
     }
@@ -631,12 +676,12 @@ impl<K: Kinds> World<K> {
         }
         // Unqueue every process, reversing the chain.
         let mut cur = self.gobjs[g.0].proc;
-        let mut reversed = None;
+        let mut reversed = OptProcId::NONE;
         while let Some(c) = cur {
             self.unqueue_proc(c);
-            let child = self.procs[c.0].child;
+            let child = self.procs[c.0].child.get();
             self.procs[c.0].child = reversed;
-            reversed = Some(c);
+            reversed = OptProcId::some(c);
             cur = child;
         }
         self.gobjs[g.0].proc = None;
@@ -646,9 +691,9 @@ impl<K: Kinds> World<K> {
         self.place(g, place);
         let flags_new = if self.phase == 0 { 2 } else { self.phase - 1 };
         let flags_cur = if flags_new == 0 { 2 } else { flags_new - 1 };
-        let mut cur = reversed;
+        let mut cur = reversed.get();
         while let Some(c) = cur {
-            let child = self.procs[c.0].child;
+            let child = self.procs[c.0].child.get();
             self.queue_proc(c);
             if self.procs[c.0].flags_3 == flags_cur {
                 self.procs[c.0].flags_3 = flags_new;
@@ -666,12 +711,12 @@ impl<K: Kinds> World<K> {
             self.gobjs[g.0].next_gx = self.gobjs[h.0].next_gx;
             self.gobjs[h.0].next_gx = Some(g);
         } else {
-            self.gobjs[g.0].next_gx = self.gx_head[link];
-            self.gx_head[link] = Some(g);
+            self.gobjs[g.0].next_gx = self.gx_head[link].get();
+            self.gx_head[link] = OptGObjId::some(g);
         }
         match self.gobjs[g.0].next_gx {
             Some(n) => self.gobjs[n.0].prev_gx = Some(g),
-            None => self.gx_tail[link] = Some(g),
+            None => self.gx_tail[link] = OptGObjId::some(g),
         }
     }
 
@@ -680,20 +725,20 @@ impl<K: Kinds> World<K> {
         let priority = self.gobjs[g.0].render_priority;
         match place {
             Place::FromTail => {
-                let mut at = self.gx_tail[link];
+                let mut at = self.gx_tail[link].get();
                 while let Some(a) = at.filter(|a| self.gobjs[a.0].render_priority > priority) {
                     at = self.gobjs[a.0].prev_gx;
                 }
                 self.gx_reorder(g, at);
             }
             Place::FromHead => {
-                let mut at = self.gx_head[link];
+                let mut at = self.gx_head[link].get();
                 while let Some(a) = at.filter(|a| self.gobjs[a.0].render_priority < priority) {
                     at = self.gobjs[a.0].next_gx;
                 }
                 let before = match at {
                     Some(a) => self.gobjs[a.0].prev_gx,
-                    None => self.gx_tail[link],
+                    None => self.gx_tail[link].get(),
                 };
                 self.gx_reorder(g, before);
             }
@@ -748,11 +793,11 @@ impl<K: Kinds> World<K> {
         };
         match prev {
             Some(p) => self.gobjs[p.0].next_gx = next,
-            None => self.gx_head[link] = next,
+            None => self.gx_head[link] = next.into(),
         }
         match next {
             Some(n) => self.gobjs[n.0].prev_gx = prev,
-            None => self.gx_tail[link] = prev,
+            None => self.gx_tail[link] = prev.into(),
         }
         let o = &mut self.gobjs[g.0];
         o.gx_link = GX_LINK_NONE;
@@ -794,7 +839,7 @@ impl<K: Kinds> World<K> {
         let mut cur = self.gobjs[g.0].proc;
         while let Some(p) = cur {
             self.procs[p.0].flags_1 = paused;
-            cur = self.procs[p.0].child;
+            cur = self.procs[p.0].child.get();
         }
     }
 
@@ -804,7 +849,7 @@ impl<K: Kinds> World<K> {
         let mut cur = self.gobjs[g.0].proc;
         while let Some(p) = cur {
             self.procs[p.0].flags_2 = false;
-            cur = self.procs[p.0].child;
+            cur = self.procs[p.0].child.get();
         }
     }
 
@@ -814,7 +859,7 @@ impl<K: Kinds> World<K> {
         let mut cur = self.gobjs[g.0].proc;
         while let Some(p) = cur {
             self.procs[p.0].flags_3 = self.phase;
-            cur = self.procs[p.0].child;
+            cur = self.procs[p.0].child.get();
         }
     }
 
@@ -867,7 +912,7 @@ impl<K: Kinds> World<K> {
     /// The first GObj on `p_link` with this classifier, `HSD_GObjObject_80390A3C`.
     #[doc(alias = "HSD_GObjObject_80390A3C")]
     pub fn find(&self, classifier: u16, p_link: u8) -> Option<GObjId> {
-        let mut cur = self.plink_head[p_link as usize];
+        let mut cur = self.plink_head[p_link as usize].get();
         while let Some(c) = cur {
             if self.gobjs[c.0].classifier == classifier {
                 break;
@@ -922,10 +967,10 @@ pub fn run_procs<K: Kinds, H: Host<K>>(host: &mut H) {
     for s_link in 0..PROC_PRIORITIES {
         let w = host.world();
         w.current_s_link = s_link;
-        let mut cur = w.proc_head[s_link];
+        let mut cur = w.proc_head[s_link].get();
         while let Some(p) = cur {
             let w = host.world();
-            w.next_proc = w.procs[p.0].next;
+            w.next_proc = w.procs[p.0].next.get();
             if w.procs[p.0].flags_3 != w.phase {
                 w.procs[p.0].flags_3 = w.phase;
                 let g = w.procs[p.0].gobj;
@@ -936,7 +981,7 @@ pub fn run_procs<K: Kinds, H: Host<K>>(host: &mut H) {
                     w.current_proc = Some(p);
                     host.invoke(g, f);
                     let w = host.world();
-                    w.next_proc = w.procs[p.0].next;
+                    w.next_proc = w.procs[p.0].next.get();
                     if w.delayed.any() {
                         w.delayed.in_delayed_proc = true;
                         let owner = w.procs[p.0].gobj;

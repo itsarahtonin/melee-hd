@@ -307,13 +307,13 @@ fn stage_ticks(path: &std::path::Path, ticks: u32, every: u32) {
         let w = &game.world;
         let mut order = Vec::new();
         for &head in &w.proc_head {
-            let mut p = head;
+            let mut p = head.get();
             while let Some(id) = p {
                 let pr = &w.procs[id.0];
                 if STAGE_PROCS.contains(&pr.on_invoke.0) {
                     order.push((pr.gobj, pr.on_invoke));
                 }
-                p = pr.next;
+                p = pr.next.get();
             }
         }
         let mut addr_of: std::collections::HashMap<GObjId, u32> =
@@ -321,7 +321,7 @@ fn stage_ticks(path: &std::path::Path, ticks: u32, every: u32) {
         for (gobj, f) in order {
             // A process an earlier one removed, with its GObj, doesn't run.
             let w = &game.world;
-            let live = std::iter::successors(w.gobjs[gobj.0].proc, |&p| w.procs[p.0].child)
+            let live = std::iter::successors(w.gobjs[gobj.0].proc, |&p| w.procs[p.0].child.get())
                 .any(|p| w.procs[p.0].on_invoke == f && w.procs[p.0].gobj == gobj);
             if !live {
                 continue;

@@ -339,7 +339,7 @@ impl<'a> Comparer<'a> {
         // to a new GObj, the new one pairs by its place in the lists instead.
         let mut linked = HashSet::new();
         for link in 0..P_LINKS {
-            let mut o = w.plink_head[link];
+            let mut o = w.plink_head[link].get();
             while let Some(g) = o {
                 linked.insert(g);
                 o = w.gobjs[g.0].next;
@@ -347,7 +347,7 @@ impl<'a> Comparer<'a> {
         }
         for link in 0..P_LINKS {
             let mut t = self.u32(heads + 4 * link as u32);
-            let mut o = w.plink_head[link];
+            let mut o = w.plink_head[link].get();
             let mut i = 0;
             loop {
                 let path = format!("p_link {link} #{i}");
@@ -476,7 +476,7 @@ impl<'a> Comparer<'a> {
                 (pr.flags_1, pr.flags_2, pr.flags_3),
                 (flags & 0x80 != 0, flags & 0x40 != 0, flags >> 4 & 3),
             );
-            p = pr.child;
+            p = pr.child.get();
             tp = self.u32(tp);
             i += 1;
         }

@@ -146,9 +146,9 @@ fn proc(game: &Game, data: &Archives, img: &mut Image, p: ProcId) {
     let o = &w.procs[p.0];
     let pa = |x: Option<ProcId>| x.map_or(0, |x| w.procs.addr(x.0));
     let mut l = Lay::new(at, 0x18);
-    l.u32(0, pa(o.child));
-    l.u32(4, pa(o.next));
-    l.u32(8, pa(o.prev));
+    l.u32(0, pa(o.child.get()));
+    l.u32(4, pa(o.next.get()));
+    l.u32(8, pa(o.prev.get()));
     l.u8(0xC, o.s_link);
     // The flags' byte's low four bits are what the block held (`flags_1` to `flags_3` are
     // its top bits' bitfields).

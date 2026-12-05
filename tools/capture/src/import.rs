@@ -434,9 +434,9 @@ impl<'a> Importer<'a> {
             let mut p = self.u32(proc_heads + 4 * s);
             while p != 0 {
                 let id = ProcId(self.game.world.procs.alloc(Proc {
-                    child: None,
-                    next: None,
-                    prev: None,
+                    child: melee_sim::hsd::gobj::OptProcId::NONE,
+                    next: melee_sim::hsd::gobj::OptProcId::NONE,
+                    prev: melee_sim::hsd::gobj::OptProcId::NONE,
                     s_link: 0,
                     flags_1: false,
                     flags_2: false,
@@ -450,7 +450,7 @@ impl<'a> Importer<'a> {
             }
         }
         let gp = |m: &Maps, a: u32| (a != 0).then(|| m.gobjs[&a]);
-        let pp = |m: &Maps, a: u32| (a != 0).then(|| m.procs[&a]);
+        let pp = |m: &Maps, a: u32| (a != 0).then(|| m.procs[&a]).into();
         for &p in &procs {
             let id = self.maps.procs[&p];
             let flags = self.u8(p + 0xD);
@@ -559,7 +559,7 @@ impl<'a> Importer<'a> {
                 prev: gp(&self.maps, self.u32(g + 0xC)),
                 next_gx: gp(&self.maps, self.u32(g + 0x10)),
                 prev_gx: gp(&self.maps, self.u32(g + 0x14)),
-                proc: pp(&self.maps, self.u32(g + 0x18)),
+                proc: pp(&self.maps, self.u32(g + 0x18)).get(),
                 render: (render != 0).then_some(melee_sim::game::handles::CodeRef(render)),
                 gxlink_prios: u64::from(self.u32(g + 0x20)) << 32 | u64::from(self.u32(g + 0x24)),
                 obj,
@@ -568,15 +568,18 @@ impl<'a> Importer<'a> {
             self.game.world.gobjs[id.0] = gobj;
         }
         let w = &mut self.game.world;
-        let read_links =
-            |cap: &Capture, table: u32, n: usize, maps: &Maps| -> Vec<Option<GObjId>> {
-                (0..n as u32)
-                    .map(|i| {
-                        let a = cap.u32(table + 4 * i);
-                        (a != 0).then(|| maps.gobjs[&a])
-                    })
-                    .collect()
-            };
+        let read_links = |cap: &Capture,
+                          table: u32,
+                          n: usize,
+                          maps: &Maps|
+         -> Vec<melee_sim::hsd::gobj::OptGObjId> {
+            (0..n as u32)
+                .map(|i| {
+                    let a = cap.u32(table + 4 * i);
+                    ((a != 0).then(|| maps.gobjs[&a])).into()
+                })
+                .collect()
+        };
         let cap = self.cap;
         let plink_low = cap.u32(sym("plinklow_gobjs"));
         let gx_head = cap.u32(sym("HSD_GObjGXLinkHead"));
@@ -592,7 +595,7 @@ impl<'a> Importer<'a> {
             .copy_from_slice(&read_links(cap, gx_tail, n, &self.maps));
         for s in 0..PROC_PRIORITIES {
             let a = cap.u32(proc_heads + 4 * s as u32);
-            w.proc_head[s] = (a != 0).then(|| self.maps.procs[&a]);
+            w.proc_head[s] = ((a != 0).then(|| self.maps.procs[&a])).into();
         }
         let last = cap.u32(sym("HSD_GObj_ProcList"));
         for i in 0..w.proc_last.len() {

@@ -23,7 +23,7 @@ impl Running<'_> {
     #[doc(alias = "HSD_GObj_80390FC0")]
     #[doc(alias = "HSD_Init_803755A8")]
     pub fn render_frame(&mut self) {
-        let mut cur = self.game.world.gx_head[GX_LINKS];
+        let mut cur = self.game.world.gx_head[GX_LINKS].get();
         while let Some(g) = cur {
             if let Some(cb) = self.game.world.gobj(g).render {
                 let saved = self.game.world.rendering_camera.replace(g);
@@ -46,7 +46,7 @@ impl Running<'_> {
                 let mut link = 0;
                 while prios != 0 {
                     if prios & 1 != 0 {
-                        let mut cur = self.game.world.gx_head[link];
+                        let mut cur = self.game.world.gx_head[link].get();
                         while let Some(c) = cur {
                             if let Some(cb) = self.game.world.gobj(c).render {
                                 let saved = self.game.world.rendering.replace(c);

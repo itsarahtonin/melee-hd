@@ -2344,7 +2344,7 @@ fn chain_joints(g: &Game) -> Vec<String> {
     use melee_sim::hsd::jobj::INSTANCE;
     let jobjs = &g.objs.jobjs;
     let mut out = Vec::new();
-    let (mut at, mut i) = (g.world.plink_head[8], 0);
+    let (mut at, mut i) = (g.world.first_in(8), 0);
     while let Some(gobj) = at {
         at = g.world.gobjs[gobj.0].next;
         let n = i;

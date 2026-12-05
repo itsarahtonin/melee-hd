@@ -36,7 +36,7 @@ impl Running<'_> {
         let ls = &self.game.objs.lobjs;
         let mut fallback = None;
         let mut found = None;
-        let mut g = w.gx_head[FIGHTER_LIGHT_LINK];
+        let mut g = w.gx_head[FIGHTER_LIGHT_LINK].get();
         'gobjs: while let Some(lg) = g {
             let mut l = match w.gobj(lg).obj {
                 Some(crate::game::state::Obj::LObj(l)) => Some(l),

@@ -523,7 +523,7 @@ fn compare(ctx: &Ctx, w: &World<T>, step: usize) {
                 let mut pc = o.proc;
                 while let Some(y) = pc {
                     our_chain.push(y);
-                    pc = w.proc(y).child;
+                    pc = w.proc(y).child.get();
                 }
                 assert_eq!(our_chain, chain, "step {step}: processes of {x:?}");
                 for &y in &our_chain {
@@ -546,7 +546,7 @@ fn compare(ctx: &Ctx, w: &World<T>, step: usize) {
                         "step {step}: s_link of {y:?}"
                     );
                     assert_eq!(
-                        pr.prev,
+                        pr.prev.get(),
                         p(ctx.read_u32(pa + 8)),
                         "step {step}: prev of {y:?}"
                     );
@@ -566,7 +566,7 @@ fn compare(ctx: &Ctx, w: &World<T>, step: usize) {
             let mut c = w.first_proc(s as u8);
             while let Some(x) = c {
                 ours.push(x);
-                c = w.proc(x).next;
+                c = w.proc(x).next.get();
             }
             assert_eq!(ours, theirs, "step {step}: run order of priority {s}");
             for link in 0..64u32 {
@@ -606,7 +606,7 @@ fn live(w: &World<T>) -> (Vec<GObjId>, Vec<ProcId>) {
             let mut pc = w.gobj(x).proc;
             while let Some(y) = pc {
                 ps.push(y);
-                pc = w.proc(y).child;
+                pc = w.proc(y).child.get();
             }
             c = w.gobj(x).next;
         }

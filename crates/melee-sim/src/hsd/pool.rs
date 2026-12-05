@@ -71,6 +71,9 @@ struct Meta {
     free_at: u32,
     alloc_gen: u16,
     ever_freed: bool,
+    /// True while this slot sits in `Pool::fresh` (fits in `Meta`'s existing 1-byte padding so
+    /// `Pool::is_free` is O(1) without scanning `fresh`).
+    is_fresh: bool,
 }
 
 /// [`Meta`]'s `free_at` for a slot off the free list.
@@ -220,6 +223,7 @@ impl<T, const K: u8> Pool<T, K> {
             free_at: NOT_FREE,
             alloc_gen: 0,
             ever_freed: false,
+            is_fresh: false,
         });
         self.store.push(value);
         slot
@@ -273,6 +277,7 @@ impl<T, const K: u8> Pool<T, K> {
         } else {
             let at = self.fresh.iter().rposition(|&s| s == slot).unwrap();
             self.fresh.remove(at);
+            self.meta_mut(slot).is_fresh = false;
         }
         Some(slot)
     }
@@ -499,7 +504,9 @@ impl<T, const K: u8> Pool<T, K> {
     /// list runs out. The last one returned is taken first.
     pub fn free_fresh(&mut self, slot: u32) {
         self.fresh.push(slot);
-        self.meta_mut(slot).ever_freed = true;
+        let m = self.meta_mut(slot);
+        m.ever_freed = true;
+        m.is_fresh = true;
         self.used -= 1;
     }
 
@@ -507,8 +514,10 @@ impl<T, const K: u8> Pool<T, K> {
     /// outlive), a scene before's, or fresh.
     pub fn is_free(&self, slot: u32) -> bool {
         slot < self.base
-            || (slot < self.len()
-                && (self.meta(slot).free_at != NOT_FREE || self.fresh.contains(&slot)))
+            || (slot < self.len() && {
+                let m = self.meta(slot);
+                m.free_at != NOT_FREE || m.is_fresh
+            })
     }
 
     /// Whether `slot` is a scene before's, from before the pool was last made anew

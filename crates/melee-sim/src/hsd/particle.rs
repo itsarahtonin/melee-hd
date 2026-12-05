@@ -281,6 +281,47 @@ impl CmdList {
     }
 }
 
+/// The 65 particle banks (`[Option<Bank>; BANKS]`), kept behind [`crate::state_eq::Shared`] on
+/// [`Particles`] so match rollbacks share the ~3.9 KiB read-only table by `Arc` instead of
+/// copying it on every snapshot and restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParticleBanks(pub [Option<Bank>; BANKS]);
+
+impl Default for ParticleBanks {
+    fn default() -> Self {
+        ParticleBanks([None; BANKS])
+    }
+}
+
+impl std::ops::Deref for ParticleBanks {
+    type Target = [Option<Bank>; BANKS];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ParticleBanks {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl crate::state_eq::StateEq for ParticleBanks {
+    fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
+        self.0.state_diff(&other.0)
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<crate::state_eq::Diff>) {
+        self.0.state_diffs(&other.0, out);
+    }
+
+    fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {
+        self.0.state_hash(h);
+    }
+}
+
 /// The particle pool (`hsd_804D0F60`) and particle.c's globals.
 #[derive(melee_derive::CloneFrom, Debug, melee_derive::StateEq)]
 pub struct Particles {
@@ -290,7 +331,7 @@ pub struct Particles {
     /// Live particles (`hsd_804D78E2`) and the most at once (`numPeakParticles`).
     pub live: u16,
     pub peak: u16,
-    pub banks: [Option<Bank>; BANKS],
+    pub banks: crate::state_eq::Shared<ParticleBanks>,
     /// Joints particles aim at and drag (`hsd_804D08E8`), each referenced.
     pub point_jobjs: [Option<JObjId>; POINT_JOBJS],
     /// The callback table (`psCallback`): empty, since the game never sets one.
@@ -318,7 +359,7 @@ impl Default for Particles {
             links: [None; LINKS],
             live: 0,
             peak: 0,
-            banks: [None; BANKS],
+            banks: crate::state_eq::Shared::default(),
             point_jobjs: [None; POINT_JOBJS],
             callbacks: Vec::new(),
             spawn_gens: Vec::new(),

@@ -448,7 +448,7 @@ pub struct Game {
     /// and VS mode's scene data (`gmvsmelee.c`).
     pub charsel: crate::state_eq::Shared<super::mn::charsel::CharSel>,
     pub stagesel: crate::state_eq::Shared<super::mn::stagesel::StageSel>,
-    pub vs_melee: super::gm::vs_melee::VsMelee,
+    pub vs_melee: crate::state_eq::Shared<super::gm::vs_melee::VsMelee>,
     /// The results screen's statics (`gmresult.c`, `gm_1798.c`).
     pub results: crate::state_eq::Shared<super::gm::results_scene::Results>,
     /// The Options menus' statics and user data (`mnvibration.c`, `mnsound.c`,

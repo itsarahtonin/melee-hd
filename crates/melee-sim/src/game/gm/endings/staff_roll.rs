@@ -572,10 +572,10 @@ impl Running<'_> {
         self.render_links(gobj, 7);
         crate::hsd::display::fog_set(&mut self.game.objs, None);
         let saved = self.game.objs.cobjs[c].view_mtx.copied();
-        let mut cur = self.game.world.gx_head[9];
+        let mut cur = self.game.world.first_rendered(9);
         while let Some(g) = cur {
             assert!(
-                Some(g) == self.game.world.gx_head[9],
+                Some(g) == self.game.world.first_rendered(9),
                 "the original's assertion failed: gobj == HSD_GObjGXLinkHead[Gm_GObj_GXLink_PlyCursor]"
             );
             let s = &self.game.endings.staff_roll;
