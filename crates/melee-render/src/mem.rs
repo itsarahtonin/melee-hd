@@ -282,6 +282,10 @@ pub struct Space {
     write_gen: AtomicU64,
     /// Lock-free mirror of `ranges.reclaims`, updated under `ranges` write lock before release.
     reclaims: AtomicU64,
+    /// Lock-free mirror of `ranges.frame`, updated in [`Space::begin_frame`].
+    frame: AtomicU32,
+    /// Unique per-`Space` identity for per-frame archive-base caches.
+    id: u64,
 }
 
 /// Per-`Space` generation prefix so two distinct `Space` instances never share a `write_gen` value.
@@ -289,6 +293,7 @@ static NEXT_SPACE_GEN: AtomicU64 = AtomicU64::new(1);
 
 impl Default for Space {
     fn default() -> Self {
+        let id = NEXT_SPACE_GEN.fetch_add(1, Ordering::Relaxed);
         Space {
             ranges: RwLock::new(Ranges {
                 next: ARCHIVE_BASE,
@@ -301,8 +306,10 @@ impl Default for Space {
             dol: Vec::new(),
             overlay: Mutex::new(Vec::new()),
             overlaid: AtomicBool::new(false),
-            write_gen: AtomicU64::new(NEXT_SPACE_GEN.fetch_add(1, Ordering::Relaxed) << 36),
+            write_gen: AtomicU64::new(id << 36),
             reclaims: AtomicU64::new(0),
+            frame: AtomicU32::new(0),
+            id,
         }
     }
 }
@@ -346,11 +353,22 @@ impl Space {
         let mut ranges = self.ranges.write().unwrap();
         ranges.frame = ranges.frame.wrapping_add(1);
         let frame = ranges.frame;
+        self.frame.store(frame, Ordering::Release);
         for a in keep.iter().flatten() {
             if let Some(Some(slot)) = ranges.slots.get_mut(usize::from(a.0)) {
                 slot.used.store(frame, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Lock-free `(space_id, frame, reclaims)` stamp for per-frame archive-base caches.
+    #[inline]
+    pub fn archive_epoch(&self) -> (u64, u32, u64) {
+        (
+            self.id,
+            self.frame.load(Ordering::Acquire),
+            self.reclaims.load(Ordering::Acquire),
+        )
     }
 
     /// The address of a place in an archive, giving the archive its range if it has none.

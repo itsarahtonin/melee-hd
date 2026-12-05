@@ -214,7 +214,8 @@ impl Ctx<'_> {
         let data = self.data;
         let (image, tex_w) = match o.image {
             Image::Data(d) => (
-                data.ptr(d).map_or(0, |p| self.space.addr(data, p)),
+                data.ptr(d)
+                    .map_or(0, |p| self.hsd.archive_bases.addr(self.space, data, p)),
                 tx.width,
             ),
             Image::Buffer { addr, .. } => (self.decoded_image(addr).unwrap_or(0), tx.width),
@@ -258,7 +259,9 @@ impl Ctx<'_> {
         let mut tlutobj = TlutObj::default();
         match tx.tlut {
             Some(t) => {
-                let lut = data.ptr(t).map_or(0, |p| self.space.addr(data, p));
+                let lut = data
+                    .ptr(t)
+                    .map_or(0, |p| self.hsd.archive_bases.addr(self.space, data, p));
                 self.gx
                     .init_tlut_obj(&mut tlutobj, lut, data.u32(t.at(4)), data.u16(t.at(0xC)));
                 self.gx.init_tex_obj_ci(

@@ -873,7 +873,8 @@ impl<'a> Ctx<'a> {
                 let mut obj = TlutObj::default();
                 let n = if fmt == GX_TF_C4 { 0x10 } else { 0x100 };
                 let tlut_fmt = u32::from(data.u32(g.at(8)) as u8);
-                gx.init_tlut_obj(&mut obj, space.addr(data, t), tlut_fmt, n);
+                let addr = self.hsd.archive_bases.addr(space, data, t);
+                gx.init_tlut_obj(&mut obj, addr, tlut_fmt, n);
                 gx.load_tlut(&obj, GX_TLUT0);
             }
             d.image = None;
@@ -882,7 +883,7 @@ impl<'a> Ctx<'a> {
             && d.image != image
         {
             d.image = image;
-            let ptr = space.addr(data, img);
+            let ptr = self.hsd.archive_bases.addr(space, data, img);
             let (w, h) = (width as u16, height as u16);
             match fmt {
                 GX_TF_C4 | GX_TF_C8 => gx.init_tex_obj_ci(

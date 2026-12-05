@@ -17,7 +17,7 @@ impl Ctx<'_> {
         let a = *self.game.data_menus.album.desc(d)?;
         let data = self.data;
         let ptr = match a.texels {
-            AlbumTexels::Data(t) => self.space.addr(data, t),
+            AlbumTexels::Data(t) => self.hsd.archive_bases.addr(self.space, data, t),
             AlbumTexels::Buffer(b) => self.decoded_image(b)?,
         };
         Some(Image {

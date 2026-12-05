@@ -279,8 +279,10 @@ impl<'a> Ctx<'a> {
                     return Some(img);
                 }
                 let data = self.data;
+                let ptr = data.ptr(d)?;
+                let ptr = self.hsd.archive_bases.addr(self.space, data, ptr);
                 Some(Image {
-                    ptr: self.space.addr(data, data.ptr(d)?),
+                    ptr,
                     width: data.u16(d.at(4)),
                     height: data.u16(d.at(6)),
                     format: data.u32(d.at(8)),
@@ -488,7 +490,9 @@ impl<'a> Ctx<'a> {
                             tlut_name - 1
                         };
                         let mut tlutobj = TlutObj::default();
-                        let lut = data.ptr(tlut).map_or(0, |p| self.space.addr(data, p));
+                        let lut = data
+                            .ptr(tlut)
+                            .map_or(0, |p| self.hsd.archive_bases.addr(self.space, data, p));
                         self.gx
                             .init_tlut_obj(&mut tlutobj, lut, data.u32(tlut.at(4)), n_entries);
                         self.gx.load_tlut(&tlutobj, name);
@@ -746,12 +750,9 @@ impl<'a> Ctx<'a> {
             self.shape_anim_disp(p, verts, display, n_display);
             return;
         }
-        let verts_base = self.setup_array_desc(verts);
+        self.setup_array_desc(verts);
         self.setup_vtx_desc(verts);
-        let addr = match verts_base {
-            Some(base) if display.archive == verts.archive => base + display.offset,
-            _ => self.space.addr(self.data, display),
-        };
+        let addr = self.hsd.archive_bases.addr(self.space, self.data, display);
         if self.hsd.debug_dl {
             let mut b = vec![0u8; (usize::from(n_display) << 5).min(4096)];
             self.space.read(self.data, addr, &mut b);
@@ -794,7 +795,8 @@ impl<'a> Ctx<'a> {
                 let base = match a.array_offset {
                     Some(off) => {
                         let ab = *archive_base.get_or_insert_with(|| {
-                            self.space.addr(
+                            self.hsd.archive_bases.addr(
+                                self.space,
                                 data,
                                 DataRef {
                                     archive: verts.archive,
@@ -1196,12 +1198,10 @@ impl<'a> Ctx<'a> {
     }
 
     /// `setupArrayDesc`: the arrays of a vertex description, unless it was the last one set.
-    /// Returns the mapped base address of `verts.archive` when at least one array attribute was
-    /// resolved so [`Self::shape`] can reuse it for a display list in the same archive.
     #[doc(alias = "setupArrayDesc")]
-    fn setup_array_desc(&mut self, verts: DataRef) -> Option<u32> {
+    fn setup_array_desc(&mut self, verts: DataRef) {
         if self.hsd.prev_array == Some(verts) {
-            return None;
+            return;
         }
         let data = self.data;
         let span = self.hsd.vtx_descs.get_or_decode(data, verts);
@@ -1211,7 +1211,8 @@ impl<'a> Ctx<'a> {
                 let base = match a.array_offset {
                     Some(off) => {
                         let ab = *archive_base.get_or_insert_with(|| {
-                            self.space.addr(
+                            self.hsd.archive_bases.addr(
+                                self.space,
                                 data,
                                 DataRef {
                                     archive: verts.archive,
@@ -1228,7 +1229,6 @@ impl<'a> Ctx<'a> {
         }
         self.gx.arrays_of = Some(verts);
         self.hsd.prev_array = Some(verts);
-        archive_base
     }
 
     /// `setupVtxDesc`.

@@ -7,9 +7,111 @@ use std::sync::Arc;
 
 use melee_gx::texture::{self, Image};
 use melee_gx::{Memory, State};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{PHYS_MASK, Renderer, bits, copy, gpu_time, hash_bytes, lost, made};
+
+/// GPU-resident EFB copies indexed by base address, maintaining a `[min_start, max_end)` byte
+/// envelope so non-overlapping texture lookups skip scanning the map completely.
+pub(crate) struct GpuCopies {
+    map: FxHashMap<u32, copy::Copied>,
+    min_start: u32,
+    max_end: u32,
+}
+
+impl Default for GpuCopies {
+    fn default() -> Self {
+        Self {
+            map: FxHashMap::default(),
+            min_start: u32::MAX,
+            max_end: 0,
+        }
+    }
+}
+
+impl std::ops::Index<&u32> for GpuCopies {
+    type Output = copy::Copied;
+
+    fn index(&self, key: &u32) -> &Self::Output {
+        &self.map[key]
+    }
+}
+
+impl GpuCopies {
+    #[inline]
+    pub(crate) fn may_overlap_range(&self, start: u32, end: u32) -> bool {
+        !self.map.is_empty() && start < end && end > self.min_start && start < self.max_end
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, addr: &u32) -> Option<&copy::Copied> {
+        self.map.get(addr)
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, addr: &u32) -> bool {
+        self.map.contains_key(addr)
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::collections::hash_map::Iter<'_, u32, copy::Copied> {
+        self.map.iter()
+    }
+
+    #[inline]
+    pub(crate) fn values(&self) -> std::collections::hash_map::Values<'_, u32, copy::Copied> {
+        self.map.values()
+    }
+
+    pub(crate) fn insert(&mut self, addr: u32, copied: copy::Copied) -> Option<copy::Copied> {
+        let (s, e) = copied.footprint.span();
+        let prev = self.map.insert(addr, copied);
+        if prev.is_some() {
+            self.recompute_bounds();
+        } else if s < e {
+            self.min_start = self.min_start.min(s);
+            self.max_end = self.max_end.max(e);
+        }
+        prev
+    }
+
+    pub(crate) fn remove(&mut self, addr: &u32) -> Option<copy::Copied> {
+        let removed = self.map.remove(addr);
+        if removed.is_some() {
+            self.recompute_bounds();
+        }
+        removed
+    }
+
+    pub(crate) fn retain(&mut self, f: impl FnMut(&u32, &mut copy::Copied) -> bool) {
+        let before = self.map.len();
+        self.map.retain(f);
+        if self.map.len() != before {
+            self.recompute_bounds();
+        }
+    }
+
+    pub(crate) fn drain(&mut self) -> std::collections::hash_map::Drain<'_, u32, copy::Copied> {
+        self.min_start = u32::MAX;
+        self.max_end = 0;
+        self.map.drain()
+    }
+
+    fn recompute_bounds(&mut self) {
+        let mut min_s = u32::MAX;
+        let mut max_e = 0u32;
+        for c in self.map.values() {
+            let (s, e) = c.footprint.span();
+            if s < e {
+                min_s = min_s.min(s);
+                max_e = max_e.max(e);
+            }
+        }
+        self.min_start = min_s;
+        self.max_end = max_e;
+    }
+}
 
 pub(crate) struct TexEntry {
     pub(crate) view: wgpu::TextureView,
@@ -383,15 +485,17 @@ impl Renderer {
         // Any GPU-resident copy overlapping the sampled byte range (e.g. a later copy written into
         // the middle/tail of an earlier texture) must be materialized before hashing/reading RAM.
         let sample_end = image.address.saturating_add(size);
-        let overlapping: Vec<u32> = self
-            .gpu_copies
-            .iter()
-            .filter(|(_, c)| c.footprint.overlaps_range(image.address, sample_end))
-            .map(|(&addr, _)| addr)
-            .collect();
-        for addr in overlapping {
-            self.note("EFB copy read back for overlapping sample");
-            self.materialize(addr);
+        if self.gpu_copies.may_overlap_range(image.address, sample_end) {
+            let mut overlapping = Vec::new();
+            for (&addr, c) in self.gpu_copies.iter() {
+                if c.footprint.overlaps_range(image.address, sample_end) {
+                    overlapping.push(addr);
+                }
+            }
+            for addr in overlapping {
+                self.note("EFB copy read back for overlapping sample");
+                self.materialize(addr);
+            }
         }
         // Bytes the host holds as they are and no copy lies over never change: their hash
         // is kept.
@@ -548,26 +652,28 @@ impl Renderer {
         // sampling an earlier copy can never serve stale pre-overwrite pixels or lose its tail.
         let (new_start, new_end) = r.footprint.span();
         let new_contiguous = r.footprint.is_contiguous();
-        let overlaps: Vec<(u32, bool)> = self
-            .gpu_copies
-            .iter()
-            .filter(|&(&a, c)| {
-                if a == address {
+        if self.gpu_copies.may_overlap_range(new_start, new_end)
+            || self.gpu_copies.get(&address).is_some()
+        {
+            let mut overlaps = Vec::new();
+            for (&a, c) in self.gpu_copies.iter() {
+                let is_overlap = if a == address {
                     !(new_contiguous && c.footprint.covered_by_range(new_start, new_end))
                 } else {
                     c.footprint.overlaps(&r.footprint)
+                };
+                if is_overlap {
+                    let covered =
+                        new_contiguous && c.footprint.covered_by_range(new_start, new_end);
+                    overlaps.push((a, covered));
                 }
-            })
-            .map(|(&a, c)| {
-                let covered = new_contiguous && c.footprint.covered_by_range(new_start, new_end);
-                (a, covered)
-            })
-            .collect();
-        for (other, covered) in overlaps {
-            if covered {
-                self.gpu_copies.remove(&other);
-            } else {
-                self.materialize(other);
+            }
+            for (other, covered) in overlaps {
+                if covered {
+                    self.gpu_copies.remove(&other);
+                } else {
+                    self.materialize(other);
+                }
             }
         }
         let live = |id: u32| matches!(self.textures.get(id as usize), Some(Some(_)));

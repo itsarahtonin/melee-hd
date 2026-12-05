@@ -412,7 +412,7 @@ pub struct Renderer {
     written: Vec<(u32, Vec<u8>)>,
     /// Copies from the EFB kept on the GPU instead, by the address they copied to.
     copier: Option<copy::Copier>,
-    gpu_copies: FxHashMap<u32, copy::Copied>,
+    gpu_copies: textures::GpuCopies,
     /// Total decoded texel bytes currently held in `self.textures` (excluding EFB copies).
     decoded_bytes: u64,
     /// `decoded_bytes` at the last over-budget eviction attempt that freed nothing, so
@@ -718,7 +718,7 @@ impl Renderer {
             copies_made: 0,
             written: Vec::new(),
             copier: None,
-            gpu_copies: FxHashMap::default(),
+            gpu_copies: textures::GpuCopies::default(),
             decoded_bytes: 0,
             evict_stalled_bytes: 0,
             depth_reader: None,
@@ -1130,22 +1130,22 @@ impl Renderer {
                     let w_contiguous = written.is_contiguous();
                     self.materials
                         .forget(w_start & PHYS_MASK, w_end & PHYS_MASK);
-                    let overlaps: Vec<(u32, bool)> = self
-                        .gpu_copies
-                        .iter()
-                        .filter(|(_, c)| c.footprint.overlaps(&written))
-                        .map(|(&a, c)| {
-                            (
-                                a,
-                                w_contiguous && c.footprint.covered_by_range(w_start, w_end),
-                            )
-                        })
-                        .collect();
-                    for (addr, covered) in overlaps {
-                        if covered {
-                            self.gpu_copies.remove(&addr);
-                        } else {
-                            self.materialize(addr);
+                    if self.gpu_copies.may_overlap_range(w_start, w_end) {
+                        let mut overlaps = Vec::new();
+                        for (&a, c) in self.gpu_copies.iter() {
+                            if c.footprint.overlaps(&written) {
+                                overlaps.push((
+                                    a,
+                                    w_contiguous && c.footprint.covered_by_range(w_start, w_end),
+                                ));
+                            }
+                        }
+                        for (addr, covered) in overlaps {
+                            if covered {
+                                self.gpu_copies.remove(&addr);
+                            } else {
+                                self.materialize(addr);
+                            }
                         }
                     }
                     for (i, row) in e.rows.into_iter().enumerate() {

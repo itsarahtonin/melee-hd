@@ -204,7 +204,7 @@ impl Ctx<'_> {
             Some(ImageRef::Data(d)) => {
                 let data = self.data;
                 data.ptr(d).map(|ptr| Image {
-                    ptr: self.space.addr(data, ptr),
+                    ptr: self.hsd.archive_bases.addr(self.space, data, ptr),
                     width: data.u16(d.at(4)),
                     height: data.u16(d.at(6)),
                     format: data.u32(d.at(8)),

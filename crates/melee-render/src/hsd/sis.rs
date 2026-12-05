@@ -121,7 +121,7 @@ impl Ctx<'_> {
         gx.set_tev_alpha_in(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_TEXA, GX_CA_A0, GX_CA_ZERO);
         let font = game.sis.font_tables[usize::from(text.font)]
             .and_then(|t| self.data.ptr(t))
-            .map(|images| self.space.addr(self.data, images));
+            .map(|images| self.hsd.archive_bases.addr(self.space, self.data, images));
         let from_rects = blended.as_ref().and_then(|x| x.from_rects);
         let blend_t = blended.as_ref().map_or(1.0, |x| x.t);
         for (idx, g) in d.glyphs.iter().enumerate() {

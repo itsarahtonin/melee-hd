@@ -64,6 +64,9 @@ pub struct Hsd {
     /// Bounded cache of decoded immutable `HSD_VtxDescList` records keyed by
     /// `(archive.serial(), offset)`.
     pub(crate) vtx_descs: VtxDescCache,
+    /// Per-frame lock-free cache of mapped archive base addresses from [`crate::mem::Space::addr`],
+    /// auto-invalidated on every `Space::begin_frame`, archive reclaim, or `Space` change.
+    pub(crate) archive_bases: ArchiveBaseCache,
     /// The shapes' matrix marks (`mtx_mark[2]`), which `HSD_PObjSetMtxMark` never stores
     /// for the slots HAL passes, so they stay as `HSD_PObjClearMtxMark` left them: no
     /// joint's, with the mark it was given.
@@ -182,6 +185,57 @@ pub(crate) struct VtxAttr {
 
 /// Maximum cached `HSD_VtxDescList` descriptors retained in [`VtxDescCache`].
 const MAX_VTX_DESCS: usize = 4096;
+/// Maximum cached `ArchiveId` slot cached inline in [`ArchiveBaseCache`].
+const MAX_CACHED_ARCHIVE_ID: usize = 4096;
+
+/// Per-frame archive base-address cache avoiding repeated `Space::ranges` `RwLock` reads and
+/// `slot.used` stores for the same archive within a single frame.
+#[derive(Default)]
+pub(crate) struct ArchiveBaseCache {
+    epoch: (u64, u32, u64),
+    bases: Vec<u32>,
+}
+
+impl ArchiveBaseCache {
+    #[inline]
+    pub(crate) fn addr(
+        &mut self,
+        space: &crate::mem::Space,
+        data: &melee_data::archive::Archives,
+        r: DataRef,
+    ) -> u32 {
+        let epoch = space.archive_epoch();
+        if epoch != self.epoch {
+            self.bases.fill(0);
+            self.epoch = epoch;
+        }
+        let idx = usize::from(r.archive.0);
+        if let Some(&base) = self.bases.get(idx)
+            && base != 0
+        {
+            return base + r.offset;
+        }
+        let base = space.addr(
+            data,
+            DataRef {
+                archive: r.archive,
+                offset: 0,
+            },
+        );
+        let after = space.archive_epoch();
+        if after != self.epoch {
+            self.bases.fill(0);
+            self.epoch = after;
+        }
+        if idx < MAX_CACHED_ARCHIVE_ID {
+            if self.bases.len() <= idx {
+                self.bases.resize(idx + 1, 0);
+            }
+            self.bases[idx] = base;
+        }
+        base + r.offset
+    }
+}
 
 /// Bounded cache of decoded immutable `HSD_VtxDescList` records keyed by
 /// `(archive.serial(), offset)`, with a 1-slot front cache for back-to-back
@@ -191,6 +245,9 @@ pub(crate) struct VtxDescCache {
     map: rustc_hash::FxHashMap<(u64, u32), (u32, u16)>,
     attrs: Vec<VtxAttr>,
     last: Option<((u64, u32), (u32, u16))>,
+    /// Start index of a transient uncached decode (when `start`/`len` overflowed `u32`/`u16`)
+    /// so the next lookup truncates it instead of leaking `attrs`.
+    transient_start: Option<usize>,
 }
 
 impl VtxDescCache {
@@ -200,6 +257,9 @@ impl VtxDescCache {
         data: &melee_data::archive::Archives,
         verts: DataRef,
     ) -> (usize, usize) {
+        if let Some(start) = self.transient_start.take() {
+            self.attrs.truncate(start);
+        }
         let key = (data.get(verts.archive).serial(), verts.offset);
         if let Some((k, (start, len))) = self.last
             && k == key
@@ -246,6 +306,8 @@ impl VtxDescCache {
         if let (Ok(s), Ok(l)) = (u32::try_from(start), u16::try_from(len)) {
             self.map.insert(key, (s, l));
             self.last = Some((key, (s, l)));
+        } else {
+            self.transient_start = Some(start);
         }
         (start, len)
     }
@@ -730,5 +792,146 @@ mod vtx_desc_cache_tests {
         );
         assert_eq!(cache.slice(s3)[0].stride, 16);
         assert_eq!(cache.map.len(), 1);
+    }
+
+    #[test]
+    fn vtx_desc_cache_reclaims_transient_oversized_decode() {
+        // Build an archive with u16::MAX + 1 attributes so it cannot be stored in `map`.
+        let count = usize::from(u16::MAX) + 1;
+        let mut data = vec![0u8; (count + 1) * 0x18];
+        for i in 0..count {
+            let off = i * 0x18;
+            data[off..off + 4].copy_from_slice(&9u32.to_be_bytes());
+            data[off + 4..off + 8].copy_from_slice(&crate::gx::enums::GX_DIRECT.to_be_bytes());
+        }
+        let term = count * 0x18;
+        data[term..term + 4].copy_from_slice(&crate::gx::enums::GX_VA_NULL.to_be_bytes());
+        let mut file = vec![0u8; 0x20];
+        file.extend_from_slice(&data);
+        let len = file.len() as u32;
+        file[..4].copy_from_slice(&len.to_be_bytes());
+        file[4..8].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        let big = Archive::parse(&file).expect("valid oversized DAT");
+
+        let mut archives = Archives::default();
+        let small_id = archives.add(make_vtx_archive(12, 0x30));
+        let big_id = archives.add(big);
+
+        let mut cache = VtxDescCache::default();
+        let _ = cache.get_or_decode(
+            &archives,
+            DataRef {
+                archive: small_id,
+                offset: 0,
+            },
+        );
+        let before = cache.attrs.len();
+        let span_big = cache.get_or_decode(
+            &archives,
+            DataRef {
+                archive: big_id,
+                offset: 0,
+            },
+        );
+        assert_eq!(cache.slice(span_big).len(), count);
+        assert!(cache.transient_start.is_some());
+        // The next lookup truncates the transient oversized decode without losing cached entries.
+        let s_small = cache.get_or_decode(
+            &archives,
+            DataRef {
+                archive: small_id,
+                offset: 0,
+            },
+        );
+        assert_eq!(cache.slice(s_small)[0].stride, 12);
+        assert_eq!(cache.attrs.len(), before);
+        assert!(cache.transient_start.is_none());
+    }
+
+    #[test]
+    fn archive_base_cache_tracks_space_identity_frames_and_reclaims() {
+        let mut archives = Archives::default();
+        let id0 = archives.add(make_vtx_archive(12, 0x30));
+        let id1 = archives.add(make_vtx_archive(24, 0x40));
+        let space_a = crate::mem::Space::default();
+        let space_b = crate::mem::Space::default();
+        let mut cache = ArchiveBaseCache::default();
+
+        // Populate space_a with id0 then id1; space_b in reverse order so id0 gets distinct bases.
+        space_a.begin_frame(&[]);
+        let a0 = cache.addr(
+            &space_a,
+            &archives,
+            DataRef {
+                archive: id0,
+                offset: 0x10,
+            },
+        );
+        assert_eq!(
+            a0,
+            space_a.addr(
+                &archives,
+                DataRef {
+                    archive: id0,
+                    offset: 0x10
+                }
+            )
+        );
+        // Hit in same frame for a different offset of the same archive.
+        assert_eq!(
+            cache.addr(
+                &space_a,
+                &archives,
+                DataRef {
+                    archive: id0,
+                    offset: 0x20
+                }
+            ),
+            a0 + 0x10
+        );
+
+        // Switching to a different Space invalidates the cache immediately even at the same frame.
+        space_b.begin_frame(&[]);
+        let _ = space_b.addr(
+            &archives,
+            DataRef {
+                archive: id1,
+                offset: 0,
+            },
+        );
+        let b0 = cache.addr(
+            &space_b,
+            &archives,
+            DataRef {
+                archive: id0,
+                offset: 0x10,
+            },
+        );
+        assert_ne!(b0, a0);
+        assert_eq!(
+            b0,
+            space_b.addr(
+                &archives,
+                DataRef {
+                    archive: id0,
+                    offset: 0x10
+                }
+            )
+        );
+
+        // Advancing frame invalidates the cache so Space::addr stamps the new frame on first use.
+        space_b.begin_frame(&[]);
+        assert_eq!(
+            cache.addr(
+                &space_b,
+                &archives,
+                DataRef {
+                    archive: id0,
+                    offset: 0x10
+                }
+            ),
+            b0
+        );
+        assert_eq!(cache.epoch, space_b.archive_epoch());
     }
 }
