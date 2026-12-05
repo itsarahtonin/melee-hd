@@ -557,6 +557,12 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
             ticks[*tick]
         );
     }
+    if checked == 0 {
+        eprintln!(
+            "{replay_path}: aligned at frame {first_frame} (tick {first_tick}) but checked 0 frames"
+        );
+        return ExitCode::FAILURE;
+    }
     if differ.is_empty() {
         ExitCode::SUCCESS
     } else {

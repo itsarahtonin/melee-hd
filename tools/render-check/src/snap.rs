@@ -633,68 +633,74 @@ fn align_region<T: Eq + std::hash::Hash>(
     let (mid_n, mid_m) = (ma.len(), mb.len());
     let base_a = off_a + prefix;
     let base_b = off_b + prefix;
-    let cells = mid_n.checked_add(1).and_then(|r| r.checked_mul(mid_m + 1));
-    if cells.is_some_and(|c| c <= MAX_LCS_CELLS) {
-        // lcs[i][j]: the longest common subsequence of ma[i..] and mb[j..].
-        let mut lcs = vec![0u32; (mid_n + 1) * (mid_m + 1)];
-        let at = |i: usize, j: usize| i * (mid_m + 1) + j;
-        for i in (0..mid_n).rev() {
-            for j in (0..mid_m).rev() {
-                lcs[at(i, j)] = if ma[i] == mb[j] {
-                    lcs[at(i + 1, j + 1)] + 1
+    if mid_n == 0 {
+        out.extend((0..mid_m).map(|j| (None, Some(base_b + j))));
+    } else if mid_m == 0 {
+        out.extend((0..mid_n).map(|i| (Some(base_a + i), None)));
+    } else {
+        let cells = mid_n.checked_add(1).and_then(|r| r.checked_mul(mid_m + 1));
+        if cells.is_some_and(|c| c <= MAX_LCS_CELLS) {
+            // lcs[i][j]: the longest common subsequence of ma[i..] and mb[j..].
+            let mut lcs = vec![0u32; (mid_n + 1) * (mid_m + 1)];
+            let at = |i: usize, j: usize| i * (mid_m + 1) + j;
+            for i in (0..mid_n).rev() {
+                for j in (0..mid_m).rev() {
+                    lcs[at(i, j)] = if ma[i] == mb[j] {
+                        lcs[at(i + 1, j + 1)] + 1
+                    } else {
+                        lcs[at(i + 1, j)].max(lcs[at(i, j + 1)])
+                    };
+                }
+            }
+            let (mut i, mut j) = (0, 0);
+            while i < mid_n && j < mid_m {
+                if ma[i] == mb[j] {
+                    out.push((Some(base_a + i), Some(base_b + j)));
+                    i += 1;
+                    j += 1;
+                } else if lcs[at(i + 1, j)] >= lcs[at(i, j + 1)] {
+                    out.push((Some(base_a + i), None));
+                    i += 1;
                 } else {
-                    lcs[at(i + 1, j)].max(lcs[at(i, j + 1)])
-                };
+                    out.push((None, Some(base_b + j)));
+                    j += 1;
+                }
             }
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < mid_n && j < mid_m {
-            if ma[i] == mb[j] {
-                out.push((Some(base_a + i), Some(base_b + j)));
-                i += 1;
-                j += 1;
-            } else if lcs[at(i + 1, j)] >= lcs[at(i, j + 1)] {
-                out.push((Some(base_a + i), None));
-                i += 1;
+            out.extend((i..mid_n).map(|i| (Some(base_a + i), None)));
+            out.extend((j..mid_m).map(|j| (None, Some(base_b + j))));
+        } else if depth > 0 {
+            // Patience-diff unique-anchor splitting before falling back to local lookahead so large
+            // interior shifts (> WINDOW) stay accurately aligned without quadratic memory.
+            let anchors = unique_anchor_lis(ma, mb);
+            if anchors.is_empty() {
+                align_window(ma, mb, base_a, base_b, out);
             } else {
-                out.push((None, Some(base_b + j)));
-                j += 1;
-            }
-        }
-        out.extend((i..mid_n).map(|i| (Some(base_a + i), None)));
-        out.extend((j..mid_m).map(|j| (None, Some(base_b + j))));
-    } else if depth > 0 {
-        // Patience-diff unique-anchor splitting before falling back to local lookahead so large
-        // interior shifts (> WINDOW) stay accurately aligned without quadratic memory.
-        let anchors = unique_anchor_lis(ma, mb);
-        if anchors.is_empty() {
-            align_window(ma, mb, base_a, base_b, out);
-        } else {
-            let (mut pa, mut pb) = (0, 0);
-            for (ai, bi) in anchors {
+                let (mut pa, mut pb) = (0, 0);
+                for (ai, bi) in anchors {
+                    align_region(
+                        &ma[pa..ai],
+                        &mb[pb..bi],
+                        base_a + pa,
+                        base_b + pb,
+                        depth - 1,
+                        out,
+                    );
+                    out.push((Some(base_a + ai), Some(base_b + bi)));
+                    pa = ai + 1;
+                    pb = bi + 1;
+                }
                 align_region(
-                    &ma[pa..ai],
-                    &mb[pb..bi],
+                    &ma[pa..],
+                    &mb[pb..],
                     base_a + pa,
                     base_b + pb,
                     depth - 1,
                     out,
                 );
-                out.push((Some(base_a + ai), Some(base_b + bi)));
-                pa = ai + 1;
-                pb = bi + 1;
             }
-            align_region(
-                &ma[pa..],
-                &mb[pb..],
-                base_a + pa,
-                base_b + pb,
-                depth - 1,
-                out,
-            );
+        } else {
+            align_window(ma, mb, base_a, base_b, out);
         }
-    } else {
-        align_window(ma, mb, base_a, base_b, out);
     }
     for k in 0..suffix {
         out.push((Some(off_a + n - suffix + k), Some(off_b + m - suffix + k)));

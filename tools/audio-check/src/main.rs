@@ -131,11 +131,13 @@ fn write_wav(path: &str, s: &[Sample]) -> std::io::Result<()> {
 }
 
 /// Where `ours[0]` falls in `theirs`: the first stretch of ours that isn't silent, found
-/// exactly if it can be, else by the best normalized cross-correlation of its left channel.
+/// exactly if it can be, else by the best normalized stereo cross-correlation.
 fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     const N: usize = 1024;
 
-    let start = ours.iter().position(|s| s[0].unsigned_abs() > 64)?;
+    let start = ours
+        .iter()
+        .position(|s| s[0].unsigned_abs().max(s[1].unsigned_abs()) > 64)?;
     let w = ours.get(start..start + N)?;
     // `compare` requires at least 90% of `ours` to overlap `theirs[offset..]`; restrict candidate
     // offsets to that valid window so a matching snippet near the tail cannot mask a valid match.
@@ -176,32 +178,29 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
         return Some((offset, "exactly"));
     }
 
-    let mut w_l = [0i16; N];
+    let sample_sq =
+        |s: Sample| i64::from(s[0]) * i64::from(s[0]) + i64::from(s[1]) * i64::from(s[1]);
     let mut w_energy = 0i64;
-    for (dst, s) in w_l.iter_mut().zip(w) {
-        *dst = s[0];
-        w_energy += i64::from(s[0]) * i64::from(s[0]);
+    for &s in w {
+        w_energy += sample_sq(s);
     }
-    let theirs_l: Vec<i16> = theirs.iter().map(|s| s[0]).collect();
 
     let mut energy = 0i64;
-    for &x in &theirs_l[start..start + N] {
-        energy += i64::from(x) * i64::from(x);
+    for &s in &theirs[start..start + N] {
+        energy += sample_sq(s);
     }
     let mut best: Option<(f64, usize)> = None;
     for o in start..=last {
         if o > start {
-            let old = i64::from(theirs_l[o - 1]);
-            let new = i64::from(theirs_l[o + N - 1]);
-            energy += new * new - old * old;
+            energy += sample_sq(theirs[o + N - 1]) - sample_sq(theirs[o - 1]);
         }
         if energy == 0 {
             continue;
         }
-        let t = &theirs_l[o..o + N];
+        let t = &theirs[o..o + N];
         let mut dot = 0i64;
-        for (&a, &b) in w_l.iter().zip(t) {
-            dot += i64::from(a) * i64::from(b);
+        for (&a, &b) in w.iter().zip(t) {
+            dot += i64::from(a[0]) * i64::from(b[0]) + i64::from(a[1]) * i64::from(b[1]);
         }
         if dot <= 0 {
             continue;
@@ -655,6 +654,20 @@ mod tests {
         assert_eq!(
             align(&long_ours, &exact_vs_mismatch),
             Some((2048, "exactly"))
+        );
+
+        // Right-channel-only audio (silent left channel) aligns both exactly and via correlation.
+        let right_only: Vec<Sample> = ours.iter().map(|s| [0, s[1]]).collect();
+        let mut right_ref = vec![[0i16; 2]; 250];
+        right_ref.extend_from_slice(&right_only);
+        assert_eq!(align(&right_only, &right_ref), Some((250, "exactly")));
+        let mut right_noisy = right_ref.clone();
+        for s in &mut right_noisy[250..] {
+            s[1] = s[1].saturating_add(1);
+        }
+        assert_eq!(
+            align(&right_only, &right_noisy),
+            Some((250, "by cross-correlation"))
         );
     }
 }
