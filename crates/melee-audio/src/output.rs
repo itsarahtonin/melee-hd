@@ -171,11 +171,19 @@ impl Meters {
     }
 }
 
+/// Low 48 bits of [`Ring::head_and_gen`] hold the monotonic producer sample index (278 years at
+/// 32 kHz); high 16 bits hold the wrapping [`Ring::restart`] generation so handoff writes can
+/// publish `head` conditionally on the restart generation in one atomic CAS.
+const HEAD_BITS: u32 = 48;
+const HEAD_MASK: u64 = (1u64 << HEAD_BITS) - 1;
+const RESTART_STEP: u64 = 1u64 << HEAD_BITS;
+
 /// A single-producer, single-consumer ring of stereo samples packed in words.
 struct Ring {
     buf: Box<[AtomicU32]>,
-    /// Samples written and read since the start.
-    head: AtomicUsize,
+    /// Packed `(restart_gen << HEAD_BITS) | (head & HEAD_MASK)` so `restart()` and conditional
+    /// handoff pushes serialize atomically on one word.
+    head_and_gen: AtomicU64,
     tail: AtomicUsize,
     /// Where the last long tick's samples end: the samples before it play whole, never dropped
     /// as a stall's backlog.
@@ -192,9 +200,6 @@ struct Ring {
     /// A restart asked for while a device may be playing ([`Ring::ask_restart`]): the device's
     /// callback makes it.
     restart_asked: AtomicBool,
-    /// Monotonic counter bumped on every [`Ring::restart`] so producer-side handoff queues drop
-    /// stale pre-restart samples when a slow or replacement device starts playing.
-    restarts: AtomicU64,
     meters: Meters,
 }
 
@@ -202,16 +207,23 @@ impl Ring {
     fn new() -> Ring {
         Ring {
             buf: (0..CAPACITY).map(|_| AtomicU32::new(0)).collect(),
-            head: AtomicUsize::new(0),
+            head_and_gen: AtomicU64::new(0),
             tail: AtomicUsize::new(0),
             keep: AtomicUsize::new(0),
             cutoff: AtomicUsize::new(0),
             cutoff_gen: AtomicU64::new(0),
             gain: AtomicU32::new(1.0f32.to_bits()),
             restart_asked: AtomicBool::new(false),
-            restarts: AtomicU64::new(0),
             meters: Meters::default(),
         }
+    }
+
+    fn head(&self, order: Ordering) -> usize {
+        (self.head_and_gen.load(order) & HEAD_MASK) as usize
+    }
+
+    fn restarts(&self) -> u64 {
+        self.head_and_gen.load(Ordering::Acquire) >> HEAD_BITS
     }
 
     fn gain(&self) -> f32 {
@@ -230,11 +242,11 @@ impl Ring {
     /// next tick's samples, and no dry spell carries over. The consumer's to call, between
     /// devices.
     fn restart(&self) {
-        // Bump `restarts` with SeqCst before loading `head` so a concurrent producer publishing
-        // handoff samples either becomes visible to `tail = w` here or observes the new restart
-        // generation after its SeqCst fence and marks those samples discarded.
-        self.restarts.fetch_add(1, Ordering::SeqCst);
-        let w = self.head.load(Ordering::SeqCst);
+        // Atomically bump the restart generation in the high 16 bits and read the current `head`
+        // in one operation: any concurrent `push_for_restart` either committed before this RMW
+        // (and is discarded by `tail = w` here) or fails its CAS (publishing zero stale samples).
+        let prev = self.head_and_gen.fetch_add(RESTART_STEP, Ordering::AcqRel);
+        let w = (prev & HEAD_MASK) as usize;
         self.tail.store(w, Ordering::Release);
         self.meters.silent.store(0, Ordering::Relaxed);
     }
@@ -250,7 +262,7 @@ impl Ring {
     /// timeline seeks): the consumer discards pre-cutoff PCM and resets interpolation without
     /// dropping any new samples pushed after this call.
     fn discard_queued(&self) {
-        let w = self.head.load(Ordering::Relaxed);
+        let w = self.head(Ordering::Relaxed);
         self.cutoff.fetch_max(w, Ordering::Release);
         self.cutoff_gen.fetch_add(1, Ordering::Release);
         let _ = self
@@ -269,24 +281,71 @@ impl Ring {
     /// Appends what fits and returns how many samples were accepted; the rest is dropped. A long
     /// tick's samples (`whole`) are kept from the stall rule's drop.
     fn push(&self, samples: &[[i16; 2]], whole: bool) -> usize {
-        let w = self.head.load(Ordering::Relaxed);
+        self.push_inner(samples, whole, None)
+            .expect("unconditional push never fails restart check")
+    }
+
+    /// Like [`Ring::push`], but publishes `head` conditionally on the ring's restart generation
+    /// still matching `expected_restarts`. Returns `None` without publishing any samples if a
+    /// device restart raced with the write, preventing stale handoff PCM from reaching callbacks.
+    fn push_for_restart(
+        &self,
+        samples: &[[i16; 2]],
+        whole: bool,
+        expected_restarts: u64,
+    ) -> Option<usize> {
+        self.push_inner(samples, whole, Some(expected_restarts))
+    }
+
+    fn push_inner(
+        &self,
+        samples: &[[i16; 2]],
+        whole: bool,
+        expected_restarts: Option<u64>,
+    ) -> Option<usize> {
+        let cur = self.head_and_gen.load(Ordering::Acquire);
+        let w = (cur & HEAD_MASK) as usize;
+        let restart_gen = cur >> HEAD_BITS;
+        if expected_restarts.is_some_and(|e| e != restart_gen) {
+            return None;
+        }
         let r = self.tail.load(Ordering::Acquire);
         let m = &self.meters;
         m.ring_at_push.store((w - r) as u32, Ordering::Relaxed);
         m.dry_at_push
             .store(m.silent.load(Ordering::Relaxed), Ordering::Relaxed);
         let n = samples.len().min(CAPACITY - (w - r));
-        m.overflowed.fetch_add(samples.len() - n, Ordering::Relaxed);
         for (i, s) in samples[..n].iter().enumerate() {
             let word = u32::from(s[0] as u16) | (u32::from(s[1] as u16) << 16);
             self.buf[(w + i) % CAPACITY].store(word, Ordering::Relaxed);
         }
         // The mark before the samples, so a callback that sees them sees it.
-        if whole {
+        if whole && n > 0 {
             self.keep.store(w + n, Ordering::Release);
         }
-        self.head.store(w + n, Ordering::Release);
-        n
+        if expected_restarts.is_some() {
+            let next = (restart_gen << HEAD_BITS) | (((w + n) as u64) & HEAD_MASK);
+            if self
+                .head_and_gen
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                if whole && n > 0 {
+                    let _ = self
+                        .keep
+                        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |k| {
+                            (k == w + n).then_some(0)
+                        });
+                }
+                return None;
+            }
+        } else {
+            // Live push: advance `head` unconditionally while preserving any concurrent restart
+            // generation increment in the high 16 bits.
+            self.head_and_gen.fetch_add(n as u64, Ordering::AcqRel);
+        }
+        m.overflowed.fetch_add(samples.len() - n, Ordering::Relaxed);
+        Some(n)
     }
 
     fn stats(&self) -> OutputStats {
@@ -580,7 +639,7 @@ impl Resampler {
         // discard resets the resampler and advances `r` past `cutoff` exactly once with no
         // double-reset interleaving.
         let cutoff_gen = ring.cutoff_gen.load(Ordering::Acquire);
-        let w = ring.head.load(Ordering::Acquire);
+        let w = ring.head(Ordering::Acquire);
         let keep = ring.keep.load(Ordering::Acquire);
         let mut r = ring.tail.load(Ordering::Relaxed);
         if cutoff_gen != self.cutoff_gen {
@@ -1090,16 +1149,29 @@ impl Output {
         self.ring.push(samples, true)
     }
 
+    /// Publishes buffered handoff samples only if the output's restart generation still equals
+    /// `expected_restarts`; returns `None` without advancing `head` if a device restart raced
+    /// with the write.
+    pub fn push_for_restart(
+        &self,
+        samples: &[[i16; 2]],
+        whole: bool,
+        expected_restarts: u64,
+    ) -> Option<usize> {
+        self.ring
+            .push_for_restart(samples, whole, expected_restarts)
+    }
+
     /// Whether [`Output::discard_queued`] is still waiting for the audio callback to free
     /// abandoned pre-cutoff ring slots.
     pub fn has_pending_discard(&self) -> bool {
         self.ring.has_pending_discard()
     }
 
-    /// Monotonic counter incremented each time the output device restarts its ring to play only
-    /// the newest samples (device switch or slow first open).
+    /// Wrapping restart generation incremented each time the output device restarts its ring to
+    /// play only the newest samples (device switch or slow first open).
     pub fn restarts(&self) -> u64 {
-        self.ring.restarts.load(Ordering::Acquire)
+        self.ring.restarts()
     }
 
     /// What the output has measured.
@@ -1178,7 +1250,7 @@ impl Simulated {
 
     /// The samples pushed and the samples played or dropped so far.
     pub fn pushed(&self) -> usize {
-        self.ring.head.load(Ordering::Relaxed)
+        self.ring.head(Ordering::Relaxed)
     }
 
     pub fn taken(&self) -> usize {
@@ -1758,7 +1830,7 @@ mod tests {
         let s = ring.stats();
         assert_eq!((s.underruns, s.skips), (0, 0));
         assert_eq!(s.dry, Duration::ZERO);
-        let queued = ring.head.load(Ordering::Relaxed) - ring.tail.load(Ordering::Relaxed);
+        let queued = ring.head(Ordering::Relaxed) - ring.tail.load(Ordering::Relaxed);
         assert!(
             queued < 2 * TICK,
             "{queued} samples queued after the new device's start"
@@ -1969,7 +2041,7 @@ mod tests {
         let mut r = Resampler::new(out.ring.clone(), 48_000);
         r.fill(240, |_| {});
         let (head, tail) = (
-            out.ring.head.load(Ordering::Relaxed),
+            out.ring.head(Ordering::Relaxed),
             out.ring.tail.load(Ordering::Relaxed),
         );
         assert_eq!(head, 60 * TICK);
@@ -2120,7 +2192,7 @@ mod tests {
         }
         assert!(r.primed);
         assert_eq!(
-            ring.head.load(Ordering::Relaxed) - ring.tail.load(Ordering::Relaxed),
+            ring.head(Ordering::Relaxed) - ring.tail.load(Ordering::Relaxed),
             48
         );
 
@@ -2303,7 +2375,7 @@ mod tests {
             r.fill(160, |s| pre.push(s));
         }
         assert!(r.primed);
-        let drained = ring.head.load(Ordering::Relaxed);
+        let drained = ring.head(Ordering::Relaxed);
         assert_eq!(ring.tail.load(Ordering::Relaxed), drained);
         assert!(
             (pre.last().unwrap()[0] - 0.5).abs() < 0.05,
@@ -2422,7 +2494,32 @@ mod tests {
         r.fill(240, |_| {});
         assert_eq!(
             out.ring.tail.load(Ordering::Relaxed),
-            out.ring.head.load(Ordering::Relaxed)
+            out.ring.head(Ordering::Relaxed)
         );
+    }
+
+    /// `Ring::push_for_restart` rejects stale handoff PCM atomically when a concurrent
+    /// `Ring::restart()` bumped the generation, publishing zero stale samples to callbacks.
+    #[test]
+    fn push_for_restart_rejects_stale_handoff_without_publishing() {
+        let ring = Arc::new(Ring::new());
+        let gen0 = ring.restarts();
+        assert_eq!(ring.push_for_restart(&tone(64, 0), false, gen0), Some(64));
+        assert_eq!(ring.head(Ordering::Relaxed), 64);
+
+        ring.restart();
+        let gen1 = ring.restarts();
+        assert_ne!(gen0, gen1);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), 64);
+
+        // Stale handoff chunk referencing `gen0` must fail without advancing `head` or `keep`.
+        assert_eq!(ring.push_for_restart(&tone(2000, 0), true, gen0), None);
+        assert_eq!(ring.head(Ordering::Relaxed), 64);
+        assert_eq!(ring.keep.load(Ordering::Relaxed), 0);
+
+        // Live push advances `head` cleanly while preserving `gen1`.
+        assert_eq!(ring.push(&tone(128, 0), false), 128);
+        assert_eq!(ring.restarts(), gen1);
+        assert_eq!(ring.head(Ordering::Relaxed), 64 + 128);
     }
 }

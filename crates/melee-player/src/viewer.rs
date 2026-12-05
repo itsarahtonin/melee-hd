@@ -548,6 +548,10 @@ pub struct Viewer {
     /// The replay's first and last frames (Slippi's numbering, the first -123).
     first: i32,
     last: i32,
+    /// Whether this replay is a still-growing live Slippi comm stream (`raw_live && !game_ended`):
+    /// while growing, seeks clamp to `last` (the newest playable frame) instead of `last + 1`, so
+    /// mirror seeks never block on an unfinalized/unwritten EOF tick.
+    live_growing: bool,
     /// Ticks run less the frame read, as last seen (Slippi's frame is read a tick after the
     /// match's start, so 124 for a replay from -123).
     offset: i64,
@@ -606,6 +610,7 @@ impl Viewer {
             rewound: false,
             first,
             last,
+            live_growing: s.cli.is_some() && r.raw_live && !r.game_ended,
             offset: 1 - i64::from(first),
             frame: first.saturating_sub(1),
             shown_until: None,
@@ -674,18 +679,24 @@ impl Viewer {
         }
     }
 
-    /// The ticks to the replay's end: the tick that reads past its last frame. A seek goes no
-    /// further (the match plays its end from there).
+    /// The ticks to the replay's end: the tick that reads past its last frame for a closed
+    /// replay, or the tick reading the last playable finalized frame while a live mirror stream is
+    /// still growing. A seek goes no further.
     pub fn end(&self) -> u64 {
-        (i64::from(self.last) + 1 + self.offset).max(1) as u64
+        let eof = i64::from(!self.live_growing);
+        (i64::from(self.last) + eof + self.offset).max(1) as u64
     }
 
-    /// Syncs the replay's latest finalized frame when mirroring a live Slippi comm stream.
+    /// Syncs the replay's latest finalized frame and live-growth flag when mirroring a live
+    /// Slippi comm stream.
     fn sync_last(&mut self, s: &Session) {
         if s.cli.is_some()
-            && let Some(last) = s.replay.as_ref().and_then(|r| viewer_last(r, true))
+            && let Some(r) = s.replay.as_ref()
         {
-            self.last = self.last.max(last);
+            self.live_growing = r.raw_live && !r.game_ended;
+            if let Some(last) = viewer_last(r, true) {
+                self.last = self.last.max(last);
+            }
         }
     }
 
@@ -905,6 +916,15 @@ impl Viewer {
                 }
                 // Learning the screens' ticks: the full pass, nothing drawn.
                 let f = self.seek_tick(s, &mut seek, true);
+                if s.ended {
+                    // Hit match end before the learning pass installed a plan: treat the observed
+                    // terminal tick as the target and replay the now-known warm stretches so the
+                    // final picture has reconstructed Stadium screen copies.
+                    self.replan_at_end(s, &mut seek);
+                    s.recycle(f);
+                    self.seek = Some(seek);
+                    return Step::Quiet;
+                }
                 return self.after_quiet(s, seek, f);
             }
             Some(p) => {
@@ -935,6 +955,14 @@ impl Viewer {
         }
         let f = self.seek_tick(s, &mut seek, draw);
         if s.ended {
+            if !draw {
+                // Reached match end on a state-only quiet tick before the planned warm-up stretch:
+                // retarget to this terminal tick and run its warm stretch before ending.
+                self.replan_at_end(s, &mut seek);
+                s.recycle(f);
+                self.seek = Some(seek);
+                return Step::Quiet;
+            }
             self.sought = Some(seek);
             return Step::Ended(f);
         }
@@ -947,6 +975,29 @@ impl Viewer {
         }
         self.seek = Some(seek);
         Step::Warm(f)
+    }
+
+    /// Replans a seek that reached `s.ended` during an unrendered pass (either Stadium screen
+    /// learning or a state-only quiet tick before the warm stretch) so the warm stretches ending
+    /// at the observed terminal tick are rendered before completing the seek.
+    fn replan_at_end(&mut self, s: &mut Session, seek: &mut Seek) {
+        let terminal = seek.at.max(1);
+        seek.target = terminal;
+        let p = if self.plan.modeled {
+            self.screens.plan(terminal)
+        } else {
+            vec![(terminal.saturating_sub(WARM_FRAMES - 1).max(1), terminal)]
+        };
+        let k = self
+            .keyframes
+            .at_or_before(p[0].0 - 1)
+            .expect("the start's keyframe");
+        restore_keyframe(s, k);
+        seek.at = k.tick;
+        if self.plan.modeled {
+            self.forget = screens::ALL;
+        }
+        self.plan.stretches = Some(p);
     }
 
     /// A seek's tick, with the full display pass or the state-only one.
@@ -1903,10 +1954,24 @@ mod tests {
             false,
             Box::new(std::io::sink()),
         ));
-        let s_live = dummy_session(live, Some(cli2));
-        let v_live = Viewer::new(&s_live).expect("live viewer");
+        let mut s_live = dummy_session(live.clone(), Some(cli2));
+        let mut v_live = Viewer::new(&s_live).expect("live viewer");
         assert_eq!(v_live.last, 12);
         assert!(Ahead::start(&s_live, KEYFRAME_TICKS, 100, false).is_none());
+        // While live mirror is still growing, `end()` clamps to frame 12 (the last finalized
+        // playable frame) rather than frame 13 so startup seeks never block waiting on frame 13.
+        let expected_playable_end = (12 + v_live.offset) as u64;
+        assert_eq!(v_live.end(), expected_playable_end);
+        v_live.begin_seek(&mut s_live, 0, expected_playable_end + 100);
+        assert_eq!(
+            v_live.seek.map(|seek| seek.target),
+            Some(expected_playable_end)
+        );
+        // Once the live replay closes (`game_ended`), `end()` restores the extra EOF tick.
+        live.game_ended = true;
+        s_live.replay = Some(std::sync::Arc::new(live));
+        v_live.ticked(&s_live, 1, None);
+        assert_eq!(v_live.end(), (20 + 1 + v_live.offset) as u64);
     }
 
     /// A Pokémon Stadium replay starts with `stadium == true` at tick 0 so an immediate seek
@@ -1935,6 +2000,45 @@ mod tests {
             assert!(
                 v.plan.modeled,
                 "tick-0 seek on Pokémon Stadium must use modeled screen plan"
+            );
+
+            // Truncate replay so EOF lands before target while `screens.known() == 0`; the
+            // learning pass must replan at the observed terminal tick and render warm frames
+            // instead of returning `Step::Ended` directly from the unrendered learning pass.
+            let mut short = bench_replay("fox-marth-ps.slp");
+            let first = *short.frames.keys().next().unwrap();
+            short.frames.retain(|&f, _| f <= first + 15);
+            let mut s2 =
+                Session::begin(&disc, &settings, Some(short), false).expect("short stadium");
+            let mut v2 = Viewer::new(&s2).expect("short stadium viewer");
+            v2.begin_seek(&mut s2, 0, v2.end() + 50);
+            let mut warm = 0usize;
+            let ended_draws = loop {
+                match v2.seek_step(&mut s2) {
+                    Step::Quiet => {}
+                    Step::Warm(f) => {
+                        warm += 1;
+                        s2.recycle(f);
+                    }
+                    Step::Ended(f) => {
+                        let draws = f.draws.len();
+                        s2.recycle(f);
+                        break draws;
+                    }
+                    Step::Done(f) => {
+                        s2.recycle(f);
+                        panic!("expected short replay seek to end at EOF");
+                    }
+                    Step::Waiting => panic!("closed replay should never wait"),
+                }
+            };
+            assert!(
+                warm > 0,
+                "Stadium seek hitting EOF during learning pass must render warm stretches before ending"
+            );
+            assert!(
+                ended_draws > 0,
+                "final Step::Ended frame must carry full display draws"
             );
         });
     }

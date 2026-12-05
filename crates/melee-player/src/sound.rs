@@ -151,49 +151,47 @@ impl HandoffQueue {
         played: &[[i16; 2]],
         long: bool,
         mut restarts: impl FnMut() -> u64,
-        mut push_chunk: impl FnMut(&[[i16; 2]], bool) -> usize,
+        mut push_chunk: impl FnMut(&[[i16; 2]], bool, Option<u64>) -> Option<usize>,
         mut has_pending_discard: impl FnMut() -> bool,
-        mut discard_queued: impl FnMut(),
     ) {
         let cur_restarts = restarts();
         if !self.runs.is_empty() && cur_restarts != self.restart_gen {
             self.clear();
         }
+        type PushChunk<'a> = &'a mut dyn FnMut(&[[i16; 2]], bool, Option<u64>) -> Option<usize>;
         let try_push = |chunk: &[[i16; 2]],
                         is_long: bool,
-                        push_chunk: &mut dyn FnMut(&[[i16; 2]], bool) -> usize,
+                        expected_restarts: Option<u64>,
+                        push_chunk: PushChunk<'_>,
                         has_pending_discard: &mut dyn FnMut() -> bool|
-         -> (usize, bool) {
-            let mut sent = push_chunk(chunk, is_long);
+         -> Option<(usize, bool)> {
+            let mut sent = push_chunk(chunk, is_long, expected_restarts)?;
             if sent == chunk.len() {
-                return (sent, false);
+                return Some((sent, false));
             }
             // Observe `has_pending_discard` once per short write so a callback publishing the
             // discard between two checks triggers a retry instead of dropping unsent PCM.
             let pending = has_pending_discard();
             if !pending {
-                sent += push_chunk(&chunk[sent..], is_long);
+                sent += push_chunk(&chunk[sent..], is_long, expected_restarts)?;
             }
-            (sent, pending)
+            Some((sent, pending))
         };
 
         while let Some(&(end, is_long)) = self.runs.first() {
-            let (sent, pending) = try_push(
+            // Publish buffered handoff chunks conditionally on `self.restart_gen` in the ring's
+            // atomic `head_and_gen` CAS so a concurrent device restart never exposes stale PCM to
+            // a callback.
+            let Some((sent, pending)) = try_push(
                 &self.samples[..end],
                 is_long,
+                Some(self.restart_gen),
                 &mut push_chunk,
                 &mut has_pending_discard,
-            );
-            if sent > 0 {
-                // Pair with `Ring::restart`'s SeqCst bump-then-load: if a restart ran concurrently
-                // while we published stale handoff samples, mark them discarded before pushing live PCM.
-                std::sync::atomic::fence(Ordering::SeqCst);
-                if restarts() != self.restart_gen {
-                    discard_queued();
-                    self.clear();
-                    break;
-                }
-            }
+            ) else {
+                self.clear();
+                break;
+            };
             self.drain_front(sent);
             if sent < end {
                 if pending {
@@ -206,7 +204,14 @@ impl HandoffQueue {
         }
 
         let live_restarts = restarts();
-        let (sent, pending) = try_push(played, long, &mut push_chunk, &mut has_pending_discard);
+        let (sent, pending) = try_push(
+            played,
+            long,
+            None,
+            &mut push_chunk,
+            &mut has_pending_discard,
+        )
+        .expect("unconditional live push never fails restart check");
         if sent < played.len() && pending {
             self.append(&played[sent..], long, live_restarts);
         }
@@ -368,15 +373,15 @@ impl Sound {
             played,
             long,
             || out.restarts(),
-            |chunk, is_long| {
-                if is_long {
+            |chunk, is_long, expected_restarts| match expected_restarts {
+                Some(restart_gen) => out.push_for_restart(chunk, is_long, restart_gen),
+                None => Some(if is_long {
                     out.push_long(chunk)
                 } else {
                     out.push(chunk)
-                }
+                }),
             },
             || out.has_pending_discard(),
-            || out.discard_queued(),
         );
     }
 
@@ -747,9 +752,9 @@ mod tests {
         let n1 = [[1, 1], [2, 2]];
         let l1 = [[3, 3], [4, 4], [5, 5]];
         let n2 = [[6, 6]];
-        q.push_with(&n1, false, || 0, |_, _| 0, || true, || {});
-        q.push_with(&l1, true, || 0, |_, _| 0, || true, || {});
-        q.push_with(&n2, false, || 0, |_, _| 0, || true, || {});
+        q.push_with(&n1, false, || 0, |_, _, _| Some(0), || true);
+        q.push_with(&l1, true, || 0, |_, _, _| Some(0), || true);
+        q.push_with(&n2, false, || 0, |_, _, _| Some(0), || true);
         assert_eq!(q.runs, vec![(2, false), (3, true), (1, false)]);
 
         // Once discard clears (with same restart generation), each run keeps its `long` flag.
@@ -758,12 +763,11 @@ mod tests {
             &n3,
             false,
             || 0,
-            |chunk, is_long| {
+            |chunk, is_long, _| {
                 emitted.push((chunk.to_vec(), is_long));
-                chunk.len()
+                Some(chunk.len())
             },
             || false,
-            || {},
         );
         assert!(q.samples.is_empty());
         assert!(q.runs.is_empty());
@@ -784,12 +788,11 @@ mod tests {
             &n1,
             false,
             || 0,
-            |_, _| 0,
+            |_, _, _| Some(0),
             || {
                 checks += 1;
                 checks == 1
             },
-            || {},
         );
         assert_eq!(checks, 1);
         assert_eq!(q.samples, n1);
@@ -802,33 +805,33 @@ mod tests {
             &n3,
             false,
             || 1,
-            |chunk, is_long| {
+            |chunk, is_long, _| {
                 emitted.push((chunk.to_vec(), is_long));
-                chunk.len()
+                Some(chunk.len())
             },
             || false,
-            || {},
         );
         assert!(q.samples.is_empty());
         assert_eq!(emitted, vec![(n3.to_vec(), false)]);
 
-        // Mid-push race: restart occurs concurrently while a handoff chunk is being published;
-        // `discard_queued` must be called immediately to invalidate the just-pushed stale PCM.
-        q.push_with(&n1, false, || 1, |_, _| 0, || true, || {});
-        let mut gen_calls = 0usize;
-        let mut discarded = 0usize;
+        // Mid-push race: conditional handoff push rejects stale generation atomically (`None`),
+        // publishing zero stale samples and falling straight through to the live tick.
+        q.push_with(&n1, false, || 1, |_, _, _| Some(0), || true);
+        emitted.clear();
         q.push_with(
             &n3,
             false,
-            || {
-                gen_calls += 1;
-                if gen_calls == 1 { 1 } else { 2 }
+            || 1,
+            |chunk, is_long, expected_restarts| {
+                if expected_restarts.is_some() {
+                    return None;
+                }
+                emitted.push((chunk.to_vec(), is_long));
+                Some(chunk.len())
             },
-            |chunk, _| chunk.len(),
             || false,
-            || discarded += 1,
         );
-        assert_eq!(discarded, 1);
         assert!(q.samples.is_empty());
+        assert_eq!(emitted, vec![(n3.to_vec(), false)]);
     }
 }

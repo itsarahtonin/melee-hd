@@ -254,6 +254,13 @@ impl Inputs {
         }
     }
 
+    /// Releases all held keyboard keys and resets keyboard box-mode SOCD memory so a fresh press
+    /// after focus loss or a panel transition cannot inherit a pre-blur No-Reactivation lock.
+    pub fn release_keyboard(&mut self) {
+        self.keyboard = Keyboard::default();
+        self.box_modes.retain(|m| m.0 != DeviceId::Keyboard);
+    }
+
     /// Takes in gilrs's events: the gamepads connected and the buttons pressed since. Each
     /// event goes through gilrs's default filters (its D-pad axes as buttons, the jitter filter,
     /// the deadzone, as `Gilrs::next_event` applies them) unless its gamepad reads exact (a
@@ -1216,6 +1223,49 @@ mod tests {
         assert!(
             inputs.ui_taps.is_empty(),
             "look() must clear prior frame ui_taps instead of accumulating"
+        );
+    }
+
+    /// Releasing the keyboard on focus loss must reset keyboard box-mode SOCD memory so a
+    /// direction repressed before the next read does not stay suppressed under No-Reactivation.
+    #[test]
+    fn release_keyboard_resets_box_mode_socd_lock() {
+        let mut inputs = keyboard_only();
+        let mut cfg = Config::default();
+        let layout = boxes::BoxKeys::default();
+        let left = layout
+            .get(melee_phob::haybox::Button::Lf3)
+            .expect("left key")
+            .to_owned();
+        let right = layout
+            .get(melee_phob::haybox::Button::Lf1)
+            .expect("right key")
+            .to_owned();
+        cfg.set_box_layout(&DeviceId::Keyboard, Some(layout));
+        cfg.set_box_options(&DeviceId::Keyboard, boxes::BoxOptions::default());
+        inputs.set_config(cfg);
+
+        // Hold Left, then Right over Left (locks Left under No-Reactivation), then release Right.
+        inputs.key(&left, true);
+        let p1 = inputs.read()[0];
+        assert!(p1.stick_x < 0, "expected left stick, got {}", p1.stick_x);
+
+        inputs.key(&right, true);
+        let p2 = inputs.read()[0];
+        assert!(p2.stick_x > 0, "expected right stick, got {}", p2.stick_x);
+
+        inputs.key(&right, false);
+        let p3 = inputs.read()[0];
+        assert_eq!(p3.stick_x, 0, "left should remain suppressed while locked");
+
+        // Focus loss followed by a fresh Left press before the next input read must report Left.
+        inputs.release_keyboard();
+        inputs.key(&left, true);
+        let p4 = inputs.read()[0];
+        assert!(
+            p4.stick_x < 0,
+            "fresh left press after release_keyboard must not inherit pre-blur SOCD lock (got {})",
+            p4.stick_x
         );
     }
 }

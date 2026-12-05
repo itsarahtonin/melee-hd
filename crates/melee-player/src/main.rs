@@ -2926,7 +2926,7 @@ impl App {
             s.audio_exclusive,
         ));
         // Every key goes up and rumble stops: none stays held into the game.
-        self.inputs.keyboard = Default::default();
+        self.inputs.release_keyboard();
         self.inputs.rumble([false; 4]);
         self.pending_sample = None;
         self.pending_panel_actions.clear();
@@ -3883,7 +3883,9 @@ impl App {
             return;
         };
         let target = if p.comm.settings.mirror() {
-            p.latest
+            s.replay
+                .as_ref()
+                .map_or(p.latest, |r| comm::playable_latest(r))
         } else {
             p.comm.current.start_frame
         };
@@ -4751,9 +4753,9 @@ impl ApplicationHandler for App {
                     self.update_refresh();
                 } else {
                     // Alt+Tab or clicking away drops release events: clear Alt, held keyboard
-                    // inputs, and any active replay-viewer rewind so none sticks.
+                    // inputs, keyboard box-mode SOCD state, and any active replay-viewer rewind.
                     self.alt = false;
-                    self.inputs.keyboard = Default::default();
+                    self.inputs.release_keyboard();
                     self.pending_sample = None;
                     self.cancel_rewind();
                 }
