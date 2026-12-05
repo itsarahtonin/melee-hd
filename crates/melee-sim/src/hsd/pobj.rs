@@ -432,18 +432,32 @@ pub struct ShapeSet {
     pub blend_addr: u32,
 }
 
+/// Opaque handle into [`PObjs`]'s out-of-line morph [`ShapeSet`] table (4 bytes instead of
+/// inflating every [`PObj`] with the rare ~112-byte [`ShapeSet`] payload).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeSetSlot(u32);
+
+#[derive(melee_derive::CloneFrom, Debug, Default)]
+struct ShapeSetEntry {
+    set: ShapeSet,
+    next_free: u32,
+}
+
+const NO_FREE_SHAPESET: u32 = u32::MAX;
+const SHAPE_BLEND_SPARES: usize = 32;
+
 /// What a shape is bound to, the original's union `u`, by its type.
-#[derive(melee_derive::CloneFrom, Debug, PartialEq, melee_derive::StateEq)]
+#[derive(melee_derive::CloneFrom, Debug, PartialEq)]
 pub enum Binding {
     Skin(Option<JObjId>),
-    ShapeSet(ShapeSet),
+    ShapeSet(ShapeSetSlot),
     /// The envelopes, one per matrix the display lists index: each a weighted list of joints
     /// (`HSD_SList`s of `HSD_Envelope` chains in the original).
     Envelopes(EnvelopeList),
 }
 
 /// `HSD_PObj`.
-#[derive(melee_derive::CloneFrom, Debug, PartialEq, melee_derive::StateEq)]
+#[derive(melee_derive::CloneFrom, Debug, PartialEq)]
 pub struct PObj {
     pub next: Option<PObjId>,
     pub verts: Option<DataRef>,
@@ -470,9 +484,16 @@ pub(crate) struct ShapeScratch {
 }
 
 /// The PObj pool.
-#[derive(Debug, Default, melee_derive::StateEq)]
+#[derive(Debug)]
 pub struct PObjs {
     pub pool: Pool<PObj>,
+    /// Out-of-line morph [`ShapeSet`] entries referenced by [`Binding::ShapeSet`].
+    shape_sets: Vec<ShapeSetEntry>,
+    /// Head of the intrusive free list inside `shape_sets` ([`NO_FREE_SHAPESET`] when empty).
+    shape_sets_free_head: u32,
+    /// Recycled `ShapeSet::blend` buffers harvested on rollback truncation so replaying a morph
+    /// shape allocation does not allocate again.
+    spare_shape_blends: Vec<Vec<f32>>,
     /// The class new shapes load as (`HSD_PObjSetDefaultClass`).
     pub default_class: PObjClass,
     /// Display lists `lbRefract_PObjLoad` has rewritten in the loaded data: each vertex's
@@ -482,15 +503,12 @@ pub struct PObjs {
     pub refract_patches: std::collections::HashMap<DataRef, (u32, u8, u8, u8)>,
     /// Process-monotonic revision token bumped whenever [`Self::refract_patches`] gains or updates
     /// a patch, so renderers detect updates even across rollback forks with equal patch counts.
-    #[state_eq(skip)]
     pub refract_rev: u64,
     /// Envelope lists freed shapes leave, emptied, for later shapes' to reuse: no state, so a
     /// restore keeps the target's and a snapshot starts without.
-    #[clone_from(keep)]
     pub spare_lists: Vec<EnvelopeList>,
     /// Scratch buffers reused by `display::shape_anim_buffers` so morphing draws do not allocate
     /// temporary vertex, normal, and serialization vectors every frame.
-    #[clone_from(keep)]
     pub(crate) shape_scratch: Option<Box<ShapeScratch>>,
     /// `vertex_buffer` and `normal_buffer`: the blocks of the scene's heap the first shape
     /// animation drawn in a scene takes for its blended vertices and normals (2,000 of each,
@@ -499,12 +517,33 @@ pub struct PObjs {
     pub normal_buffer: u32,
 }
 
+impl Default for PObjs {
+    fn default() -> Self {
+        Self {
+            pool: Pool::default(),
+            shape_sets: Vec::new(),
+            shape_sets_free_head: NO_FREE_SHAPESET,
+            spare_shape_blends: Vec::new(),
+            default_class: PObjClass::default(),
+            refract_patches: std::collections::HashMap::new(),
+            refract_rev: 0,
+            spare_lists: Vec::new(),
+            shape_scratch: None,
+            vertex_buffer: 0,
+            normal_buffer: 0,
+        }
+    }
+}
+
 static NEXT_REFRACT_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Clone for PObjs {
     fn clone(&self) -> Self {
         Self {
             pool: self.pool.clone(),
+            shape_sets: self.shape_sets.clone(),
+            shape_sets_free_head: self.shape_sets_free_head,
+            spare_shape_blends: Vec::new(),
             default_class: self.default_class,
             refract_patches: self.refract_patches.clone(),
             refract_rev: self.refract_rev,
@@ -517,10 +556,13 @@ impl Clone for PObjs {
 
     fn clone_from(&mut self, source: &Self) {
         // Harvest uniquely-owned `EnvelopeList` buffers from slots leaving `Binding::Envelopes`
-        // so later `load_envelopes` calls can reuse their storage without allocating.
+        // only when `spare_lists` already has reserved capacity, so `clone_from` never allocates.
         let theirs = source.pool.stored();
         let ours = self.pool.stored_mut();
         for (i, p) in ours.iter_mut().enumerate() {
+            if self.spare_lists.len() >= self.spare_lists.capacity() {
+                break;
+            }
             if matches!(p.u, Binding::Envelopes(_))
                 && !theirs
                     .get(i)
@@ -528,16 +570,44 @@ impl Clone for PObjs {
                 && let Binding::Envelopes(mut list) =
                     std::mem::replace(&mut p.u, Binding::Skin(None))
                 && list.is_unique()
-                && self.spare_lists.len() < SPARES
             {
                 list.clear();
-                if self.spare_lists.capacity() == 0 {
-                    self.spare_lists.reserve_exact(SPARES);
-                }
                 self.spare_lists.push(list);
             }
         }
         self.pool.clone_from(&source.pool);
+        let src_sets = source.shape_sets.len();
+        if self.shape_sets.len() > src_sets {
+            for mut dropped in self.shape_sets.drain(src_sets..) {
+                if dropped.set.blend.capacity() > 0
+                    && self.spare_shape_blends.len() < self.spare_shape_blends.capacity()
+                {
+                    dropped.set.blend.clear();
+                    self.spare_shape_blends.push(dropped.set.blend);
+                }
+            }
+        }
+        let shared = self.shape_sets.len().min(src_sets);
+        for (dst, src) in self.shape_sets[..shared]
+            .iter_mut()
+            .zip(&source.shape_sets[..shared])
+        {
+            dst.clone_from(src);
+        }
+        for src in &source.shape_sets[shared..] {
+            let mut blend = self.spare_shape_blends.pop().unwrap_or_default();
+            blend.clone_from(&src.set.blend);
+            let mut set = ShapeSet {
+                blend,
+                ..Default::default()
+            };
+            set.clone_from(&src.set);
+            self.shape_sets.push(ShapeSetEntry {
+                set,
+                next_free: src.next_free,
+            });
+        }
+        self.shape_sets_free_head = source.shape_sets_free_head;
         self.default_class = source.default_class;
         if self.refract_rev != source.refract_rev
             || self.refract_patches.len() != source.refract_patches.len()
@@ -557,6 +627,83 @@ impl Clone for PObjs {
 const SPARES: usize = 256;
 
 impl PObjs {
+    /// Allocates a [`PObj`] slot at `addr`, reclaiming any out-of-line [`ShapeSet`] owned by an
+    /// overwritten freed slot.
+    pub fn alloc_at(&mut self, addr: u32, value: PObj) -> PObjId {
+        let (slot, replaced) = self.pool.alloc_at_replacing(addr, value);
+        if let Some(old) = replaced
+            && let Binding::ShapeSet(s) = old.u
+        {
+            self.reclaim_shape_set(s);
+        }
+        PObjId(slot)
+    }
+
+    /// Retires the pool and clears its out-of-line [`ShapeSet`] table.
+    pub fn retire(&mut self) {
+        self.pool.retire();
+        self.shape_sets.clear();
+        self.shape_sets_free_head = NO_FREE_SHAPESET;
+    }
+
+    /// Inserts a [`ShapeSet`] into the out-of-line table, reusing a freed slot or recycled blend
+    /// buffer when available.
+    pub fn insert_shape_set(&mut self, mut set: ShapeSet) -> ShapeSetSlot {
+        if self.shape_sets_free_head != NO_FREE_SHAPESET {
+            let idx = self.shape_sets_free_head as usize;
+            let next = self.shape_sets[idx].next_free;
+            self.shape_sets_free_head = next;
+            if set.blend.is_empty() && self.shape_sets[idx].set.blend.capacity() > 0 {
+                let mut reused = std::mem::take(&mut self.shape_sets[idx].set.blend);
+                reused.clear();
+                set.blend = reused;
+            }
+            self.shape_sets[idx] = ShapeSetEntry {
+                set,
+                next_free: NO_FREE_SHAPESET,
+            };
+            ShapeSetSlot(idx as u32)
+        } else {
+            if self.spare_shape_blends.capacity() == 0 {
+                self.spare_shape_blends.reserve_exact(SHAPE_BLEND_SPARES);
+            }
+            let idx = self.shape_sets.len();
+            self.shape_sets.push(ShapeSetEntry {
+                set,
+                next_free: NO_FREE_SHAPESET,
+            });
+            ShapeSetSlot(idx as u32)
+        }
+    }
+
+    fn reclaim_shape_set(&mut self, slot: ShapeSetSlot) {
+        let idx = slot.0 as usize;
+        self.shape_sets[idx].set.blend.clear();
+        self.shape_sets[idx].next_free = self.shape_sets_free_head;
+        self.shape_sets_free_head = slot.0;
+    }
+
+    /// Shared view of an out-of-line [`ShapeSet`].
+    #[inline]
+    pub fn shape_set_of(&self, slot: ShapeSetSlot) -> &ShapeSet {
+        &self.shape_sets[slot.0 as usize].set
+    }
+
+    /// Mutable view of an out-of-line [`ShapeSet`].
+    #[inline]
+    pub fn shape_set_of_mut(&mut self, slot: ShapeSetSlot) -> &mut ShapeSet {
+        &mut self.shape_sets[slot.0 as usize].set
+    }
+
+    /// Shared view of `p`'s [`ShapeSet`], if `p` is bound to one.
+    #[inline]
+    pub fn shape_set_ref(&self, p: PObjId) -> Option<&ShapeSet> {
+        match self[p].u {
+            Binding::ShapeSet(slot) => Some(self.shape_set_of(slot)),
+            _ => None,
+        }
+    }
+
     /// An emptied envelope list for `n` joints in all: the smallest spare that holds them,
     /// else the largest (grown), else a new one.
     fn take_list(&mut self, n: usize) -> EnvelopeList {
@@ -582,6 +729,207 @@ impl PObjs {
             }
             self.spare_lists.push(list);
         }
+    }
+}
+
+fn binding_variant_name(b: &Binding) -> &'static str {
+    match b {
+        Binding::Skin(_) => "Skin",
+        Binding::ShapeSet(_) => "ShapeSet",
+        Binding::Envelopes(_) => "Envelopes",
+    }
+}
+
+fn diff_binding(a: &Binding, a_pobjs: &PObjs, b: &Binding, b_pobjs: &PObjs) -> Option<Diff> {
+    match (a, b) {
+        (Binding::Skin(x), Binding::Skin(y)) => {
+            x.state_diff(y).map(|d| d.field("0").variant("Skin"))
+        }
+        (Binding::ShapeSet(x), Binding::ShapeSet(y)) => a_pobjs
+            .shape_set_of(*x)
+            .state_diff(b_pobjs.shape_set_of(*y))
+            .map(|d| d.field("0").variant("ShapeSet")),
+        (Binding::Envelopes(x), Binding::Envelopes(y)) => {
+            x.state_diff(y).map(|d| d.field("0").variant("Envelopes"))
+        }
+        _ => Some(Diff::new(format!(
+            "variant {} != {}",
+            binding_variant_name(a),
+            binding_variant_name(b)
+        ))),
+    }
+}
+
+fn diffs_binding(a: &Binding, a_pobjs: &PObjs, b: &Binding, b_pobjs: &PObjs, out: &mut Vec<Diff>) {
+    match (a, b) {
+        (Binding::Skin(x), Binding::Skin(y)) => {
+            let start = out.len();
+            x.state_diffs(y, out);
+            for d in &mut out[start..] {
+                let moved = std::mem::replace(d, Diff::new(String::new()));
+                *d = moved.field("0").variant("Skin");
+            }
+        }
+        (Binding::ShapeSet(x), Binding::ShapeSet(y)) => {
+            let start = out.len();
+            a_pobjs
+                .shape_set_of(*x)
+                .state_diffs(b_pobjs.shape_set_of(*y), out);
+            for d in &mut out[start..] {
+                let moved = std::mem::replace(d, Diff::new(String::new()));
+                *d = moved.field("0").variant("ShapeSet");
+            }
+        }
+        (Binding::Envelopes(x), Binding::Envelopes(y)) => {
+            let start = out.len();
+            x.state_diffs(y, out);
+            for d in &mut out[start..] {
+                let moved = std::mem::replace(d, Diff::new(String::new()));
+                *d = moved.field("0").variant("Envelopes");
+            }
+        }
+        _ => out.extend(diff_binding(a, a_pobjs, b, b_pobjs)),
+    }
+}
+
+fn hash_binding(b: &Binding, pobjs: &PObjs, h: &mut StateHasher) {
+    match b {
+        Binding::Skin(x) => {
+            h.word(0);
+            x.state_hash(h);
+        }
+        Binding::ShapeSet(slot) => {
+            h.word(1);
+            pobjs.shape_set_of(*slot).state_hash(h);
+        }
+        Binding::Envelopes(x) => {
+            h.word(2);
+            x.state_hash(h);
+        }
+    }
+}
+
+fn diff_pobj(a: &PObj, a_pobjs: &PObjs, b: &PObj, b_pobjs: &PObjs) -> Option<Diff> {
+    if let Some(d) = a.next.state_diff(&b.next) {
+        return Some(d.field("next"));
+    }
+    if let Some(d) = a.verts.state_diff(&b.verts) {
+        return Some(d.field("verts"));
+    }
+    if let Some(d) = a.flags.state_diff(&b.flags) {
+        return Some(d.field("flags"));
+    }
+    if let Some(d) = a.n_display.state_diff(&b.n_display) {
+        return Some(d.field("n_display"));
+    }
+    if let Some(d) = a.display.state_diff(&b.display) {
+        return Some(d.field("display"));
+    }
+    if let Some(d) = diff_binding(&a.u, a_pobjs, &b.u, b_pobjs) {
+        return Some(d.field("u"));
+    }
+    if let Some(d) = a.class.state_diff(&b.class) {
+        return Some(d.field("class"));
+    }
+    None
+}
+
+fn diffs_pobj(a: &PObj, a_pobjs: &PObjs, b: &PObj, b_pobjs: &PObjs, out: &mut Vec<Diff>) {
+    let push_field = |out: &mut Vec<Diff>, start: usize, name: &str| {
+        for d in &mut out[start..] {
+            let moved = std::mem::replace(d, Diff::new(String::new()));
+            *d = moved.field(name);
+        }
+    };
+    let s = out.len();
+    a.next.state_diffs(&b.next, out);
+    push_field(out, s, "next");
+    let s = out.len();
+    a.verts.state_diffs(&b.verts, out);
+    push_field(out, s, "verts");
+    let s = out.len();
+    a.flags.state_diffs(&b.flags, out);
+    push_field(out, s, "flags");
+    let s = out.len();
+    a.n_display.state_diffs(&b.n_display, out);
+    push_field(out, s, "n_display");
+    let s = out.len();
+    a.display.state_diffs(&b.display, out);
+    push_field(out, s, "display");
+    let s = out.len();
+    diffs_binding(&a.u, a_pobjs, &b.u, b_pobjs, out);
+    push_field(out, s, "u");
+    let s = out.len();
+    a.class.state_diffs(&b.class, out);
+    push_field(out, s, "class");
+}
+
+fn hash_pobj(p: &PObj, pobjs: &PObjs, h: &mut StateHasher) {
+    p.next.state_hash(h);
+    p.verts.state_hash(h);
+    p.flags.state_hash(h);
+    p.n_display.state_hash(h);
+    p.display.state_hash(h);
+    hash_binding(&p.u, pobjs, h);
+    p.class.state_hash(h);
+}
+
+impl StateEq for PObjs {
+    fn state_diff(&self, other: &Self) -> Option<Diff> {
+        if let Some(d) = self
+            .pool
+            .state_diff_with(&other.pool, |a, b| diff_pobj(a, self, b, other))
+        {
+            return Some(d.field("pool"));
+        }
+        if let Some(d) = self.default_class.state_diff(&other.default_class) {
+            return Some(d.field("default_class"));
+        }
+        if let Some(d) = self.refract_patches.state_diff(&other.refract_patches) {
+            return Some(d.field("refract_patches"));
+        }
+        if let Some(d) = self.vertex_buffer.state_diff(&other.vertex_buffer) {
+            return Some(d.field("vertex_buffer"));
+        }
+        if let Some(d) = self.normal_buffer.state_diff(&other.normal_buffer) {
+            return Some(d.field("normal_buffer"));
+        }
+        None
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
+        let push_field = |out: &mut Vec<Diff>, start: usize, name: &str| {
+            for d in &mut out[start..] {
+                let moved = std::mem::replace(d, Diff::new(String::new()));
+                *d = moved.field(name);
+            }
+        };
+        let s = out.len();
+        self.pool.state_diffs_with(&other.pool, out, |a, b, out| {
+            diffs_pobj(a, self, b, other, out)
+        });
+        push_field(out, s, "pool");
+        let s = out.len();
+        self.default_class.state_diffs(&other.default_class, out);
+        push_field(out, s, "default_class");
+        let s = out.len();
+        self.refract_patches
+            .state_diffs(&other.refract_patches, out);
+        push_field(out, s, "refract_patches");
+        let s = out.len();
+        self.vertex_buffer.state_diffs(&other.vertex_buffer, out);
+        push_field(out, s, "vertex_buffer");
+        let s = out.len();
+        self.normal_buffer.state_diffs(&other.normal_buffer, out);
+        push_field(out, s, "normal_buffer");
+    }
+
+    fn state_hash(&self, h: &mut StateHasher) {
+        self.pool.state_hash_with(h, |p, h| hash_pobj(p, self, h));
+        self.default_class.state_hash(h);
+        self.refract_patches.state_hash(h);
+        self.vertex_buffer.state_hash(h);
+        self.normal_buffer.state_hash(h);
     }
 }
 
@@ -647,12 +995,15 @@ pub fn load_desc(pobjs: &mut PObjs, data: &Archives, desc: Option<DataRef>) -> O
         class,
     };
     let addr = super::heap::class_alloc(class);
-    let p = PObjId(pobjs.pool.alloc_at(addr, blank()));
+    let p = pobjs.alloc_at(addr, blank());
     let next = load_desc(pobjs, data, data.ptr(desc.at(4)));
     let flags = data.u16(desc.at(0xC));
     let at = desc.at(0x14);
     let u = match flags & TYPE_MASK {
-        SHAPEANIM => Binding::ShapeSet(load_shape_set(data, data.ptr(at).expect("shape set"))),
+        SHAPEANIM => {
+            let set = load_shape_set(pobjs, data, data.ptr(at).expect("shape set"));
+            Binding::ShapeSet(pobjs.insert_shape_set(set))
+        }
         ENVELOPE => Binding::Envelopes(load_envelopes(pobjs, data, data.ptr(at))),
         SKIN => Binding::Skin(None),
         _ => panic!("pobj: unexected type."),
@@ -760,7 +1111,7 @@ fn refract_load(p: &PObj, data: &Archives) -> Option<(u8, u8, u8)> {
 
 /// The static `loadShapeSetDesc`.
 #[doc(alias = "loadShapeSetDesc")]
-fn load_shape_set(data: &Archives, d: DataRef) -> ShapeSet {
+fn load_shape_set(pobjs: &mut PObjs, data: &Archives, d: DataRef) -> ShapeSet {
     let flags = data.u16(d);
     let nb_shape = data.u16(d.at(2));
     let addr = super::heap::piece_alloc(0x24);
@@ -769,6 +1120,14 @@ fn load_shape_set(data: &Archives, d: DataRef) -> ShapeSet {
     } else {
         0
     };
+    let blend_len = if flags & SHAPESET_ADDITIVE != 0 {
+        nb_shape as usize
+    } else {
+        1
+    };
+    let mut blend = pobjs.spare_shape_blends.pop().unwrap_or_default();
+    blend.clear();
+    blend.resize(blend_len, 0.0);
     ShapeSet {
         flags,
         nb_shape,
@@ -778,14 +1137,7 @@ fn load_shape_set(data: &Archives, d: DataRef) -> ShapeSet {
         nb_normal_index: data.u32(d.at(0x10)) as i32,
         normal_desc: data.ptr(d.at(0x14)),
         normal_idx_list: data.ptr(d.at(0x18)),
-        blend: vec![
-            0.0;
-            if flags & SHAPESET_ADDITIVE != 0 {
-                nb_shape as usize
-            } else {
-                1
-            }
-        ],
+        blend,
         aobj: None,
         addr,
         blend_addr,
@@ -841,12 +1193,17 @@ pub fn remove(objs: &mut Objects, p: Option<PObjId>) {
     super::export::with_image(|img| super::export::pobj(objs, img, p));
     let u = std::mem::replace(&mut objs.pobjs[p].u, Binding::Skin(None));
     match u {
-        Binding::ShapeSet(set) => {
-            if set.flags & SHAPESET_ADDITIVE != 0 {
-                super::heap::mem_free(set.blend_addr);
+        Binding::ShapeSet(slot) => {
+            let (flags, blend_addr, aobj, addr) = {
+                let set = objs.pobjs.shape_set_of(slot);
+                (set.flags, set.blend_addr, set.aobj, set.addr)
+            };
+            objs.pobjs.reclaim_shape_set(slot);
+            if flags & SHAPESET_ADDITIVE != 0 {
+                super::heap::mem_free(blend_addr);
             }
-            super::jobj::remove_aobj(objs, set.aobj);
-            super::heap::piece_free(set.addr, 0x24);
+            super::jobj::remove_aobj(objs, aobj);
+            super::heap::piece_free(addr, 0x24);
         }
         Binding::Envelopes(envs) => {
             // `HSD_EnvelopeListFree`: each chain's envelopes, then its node.
@@ -963,8 +1320,8 @@ pub fn resolve_refs_all(
 /// A morphing shape's blend state, if the shape morphs.
 pub fn shape_set(pobjs: &mut PObjs, p: PObjId) -> Option<&mut ShapeSet> {
     let ty = pobjs[p].ty();
-    match &mut pobjs[p].u {
-        Binding::ShapeSet(set) if ty == SHAPEANIM => Some(set),
+    match pobjs[p].u {
+        Binding::ShapeSet(slot) if ty == SHAPEANIM => Some(pobjs.shape_set_of_mut(slot)),
         _ => None,
     }
 }
@@ -1076,6 +1433,7 @@ pub fn anim_all(objs: &mut Objects, data: &Archives, p: Option<PObjId>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hsd::heap;
 
     fn hash<S: StateEq + ?Sized>(s: &S) -> u64 {
         let mut h = StateHasher::new();
@@ -1113,8 +1471,20 @@ mod tests {
             assert_eq!(hash(&flat), hash(l));
             assert_eq!(format!("{flat:?}"), format!("{l:?}"));
             assert!(flat.state_diff(&flat.clone()).is_none());
-            let b = Binding::Envelopes(flat.clone());
-            assert!(b.state_diff(&b.clone()).is_none());
+            let mut pobjs = PObjs::default();
+            pobjs.alloc_at(
+                0,
+                PObj {
+                    next: None,
+                    verts: None,
+                    flags: 0,
+                    n_display: 0,
+                    display: None,
+                    u: Binding::Envelopes(flat.clone()),
+                    class: heap::Class::PObj,
+                },
+            );
+            assert!(pobjs.state_diff(&pobjs.clone()).is_none());
         }
         let a: EnvelopeList = lists[2].iter().cloned().collect();
         let mut b = a.clone();
@@ -1142,5 +1512,148 @@ mod tests {
         .collect();
         assert!(c.state_diff(&d).is_some());
         assert_ne!(hash(&c), hash(&d));
+    }
+
+    #[test]
+    fn pobj_out_of_line_shape_set_shrinks_layout_and_preserves_state_eq() {
+        assert!(
+            std::mem::size_of::<PObj>() <= 88,
+            "PObj grew past 88 bytes: {}",
+            std::mem::size_of::<PObj>()
+        );
+
+        #[derive(melee_derive::StateEq)]
+        enum RefBinding {
+            Skin(Option<JObjId>),
+            ShapeSet(ShapeSet),
+            Envelopes(EnvelopeList),
+        }
+
+        #[derive(melee_derive::StateEq)]
+        struct RefPObj {
+            next: Option<PObjId>,
+            verts: Option<DataRef>,
+            flags: u16,
+            n_display: u16,
+            display: Option<DataRef>,
+            u: RefBinding,
+            class: heap::Class,
+        }
+
+        #[derive(melee_derive::StateEq)]
+        struct RefPObjs {
+            pool: Pool<RefPObj>,
+            default_class: PObjClass,
+            refract_patches: std::collections::HashMap<DataRef, (u32, u8, u8, u8)>,
+            vertex_buffer: u32,
+            normal_buffer: u32,
+        }
+
+        let set = ShapeSet {
+            flags: SHAPESET_ADDITIVE,
+            nb_shape: 2,
+            nb_vertex_index: 10,
+            blend: vec![0.25, 0.75],
+            addr: 0x8040_1000,
+            blend_addr: 0x8040_2000,
+            ..Default::default()
+        };
+        let mut ours = PObjs::default();
+        let slot = ours.insert_shape_set(set.clone());
+        let p_id = ours.alloc_at(
+            0x8040_0000,
+            PObj {
+                next: None,
+                verts: None,
+                flags: SHAPEANIM,
+                n_display: 3,
+                display: None,
+                u: Binding::ShapeSet(slot),
+                class: heap::Class::PObj,
+            },
+        );
+        let envs: EnvelopeList = vec![vec![env(1, 1.0)]].into_iter().collect();
+        ours.alloc_at(
+            0x8040_0020,
+            PObj {
+                next: Some(p_id),
+                verts: None,
+                flags: ENVELOPE,
+                n_display: 1,
+                display: None,
+                u: Binding::Envelopes(envs.clone()),
+                class: heap::Class::FtPObj,
+            },
+        );
+        ours.alloc_at(
+            0x8040_0040,
+            PObj {
+                next: None,
+                verts: None,
+                flags: SKIN,
+                n_display: 1,
+                display: None,
+                u: Binding::Skin(Some(JObjId(5))),
+                class: heap::Class::PObj,
+            },
+        );
+
+        let mut ref_pobjs = RefPObjs {
+            pool: Pool::default(),
+            default_class: PObjClass::Hsd,
+            refract_patches: std::collections::HashMap::new(),
+            vertex_buffer: 0,
+            normal_buffer: 0,
+        };
+        ref_pobjs.pool.alloc_at(
+            0x8040_0000,
+            RefPObj {
+                next: None,
+                verts: None,
+                flags: SHAPEANIM,
+                n_display: 3,
+                display: None,
+                u: RefBinding::ShapeSet(set.clone()),
+                class: heap::Class::PObj,
+            },
+        );
+        ref_pobjs.pool.alloc_at(
+            0x8040_0020,
+            RefPObj {
+                next: Some(p_id),
+                verts: None,
+                flags: ENVELOPE,
+                n_display: 1,
+                display: None,
+                u: RefBinding::Envelopes(envs),
+                class: heap::Class::FtPObj,
+            },
+        );
+        ref_pobjs.pool.alloc_at(
+            0x8040_0040,
+            RefPObj {
+                next: None,
+                verts: None,
+                flags: SKIN,
+                n_display: 1,
+                display: None,
+                u: RefBinding::Skin(Some(JObjId(5))),
+                class: heap::Class::PObj,
+            },
+        );
+        assert_eq!(hash(&ours), hash(&ref_pobjs));
+
+        let mut modified = ours.clone();
+        modified.shape_set_of_mut(slot).blend[1] = 0.5;
+        let diff = ours.state_diff(&modified).expect("blend diff");
+        assert_eq!(diff.path(), ".pool.slots[0].u::ShapeSet.0.blend[1]");
+
+        // Rollback clone_from on a freshly cloned PObjs (empty spare_lists) must not grow
+        // spare_lists capacity.
+        let mut fresh = ours.clone();
+        assert_eq!(fresh.spare_lists.capacity(), 0);
+        let empty = PObjs::default();
+        fresh.clone_from(&empty);
+        assert_eq!(fresh.spare_lists.capacity(), 0);
     }
 }

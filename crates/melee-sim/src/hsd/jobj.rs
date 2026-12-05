@@ -913,7 +913,7 @@ pub fn foreach_anim(
         if mask & POBJ != 0
             && let Some(p) = objs.dobjs[id].pobj
             && objs.pobjs[p].ty() == super::pobj::SHAPEANIM
-            && let super::pobj::Binding::ShapeSet(set) = &objs.pobjs[p].u
+            && let Some(set) = objs.pobjs.shape_set_ref(p)
             && let Some(a) = set.aobj
         {
             f(objs, a);

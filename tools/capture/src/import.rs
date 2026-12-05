@@ -1899,7 +1899,7 @@ impl Importer<'_> {
                     vec![self.f32(u + 0x1C)]
                 };
                 let ao = self.u32(u + 0x20);
-                Binding::ShapeSet(ShapeSet {
+                let set = ShapeSet {
                     flags: set_flags,
                     nb_shape,
                     nb_vertex_index: self.u32(u + 4) as i32,
@@ -1912,7 +1912,8 @@ impl Importer<'_> {
                     aobj: (ao != 0).then(|| self.aobj(ao)),
                     addr: u,
                     blend_addr: if additive { self.u32(u + 0x1C) } else { 0 },
-                })
+                };
+                Binding::ShapeSet(self.game.objs.pobjs.insert_shape_set(set))
             }
             _ => Binding::Skin((u != 0).then(|| self.jobj(u))),
         };

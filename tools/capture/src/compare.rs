@@ -1780,7 +1780,8 @@ impl<'a> Comparer<'a> {
                 }
                 let po = &self.game.objs.pobjs[p.unwrap()];
                 self.check(&pp, "flags", po.flags, self.u16(tp + 0xC));
-                if let Binding::ShapeSet(set) = &po.u {
+                if let Binding::ShapeSet(slot) = &po.u {
+                    let set = self.game.objs.pobjs.shape_set_of(*slot);
                     let u = self.u32(tp + 0x14);
                     self.aobj(&format!("{pp} shape aobj"), set.aobj, self.u32(u + 0x20));
                 }

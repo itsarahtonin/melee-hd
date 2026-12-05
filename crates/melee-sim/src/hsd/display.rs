@@ -984,7 +984,7 @@ const MAX_SHAPE_NORMALS: u32 = 2000;
 /// a later scene's objects in those blocks find it (`docs/engine.md`, a session's heap
 /// leftovers); the drawing itself is the renderer's.
 fn shape_anim_buffers(objs: &mut Objects, data: &Archives, p: PObjId) {
-    let Binding::ShapeSet(set) = &objs.pobjs[p].u else {
+    let Some(set) = objs.pobjs.shape_set_ref(p) else {
         panic!("a shape animation without its shape set");
     };
     let (n_vtx, has_normals) = (set.nb_vertex_index, set.normal_desc.is_some());
@@ -1008,7 +1008,7 @@ fn shape_anim_buffers(objs: &mut Objects, data: &Archives, p: PObjId) {
         .take()
         .unwrap_or_else(|| Box::new(super::pobj::ShapeScratch::default()));
     {
-        let Binding::ShapeSet(set) = &objs.pobjs[p].u else {
+        let Some(set) = objs.pobjs.shape_set_ref(p) else {
             unreachable!()
         };
         super::pobj::blend_shape_into(data, set, &mut scratch.vertices, &mut scratch.normals);

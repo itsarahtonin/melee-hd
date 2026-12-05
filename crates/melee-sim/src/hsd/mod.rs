@@ -104,7 +104,7 @@ impl Objects {
         self.dobjs.pool.retire();
         self.mobjs.retire();
         self.tobjs.retire();
-        self.pobjs.pool.retire();
+        self.pobjs.retire();
         self.cobjs.pool.retire();
         self.wobjs.retire();
         self.fogs.fogs.retire();

@@ -823,7 +823,7 @@ impl<'a> Ctx<'a> {
             d = d.at(0x18);
         }
         self.hsd.prev_vtxdesc = None;
-        let Binding::ShapeSet(set) = &self.game.objs.pobjs[p].u else {
+        let Some(set) = self.game.objs.pobjs.shape_set_ref(p) else {
             panic!("a shape animation without its shape set");
         };
         pobj::blend_shape_into(

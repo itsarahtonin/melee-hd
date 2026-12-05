@@ -516,12 +516,18 @@ impl crate::state_eq::StateEq for TlutSlice<'_> {
     }
 }
 
+/// Maximum recycled modelled-TLUT buffers retained across rollback truncations.
+const TLUT_SPARES: usize = 64;
+
 /// The TObj pool and `tobj_head`.
-#[derive(melee_derive::CloneFrom, Debug)]
+#[derive(Debug)]
 pub struct TObjs {
     pub pool: Pool<TObj>,
     tlut_tables: Vec<TlutTableEntry>,
     tlut_free_head: u32,
+    /// Recycled `Vec<u32>` buffers harvested from truncated `tlut_tables` entries on rollback
+    /// restore so replaying a modelled palette allocation does not allocate again.
+    spare_tluts: Vec<Vec<u32>>,
     /// The chain the display pass last set up (`tobj_head`).
     pub head: Option<TObjId>,
 }
@@ -532,8 +538,54 @@ impl Default for TObjs {
             pool: Pool::default(),
             tlut_tables: Vec::new(),
             tlut_free_head: TlutAddrs::NO_FREE,
+            spare_tluts: Vec::new(),
             head: None,
         }
+    }
+}
+
+impl Clone for TObjs {
+    fn clone(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            tlut_tables: self.tlut_tables.clone(),
+            tlut_free_head: self.tlut_free_head,
+            spare_tluts: Vec::new(),
+            head: self.head,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.pool.clone_from(&source.pool);
+        let src_len = source.tlut_tables.len();
+        if self.tlut_tables.len() > src_len {
+            for mut dropped in self.tlut_tables.drain(src_len..) {
+                if dropped.addrs.capacity() > 0
+                    && self.spare_tluts.len() < self.spare_tluts.capacity()
+                {
+                    dropped.addrs.clear();
+                    self.spare_tluts.push(dropped.addrs);
+                }
+            }
+        }
+        let shared = self.tlut_tables.len().min(src_len);
+        for (dst, src) in self.tlut_tables[..shared]
+            .iter_mut()
+            .zip(&source.tlut_tables[..shared])
+        {
+            dst.addrs.clone_from(&src.addrs);
+            dst.next_free = src.next_free;
+        }
+        for src in &source.tlut_tables[shared..] {
+            let mut addrs = self.spare_tluts.pop().unwrap_or_default();
+            addrs.clone_from(&src.addrs);
+            self.tlut_tables.push(TlutTableEntry {
+                addrs,
+                next_free: src.next_free,
+            });
+        }
+        self.tlut_free_head = source.tlut_free_head;
+        self.head = source.head;
     }
 }
 
@@ -611,8 +663,16 @@ impl TObjs {
             self.tlut_free_head = self.tlut_tables[free].next_free;
             free
         } else {
+            if self.spare_tluts.capacity() == 0 {
+                self.spare_tluts.reserve_exact(TLUT_SPARES);
+            }
             let idx = self.tlut_tables.len();
-            self.tlut_tables.push(TlutTableEntry::default());
+            let mut addrs = self.spare_tluts.pop().unwrap_or_default();
+            addrs.clear();
+            self.tlut_tables.push(TlutTableEntry {
+                addrs,
+                next_free: TlutAddrs::NO_FREE,
+            });
             idx
         };
         self.pool[t.0].tluttbl_tluts = TlutAddrs::table(idx as u32);
@@ -1418,5 +1478,33 @@ mod tests {
             "unexpected diff path: {}",
             diff.path()
         );
+    }
+
+    #[test]
+    fn tobjs_clone_from_harvests_truncated_tlut_buffers_for_zero_alloc_replay() {
+        let mut live = TObjs::default();
+        let t0 = live.alloc_at(0x8000_0000, TObj::default());
+        live.set_tluttbl_tluts(t0, &[0x8001_0000, 0x8001_0010]);
+        assert!(live.spare_tluts.capacity() > 0);
+        let snap = live.clone();
+
+        // Advance: allocate a second modelled TLUT entry.
+        let t1 = live.alloc_at(0x8000_1000, TObj::default());
+        live.set_tluttbl_tluts(t1, &[0x8002_0000, 0x8002_0010, 0x8002_0020]);
+        let old_ptr = live.tlut_tables[1].addrs.as_ptr();
+        let old_cap = live.tlut_tables[1].addrs.capacity();
+
+        // Rollback to snap: entry 1's buffer is harvested into spare_tluts rather than dropped.
+        live.clone_from(&snap);
+        assert_eq!(live.tlut_tables.len(), 1);
+        assert_eq!(live.spare_tluts.len(), 1);
+        assert_eq!(live.spare_tluts[0].as_ptr(), old_ptr);
+
+        // Replaying the allocation pops and reuses the exact same backing buffer without allocating.
+        let t1_again = live.alloc_at(0x8000_1000, TObj::default());
+        live.set_tluttbl_tluts(t1_again, &[0x8002_0000, 0x8002_0010, 0x8002_0020]);
+        assert_eq!(live.tlut_tables[1].addrs.as_ptr(), old_ptr);
+        assert_eq!(live.tlut_tables[1].addrs.capacity(), old_cap);
+        assert!(live.spare_tluts.is_empty());
     }
 }

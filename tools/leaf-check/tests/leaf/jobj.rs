@@ -374,7 +374,8 @@ impl Sides<'_> {
                     }
                     assert_eq!(list, 0, "{what}: envelope lists' lengths");
                 }
-                pobj::Binding::ShapeSet(set) => {
+                pobj::Binding::ShapeSet(slot) => {
+                    let set = self.objs.pobjs.shape_set_of(*slot);
                     assert_eq!(
                         (
                             ctx.read_u16(u),

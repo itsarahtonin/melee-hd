@@ -732,12 +732,13 @@ pub fn pobj(objs: &Objects, img: &mut Image, p: PObjId) {
     l.word(0x10, data_addr(img, o.display));
     let u = match &o.u {
         Binding::Skin(j) => Some(addr_of(*j, ja)),
-        Binding::ShapeSet(s) => Some(s.addr),
+        Binding::ShapeSet(s) => Some(objs.pobjs.shape_set_of(*s).addr),
         Binding::Envelopes(e) => Some(e.first().and_then(|s| s.first()).map_or(0, |e| e.node)),
     };
     l.word(0x14, u);
     l.put(img);
-    if let Binding::ShapeSet(set) = &o.u {
+    if let Binding::ShapeSet(slot) = &o.u {
+        let set = objs.pobjs.shape_set_of(*slot);
         // `HSD_ShapeSet` (a memory piece, cleared then copied from its description by
         // `loadShapeSetDesc`), and its additive weights' block.
         let additive = set.flags & super::pobj::SHAPESET_ADDITIVE != 0;

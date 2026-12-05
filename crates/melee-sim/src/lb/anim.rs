@@ -435,7 +435,7 @@ fn dobj_anims(
     let mut p = objs.dobjs[d].pobj;
     while let Some(id) = p {
         if objs.pobjs[id].ty() == crate::hsd::pobj::SHAPEANIM
-            && let crate::hsd::pobj::Binding::ShapeSet(set) = &objs.pobjs[id].u
+            && let Some(set) = objs.pobjs.shape_set_ref(id)
             && let Some(a) = set.aobj
         {
             out.push(a);
