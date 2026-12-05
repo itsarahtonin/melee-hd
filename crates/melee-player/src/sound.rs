@@ -99,6 +99,9 @@ struct HandoffQueue {
     samples: Vec<[i16; 2]>,
     /// Run-length encoding of `(len, is_long)` covering `samples`, coalescing adjacent runs.
     runs: Vec<(usize, bool)>,
+    /// Output device restart counter observed when the queued samples were buffered; a change
+    /// means the device restarted to play only newest samples, so held samples are stale.
+    restart_gen: u64,
 }
 
 impl HandoffQueue {
@@ -107,11 +110,14 @@ impl HandoffQueue {
         self.runs.clear();
     }
 
-    fn append(&mut self, chunk: &[[i16; 2]], long: bool) {
+    fn append(&mut self, chunk: &[[i16; 2]], long: bool, restarts: u64) {
         let room = MAX_HANDOFF_PENDING.saturating_sub(self.samples.len());
         let take = chunk.len().min(room);
         if take == 0 {
             return;
+        }
+        if self.runs.is_empty() {
+            self.restart_gen = restarts;
         }
         self.samples.extend_from_slice(&chunk[..take]);
         if let Some(last) = self.runs.last_mut()
@@ -144,9 +150,13 @@ impl HandoffQueue {
         &mut self,
         played: &[[i16; 2]],
         long: bool,
+        restarts: u64,
         mut push_chunk: impl FnMut(&[[i16; 2]], bool) -> usize,
         mut has_pending_discard: impl FnMut() -> bool,
     ) {
+        if !self.runs.is_empty() && restarts != self.restart_gen {
+            self.clear();
+        }
         let try_push = |chunk: &[[i16; 2]],
                         is_long: bool,
                         push_chunk: &mut dyn FnMut(&[[i16; 2]], bool) -> usize,
@@ -175,7 +185,7 @@ impl HandoffQueue {
             self.drain_front(sent);
             if sent < end {
                 if pending {
-                    self.append(played, long);
+                    self.append(played, long, restarts);
                     return;
                 }
                 self.clear();
@@ -185,7 +195,7 @@ impl HandoffQueue {
 
         let (sent, pending) = try_push(played, long, &mut push_chunk, &mut has_pending_discard);
         if sent < played.len() && pending {
-            self.append(&played[sent..], long);
+            self.append(&played[sent..], long, restarts);
         }
     }
 }
@@ -344,6 +354,7 @@ impl Sound {
         self.pending_handoff.push_with(
             played,
             long,
+            out.restarts(),
             |chunk, is_long| {
                 if is_long {
                     out.push_long(chunk)
@@ -722,16 +733,17 @@ mod tests {
         let n1 = [[1, 1], [2, 2]];
         let l1 = [[3, 3], [4, 4], [5, 5]];
         let n2 = [[6, 6]];
-        q.push_with(&n1, false, |_, _| 0, || true);
-        q.push_with(&l1, true, |_, _| 0, || true);
-        q.push_with(&n2, false, |_, _| 0, || true);
+        q.push_with(&n1, false, 0, |_, _| 0, || true);
+        q.push_with(&l1, true, 0, |_, _| 0, || true);
+        q.push_with(&n2, false, 0, |_, _| 0, || true);
         assert_eq!(q.runs, vec![(2, false), (3, true), (1, false)]);
 
-        // Once discard clears, each run is pushed with its original `long` classification.
+        // Once discard clears (with same restart generation), each run keeps its `long` flag.
         let n3 = [[7, 7]];
         q.push_with(
             &n3,
             false,
+            0,
             |chunk, is_long| {
                 emitted.push((chunk.to_vec(), is_long));
                 chunk.len()
@@ -756,6 +768,7 @@ mod tests {
         q.push_with(
             &n1,
             false,
+            0,
             |_, _| 0,
             || {
                 checks += 1;
@@ -765,5 +778,21 @@ mod tests {
         assert_eq!(checks, 1);
         assert_eq!(q.samples, n1);
         assert_eq!(q.runs, vec![(2, false)]);
+
+        // A device restart advances the restart generation: stale buffered samples are dropped
+        // so the newly opened/restarted device plays only the newest tick.
+        emitted.clear();
+        q.push_with(
+            &n3,
+            false,
+            1,
+            |chunk, is_long| {
+                emitted.push((chunk.to_vec(), is_long));
+                chunk.len()
+            },
+            || false,
+        );
+        assert!(q.samples.is_empty());
+        assert_eq!(emitted, vec![(n3.to_vec(), false)]);
     }
 }

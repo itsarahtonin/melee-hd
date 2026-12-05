@@ -192,6 +192,9 @@ struct Ring {
     /// A restart asked for while a device may be playing ([`Ring::ask_restart`]): the device's
     /// callback makes it.
     restart_asked: AtomicBool,
+    /// Monotonic counter bumped on every [`Ring::restart`] so producer-side handoff queues drop
+    /// stale pre-restart samples when a slow or replacement device starts playing.
+    restarts: AtomicU64,
     meters: Meters,
 }
 
@@ -206,6 +209,7 @@ impl Ring {
             cutoff_gen: AtomicU64::new(0),
             gain: AtomicU32::new(1.0f32.to_bits()),
             restart_asked: AtomicBool::new(false),
+            restarts: AtomicU64::new(0),
             meters: Meters::default(),
         }
     }
@@ -228,6 +232,7 @@ impl Ring {
     fn restart(&self) {
         let w = self.head.load(Ordering::Acquire);
         self.tail.store(w, Ordering::Release);
+        self.restarts.fetch_add(1, Ordering::Release);
         self.meters.silent.store(0, Ordering::Relaxed);
     }
 
@@ -1086,6 +1091,12 @@ impl Output {
     /// abandoned pre-cutoff ring slots.
     pub fn has_pending_discard(&self) -> bool {
         self.ring.has_pending_discard()
+    }
+
+    /// Monotonic counter incremented each time the output device restarts its ring to play only
+    /// the newest samples (device switch or slow first open).
+    pub fn restarts(&self) -> u64 {
+        self.ring.restarts.load(Ordering::Acquire)
     }
 
     /// What the output has measured.
