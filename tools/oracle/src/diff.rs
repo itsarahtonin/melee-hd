@@ -447,11 +447,16 @@ pub(crate) fn fighter_addresses(image: &Image) -> Vec<u32> {
 /// that stage; 0x80000000 elsewhere.
 fn stadium_buffer(image: &Image) -> u32 {
     let info = sym("stage_info");
-    let map2 = image.u32(info + 0x180 + 4 * 2);
-    if image.u32(info + 0x88) as i32 != melee_sim::game::gr::GrKind::PStadium || map2 == 0 {
+    let map2 = image.get_u32(info + 0x180 + 4 * 2).unwrap_or(0);
+    if image.get_u32(info + 0x88).unwrap_or(0) as i32 != melee_sim::game::gr::GrKind::PStadium
+        || map2 == 0
+    {
         return melee_sim::game::ft::data::MAIN_MEMORY;
     }
-    image.u32(image.u32(map2 + 0x2C) + 0xC4 + 8)
+    image
+        .get_u32(map2.wrapping_add(0x2C))
+        .and_then(|p| image.get_u32(p.wrapping_add(0xC4 + 8)))
+        .unwrap_or(melee_sim::game::ft::data::MAIN_MEMORY)
 }
 
 /// The trace tick that ran the VS scene's first tick: the first whose scene loop has counted

@@ -148,8 +148,29 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     if start > last {
         return None;
     }
-    if let Some(o) = (start..=last).find(|&o| theirs[o..o + N] == *w) {
-        return Some((o - start, "exactly"));
+    // If one or more eligible offsets match the initial N-sample window exactly, rank ties by
+    // full-overlap exact sample count so an early matching snippet with a differing tail never
+    // masks a later fully exact copy.
+    let mut best_exact: Option<(usize, usize)> = None;
+    for o in start..=last {
+        if theirs[o..o + N] == *w {
+            let offset = o - start;
+            let overlap = ours.len().min(theirs.len().saturating_sub(offset));
+            let matched = ours[..overlap]
+                .iter()
+                .zip(&theirs[offset..offset + overlap])
+                .filter(|(a, b)| a == b)
+                .count();
+            if best_exact.is_none_or(|(best_m, _)| matched > best_m) {
+                best_exact = Some((matched, offset));
+                if matched == overlap && overlap == ours.len() {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((_, offset)) = best_exact {
+        return Some((offset, "exactly"));
     }
 
     let mut w_l = [0i16; N];
@@ -605,5 +626,17 @@ mod tests {
             align(&ours, &with_tail_decoy),
             Some((100, "by cross-correlation"))
         );
+
+        // When two eligible offsets share an exact 1,024-sample prefix, rank by full-stream
+        // exact match so an early snippet with a differing tail never beats a later full copy.
+        let mut two_exact = vec![[0i16; 2]; 100];
+        let mut partial = ours.clone();
+        for s in &mut partial[1300..] {
+            s[0] = s[0].wrapping_add(500);
+        }
+        two_exact.extend_from_slice(&partial);
+        two_exact.resize(2000, [0i16; 2]);
+        two_exact.extend_from_slice(&ours);
+        assert_eq!(align(&ours, &two_exact), Some((2000, "exactly")));
     }
 }

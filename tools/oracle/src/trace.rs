@@ -67,6 +67,15 @@ impl Region {
     pub fn u32(&self, at: usize) -> u32 {
         u32::from_be_bytes(self.bytes[at..at + 4].try_into().unwrap())
     }
+    #[allow(dead_code)]
+    pub fn get_u8(&self, at: usize) -> Option<u8> {
+        self.bytes.get(at).copied()
+    }
+    #[allow(dead_code)]
+    pub fn get_u32(&self, at: usize) -> Option<u32> {
+        let slice = self.bytes.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes(slice.try_into().unwrap()))
+    }
 }
 
 pub struct Tick {
@@ -312,6 +321,13 @@ impl Image {
     pub fn u32(&self, addr: u32) -> u32 {
         let i = (addr - MEM1) as usize;
         u32::from_be_bytes(self.mem1[i..i + 4].try_into().unwrap())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_u32(&self, addr: u32) -> Option<u32> {
+        let off = addr.checked_sub(MEM1)? as usize;
+        let slice = self.mem1.get(off..off.checked_add(4)?)?;
+        Some(u32::from_be_bytes(slice.try_into().unwrap()))
     }
 
     /// The pages the ticks applied since the last call changed (or may have: a page a tick

@@ -43,7 +43,7 @@ pub struct Pack {
     /// Each block's compressed bytes, as ranges of `data`.
     blocks: Vec<std::ops::Range<usize>>,
     data: Vec<u8>,
-    decoded: Vec<OnceLock<Box<[u8]>>>,
+    decoded: Vec<OnceLock<Result<Box<[u8]>, String>>>,
 }
 
 /// A call in a pack: its file name, the call without its memory, and its memory's pages.
@@ -89,20 +89,39 @@ impl Pack {
             return Err(bad("a pack of another page size"));
         }
         let pages_per_block = u32_at(&data, &mut at)? as usize;
+        if pages_per_block == 0
+            || pages_per_block
+                .checked_mul(PAGE)
+                .is_none_or(|b| b > 256 * 1024 * 1024)
+        {
+            return Err(bad("a pack's pages-per-block is invalid"));
+        }
         let index_len = u32_at(&data, &mut at)? as usize;
         let index = zstd::decode_all(bytes_at(&data, &mut at, index_len)?)?;
         let mut i = 0;
         let n_blocks = u32_at(&index, &mut i)? as usize;
+        if n_blocks > (index.len() - i) / 4 {
+            return Err(bad("a pack's block count exceeds its index"));
+        }
         let mut blocks = Vec::with_capacity(n_blocks);
         for _ in 0..n_blocks {
             let len = u32_at(&index, &mut i)? as usize;
-            blocks.push(at..at + len);
-            at += len;
+            let end = at
+                .checked_add(len)
+                .ok_or_else(|| bad("a pack's block range overflows"))?;
+            if end > data.len() {
+                return Err(bad("a pack's block runs past the file"));
+            }
+            blocks.push(at..end);
+            at = end;
         }
         if at != data.len() {
             return Err(bad("a pack's blocks don't end where it does"));
         }
         let n_calls = u32_at(&index, &mut i)? as usize;
+        if n_calls > (index.len() - i) / 16 {
+            return Err(bad("a pack's call count exceeds its index"));
+        }
         let mut calls: Vec<Packed> = Vec::with_capacity(n_calls);
         for _ in 0..n_calls {
             let n = u32_at(&index, &mut i)? as usize;
@@ -113,7 +132,13 @@ impl Pack {
                 .ok_or_else(|| bad("a call's head"))?;
             let mem1_len = u32_at(&index, &mut i)? as usize;
             let locked_len = u32_at(&index, &mut i)? as usize;
-            let n = mem1_len.div_ceil(PAGE) + locked_len.div_ceil(PAGE);
+            let n = mem1_len
+                .div_ceil(PAGE)
+                .checked_add(locked_len.div_ceil(PAGE))
+                .ok_or_else(|| bad("a call's page count overflows"))?;
+            if n > (index.len() - i) / 4 {
+                return Err(bad("a call's page count exceeds the index"));
+            }
             // Each call's page ids are stored as their difference (xor) from the previous
             // call's at the same place, which are mostly the same.
             let prev = calls.last().map(|c| &c.pages[..]);
@@ -167,39 +192,67 @@ impl Pack {
         self.calls.is_empty()
     }
 
-    fn page(&self, id: u32) -> &[u8] {
+    fn try_page(&self, id: u32) -> io::Result<&[u8]> {
         let k = id as usize - 1;
         let (b, within) = (k / self.pages_per_block, k % self.pages_per_block);
-        let block = self.decoded[b].get_or_init(|| {
+        let decoded = self.decoded[b].get_or_init(|| {
             zstd::bulk::decompress(
                 &self.data[self.blocks[b].clone()],
                 self.pages_per_block * PAGE,
             )
-            .unwrap_or_else(|e| panic!("{}: block {b}: {e}", self.path.display()))
-            .into_boxed_slice()
+            .map(Vec::into_boxed_slice)
+            .map_err(|e| format!("{}: block {b}: {e}", self.path.display()))
         });
-        &block[within * PAGE..(within + 1) * PAGE]
+        let block = decoded
+            .as_ref()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.clone()))?;
+        let start = within.saturating_mul(PAGE);
+        let end = start.saturating_add(PAGE);
+        block.get(start..end).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{}: page {id} (offset {start}..{end}) exceeds decoded block {b} length {}",
+                    self.path.display(),
+                    block.len()
+                ),
+            )
+        })
     }
 
-    /// The call saved as `name`, with its memory.
-    pub fn call(&self, name: &str) -> Option<Call> {
-        let c = &self.calls[*self.by_name.get(name)?];
+    /// The call saved as `name`, with its memory, returning an error on corrupt or truncated blocks.
+    pub fn try_call(&self, name: &str) -> io::Result<Option<Call>> {
+        let Some(&idx) = self.by_name.get(name) else {
+            return Ok(None);
+        };
+        let c = &self.calls[idx];
         let mut mem = vec![0u8; c.pages.len() * PAGE];
         for (dst, &id) in mem.as_chunks_mut::<PAGE>().0.iter_mut().zip(&c.pages) {
             if id != ZERO {
-                dst.copy_from_slice(self.page(id));
+                dst.copy_from_slice(self.try_page(id)?);
             }
         }
         let mem1_pages = c.mem1_len.div_ceil(PAGE) * PAGE;
         let mut locked = mem.split_off(mem1_pages);
         locked.truncate(c.locked_len);
         mem.truncate(c.mem1_len);
-        Some(Call {
+        Ok(Some(Call {
             mem1: mem,
             locked,
             regs: c.head.regs.clone(),
             ..c.head
-        })
+        }))
+    }
+
+    /// The call saved as `name`, with its memory.
+    pub fn call(&self, name: &str) -> Option<Call> {
+        match self.try_call(name) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("pack read error: {e}");
+                None
+            }
+        }
     }
 }
 
@@ -491,5 +544,57 @@ mod tests {
         assert!(pack.call("h-call1.call").is_none());
         drop(pack);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_pack_zero_pages_per_block_and_short_final_block_error_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-capture-pack-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. pages_per_block == 0 must error in Pack::open instead of dividing by zero.
+        let mut zero_ppb = Vec::new();
+        zero_ppb.extend_from_slice(MAGIC);
+        zero_ppb.extend_from_slice(&VERSION.to_le_bytes());
+        zero_ppb.extend_from_slice(&(PAGE as u32).to_le_bytes());
+        zero_ppb.extend_from_slice(&0u32.to_le_bytes());
+        zero_ppb.extend_from_slice(&0u32.to_le_bytes());
+        let p_zero = dir.join("zero.pack");
+        std::fs::write(&p_zero, &zero_ppb).unwrap();
+        assert!(Pack::open(&p_zero).is_err());
+
+        // 2. Page ID referencing a slot past the decoded length of a short final block must
+        // return an error from `try_call` (and `None` from `call`) instead of panicking.
+        let head_bytes = call(1, &[], &[]).to_bytes();
+        let block0 = zstd::bulk::compress(&vec![0xABu8; PAGE], 1).unwrap();
+        let mut index = Vec::new();
+        index.extend_from_slice(&1u32.to_le_bytes()); // n_blocks = 1
+        index.extend_from_slice(&(block0.len() as u32).to_le_bytes());
+        index.extend_from_slice(&1u32.to_le_bytes()); // n_calls = 1
+        let name = b"short.call";
+        index.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        index.extend_from_slice(name);
+        index.extend_from_slice(&(head_bytes.len() as u32).to_le_bytes());
+        index.extend_from_slice(&head_bytes);
+        index.extend_from_slice(&(PAGE as u32).to_le_bytes()); // mem1_len = 1 page
+        index.extend_from_slice(&0u32.to_le_bytes()); // locked_len = 0
+        index.extend_from_slice(&2u32.to_le_bytes()); // page id 2 -> within = 1 >= 1 page in block0!
+        let c_index = zstd::bulk::compress(&index, 1).unwrap();
+        let mut short_pack = Vec::new();
+        short_pack.extend_from_slice(MAGIC);
+        short_pack.extend_from_slice(&VERSION.to_le_bytes());
+        short_pack.extend_from_slice(&(PAGE as u32).to_le_bytes());
+        short_pack.extend_from_slice(&4u32.to_le_bytes()); // pages_per_block = 4
+        short_pack.extend_from_slice(&(c_index.len() as u32).to_le_bytes());
+        short_pack.extend_from_slice(&c_index);
+        short_pack.extend_from_slice(&block0);
+        let p_short = dir.join("short.pack");
+        std::fs::write(&p_short, &short_pack).unwrap();
+        let pack = Pack::open(&p_short).unwrap();
+        assert!(pack.try_call("short.call").is_err());
+        assert!(pack.call("short.call").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

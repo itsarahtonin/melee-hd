@@ -2433,12 +2433,19 @@ fn playing_theirs(image: &Image) -> Playing {
     let b = |a: u32| u8_at(image, a);
     let h = |a: u32| u16::from_be_bytes([b(a), b(a + 1)]);
     let mut out = Vec::new();
-    let mut at = image.u32(sym("AXDriver_804D7794"));
+    let mut at = image.get_u32(sym("AXDriver_804D7794")).unwrap_or(0);
     while at != 0 {
-        let due = image.u32(at + 0x30) as i32;
-        let stream = image.u32(at + 0x2C);
+        let Some(due) = image.get_u32(at.wrapping_add(0x30)).map(|v| v as i32) else {
+            break;
+        };
+        let Some(stream) = image.get_u32(at.wrapping_add(0x2C)) else {
+            break;
+        };
+        let Some(id) = image.get_u32(at.wrapping_add(8)) else {
+            break;
+        };
         out.push((
-            image.u32(at + 8),
+            id,
             h(at + 0x14),
             h(at + 0x16),
             b(at + 0x18),
@@ -2457,12 +2464,16 @@ fn playing_theirs(image: &Image) -> Playing {
                 due.wrapping_sub(frame)
             },
         ));
-        at = image.u32(at + 4);
-        assert!(
-            at == 0 || (at - sms).is_multiple_of(0x34),
-            "a driver voice's link"
-        );
-        assert!(out.len() <= 256, "the driver's active list loops");
+        let Some(next) = image.get_u32(at.wrapping_add(4)) else {
+            break;
+        };
+        at = next;
+        if at != 0 && at.checked_sub(sms).is_none_or(|d| !d.is_multiple_of(0x34)) {
+            break;
+        }
+        if out.len() > 256 {
+            break;
+        }
     }
     out.sort();
     out

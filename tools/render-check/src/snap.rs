@@ -592,40 +592,108 @@ pub fn event_summary(e: &Event) -> String {
 }
 
 /// Lines two streams' events up by their longest common subsequence of signatures: pairs of
-/// indexes, with `None` on the side that lacks an event.
+/// indexes, with `None` on the side that lacks an event. Strips common prefixes/suffixes first
+/// and falls back to bounded-window matching if the remaining DP table would exceed 16M cells.
 pub fn align(a: &[Event], b: &[Event]) -> Vec<(Option<usize>, Option<usize>)> {
     let sa: Vec<_> = a.iter().map(signature).collect();
     let sb: Vec<_> = b.iter().map(signature).collect();
+    align_keys(&sa, &sb)
+}
+
+fn align_keys<T: Eq>(sa: &[T], sb: &[T]) -> Vec<(Option<usize>, Option<usize>)> {
+    const MAX_LCS_CELLS: usize = 16_000_000;
     let (n, m) = (sa.len(), sb.len());
-    // lcs[i][j]: the longest common subsequence of a[i..] and b[j..].
-    let mut lcs = vec![0u16; (n + 1) * (m + 1)];
-    let at = |i: usize, j: usize| i * (m + 1) + j;
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[at(i, j)] = if sa[i] == sb[j] {
-                lcs[at(i + 1, j + 1)] + 1
+    let mut prefix = 0usize;
+    while prefix < n && prefix < m && sa[prefix] == sb[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (n - prefix) && suffix < (m - prefix) && sa[n - 1 - suffix] == sb[m - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mid_n = n - prefix - suffix;
+    let mid_m = m - prefix - suffix;
+    let mut out = Vec::with_capacity(n.max(m));
+    for k in 0..prefix {
+        out.push((Some(k), Some(k)));
+    }
+    let ma = &sa[prefix..n - suffix];
+    let mb = &sb[prefix..m - suffix];
+    let cells = mid_n.checked_add(1).and_then(|r| r.checked_mul(mid_m + 1));
+    if cells.is_some_and(|c| c <= MAX_LCS_CELLS) {
+        // lcs[i][j]: the longest common subsequence of ma[i..] and mb[j..].
+        let mut lcs = vec![0u32; (mid_n + 1) * (mid_m + 1)];
+        let at = |i: usize, j: usize| i * (mid_m + 1) + j;
+        for i in (0..mid_n).rev() {
+            for j in (0..mid_m).rev() {
+                lcs[at(i, j)] = if ma[i] == mb[j] {
+                    lcs[at(i + 1, j + 1)] + 1
+                } else {
+                    lcs[at(i + 1, j)].max(lcs[at(i, j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < mid_n && j < mid_m {
+            if ma[i] == mb[j] {
+                out.push((Some(prefix + i), Some(prefix + j)));
+                i += 1;
+                j += 1;
+            } else if lcs[at(i + 1, j)] >= lcs[at(i, j + 1)] {
+                out.push((Some(prefix + i), None));
+                i += 1;
             } else {
-                lcs[at(i + 1, j)].max(lcs[at(i, j + 1)])
-            };
+                out.push((None, Some(prefix + j)));
+                j += 1;
+            }
         }
-    }
-    let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
-    while i < n && j < m {
-        if sa[i] == sb[j] {
-            out.push((Some(i), Some(j)));
-            i += 1;
-            j += 1;
-        } else if lcs[at(i + 1, j)] >= lcs[at(i, j + 1)] {
-            out.push((Some(i), None));
-            i += 1;
-        } else {
-            out.push((None, Some(j)));
-            j += 1;
+        out.extend((i..mid_n).map(|i| (Some(prefix + i), None)));
+        out.extend((j..mid_m).map(|j| (None, Some(prefix + j))));
+    } else {
+        // Bounded-memory lookahead fallback when the middle difference region is huge.
+        const WINDOW: usize = 64;
+        let (mut i, mut j) = (0, 0);
+        while i < mid_n && j < mid_m {
+            if ma[i] == mb[j] {
+                out.push((Some(prefix + i), Some(prefix + j)));
+                i += 1;
+                j += 1;
+            } else {
+                let b_hit = mb[j + 1..(j + 1 + WINDOW).min(mid_m)]
+                    .iter()
+                    .position(|x| *x == ma[i]);
+                let a_hit = ma[i + 1..(i + 1 + WINDOW).min(mid_n)]
+                    .iter()
+                    .position(|x| *x == mb[j]);
+                match (a_hit, b_hit) {
+                    (Some(da), Some(db)) if db < da => {
+                        out.push((None, Some(prefix + j)));
+                        j += 1;
+                    }
+                    (Some(_), _) => {
+                        out.push((Some(prefix + i), None));
+                        i += 1;
+                    }
+                    (None, Some(_)) => {
+                        out.push((None, Some(prefix + j)));
+                        j += 1;
+                    }
+                    (None, None) => {
+                        out.push((Some(prefix + i), None));
+                        out.push((None, Some(prefix + j)));
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
         }
+        out.extend((i..mid_n).map(|i| (Some(prefix + i), None)));
+        out.extend((j..mid_m).map(|j| (None, Some(prefix + j))));
     }
-    out.extend((i..n).map(|i| (Some(i), None)));
-    out.extend((j..m).map(|j| (None, Some(j))));
+    for k in 0..suffix {
+        out.push((Some(n - suffix + k), Some(m - suffix + k)));
+    }
     out
 }
 
@@ -635,4 +703,31 @@ pub fn same_copy(a: &CopySnap, b: &CopySnap) -> bool {
         c.regs.iter().copied().filter(|r| r.0 != 0x4B).collect()
     };
     a.value == b.value && strip(a) == strip(b)
+}
+
+#[cfg(test)]
+mod align_tests {
+    use super::align_keys;
+
+    #[test]
+    fn align_keys_handles_prefix_suffix_and_large_streams_without_overflow() {
+        let a = [1, 2, 3, 4, 5];
+        let b = [1, 2, 9, 4, 5];
+        assert_eq!(
+            align_keys(&a, &b),
+            vec![
+                (Some(0), Some(0)),
+                (Some(1), Some(1)),
+                (Some(2), None),
+                (None, Some(2)),
+                (Some(3), Some(3)),
+                (Some(4), Some(4)),
+            ]
+        );
+        // Identical 70,000-event streams exceed u16::MAX and strip completely with zero DP table.
+        let big: Vec<u32> = (0..70_000).collect();
+        let aligned = align_keys(&big, &big);
+        assert_eq!(aligned.len(), 70_000);
+        assert_eq!(aligned.last(), Some(&(Some(69_999), Some(69_999))));
+    }
 }

@@ -218,24 +218,31 @@ const FP_PERCENT: usize = 0x1830;
 type Seen = (u8, u32, u32, u32);
 
 fn trace_check(trace_path: &str, replay_path: &str) -> ExitCode {
+    const MIN_FIGHTER_LEN: usize = FP_PERCENT + 4;
     let ticks = trace::read(trace_path);
     let bytes = read(replay_path);
     let replay = replay::Replay::parse(&bytes).unwrap_or_else(|e| panic!("{replay_path}: {e}"));
-    let seen: Vec<Vec<Seen>> = ticks
-        .iter()
-        .map(|t| {
-            t.of(Kind::Fighter)
-                .map(|f| {
-                    (
-                        f.u8(FP_PLAYER_IDX),
-                        f.u32(FP_POS_X),
-                        f.u32(FP_POS_Y),
-                        f.u32(FP_PERCENT),
-                    )
-                })
-                .collect()
-        })
-        .collect();
+    let mut seen: Vec<Vec<Seen>> = Vec::with_capacity(ticks.len());
+    for t in &ticks {
+        let mut row = Vec::new();
+        for f in t.of(Kind::Fighter) {
+            if f.bytes.len() < MIN_FIGHTER_LEN {
+                eprintln!(
+                    "{trace_path}: tick {} Fighter region too short ({} bytes, need at least {MIN_FIGHTER_LEN})",
+                    t.number,
+                    f.bytes.len()
+                );
+                return ExitCode::FAILURE;
+            }
+            row.push((
+                f.u8(FP_PLAYER_IDX),
+                f.u32(FP_POS_X),
+                f.u32(FP_POS_Y),
+                f.u32(FP_PERCENT),
+            ));
+        }
+        seen.push(row);
+    }
     // Post-frame events: each leader's state as its update for the frame ends. A frame
     // recorded again replaces the earlier one, as ssbm-rs's comparison follows the timeline
     // the game settled on.
@@ -339,42 +346,55 @@ const IT_POS_Y: usize = 0x50;
 /// frame count puts it at from the frame before (the count goes on through a pause), or the
 /// nearest to it (the trace and the frames part by a tick at the display's doubled rounds).
 fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
+    const MIN_FIGHTER_LEN: usize = FP_FLAGS_221F + 1;
+    const MIN_ITEM_LEN: usize = IT_POS_Y + 4;
     // (port, Nana, x, y, percent bits, off-screen) for each fighter.
     type Fighter = (u8, bool, u32, u32, u32, bool);
-    let ticks: Vec<Vec<Fighter>> = trace::read(trace_path)
-        .iter()
-        .map(|t| {
-            let mut v: Vec<Fighter> = t
-                .of(Kind::Fighter)
-                .map(|f| {
-                    let flags = f.u8(FP_FLAGS_221F);
-                    (
-                        f.u8(FP_PLAYER_IDX),
-                        flags & 0x08 != 0,
-                        f.u32(FP_POS_X),
-                        f.u32(FP_POS_Y),
-                        f.u32(FP_PERCENT),
-                        flags & 0x80 != 0,
-                    )
-                })
-                .collect();
-            v.sort();
-            v
-        })
-        .collect();
     // Each tick's items: kind and position bits.
     type Item = (u32, u32, u32);
-    let items: Vec<Vec<Item>> = trace::read(trace_path)
-        .iter()
-        .map(|t| {
-            let mut v: Vec<Item> = t
-                .of(Kind::Item)
-                .map(|i| (i.u32(IT_KIND), i.u32(IT_POS_X), i.u32(IT_POS_Y)))
-                .collect();
-            v.sort();
-            v
-        })
-        .collect();
+    // Decode the trace once and extract fighters and items in a single pass.
+    let raw_ticks = trace::read(trace_path);
+    let mut ticks: Vec<Vec<Fighter>> = Vec::with_capacity(raw_ticks.len());
+    let mut items: Vec<Vec<Item>> = Vec::with_capacity(raw_ticks.len());
+    for t in &raw_ticks {
+        let mut fv = Vec::new();
+        for f in t.of(Kind::Fighter) {
+            if f.bytes.len() < MIN_FIGHTER_LEN {
+                eprintln!(
+                    "{trace_path}: tick {} Fighter region too short ({} bytes, need at least {MIN_FIGHTER_LEN})",
+                    t.number,
+                    f.bytes.len()
+                );
+                return ExitCode::FAILURE;
+            }
+            let flags = f.u8(FP_FLAGS_221F);
+            fv.push((
+                f.u8(FP_PLAYER_IDX),
+                flags & 0x08 != 0,
+                f.u32(FP_POS_X),
+                f.u32(FP_POS_Y),
+                f.u32(FP_PERCENT),
+                flags & 0x80 != 0,
+            ));
+        }
+        fv.sort();
+        ticks.push(fv);
+
+        let mut iv = Vec::new();
+        for i in t.of(Kind::Item) {
+            if i.bytes.len() < MIN_ITEM_LEN {
+                eprintln!(
+                    "{trace_path}: tick {} Item region too short ({} bytes, need at least {MIN_ITEM_LEN})",
+                    t.number,
+                    i.bytes.len()
+                );
+                return ExitCode::FAILURE;
+            }
+            iv.push((i.u32(IT_KIND), i.u32(IT_POS_X), i.u32(IT_POS_Y)));
+        }
+        iv.sort();
+        items.push(iv);
+    }
     let bytes = read(replay_path);
     let replay = replay::Replay::parse(&bytes).unwrap_or_else(|e| panic!("{replay_path}: {e}"));
     // Each frame's scene frame count and post-frame updates, in order.
@@ -757,46 +777,65 @@ fn trace_world(trace_path: &str, tick: &str) -> ExitCode {
         if t.number != tick {
             continue;
         }
-        let heads = image.u32(melee_capture::import::sym("HSD_GObjPLinkHead"));
+        let heads = image
+            .get_u32(melee_capture::import::sym("HSD_GObjPLinkHead"))
+            .unwrap_or(0);
         for link in 0..64 {
-            let mut g = image.u32(heads + 4 * link);
+            let mut g = image.get_u32(heads.wrapping_add(4 * link)).unwrap_or(0);
             while g != 0 {
-                let kinds = image.u32(g);
+                let Some(kinds) = image.get_u32(g) else {
+                    eprintln!("p_link {link}: out-of-MEM1 GObj pointer {g:#010x}");
+                    break;
+                };
                 let mut procs = Vec::new();
-                let mut p = image.u32(g + 0x18);
+                let mut p = image.get_u32(g.wrapping_add(0x18)).unwrap_or(0);
                 while p != 0 {
-                    let f = image.u32(p + 0x14);
+                    let Some(f) = image.get_u32(p.wrapping_add(0x14)) else {
+                        eprintln!("p_link {link}: out-of-MEM1 GObjProc pointer {p:#010x}");
+                        break;
+                    };
                     let name = ssbm_types::symbol_at(f).map_or("?", |s| s.1);
-                    procs.push(format!(
-                        "{f:#010x} {name} (s_link {})",
-                        image.u32(p + 0xC) >> 24
-                    ));
-                    p = image.u32(p);
+                    let s_link = image.get_u32(p.wrapping_add(0xC)).unwrap_or(0) >> 24;
+                    procs.push(format!("{f:#010x} {name} (s_link {s_link})"));
+                    p = image.get_u32(p).unwrap_or(0);
                 }
+                let word_c = image.get_u32(g.wrapping_add(0xC)).unwrap_or(0);
                 println!(
                     "p_link {link}: {g:#010x} classifier {} obj kind {} user data kind {} procs {procs:?}",
                     kinds >> 16,
-                    image.u32(g + 0xC) >> 24,
-                    (image.u32(g + 0xC) >> 16) & 0xFF,
+                    word_c >> 24,
+                    (word_c >> 16) & 0xFF,
                 );
-                g = image.u32(g + 8);
+                g = image.get_u32(g.wrapping_add(8)).unwrap_or(0);
             }
         }
         // The render links, `gx_link_max + 2` of them (the last holds the cameras).
-        let gx = image.u32(melee_capture::import::sym("HSD_GObjGXLinkHead"));
-        let max = image.u32(melee_capture::import::sym("HSD_GObjLibInitData")) >> 16 & 0xFF;
+        let gx = image
+            .get_u32(melee_capture::import::sym("HSD_GObjGXLinkHead"))
+            .unwrap_or(0);
+        let max = image
+            .get_u32(melee_capture::import::sym("HSD_GObjLibInitData"))
+            .unwrap_or(0)
+            >> 16
+            & 0xFF;
         for link in 0..=max + 1 {
-            let mut g = image.u32(gx + 4 * link);
+            let mut g = image.get_u32(gx.wrapping_add(4 * link)).unwrap_or(0);
             while g != 0 {
-                let f = image.u32(g + 0x1C);
+                let Some(f) = image.get_u32(g.wrapping_add(0x1C)) else {
+                    eprintln!("gx_link {link}: out-of-MEM1 GObj pointer {g:#010x}");
+                    break;
+                };
                 let name = ssbm_types::symbol_at(f).map_or("?", |s| s.1);
+                let w4 = image.get_u32(g.wrapping_add(4)).unwrap_or(0);
+                let hi = u64::from(image.get_u32(g.wrapping_add(0x20)).unwrap_or(0));
+                let lo = u64::from(image.get_u32(g.wrapping_add(0x24)).unwrap_or(0));
                 println!(
                     "gx_link {link}: {g:#010x} render {f:#010x} {name} priority {} links {:#x} kinds {:#06x}",
-                    image.u32(g + 4) >> 16 & 0xFF,
-                    (u64::from(image.u32(g + 0x20)) << 32) | u64::from(image.u32(g + 0x24)),
-                    image.u32(g + 4) & 0xFFFF,
+                    w4 >> 16 & 0xFF,
+                    (hi << 32) | lo,
+                    w4 & 0xFFFF,
                 );
-                g = image.u32(g + 0x10);
+                g = image.get_u32(g.wrapping_add(0x10)).unwrap_or(0);
             }
         }
         return ExitCode::SUCCESS;
