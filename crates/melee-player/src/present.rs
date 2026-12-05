@@ -2686,12 +2686,7 @@ mod tests {
         let (w, h) = (64, 48);
         let rgba: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 40, 120, 255]).collect();
         let tex = frame_texture(&gpu, w, h, &rgba);
-        let frame = melee_gpu::Frame {
-            width: w,
-            height: h,
-            rgba: Vec::new(),
-            texture: Some(tex),
-        };
+        let frame = melee_gpu::Frame::from_texture(w, h, tex);
         let mut off = Offscreen::new(&gpu, w, h);
         for _ in 0..3 {
             assert!(off.present_queued(&gpu, &frame).is_some());

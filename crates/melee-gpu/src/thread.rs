@@ -179,15 +179,14 @@ type Batch = Arc<Packets>;
 type CopyRows = Vec<(u32, Vec<u8>)>;
 
 /// Frames the render thread has finished, and what its copies to textures wrote to memory
-/// that the game thread hasn't taken yet, by which copy it was (counting from 0).
+/// that the game thread hasn't taken yet, by which copy it was (counting from 0), paired under
+/// the same lock with the completed copy watermark so `take_written` never drains a `before`
+/// snapshot ahead of its rows.
 #[derive(Default)]
 struct Done {
     frames: Mutex<u64>,
     cond: Condvar,
-    written: Mutex<Vec<(u64, CopyRows)>>,
-    /// Next copy sequence number after the latest copy processed by the render thread, so
-    /// `Threaded::before` drains even when copies write zero rows.
-    completed_copies: std::sync::atomic::AtomicU64,
+    written: Mutex<(Vec<(u64, CopyRows)>, u64)>,
 }
 
 /// A transform thread, and where its batches go.
@@ -319,7 +318,7 @@ impl Threaded {
         let (tx, rx) = mpsc::channel();
         let (spare_batches_tx, spare_batches) = mpsc::sync_channel(SPARE_BATCHES);
         let done = Arc::new(Done {
-            completed_copies: std::sync::atomic::AtomicU64::new(copies),
+            written: Mutex::new((Vec::new(), copies)),
             ..Done::default()
         });
         let renderer_done = done.clone();
@@ -639,11 +638,10 @@ impl Sink for Threaded {
                 spare.push(buf);
             }
         };
-        let done = std::mem::take(&mut *self.done.written.lock().unwrap());
-        let completed = self
-            .done
-            .completed_copies
-            .load(std::sync::atomic::Ordering::Acquire);
+        let (done, completed) = {
+            let mut guard = self.done.written.lock().unwrap();
+            (std::mem::take(&mut guard.0), guard.1)
+        };
         let mut out = Vec::new();
         for (copy, rows) in done {
             while self.before.front().is_some_and(|b| b.0 < copy) {
@@ -1199,12 +1197,12 @@ fn run(
                             .into_iter()
                             .map(|w| (w.address, w.bytes))
                             .collect();
+                        let mut guard = done.written.lock().unwrap();
                         if !rows.is_empty() {
-                            done.written.lock().unwrap().push((copies, rows));
+                            guard.0.push((copies, rows));
                         }
                         copies += 1;
-                        done.completed_copies
-                            .store(copies, std::sync::atomic::Ordering::Release);
+                        guard.1 = copies;
                     }
                 }
             }

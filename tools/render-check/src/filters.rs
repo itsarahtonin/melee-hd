@@ -75,15 +75,7 @@ pub fn run(
             let texture = frame.texture.as_ref().expect("the frame on the GPU");
             let rgba = post.image(device, queue, texture, w, h, &filters);
             let state = post.preset_state();
-            (
-                Frame {
-                    width: w,
-                    height: h,
-                    rgba,
-                    texture: None,
-                },
-                state,
-            )
+            (Frame::from_rgba(w, h, rgba), state)
         };
     let filtered = |gpu: &(wgpu::Device, wgpu::Queue), frame: &Frame, filters: Filters| {
         filtered_at(gpu, frame, filters, (w, h)).0

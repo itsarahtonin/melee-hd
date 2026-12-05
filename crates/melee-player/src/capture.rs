@@ -265,10 +265,5 @@ fn read_back(gpu: &present::Gpu, texture: &wgpu::Texture) -> melee_gpu::Frame {
         }
     }
     buffer.unmap();
-    melee_gpu::Frame {
-        width,
-        height,
-        rgba,
-        texture: None,
-    }
+    melee_gpu::Frame::from_rgba(width, height, rgba)
 }

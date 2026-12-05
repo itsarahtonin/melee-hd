@@ -64,12 +64,7 @@ pub(crate) fn copy(state: &State, value: u32, efb: &[u8], rect: [u32; 4]) -> Fra
     let y_scale = y_scale_of(state.bp[0x4E], value);
     let out_height = ((height as f32) * y_scale) as u32;
     if width == 0 || height == 0 || out_height == 0 {
-        return Frame {
-            width: 0,
-            height: 0,
-            rgba: Vec::new(),
-            texture: None,
-        };
+        return Frame::from_rgba(0, 0, Vec::new());
     }
     let out_height = out_height.min(8192);
     // A row of YUYV pairs (Y, U or V) per pixel, from the EFB's rows about it.
@@ -150,12 +145,7 @@ pub(crate) fn copy(state: &State, value: u32, efb: &[u8], rect: [u32; 4]) -> Fra
     rgba.par_chunks_mut(width as usize * 4)
         .enumerate()
         .for_each(|(r, out)| decode(r as u32, out));
-    Frame {
-        width,
-        height: out_height,
-        rgba,
-        texture: None,
-    }
+    Frame::from_rgba(width, out_height, rgba)
 }
 
 /// Decodes GX's Y-scale register (`BP 0x4E`, 9 bits): a zero register is treated as 1.0 (256)
@@ -324,11 +314,12 @@ pub(crate) struct GpuXfb {
     decode_group: Option<wgpu::BindGroup>,
     encode_key: Option<EncodeKey>,
     decode_width: Option<u32>,
-    /// The frames shown and their views, reused in turn by copies of their size: a frame stays as
-    /// copied until [`SHOWN`] more copies, long after it's presented. Made new for each copy, a 5x
-    /// frame and its encoding were 60 MB of textures a frame, gigabytes a second at a high
-    /// refresh rate.
-    shown: Vec<(wgpu::Texture, wgpu::TextureView)>,
+    /// The frames shown and their views, reused in turn by copies of their size once no live
+    /// [`Frame`] still holds a lease on the slot: a frame stays as copied until at least [`SHOWN`]
+    /// copies later (and never overwrites a frame still held by a consumer). Made new for each
+    /// copy, a 5x frame and its encoding were 60 MB of textures a frame, gigabytes a second at a
+    /// high refresh rate.
+    shown: Vec<(wgpu::Texture, wgpu::TextureView, std::sync::Arc<()>)>,
     next_shown: usize,
 }
 
@@ -502,7 +493,7 @@ impl GpuXfb {
         rect: [u32; 4],
         (scale, efb_width): (u32, u32),
         times: [Option<crate::gpu_time::PassTime>; 2],
-    ) -> (wgpu::Texture, u32, u32) {
+    ) -> (wgpu::Texture, std::sync::Arc<()>, u32, u32) {
         // A scaled EFB copies out a scaled frame: the copy's rectangle in scaled pixels, the
         // EFB `scale` times the console's tall and `efb_width` wide for its 640.
         let x = |v: u32| (u64::from(v) * u64::from(efb_width) / u64::from(crate::EFB_WIDTH)) as u32;
@@ -625,12 +616,12 @@ impl GpuXfb {
         if !self
             .shown
             .first()
-            .is_some_and(|(t, _)| sized(t, width, out_height))
+            .is_some_and(|(t, _, _)| sized(t, width, out_height))
         {
             self.shown.clear();
             self.next_shown = 0;
         }
-        if self.shown.len() < SHOWN {
+        let make_shown = || {
             let t = texture(
                 "xfb",
                 width,
@@ -641,13 +632,46 @@ impl GpuXfb {
                     | wgpu::TextureUsages::COPY_SRC,
             );
             let v = t.create_view(&Default::default());
-            self.shown.push((t, v));
-            self.next_shown = self.shown.len() - 1;
-        }
-        let slot = self.next_shown;
-        self.next_shown = (self.next_shown + 1) % SHOWN;
-        let (shown, shown_view) = &self.shown[slot];
+            (t, v, std::sync::Arc::new(()))
+        };
+        let slot = if self.shown.len() < SHOWN {
+            self.shown.push(make_shown());
+            self.shown.len() - 1
+        } else {
+            // Reclaim excess slots beyond `SHOWN` once consumers drop burst-retained frames,
+            // keeping steady-state VRAM bounded to `SHOWN` slots.
+            while self.shown.len() > SHOWN {
+                if let Some(pos) = self
+                    .shown
+                    .iter()
+                    .rposition(|(_, _, lease)| std::sync::Arc::strong_count(lease) == 1)
+                {
+                    self.shown.remove(pos);
+                    if self.next_shown > pos {
+                        self.next_shown -= 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let len = self.shown.len();
+            let start = self.next_shown % len;
+            if let Some(found) = (0..len)
+                .map(|off| (start + off) % len)
+                .find(|&idx| std::sync::Arc::strong_count(&self.shown[idx].2) == 1)
+            {
+                found
+            } else {
+                // Every existing slot is still leased by a live `Frame`: allocate a fresh slot so
+                // an in-use frame's pixels are never overwritten.
+                self.shown.push(make_shown());
+                self.shown.len() - 1
+            }
+        };
+        self.next_shown = (slot + 1) % self.shown.len();
+        let (shown, shown_view, lease) = &self.shown[slot];
         let shown = shown.clone();
+        let lease = std::sync::Arc::clone(lease);
         let (_, yuyv_view) = self.yuyv.as_ref().expect("the encoded frame's texture");
         let rows_buffer = self.rows_buffer.as_ref().expect("the rows buffer");
         let decode_group = self.decode_group.get_or_insert_with(|| {
@@ -701,7 +725,7 @@ impl GpuXfb {
             pass.draw(0..3, 0..1);
         }
         queue.submit(encoder);
-        (shown, width, out_height)
+        (shown, lease, width, out_height)
     }
 }
 
@@ -768,7 +792,7 @@ mod tests {
         let s1 = make_state(256); // y_scale = 1.0
         let v1 = copy_val(0, false); // gamma = 1.0
         let rect1 = [0, 0, 64, 48];
-        let (t1, w1, h1) = r.gpu_xfb.as_mut().unwrap().copy(
+        let (t1, _, w1, h1) = r.gpu_xfb.as_mut().unwrap().copy(
             &r.device,
             &r.queue,
             &s1,
@@ -787,7 +811,7 @@ mod tests {
 
         // Second copy with identical parameters must reuse rows_buffer, decode_group, yuyv and
         // produce bit-identical pixels.
-        let (t2, w2, h2) = r.gpu_xfb.as_mut().unwrap().copy(
+        let (t2, _, w2, h2) = r.gpu_xfb.as_mut().unwrap().copy(
             &r.device,
             &r.queue,
             &s1,
@@ -816,7 +840,7 @@ mod tests {
 
         // Changing gamma must update encode_params and match CPU reference.
         let v_gamma = copy_val(2, false); // gamma = 2.2
-        let (tg, wg, hg) = r.gpu_xfb.as_mut().unwrap().copy(
+        let (tg, _, wg, hg) = r.gpu_xfb.as_mut().unwrap().copy(
             &r.device,
             &r.queue,
             &s1,
@@ -834,7 +858,7 @@ mod tests {
         // match CPU reference.
         let s_stretch = make_state(128); // 256 / 128 = 2.0
         let v_stretch = copy_val(0, true);
-        let (ts, ws, hs) = r.gpu_xfb.as_mut().unwrap().copy(
+        let (ts, _, ws, hs) = r.gpu_xfb.as_mut().unwrap().copy(
             &r.device,
             &r.queue,
             &s_stretch,
@@ -860,7 +884,7 @@ mod tests {
 
         // Changing width & height must recreate yuyv, update decode_params, and match CPU reference.
         let rect2 = [8, 4, 88, 68]; // 80x64
-        let (t3, w3, h3) = r.gpu_xfb.as_mut().unwrap().copy(
+        let (t3, _, w3, h3) = r.gpu_xfb.as_mut().unwrap().copy(
             &r.device,
             &r.queue,
             &s1,
@@ -881,7 +905,7 @@ mod tests {
 
         // Odd-width crop with nonzero left must agree between CPU and GPU at the right edge.
         let rect_odd = [9, 4, 72, 52]; // 63x48
-        let (to, wo, ho) = r.gpu_xfb.as_mut().unwrap().copy(
+        let (to, _, wo, ho) = r.gpu_xfb.as_mut().unwrap().copy(
             &r.device,
             &r.queue,
             &s1,
@@ -898,7 +922,7 @@ mod tests {
         // Zero Y-scale register with invert bit set must not divide by zero or explode out_height.
         let s_zero = make_state(0);
         let v_inv = copy_val(0, true);
-        let (tz, wz, hz) = r.gpu_xfb.as_mut().unwrap().copy(
+        let (tz, _, wz, hz) = r.gpu_xfb.as_mut().unwrap().copy(
             &r.device,
             &r.queue,
             &s_zero,
@@ -923,5 +947,87 @@ mod tests {
         assert_eq!(huge.width, 64);
         assert_eq!(huge.height, 8192);
         assert_eq!(huge.rgba.len(), (64 * 8192 * 4) as usize);
+    }
+
+    #[test]
+    fn four_concurrent_xfb_frames_do_not_alias_and_reclaim_after_drop() {
+        let Some(mut r) = crate::testing::renderer() else {
+            return;
+        };
+        r.xfb_on_gpu = true;
+        r.xfb_readback = false;
+        r.make_xfb();
+        let (ew, eh) = (crate::EFB_WIDTH, crate::EFB_HEIGHT);
+        let mut s = State::new();
+        s.bp[0x53] = 21 << 12 | 22 << 18;
+        s.bp[0x54] = 21;
+        s.bp[0x4E] = 256;
+        let v = (1 << 14) | (0x52 << 24);
+        let rect = [0, 0, 32, 32];
+        let colors: [[u8; 4]; 4] = [
+            [0xE0, 0x20, 0x20, 0xFF],
+            [0x20, 0xE0, 0x20, 0xFF],
+            [0x20, 0x20, 0xE0, 0xFF],
+            [0xE0, 0xE0, 0x20, 0xFF],
+        ];
+        let mut held = Vec::new();
+        for c in colors {
+            let efb = c.repeat((ew * eh) as usize);
+            r.queue.raw().write_texture(
+                r.efb.as_image_copy(),
+                &efb,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ew * 4),
+                    rows_per_image: Some(eh),
+                },
+                wgpu::Extent3d {
+                    width: ew,
+                    height: eh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let (tex, lease, w, h) = r.gpu_xfb.as_mut().unwrap().copy(
+                &r.device,
+                &r.queue,
+                &s,
+                v,
+                rect,
+                (1, ew),
+                [None, None],
+            );
+            held.push((tex, lease, w, h, c));
+        }
+        r.queue.drain();
+        assert_eq!(r.gpu_xfb.as_ref().unwrap().shown.len(), 4);
+        for (i, (tex, _, w, h, c)) in held.iter().enumerate() {
+            let px = r.read_texture(tex, *w, *h);
+            // Center pixel must match frame `i`'s color (allowing minor YUV roundtrip tolerance),
+            // proving frame 3 did not overwrite frame 0's texture.
+            let mid = (((*h / 2) * *w + (*w / 2)) * 4) as usize;
+            for ch in 0..3 {
+                assert!(
+                    px[mid + ch].abs_diff(c[ch]) <= 4,
+                    "frame {i} ch {ch}: got {}, expected ~{}",
+                    px[mid + ch],
+                    c[ch]
+                );
+            }
+        }
+        drop(held);
+        let _ = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s,
+            v,
+            rect,
+            (1, ew),
+            [None, None],
+        );
+        assert_eq!(
+            r.gpu_xfb.as_ref().unwrap().shown.len(),
+            SHOWN,
+            "excess XFB slots should shrink back to SHOWN once leases drop"
+        );
     }
 }

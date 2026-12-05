@@ -797,12 +797,7 @@ impl Scan {
                                 p.swap(0, 2);
                             }
                         }
-                        let f = melee_gpu::Frame {
-                            width,
-                            height,
-                            rgba,
-                            texture: None,
-                        };
+                        let f = melee_gpu::Frame::from_rgba(width, height, rgba);
                         let path = dir.join(format!("{name}.png"));
                         if let Err(e) = f.save_png(&path) {
                             eprintln!("flicker scan: {}: {e}", path.display());
@@ -835,12 +830,7 @@ fn grid_image(g: &[f32; CELLS]) -> melee_gpu::Frame {
             rgba.extend_from_slice(&[v, v, v, 255]);
         }
     }
-    melee_gpu::Frame {
-        width: side as u32,
-        height: side as u32,
-        rgba,
-        texture: None,
-    }
+    melee_gpu::Frame::from_rgba(side as u32, side as u32, rgba)
 }
 
 #[cfg(test)]

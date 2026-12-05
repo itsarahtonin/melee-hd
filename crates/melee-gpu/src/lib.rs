@@ -132,9 +132,34 @@ pub struct Frame {
     pub rgba: Vec<u8>,
     /// The frame on the GPU, with `xfb_on_gpu`.
     pub texture: Option<wgpu::Texture>,
+    /// Holds the XFB ring slot while this frame is alive so the renderer never overwrites its
+    /// texture while a consumer (queued frames, retained display image, or readback) still holds it.
+    pub(crate) _lease: Option<std::sync::Arc<()>>,
 }
 
 impl Frame {
+    /// Creates a CPU-backed RGBA frame with no GPU XFB texture lease.
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+            texture: None,
+            _lease: None,
+        }
+    }
+
+    /// Creates a GPU-backed frame wrapping an external texture with no XFB ring lease.
+    pub fn from_texture(width: u32, height: u32, texture: wgpu::Texture) -> Self {
+        Self {
+            width,
+            height,
+            rgba: Vec::new(),
+            texture: Some(texture),
+            _lease: None,
+        }
+    }
+
     pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
         let file = std::io::BufWriter::new(std::fs::File::create(path)?);
         let mut encoder = png::Encoder::new(file, self.width, self.height);
@@ -1007,7 +1032,7 @@ impl Renderer {
                     self.pass_time(gpu_time::Stage::Xfb),
                 ];
                 let gpu = self.gpu_xfb.as_mut().expect("the XFB copy");
-                let (texture, width, height) = gpu.copy(
+                let (texture, lease, width, height) = gpu.copy(
                     &self.device,
                     &self.queue,
                     state,
@@ -1027,6 +1052,7 @@ impl Renderer {
                     height,
                     rgba,
                     texture: Some(texture),
+                    _lease: Some(lease),
                 };
                 (frame, t2)
             } else {
