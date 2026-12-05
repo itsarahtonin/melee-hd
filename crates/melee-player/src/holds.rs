@@ -11,7 +11,7 @@ use melee_sim::input::pad::*;
 struct Hold {
     port: usize,
     button: u16,
-    sticks: [i8; 4],
+    sticks: [Option<i8>; 4],
     from: u64,
     to: u64,
 }
@@ -35,7 +35,18 @@ impl Holds {
         for h in self.0.iter().filter(|h| (h.from..=h.to).contains(&t)) {
             let p = &mut pads[h.port];
             p.button |= h.button;
-            [p.stick_x, p.stick_y, p.substick_x, p.substick_y] = h.sticks;
+            if let Some(v) = h.sticks[0] {
+                p.stick_x = v;
+            }
+            if let Some(v) = h.sticks[1] {
+                p.stick_y = v;
+            }
+            if let Some(v) = h.sticks[2] {
+                p.substick_x = v;
+            }
+            if let Some(v) = h.sticks[3] {
+                p.substick_y = v;
+            }
             if h.button & TRIGGER_L != 0 {
                 p.trigger_left = 255;
             }
@@ -51,16 +62,17 @@ fn parse_hold(v: &str) -> Result<Hold, String> {
     let bad = || format!("--holds: {v} isn't HOLD@FROM-TO");
     let (names, range) = v.split_once('@').ok_or_else(bad)?;
     let (from, to) = range.split_once('-').ok_or_else(bad)?;
-    let (mut button, mut sticks, mut port) = (0, [0i8; 4], 0);
+    let (mut button, mut sticks, mut port) = (0, [None; 4], 0);
     for name in names.split('+') {
         if let Some((stick, n)) = name.split_once('=') {
             let i = ["sx", "sy", "cx", "cy"]
                 .iter()
                 .position(|s| *s == stick)
                 .ok_or_else(|| format!("--holds: no stick {stick}"))?;
-            sticks[i] = n
-                .parse()
-                .map_err(|_| format!("--holds: {n} isn't -128 to 127"))?;
+            sticks[i] = Some(
+                n.parse()
+                    .map_err(|_| format!("--holds: {n} isn't -128 to 127"))?,
+            );
             continue;
         }
         if let Some(p) = name.strip_prefix('p').and_then(|p| p.parse::<usize>().ok()) {
@@ -109,5 +121,13 @@ mod tests {
         assert_eq!(h.at(20)[0].stick_x, -80);
         assert!(h.at(30).iter().all(|p| p.err == ERR_NONE && p.button == 0));
         assert!(Holds::parse("jump@1-2").is_err());
+
+        // Overlapping holds preserve earlier stick axes unless the later hold explicitly names them.
+        let overlap = Holds::parse("sx=-80+sy=40@0-100,a@50-50,sx=0@60-60").unwrap();
+        let at50 = overlap.at(50)[0];
+        assert_eq!(at50.button, BUTTON_A);
+        assert_eq!((at50.stick_x, at50.stick_y), (-80, 40));
+        let at60 = overlap.at(60)[0];
+        assert_eq!((at60.stick_x, at60.stick_y), (0, 40));
     }
 }

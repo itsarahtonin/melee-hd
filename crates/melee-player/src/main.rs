@@ -924,6 +924,21 @@ impl App {
             self.grid_mismatch_streak = 0;
             self.last_mismatch_period = None;
             self.mismatch_backoff = Duration::from_millis(500);
+            // On a non-primary monitor without a per-window refresh grid (e.g. Windows Vulkan),
+            // probe the nominal monitor rate periodically so rate-only switches without a move or
+            // resize event still update pacing while keeping the primary-only DWM phase gate.
+            if !self.on_primary_monitor
+                && grid.is_none()
+                && self.args.refresh.is_none()
+                && self
+                    .last_refresh_probe
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                self.last_refresh_probe = Some(Instant::now());
+                self.update_refresh();
+                expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
+                grid = timing::refresh_grid_checked(expected, window, self.on_primary_monitor).0;
+            }
         }
         let immediate = self
             .shown
@@ -4670,7 +4685,13 @@ impl ApplicationHandler for App {
         {
             let pressed = *state == ElementState::Pressed;
             if let Some(c) = viewer::key_control(&key_name(*code), pressed, *repeat) {
-                self.viewer_control(c);
+                let c = match c {
+                    viewer::Control::Rewind(p) => self.viewer_pads.apply_key_rewind(p),
+                    other => Some(other),
+                };
+                if let Some(c) = c {
+                    self.viewer_control(c);
+                }
             }
             return;
         }

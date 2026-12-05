@@ -587,6 +587,9 @@ impl LiveParser {
                 }
                 event::FRAME_START | event::PRE_FRAME | event::POST_FRAME => {
                     if let Some(frame) = frame_event_index(cmd, payload) {
+                        if frame == i32::MIN {
+                            return Err(ReplayError::NotSlippi);
+                        }
                         let limit = frame_limit(self.event_bytes.saturating_add(extra_event_bytes));
                         if !replay.frames.contains_key(&frame)
                             && new_keys.insert(frame)
@@ -734,6 +737,9 @@ impl Replay {
     }
 
     fn frame_mut(&mut self, frame: i32, limit: usize) -> Result<&mut Frame, ReplayError> {
+        if frame == i32::MIN {
+            return Err(ReplayError::NotSlippi);
+        }
         if self.frames.len() >= limit && !self.frames.contains_key(&frame) {
             return Err(ReplayError::TooLarge);
         }
@@ -1683,5 +1689,33 @@ mod tests {
         );
         assert!(replay.frames.contains_key(&1));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn frame_index_i32_min_is_rejected_in_full_and_live_parsers() {
+        let mut raw = Vec::new();
+        raw.push(event::PAYLOAD_SIZES);
+        raw.push(1 + 2 * 3);
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&(MIN_GAME_START_BYTES as u16).to_be_bytes());
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&8u16.to_be_bytes());
+        raw.push(event::GAME_START);
+        raw.resize(raw.len() + MIN_GAME_START_BYTES, 0);
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&i32::MIN.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        let mut full = b"{U\x03raw[$U#l".to_vec();
+        full.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        full.extend_from_slice(&raw);
+        full.push(b'}');
+        assert!(matches!(
+            Replay::parse_playback(&full),
+            Err(ReplayError::NotSlippi)
+        ));
+        assert!(matches!(
+            LiveParser::start(&full),
+            Err(ReplayError::NotSlippi)
+        ));
     }
 }

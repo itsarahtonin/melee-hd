@@ -607,7 +607,7 @@ impl Viewer {
             first,
             last,
             offset: 1 - i64::from(first),
-            frame: first - 1,
+            frame: first.saturating_sub(1),
             shown_until: None,
             finished: false,
             leave: LEAVE_QUITS,
@@ -1297,6 +1297,10 @@ pub enum PadEvent {
     RewindRelease(u8),
 }
 
+/// Bit in [`Pads::rewinding`] reserved for keyboard rewind (`Comma`) so keyboard and controller
+/// rewind holds share one ownership mask and stop only when the last held input releases.
+const KEY_REWIND_BIT: u8 = 1 << 4;
+
 impl Pads {
     /// What's held now is held from before.
     pub fn reset(&mut self, pads: &[PadStatus; 4]) {
@@ -1308,10 +1312,24 @@ impl Pads {
         self.rewinding = 0;
     }
 
-    /// Clears tracked active rewind ports when rewind is cancelled externally (focus loss,
-    /// seek, or settings panel open).
+    /// Clears tracked active rewind inputs (controllers and keyboard) when rewind is cancelled
+    /// externally (focus loss, seek, or settings panel open).
     pub fn clear_rewind(&mut self) {
         self.rewinding = 0;
+    }
+
+    /// Updates rewind ownership for keyboard `Comma` press/release so keyboard and controller
+    /// rewind holds do not cancel each other while the other remains held.
+    pub fn apply_key_rewind(&mut self, pressed: bool) -> Option<Control> {
+        if pressed {
+            self.rewinding |= KEY_REWIND_BIT;
+            Some(Control::Rewind(true))
+        } else if self.rewinding & KEY_REWIND_BIT != 0 {
+            self.rewinding &= !KEY_REWIND_BIT;
+            (self.rewinding == 0).then_some(Control::Rewind(false))
+        } else {
+            None
+        }
     }
 
     /// Polls controller button edges and repeats at `now` without mutating rewind ownership yet;
@@ -1995,5 +2013,29 @@ mod tests {
             pads.read(&[none, none, none, none], t0 + PAD_REPEAT),
             vec![Control::Rewind(false)]
         );
+
+        // Case 3: Keyboard Comma and controller Left share rewind ownership so releasing one while
+        // the other stays held never stops rewind prematurely (both directions).
+        let mut pads = Pads::default();
+        assert_eq!(
+            pads.read(&[pad(BUTTON_LEFT), none, none, none], t0),
+            vec![Control::Rewind(true)]
+        );
+        assert_eq!(pads.apply_key_rewind(true), Some(Control::Rewind(true)));
+        assert_eq!(pads.apply_key_rewind(false), None);
+        assert_eq!(
+            pads.read(&[none, none, none, none], t0 + PAD_REPEAT),
+            vec![Control::Rewind(false)]
+        );
+        assert_eq!(pads.apply_key_rewind(true), Some(Control::Rewind(true)));
+        assert_eq!(
+            pads.read(&[pad(BUTTON_LEFT), none, none, none], t0 + PAD_REPEAT * 2),
+            vec![Control::Rewind(true)]
+        );
+        assert_eq!(
+            pads.read(&[none, none, none, none], t0 + PAD_REPEAT * 3),
+            Vec::<Control>::new()
+        );
+        assert_eq!(pads.apply_key_rewind(false), Some(Control::Rewind(false)));
     }
 }

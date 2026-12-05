@@ -184,7 +184,13 @@ impl Writer {
             std::fs::create_dir_all(dir)?;
         }
         let path_existed = path.exists();
-        let file = File::create(path)?;
+        // Open without truncating first so an unwritable `path` fails before touching `card_path`,
+        // and a failed `.card` write leaves an existing recording at `path` intact.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
         if let Some(card) = &setup.card
             && let Err(e) = melee_save::card::write_atomic(&card_path, card)
         {
@@ -194,8 +200,25 @@ impl Writer {
             }
             return Err(e);
         }
+        if let Err(e) = file.set_len(0).and_then(|()| {
+            use std::io::Seek;
+            file.seek(std::io::SeekFrom::Start(0))?;
+            Ok(())
+        }) {
+            drop(file);
+            if !path_existed {
+                let _ = std::fs::remove_file(path);
+                if setup.card.is_some() {
+                    let _ = std::fs::remove_file(&card_path);
+                }
+            }
+            return Err(e);
+        }
         let mut out = BufWriter::new(file);
-        if let Err(e) = out.write_all(&header(setup, setup.card.is_some())) {
+        if let Err(e) = out
+            .write_all(&header(setup, setup.card.is_some()))
+            .and_then(|()| out.flush())
+        {
             drop(out);
             if !path_existed {
                 let _ = std::fs::remove_file(path);
@@ -230,6 +253,10 @@ impl Writer {
             } else {
                 dir.join(format!("{base}-{n}.inputs"))
             };
+            if setup.card.is_some() && candidate.with_extension("card").exists() {
+                n += 1;
+                continue;
+            }
             let mut opts = std::fs::OpenOptions::new();
             opts.read(true).write(true).create_new(true);
             // On Windows, omit FILE_SHARE_DELETE (instead of a mandatory LockFileEx byte-range
@@ -263,7 +290,10 @@ impl Writer {
             return Err(e);
         }
         let mut out = BufWriter::new(file);
-        if let Err(e) = out.write_all(&header(setup, setup.card.is_some())) {
+        if let Err(e) = out
+            .write_all(&header(setup, setup.card.is_some()))
+            .and_then(|()| out.flush())
+        {
             drop(out);
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(path.with_extension("card"));
@@ -742,6 +772,27 @@ mod tests {
             let _w = Writer::create(&inputs_path, &setup_b).unwrap();
         }
         assert_eq!(std::fs::read(&card_path).unwrap(), vec![0xBB; 16]);
+
+        // If the sidecar `.card` cannot be replaced (e.g. a directory occupies it), re-recording
+        // to an existing `.inputs` must fail WITHOUT truncating the old `.inputs` recording.
+        let orig_inputs = std::fs::read(&inputs_path).unwrap();
+        assert!(!orig_inputs.is_empty());
+        std::fs::remove_file(&card_path).unwrap();
+        std::fs::create_dir(&card_path).unwrap();
+        assert!(Writer::create(&inputs_path, &setup_a).is_err());
+        assert_eq!(std::fs::read(&inputs_path).unwrap(), orig_inputs);
+        std::fs::remove_dir(&card_path).unwrap();
+
+        // `create_auto` must treat an orphaned `.card` at the same timestamp as a collision.
+        let orphan_card = dir.join("Session_20261205T120000.card");
+        std::fs::write(&orphan_card, b"orphan-card").unwrap();
+        let (auto_path, _auto_w) =
+            Writer::create_auto(&dir, [2026, 12, 5, 12, 0, 0], &setup_a).unwrap();
+        assert_eq!(
+            auto_path.file_name().and_then(|n| n.to_str()),
+            Some("Session_20261205T120000-1.inputs")
+        );
+        assert_eq!(std::fs::read(&orphan_card).unwrap(), b"orphan-card");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
