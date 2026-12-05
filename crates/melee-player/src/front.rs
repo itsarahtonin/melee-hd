@@ -1383,14 +1383,20 @@ pub struct Panel {
     /// again when the folder changes, or [`Panel::look_at_presets`] asks).
     pub presets: Option<(String, Vec<String>)>,
     /// In-flight background scans (with spawn timestamps so a hung enumeration times out cleanly)
-    /// so opening Settings or switching preset folders never stalls the UI thread or live ticks.
+    /// and per-kind busy flags so stuck OS/network scans never pile up duplicate worker threads.
     devices_rx: Option<(std::time::Instant, std::sync::mpsc::Receiver<Vec<String>>)>,
+    devices_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     save_rx: Option<SaveStatusRx>,
+    save_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     presets_rx: Option<(
         String,
         std::time::Instant,
         std::sync::mpsc::Receiver<Vec<String>>,
     )>,
+    presets_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Folder whose last preset scan timed out or disconnected: prevents per-frame respawn while
+    /// keeping `presets` uncached (`None`) so reopening or calling `look_at_presets` retries cleanly.
+    presets_timed_out: Option<String>,
     /// Live display & latency telemetry for the CRT latency guide chart.
     pub latency_telemetry: crate::crt_feel::Telemetry,
     /// Measured `(scroll_rect, footer_rect)` from the last [`Panel::show`] call, for layout tests.
@@ -1426,8 +1432,12 @@ impl Panel {
             update: Default::default(),
             presets: None,
             devices_rx: None,
+            devices_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             save_rx: None,
+            save_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             presets_rx: None,
+            presets_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            presets_timed_out: None,
             latency_telemetry: crate::crt_feel::Telemetry::default(),
             #[cfg(test)]
             last_layout: None,
@@ -1460,18 +1470,42 @@ impl Panel {
     }
 
     /// Refreshes the save line on a background thread so opening unpaused Settings never blocks
-    /// on scanning the saves folder and reconstructing a card. Replaces any stale in-flight
-    /// refresh so reopening Settings always gets the latest state.
+    /// on scanning the saves folder and reconstructing a card. Keeps at most one worker in flight
+    /// so a hung filesystem call cannot accumulate stuck threads across Settings reopens.
     pub fn look_at_save_async(&mut self) {
+        if self.save_rx.is_some()
+            || self
+                .save_busy
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let busy = std::sync::Arc::clone(&self.save_busy);
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("save-status".into())
             .spawn(move || {
+                struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for ClearOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _guard = ClearOnDrop(busy);
                 let _ = tx.send(Self::read_save_status());
             })
             .is_ok()
         {
             self.save_rx = Some((std::time::Instant::now(), rx));
+        } else {
+            self.save_busy
+                .store(false, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1479,20 +1513,47 @@ impl Panel {
     pub fn look_at_presets(&mut self) {
         self.presets = None;
         self.presets_rx = None;
+        self.presets_timed_out = None;
     }
 
     /// Refreshes the output devices on a background thread so opening unpaused Settings never
-    /// blocks on WASAPI/CoreAudio property-store enumeration.
+    /// blocks on WASAPI/CoreAudio property-store enumeration. Keeps at most one worker in flight.
     pub fn look_at_devices(&mut self) {
+        // Reopening Settings also gives any previously timed-out preset folder another try.
+        self.presets_timed_out = None;
+        if self.devices_rx.is_some()
+            || self
+                .devices_busy
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let busy = std::sync::Arc::clone(&self.devices_busy);
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("audio-devices".into())
             .spawn(move || {
+                struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for ClearOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _guard = ClearOnDrop(busy);
                 let _ = tx.send(melee_audio::output::devices());
             })
             .is_ok()
         {
             self.devices_rx = Some((std::time::Instant::now(), rx));
+        } else {
+            self.devices_busy
+                .store(false, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1544,13 +1605,14 @@ impl Panel {
                     let folder = folder.clone();
                     if folder == self.settings.preset_folder {
                         self.presets = Some((folder, list));
+                        self.presets_timed_out = None;
                     }
                     self.presets_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     let folder = folder.clone();
                     if folder == self.settings.preset_folder {
-                        self.presets = Some((folder, Vec::new()));
+                        self.presets_timed_out = Some(folder);
                     }
                     self.presets_rx = None;
                 }
@@ -1558,7 +1620,7 @@ impl Panel {
                     if now.saturating_duration_since(*started) >= SCAN_TIMEOUT {
                         let folder = folder.clone();
                         if folder == self.settings.preset_folder {
-                            self.presets = Some((folder, Vec::new()));
+                            self.presets_timed_out = Some(folder);
                         }
                         self.presets_rx = None;
                     } else {
@@ -1974,22 +2036,54 @@ impl Panel {
                     });
                     ui.end_row();
                     if !s.preset_folder.is_empty() {
+                        if self
+                            .presets_timed_out
+                            .as_deref()
+                            .is_some_and(|f| f != s.preset_folder)
+                        {
+                            self.presets_timed_out = None;
+                        }
                         let cached = self
                             .presets
                             .as_ref()
                             .filter(|(folder, _)| *folder == s.preset_folder);
+                        let timed_out = self
+                            .presets_timed_out
+                            .as_deref()
+                            .is_some_and(|f| f == s.preset_folder);
                         if cached.is_none()
+                            && !timed_out
                             && self
                                 .presets_rx
                                 .as_ref()
                                 .is_none_or(|(folder, _, _)| *folder != s.preset_folder)
+                            && self
+                                .presets_busy
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    std::sync::atomic::Ordering::AcqRel,
+                                    std::sync::atomic::Ordering::Acquire,
+                                )
+                                .is_ok()
                         {
                             let folder = s.preset_folder.clone();
                             let scan_dir = std::path::PathBuf::from(&folder);
+                            let busy = std::sync::Arc::clone(&self.presets_busy);
                             let (tx, rx) = std::sync::mpsc::channel();
                             if std::thread::Builder::new()
                                 .name("presets-scan".into())
                                 .spawn(move || {
+                                    struct ClearOnDrop(
+                                        std::sync::Arc<std::sync::atomic::AtomicBool>,
+                                    );
+                                    impl Drop for ClearOnDrop {
+                                        fn drop(&mut self) {
+                                            self.0
+                                                .store(false, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                    let _guard = ClearOnDrop(busy);
                                     let _ = tx.send(presets_in(&scan_dir));
                                 })
                                 .is_ok()
@@ -1997,6 +2091,9 @@ impl Panel {
                                 self.presets_rx = Some((folder, std::time::Instant::now(), rx));
                                 ui.ctx()
                                     .request_repaint_after(std::time::Duration::from_millis(50));
+                            } else {
+                                self.presets_busy
+                                    .store(false, std::sync::atomic::Ordering::Release);
                             }
                         }
                         ui.label(Text::Preset.get());
@@ -3751,5 +3848,36 @@ mod tests {
             panel.presets,
             Some(("folder-b".to_owned(), vec!["crt/royale.slangp".to_owned()]))
         );
+    }
+
+    #[test]
+    fn background_scans_do_not_pile_up_when_busy_and_preset_timeout_stays_uncached() {
+        let mut panel = Panel::new(Settings::default(), String::new());
+        panel.settings.preset_folder = "slow-share".to_owned();
+        // Busy flag held by a stuck worker blocks spawning additional device/save workers.
+        panel
+            .devices_busy
+            .store(true, std::sync::atomic::Ordering::Release);
+        panel.look_at_devices();
+        assert!(panel.devices_rx.is_none());
+        panel
+            .save_busy
+            .store(true, std::sync::atomic::Ordering::Release);
+        panel.look_at_save_async();
+        assert!(panel.save_rx.is_none());
+
+        // A timed-out preset scan leaves `presets` uncached (`None`) while marking the folder
+        // timed out so `show()` doesn't respawn every frame; `look_at_presets()` clears it.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap();
+        panel.presets_rx = Some(("slow-share".to_owned(), expired, rx));
+        let ctx = crate::ui::context();
+        panel.poll_background_scans(&ctx);
+        assert!(panel.presets.is_none());
+        assert_eq!(panel.presets_timed_out.as_deref(), Some("slow-share"));
+        panel.look_at_presets();
+        assert!(panel.presets_timed_out.is_none());
     }
 }

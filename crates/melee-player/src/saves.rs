@@ -503,53 +503,60 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         })
         .map(|(name, _)| name.clone())
         .collect();
+    static TXN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let txn_id = TXN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let txn_stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let backup_dir = backups(dir);
-    let mut staged_baks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut staged_baks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     let mut written_new = Vec::new();
     let mut removed_old = Vec::new();
     let res: std::io::Result<()> = (|| {
-        // Stage backups of healthy previous files under `.bak.new` (and any damaged primary save,
-        // including corrupt-header or case-variant files, under distinct `.damaged-<ts>.new` paths)
-        // BEFORE replacing primaries so an unwritable backup directory aborts cleanly.
-        let stage_damaged = |old_bytes: &[u8],
-                             staged_baks: &mut Vec<(PathBuf, PathBuf)>|
+        // Stage backups of healthy previous files under transaction-unique `.bak.<ts>-<txn>.new`
+        // paths (and any damaged primary save, including corrupt-header or case-variant files,
+        // under distinct `.damaged-<ts>.new` paths) BEFORE replacing primaries so an unwritable
+        // backup directory aborts cleanly and retries never overwrite a retained recovery copy.
+        let stage_damaged = |source_name: &str,
+                             old_bytes: &[u8],
+                             staged_baks: &mut Vec<(String, PathBuf, PathBuf)>|
          -> std::io::Result<()> {
             std::fs::create_dir_all(&backup_dir)?;
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
             let final_damaged = (0u32..1000)
                 .map(|seq| {
                     if seq == 0 {
-                        backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}"))
+                        backup_dir.join(format!("{SAVE_FILE}.damaged-{txn_stamp}"))
                     } else {
-                        backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}-{seq}"))
+                        backup_dir.join(format!("{SAVE_FILE}.damaged-{txn_stamp}-{seq}"))
                     }
                 })
-                .find(|p| !p.exists() && !staged_baks.iter().any(|(_, dst)| dst == p))
+                .find(|p| !p.exists() && !staged_baks.iter().any(|(_, _, dst)| dst == p))
                 .unwrap_or_else(|| {
-                    backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}-{}", staged_baks.len()))
+                    backup_dir.join(format!(
+                        "{SAVE_FILE}.damaged-{txn_stamp}-{}",
+                        staged_baks.len()
+                    ))
                 });
             let mut tmp_os = final_damaged.as_os_str().to_os_string();
-            tmp_os.push(".new");
+            tmp_os.push(format!(".{txn_id}.new"));
             let tmp_damaged = PathBuf::from(tmp_os);
             melee_save::card::write_atomic(&tmp_damaged, old_bytes)?;
-            staged_baks.push((tmp_damaged, final_damaged));
+            staged_baks.push((source_name.to_owned(), tmp_damaged, final_damaged));
             Ok(())
         };
-        for (_, old_bytes) in &corrupt_canonicals {
-            stage_damaged(old_bytes, &mut staged_baks)?;
+        for (name, old_bytes) in &corrupt_canonicals {
+            stage_damaged(name, old_bytes, &mut staged_baks)?;
         }
         for (name, old_bytes) in &previous_melee {
             std::fs::create_dir_all(&backup_dir)?;
             if damaged_melee_canonicals.contains(name) {
-                stage_damaged(old_bytes, &mut staged_baks)?;
+                stage_damaged(name, old_bytes, &mut staged_baks)?;
                 continue;
             }
-            let tmp_bak = backup_dir.join(format!("{name}.bak.new"));
+            let tmp_bak = backup_dir.join(format!("{name}.bak.{txn_stamp}-{txn_id}.new"));
             let final_bak = backup_dir.join(format!("{name}.bak"));
             melee_save::card::write_atomic(&tmp_bak, old_bytes)?;
-            staged_baks.push((tmp_bak, final_bak));
+            staged_baks.push((name.clone(), tmp_bak, final_bak));
         }
         // Remove omitted old files (matching case-insensitively so case-only replacements on
         // Windows/macOS never delete the newly written file afterward).
@@ -581,19 +588,20 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         for name in written_new {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        let mut all_restored = true;
+        // Only remove a staged recovery copy when its corresponding primary file restored cleanly.
+        let mut restored_primaries = BTreeSet::new();
         for (name, bytes) in &previous_restore {
             if let Err(re) = melee_save::card::write_atomic(dir.join(name), bytes) {
                 eprintln!(
                     "couldn't restore previous save {}: {re}",
                     dir.join(name).display()
                 );
-                all_restored = false;
+            } else {
+                restored_primaries.insert(name.clone());
             }
         }
-        // Only remove staged recovery copies once every original file has been restored cleanly.
-        if all_restored {
-            for (tmp_bak, _) in staged_baks {
+        for (source_name, tmp_bak, _) in staged_baks {
+            if restored_primaries.contains(&source_name) {
                 let _ = std::fs::remove_file(tmp_bak);
             }
         }
@@ -601,15 +609,15 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     }
     let _ = removed_old;
     // Commit staged backups now that the new primary files are in place. Displace any existing
-    // `.bak` to `.bak.prev` before promoting so a later promotion failure restores every older
-    // `.bak` intact as well as rolling back the primary files.
+    // `.bak` to a unique `.bak.<ts>-<txn>.prev` before promoting so a later promotion failure
+    // restores every older `.bak` intact as well as rolling back the primary files.
     let mut promote_err: Option<std::io::Error> = None;
-    let mut displaced_baks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut created_baks: Vec<PathBuf> = Vec::new();
-    for (tmp_bak, final_bak) in &staged_baks {
+    let mut displaced_baks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut created_baks: Vec<(String, PathBuf)> = Vec::new();
+    for (source_name, tmp_bak, final_bak) in &staged_baks {
         let prev_bak = if final_bak.is_file() {
             let mut p = final_bak.as_os_str().to_os_string();
-            p.push(".prev");
+            p.push(format!(".{txn_stamp}-{txn_id}.prev"));
             let prev = PathBuf::from(p);
             if let Err(e) = std::fs::rename(final_bak, &prev) {
                 eprintln!(
@@ -619,7 +627,7 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
                 promote_err = Some(e);
                 break;
             }
-            displaced_baks.push((prev.clone(), final_bak.clone()));
+            displaced_baks.push((source_name.clone(), prev.clone(), final_bak.clone()));
             Some(prev)
         } else {
             None
@@ -627,7 +635,7 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         match std::fs::rename(tmp_bak, final_bak) {
             Ok(()) => {
                 if prev_bak.is_none() {
-                    created_baks.push(final_bak.clone());
+                    created_baks.push((source_name.clone(), final_bak.clone()));
                 }
             }
             Err(e) => {
@@ -641,37 +649,71 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         for name in written_new {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        let mut all_restored = true;
+        let mut restored_primaries = BTreeSet::new();
         for (name, bytes) in &previous_restore {
             if let Err(re) = melee_save::card::write_atomic(dir.join(name), bytes) {
                 eprintln!(
                     "couldn't restore previous save {}: {re}",
                     dir.join(name).display()
                 );
-                all_restored = false;
+            } else {
+                restored_primaries.insert(name.clone());
             }
         }
-        // Restore any `.bak` files displaced before the failing promotion, and remove newly
-        // created backups/temps only once every original primary file has been restored cleanly.
-        for (prev_bak, final_bak) in displaced_baks {
-            let _ = std::fs::rename(&prev_bak, &final_bak);
-        }
-        if all_restored {
-            for created in created_baks {
+        // Restore any `.bak` files displaced before the failing promotion. If a promoted `.bak`
+        // holds the only surviving copy of a primary whose restore failed, move that promoted
+        // copy to a unique non-overwriting `.recovery-*` path BEFORE restoring `.prev` over it.
+        rollback_displaced_baks(displaced_baks, &restored_primaries, txn_stamp, txn_id);
+        for (source_name, created) in created_baks {
+            if restored_primaries.contains(&source_name) {
                 let _ = std::fs::remove_file(created);
             }
-            for (tmp_bak, _) in &staged_baks {
-                if tmp_bak.exists() {
-                    let _ = std::fs::remove_file(tmp_bak);
-                }
+        }
+        for (source_name, tmp_bak, _) in &staged_baks {
+            if restored_primaries.contains(source_name) && tmp_bak.exists() {
+                let _ = std::fs::remove_file(tmp_bak);
             }
         }
         return Err(err);
     }
-    for (prev_bak, _) in displaced_baks {
+    for (_, prev_bak, _) in displaced_baks {
         let _ = std::fs::remove_file(prev_bak);
     }
     Ok(())
+}
+
+fn rollback_displaced_baks(
+    displaced_baks: Vec<(String, PathBuf, PathBuf)>,
+    restored_primaries: &BTreeSet<String>,
+    txn_stamp: u64,
+    txn_id: u64,
+) {
+    for (source_name, prev_bak, final_bak) in displaced_baks {
+        if !restored_primaries.contains(&source_name) && final_bak.is_file() {
+            let recovery = (0u32..1000)
+                .map(|seq| {
+                    let mut p = final_bak.as_os_str().to_os_string();
+                    if seq == 0 {
+                        p.push(format!(".recovery-{txn_stamp}-{txn_id}"));
+                    } else {
+                        p.push(format!(".recovery-{txn_stamp}-{txn_id}-{seq}"));
+                    }
+                    PathBuf::from(p)
+                })
+                .find(|p| !p.exists())
+                .unwrap_or_else(|| {
+                    let mut p = final_bak.as_os_str().to_os_string();
+                    p.push(format!(".recovery-{txn_stamp}-{txn_id}-last"));
+                    PathBuf::from(p)
+                });
+            if std::fs::rename(&final_bak, &recovery).is_err() {
+                // Could not preserve the promoted primary bytes; leave them in place rather
+                // than overwriting them with `.prev`.
+                continue;
+            }
+        }
+        let _ = std::fs::rename(&prev_bak, &final_bak);
+    }
 }
 
 /// The folder's card as a raw image (`.raw`), for export.
@@ -1094,6 +1136,44 @@ mod tests {
             damaged_lower_case
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_displaced_baks_preserves_promoted_primary_when_primary_restore_failed() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-rollback-displaced-recovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let final_bak = dir.join("A.gci.bak");
+        let prev_bak = dir.join("A.gci.bak.100-1.prev");
+        let promoted_primary_bytes = b"ORIGINAL_PRIMARY_A_ONLY_SURVIVING_COPY".to_vec();
+        let older_bak_bytes = b"OLDER_BAK_A".to_vec();
+        std::fs::write(&final_bak, &promoted_primary_bytes).unwrap();
+        std::fs::write(&prev_bak, &older_bak_bytes).unwrap();
+
+        // Primary A failed to restore (not in `restored_primaries`): rolling back displaced `.bak`
+        // must preserve the promoted primary copy in a `.recovery-*` file before restoring `.prev`.
+        let restored = BTreeSet::new();
+        rollback_displaced_baks(
+            vec![("A.gci".to_owned(), prev_bak.clone(), final_bak.clone())],
+            &restored,
+            100,
+            1,
+        );
+        assert_eq!(std::fs::read(&final_bak).unwrap(), older_bak_bytes);
+        let recoveries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".recovery-"))
+            .collect();
+        assert_eq!(recoveries.len(), 1);
+        assert_eq!(
+            std::fs::read(recoveries[0].path()).unwrap(),
+            promoted_primary_bytes
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -749,7 +749,9 @@ impl<'a> Blend<'a> {
                     pos: lerp_vec(a.pos, b.pos, t),
                     vel: lerp_vec(a.vel, b.vel, t),
                     size: lerp(a.size, b.size, t),
-                    rotate: lerp_angle(a.rotate, b.rotate, t),
+                    // Particle rotation is accumulated unwrapped in melee-sim (not normalized to
+                    // +/-pi), so direct linear interpolation preserves fast >pi/tick spins.
+                    rotate: lerp(a.rotate, b.rotate, t),
                 }
             }
             _ => b,

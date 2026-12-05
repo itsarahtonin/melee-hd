@@ -128,7 +128,7 @@ impl Default for EnvelopeSlot {
 }
 
 /// `HSD_JObj`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct JObj {
     /// `HSD_Obj`'s reference counts: by owners (`u16::MAX` for none) and by individual
     /// references (constraints, instances, the current joint).
@@ -383,25 +383,46 @@ impl JObj {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EnvelopeEntry {
+    mtx: Mtx34,
+    /// Allocator address when live, or the next free index (`EnvelopeSlot::NONE.0` at end of
+    /// list) when reclaimed onto `JObjs::envelopemtx_free_head`.
+    addr: u32,
+}
+
 /// The JObj pool, plus a compact side table for envelope bind-pose inverse matrices and their
-/// allocator addresses (reclaimed only when a freed JObj slot is reused, so freed slots retain
-/// their prior contents identically to inline fields).
-#[derive(melee_derive::CloneFrom, Debug, Default)]
+/// allocator addresses (reclaimed onto an intrusive free list only when a freed JObj slot is
+/// reused, so freed slots retain their prior contents identically to inline fields without
+/// separate free-list allocations).
+#[derive(melee_derive::CloneFrom, Debug)]
 pub struct JObjs {
     pub pool: Pool<JObj>,
-    envelopemtxs: Vec<(Mtx34, u32)>,
-    envelopemtx_free: Vec<u32>,
+    envelopemtxs: Vec<EnvelopeEntry>,
+    envelopemtx_free_head: u32,
+}
+
+impl Default for JObjs {
+    fn default() -> Self {
+        Self {
+            pool: Pool::default(),
+            envelopemtxs: Vec::new(),
+            envelopemtx_free_head: EnvelopeSlot::NONE.0,
+        }
+    }
 }
 
 impl JObjs {
     /// Allocates a joint slot at `addr`, reclaiming any side-table envelope entry owned by the
-    /// overwritten freed slot.
+    /// overwritten freed slot onto the intrusive free list without allocating.
     pub fn alloc_at(&mut self, addr: u32, value: JObj) -> JObjId {
         let (slot, replaced) = self.pool.alloc_at_replacing(addr, value);
         if let Some(old) = replaced
             && old.envelopemtx_slot != EnvelopeSlot::NONE
         {
-            self.envelopemtx_free.push(old.envelopemtx_slot.0);
+            let idx = old.envelopemtx_slot.0;
+            self.envelopemtxs[idx as usize].addr = self.envelopemtx_free_head;
+            self.envelopemtx_free_head = idx;
         }
         JObjId(slot)
     }
@@ -410,23 +431,25 @@ impl JObjs {
     pub fn retire(&mut self) {
         self.pool.retire();
         self.envelopemtxs.clear();
-        self.envelopemtx_free.clear();
+        self.envelopemtx_free_head = EnvelopeSlot::NONE.0;
     }
 
     /// Sets joint `j`'s envelope bind-pose inverse matrix and its allocator address.
     pub fn set_envelopemtx(&mut self, j: JObjId, mtx: Mtx34, addr: u32) {
         let slot = self.pool[j.0].envelopemtx_slot;
         if slot != EnvelopeSlot::NONE {
-            self.envelopemtxs[slot.0 as usize] = (mtx, addr);
+            self.envelopemtxs[slot.0 as usize] = EnvelopeEntry { mtx, addr };
         } else {
-            let idx = if let Some(free) = self.envelopemtx_free.pop() {
-                self.envelopemtxs[free as usize] = (mtx, addr);
+            let idx = if self.envelopemtx_free_head != EnvelopeSlot::NONE.0 {
+                let free = self.envelopemtx_free_head;
+                self.envelopemtx_free_head = self.envelopemtxs[free as usize].addr;
+                self.envelopemtxs[free as usize] = EnvelopeEntry { mtx, addr };
                 free
             } else {
                 let idx =
                     u32::try_from(self.envelopemtxs.len()).expect("envelopemtx pool overflow");
                 assert!(idx != EnvelopeSlot::NONE.0, "envelopemtx pool overflow");
-                self.envelopemtxs.push((mtx, addr));
+                self.envelopemtxs.push(EnvelopeEntry { mtx, addr });
                 idx
             };
             self.pool[j.0].envelopemtx_slot = EnvelopeSlot(idx);
@@ -435,8 +458,10 @@ impl JObjs {
 
     #[inline]
     fn envelopemtx_entry(&self, o: &JObj) -> Option<(Mtx34, u32)> {
-        (o.envelopemtx_slot != EnvelopeSlot::NONE)
-            .then(|| self.envelopemtxs[o.envelopemtx_slot.0 as usize])
+        (o.envelopemtx_slot != EnvelopeSlot::NONE).then(|| {
+            let e = self.envelopemtxs[o.envelopemtx_slot.0 as usize];
+            (e.mtx, e.addr)
+        })
     }
 
     /// Joint `j`'s envelope bind-pose inverse matrix, if it has one.

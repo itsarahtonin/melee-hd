@@ -632,7 +632,8 @@ impl Resampler {
                         lp.advance(&ring, r, w);
                     }
                 }
-                if self.frac >= 1.0 {
+                let ran_dry = self.frac >= 1.0;
+                if ran_dry {
                     self.primed = false;
                     self.frac = 0.0;
                     self.reset_filter();
@@ -656,6 +657,12 @@ impl Resampler {
                     self.skip_rem -= 1;
                 }
                 self.last_out = out;
+                // When a >1.0 step exhausts the ring on this sample, `primed` is already false
+                // before the next iteration sees `was_primed`; arm the clickless fade-out now so
+                // the following frame ramps smoothly from `out` instead of stepping straight to 0.
+                if ran_dry && out != [0.0; 2] {
+                    self.fade_out_rem = self.fade_len;
+                }
                 out
             } else {
                 self.frac = 0.0;
@@ -1916,6 +1923,49 @@ mod tests {
         r.fill(16, |_| {});
         assert_eq!(r.frac, 0.0);
         assert!(!r.primed);
+    }
+
+    #[test]
+    fn low_rate_underrun_arms_clickless_fade_out_mid_and_end_of_callback() {
+        // 8 kHz device -> step = 4.0: exhausting the ring on `frac >= 1.0` clears `primed` before
+        // the next frame checks `was_primed`; verify fade-out still ramps smoothly down from +0.5
+        // instead of dropping straight to 0.0 (both mid-callback and across a callback boundary).
+        let ring = Arc::new(Ring::new());
+        let mut r = Resampler::new(ring.clone(), 8_000);
+        // Push 2003 samples (not a multiple of 4) so the final playable sample ends with 3 source
+        // samples remaining and hits the `self.frac >= 1.0` exhaustion path.
+        ring.push(&vec![[16_384i16, 16_384i16]; 2003], false);
+        let mut pre = Vec::new();
+        r.fill(80, |s| pre.push(s));
+        assert!(r.primed, "8 kHz callback should prime on 2003 samples");
+        assert!(
+            pre.last().unwrap()[0] > 0.45,
+            "expected steady +0.5 after prime, got {:?}",
+            pre.last()
+        );
+        // Drain past the remaining ~1683 source samples (>420 device frames at step=4.0).
+        let mut out = Vec::new();
+        r.fill(500, |s| out.push(s));
+        assert!(!r.primed, "8 kHz callback must drain into underrun");
+        let peak_idx = out
+            .iter()
+            .rposition(|s| s[0] > 0.45)
+            .expect("reached steady +0.5 before underrun");
+        let tail = &out[peak_idx..];
+        let mut max_step = 0.0f32;
+        for w in tail.windows(2) {
+            max_step = max_step.max((w[1][0] - w[0][0]).abs());
+        }
+        assert!(
+            max_step < 0.12,
+            "8 kHz underrun dropped abruptly (max_step={max_step}, tail={:?})",
+            &tail[..tail.len().min(12)]
+        );
+        assert!(
+            tail.last().unwrap()[0].abs() < 1e-4,
+            "fade-out should settle to silence, got {:?}",
+            tail.last()
+        );
     }
 
     #[test]
