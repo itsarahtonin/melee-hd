@@ -793,8 +793,12 @@ impl Device {
             client
                 .GetDevicePeriod(Some(&mut default), Some(&mut min))
                 .map_err(err("the device period"))?;
-            let mut rates = vec![mix.rate, 48_000, 44_100];
-            rates.dedup();
+            let mut rates = Vec::with_capacity(3);
+            for r in [mix.rate, 48_000, 44_100] {
+                if !rates.contains(&r) {
+                    rates.push(r);
+                }
+            }
             let mut channels = vec![2, mix.channels as u16];
             channels.dedup();
             let samples = [

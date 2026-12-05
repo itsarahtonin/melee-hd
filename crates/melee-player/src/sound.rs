@@ -119,7 +119,8 @@ pub struct Sound {
     /// Post-handoff/seek samples waiting for the audio callback to finish discarding abandoned
     /// pre-cutoff samples from a full ring so the first new-timeline chunk is not dropped.
     pending_handoff: Vec<[i16; 2]>,
-    pending_handoff_long: bool,
+    /// Start index within `pending_handoff` from which samples belong to a long tick (`push_long`).
+    pending_handoff_long_from: Option<usize>,
 }
 
 impl Sound {
@@ -140,7 +141,7 @@ impl Sound {
             tick_music: music_gain(),
             tick_early: EARLY.load(Ordering::Relaxed),
             pending_handoff: Vec::new(),
-            pending_handoff_long: false,
+            pending_handoff_long_from: None,
         }
     }
 
@@ -244,35 +245,58 @@ impl Sound {
             return;
         };
         const MAX_HANDOFF_PENDING: usize = melee_audio::output::RATE as usize / 2;
-        if !self.pending_handoff.is_empty() {
-            let sent = if self.pending_handoff_long {
-                out.push_long(&self.pending_handoff)
+        let push_chunk = |out: &Output, chunk: &[[i16; 2]], is_long: bool| -> usize {
+            if is_long {
+                out.push_long(chunk)
             } else {
-                out.push(&self.pending_handoff)
+                out.push(chunk)
+            }
+        };
+        while !self.pending_handoff.is_empty() {
+            let (end, is_long) = match self.pending_handoff_long_from {
+                Some(0) => (self.pending_handoff.len(), true),
+                Some(at) => (at, false),
+                None => (self.pending_handoff.len(), false),
             };
-            self.pending_handoff.drain(..sent);
-            if !self.pending_handoff.is_empty() {
+            let mut sent = push_chunk(out, &self.pending_handoff[..end], is_long);
+            if sent < end && !out.has_pending_discard() {
+                // Callback may have finished publishing the discard between `push` and
+                // `has_pending_discard()`; retry once before concluding the ring is genuinely full.
+                sent += push_chunk(out, &self.pending_handoff[sent..end], is_long);
+            }
+            if sent > 0 {
+                self.pending_handoff.drain(..sent);
+                self.pending_handoff_long_from = self
+                    .pending_handoff_long_from
+                    .map(|at| at.saturating_sub(sent))
+                    .filter(|_| !self.pending_handoff.is_empty());
+            }
+            if sent < end {
                 if out.has_pending_discard() {
                     let room = MAX_HANDOFF_PENDING.saturating_sub(self.pending_handoff.len());
                     let take = played.len().min(room);
-                    self.pending_handoff.extend_from_slice(&played[..take]);
-                    self.pending_handoff_long |= long;
+                    if take > 0 {
+                        if long && self.pending_handoff_long_from.is_none() {
+                            self.pending_handoff_long_from = Some(self.pending_handoff.len());
+                        }
+                        self.pending_handoff.extend_from_slice(&played[..take]);
+                    }
                     return;
                 }
                 self.pending_handoff.clear();
-                self.pending_handoff_long = false;
+                self.pending_handoff_long_from = None;
+                break;
             }
         }
-        let sent = if long {
-            out.push_long(played)
-        } else {
-            out.push(played)
-        };
+        let mut sent = push_chunk(out, played, long);
+        if sent < played.len() && !out.has_pending_discard() {
+            sent += push_chunk(out, &played[sent..], long);
+        }
         if sent < played.len() && out.has_pending_discard() {
             let rem = &played[sent..];
             let take = rem.len().min(MAX_HANDOFF_PENDING);
             self.pending_handoff.extend_from_slice(&rem[..take]);
-            self.pending_handoff_long = long;
+            self.pending_handoff_long_from = long.then_some(0);
         }
     }
 
@@ -292,7 +316,7 @@ impl Sound {
     pub fn restore(&mut self, kept: &Mixer) {
         self.mixer.restore(kept);
         self.pending_handoff.clear();
-        self.pending_handoff_long = false;
+        self.pending_handoff_long_from = None;
         if let Some(out) = &self.output {
             out.discard_queued();
         }
@@ -309,7 +333,7 @@ impl Sound {
         self.quiet = quiet;
         if quiet {
             self.pending_handoff.clear();
-            self.pending_handoff_long = false;
+            self.pending_handoff_long_from = None;
             if let Some(out) = &self.output {
                 out.discard_queued();
             }
@@ -382,9 +406,9 @@ pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
         && let Some(out) = from.output.take()
     {
         from.pending_handoff.clear();
-        from.pending_handoff_long = false;
+        from.pending_handoff_long_from = None;
         to.pending_handoff.clear();
-        to.pending_handoff_long = false;
+        to.pending_handoff_long_from = None;
         out.discard_queued();
         to.output = Some(out);
         to.fade_in();

@@ -40,21 +40,22 @@ pub enum Nav {
 /// axis, preventing 125 Hz focus jitter when a stick rests near a diagonal notch.
 const STICK_HYSTERESIS: i32 = 16;
 
-/// The direction a controller holds: the D-pad's first, else (when `use_stick` is true) the
-/// stick's along its larger axis (with [`STICK_HYSTERESIS`] once a stick axis is held).
-fn direction(p: &PadStatus, use_stick: bool, held: Option<Nav>) -> Option<Nav> {
+/// The direction a controller holds: the D-pad's first (`(dir, false)`), else (when `use_stick`
+/// is true) the stick's along its larger axis (`(dir, true)`), applying [`STICK_HYSTERESIS`] only
+/// when continuing a prior analog stick direction.
+fn direction(p: &PadStatus, use_stick: bool, stick_held: Option<Nav>) -> Option<(Nav, bool)> {
     let b = p.button;
     if b & BUTTON_UP != 0 {
-        return Some(Nav::Up);
+        return Some((Nav::Up, false));
     }
     if b & BUTTON_DOWN != 0 {
-        return Some(Nav::Down);
+        return Some((Nav::Down, false));
     }
     if b & BUTTON_LEFT != 0 {
-        return Some(Nav::Left);
+        return Some((Nav::Left, false));
     }
     if b & BUTTON_RIGHT != 0 {
-        return Some(Nav::Right);
+        return Some((Nav::Right, false));
     }
     if !use_stick {
         return None;
@@ -64,16 +65,37 @@ fn direction(p: &PadStatus, use_stick: bool, held: Option<Nav>) -> Option<Nav> {
     if ax.max(ay) < STICK {
         return None;
     }
-    match held {
+    let dir = match stick_held {
         Some(Nav::Up | Nav::Down) if ay >= STICK && ax < ay + STICK_HYSTERESIS => {
-            Some(if y > 0 { Nav::Up } else { Nav::Down })
+            if y > 0 {
+                Nav::Up
+            } else {
+                Nav::Down
+            }
         }
         Some(Nav::Left | Nav::Right) if ax >= STICK && ay < ax + STICK_HYSTERESIS => {
-            Some(if x > 0 { Nav::Right } else { Nav::Left })
+            if x > 0 {
+                Nav::Right
+            } else {
+                Nav::Left
+            }
         }
-        _ if ay >= ax => Some(if y > 0 { Nav::Up } else { Nav::Down }),
-        _ => Some(if x > 0 { Nav::Right } else { Nav::Left }),
-    }
+        _ if ay >= ax => {
+            if y > 0 {
+                Nav::Up
+            } else {
+                Nav::Down
+            }
+        }
+        _ => {
+            if x > 0 {
+                Nav::Right
+            } else {
+                Nav::Left
+            }
+        }
+    };
+    Some((dir, true))
 }
 
 /// A port's controller as last read.
@@ -83,6 +105,8 @@ struct Port {
     /// The direction held and when it moves again (none: not until it's let go, as for a
     /// direction held when the panel opened).
     held: Option<(Nav, Option<Instant>)>,
+    /// Previous analog stick direction (only seeded from analog reads, never D-pad presses).
+    stick_held: Option<Nav>,
     /// Stick was tilted when analog navigation re-enabled; ignore all stick directions until both
     /// axes return below [`STICK`] so rolling a held stick does not emit a spurious move.
     need_neutral: bool,
@@ -117,7 +141,9 @@ impl PadNav {
         for (i, (port, p)) in self.ports.iter_mut().zip(pads).enumerate() {
             let p = present(p);
             port.buttons = p.button;
-            port.held = direction(&p, true, None).map(|d| (d, None));
+            let got = direction(&p, true, None);
+            port.held = got.map(|(d, _)| (d, None));
+            port.stick_held = got.and_then(|(d, from_stick)| from_stick.then_some(d));
             if p.button != 0 || port.held.is_some() {
                 self.drove[i] = true;
             }
@@ -175,11 +201,9 @@ impl PadNav {
             if !stick_tilted {
                 port.need_neutral = false;
             }
-            let dir = direction(
-                &p,
-                !ignore_stick && !port.need_neutral,
-                port.held.map(|(d, _)| d),
-            );
+            let got = direction(&p, !ignore_stick && !port.need_neutral, port.stick_held);
+            let dir = got.map(|(d, _)| d);
+            port.stick_held = got.and_then(|(d, from_stick)| from_stick.then_some(d));
             match (dir, port.held) {
                 (None, _) => port.held = None,
                 (Some(d), Some((h, next))) if d == h => {
@@ -368,5 +392,11 @@ mod tests {
         assert_eq!(n.read(&pads(0, 0, (70, 58)), ms(24)), []);
         // Deliberately rolling past the hysteresis margin switches cleanly to Right.
         assert_eq!(n.read(&pads(0, 0, (80, 60)), ms(32)), [Nav::Right]);
+
+        // Releasing D-pad Up while holding analog stick at (70, 60) must NOT bias analog
+        // hysteresis toward Up: Right is the larger stick axis and must fire immediately.
+        let mut n2 = PadNav::default();
+        assert_eq!(n2.read(&pads(0, BUTTON_UP, (70, 60)), ms(0)), [Nav::Up]);
+        assert_eq!(n2.read(&pads(0, 0, (70, 60)), ms(8)), [Nav::Right]);
     }
 }

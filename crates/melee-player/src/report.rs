@@ -74,14 +74,13 @@ pub struct Report<'a> {
 pub fn gather(r: &Report) -> Result<(PathBuf, u64), String> {
     let folder = crate::settings::folder();
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let path = unique_report_path(&folder, r.now);
-    let size = write(r, &folder, &path)?;
-    Ok((path, size))
+    write_unique(r, &folder)
 }
 
-/// Picks a unique bug-report zip path in `folder` for timestamp `now`, appending `-1`, `-2`, ...
-/// so two reports created within the same second do not overwrite each other.
-fn unique_report_path(folder: &Path, now: [u32; 6]) -> PathBuf {
+/// Atomically commits a finished `.part` zip to a unique `melee-hd-bug-<ts>[-N].zip` path in
+/// `folder`, retrying `-1`, `-2`, ... on `AlreadyExists` so concurrent processes never overwrite
+/// each other's reports.
+fn commit_unique_report(part: &Path, folder: &Path, now: [u32; 6]) -> Result<PathBuf, String> {
     let [y, mo, d, h, mi, s] = now;
     let base = format!("melee-hd-bug-{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}");
     for n in 0u32.. {
@@ -91,11 +90,54 @@ fn unique_report_path(folder: &Path, now: [u32; 6]) -> PathBuf {
             format!("{base}-{n}.zip")
         };
         let candidate = folder.join(name);
-        if !candidate.exists() {
-            return candidate;
+        match std::fs::hard_link(part, &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(part);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if is_hard_link_unsupported(&e) => {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(mut dst) => {
+                        let res = std::fs::File::open(part)
+                            .and_then(|mut src| std::io::copy(&mut src, &mut dst))
+                            .and_then(|_| dst.sync_all());
+                        drop(dst);
+                        if let Err(err) = res {
+                            let _ = std::fs::remove_file(&candidate);
+                            return Err(format!("{}: {err}", candidate.display()));
+                        }
+                        let _ = std::fs::remove_file(part);
+                        return Ok(candidate);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(format!("{}: {err}", candidate.display())),
+                }
+            }
+            Err(e) => return Err(format!("{}: {e}", candidate.display())),
         }
     }
-    folder.join(format!("{base}.zip"))
+    Err(format!("{}: exhausted report names", folder.display()))
+}
+
+fn is_hard_link_unsupported(e: &std::io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::CrossesDevices
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(1 | 50)) {
+        return true;
+    }
+    false
 }
 
 /// Whether `path` is a real directory and NOT a symlink or Windows reparse point/junction.
@@ -189,26 +231,75 @@ fn fallback_logs(folder: &Path, exclude: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-/// Writes the report to `path`, from the settings folder `folder`, streaming directly into a
-/// sibling temporary file so the full archive is never held in memory.
-fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
-    let part = path.with_extension(format!("zip.{}.part", std::process::id()));
-    struct PartGuard {
-        path: PathBuf,
-        active: bool,
-    }
-    impl Drop for PartGuard {
-        fn drop(&mut self) {
-            if self.active {
-                let _ = std::fs::remove_file(&self.path);
+/// Streams a bug report into a unique `.part` file in `folder` and commits it without
+/// overwriting existing reports (`commit_unique_report`).
+fn write_unique(r: &Report, folder: &Path) -> Result<(PathBuf, u64), String> {
+    let [y, mo, d, h, mi, s] = r.now;
+    let pid = std::process::id();
+    let (part, file) = {
+        let mut seq = 0u32;
+        loop {
+            let cand = folder.join(format!(
+                "melee-hd-bug-{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}.{pid}.{seq}.part"
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&cand)
+            {
+                Ok(f) => break (cand, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    seq = seq.wrapping_add(1)
+                }
+                Err(e) => return Err(format!("{}: {e}", cand.display())),
             }
         }
+    };
+    let mut guard = PartGuard {
+        path: part,
+        active: true,
+    };
+    let total = write_zip_into(r, folder, &guard.path, file)?;
+    let committed = commit_unique_report(&guard.path, folder, r.now)?;
+    guard.active = false;
+    Ok((committed, total))
+}
+
+struct PartGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+/// Writes the report to `path`, from the settings folder `folder`, streaming directly into a
+/// sibling temporary file so the full archive is never held in memory.
+#[cfg(test)]
+fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
+    let part = path.with_extension(format!("zip.{}.part", std::process::id()));
     let file = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut guard = PartGuard {
         path: part,
         active: true,
     };
+    let total = write_zip_into(r, folder, path, file)?;
+    std::fs::rename(&guard.path, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    guard.active = false;
+    Ok(total)
+}
+
+fn write_zip_into(
+    r: &Report,
+    folder: &Path,
+    path: &Path,
+    file: std::fs::File,
+) -> Result<u64, String> {
     let mut zip = Zip::new(r.now, std::io::BufWriter::new(file));
     let mut notes = Vec::new();
     let mut skipped = Vec::new();
@@ -477,8 +568,6 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
         .flush()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     drop(writer);
-    std::fs::rename(&guard.path, path).map_err(|e| format!("{}: {e}", path.display()))?;
-    guard.active = false;
     Ok(total)
 }
 
@@ -1137,11 +1226,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let now = [2026, 12, 5, 12, 0, 0];
-        let p0 = unique_report_path(&dir, now);
+        let part0 = dir.join("p0.part");
+        std::fs::write(&part0, b"z0").unwrap();
+        let p0 = commit_unique_report(&part0, &dir, now).unwrap();
         assert!(p0.ends_with("melee-hd-bug-20261205T120000.zip"));
-        std::fs::write(&p0, b"z0").unwrap();
-        let p1 = unique_report_path(&dir, now);
+        assert!(!part0.exists());
+        let part1 = dir.join("p1.part");
+        std::fs::write(&part1, b"z1").unwrap();
+        let p1 = commit_unique_report(&part1, &dir, now).unwrap();
         assert!(p1.ends_with("melee-hd-bug-20261205T120000-1.zip"));
+        assert_eq!(std::fs::read(&p0).unwrap(), b"z0");
+        assert_eq!(std::fs::read(&p1).unwrap(), b"z1");
 
         // `Session_...T120000-1.inputs` must sort NEWER than `Session_...T120000.inputs`.
         let s_old = dir.join("Session_20261205T110000.inputs");

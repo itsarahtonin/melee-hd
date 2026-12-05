@@ -191,24 +191,56 @@ impl Writer {
             ));
         }
         let old_card = if path_existed && setup.card.is_some() {
-            std::fs::read(&card_path).ok()
+            match std::fs::read(&card_path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };
-        // Open without truncating first so an unwritable `path` fails before touching `card_path`,
-        // and a failed `.card` write leaves an existing recording at `path` intact.
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        // Stage the header into a sibling temporary file first so a disk-full or I/O failure
+        // during header write/flush never truncates an existing recording or leaves a stray card.
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session");
+        let pid = std::process::id();
+        let (tmp_path, mut tmp_file) = {
+            let mut n = 0u32;
+            loop {
+                let name = format!(".{stem}.{pid}.{n}.tmp");
+                let candidate = match dir {
+                    Some(d) => d.join(name),
+                    None => PathBuf::from(name),
+                };
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(f) => break (candidate, f),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        n = n.wrapping_add(1)
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        if let Err(e) = tmp_file
+            .write_all(&header(setup, setup.card.is_some()))
+            .and_then(|()| tmp_file.flush())
+        {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        drop(tmp_file);
         if let Some(card) = &setup.card
             && let Err(e) = melee_save::card::write_atomic(&card_path, card)
         {
-            drop(file);
-            if !path_existed {
-                let _ = std::fs::remove_file(path);
-            }
+            let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
         let restore_card = || {
@@ -228,24 +260,19 @@ impl Writer {
                 }
             }
         };
-        if let Err(e) = file.set_len(0).and_then(|()| {
-            use std::io::Seek;
-            file.seek(std::io::SeekFrom::Start(0))?;
-            Ok(())
-        }) {
-            drop(file);
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
             restore_card();
             return Err(e);
         }
-        let mut out = BufWriter::new(file);
-        if let Err(e) = out
-            .write_all(&header(setup, setup.card.is_some()))
-            .and_then(|()| out.flush())
-        {
-            drop(out);
-            restore_card();
-            return Err(e);
-        }
+        let file = match std::fs::OpenOptions::new().append(true).open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                restore_card();
+                return Err(e);
+            }
+        };
+        let out = BufWriter::new(file);
         Ok(Writer {
             out: Some(Arc::new(Mutex::new(Some(out)))),
             last: None,

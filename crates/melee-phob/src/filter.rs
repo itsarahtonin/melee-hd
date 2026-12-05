@@ -79,7 +79,7 @@ pub fn recompute_gains(s: &Settings, gains: &mut FilterGains, step_ms: f64) -> F
     }
     n.vel_thresh *= n.vel_thresh;
     n.accel_thresh *= n.accel_thresh;
-    let pow = |v: f32| ((1.0 - v) as f64).powf(time_divisor as f64) as f32;
+    let pow = |v: f32| ((1.0 - v.clamp(0.0, 1.0)) as f64).powf(time_divisor as f64) as f32;
     n.x_smoothing = pow(g.x_smoothing);
     n.y_smoothing = pow(g.y_smoothing);
     n.cx_smoothing = pow(g.cx_smoothing);

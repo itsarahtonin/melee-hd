@@ -188,12 +188,7 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()
                 // Leave guard active so the temp link is removed cleanly on drop.
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
-                ) =>
-            {
+            Err(e) if is_hard_link_unsupported(&e) => {
                 // Filesystems or mounts without hard links (e.g. FAT32/exFAT/SMB/FUSE):
                 // `create_new` prevents overwrites; temp guard cleans up the staged file.
                 let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -211,6 +206,25 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// Whether a `hard_link` error means the target filesystem or mount does not support hard links
+/// (including Windows FAT32/exFAT `ERROR_INVALID_FUNCTION` = 1 and SMB `ERROR_NOT_SUPPORTED` = 50,
+/// which `std` maps to `ErrorKind::Uncategorized`).
+fn is_hard_link_unsupported(e: &io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::CrossesDevices
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(1 | 50)) {
+        return true;
+    }
+    false
 }
 
 fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {

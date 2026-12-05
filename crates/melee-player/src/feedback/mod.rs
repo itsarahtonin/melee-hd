@@ -130,6 +130,29 @@ impl Feedback {
         self.os = None;
     }
 
+    /// Drops swap-chain-bound feedback (DXGI) before recreating the wgpu surface while keeping
+    /// window-level feedback (Wayland `wp_presentation`, macOS `CADisplayLink`) alive across
+    /// swap-chain recovery so repeated recoveries do not leak Wayland connections/queues.
+    pub fn end_surface(&mut self) {
+        #[cfg(windows)]
+        if matches!(self.os, Some(Os::Dxgi(_))) {
+            self.os = None;
+        }
+    }
+
+    /// Rebinds presentation feedback after recreating the swap-chain surface, preserving any
+    /// window-level feedback that stayed alive across [`Feedback::end_surface`].
+    pub fn rebind_surface(
+        &mut self,
+        adapter: &wgpu::Adapter,
+        surface: &wgpu::Surface<'static>,
+        window: &winit::window::Window,
+    ) {
+        if self.os.is_none() {
+            *self = Feedback::new(adapter, surface, window);
+        }
+    }
+
     /// Leaks the source, if it's still open, without touching it: once the display connection
     /// is gone, dropping it would destroy objects on freed memory, and the process is ending.
     pub fn forget(&mut self) {

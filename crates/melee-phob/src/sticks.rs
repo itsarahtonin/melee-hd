@@ -101,14 +101,35 @@ impl Sticks {
             true,
             n,
         );
-        let pos_ax = n.x_smoothing * shaped_ax + (1.0 - n.x_smoothing) * self.old_pos_a[0];
-        let pos_ay = n.y_smoothing * shaped_ay + (1.0 - n.y_smoothing) * self.old_pos_a[1];
+        let old_a = [
+            if self.old_pos_a[0].is_finite() {
+                self.old_pos_a[0]
+            } else {
+                shaped_ax
+            },
+            if self.old_pos_a[1].is_finite() {
+                self.old_pos_a[1]
+            } else {
+                shaped_ay
+            },
+        ];
+        let pos_ax = n.x_smoothing * shaped_ax + (1.0 - n.x_smoothing) * old_a[0];
+        let pos_ay = n.y_smoothing * shaped_ay + (1.0 - n.y_smoothing) * old_a[1];
         self.old_pos_a = [pos_ax, pos_ay];
 
         (pos_cx, pos_cy) =
             self.c_wave
                 .run(pos_cx, pos_cy, s.cx_waveshaping, s.cy_waveshaping, false, n);
-        let [old_cx, old_cy] = self.c_pos;
+        let old_cx = if self.c_pos[0].is_finite() {
+            self.c_pos[0]
+        } else {
+            pos_cx
+        };
+        let old_cy = if self.c_pos[1].is_finite() {
+            self.c_pos[1]
+        } else {
+            pos_cy
+        };
         let x_weight1 = n.cx_smoothing;
         let x_weight2 = 1.0 - x_weight1;
         let y_weight1 = n.cy_smoothing;

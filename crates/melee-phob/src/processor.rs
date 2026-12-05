@@ -94,7 +94,8 @@ fn params(cal: &Option<StickCal>) -> StickParams {
 }
 
 impl Processor {
-    pub fn new(profile: Profile) -> Processor {
+    pub fn new(mut profile: Profile) -> Processor {
+        profile.settings = profile.settings.legalized();
         Processor {
             a: params(&profile.a),
             c: params(&profile.c),
@@ -156,7 +157,8 @@ impl Processor {
     /// Takes another profile (or the same one changed): the filters keep their history; a
     /// calibration in progress is cancelled (restoring saved stick parameters before comparing)
     /// and the calibration revision resets to 0.
-    pub fn set_profile(&mut self, profile: Profile) {
+    pub fn set_profile(&mut self, mut profile: Profile) {
+        profile.settings = profile.settings.legalized();
         self.pending_sibling_a = None;
         self.pending_sibling_c = None;
         self.cancel_calibration();
@@ -173,7 +175,7 @@ impl Processor {
     }
 
     pub fn set_settings(&mut self, settings: Settings) {
-        self.profile.settings = settings;
+        self.profile.settings = settings.legalized();
     }
 
     /// Starts calibrating a stick; the game gets nothing from the controller until it's done.
@@ -809,6 +811,38 @@ mod tests {
             p.profile().c,
             Some(cal_c_sibling),
             "cancelling active calibration must apply deferred sibling calibration"
+        );
+    }
+
+    #[test]
+    fn out_of_range_smoothing_is_legalized_and_never_poisons_stick_output() {
+        let mut profile = Profile::default();
+        profile.settings.ax_smoothing = 100;
+        let mut p = Processor::new(profile);
+        assert_eq!(
+            p.profile().settings.ax_smoothing,
+            Settings::default().ax_smoothing
+        );
+        let bad = Settings {
+            ax_smoothing: 100,
+            ..Default::default()
+        };
+        p.set_settings(bad);
+        assert_eq!(
+            p.profile().settings.ax_smoothing,
+            Settings::default().ax_smoothing
+        );
+        let input = Input {
+            buttons: 0,
+            sticks: [160, 128, 128, 128],
+            sliders: [0, 0],
+            origin: [128, 128, 128, 128],
+        };
+        let out = p.process(&input, 1.0);
+        assert!(
+            out.sticks[0] > 128,
+            "legalized smoothing must not poison stick to 0: {}",
+            out.sticks[0]
         );
     }
 }

@@ -1430,7 +1430,7 @@ impl Shown {
         if gpu.lost.lost() {
             return;
         }
-        self.feedback.end();
+        self.feedback.end_surface();
         self.surface = None;
         let surface = match gpu.instance.create_surface(self.window.clone()) {
             Ok(s) => s,
@@ -1483,7 +1483,8 @@ impl Shown {
             self.blit = Blit::new(gpu, format);
             self.notice = None;
         }
-        self.feedback = crate::feedback::Feedback::new(&gpu.adapter, &surface, &self.window);
+        self.feedback
+            .rebind_surface(&gpu.adapter, &surface, &self.window);
         self.displayed.clear();
         self.surface = Some(surface);
         self.reconfigure_needed = false;
