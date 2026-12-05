@@ -633,6 +633,9 @@ impl Renderer {
     /// mid-session renderer rebuilds (such as toggling MSAA or Fast/Exact) do not lose once-copied
     /// EFB textures like results-screen portraits or Pokémon Stadium's jumbotron.
     pub fn share_efb_copies(&mut self, old: &mut Self) {
+        // Carry the donor's frame counter so transferred EFB copy `last_used` stamps keep their
+        // remaining `COPY_KEPT_FOR` lifetime instead of stretching until `self.frame` catches up.
+        self.frame = self.frame.max(old.frame);
         let mut moved = false;
         for (addr, mut c) in old.gpu_copies.drain() {
             let new_id = c.id.and_then(|id| {

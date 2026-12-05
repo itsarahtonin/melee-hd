@@ -425,6 +425,9 @@ struct Jobs {
     /// into a later full hold.
     holds: Vec<(u64, usize)>,
     next_hold_id: u64,
+    /// Active unbounded `finish()` drains temporarily bypassing `holds` so draining while a
+    /// caller retains a `ListsHeld` guard cannot deadlock.
+    drain_bypass: usize,
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
@@ -467,7 +470,7 @@ pub(crate) const HELD_AT_MOST: Duration = Duration::from_secs(300);
 
 impl Jobs {
     fn is_held(&self) -> bool {
-        !self.holds.is_empty()
+        !self.holds.is_empty() && self.drain_bypass == 0
     }
 
     fn max_through(&self) -> usize {
@@ -1804,6 +1807,28 @@ impl Specializer {
     /// left go on being made in the order asked.
     /// With `own`, only the player's own: not those only the shipped list asked for.
     pub(crate) fn finish_within(&mut self, limit: Option<std::time::Duration>, own: bool) -> bool {
+        struct DrainBypass(Arc<Queue>);
+        impl Drop for DrainBypass {
+            fn drop(&mut self) {
+                let mut jobs = self.0.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.drain_bypass = jobs.drain_bypass.saturating_sub(1);
+                drop(jobs);
+                self.0.cond.notify_all();
+            }
+        }
+        let _bypass = if limit.is_none() && !own {
+            self.workers.as_ref().map(|w| {
+                let q = w.queue.clone();
+                q.jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain_bypass += 1;
+                q.cond.notify_all();
+                DrainBypass(q)
+            })
+        } else {
+            None
+        };
         let end = limit.map(|l| std::time::Instant::now() + l);
         let mut done = true;
         while self.waiting(own) {
@@ -2086,6 +2111,17 @@ mod tests {
         );
         drop(full);
         assert!(queue.jobs.lock().unwrap().next().is_some());
+
+        // Drain bypass lets queued warming jobs run while a full hold is still alive.
+        let held = ListsHeld::new(queue.clone());
+        queue.jobs.lock().unwrap().warming.push_back(job(2, 2));
+        assert!(queue.jobs.lock().unwrap().next().is_none());
+        queue.jobs.lock().unwrap().drain_bypass += 1;
+        assert!(queue.jobs.lock().unwrap().next().is_some());
+        queue.jobs.lock().unwrap().drain_bypass -= 1;
+        queue.jobs.lock().unwrap().warming.push_back(job(3, 3));
+        assert!(queue.jobs.lock().unwrap().next().is_none());
+        drop(held);
     }
 
     /// Specialized fragment WGSL omits the vertex entry points and compiles cleanly to SPIR-V

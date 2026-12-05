@@ -709,6 +709,11 @@ impl Sink for Threaded {
             }
             self.footprints.new_frame();
         } else if let Some(f) = copy::footprint(state, value) {
+            // Expire stale mirror entries before overlap routing so a copy already dropped by
+            // `Renderer::evict` never triggers a bogus `on_cpu` marker on a later overlapping copy.
+            let frames = self.frames;
+            self.gpu_copies
+                .retain(|_, c| !crate::textures::copy_expired(c.last_used, frames));
             let request = copy::request(state, value);
             if request
                 .as_ref()

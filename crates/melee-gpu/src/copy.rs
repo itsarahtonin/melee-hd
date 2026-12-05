@@ -105,15 +105,22 @@ impl Footprint {
         if cov_len >= crate::PHYS_SPACE {
             return true;
         }
-        let (s0, e0) = self.span();
-        let self_segs = crate::phys_segments(s0, u64::from(e0.saturating_sub(s0)));
         let cov_segs = crate::phys_segments(start, cov_len);
-        self_segs.into_iter().all(|(a0, a1)| {
-            a0 >= a1
-                || cov_segs
-                    .into_iter()
-                    .any(|(b0, b1)| b0 < b1 && a0 >= b0 && a1 <= b1)
-        })
+        let range_covered = |a: u32, len: u64| {
+            crate::phys_segments(a, len).into_iter().all(|(a0, a1)| {
+                a0 >= a1
+                    || cov_segs
+                        .into_iter()
+                        .any(|(b0, b1)| b0 < b1 && a0 >= b0 && a1 <= b1)
+            })
+        };
+        if self.is_packed() {
+            let (s0, e0) = self.span();
+            range_covered(s0, u64::from(e0.saturating_sub(s0)))
+        } else {
+            self.rows()
+                .all(|(a, rlen)| range_covered(a, u64::from(rlen)))
+        }
     }
 
     /// Whether any block row of this copy overlaps any block row of `other` (wrapping modulo
@@ -837,5 +844,16 @@ mod tests {
         fps.forget(0x0000_0000, 0x0000_0040);
         assert!(fps.entries.is_empty());
         assert!(fps.checked.is_empty());
+
+        // Padded footprint whose rows (0x1000..0x1020 and 0x1040..0x1060) are both covered by a
+        // wrapping range excluding the padding gap (0x1020..0x1040).
+        let padded = Footprint {
+            address: 0x1000,
+            stride: 0x40,
+            row_bytes: 0x20,
+            rows: 2,
+        };
+        assert!(padded.covered_by_range(0x1040, 0x0400_1020));
+        assert!(!padded.covered_by_range(0x1040, 0x0400_1010));
     }
 }
