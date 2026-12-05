@@ -1056,7 +1056,7 @@ fn setup_envelopes(objs: &mut Objects, data: &Archives, j: JObjId, envs: &pobj::
         let x = find_skeleton(objs, j).expect("an enveloped shape's joint without a skeleton");
         if x == j || objs.jobjs[x].flags & jobj::SKELETON_ROOT == 0 {
             assert!(
-                objs.jobjs[x].envelopemtx.is_some(),
+                objs.jobjs[x].has_envelopemtx(),
                 "a skeleton without an envelope matrix"
             );
         }
@@ -1068,13 +1068,13 @@ fn setup_envelopes(objs: &mut Objects, data: &Archives, j: JObjId, envs: &pobj::
             jobj::setup_matrix(objs, data, first.jobj);
             if relative {
                 let e = first.jobj.expect("an envelope without its joint");
-                assert!(objs.jobjs[e].envelopemtx.is_some(), "no envelope matrix");
+                assert!(objs.jobjs[e].has_envelopemtx(), "no envelope matrix");
             }
         } else {
             for e in env {
                 let jp = e.jobj.expect("an envelope without its joint");
                 jobj::setup_matrix(objs, data, Some(jp));
-                assert!(objs.jobjs[jp].envelopemtx.is_some(), "no envelope matrix");
+                assert!(objs.jobjs[jp].has_envelopemtx(), "no envelope matrix");
             }
         }
     }

@@ -511,8 +511,12 @@ impl Sides<'_> {
             let env = ctx.read_u32(t + 0x78);
             assert_eq!(
                 (env != 0).then(|| self.floats(env, 12)),
-                j.envelopemtx
-                    .map(|e| e.m.iter().flatten().map(|v| v.to_bits()).collect()),
+                self.objs.jobjs.envelopemtx(o).map(|e| e
+                    .m
+                    .iter()
+                    .flatten()
+                    .map(|v| v.to_bits())
+                    .collect()),
                 "{what}: envelope matrix"
             );
             assert_eq!(self.theirs_id(t), self.ours_id(Some(o)), "{what}: id");

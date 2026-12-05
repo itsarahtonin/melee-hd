@@ -347,17 +347,23 @@ impl<T, const K: u8> Pool<T, K> {
     /// A slot for a class object the allocator model put at `addr` (`_hsdClassAlloc`): the
     /// free list's last whatever its address, else a new one.
     pub fn alloc_at(&mut self, addr: u32, value: T) -> u32 {
+        self.alloc_at_replacing(addr, value).0
+    }
+
+    /// Like [`Pool::alloc_at`], also returning the previous value when a freed slot was reused so
+    /// callers can reclaim side-table storage once the old slot's contents are overwritten.
+    pub fn alloc_at_replacing(&mut self, addr: u32, value: T) -> (u32, Option<T>) {
         const { assert!(K == 0, "a pool the allocator model follows asks it itself") };
         self.check_limit();
-        let slot = match self.take(addr) {
+        let (slot, replaced) = match self.take(addr) {
             Some(slot) => {
-                self.store[(slot - self.base) as usize] = value;
-                slot
+                let old = std::mem::replace(&mut self.store[(slot - self.base) as usize], value);
+                (slot, Some(old))
             }
-            None => self.push(value),
+            None => (self.push(value), None),
         };
         self.count_alloc(slot, addr);
-        slot
+        (slot, replaced)
     }
 
     /// A session's heap image notes the scene's objects (`hsd::image`).
@@ -731,11 +737,14 @@ fn seq_hash<V: StateEq>(len: u32, h: &mut StateHasher, v: impl Fn(u32) -> V) {
     }
 }
 
-/// The sync test's comparison and the golden hashes' (`crate::state_eq`) of a pool: where its
-/// slots start, the slots in order, the lists and counts, then each slot's freed mark,
-/// address and place on the free list.
-impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
-    fn state_diff(&self, other: &Self) -> Option<Diff> {
+impl<T, const K: u8> Pool<T, K> {
+    /// Like [`StateEq::state_diff`], comparing each slot pair with `slot_diff` so pools that
+    /// keep cold per-slot data in side tables produce identical diff paths and values.
+    pub fn state_diff_with(
+        &self,
+        other: &Self,
+        mut slot_diff: impl FnMut(&T, &T) -> Option<Diff>,
+    ) -> Option<Diff> {
         let n = |p: &Self| p.store.len() as u32;
         let lens = (n(self), n(other));
         let (sb, ob) = (self.base, other.base);
@@ -749,13 +758,23 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
                 |i| other.gone.as_deref().map_or(0, |g| g[i as usize]),
             ),
         };
+        let mut store_diff = || {
+            for (i, (a, b)) in self.store.iter().zip(&other.store).enumerate() {
+                if let Some(d) = slot_diff(a, b) {
+                    return Some(d.index(i));
+                }
+            }
+            (self.store.len() != other.store.len()).then(|| {
+                Diff::new(format!(
+                    "length {} != {}",
+                    self.store.len(),
+                    other.store.len()
+                ))
+            })
+        };
         gone_diff
             .map(|d| d.field("gone"))
-            .or_else(|| {
-                self.store
-                    .state_diff(&other.store)
-                    .map(|d| d.field("slots"))
-            })
+            .or_else(|| store_diff().map(|d| d.field("slots")))
             .or_else(|| self.free.state_diff(&other.free).map(|d| d.field("free")))
             .or_else(|| {
                 self.fresh
@@ -791,7 +810,13 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
             })
     }
 
-    fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
+    /// Like [`StateEq::state_diffs`], comparing each slot pair with `slot_diffs`.
+    pub fn state_diffs_with(
+        &self,
+        other: &Self,
+        out: &mut Vec<Diff>,
+        mut slot_diffs: impl FnMut(&T, &T, &mut Vec<Diff>),
+    ) {
         let n = |p: &Self| p.store.len() as u32;
         let lens = (n(self), n(other));
         let (sb, ob) = (self.base, other.base);
@@ -815,7 +840,20 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
         tag_field(out, s, "gone");
 
         let s = out.len();
-        self.store.state_diffs(&other.store, out);
+        for (i, (a, b)) in self.store.iter().zip(&other.store).enumerate() {
+            let start = out.len();
+            slot_diffs(a, b, out);
+            for d in &mut out[start..] {
+                *d = std::mem::replace(d, Diff::new(String::new())).index(i);
+            }
+        }
+        if self.store.len() != other.store.len() {
+            out.push(Diff::new(format!(
+                "length {} != {}",
+                self.store.len(),
+                other.store.len()
+            )));
+        }
         tag_field(out, s, "slots");
 
         let s = out.len();
@@ -866,13 +904,21 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
         tag_field(out, s, "limit");
     }
 
-    fn state_hash(&self, h: &mut StateHasher) {
+    /// Like [`StateEq::state_hash`], hashing each slot with `slot_hash` in the exact slice order.
+    pub fn state_hash_with(
+        &self,
+        h: &mut StateHasher,
+        mut slot_hash: impl FnMut(&T, &mut StateHasher),
+    ) {
         let n = self.store.len() as u32;
         match &self.gone {
             Some(g) => g.state_hash(h),
             None => seq_hash(self.base, h, |_| 0u32),
         }
-        self.store.state_hash(h);
+        h.word(self.store.len() as u64);
+        for item in &self.store {
+            slot_hash(item, h);
+        }
         self.free.state_hash(h);
         self.fresh.state_hash(h);
         self.used.state_hash(h);
@@ -881,6 +927,23 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
         seq_hash(n, h, |i| self.meta[i as usize].addr);
         seq_hash(n, h, |i| self.meta[i as usize].free_at);
         self.limit.state_hash(h);
+    }
+}
+
+/// The sync test's comparison and the golden hashes' (`crate::state_eq`) of a pool: where its
+/// slots start, the slots in order, the lists and counts, then each slot's freed mark,
+/// address and place on the free list.
+impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
+    fn state_diff(&self, other: &Self) -> Option<Diff> {
+        self.state_diff_with(other, StateEq::state_diff)
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
+        self.state_diffs_with(other, out, StateEq::state_diffs);
+    }
+
+    fn state_hash(&self, h: &mut StateHasher) {
+        self.state_hash_with(h, StateEq::state_hash);
     }
 }
 

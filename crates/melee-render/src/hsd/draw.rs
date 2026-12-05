@@ -1076,7 +1076,7 @@ impl<'a> Ctx<'a> {
             .find(|&x| objs.jobjs[x].flags & (jobj::SKELETON | jobj::SKELETON_ROOT) != 0)
             .expect("an enveloped shape's joint without a skeleton");
         let x_flags = objs.jobjs[x].flags;
-        let x_env = objs.jobjs[x].envelopemtx;
+        let x_env = objs.jobjs.envelopemtx(x);
         let mut m = if x == j {
             x_env
                 .expect("a skeleton without an envelope matrix")
@@ -1135,17 +1135,18 @@ impl<'a> Ctx<'a> {
             let first = env.first().expect("an empty envelope");
             let m = if first.weight >= whole {
                 let ej = first.jobj.expect("an envelope without its joint");
-                let e = &objs.jobjs[ej];
                 match right {
-                    Some(_) => jmtx_of(ej).concat(&e.envelopemtx.unwrap_or(Mtx34::IDENTITY)),
+                    Some(_) => {
+                        jmtx_of(ej).concat(&objs.jobjs.envelopemtx(ej).unwrap_or(Mtx34::IDENTITY))
+                    }
                     None => jmtx_of(ej),
                 }
             } else {
                 let mut acc = Mtx34::default();
                 for e in env {
                     let ej = e.jobj.expect("an envelope without its joint");
-                    let jp = &objs.jobjs[ej];
-                    let t = jmtx_of(ej).concat(&jp.envelopemtx.unwrap_or(Mtx34::IDENTITY));
+                    let t =
+                        jmtx_of(ej).concat(&objs.jobjs.envelopemtx(ej).unwrap_or(Mtx34::IDENTITY));
                     acc = t.scaled_add(&acc, e.weight);
                 }
                 acc

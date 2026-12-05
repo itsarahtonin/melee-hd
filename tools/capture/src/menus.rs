@@ -437,7 +437,7 @@ impl<'a> Comparer<'a> {
             t.file_errors.to_vec(),
             theirs,
         );
-        let sn = self.game.snap;
+        let sn = self.game.snap.clone();
         let addr = |p: Option<u32>| p.unwrap_or(0);
         self.check(
             "lbsnap state",

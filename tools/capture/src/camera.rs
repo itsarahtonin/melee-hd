@@ -150,7 +150,7 @@ impl Comparer<'_> {
             w.quality,
             self.u32(sym("lbl_804D6398")) as i32,
         );
-        let snap = self.game.snap;
+        let snap = self.game.snap.clone();
         if let (Some(h), Some(at)) = (w.header, snap.snap) {
             self.check(
                 "lbSnap_80433380.snap",

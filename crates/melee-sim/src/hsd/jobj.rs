@@ -111,8 +111,24 @@ pub fn id_value_addr(jobjs: &JObjs, j: JObjId) -> u32 {
     }
 }
 
+/// Opaque handle into [`JObjs`]'s side table for a joint's envelope matrix and allocator address.
+/// Its inner index is private so callers can construct [`JObj`] with `..JObj::default()` without
+/// forging out-of-bounds side-table indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvelopeSlot(u32);
+
+impl EnvelopeSlot {
+    const NONE: Self = Self(u32::MAX);
+}
+
+impl Default for EnvelopeSlot {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 /// `HSD_JObj`.
-#[derive(Clone, Copy, Debug, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JObj {
     /// `HSD_Obj`'s reference counts: by owners (`u16::MAX` for none) and by individual
     /// references (constraints, instances, the current joint).
@@ -133,8 +149,10 @@ pub struct JObj {
     pub mtx: Mtx34,
     /// The accumulated scale (`HSD_VecAlloc`ed in the original), for classical scaling.
     pub scl: Option<Vec3>,
-    /// The bind pose's inverse for envelope skinning (`HSD_MtxAlloc`ed).
-    pub envelopemtx: Option<Mtx34>,
+    /// Handle into [`JObjs`]'s side table for the bind pose's inverse (`HSD_MtxAlloc`ed) and its
+    /// allocator address, or [`EnvelopeSlot::NONE`] when absent. Kept out-of-line so non-enveloped
+    /// joints don't pay 52 bytes per slot on every rollback snapshot and restore.
+    pub envelopemtx_slot: EnvelopeSlot,
     pub aobj: Option<AObjId>,
     pub robj: Option<RObjId>,
     /// The joint descriptor it was loaded from, its ID table key.
@@ -144,10 +162,9 @@ pub struct JObj {
     /// address ([`DANGLING`]), as the original's keep the freed pointer.
     pub named: bool,
     /// Its class (`hsdJObj`, or the fighters' `ftJObj` and `ftIntpJObj`), and where the
-    /// original's allocators put its `scl` and `envelopemtx` (`docs/engine.md`).
+    /// original's allocator put its `scl` (`docs/engine.md`).
     pub class: heap::Class,
     pub scl_addr: u32,
-    pub envelopemtx_addr: u32,
 }
 
 impl Default for JObj {
@@ -167,14 +184,13 @@ impl Default for JObj {
             translate: Vec3::default(),
             mtx: Mtx34::default(),
             scl: None,
-            envelopemtx: None,
+            envelopemtx_slot: EnvelopeSlot::NONE,
             aobj: None,
             robj: None,
             id: None,
             named: false,
             class: heap::Class::JObj,
             scl_addr: 0,
-            envelopemtx_addr: 0,
         }
     }
 }
@@ -192,12 +208,279 @@ impl JObj {
     pub fn mtx_is_dirty(&self) -> bool {
         self.flags & USER_DEF_MTX == 0 && self.flags & MTX_DIRTY != 0
     }
+
+    /// Whether this joint has an envelope bind-pose inverse matrix.
+    #[inline]
+    pub fn has_envelopemtx(&self) -> bool {
+        self.envelopemtx_slot != EnvelopeSlot::NONE
+    }
+
+    fn state_diff_with(
+        &self,
+        self_env: Option<(Mtx34, u32)>,
+        other: &Self,
+        other_env: Option<(Mtx34, u32)>,
+    ) -> Option<crate::state_eq::Diff> {
+        use crate::state_eq::StateEq;
+        let (se, sa) = match self_env {
+            Some((m, a)) => (Some(m), a),
+            None => (None, 0),
+        };
+        let (oe, oa) = match other_env {
+            Some((m, a)) => (Some(m), a),
+            None => (None, 0),
+        };
+        None.or_else(|| {
+            self.ref_count
+                .state_diff(&other.ref_count)
+                .map(|d| d.field("ref_count"))
+        })
+        .or_else(|| {
+            self.ref_count_individual
+                .state_diff(&other.ref_count_individual)
+                .map(|d| d.field("ref_count_individual"))
+        })
+        .or_else(|| self.next.state_diff(&other.next).map(|d| d.field("next")))
+        .or_else(|| {
+            self.parent
+                .state_diff(&other.parent)
+                .map(|d| d.field("parent"))
+        })
+        .or_else(|| {
+            self.child
+                .state_diff(&other.child)
+                .map(|d| d.field("child"))
+        })
+        .or_else(|| {
+            self.flags
+                .state_diff(&other.flags)
+                .map(|d| d.field("flags"))
+        })
+        .or_else(|| self.u.state_diff(&other.u).map(|d| d.field("u")))
+        .or_else(|| {
+            self.rotate
+                .state_diff(&other.rotate)
+                .map(|d| d.field("rotate"))
+        })
+        .or_else(|| {
+            self.stale_w
+                .state_diff(&other.stale_w)
+                .map(|d| d.field("stale_w"))
+        })
+        .or_else(|| {
+            self.scale
+                .state_diff(&other.scale)
+                .map(|d| d.field("scale"))
+        })
+        .or_else(|| {
+            self.translate
+                .state_diff(&other.translate)
+                .map(|d| d.field("translate"))
+        })
+        .or_else(|| self.mtx.state_diff(&other.mtx).map(|d| d.field("mtx")))
+        .or_else(|| self.scl.state_diff(&other.scl).map(|d| d.field("scl")))
+        .or_else(|| se.state_diff(&oe).map(|d| d.field("envelopemtx")))
+        .or_else(|| self.aobj.state_diff(&other.aobj).map(|d| d.field("aobj")))
+        .or_else(|| self.robj.state_diff(&other.robj).map(|d| d.field("robj")))
+        .or_else(|| self.id.state_diff(&other.id).map(|d| d.field("id")))
+        .or_else(|| {
+            self.named
+                .state_diff(&other.named)
+                .map(|d| d.field("named"))
+        })
+        .or_else(|| {
+            self.class
+                .state_diff(&other.class)
+                .map(|d| d.field("class"))
+        })
+        .or_else(|| {
+            self.scl_addr
+                .state_diff(&other.scl_addr)
+                .map(|d| d.field("scl_addr"))
+        })
+        .or_else(|| sa.state_diff(&oa).map(|d| d.field("envelopemtx_addr")))
+    }
+
+    fn state_diffs_with(
+        &self,
+        self_env: Option<(Mtx34, u32)>,
+        other: &Self,
+        other_env: Option<(Mtx34, u32)>,
+        out: &mut Vec<crate::state_eq::Diff>,
+    ) {
+        use crate::state_eq::{Diff, StateEq};
+        let (se, sa) = match self_env {
+            Some((m, a)) => (Some(m), a),
+            None => (None, 0),
+        };
+        let (oe, oa) = match other_env {
+            Some((m, a)) => (Some(m), a),
+            None => (None, 0),
+        };
+        macro_rules! field {
+            ($name:literal, $a:expr, $b:expr) => {{
+                let s = out.len();
+                $a.state_diffs(&$b, out);
+                for d in &mut out[s..] {
+                    *d = std::mem::replace(d, Diff::new(String::new())).field($name);
+                }
+            }};
+        }
+        field!("ref_count", self.ref_count, other.ref_count);
+        field!(
+            "ref_count_individual",
+            self.ref_count_individual,
+            other.ref_count_individual
+        );
+        field!("next", self.next, other.next);
+        field!("parent", self.parent, other.parent);
+        field!("child", self.child, other.child);
+        field!("flags", self.flags, other.flags);
+        field!("u", self.u, other.u);
+        field!("rotate", self.rotate, other.rotate);
+        field!("stale_w", self.stale_w, other.stale_w);
+        field!("scale", self.scale, other.scale);
+        field!("translate", self.translate, other.translate);
+        field!("mtx", self.mtx, other.mtx);
+        field!("scl", self.scl, other.scl);
+        field!("envelopemtx", se, oe);
+        field!("aobj", self.aobj, other.aobj);
+        field!("robj", self.robj, other.robj);
+        field!("id", self.id, other.id);
+        field!("named", self.named, other.named);
+        field!("class", self.class, other.class);
+        field!("scl_addr", self.scl_addr, other.scl_addr);
+        field!("envelopemtx_addr", sa, oa);
+    }
+
+    fn state_hash_with(&self, env: Option<(Mtx34, u32)>, h: &mut crate::state_eq::StateHasher) {
+        use crate::state_eq::StateEq;
+        let (e, a) = match env {
+            Some((m, a)) => (Some(m), a),
+            None => (None, 0),
+        };
+        self.ref_count.state_hash(h);
+        self.ref_count_individual.state_hash(h);
+        self.next.state_hash(h);
+        self.parent.state_hash(h);
+        self.child.state_hash(h);
+        self.flags.state_hash(h);
+        self.u.state_hash(h);
+        self.rotate.state_hash(h);
+        self.stale_w.state_hash(h);
+        self.scale.state_hash(h);
+        self.translate.state_hash(h);
+        self.mtx.state_hash(h);
+        self.scl.state_hash(h);
+        e.state_hash(h);
+        self.aobj.state_hash(h);
+        self.robj.state_hash(h);
+        self.id.state_hash(h);
+        self.named.state_hash(h);
+        self.class.state_hash(h);
+        self.scl_addr.state_hash(h);
+        a.state_hash(h);
+    }
 }
 
-/// The JObj pool.
-#[derive(melee_derive::CloneFrom, Debug, Default, melee_derive::StateEq)]
+/// The JObj pool, plus a compact side table for envelope bind-pose inverse matrices and their
+/// allocator addresses (reclaimed only when a freed JObj slot is reused, so freed slots retain
+/// their prior contents identically to inline fields).
+#[derive(melee_derive::CloneFrom, Debug, Default)]
 pub struct JObjs {
     pub pool: Pool<JObj>,
+    envelopemtxs: Vec<(Mtx34, u32)>,
+    envelopemtx_free: Vec<u32>,
+}
+
+impl JObjs {
+    /// Allocates a joint slot at `addr`, reclaiming any side-table envelope entry owned by the
+    /// overwritten freed slot.
+    pub fn alloc_at(&mut self, addr: u32, value: JObj) -> JObjId {
+        let (slot, replaced) = self.pool.alloc_at_replacing(addr, value);
+        if let Some(old) = replaced
+            && old.envelopemtx_slot != EnvelopeSlot::NONE
+        {
+            self.envelopemtx_free.push(old.envelopemtx_slot.0);
+        }
+        JObjId(slot)
+    }
+
+    /// Retires the pool and clears its side-table envelope matrices.
+    pub fn retire(&mut self) {
+        self.pool.retire();
+        self.envelopemtxs.clear();
+        self.envelopemtx_free.clear();
+    }
+
+    /// Sets joint `j`'s envelope bind-pose inverse matrix and its allocator address.
+    pub fn set_envelopemtx(&mut self, j: JObjId, mtx: Mtx34, addr: u32) {
+        let slot = self.pool[j.0].envelopemtx_slot;
+        if slot != EnvelopeSlot::NONE {
+            self.envelopemtxs[slot.0 as usize] = (mtx, addr);
+        } else {
+            let idx = if let Some(free) = self.envelopemtx_free.pop() {
+                self.envelopemtxs[free as usize] = (mtx, addr);
+                free
+            } else {
+                let idx =
+                    u32::try_from(self.envelopemtxs.len()).expect("envelopemtx pool overflow");
+                assert!(idx != EnvelopeSlot::NONE.0, "envelopemtx pool overflow");
+                self.envelopemtxs.push((mtx, addr));
+                idx
+            };
+            self.pool[j.0].envelopemtx_slot = EnvelopeSlot(idx);
+        }
+    }
+
+    #[inline]
+    fn envelopemtx_entry(&self, o: &JObj) -> Option<(Mtx34, u32)> {
+        (o.envelopemtx_slot != EnvelopeSlot::NONE)
+            .then(|| self.envelopemtxs[o.envelopemtx_slot.0 as usize])
+    }
+
+    /// Joint `j`'s envelope bind-pose inverse matrix, if it has one.
+    #[inline]
+    pub fn envelopemtx(&self, j: JObjId) -> Option<Mtx34> {
+        self.envelopemtx_entry(&self.pool[j.0]).map(|(m, _)| m)
+    }
+
+    /// Joint `j`'s envelope bind-pose inverse matrix and allocator address, if it has one.
+    #[inline]
+    pub fn envelopemtx_with_addr(&self, j: JObjId) -> Option<(Mtx34, u32)> {
+        self.envelopemtx_entry(&self.pool[j.0])
+    }
+}
+
+impl crate::state_eq::StateEq for JObjs {
+    fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
+        self.pool
+            .state_diff_with(&other.pool, |a, b| {
+                a.state_diff_with(self.envelopemtx_entry(a), b, other.envelopemtx_entry(b))
+            })
+            .map(|d| d.field("pool"))
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<crate::state_eq::Diff>) {
+        let s = out.len();
+        self.pool.state_diffs_with(&other.pool, out, |a, b, out| {
+            a.state_diffs_with(
+                self.envelopemtx_entry(a),
+                b,
+                other.envelopemtx_entry(b),
+                out,
+            );
+        });
+        for d in &mut out[s..] {
+            *d = std::mem::replace(d, crate::state_eq::Diff::new(String::new())).field("pool");
+        }
+    }
+
+    fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {
+        self.pool.state_hash_with(h, |j, h| {
+            j.state_hash_with(self.envelopemtx_entry(j), h);
+        });
+    }
 }
 
 impl Index<JObjId> for JObjs {
@@ -1062,8 +1345,8 @@ fn load_as(
         for (i, v) in e.m.iter_mut().flatten().enumerate() {
             *v = data.f32(m.at(4 * i as u32));
         }
-        o.envelopemtx = Some(e);
-        o.envelopemtx_addr = heap::obj_alloc(heap::Kind::Mtx);
+        let env_addr = heap::obj_alloc(heap::Kind::Mtx);
+        objs.jobjs.set_envelopemtx(j, e, env_addr);
     }
     objs.ids.insert(key, j);
     objs.jobjs[j].id = Some(key);
@@ -1245,8 +1528,8 @@ fn delete(objs: &mut Objects, j: JObjId) {
     if o.scl.is_some() {
         heap::obj_free(heap::Kind::Vec, o.scl_addr);
     }
-    if o.envelopemtx.is_some() {
-        heap::obj_free(heap::Kind::Mtx, o.envelopemtx_addr);
+    if let Some((_, env_addr)) = objs.jobjs.envelopemtx_with_addr(j) {
+        heap::obj_free(heap::Kind::Mtx, env_addr);
     }
     heap::class_free(o.class, objs.jobjs.pool.addr(j.0));
     objs.jobjs.pool.free(j.0);
@@ -1549,14 +1832,13 @@ pub fn alloc(objs: &mut Objects) -> JObjId {
         JObjClass::FighterIntp => heap::Class::FtIntpJObj,
     };
     let addr = heap::class_alloc(class);
-    let j = objs.jobjs.pool.alloc_at(
+    objs.jobjs.alloc_at(
         addr,
         JObj {
             class,
             ..JObj::default()
         },
-    );
-    JObjId(j)
+    )
 }
 
 /// Makes a joint current, referencing it, `HSD_JObjSetCurrent`.
@@ -1933,4 +2215,155 @@ pub fn remove_aobj(objs: &mut Objects, a: Option<AObjId>) {
     }
     super::export::with_image(|img| super::export::aobj(&objs.aobjs, &objs.fobjs, 0, img, a));
     aobj::free(&mut objs.aobjs, Some(a));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state_eq::{StateEq, StateHasher};
+
+    #[derive(melee_derive::StateEq)]
+    struct InlineJObj {
+        ref_count: u16,
+        ref_count_individual: u16,
+        next: Option<JObjId>,
+        parent: Option<JObjId>,
+        child: Option<JObjId>,
+        flags: u32,
+        u: Contents,
+        rotate: Quat,
+        stale_w: bool,
+        scale: Vec3,
+        translate: Vec3,
+        mtx: Mtx34,
+        scl: Option<Vec3>,
+        envelopemtx: Option<Mtx34>,
+        aobj: Option<AObjId>,
+        robj: Option<RObjId>,
+        id: Option<DataRef>,
+        named: bool,
+        class: heap::Class,
+        scl_addr: u32,
+        envelopemtx_addr: u32,
+    }
+
+    #[derive(melee_derive::StateEq)]
+    struct InlineJObjs {
+        pool: Pool<InlineJObj>,
+    }
+
+    fn hash_of<T: StateEq>(v: &T) -> u64 {
+        let mut h = StateHasher::new();
+        v.state_hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn jobj_size_stays_compact_and_envelope_side_table_preserves_state_eq() {
+        assert!(
+            std::mem::size_of::<JObj>() <= 192,
+            "JObj grew to {} bytes",
+            std::mem::size_of::<JObj>()
+        );
+        let env1 = Mtx34 {
+            m: [
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, 6.0, 7.0, 8.0],
+                [9.0, 10.0, 11.0, 12.0],
+            ],
+        };
+        let env2 = Mtx34 {
+            m: [
+                [2.0, 0.0, 0.0, 1.0],
+                [0.0, 2.0, 0.0, 2.0],
+                [0.0, 0.0, 2.0, 3.0],
+            ],
+        };
+        let mut ours = JObjs::default();
+        let mut inline = InlineJObjs {
+            pool: Pool::default(),
+        };
+
+        let a = ours.alloc_at(0x8000_1000, JObj::default());
+        ours.set_envelopemtx(a, env1, 0x8000_2000);
+        let ia = inline.pool.alloc_at(
+            0x8000_1000,
+            InlineJObj {
+                ref_count: 0,
+                ref_count_individual: 0,
+                next: None,
+                parent: None,
+                child: None,
+                flags: MTX_DIRTY,
+                u: Contents::default(),
+                rotate: Quat::default(),
+                stale_w: false,
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                translate: Vec3::default(),
+                mtx: Mtx34::default(),
+                scl: None,
+                envelopemtx: Some(env1),
+                aobj: None,
+                robj: None,
+                id: None,
+                named: false,
+                class: heap::Class::JObj,
+                scl_addr: 0,
+                envelopemtx_addr: 0x8000_2000,
+            },
+        );
+        assert_eq!(a.0, ia);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        // Freeing leaves the freed slot's envelope matrix intact until the slot itself is reused.
+        ours.pool.free(a.0);
+        inline.pool.free(ia);
+        assert_eq!(ours.envelopemtx_with_addr(a), Some((env1, 0x8000_2000)));
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        // Reusing the freed slot reclaims the side-table entry cleanly without growing storage.
+        let b = ours.alloc_at(0x8000_3000, JObj::default());
+        assert_eq!(b, a);
+        assert_eq!(ours.envelopemtx(b), None);
+        ours.set_envelopemtx(b, env2, 0x8000_4000);
+        assert_eq!(ours.envelopemtxs.len(), 1);
+        let ib = inline.pool.alloc_at(
+            0x8000_3000,
+            InlineJObj {
+                ref_count: 0,
+                ref_count_individual: 0,
+                next: None,
+                parent: None,
+                child: None,
+                flags: MTX_DIRTY,
+                u: Contents::default(),
+                rotate: Quat::default(),
+                stale_w: false,
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                translate: Vec3::default(),
+                mtx: Mtx34::default(),
+                scl: None,
+                envelopemtx: Some(env2),
+                aobj: None,
+                robj: None,
+                id: None,
+                named: false,
+                class: heap::Class::JObj,
+                scl_addr: 0,
+                envelopemtx_addr: 0x8000_4000,
+            },
+        );
+        assert_eq!(b.0, ib);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        // Diff path matches inline layout (`.pool.slots[0].envelopemtx...`).
+        let mut other = ours.clone();
+        other.set_envelopemtx(b, env1, 0x8000_4000);
+        let diff = ours.state_diff(&other).expect("envelopemtx diff");
+        assert!(
+            diff.path().starts_with(".pool.slots[0].envelopemtx"),
+            "unexpected diff path: {}",
+            diff.path()
+        );
+    }
 }

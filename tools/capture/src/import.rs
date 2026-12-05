@@ -1347,16 +1347,19 @@ impl Importer<'_> {
             translate: self.vec3(a + 0x38),
             mtx: self.mtx(a + 0x44),
             scl: (scl != 0).then(|| self.vec3(scl)),
-            envelopemtx: (env != 0).then(|| self.mtx(env)),
             aobj,
             robj,
             id: self.data(self.u32(a + 0x84)),
             named: false,
             class: crate::heap::class_of(self.u32(a), melee_sim::hsd::heap::Class::JObj),
             scl_addr: scl,
-            envelopemtx_addr: env,
+            ..JObj::default()
         };
         self.game.objs.jobjs[id] = j;
+        if env != 0 {
+            let m = self.mtx(env);
+            self.game.objs.jobjs.set_envelopemtx(id, m, env);
+        }
         id
     }
 

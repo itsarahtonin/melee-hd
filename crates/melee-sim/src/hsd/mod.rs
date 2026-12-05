@@ -100,7 +100,7 @@ impl Objects {
     /// slot keeps the address its object had, for the handles the scenes before kept
     /// ([`pool::Pool::retire`]). The lights' pool its caller empties.
     pub fn forget_heap(&mut self) {
-        self.jobjs.pool.retire();
+        self.jobjs.retire();
         self.dobjs.pool.retire();
         self.mobjs.pool.retire();
         self.tobjs.pool.retire();

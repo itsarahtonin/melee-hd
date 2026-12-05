@@ -408,15 +408,9 @@ pub fn jobj(objs: &Objects, img: &mut Image, j: JObjId) {
     l.f32s(0x2C, &[o.scale.x, o.scale.y, o.scale.z]);
     l.f32s(0x38, &[o.translate.x, o.translate.y, o.translate.z]);
     l.f32s(0x44, o.mtx.m.as_flattened());
+    let env = objs.jobjs.envelopemtx_with_addr(j);
     l.u32(0x74, if o.scl.is_some() { o.scl_addr } else { 0 });
-    l.u32(
-        0x78,
-        if o.envelopemtx.is_some() {
-            o.envelopemtx_addr
-        } else {
-            0
-        },
-    );
+    l.u32(0x78, env.map_or(0, |(_, addr)| addr));
     l.u32(0x7C, addr_of(o.aobj, |a| objs.aobjs.pool.addr(a.0)));
     l.u32(0x80, addr_of(o.robj, |r| objs.robjs.pool.addr(r.0)));
     let id = match o.id {
@@ -428,8 +422,8 @@ pub fn jobj(objs: &Objects, img: &mut Image, j: JObjId) {
     l.word(0x84, id);
     l.put(img);
     scl(img, o.scl_addr, o.scl);
-    if let Some(m) = o.envelopemtx {
-        let mut l = Lay::new(o.envelopemtx_addr, 0x30);
+    if let Some((m, env_addr)) = env {
+        let mut l = Lay::new(env_addr, 0x30);
         l.f32s(0, m.m.as_flattened());
         l.put(img);
     }

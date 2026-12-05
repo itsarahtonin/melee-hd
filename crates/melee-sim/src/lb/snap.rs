@@ -46,7 +46,7 @@ impl Default for SnapSlot {
 /// `lbSnap_80433380` as far as the boot reaches it: whether a card was in each slot at the
 /// last probe (`card_state`), whether that changed (`state_changed`), and the snapshot being
 /// worked on (`snap`, `slot`, `icon_data`: none until Camera Mode's).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, melee_derive::StateEq)]
+#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, Eq, melee_derive::StateEq)]
 pub struct Snap {
     pub card_state: [i32; 2],
     pub state_changed: [i32; 3],
@@ -54,8 +54,9 @@ pub struct Snap {
     pub slot: Option<u32>,
     pub icon_data: Option<melee_data::archive::DataRef>,
     /// The two slots' lists (`Unk80433380_48`, each 0x408-byte half of the `slot` block),
-    /// their card results 8 for none as `lbSnap_8001E218` sets them.
-    pub slots: [SnapSlot; 2],
+    /// their card results 8 for none as `lbSnap_8001E218` sets them. Shared copy-on-write so
+    /// rollback snapshots don't copy 4 KiB of Camera Mode slot entries outside Camera Mode.
+    pub slots: crate::state_eq::Shared<[SnapSlot; 2]>,
     /// The block the lists in `slots` were written in: a new block holds the heap's bytes
     /// (unknown here) until listed.
     pub slots_at: u32,
@@ -97,10 +98,10 @@ impl crate::game::state::Running<'_> {
         s.snap = Some(snap);
         s.slot = Some(slot);
         if s.slots_at != slot {
-            s.slots = [SnapSlot::default(); 2];
+            *s.slots = [SnapSlot::default(); 2];
             s.slots_at = slot;
         }
-        for l in &mut s.slots {
+        for l in s.slots.iter_mut() {
             l.card_result = 8;
         }
         let a = self.load_archive("LbMcSnap.usd");
