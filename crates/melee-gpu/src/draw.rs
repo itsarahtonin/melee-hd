@@ -975,7 +975,7 @@ impl Renderer {
             made::add(made::What::Setup, start);
             m
         });
-        meshes.draw(
+        let mut drew = meshes.draw(
             device,
             &self.queue,
             state,
@@ -988,6 +988,48 @@ impl Renderer {
             two_passes,
             &mut runs,
         );
+        if drew.is_none() {
+            // Earlier draws in this flush prevent in-place dead-mesh compaction; flush them first
+            // so `meshes.draw` can reclaim dead slices and retry once.
+            self.mesh_runs = runs;
+            if !self.commands.is_empty() {
+                self.flush_unresolved();
+            }
+            runs = std::mem::take(&mut self.mesh_runs);
+            let meshes = self.gpu_meshes.as_mut().expect("gpu_meshes initialized");
+            drew = meshes.draw(
+                &self.device,
+                &self.queue,
+                state,
+                mesh,
+                normals,
+                off,
+                tg,
+                frame,
+                cull != 3,
+                two_passes,
+                &mut runs,
+            );
+        }
+        if drew.is_none() {
+            // The live working set plus this mesh exceeds the device's storage buffer limit: fall
+            // back to CPU streaming for this draw instead of panicking in `create_buffer`.
+            self.mesh_runs = runs;
+            self.draws_this_frame -= 1;
+            if let Some((what, n)) = mesh.note(state)
+                && let Some(entry) = self.unsupported.get_mut(&what)
+            {
+                *entry = entry.saturating_sub(n);
+            }
+            if let Some(p) = &mut self.profile {
+                p.vertices = p.vertices.saturating_sub(u64::from(mesh.stream_vertices));
+                p.texgens = p
+                    .texgens
+                    .saturating_sub(texgens(state) as u64 * u64::from(mesh.stream_vertices));
+            }
+            self.draw_mesh_on_cpu(state, mesh, normals, mem);
+            return;
+        }
         if let (Some(p), Some(t)) = (&mut self.profile, t) {
             p.xform += t.elapsed();
         }

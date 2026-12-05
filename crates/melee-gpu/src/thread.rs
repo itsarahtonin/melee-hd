@@ -342,6 +342,7 @@ impl Threaded {
         let (tx, rx) = mpsc::channel();
         let (spare_batches_tx, spare_batches) = mpsc::sync_channel(SPARE_BATCHES);
         let done = Arc::new(Done {
+            frames: Mutex::new(frames),
             written: Mutex::new((Vec::new(), copies)),
             ..Done::default()
         });
@@ -1291,5 +1292,34 @@ mod tests {
         drop(batch_tx);
         worker.join().unwrap();
         assert!(keep_weak.upgrade().is_none());
+    }
+
+    /// Wrapping a `Renderer` that already drew frames must seed `Done.frames` alongside
+    /// `Threaded.frames` so the first frame-end wait does not deadlock.
+    #[test]
+    fn spawn_from_used_renderer_does_not_hang_on_frame_end() {
+        let Ok(mut renderer) = crate::Renderer::new() else {
+            return;
+        };
+        let mem = crate::mesh_tests::Flat(vec![0u8; 0x0180_0000]);
+        let mut state = melee_gx::State::default();
+        // Set EFB copy size (640x480) and XFB copy-execute bit (bit 14).
+        state.bp[0x49] = 0;
+        state.bp[0x4A] = ((480 - 1) << 10) | (640 - 1);
+        state.bp[0x4D] = 0x0020;
+        let xfb_copy = 1u32 << 14;
+        for _ in 0..3 {
+            renderer.copy(&state, xfb_copy, &mem);
+        }
+        assert_eq!(renderer.frame, 3);
+        let _ = renderer.take_frames();
+
+        let mut threaded = Threaded::spawn_synced(renderer);
+        // Before the fix, `frames = 4` waited for `done.frames` (seeded at 0) to reach 4 while
+        // the render thread only incremented it to 1, hanging forever.
+        threaded.copy(&state, xfb_copy, &mem);
+        assert_eq!(threaded.take_frames().len(), 1);
+        let back = threaded.into_renderer();
+        assert_eq!(back.frame, 4);
     }
 }

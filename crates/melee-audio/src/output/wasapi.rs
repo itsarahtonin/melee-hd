@@ -40,7 +40,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR, implement, w};
 
-use super::{Control, Info, OutputOptions, Player, Resampler, Ring, Started, first_device};
+use super::{Control, First, Info, OutputOptions, Player, Resampler, Ring, Started, first_device};
 
 /// RAII guard for COM initialization on the audio thread: calls `CoUninitialize` only when
 /// `CoInitializeEx` succeeded.
@@ -257,11 +257,7 @@ impl DeviceWatch {
 ///
 /// # Safety
 /// COM is initialized on this thread.
-unsafe fn keep(
-    ring: &Arc<Ring>,
-    control: &Arc<Control>,
-    first: mpsc::Sender<Result<Info, String>>,
-) {
+unsafe fn keep(ring: &Arc<Ring>, control: &Arc<Control>, first: mpsc::Sender<First>) {
     // SAFETY: plain COM calls on this thread's objects.
     unsafe {
         let enumerator: IMMDeviceEnumerator =

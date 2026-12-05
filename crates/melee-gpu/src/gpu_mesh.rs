@@ -71,6 +71,14 @@ pub(crate) struct Pool {
 impl Pool {
     const MIN_BYTES: u64 = 1 << 20;
 
+    fn max_bytes(device: &wgpu::Device) -> u64 {
+        let limits = device.limits();
+        limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size)
+            & !3
+    }
+
     fn new(device: &wgpu::Device, label: &'static str, usage: wgpu::BufferUsages) -> Pool {
         Self::with_capacity(device, label, usage, 0)
     }
@@ -82,17 +90,13 @@ impl Pool {
         min_words: u64,
     ) -> Pool {
         let usage = usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let limits = device.limits();
-        let max_size = limits
-            .max_buffer_size
-            .min(limits.max_storage_buffer_binding_size);
-        let need = (min_words * 4).max(Self::MIN_BYTES);
-        let rounded = need.next_power_of_two();
-        let size = if need <= max_size && rounded > max_size {
-            max_size
-        } else {
-            rounded
-        };
+        let max_size = Self::max_bytes(device);
+        let need = min_words
+            .saturating_mul(4)
+            .max(Self::MIN_BYTES.min(max_size))
+            .min(max_size);
+        let rounded = need.checked_next_power_of_two().unwrap_or(max_size);
+        let size = rounded.min(max_size);
         Pool {
             buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -106,22 +110,28 @@ impl Pool {
         }
     }
 
+    /// Whether `words` more can fit within the device's storage buffer limit without exceeding
+    /// `max_buffer_size` or `max_storage_buffer_binding_size`.
+    fn can_fit(&self, device: &wgpu::Device, words: u64) -> bool {
+        self.used
+            .checked_add(words)
+            .and_then(|total| total.checked_mul(4))
+            .is_some_and(|need| need <= Self::max_bytes(device))
+    }
+
     /// Room for `words` more: their first word's place, the buffer grown (its words copied on
-    /// the GPU, after the writes already queued) if they don't fit.
-    fn alloc(&mut self, device: &wgpu::Device, queue: &Ordered, words: u64) -> u64 {
+    /// the GPU, after the writes already queued) if they don't fit, or `None` if growing would
+    /// exceed the device's storage buffer limit.
+    fn alloc(&mut self, device: &wgpu::Device, queue: &Ordered, words: u64) -> Option<u64> {
         let at = self.used;
-        let need = (at + words) * 4;
+        let need = at.checked_add(words)?.checked_mul(4)?;
         if need > self.buffer.size() {
-            let limits = device.limits();
-            let max_size = limits
-                .max_buffer_size
-                .min(limits.max_storage_buffer_binding_size);
-            let rounded = need.next_power_of_two();
-            let alloc = if need <= max_size && rounded > max_size {
-                max_size
-            } else {
-                rounded
-            };
+            let max_size = Self::max_bytes(device);
+            if need > max_size {
+                return None;
+            }
+            let rounded = need.checked_next_power_of_two().unwrap_or(max_size);
+            let alloc = rounded.min(max_size);
             let made = std::time::Instant::now();
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.label),
@@ -138,7 +148,7 @@ impl Pool {
             crate::made::add(crate::made::What::Pool, made);
         }
         self.used += words;
-        at
+        Some(at)
     }
 }
 
@@ -611,44 +621,46 @@ impl GpuMeshes {
         self.group.is_some() || self.copy_group.is_some()
     }
 
-    /// The mesh on the GPU, uploaded if it isn't; marked used in `frame`.
-    fn resident(
+    /// The mesh on the GPU, uploaded if it isn't; marked used in `frame`. Returns `None` if
+    /// uploading it would exceed the device's storage buffer limit even after compacting any dead
+    /// slices (when no in-flight flush batch references current offsets).
+    fn try_resident(
         &mut self,
         device: &wgpu::Device,
         queue: &Ordered,
         mesh: &Arc<Mesh>,
         frame: u64,
-    ) -> &Resident {
+    ) -> Option<&Resident> {
         let key = Arc::as_ptr(mesh) as usize;
-        let (arena, index) = (&mut self.arena, &mut self.index);
-        let uploaded = &mut self.uploaded;
-        let res = self.resident.entry(key).or_insert_with(|| {
-            *uploaded += 1;
-            let made = std::time::Instant::now();
-            let r = Self::upload(device, queue, arena, index, mesh.clone());
-            crate::made::add(crate::made::What::Upload, made);
-            r
-        });
-        res.used = frame;
-        res
-    }
-
-    fn upload(
-        device: &wgpu::Device,
-        queue: &Ordered,
-        arena: &mut Pool,
-        index: &mut Pool,
-        mesh: Arc<Mesh>,
-    ) -> Resident {
-        let (stride, tri, lp_count, words, indices, mut runs, mut prim_runs) =
-            Resident::encode(&mesh);
-        let data = arena.alloc(device, queue, words.len() as u64);
-        if !words.is_empty() {
-            queue.write_buffer(&arena.buffer, data * 4, bytemuck::cast_slice(&words));
+        if self.resident.contains_key(&key) {
+            let res = self.resident.get_mut(&key)?;
+            res.used = frame;
+            return Some(res);
         }
-        let first = index.alloc(device, queue, indices.len() as u64);
+        let made = std::time::Instant::now();
+        let (stride, tri, lp_count, words, indices, mut runs, mut prim_runs) =
+            Resident::encode(mesh);
+        let words_len = words.len() as u64;
+        let indices_len = indices.len() as u64;
+        if !self.arena.can_fit(device, words_len) || !self.index.can_fit(device, indices_len) {
+            if self.batch.records.is_empty() && self.batch.copies.len() <= 1 {
+                self.compact_dead(device, queue, true);
+            }
+            if !self.arena.can_fit(device, words_len) || !self.index.can_fit(device, indices_len) {
+                return None;
+            }
+        }
+        let data = self.arena.alloc(device, queue, words_len)?;
+        if !words.is_empty() {
+            queue.write_buffer(&self.arena.buffer, data * 4, bytemuck::cast_slice(&words));
+        }
+        let first = self.index.alloc(device, queue, indices_len)?;
         if !indices.is_empty() {
-            queue.write_buffer(&index.buffer, first * 4, bytemuck::cast_slice(&indices));
+            queue.write_buffer(
+                &self.index.buffer,
+                first * 4,
+                bytemuck::cast_slice(&indices),
+            );
         }
         let first_u32 = first as u32;
         for (_, r) in &mut runs {
@@ -657,8 +669,10 @@ impl GpuMeshes {
         for (_, r) in &mut prim_runs {
             *r = r.start + first_u32..r.end + first_u32;
         }
-        Resident {
-            mesh,
+        self.uploaded += 1;
+        crate::made::add(crate::made::What::Upload, made);
+        let res = self.resident.entry(key).or_insert(Resident {
+            mesh: mesh.clone(),
             data: data as u32,
             stride,
             tri,
@@ -666,17 +680,20 @@ impl GpuMeshes {
             runs,
             prim_runs,
             index_first: first_u32,
-            words: words.len() as u64,
-            indices: indices.len() as u64,
-            used: 0,
-        }
+            words: words_len,
+            indices: indices_len,
+            used: frame,
+        });
+        res.used = frame;
+        Some(res)
     }
 
     /// Adds a draw of `mesh` with `state` (the draws before having left `normals`, its scissor's
     /// offset `off`, `texgens` texture coordinates) to the flush; puts its runs' indices in the
     /// flush's (`indices`) in `runs`, the triangles' unless `triangles` is false. When
     /// `per_primitive` is true (two-pass early-Z draws), preserves original FIFO primitive
-    /// boundaries. They name its vertices' words, which come out from the vertex this returns.
+    /// boundaries. They name its vertices' words, which come out from the vertex this returns, or
+    /// `None` when the mesh cannot fit in the GPU pools without exceeding device buffer limits.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &mut self,
@@ -691,10 +708,10 @@ impl GpuMeshes {
         triangles: bool,
         per_primitive: bool,
         runs: &mut Vec<(Kind, Range<u32>)>,
-    ) -> u32 {
+    ) -> Option<u32> {
         let stride = u64::from(6 + 3 * texgens);
         let first = self.batch.out_words.div_ceil(stride);
-        self.resident(device, queue, mesh, frame);
+        self.try_resident(device, queue, mesh, frame)?;
         let res = &self.resident[&(Arc::as_ptr(mesh) as usize)];
         let batch = &mut self.batch;
         let count = u64::from(res.tri + 4 * res.lp_count);
@@ -711,7 +728,7 @@ impl GpuMeshes {
         }
         batch.record(state, res, normals, off, texgens, first as u32, false);
         batch.out_words = (first + count) * stride;
-        first as u32
+        Some(first as u32)
     }
 
     /// Runs the flush's transforms in `encoder`, before its draws: their records, XF state and
@@ -885,6 +902,12 @@ impl GpuMeshes {
         if !self.batch.records.is_empty() || !frame.is_multiple_of(60) {
             return;
         }
+        self.compact_dead(device, queue, false);
+    }
+
+    /// Drops resident meshes held only by this cache and compacts the arena/index pools GPU-to-GPU
+    /// when `force` is true (and any dead words exist) or either pool is more than half gaps.
+    fn compact_dead(&mut self, device: &wgpu::Device, queue: &Ordered, force: bool) {
         let dead = &mut self.dead;
         self.resident.retain(|_, r| {
             let keep = Arc::strong_count(&r.mesh) > 1;
@@ -894,7 +917,12 @@ impl GpuMeshes {
             }
             keep
         });
-        if self.dead.0 * 2 <= self.arena.used && self.dead.1 * 2 <= self.index.used {
+        let should_compact = if force {
+            self.dead.0 > 0 || self.dead.1 > 0
+        } else {
+            self.dead.0 * 2 > self.arena.used || self.dead.1 * 2 > self.index.used
+        };
+        if !should_compact {
             return;
         }
         let made = std::time::Instant::now();
@@ -979,8 +1007,9 @@ impl GpuMeshes {
         if mesh.is_empty() {
             return Vec::new();
         }
-        self.resident(device, queue, mesh, frame);
-        let res = &self.resident[&(Arc::as_ptr(mesh) as usize)];
+        let Some(res) = self.try_resident(device, queue, mesh, frame) else {
+            return Vec::new();
+        };
         let mut b = Batch::default();
         b.record(state, res, normals, (0.0, 0.0), 0, 0, true);
         let n = (b.work.len() - 1) as u32;
@@ -1062,9 +1091,11 @@ impl GpuMeshes {
     ) -> Vec<u32> {
         let tg = crate::texgens(state) as u32;
         let mut runs = Vec::new();
-        let first = self.draw(
+        let Some(first) = self.draw(
             device, queue, state, mesh, normals, off, tg, 0, true, false, &mut runs,
-        );
+        ) else {
+            return Vec::new();
+        };
         let start = u64::from(first) * u64::from(6 + 3 * tg) * 4;
         let size = self.batch.out_words * 4 - start;
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -1135,4 +1166,27 @@ fn entry(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 /// GX's cull mode for a draw's triangles (BP's gen mode): none, front, back or all.
 pub(crate) fn cull_mode(state: &State) -> u32 {
     bits(state.bp[0x00], 14, 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_alloc_rejects_requests_past_device_limit() {
+        let Ok(renderer) = crate::Renderer::new() else {
+            return;
+        };
+        let max_words = Pool::max_bytes(&renderer.device) / 4;
+        let mut pool = Pool::new(&renderer.device, "limit test", wgpu::BufferUsages::STORAGE);
+        assert!(!pool.can_fit(&renderer.device, max_words + 1));
+        assert_eq!(
+            pool.alloc(&renderer.device, &renderer.queue, max_words + 1),
+            None
+        );
+        assert_eq!(pool.used, 0);
+        assert!(pool.can_fit(&renderer.device, 16));
+        assert_eq!(pool.alloc(&renderer.device, &renderer.queue, 16), Some(0));
+        assert_eq!(pool.used, 16);
+    }
 }

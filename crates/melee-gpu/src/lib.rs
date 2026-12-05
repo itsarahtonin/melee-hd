@@ -101,6 +101,16 @@ pub const EFB_HEIGHT: u32 = 528;
 /// (`melee_render::mem`). Masked to 32 MB, as ssbm-render's copies were, a copy into one of
 /// those images landed on the loaded archives at 0x0180_0000 and changed their textures.
 pub(crate) const PHYS_MASK: u32 = 0x03FF_FFFF;
+pub(crate) const PHYS_SPACE: u64 = PHYS_MASK as u64 + 1;
+
+/// Physical `[start, end)` byte span for a memory range `[start, end)`: `start` is masked with
+/// [`PHYS_MASK`], while exclusive `end` retains its full unmasked offset `start_phys + (end - start)`
+/// so a range ending cleanly at [`PHYS_SPACE`] (`0x0400_0000`) never wraps `end` to `0`.
+pub(crate) fn phys_span(start: u32, end: u32) -> (u32, u64) {
+    let s = start & PHYS_MASK;
+    let len = u64::from(end.saturating_sub(start));
+    (s, u64::from(s) + len)
+}
 
 pub(crate) fn bits(v: u32, at: u32, width: u32) -> u32 {
     (v >> at) & ((1 << width) - 1)
@@ -1128,8 +1138,7 @@ impl Renderer {
                     };
                     let (w_start, w_end) = written.span();
                     let w_contiguous = written.is_contiguous();
-                    self.materials
-                        .forget(w_start & PHYS_MASK, w_end & PHYS_MASK);
+                    self.materials.forget(w_start, w_end);
                     if self.gpu_copies.may_overlap_range(w_start, w_end) {
                         let mut overlaps = Vec::new();
                         for (&a, c) in self.gpu_copies.iter() {
@@ -1148,25 +1157,10 @@ impl Renderer {
                             }
                         }
                     }
-                    let may_overlap = self.copies.may_overlap_range(
-                        u64::from(w_start & PHYS_MASK),
-                        u64::from(w_end & PHYS_MASK),
-                    );
-                    if may_overlap && w_contiguous {
-                        let s = w_start & PHYS_MASK;
-                        let e_span = u64::from(w_end & PHYS_MASK);
-                        self.copies.retain(|(a, b, _)| {
-                            !(*a >= s && u64::from(*a) + b.len() as u64 <= e_span)
-                        });
-                    }
+                    self.copies.remove_covered(written);
                     for (i, row) in e.rows.into_iter().enumerate() {
-                        let at = (e.address + i as u32 * e.stride) & PHYS_MASK;
-                        if may_overlap && !w_contiguous {
-                            let end = u64::from(at) + row.len() as u64;
-                            self.copies.retain(|(a, b, _)| {
-                                !(*a >= at && u64::from(*a) + b.len() as u64 <= end)
-                            });
-                        }
+                        let at =
+                            e.address.wrapping_add((i as u32).wrapping_mul(e.stride)) & PHYS_MASK;
                         self.written.push((at, row.clone()));
                         self.copies.push((at, row, self.copies_made));
                     }

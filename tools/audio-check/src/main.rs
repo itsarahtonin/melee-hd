@@ -45,17 +45,34 @@ type Sample = [i16; 2];
 /// A 16-bit stereo WAV file's samples.
 fn read_wav(path: &str) -> Result<Vec<Sample>, String> {
     let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    parse_wav(&b, path)
+}
+
+fn parse_wav(b: &[u8], label: &str) -> Result<Vec<Sample>, String> {
     if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
-        return Err(format!("{path}: not a WAV file"));
+        return Err(format!("{label}: not a WAV file"));
     }
     let mut at = 12;
     let mut format = None;
     while at + 8 <= b.len() {
         let id = &b[at..at + 4];
         let len = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap()) as usize;
-        let body = &b[at + 8..(at + 8 + len).min(b.len())];
+        let body_start = at + 8;
+        let Some(body_end) = body_start.checked_add(len) else {
+            return Err(format!("{label}: WAV chunk length overflow"));
+        };
+        if body_end > b.len() {
+            return Err(format!("{label}: truncated WAV chunk"));
+        }
+        let body = &b[body_start..body_end];
         match id {
             b"fmt " => {
+                if body.len() < 16 {
+                    return Err(format!(
+                        "{label}: short WAV fmt chunk ({} bytes)",
+                        body.len()
+                    ));
+                }
                 let h = |o: usize| u16::from_le_bytes([body[o], body[o + 1]]);
                 let rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
                 format = Some((h(0), h(2), rate, h(14)));
@@ -63,7 +80,13 @@ fn read_wav(path: &str) -> Result<Vec<Sample>, String> {
             b"data" => {
                 if format != Some((1, 2, RATE as u32, 16)) {
                     return Err(format!(
-                        "{path}: expected 16-bit stereo PCM at 32 kHz, found {format:?}"
+                        "{label}: expected 16-bit stereo PCM at 32 kHz, found {format:?}"
+                    ));
+                }
+                if !body.len().is_multiple_of(4) {
+                    return Err(format!(
+                        "{label}: truncated stereo sample in WAV data chunk ({} bytes)",
+                        body.len()
                     ));
                 }
                 return Ok(body
@@ -80,9 +103,9 @@ fn read_wav(path: &str) -> Result<Vec<Sample>, String> {
             }
             _ => {}
         }
-        at += 8 + len + (len & 1);
+        at = body_end.saturating_add(len & 1);
     }
-    Err(format!("{path}: no samples"))
+    Err(format!("{label}: no samples"))
 }
 
 fn write_wav(path: &str, s: &[Sample]) -> std::io::Result<()> {
@@ -111,23 +134,54 @@ fn write_wav(path: &str, s: &[Sample]) -> std::io::Result<()> {
 /// exactly if it can be, else by the best normalized cross-correlation of its left channel.
 fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     const N: usize = 1024;
+    // Expected boot-offset search window (2 s at 32 kHz); a high-confidence normalized match
+    // inside this window stops early before scanning the remainder of a long reference recording.
+    const BOOT_WINDOW: usize = 2 * RATE;
+    const EARLY_CORR: f64 = 0.99;
+
     let start = ours.iter().position(|s| s[0].unsigned_abs() > 64)?;
     let w = ours.get(start..start + N)?;
     let last = theirs.len().checked_sub(N)?;
     if let Some(o) = (0..=last).find(|&o| theirs[o..o + N] == *w) {
         return o.checked_sub(start).map(|o| (o, "exactly"));
     }
+
+    let mut w_l = [0i16; N];
+    let mut w_energy = 0i64;
+    for (dst, s) in w_l.iter_mut().zip(w) {
+        *dst = s[0];
+        w_energy += i64::from(s[0]) * i64::from(s[0]);
+    }
+    let w_norm = (w_energy as f64).sqrt().max(1.0);
+    let theirs_l: Vec<i16> = theirs.iter().map(|s| s[0]).collect();
+
+    let mut energy = 0i64;
+    for &x in &theirs_l[..N] {
+        energy += i64::from(x) * i64::from(x);
+    }
+    let boot_end = start.saturating_add(BOOT_WINDOW).min(last);
     let mut best = (f64::MIN, 0usize);
     for o in 0..=last {
-        let t = &theirs[o..o + N];
-        let (mut dot, mut energy) = (0i64, 0i64);
-        for (a, b) in w.iter().zip(t) {
-            dot += i64::from(a[0]) * i64::from(b[0]);
-            energy += i64::from(b[0]) * i64::from(b[0]);
+        if o > 0 {
+            let old = i64::from(theirs_l[o - 1]);
+            let new = i64::from(theirs_l[o + N - 1]);
+            energy += new * new - old * old;
         }
-        let score = dot as f64 / (energy as f64).sqrt().max(1.0);
+        let score = if energy == 0 {
+            0.0
+        } else {
+            let t = &theirs_l[o..o + N];
+            let mut dot = 0i64;
+            for (&a, &b) in w_l.iter().zip(t) {
+                dot += i64::from(a) * i64::from(b);
+            }
+            dot as f64 / (energy as f64).sqrt()
+        };
         if score > best.0 {
             best = (score, o);
+        }
+        if o == boot_end && best.0 >= EARLY_CORR * w_norm && best.1 >= start {
+            return Some((best.1 - start, "by cross-correlation"));
         }
     }
     best.1
@@ -433,5 +487,73 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Err(_) => ExitCode::FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_wav_bytes(samples: &[Sample]) -> Vec<u8> {
+        let data = (samples.len() * 4) as u32;
+        let mut b = Vec::with_capacity(44 + samples.len() * 4);
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&(RATE as u32).to_le_bytes());
+        b.extend_from_slice(&(RATE as u32 * 4).to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data.to_le_bytes());
+        for s in samples {
+            b.extend_from_slice(&s[0].to_le_bytes());
+            b.extend_from_slice(&s[1].to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn parse_wav_rejects_short_fmt_truncated_chunks_and_partial_samples() {
+        let samples = vec![[123i16, -456], [789, -1011]];
+        let good = valid_wav_bytes(&samples);
+        assert_eq!(parse_wav(&good, "good").unwrap(), samples);
+
+        // Short fmt chunk (< 16 bytes) must error instead of panicking.
+        let mut short_fmt = b"RIFF\x18\0\0\0WAVEfmt \x08\0\0\0\x01\0\x02\0\0}\0\0".to_vec();
+        short_fmt.extend_from_slice(b"data\0\0\0\0");
+        assert!(parse_wav(&short_fmt, "short").is_err());
+
+        // Truncated data chunk body.
+        let truncated = &good[..good.len() - 2];
+        assert!(parse_wav(truncated, "truncated").is_err());
+
+        // Data chunk whose declared length is not a multiple of 4 bytes (partial stereo sample).
+        let mut partial = good.clone();
+        partial[40..44].copy_from_slice(&6u32.to_le_bytes());
+        partial.truncate(44 + 6);
+        assert!(parse_wav(&partial, "partial").is_err());
+    }
+
+    #[test]
+    fn align_finds_exact_and_cross_correlated_offsets() {
+        let mut ours = vec![[0i16; 2]; 200];
+        for i in 0..1200 {
+            let v = (((i * 37) % 1000) as i16 - 500) * 20;
+            ours.push([v, -v]);
+        }
+        let mut theirs = vec![[0i16; 2]; 350];
+        theirs.extend_from_slice(&ours);
+        assert_eq!(align(&ours, &theirs), Some((350, "exactly")));
+
+        // Slightly perturbed left channel exercises the rolling-energy cross-correlation path.
+        let mut noisy = theirs.clone();
+        for s in &mut noisy[350..] {
+            s[0] = s[0].saturating_add(1);
+        }
+        assert_eq!(align(&ours, &noisy), Some((350, "by cross-correlation")));
     }
 }

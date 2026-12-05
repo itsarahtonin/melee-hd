@@ -81,10 +81,21 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
+/// Resolves `path` against `cwd` when relative so child processes started in another working
+/// directory still see the caller's paths.
+fn resolve_from(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
 /// The player's arguments for a match.
-fn match_args(m: &str) -> String {
+fn match_args(m: &str, cwd: &Path) -> String {
     if m.ends_with(".slp") {
-        format!("--replay \"{m}\"")
+        let path = resolve_from(cwd, Path::new(m));
+        format!("--replay \"{}\"", path.display())
     } else {
         format!("--p1 fox --p2 marth --seed {SEED} --stage {m}")
     }
@@ -142,18 +153,27 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("current directory: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let disc = std::env::var("SSBM_DISC").unwrap_or_default();
     if disc.is_empty() {
         eprintln!("SSBM_DISC names the disc");
         return std::process::ExitCode::FAILURE;
     }
-    if let Err(e) = std::fs::create_dir_all(&o.out) {
-        eprintln!("{}: {e}", o.out.display());
+    let disc = resolve_from(&cwd, Path::new(&disc));
+    let out_dir = resolve_from(&cwd, &o.out);
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        eprintln!("{}: {e}", out_dir.display());
         return std::process::ExitCode::FAILURE;
     }
-    let exe = o.exe.to_string_lossy().into_owned();
-    let dir = o
-        .exe
+    let exe_path = resolve_from(&cwd, &o.exe);
+    let exe = exe_path.to_string_lossy().into_owned();
+    let dir = exe_path
         .parent()
         .map_or(String::new(), |p| p.to_string_lossy().into_owned());
     let mut rows = Vec::new();
@@ -167,9 +187,8 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                             .file_stem()
                             .map_or(m.clone(), |s| s.to_string_lossy().into_owned());
                         let name = format!("{stem} {size} {scale}x {mode}");
-                        let report = o
-                            .out
-                            .join(format!("{stem}-{size}-{scale}x-{mode}-{run}.txt"));
+                        let report =
+                            out_dir.join(format!("{stem}-{size}-{scale}x-{mode}-{run}.txt"));
                         let _ = std::fs::remove_file(&report);
                         let window = if size == "fullscreen" {
                             "--fullscreen".to_owned()
@@ -181,8 +200,9 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                             .as_ref()
                             .map_or(String::new(), |hz| format!(" --refresh {hz}"));
                         let cmd = format!(
-                            "--disc \"{disc}\" {} --ticks {} --no-adapter --mute --widescreen {window} --scale {scale} --high-refresh {mode} --present {}{refresh} --perf-report \"{}\" {}",
-                            match_args(m),
+                            "--disc \"{}\" {} --ticks {} --no-adapter --mute --widescreen {window} --scale {scale} --high-refresh {mode} --present {}{refresh} --perf-report \"{}\" {}",
+                            disc.display(),
+                            match_args(m, &cwd),
                             o.ticks,
                             o.present,
                             report.display(),
@@ -244,7 +264,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     for r in rows {
         println!("{r}");
     }
-    println!("reports in {}", o.out.display());
+    println!("reports in {}", out_dir.display());
     if any_failed {
         std::process::ExitCode::FAILURE
     } else {
@@ -263,6 +283,22 @@ mod tests {
         assert_eq!(
             row("fd", text),
             "| fd | 144.0 | 6.94 / 7.10 / 8.00 | 5.50 (6.10) | 4.00 | - | - | 0.30 | 2.10 (3.00) |"
+        );
+    }
+
+    #[test]
+    fn match_args_resolves_relative_replay_against_cwd() {
+        let cwd = Path::new("C:\\work\\repo");
+        assert_eq!(
+            match_args("data/bench/fox-fox-fd.slp", cwd),
+            format!(
+                "--replay \"{}\"",
+                cwd.join("data/bench/fox-fox-fd.slp").display()
+            )
+        );
+        assert_eq!(
+            match_args("fd", cwd),
+            format!("--p1 fox --p2 marth --seed {SEED} --stage fd")
         );
     }
 }

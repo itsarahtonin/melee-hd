@@ -357,8 +357,8 @@ fn output(play: bool) -> Option<Output> {
     match Output::open_with(options()) {
         Ok(o) if o.waiting => {
             eprintln!(
-                "sound: the output device hasn't answered in {:.1} s: going on without sound until it does",
-                melee_audio::output::OPEN_WAIT.as_secs_f64()
+                "sound: {}: going on without sound until a device is ready",
+                o.describe
             );
             o.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
             Some(o)

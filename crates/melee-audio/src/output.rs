@@ -837,9 +837,27 @@ struct Info {
     describe: String,
 }
 
-/// The output's thread started, with its first device (none: it hadn't answered in
-/// [`OPEN_WAIT`]), or why it couldn't open one.
-type Started = Result<(Player, Option<Info>), String>;
+/// What an output worker reports on its first attempt to open a device.
+enum First {
+    /// Opened a device immediately.
+    Opened(Info),
+    /// Initial open failed recoverably, and this final backend keeps retrying in the background
+    /// until a device becomes available.
+    Retrying(String),
+    /// Backend failed and its worker is exiting so the caller can try another backend or return
+    /// an error.
+    Failed(String),
+}
+
+/// First-attempt startup outcome returned by [`Player::spawn`].
+enum FirstState {
+    Opened(Info),
+    Retrying(String),
+    TimedOut,
+}
+
+/// The output's thread started, with its first device outcome, or why it couldn't open one.
+type Started = Result<(Player, FirstState), String>;
 
 /// The output's thread, which keeps a device playing the ring; dropping it stops the thread
 /// and lets the device go.
@@ -850,11 +868,12 @@ struct Player {
 
 impl Player {
     /// Starts `run` on the output's thread and waits up to [`OPEN_WAIT`] for its first device:
-    /// `run` sends what it opened, or why it couldn't, once ([`first_device`]). No answer by
-    /// then is no `Info`: the thread goes on, and plays once the device answers.
+    /// `run` sends what it opened, whether it is retrying, or why it couldn't, once
+    /// ([`first_device`] / [`first_device_retrying`]). No answer by then is [`FirstState::TimedOut`]:
+    /// the thread goes on, and plays once the device answers.
     fn spawn(
         control: &Arc<Control>,
-        run: impl FnOnce(mpsc::Sender<Result<Info, String>>) + Send + 'static,
+        run: impl FnOnce(mpsc::Sender<First>) + Send + 'static,
     ) -> Started {
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -866,12 +885,13 @@ impl Player {
             thread: Some(thread),
         };
         match rx.recv_timeout(OPEN_WAIT) {
-            Ok(Ok(info)) => Ok((player, Some(info))),
-            Ok(Err(e)) => {
+            Ok(First::Opened(info)) => Ok((player, FirstState::Opened(info))),
+            Ok(First::Retrying(reason)) => Ok((player, FirstState::Retrying(reason))),
+            Ok(First::Failed(e)) => {
                 player.close();
                 Err(e)
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok((player, None)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok((player, FirstState::TimedOut)),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 player.close();
                 Err("the audio thread stopped".into())
@@ -905,15 +925,19 @@ impl Player {
 /// ([`Ring::ask_restart`]). Returns `true` when the opener was still waiting and received the
 /// answer.
 fn first_device(
-    tx: mpsc::Sender<Result<Info, String>>,
+    tx: mpsc::Sender<First>,
     ring: &Ring,
     control: &Control,
     first: Result<Info, String>,
 ) -> bool {
-    match tx.send(first) {
+    let msg = match first {
+        Ok(info) => First::Opened(info),
+        Err(e) => First::Failed(e),
+    };
+    match tx.send(msg) {
         Ok(()) => true,
         Err(_) if control.stopping() => false,
-        Err(mpsc::SendError(Ok(info))) => {
+        Err(mpsc::SendError(First::Opened(info))) => {
             ring.ask_restart();
             eprintln!(
                 "sound: the output device answered late: {} Hz, {}",
@@ -921,10 +945,24 @@ fn first_device(
             );
             false
         }
-        Err(mpsc::SendError(Err(e))) => {
+        Err(mpsc::SendError(First::Failed(e))) => {
             eprintln!("no sound: {e}");
             false
         }
+        Err(mpsc::SendError(First::Retrying(_))) => unreachable!(),
+    }
+}
+
+/// Reports a recoverable initial open failure from the final backend while keeping its worker
+/// alive to retry as devices change.
+fn first_device_retrying(tx: mpsc::Sender<First>, control: &Control, reason: String) {
+    match tx.send(First::Retrying(reason)) {
+        Ok(()) => {}
+        Err(_) if control.stopping() => {}
+        Err(mpsc::SendError(First::Retrying(e))) => {
+            eprintln!("sound: no output ({e}); trying again as the devices change");
+        }
+        Err(_) => unreachable!(),
     }
 }
 
@@ -989,26 +1027,39 @@ impl Output {
         Ok(Output::with(ring, control, player, info))
     }
 
-    /// The output playing on `player`'s thread, which opened `info`'s device (none: it hadn't
-    /// answered in [`OPEN_WAIT`]).
-    fn with(ring: Arc<Ring>, control: Arc<Control>, player: Player, info: Option<Info>) -> Output {
-        let waiting = info.is_none();
-        let info = info.unwrap_or_else(|| Info {
-            rate: 0,
-            buffer: None,
-            describe: format!(
-                "no device yet: it didn't answer in {:.1} s",
-                OPEN_WAIT.as_secs_f64()
-            ),
-        });
-        Output {
-            ring,
-            control,
-            _player: player,
-            rate: info.rate,
-            buffer: info.buffer,
-            describe: info.describe,
-            waiting,
+    /// The output playing on `player`'s thread, with its first startup outcome.
+    fn with(ring: Arc<Ring>, control: Arc<Control>, player: Player, first: FirstState) -> Output {
+        match first {
+            FirstState::Opened(info) => Output {
+                ring,
+                control,
+                _player: player,
+                rate: info.rate,
+                buffer: info.buffer,
+                describe: info.describe,
+                waiting: false,
+            },
+            FirstState::Retrying(reason) => Output {
+                ring,
+                control,
+                _player: player,
+                rate: 0,
+                buffer: None,
+                describe: format!("no output ({reason}); trying again as the devices change"),
+                waiting: true,
+            },
+            FirstState::TimedOut => Output {
+                ring,
+                control,
+                _player: player,
+                rate: 0,
+                buffer: None,
+                describe: format!(
+                    "no device yet: it didn't answer in {:.1} s",
+                    OPEN_WAIT.as_secs_f64()
+                ),
+                waiting: true,
+            },
         }
     }
 
@@ -1203,9 +1254,7 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
                 }
                 Err(e) => {
                     if let Some(tx) = first.take() {
-                        if first_device(tx, &ring, &ctl, Err(e)) {
-                            return;
-                        }
+                        first_device_retrying(tx, &ctl, e);
                         said = true;
                         ctl.idle(Duration::from_secs(1));
                         continue;
@@ -2028,7 +2077,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         assert!(first_device(tx, &ring, &control, Err("busy".into())));
-        assert_eq!(rx.recv().unwrap().err().as_deref(), Some("busy"));
+        assert!(matches!(rx.recv().unwrap(), First::Failed(ref e) if e == "busy"));
     }
 
     /// The callback where starvation begins must count its silent tail frames in both `dry` and
@@ -2292,6 +2341,61 @@ mod tests {
             (out.last().unwrap()[0] - (-0.5)).abs() < 0.05,
             "expected post-cutoff -0.5 samples, got {:?}",
             out.last()
+        );
+    }
+
+    /// A final backend that fails recoverably before `OPEN_WAIT` reports `waiting = true`
+    /// immediately without exiting its retry loop, and recovers once a device becomes available.
+    #[test]
+    fn quick_recoverable_startup_failure_keeps_retrying() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_worker = ready.clone();
+        let backend = move |ring: &Arc<Ring>, control: &Arc<Control>| -> Started {
+            let (ring, ctl) = (ring.clone(), control.clone());
+            Player::spawn(control, move |tx| {
+                let mut first = Some(tx);
+                while !ctl.stopping() {
+                    if first.is_none() {
+                        ring.restart();
+                    }
+                    if ready_worker.load(Ordering::Acquire) {
+                        ctl.opened.fetch_add(1, Ordering::Relaxed);
+                        if let Some(tx) = first.take() {
+                            let _ = first_device(tx, &ring, &ctl, Ok(info()));
+                        }
+                        while !ctl.stopping() {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        return;
+                    }
+                    if let Some(tx) = first.take() {
+                        first_device_retrying(tx, &ctl, "no audio output device".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let start = Instant::now();
+        let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+            .expect("final backend should stay alive retrying");
+        assert!(
+            start.elapsed() < OPEN_WAIT,
+            "retrying startup should not block for OPEN_WAIT"
+        );
+        assert!(out.waiting);
+        assert_eq!(out.opened(), 0);
+        assert!(out.describe.contains("no audio output device"));
+        out.push(&tone(TICK * 10, 0));
+
+        ready.store(true, Ordering::Release);
+        wait_for(|| out.opened() == 1);
+        assert_eq!(out.opened(), 1);
+        // `ring.restart()` on the retry iteration drops stale queued backlog.
+        let mut r = Resampler::new(out.ring.clone(), 48_000);
+        r.fill(240, |_| {});
+        assert_eq!(
+            out.ring.tail.load(Ordering::Relaxed),
+            out.ring.head.load(Ordering::Relaxed)
         );
     }
 }

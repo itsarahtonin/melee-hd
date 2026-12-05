@@ -215,13 +215,24 @@ pub(crate) struct Stats {
 }
 
 impl Materials {
-    /// Forgets every texture resolved from bytes in `start..end` (physical addresses), which
-    /// hold others now.
+    /// Forgets every texture resolved from bytes in `start..end`, which hold others now.
     pub(crate) fn forget(&mut self, start: u32, end: u32) {
-        let (start, end) = (u64::from(start), u64::from(end));
+        if start >= end {
+            return;
+        }
+        let (s, e) = crate::phys_span(start, end);
+        let s = u64::from(s);
         self.textures.retain(|_, r| {
             let (a, len) = (u64::from(r.span.0), u64::from(r.span.1));
-            a + len <= start || a >= end
+            let row_e = a + len;
+            if e <= crate::PHYS_SPACE {
+                row_e <= s || a >= e
+            } else {
+                let wrap_e = (e - crate::PHYS_SPACE).min(crate::PHYS_SPACE);
+                let hits_hi = row_e > s && a < crate::PHYS_SPACE;
+                let hits_lo = a < wrap_e;
+                !hits_hi && !hits_lo
+            }
         });
         self.last_ids = None;
     }

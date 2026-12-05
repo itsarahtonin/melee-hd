@@ -1047,15 +1047,14 @@ impl Mixer {
             let bit = 1u64 << i;
             let s = f.sync[i];
             self.stats.starts += u64::from(s & sync::COPYSTATE != 0 && pb.state == 1);
-            let mut w = pb.words();
-            if self.have_prev && moved & bit != 0 {
+            let mut w = if self.have_prev && moved & bit != 0 {
                 // The start the last frame took: the DSP's block as it left it.
-                w = self.prev[i];
+                self.prev[i]
             } else if self.have_prev && self.lead & bit != 0 {
                 // A frame ahead: the DSP's block, with what the CPU wrote now, and stopped
                 // where the simulation's AX library stopped it with no sync (a voice dropped
                 // for the DSP's budget, or freed).
-                w = service(&self.prev[i], pb, s);
+                let mut w = service(&self.prev[i], pb, s);
                 if pb.state == 1 {
                     self.stats.ahead += 1;
                     self.stats.ahead_writes += u64::from(s != 0);
@@ -1065,16 +1064,23 @@ impl Mixer {
                 }
                 // Once what the CPU wrote leaves nothing of the voice's lead (a new sound
                 // set whole), the block is the simulation's, and the voice follows it again.
-                if w == follow(pb, &self.prev[i], s) {
+                let mut followed = pb.words();
+                follow(&mut followed, &self.prev[i], s);
+                if w == followed {
                     self.lead &= !bit;
                 }
+                w
             } else if self.have_prev {
                 let prev = &self.prev[i];
+                let mut w = pb.words();
                 if s == 0 && pb.state == 1 && drifted(&w, prev, scaled >> i & 1 != 0) {
                     self.stats.drift += 1;
                 }
-                w = follow(pb, prev, s);
-            }
+                follow(&mut w, prev, s);
+                w
+            } else {
+                pb.words()
+            };
             if let Some(n) = &next
                 && n.starts(f, i)
             {
@@ -1162,12 +1168,10 @@ impl Next<'_> {
     }
 }
 
-/// The block the microcode gets for a voice in step with the simulation: the simulation's
-/// block `pb`, with the words only the mix computes (the samples' history, the depop words,
-/// the padding) carried from the mix's last output `prev` unless the sync `s` says the CPU
-/// just wrote them.
-fn follow(pb: &melee_sim::audio::ax::Pb, prev: &[u16; PB_WORDS], s: u32) -> [u16; PB_WORDS] {
-    let mut w = pb.words();
+/// Patches a packed simulation voice block `w` in place with the words only the mix computes
+/// (the samples' history, the depop words, the padding) carried from the mix's last output
+/// `prev` unless the sync `s` says the CPU just wrote them.
+fn follow(w: &mut [u16; PB_WORDS], prev: &[u16; PB_WORDS], s: u32) {
     let all = s & sync::COPYALL != 0;
     if !all && s & sync::COPYADPCM == 0 {
         w[PRED_SCALE..=YN2].copy_from_slice(&prev[PRED_SCALE..=YN2]);
@@ -1180,7 +1184,6 @@ fn follow(pb: &melee_sim::audio::ax::Pb, prev: &[u16; PB_WORDS], s: u32) -> [u16
         w[DPOP..DPOP + 9].copy_from_slice(&prev[DPOP..DPOP + 9]);
     }
     w[PAD..].copy_from_slice(&prev[PAD..]);
-    w
 }
 
 /// `__AXServiceVPB`'s copy into the DSP's block: `dsp`, the block as the DSP left it, with

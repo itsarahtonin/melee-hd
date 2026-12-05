@@ -148,6 +148,7 @@ impl CpuCopies {
     }
 
     #[inline]
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }
@@ -189,6 +190,37 @@ impl CpuCopies {
         if self.rows.len() != before {
             self.recompute_bounds();
         }
+    }
+
+    /// Drops any CPU copy rows wholly covered by `f`. Returns `true` if any row was removed.
+    pub(crate) fn remove_covered(&mut self, f: copy::Footprint) -> bool {
+        let (f_start, f_end) = f.span();
+        if f_start >= f_end || self.rows.is_empty() {
+            return false;
+        }
+        let (s, e) = crate::phys_span(f_start, f_end);
+        let wraps = e > crate::PHYS_SPACE;
+        let may_overlap = if wraps {
+            let wrap_end = (e - crate::PHYS_SPACE).min(crate::PHYS_SPACE);
+            self.may_overlap_range(u64::from(s), crate::PHYS_SPACE)
+                || self.may_overlap_range(0, wrap_end)
+        } else {
+            self.may_overlap_range(u64::from(s), e)
+        };
+        if !may_overlap {
+            return false;
+        }
+        let before = self.rows.len();
+        if f.is_contiguous() && !wraps {
+            self.retain(|(a, b, _)| !(*a >= s && u64::from(*a) + b.len() as u64 <= e));
+        } else {
+            for row in 0..f.rows {
+                let at = f.address.wrapping_add(row.wrapping_mul(f.stride)) & PHYS_MASK;
+                let end = u64::from(at) + u64::from(f.row_bytes);
+                self.retain(|(a, b, _)| !(*a >= at && u64::from(*a) + b.len() as u64 <= end));
+            }
+        }
+        self.rows.len() != before
     }
 
     fn recompute_bounds(&mut self) {
@@ -329,8 +361,8 @@ impl Renderer {
     /// Holds `hash` as the hash of the memory at `range` that the game thread sent.
     pub(crate) fn hold(&mut self, range: (u32, u32), hash: u64) {
         if self.held_hashes.insert(range, hash) != Some(hash) {
-            let start = range.0 & PHYS_MASK;
-            self.materials.forget(start, start + range.1);
+            self.materials
+                .forget(range.0, range.0.saturating_add(range.1));
         }
     }
 
@@ -923,29 +955,9 @@ impl Renderer {
         // What earlier copies read back left in memory there is gone.
         let f = r.footprint;
         let (f_start, f_end) = f.span();
-        let before = self.copies.len();
-        if self
-            .copies
-            .may_overlap_range(u64::from(f_start & PHYS_MASK), u64::from(f_end & PHYS_MASK))
-        {
-            if f.is_contiguous() {
-                let s = f_start & PHYS_MASK;
-                let e = u64::from(f_end & PHYS_MASK);
-                self.copies
-                    .retain(|(a, b, _)| !(*a >= s && u64::from(*a) + b.len() as u64 <= e));
-            } else {
-                for row in 0..f.rows {
-                    let at = (f.address + row * f.stride) & PHYS_MASK;
-                    let end = u64::from(at) + u64::from(f.row_bytes);
-                    self.copies
-                        .retain(|(a, b, _)| !(*a >= at && u64::from(*a) + b.len() as u64 <= end));
-                }
-            }
-        }
-        let removed = self.copies.len() != before;
+        let removed = self.copies.remove_covered(f);
         if !same_reuse || removed {
-            self.materials
-                .forget(f_start & PHYS_MASK, f_end & PHYS_MASK);
+            self.materials.forget(f_start, f_end);
         }
         if removed {
             self.hashes.clear();
@@ -1010,25 +1022,12 @@ impl Renderer {
         // Its later copies go to memory too, rather than back and forth.
         let (start, end) = c.footprint.span();
         self.on_cpu.insert(address, (start, end));
-        self.materials.forget(start & PHYS_MASK, end & PHYS_MASK);
+        self.materials.forget(start, end);
         let Some(texels) = self.read_copy_texels(&c) else {
             return;
         };
-        let may_overlap = self
-            .copies
-            .may_overlap_range(u64::from(start & PHYS_MASK), u64::from(end & PHYS_MASK));
-        if may_overlap && c.footprint.is_contiguous() {
-            let s = start & PHYS_MASK;
-            let e = u64::from(end & PHYS_MASK);
-            self.copies
-                .retain(|(a, b, _)| !(*a >= s && u64::from(*a) + b.len() as u64 <= e));
-        }
+        self.copies.remove_covered(c.footprint);
         for (at, row) in copy::encode_texels(&c, &texels) {
-            if may_overlap && !c.footprint.is_contiguous() {
-                let end = u64::from(at) + row.len() as u64;
-                self.copies
-                    .retain(|(a, b, _)| !(*a >= at && u64::from(*a) + b.len() as u64 <= end));
-            }
             self.copies.push((at, row, c.copy));
         }
         self.hashes.clear();
@@ -1049,17 +1048,32 @@ impl Renderer {
     /// footprint shows it.
     pub(crate) fn forget(&mut self, gone: copy::Gone) {
         let (start, end) = (gone.start, gone.end);
-        self.materials.forget(start & PHYS_MASK, end & PHYS_MASK);
+        self.materials.forget(start, end);
         self.gpu_copies.retain(|_, c| {
             let (cs, ce) = c.footprint.span();
             !gone.takes(cs, ce, c.copy)
         });
         self.on_cpu
             .retain(|_, &mut (cs, ce)| !melee_gx::overlaps(cs, ce.saturating_sub(cs), start, end));
-        let (start, end) = (start & PHYS_MASK, end & PHYS_MASK);
-        self.copies.retain(|(a, b, copy)| {
-            *copy > gone.copy || *a as usize + b.len() <= start as usize || *a >= end
-        });
+        if start < end {
+            let (s, e) = crate::phys_span(start, end);
+            let s = u64::from(s);
+            self.copies.retain(|(a, b, copy)| {
+                if *copy > gone.copy {
+                    return true;
+                }
+                let row_s = u64::from(*a);
+                let row_e = row_s + b.len() as u64;
+                if e <= crate::PHYS_SPACE {
+                    row_e <= s || row_s >= e
+                } else {
+                    let wrap_e = (e - crate::PHYS_SPACE).min(crate::PHYS_SPACE);
+                    let hits_hi = row_e > s && row_s < crate::PHYS_SPACE;
+                    let hits_lo = row_s < wrap_e;
+                    !hits_hi && !hits_lo
+                }
+            });
+        }
         self.hashes.clear();
     }
 
@@ -1130,5 +1144,43 @@ impl Renderer {
         if self.bind_groups.len() != before {
             self.materials.forget_bind_groups();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_copies_remove_covered_handles_phys_boundary_and_wrap() {
+        // Exact boundary ending at PHYS_SPACE (0x0400_0000): masking end to PHYS_MASK would wrap
+        // end to 0 and skip removing the covered row.
+        let mut copies = CpuCopies::default();
+        copies.push((0x03FF_FF00, vec![1u8; 0x80], 1));
+        copies.push((0x03FF_FF80, vec![2u8; 0x80], 1));
+        copies.push((0x0000_0000, vec![3u8; 0x40], 1));
+        let boundary = copy::Footprint {
+            address: 0x83FF_FF00,
+            stride: 0x80,
+            row_bytes: 0x80,
+            rows: 2,
+        };
+        assert!(copies.remove_covered(boundary));
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies.iter().next().unwrap().0, 0x0000_0000);
+
+        // Wrapping footprint crossing 0x0400_0000 into 0x0000_0000 must drop both ends via the
+        // row-wise fallback without touching an uncovered middle row.
+        copies.push((0x03FF_FF80, vec![4u8; 0x80], 2));
+        copies.push((0x0001_0000, vec![5u8; 0x40], 2));
+        let wrapping = copy::Footprint {
+            address: 0x03FF_FF80,
+            stride: 0x80,
+            row_bytes: 0x80,
+            rows: 2,
+        };
+        assert!(copies.remove_covered(wrapping));
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies.iter().next().unwrap().0, 0x0001_0000);
     }
 }
