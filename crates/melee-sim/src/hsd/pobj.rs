@@ -592,8 +592,14 @@ impl Clone for PObjs {
             }
         }
         let shared = self.shape_sets.len().min(src_sets);
+        // Pre-match backing capacities across all shared slots before copying so crossed-capacity
+        // rollbacks work in BOTH directions (`[2, 16] -> [16, 2]` and `[16, 2] -> [2, 16]`) with
+        // zero reallocations.
         for i in 0..shared {
             let needed = source.shape_sets[i].set.blend.len();
+            if self.shape_sets[i].set.blend.capacity() >= needed {
+                continue;
+            }
             super::pool::swap_fitting_spare(
                 &mut self.shape_sets[i].set.blend,
                 &mut self.spare_shape_blends,
@@ -601,8 +607,9 @@ impl Clone for PObjs {
             );
             if self.shape_sets[i].set.blend.capacity() < needed {
                 let cur_cap = self.shape_sets[i].set.blend.capacity();
-                let donor = ((i + 1)..shared)
-                    .filter(|&j| self.shape_sets[j].set.blend.capacity() >= needed)
+                let donor = (0..shared)
+                    .filter(|&j| j != i && self.shape_sets[j].set.blend.capacity() >= needed)
+                    .filter(|&j| j > i || cur_cap >= source.shape_sets[j].set.blend.len())
                     .min_by_key(|&j| {
                         let src_j = source.shape_sets[j].set.blend.len();
                         (
@@ -611,10 +618,13 @@ impl Clone for PObjs {
                         )
                     });
                 if let Some(j) = donor {
-                    let (left, right) = self.shape_sets.split_at_mut(j);
-                    std::mem::swap(&mut left[i].set.blend, &mut right[0].set.blend);
+                    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                    let (left, right) = self.shape_sets.split_at_mut(hi);
+                    std::mem::swap(&mut left[lo].set.blend, &mut right[0].set.blend);
                 }
             }
+        }
+        for i in 0..shared {
             self.shape_sets[i].clone_from(&source.shape_sets[i]);
         }
         for src in &source.shape_sets[shared..] {
@@ -1777,35 +1787,37 @@ mod tests {
             live.spare_shape_blends.clear();
         }
 
-        // Crossed-capacity shared-slot rollback ([2, 16] -> [16, 2]) exchanges backing blend Vecs
-        // between shared slots so neither slot reallocates even when `spare_shape_blends` is empty.
-        let mut dst = PObjs::default();
-        let _ = dst.insert_shape_set(ShapeSet {
-            blend: vec![1.0; 2],
-            ..Default::default()
-        });
-        let _ = dst.insert_shape_set(ShapeSet {
-            blend: vec![2.0; 16],
-            ..Default::default()
-        });
-        dst.spare_shape_blends.clear();
-        let small_ptr = dst.shape_sets[0].set.blend.as_ptr();
-        let large_ptr = dst.shape_sets[1].set.blend.as_ptr();
+        // Crossed-capacity shared-slot rollback in BOTH directions (`[2, 16] -> [16, 2]` and
+        // `[16, 2] -> [2, 16]`) exchanges backing blend Vecs without reallocating when spares are empty.
+        for (dst_a, dst_b, src_a, src_b) in [(2usize, 16usize, 16usize, 2usize), (16, 2, 2, 16)] {
+            let mut dst = PObjs::default();
+            let _ = dst.insert_shape_set(ShapeSet {
+                blend: vec![1.0; dst_a],
+                ..Default::default()
+            });
+            let _ = dst.insert_shape_set(ShapeSet {
+                blend: vec![2.0; dst_b],
+                ..Default::default()
+            });
+            dst.spare_shape_blends.clear();
+            let ptr0 = dst.shape_sets[0].set.blend.as_ptr();
+            let ptr1 = dst.shape_sets[1].set.blend.as_ptr();
 
-        let mut src = PObjs::default();
-        let _ = src.insert_shape_set(ShapeSet {
-            blend: vec![3.0; 16],
-            ..Default::default()
-        });
-        let _ = src.insert_shape_set(ShapeSet {
-            blend: vec![4.0; 2],
-            ..Default::default()
-        });
+            let mut src = PObjs::default();
+            let _ = src.insert_shape_set(ShapeSet {
+                blend: vec![3.0; src_a],
+                ..Default::default()
+            });
+            let _ = src.insert_shape_set(ShapeSet {
+                blend: vec![4.0; src_b],
+                ..Default::default()
+            });
 
-        dst.clone_from(&src);
-        assert_eq!(dst.shape_sets[0].set.blend.as_ptr(), large_ptr);
-        assert_eq!(dst.shape_sets[1].set.blend.as_ptr(), small_ptr);
-        assert_eq!(dst.shape_sets[0].set.blend.as_slice(), &[3.0; 16]);
-        assert_eq!(dst.shape_sets[1].set.blend.as_slice(), &[4.0; 2]);
+            dst.clone_from(&src);
+            assert_eq!(dst.shape_sets[0].set.blend.as_ptr(), ptr1);
+            assert_eq!(dst.shape_sets[1].set.blend.as_ptr(), ptr0);
+            assert_eq!(dst.shape_sets[0].set.blend.as_slice(), &vec![3.0; src_a]);
+            assert_eq!(dst.shape_sets[1].set.blend.as_slice(), &vec![4.0; src_b]);
+        }
     }
 }

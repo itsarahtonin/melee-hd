@@ -597,8 +597,14 @@ impl Clone for TObjs {
             }
         }
         let shared = self.tlut_tables.len().min(src_len);
+        // Pre-match backing capacities across all shared slots before copying so crossed-capacity
+        // rollbacks work in BOTH directions (`[2, 16] -> [16, 2]` and `[16, 2] -> [2, 16]`) with
+        // zero reallocations.
         for i in 0..shared {
             let needed = source.tlut_tables[i].addrs.len();
+            if self.tlut_tables[i].addrs.capacity() >= needed {
+                continue;
+            }
             super::pool::swap_fitting_spare(
                 &mut self.tlut_tables[i].addrs,
                 &mut self.spare_tluts,
@@ -606,8 +612,9 @@ impl Clone for TObjs {
             );
             if self.tlut_tables[i].addrs.capacity() < needed {
                 let cur_cap = self.tlut_tables[i].addrs.capacity();
-                let donor = ((i + 1)..shared)
-                    .filter(|&j| self.tlut_tables[j].addrs.capacity() >= needed)
+                let donor = (0..shared)
+                    .filter(|&j| j != i && self.tlut_tables[j].addrs.capacity() >= needed)
+                    .filter(|&j| j > i || cur_cap >= source.tlut_tables[j].addrs.len())
                     .min_by_key(|&j| {
                         let src_j = source.tlut_tables[j].addrs.len();
                         (
@@ -616,10 +623,13 @@ impl Clone for TObjs {
                         )
                     });
                 if let Some(j) = donor {
-                    let (left, right) = self.tlut_tables.split_at_mut(j);
-                    std::mem::swap(&mut left[i].addrs, &mut right[0].addrs);
+                    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                    let (left, right) = self.tlut_tables.split_at_mut(hi);
+                    std::mem::swap(&mut left[lo].addrs, &mut right[0].addrs);
                 }
             }
+        }
+        for i in 0..shared {
             self.tlut_tables[i]
                 .addrs
                 .clone_from(&source.tlut_tables[i].addrs);
@@ -1602,27 +1612,35 @@ mod tests {
             live.spare_tluts.clear();
         }
 
-        // Crossed-capacity shared-slot rollback ([16, 2] -> [2, 16]) exchanges backing Vecs
-        // between shared slots so neither slot reallocates even when `spare_tluts` is empty.
-        let mut dst = TObjs::default();
-        let d0 = dst.alloc_at(0x8001_0000, TObj::default());
-        dst.set_tluttbl_tluts(d0, &[0x8005_0000; 2]);
-        let d1 = dst.alloc_at(0x8001_1000, TObj::default());
-        dst.set_tluttbl_tluts(d1, &[0x8006_0000; 16]);
-        dst.spare_tluts.clear();
-        let small_ptr = dst.tlut_tables[0].addrs.as_ptr();
-        let large_ptr = dst.tlut_tables[1].addrs.as_ptr();
+        // Crossed-capacity shared-slot rollback in BOTH directions (`[2, 16] -> [16, 2]` and
+        // `[16, 2] -> [2, 16]`) exchanges backing Vecs without reallocating when spares are empty.
+        for (dst_a, dst_b, src_a, src_b) in [(2usize, 16usize, 16usize, 2usize), (16, 2, 2, 16)] {
+            let mut dst = TObjs::default();
+            let d0 = dst.alloc_at(0x8001_0000, TObj::default());
+            dst.set_tluttbl_tluts(d0, &vec![0x8005_0000; dst_a]);
+            let d1 = dst.alloc_at(0x8001_1000, TObj::default());
+            dst.set_tluttbl_tluts(d1, &vec![0x8006_0000; dst_b]);
+            dst.spare_tluts.clear();
+            let ptr0 = dst.tlut_tables[0].addrs.as_ptr();
+            let ptr1 = dst.tlut_tables[1].addrs.as_ptr();
 
-        let mut src = TObjs::default();
-        let s0 = src.alloc_at(0x8001_0000, TObj::default());
-        src.set_tluttbl_tluts(s0, &[0x8007_0000; 16]);
-        let s1 = src.alloc_at(0x8001_1000, TObj::default());
-        src.set_tluttbl_tluts(s1, &[0x8008_0000; 2]);
+            let mut src = TObjs::default();
+            let s0 = src.alloc_at(0x8001_0000, TObj::default());
+            src.set_tluttbl_tluts(s0, &vec![0x8007_0000; src_a]);
+            let s1 = src.alloc_at(0x8001_1000, TObj::default());
+            src.set_tluttbl_tluts(s1, &vec![0x8008_0000; src_b]);
 
-        dst.clone_from(&src);
-        assert_eq!(dst.tlut_tables[0].addrs.as_ptr(), large_ptr);
-        assert_eq!(dst.tlut_tables[1].addrs.as_ptr(), small_ptr);
-        assert_eq!(dst.tlut_tables[0].addrs.as_slice(), &[0x8007_0000; 16]);
-        assert_eq!(dst.tlut_tables[1].addrs.as_slice(), &[0x8008_0000; 2]);
+            dst.clone_from(&src);
+            assert_eq!(dst.tlut_tables[0].addrs.as_ptr(), ptr1);
+            assert_eq!(dst.tlut_tables[1].addrs.as_ptr(), ptr0);
+            assert_eq!(
+                dst.tlut_tables[0].addrs.as_slice(),
+                &vec![0x8007_0000; src_a]
+            );
+            assert_eq!(
+                dst.tlut_tables[1].addrs.as_slice(),
+                &vec![0x8008_0000; src_b]
+            );
+        }
     }
 }

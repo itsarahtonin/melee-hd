@@ -271,6 +271,13 @@ impl Prefetch {
                         let archive = is_dat
                             .then(|| melee_data::archive::Archive::parse_in(&bytes, &tail).ok())
                             .flatten();
+                        // Drop raw bytes and tail once pre-parsed into `Archive` so `.dat`/`.usd`
+                        // data is never held twice in memory.
+                        let (bytes, tail) = if archive.is_some() {
+                            (None, None)
+                        } else {
+                            (Some(bytes), Some(tail))
+                        };
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.wanted.contains(&path) {
                             st.ready.insert(
@@ -278,8 +285,8 @@ impl Prefetch {
                                 Prefetched {
                                     entrynum,
                                     bytes_len,
-                                    bytes: Some(bytes),
-                                    tail: Some(tail),
+                                    bytes,
+                                    tail,
                                     archive,
                                 },
                             );
@@ -300,16 +307,18 @@ impl Prefetch {
     /// Queues `path` for background reading if not already queued.
     pub fn request(&mut self, disc: &Disc, path: &str) {
         let path = path.trim_start_matches('/');
-        if !self.queued.insert(path.to_owned()) {
+        if self.queued.contains(path) {
             return;
         }
+        let owned = path.to_owned();
+        self.queued.insert(owned.clone());
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.wanted.insert(path.to_owned());
+            st.wanted.insert(owned.clone());
         }
         self.start(disc);
         if let Some(tx) = &self.tx {
-            let _ = tx.send(path.to_owned());
+            let _ = tx.send(owned);
         }
     }
 
@@ -323,14 +332,24 @@ impl Prefetch {
         st.ready.remove(path);
     }
 
-    /// Non-blocking check whether `path`'s bytes are ready in memory (tests).
+    /// Releases all unconsumed prefetched files and cancels pending requests (e.g. on scene
+    /// transition so leaving Trophy Lottery/Gallery or Sound Test frees unused buffers).
+    pub fn clear(&mut self) {
+        self.queued.clear();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.wanted.clear();
+        st.ready.clear();
+    }
+
+    /// Non-blocking check whether `path`'s bytes or pre-parsed archive are ready in memory (tests).
     #[cfg(test)]
     pub fn is_ready(&self, path: &str) -> bool {
         let path = path.trim_start_matches('/');
-        self.state
-            .try_lock()
-            .ok()
-            .is_some_and(|st| st.ready.get(path).is_some_and(|e| e.bytes.is_some()))
+        self.state.try_lock().ok().is_some_and(|st| {
+            st.ready
+                .get(path)
+                .is_some_and(|e| e.bytes.is_some() || e.archive.is_some())
+        })
     }
 
     /// Consumes a pre-parsed `.dat`/`.usd` archive along with its disc entry number and raw file
@@ -482,6 +501,12 @@ impl session::Console for Live<'_> {
     fn prefetch(&mut self, path: &str) {
         if let Some(p) = self.prefetch.as_deref_mut() {
             p.request(self.disc, path);
+        }
+    }
+
+    fn cancel_prefetches(&mut self) {
+        if let Some(p) = self.prefetch.as_deref_mut() {
+            p.clear();
         }
     }
 
@@ -857,21 +882,22 @@ mod tests {
             return;
         };
         let disc = Disc::open(&path).expect("disc");
-        let aligned = disc
+        let raw_file = disc
             .files()
             .unwrap()
             .into_iter()
-            .find(|f| disc.read_after(f).unwrap().is_empty())
-            .expect("at least one 32-byte-aligned disc file");
+            .find(|f| f.ends_with(".ssm"))
+            .expect("at least one .ssm disc file");
         let mut prefetch = Prefetch::new();
-        // `SdRst.usd` has a non-empty 21-byte 32-byte disc tail; `aligned` has an empty tail.
+        // `SdRst.usd` is a `.usd` archive with a non-empty 32-byte disc tail (pre-parsed off-thread
+        // without retaining duplicate raw bytes); `raw_file` is a raw `.ssm` bank.
         prefetch.request(&disc, "SdRst.usd");
-        prefetch.request(&disc, &aligned);
+        prefetch.request(&disc, &raw_file);
         // Duplicate request is a no-op.
         prefetch.request(&disc, "/SdRst.usd");
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !(prefetch.is_ready("SdRst.usd") && prefetch.is_ready(&aligned)) {
+        while !(prefetch.is_ready("SdRst.usd") && prefetch.is_ready(&raw_file)) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "prefetch worker did not complete within 5s"
@@ -879,20 +905,35 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
 
-        let sd_file = prefetch.take_file("SdRst.usd").expect("SdRst.usd bytes");
-        assert_eq!(sd_file.entrynum, disc.entrynum("SdRst.usd").unwrap());
-        assert_eq!(sd_file.bytes, disc.read_file("SdRst.usd").unwrap());
-        let sd_tail = prefetch.take_tail("SdRst.usd").expect("SdRst.usd tail");
-        assert!(!sd_tail.is_empty());
-        assert_eq!(sd_tail, disc.read_after("SdRst.usd").unwrap());
+        // Pre-parsed `.usd` drops duplicate raw bytes and serves directly from `take_archive`.
+        assert!(prefetch.take_file("SdRst.usd").is_none());
+        let (entrynum, len, archive) = prefetch
+            .take_archive("SdRst.usd")
+            .expect("SdRst.usd archive");
+        let expected_bytes = disc.read_file("SdRst.usd").unwrap();
+        let expected_tail = disc.read_after("SdRst.usd").unwrap();
+        assert!(!expected_tail.is_empty());
+        assert_eq!(entrynum, disc.entrynum("SdRst.usd").unwrap());
+        assert_eq!(len as usize, expected_bytes.len());
+        let expected_archive =
+            melee_data::archive::Archive::parse_in(&expected_bytes, &expected_tail).unwrap();
+        assert_eq!(archive.data(), expected_archive.data());
         assert!(!prefetch.is_ready("SdRst.usd"));
-        assert!(prefetch.take_tail("SdRst.usd").is_none());
 
-        let aligned_file = prefetch.take_file(&aligned).expect("aligned file bytes");
-        assert_eq!(aligned_file.entrynum, disc.entrynum(&aligned).unwrap());
-        assert_eq!(aligned_file.bytes, disc.read_file(&aligned).unwrap());
-        // 32-byte aligned file removes map entry immediately on take_file.
-        assert!(prefetch.take_tail(&aligned).is_none());
+        let ssm = prefetch.take_file(&raw_file).expect("raw .ssm file bytes");
+        assert_eq!(ssm.entrynum, disc.entrynum(&raw_file).unwrap());
+        assert_eq!(ssm.bytes, disc.read_file(&raw_file).unwrap());
+        assert!(!prefetch.is_ready(&raw_file));
+
+        // `clear()` drops any ready or queued prefetch entries on scene transition.
+        prefetch.request(&disc, &raw_file);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !prefetch.is_ready(&raw_file) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        prefetch.clear();
+        assert!(!prefetch.is_ready(&raw_file) && prefetch.take_file(&raw_file).is_none());
 
         // Queue many files then drop immediately; `stop` flag must prevent hanging until queue drains.
         for file in disc.files().unwrap().into_iter().take(100) {
@@ -910,9 +951,9 @@ mod tests {
         let mut prefetch = Prefetch::new();
         prefetch.request(&disc, "SdRst.usd");
         prefetch.cancel("/SdRst.usd");
-        prefetch.request(&disc, &aligned);
+        prefetch.request(&disc, &raw_file);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !prefetch.is_ready(&aligned) {
+        while !prefetch.is_ready(&raw_file) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "prefetch worker did not finish second file within 5s"
@@ -920,7 +961,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(
-            !prefetch.is_ready("SdRst.usd") && prefetch.take_file("SdRst.usd").is_none(),
+            !prefetch.is_ready("SdRst.usd") && prefetch.take_archive("SdRst.usd").is_none(),
             "cancelled prefetch path must not be retained in ready map"
         );
     }

@@ -202,6 +202,9 @@ pub trait Console {
     /// console to read and pre-parse it on a background thread before a deterministic barrier
     /// tick ingests it.
     fn prefetch(&mut self, _path: &str) {}
+    /// Releases any unconsumed background prefetches on scene transition so leaving a menu
+    /// without hitting its barrier does not retain unused files for the rest of the session.
+    fn cancel_prefetches(&mut self) {}
     /// Returns an off-thread pre-parsed `.dat`/`.usd` archive `(entrynum, byte_len, archive)` if
     /// already cached by the host prefetcher, avoiding synchronous disc read and parse work at
     /// deterministic load barriers without changing `ArchiveId` assignment order or `StateEq`.
@@ -305,6 +308,9 @@ pub struct Session {
     /// known present: not state, lets steady-state Trophy Lottery/Gallery ticks skip ~43k linear
     /// archive name scans per tick.
     trophy_models_all_present: Option<(u64, u64)>,
+    /// Memo of `(TyDataf.dat serial, files.archives digest, scope digest)` after pre-barrier
+    /// trophy prefetch hints have already been issued for the current scene state.
+    trophy_models_prefetched: Option<(u64, u64, u64)>,
 }
 
 /// The menus' session set aside across a live match's scene ([`Session::aside`]): its game
@@ -562,6 +568,7 @@ impl Session {
             song_read: None,
             preload_image_digest: None,
             trophy_models_all_present: None,
+            trophy_models_prefetched: None,
         }
     }
 
@@ -591,6 +598,7 @@ impl Session {
             song_read: None,
             preload_image_digest: None,
             trophy_models_all_present: None,
+            trophy_models_prefetched: None,
         }
     }
 
@@ -863,6 +871,8 @@ impl Session {
     fn enter_next_scene(&mut self, console: &mut dyn Console) {
         self.preload_image_digest = None;
         self.trophy_models_all_present = None;
+        self.trophy_models_prefetched = None;
+        console.cancel_prefetches();
         // 1. End the current scene in three steps: run the scene's `on_exit` first (e.g.
         //    `charsel_on_exit`, which queues background character `.ssm` banks), load wanted banks
         //    before the mode state's `on_exit` runs (1P CSS exits call `load_announcer_bank` ->
@@ -1997,21 +2007,36 @@ impl Session {
                 }
             }
             Some(GameScene::TrophyLottery) => {
+                let l = &self.game.toys.lottery;
+                let barrier = l.drawing != 0 && l.state == 6 && l.state_frames <= 1;
+                let key = self.trophy_prefetch_key(0);
+                if !barrier && key.is_some() && self.trophy_models_prefetched == key {
+                    return;
+                }
                 if !self.any_trophy_model_missing_cached() {
                     return;
                 }
-                let l = &self.game.toys.lottery;
-                let barrier = l.drawing != 0 && l.state == 6 && l.state_frames <= 1;
                 let models = all_trophy_model_names(&self.game, &self.data);
                 self.pace_trophy_models(&models, barrier, console);
+                self.trophy_models_prefetched = (!barrier).then_some(key).flatten();
             }
             Some(GameScene::TrophyGallery) => {
+                let g = &self.game.toys.gallery;
+                let editor_barrier = g.editor_step != 0;
+                let neighbor_barrier = g.cooldown <= 1 || g.debug_z != 0 || g.debug_l != 0;
+                let scope = trophy_gallery_scope_digest(&self.game);
+                let key = self.trophy_prefetch_key(scope);
+                if !editor_barrier
+                    && !neighbor_barrier
+                    && key.is_some()
+                    && self.trophy_models_prefetched == key
+                {
+                    return;
+                }
                 if !self.any_trophy_model_missing_cached() {
                     return;
                 }
                 let g = &self.game.toys.gallery;
-                let editor_barrier = g.editor_step != 0;
-                let neighbor_barrier = g.cooldown <= 1 || g.debug_z != 0 || g.debug_l != 0;
                 if neighbor_barrier {
                     let mut ring_models: Vec<String> = Vec::new();
                     for e in &g.entries {
@@ -2049,12 +2074,20 @@ impl Session {
                         self.ensure_archive(&name, console);
                     }
                 }
+                let key_after = self.trophy_prefetch_key(scope);
+                if !editor_barrier
+                    && key_after.is_some()
+                    && self.trophy_models_prefetched == key_after
+                {
+                    return;
+                }
                 let models = if self.game.gm.db_level >= super::gm::DB_DEBUG_ROM {
                     all_trophy_model_names(&self.game, &self.data)
                 } else {
                     owned_trophy_model_names(&self.game, &self.data)
                 };
                 self.pace_trophy_models(&models, editor_barrier, console);
+                self.trophy_models_prefetched = (!editor_barrier).then_some(key_after).flatten();
             }
             Some(GameScene::OpeningMovie)
                 if self.game.opening.logo_shown && !self.game.opening.preloaded =>
@@ -2730,7 +2763,17 @@ impl Session {
         }
         self.preload_image_digest = None;
         self.trophy_models_all_present = None;
+        self.trophy_models_prefetched = None;
         self.game.go_on_from(at, &theirs, &mut self.data);
+    }
+
+    fn trophy_prefetch_key(&self, scope: u64) -> Option<(u64, u64, u64)> {
+        let dataf = self.game.ft.data.files.archive_id("TyDataf.dat")?;
+        Some((
+            self.data.get(dataf).serial(),
+            trophy_archives_digest(&self.game.ft.data.files.archives),
+            scope,
+        ))
     }
 
     /// Memoized [`any_trophy_model_missing`] keyed by `(TyDataf.dat serial, loaded archive digest)`.
@@ -2854,6 +2897,7 @@ fn all_trophy_model_names(game: &Game, data: &Archives) -> Vec<String> {
     let dataf = game.ft.data.files.archive("TyDataf.dat");
     let a = data.get(dataf);
     let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (table, n) in [
         ("tyModelFileTbl", super::ty::TROPHY_COUNT),
         ("tyModelFileUsTbl", 5),
@@ -2867,7 +2911,7 @@ fn all_trophy_model_names(game: &Game, data: &Archives) -> Vec<String> {
             };
             let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
             let name = String::from_utf8_lossy(&name[..len]).into_owned();
-            if !models.contains(&name) {
+            if seen.insert(name.clone()) {
                 models.push(name);
             }
         }
@@ -2982,17 +3026,73 @@ fn initial_gallery_trophy(game: &Game, data: &Archives, us: bool) -> Option<i32>
     Some(i32::from(sort0.get(sel).copied().unwrap_or(0)))
 }
 
+fn trophy_gallery_scope_digest(game: &Game) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ 1;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(
+        &mut h,
+        u64::from(game.gm.db_level >= super::gm::DB_DEBUG_ROM),
+    );
+    mix(&mut h, u64::from(super::gm::language_setting_is_us()));
+    for &b in &game.game_data.card.save_data.trophy_flags {
+        mix(&mut h, u64::from(b as u8 != 0));
+    }
+    for &b in &game.toys.table.flags {
+        mix(&mut h, u64::from(b as u8 != 0));
+    }
+    h
+}
+
 /// The trophy model archive names currently owned in the save or trophy table.
 fn owned_trophy_model_names(game: &Game, data: &Archives) -> Vec<String> {
+    let Some(dataf) = game.ft.data.files.archive_id("TyDataf.dat") else {
+        return Vec::new();
+    };
+    let a = data.get(dataf);
+    let bytes = a.data();
+    let mut by_id: std::collections::HashMap<i32, &str> =
+        std::collections::HashMap::with_capacity(super::ty::TROPHY_COUNT);
+    if let Some(at) = a.public("tyModelFileTbl").map(|o| o as usize) {
+        for i in 0..super::ty::TROPHY_COUNT {
+            let off = at + 0x54 * i;
+            if let Some(id_bytes) = bytes.get(off..off + 4) {
+                let id = u32::from_be_bytes(id_bytes.try_into().unwrap()) as i32;
+                let raw = &bytes[off + 4..off + 0x24];
+                let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                if let Ok(name) = std::str::from_utf8(&raw[..len]) {
+                    by_id.entry(id).or_insert(name);
+                }
+            }
+        }
+    }
+    if super::gm::language_setting_is_us()
+        && let Some(at) = a.public("tyModelFileUsTbl").map(|o| o as usize)
+    {
+        for i in 0..5 {
+            let off = at + 0x54 * i;
+            if let Some(id_bytes) = bytes.get(off..off + 4) {
+                let id = u32::from_be_bytes(id_bytes.try_into().unwrap()) as i32;
+                let raw = &bytes[off + 4..off + 0x24];
+                let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                if let Ok(name) = std::str::from_utf8(&raw[..len]) {
+                    by_id.insert(id, name);
+                }
+            }
+        }
+    }
     let mut models = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let save = &game.game_data.card.save_data.trophy_flags;
     let table = &game.toys.table.flags;
     for i in 0..super::ty::TROPHY_COUNT {
         if (save[i] as u8 > 0 || table[i] as u8 > 0)
-            && let Some(name) = trophy_model_name(game, data, i as i32)
-            && !models.contains(&name)
+            && let Some(&name) = by_id.get(&(i as i32))
+            && seen.insert(name)
         {
-            models.push(name);
+            models.push(name.to_owned());
         }
     }
     models
