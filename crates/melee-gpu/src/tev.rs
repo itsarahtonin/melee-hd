@@ -977,8 +977,10 @@ pub(crate) struct Specializer {
     /// `uber`'s keys in the order first asked for, as `order` keeps the specialized ones: a
     /// saved list keeps it ([`Specializer::uber_keys`]).
     uber_order: Vec<PipelineKey>,
-    /// How many of `uber` aren't made yet.
+    /// How many of `uber` aren't made yet (including lazy entries on `ahead` / `Serial`).
     uber_pending: usize,
+    /// How many of `uber` actually have an in-flight/queued worker job (`finish()` waits on these).
+    uber_queued: usize,
     /// How many specialized `pipelines` entries are still pending (`None`).
     specialized_pending: usize,
     /// Set if any background shader job panicked so `pipeline::ready` re-verifies every draw
@@ -1010,6 +1012,8 @@ struct Uber {
     needed: bool,
     /// Only the shipped list asked for it: a wait for the player's own lists doesn't wait for it.
     shipped: bool,
+    /// Whether a worker job was queued for this entry.
+    queued: bool,
 }
 
 /// What the specialized shaders have done.
@@ -1144,6 +1148,7 @@ impl Specializer {
             uber: FxHashMap::default(),
             uber_order: Vec::new(),
             uber_pending: 0,
+            uber_queued: 0,
             specialized_pending: 0,
             had_failures: false,
             failed: Default::default(),
@@ -1240,15 +1245,28 @@ impl Specializer {
     /// negative cache so `finish`, `make_now`, and future draws neither deadlock nor endlessly
     /// re-queue doomed compiles.
     fn note_failed(&mut self, key: PipelineKey, id: u32) {
-        self.had_failures = true;
         if id == UBER {
+            // A duplicate worker failure arriving after a synchronous/retry compile already
+            // succeeded must not blacklist the live pipeline.
+            if self.uber.get(&key).is_some_and(|u| u.pipeline.is_some()) {
+                return;
+            }
+            self.had_failures = true;
             self.failed_uber.insert(key);
-            if self.uber.get(&key).is_some_and(|u| u.pipeline.is_none()) {
-                self.uber.remove(&key);
-                self.uber_pending = self.uber_pending.saturating_sub(1);
+            if let Some(u) = self.uber.remove(&key) {
+                if u.pipeline.is_none() {
+                    self.uber_pending = self.uber_pending.saturating_sub(1);
+                }
+                if u.queued {
+                    self.uber_queued = self.uber_queued.saturating_sub(1);
+                }
             }
             return;
         }
+        if matches!(self.pipelines.get(&(key, id)), Some(Some(_))) {
+            return;
+        }
+        self.had_failures = true;
         self.failed.insert((key, id));
         if matches!(self.pipelines.get(&(key, id)), Some(None)) {
             self.pipelines.remove(&(key, id));
@@ -1276,6 +1294,7 @@ impl Specializer {
     /// made it too) keeps the first.
     fn note(&mut self, made: Made) {
         if made.id == UBER {
+            self.failed_uber.remove(&made.key);
             let Some(u) = self.uber.get_mut(&made.key) else {
                 return;
             };
@@ -1286,10 +1305,15 @@ impl Specializer {
                 s.put_uber(made.key, self.maker.samples, &made.pipeline);
             }
             u.pipeline = Some(made.pipeline);
-            self.uber_pending -= 1;
+            self.uber_pending = self.uber_pending.saturating_sub(1);
+            if u.queued {
+                u.queued = false;
+                self.uber_queued = self.uber_queued.saturating_sub(1);
+            }
             self.stats.uber_made += 1;
             return;
         }
+        self.failed.remove(&(made.key, made.id));
         if matches!(self.pipelines.get(&(made.key, made.id)), Some(Some(_))) {
             return;
         }
@@ -1420,16 +1444,19 @@ impl Specializer {
                     pipeline: shared,
                     needed,
                     shipped,
+                    queued: false,
                 },
             );
             return;
         }
+        let will_queue = !self.ahead && self.mode == TevMode::Async;
         self.uber.insert(
             key,
             Uber {
                 pipeline: None,
                 needed,
                 shipped,
+                queued: will_queue,
             },
         );
         self.uber_pending += 1;
@@ -1444,6 +1471,7 @@ impl Specializer {
             self.uber_now(key);
             return;
         }
+        self.uber_queued += 1;
         let job = Job {
             key,
             id: UBER,
@@ -1474,6 +1502,7 @@ impl Specializer {
                 pipeline: None,
                 needed: true,
                 shipped: false,
+                queued: false,
             });
             self.uber_order.push(key);
             self.uber_pending += 1;
@@ -1867,7 +1896,7 @@ impl Specializer {
     /// each, so a replay's wait ran its whole 3 s for them.
     fn waiting(&self, own: bool) -> bool {
         if !own {
-            return self.uber_pending > 0 || self.pipelines.values().any(Option::is_none);
+            return self.uber_queued > 0 || self.specialized_pending > 0;
         }
         self.pipelines
             .iter()

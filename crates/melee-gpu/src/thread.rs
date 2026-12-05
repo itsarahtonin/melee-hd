@@ -736,18 +736,18 @@ impl Sink for Threaded {
                 let overlaps: Vec<(u32, bool, (u32, u32, u64))> = self
                     .gpu_copies
                     .iter()
-                    .filter(|&(&a, c)| {
-                        if a == address {
-                            !(new_contiguous && c.footprint.covered_by_range(new_start, new_end))
+                    .filter_map(|(&a, c)| {
+                        let covered = c.footprint == r.footprint
+                            || (new_contiguous && c.footprint.covered_by_range(new_start, new_end));
+                        let is_overlap = if a == address {
+                            !covered
                         } else {
                             c.footprint.overlaps(&r.footprint)
-                        }
-                    })
-                    .map(|(&a, c)| {
-                        let covered =
-                            new_contiguous && c.footprint.covered_by_range(new_start, new_end);
-                        let (cs, ce) = c.footprint.span();
-                        (a, covered, (cs, ce, c.copy))
+                        };
+                        is_overlap.then(|| {
+                            let (cs, ce) = c.footprint.span();
+                            (a, covered, (cs, ce, c.copy))
+                        })
                     })
                     .collect();
                 for (other, covered, span) in overlaps {
@@ -775,7 +775,8 @@ impl Sink for Threaded {
                     .iter()
                     .filter(|(_, c)| c.footprint.overlaps(&f))
                     .map(|(&a, c)| {
-                        let covered = w_contiguous && c.footprint.covered_by_range(w_start, w_end);
+                        let covered = c.footprint == f
+                            || (w_contiguous && c.footprint.covered_by_range(w_start, w_end));
                         let (cs, ce) = c.footprint.span();
                         (a, covered, (cs, ce, c.copy))
                     })
@@ -908,8 +909,7 @@ impl Threaded {
     /// Mirrors `Renderer::forget` for the game-thread `gpu_copies` and `on_cpu` tracking.
     fn forget_tracked_copies(&mut self, gone: copy::Gone) {
         self.gpu_copies.retain(|_, c| {
-            let (cs, ce) = c.footprint.span();
-            !gone.takes(cs, ce, c.copy)
+            !(c.copy <= gone.copy && c.footprint.overlaps_range(gone.start, gone.end))
         });
         self.on_cpu
             .retain(|_, &mut (cs, ce, copy)| !gone.takes(cs, ce, copy));

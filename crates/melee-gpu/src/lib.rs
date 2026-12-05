@@ -1180,7 +1180,9 @@ impl Renderer {
                             if c.footprint.overlaps(&written) {
                                 overlaps.push((
                                     a,
-                                    w_contiguous && c.footprint.covered_by_range(w_start, w_end),
+                                    c.footprint == written
+                                        || (w_contiguous
+                                            && c.footprint.covered_by_range(w_start, w_end)),
                                 ));
                             }
                         }

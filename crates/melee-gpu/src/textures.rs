@@ -640,13 +640,19 @@ impl Renderer {
         for (addr, mut c) in old.gpu_copies.drain() {
             let new_id = c.id.and_then(|id| {
                 let entry = old.textures.get_mut(id as usize)?.take()?;
+                let used = entry.last_used;
                 old.decoded_bytes = old.decoded_bytes.saturating_sub(entry.decoded);
-                Some(self.insert_tex_entry(entry))
+                let slot = self.insert_tex_entry(entry);
+                self.textures[slot as usize].as_mut().unwrap().last_used = used;
+                Some(slot)
             });
             let new_scaled = c.scaled.and_then(|(s, k)| {
                 let entry = old.textures.get_mut(s as usize)?.take()?;
+                let used = entry.last_used;
                 old.decoded_bytes = old.decoded_bytes.saturating_sub(entry.decoded);
-                Some((self.insert_tex_entry(entry), k))
+                let slot = self.insert_tex_entry(entry);
+                self.textures[slot as usize].as_mut().unwrap().last_used = used;
+                Some((slot, k))
             });
             if new_id.is_some() || new_scaled.is_some() {
                 c.id = new_id;
@@ -950,14 +956,14 @@ impl Renderer {
         {
             let mut overlaps = Vec::new();
             for (&a, c) in self.gpu_copies.iter() {
+                let covered = c.footprint == r.footprint
+                    || (new_contiguous && c.footprint.covered_by_range(new_start, new_end));
                 let is_overlap = if a == address {
-                    !(new_contiguous && c.footprint.covered_by_range(new_start, new_end))
+                    !covered
                 } else {
                     c.footprint.overlaps(&r.footprint)
                 };
                 if is_overlap {
-                    let covered =
-                        new_contiguous && c.footprint.covered_by_range(new_start, new_end);
                     overlaps.push((a, covered));
                 }
             }
@@ -1157,10 +1163,8 @@ impl Renderer {
     pub(crate) fn forget(&mut self, gone: copy::Gone) {
         let (start, end) = (gone.start, gone.end);
         self.materials.forget(start, end);
-        self.gpu_copies.retain(|_, c| {
-            let (cs, ce) = c.footprint.span();
-            !gone.takes(cs, ce, c.copy)
-        });
+        self.gpu_copies
+            .retain(|_, c| !(c.copy <= gone.copy && c.footprint.overlaps_range(start, end)));
         self.on_cpu
             .retain(|_, &mut (cs, ce, copy)| !gone.takes(cs, ce, copy));
         if start < end {
