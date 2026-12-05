@@ -692,8 +692,8 @@ impl Session {
             names.push((name, entrynum));
         }
         self.game.audio.dvd = Some(crate::lb::dvd::Dvd {
-            sizes,
-            names,
+            sizes: crate::state_eq::Shared::new(sizes),
+            names: crate::state_eq::Shared::new(names),
             ..Default::default()
         });
         // Songs (`SONGS`) load lazily on scene entry or via `read_song`.

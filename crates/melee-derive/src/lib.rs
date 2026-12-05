@@ -166,9 +166,11 @@ fn fields(ctor: Tokens, f: &Fields, ours: Tokens, theirs: Tokens) -> (Tokens, To
                     quote!()
                 } else if option(field, "if_changed") {
                     // Bit for bit: `PartialEq` would take 0.0 for -0.0 and leave the target's.
+                    // Uses `state_ne` so a mismatch never allocates a formatted `Diff`, and
+                    // `clone_from` so container capacity is reused on update.
                     quote! {
-                        if ::melee_sim::state_eq::StateEq::state_diff(&#ours #n, &#theirs #n).is_some() {
-                            #ours #n = ::core::clone::Clone::clone(&#theirs #n);
+                        if ::melee_sim::state_eq::StateEq::state_ne(&#ours #n, &#theirs #n) {
+                            ::core::clone::Clone::clone_from(&mut #ours #n, &#theirs #n);
                         }
                     }
                 } else if option(field, "refill") {
@@ -280,10 +282,11 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
         quote!(::melee_sim::state_eq::diffs_in(#o, #t, out, #segment);)
     };
     let hasher = quote!(::melee_sim::state_eq::StateHasher);
-    let (body, all, hash) = match &data {
+    let (body, ne_body, all, hash) = match &data {
         Data::Struct(s) => {
             let mut all = Vec::new();
             let mut hashes = Vec::new();
+            let mut ne_checks = Vec::new();
             let checks = s.fields.iter().enumerate().filter(|(_, f)| compared(f)).map(|(i, f)| {
                 bound(&f.ty);
                 let (access, label) = match &f.ident {
@@ -295,6 +298,11 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
                 };
                 all.push(collect(quote!(&self.#access), quote!(&other.#access), &label));
                 hashes.push(quote!(#trait_path::state_hash(&self.#access, h);));
+                ne_checks.push(quote! {
+                    if #trait_path::state_ne(&self.#access, &other.#access) {
+                        return true;
+                    }
+                });
                 quote! {
                     if let ::core::option::Option::Some(d) = #trait_path::state_diff(&self.#access, &other.#access) {
                         return ::core::option::Option::Some(d.field(#label));
@@ -303,12 +311,14 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
             }).collect::<Vec<_>>();
             (
                 quote! { #(#checks)* ::core::option::Option::None },
+                quote! { #(#ne_checks)* false },
                 quote! { #(#all)* },
                 quote! { #(#hashes)* },
             )
         }
         Data::Enum(e) => {
             let mut arms = Vec::new();
+            let mut ne_arms = Vec::new();
             let mut all_arms = Vec::new();
             let mut hash_arms = Vec::new();
             let mut names = Vec::new();
@@ -328,11 +338,17 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
                             all.iter().map(|n| format_ident!("theirs_{}", n)).collect();
                         let mut collects = Vec::new();
                         let mut hashes = Vec::new();
+                        let mut ne_checks = Vec::new();
                         let checks = f.named.iter().zip(ours.iter().zip(&theirs)).filter(|(f, _)| compared(f)).map(|(f, (o, t))| {
                             bound(&f.ty);
                             let fl = f.ident.as_ref().unwrap().to_string();
                             collects.push(collect(quote!(#o), quote!(#t), &fl));
                             hashes.push(quote!(#trait_path::state_hash(#o, h);));
+                            ne_checks.push(quote! {
+                                if #trait_path::state_ne(#o, #t) {
+                                    return true;
+                                }
+                            });
                             quote! {
                                 if let ::core::option::Option::Some(d) = #trait_path::state_diff(#o, #t) {
                                     return ::core::option::Option::Some(d.field(#fl).variant(#label));
@@ -343,6 +359,12 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
                             (#path { #(#all: #ours),* }, #path { #(#all: #theirs),* }) => {
                                 #(#checks)*
                                 ::core::option::Option::None
+                            }
+                        });
+                        ne_arms.push(quote! {
+                            (#path { #(#all: #ours),* }, #path { #(#all: #theirs),* }) => {
+                                #(#ne_checks)*
+                                false
                             }
                         });
                         all_arms.push(quote! {
@@ -369,11 +391,17 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
                             .collect();
                         let mut collects = Vec::new();
                         let mut hashes = Vec::new();
+                        let mut ne_checks = Vec::new();
                         let checks = f.unnamed.iter().enumerate().zip(ours.iter().zip(&theirs)).filter(|((_, f), _)| compared(f)).map(|((i, f), (o, t))| {
                             bound(&f.ty);
                             let fl = i.to_string();
                             collects.push(collect(quote!(#o), quote!(#t), &fl));
                             hashes.push(quote!(#trait_path::state_hash(#o, h);));
+                            ne_checks.push(quote! {
+                                if #trait_path::state_ne(#o, #t) {
+                                    return true;
+                                }
+                            });
                             quote! {
                                 if let ::core::option::Option::Some(d) = #trait_path::state_diff(#o, #t) {
                                     return ::core::option::Option::Some(d.field(#fl).variant(#label));
@@ -384,6 +412,12 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
                             (#path ( #(#ours),* ), #path ( #(#theirs),* )) => {
                                 #(#checks)*
                                 ::core::option::Option::None
+                            }
+                        });
+                        ne_arms.push(quote! {
+                            (#path ( #(#ours),* ), #path ( #(#theirs),* )) => {
+                                #(#ne_checks)*
+                                false
                             }
                         });
                         all_arms.push(quote! {
@@ -403,13 +437,14 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
                     }
                     Fields::Unit => {
                         arms.push(quote!((#path, #path) => ::core::option::Option::None,));
+                        ne_arms.push(quote!((#path, #path) => false,));
                         all_arms.push(quote!((#path, #path) => {}));
                         hash_arms.push(quote!(#path => h.word(#index),));
                         names.push(quote!(#path => #label));
                     }
                 }
             }
-            let (mismatch, all_mismatch) = if e.variants.len() > 1 {
+            let (mismatch, ne_mismatch, all_mismatch) = if e.variants.len() > 1 {
                 (
                     quote! {
                         (ours, theirs) => {
@@ -419,12 +454,13 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
                             )))
                         }
                     },
+                    quote! { _ => true, },
                     quote! {
                         _ => out.extend(#trait_path::state_diff(self, other)),
                     },
                 )
             } else {
-                (quote!(), quote!())
+                (quote!(), quote!(), quote!())
             };
             (
                 quote! {
@@ -432,6 +468,13 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
                     match (self, other) {
                         #(#arms)*
                         #mismatch
+                    }
+                },
+                quote! {
+                    #[allow(unreachable_patterns, unused_variables)]
+                    match (self, other) {
+                        #(#ne_arms)*
+                        #ne_mismatch
                     }
                 },
                 quote! {
@@ -465,6 +508,11 @@ pub fn derive_state_eq(input: TokenStream) -> TokenStream {
             #[inline]
             fn state_diff(&self, other: &Self) -> ::core::option::Option<#diff> {
                 #body
+            }
+            #[inline]
+            #[allow(unused_variables)]
+            fn state_ne(&self, other: &Self) -> bool {
+                #ne_body
             }
             #[allow(unused_variables)]
             fn state_diffs(&self, other: &Self, out: &mut ::std::vec::Vec<#diff>) {

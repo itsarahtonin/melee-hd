@@ -76,6 +76,14 @@ pub trait StateEq {
     /// The first place `self` and `other` differ, or none when they are the same bit for bit.
     fn state_diff(&self, other: &Self) -> Option<Diff>;
 
+    /// Allocation-free bitwise inequality check matching `self.state_diff(other).is_some()`.
+    /// Used by `#[clone_from(if_changed)]` so rollback restores never allocate `Diff` strings on
+    /// mismatch.
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self.state_diff(other).is_some()
+    }
+
     /// Every place `self` and `other` differ, appended to `out` in [`StateEq::state_diff`]'s
     /// order: what a change touches, where `state_diff` stops at the first (the cosmetic
     /// toggles' test, docs/architecture.md). A leaf is one place; a sequence or map whose
@@ -222,6 +230,11 @@ macro_rules! by_value {
             }
 
             #[inline]
+            fn state_ne(&self, other: &Self) -> bool {
+                self != other
+            }
+
+            #[inline]
             fn state_hash(&self, $h: &mut StateHasher) {
                 let $v = self;
                 $hash
@@ -274,6 +287,11 @@ impl StateEq for u8 {
     }
 
     #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self != other
+    }
+
+    #[inline]
     fn state_hash(&self, h: &mut StateHasher) {
         h.word(u64::from(*self));
     }
@@ -296,6 +314,11 @@ impl StateEq for f32 {
     }
 
     #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self.to_bits() != other.to_bits()
+    }
+
+    #[inline]
     fn state_hash(&self, h: &mut StateHasher) {
         h.word(u64::from(self.to_bits()));
     }
@@ -314,6 +337,11 @@ impl StateEq for f64 {
     }
 
     #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self.to_bits() != other.to_bits()
+    }
+
+    #[inline]
     fn state_hash(&self, h: &mut StateHasher) {
         h.word(self.to_bits());
     }
@@ -325,6 +353,11 @@ impl<T: ?Sized> StateEq for std::marker::PhantomData<T> {
         None
     }
 
+    #[inline]
+    fn state_ne(&self, _: &Self) -> bool {
+        false
+    }
+
     fn state_hash(&self, _: &mut StateHasher) {}
 }
 
@@ -332,6 +365,11 @@ impl<T: StateEq + ?Sized> StateEq for &T {
     #[inline]
     fn state_diff(&self, other: &Self) -> Option<Diff> {
         (**self).state_diff(*other)
+    }
+
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        (**self).state_ne(*other)
     }
 
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
@@ -351,6 +389,11 @@ impl<T: StateEq + ?Sized> StateEq for std::sync::Arc<T> {
             return None;
         }
         (**self).state_diff(&**other)
+    }
+
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        !std::sync::Arc::ptr_eq(self, other) && (**self).state_ne(&**other)
     }
 
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
@@ -446,6 +489,11 @@ impl<T: StateEq> StateEq for Shared<T> {
         (*self.0).state_diff(&*other.0)
     }
 
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        !std::sync::Arc::ptr_eq(&self.0, &other.0) && (*self.0).state_ne(&*other.0)
+    }
+
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
         if !std::sync::Arc::ptr_eq(&self.0, &other.0) {
             (*self.0).state_diffs(&*other.0, out);
@@ -462,6 +510,11 @@ impl<T: StateEq + ?Sized> StateEq for Box<T> {
     #[inline]
     fn state_diff(&self, other: &Self) -> Option<Diff> {
         (**self).state_diff(&**other)
+    }
+
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        (**self).state_ne(&**other)
     }
 
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
@@ -485,6 +538,15 @@ impl<T: StateEq> StateEq for Option<T> {
                 if a.is_some() { "Some" } else { "None" },
                 if b.is_some() { "Some" } else { "None" }
             ))),
+        }
+    }
+
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Some(a), Some(b)) => a.state_ne(b),
+            (None, None) => false,
+            _ => true,
         }
     }
 
@@ -592,6 +654,11 @@ impl<T: StateEq> StateEq for [T] {
         sequence(self.len(), other.len(), self.iter().zip(other))
     }
 
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self.len() != other.len() || self.iter().zip(other).any(|(a, b)| a.state_ne(b))
+    }
+
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
         sequence_all(self.len(), other.len(), self.iter().zip(other), out);
     }
@@ -607,6 +674,11 @@ impl<T: StateEq, const N: usize> StateEq for [T; N] {
     #[inline]
     fn state_diff(&self, other: &Self) -> Option<Diff> {
         self[..].state_diff(&other[..])
+    }
+
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self[..].state_ne(&other[..])
     }
 
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
@@ -625,6 +697,11 @@ impl<T: StateEq> StateEq for Vec<T> {
         self[..].state_diff(&other[..])
     }
 
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self[..].state_ne(&other[..])
+    }
+
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
         self[..].state_diffs(&other[..], out);
     }
@@ -638,6 +715,10 @@ impl<T: StateEq> StateEq for Vec<T> {
 impl<T: StateEq> StateEq for VecDeque<T> {
     fn state_diff(&self, other: &Self) -> Option<Diff> {
         sequence(self.len(), other.len(), self.iter().zip(other))
+    }
+
+    fn state_ne(&self, other: &Self) -> bool {
+        self.len() != other.len() || self.iter().zip(other).any(|(a, b)| a.state_ne(b))
     }
 
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
@@ -654,16 +735,19 @@ impl<T: StateEq> StateEq for VecDeque<T> {
 
 impl<K: Ord + Hash + Debug, V: StateEq> StateEq for BTreeMap<K, V> {
     fn state_diff(&self, other: &Self) -> Option<Diff> {
-        if self.len() == other.len()
-            && self
-                .iter()
-                .zip(other.iter())
-                .all(|((k1, v1), (k2, v2))| k1 == k2 && v1.state_diff(v2).is_none())
-        {
+        if !self.state_ne(other) {
             return None;
         }
         map(self.len(), other.len(), self.iter(), |k| other.get(k))
             .or_else(|| map(other.len(), self.len(), other.iter(), |k| self.get(k)))
+    }
+
+    fn state_ne(&self, other: &Self) -> bool {
+        self.len() != other.len()
+            || self
+                .iter()
+                .zip(other.iter())
+                .any(|((k1, v1), (k2, v2))| k1 != k2 || v1.state_ne(v2))
     }
 
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
@@ -684,6 +768,13 @@ impl<K: Eq + Hash + Debug, V: StateEq, S: BuildHasher> StateEq for HashMap<K, V,
     fn state_diff(&self, other: &Self) -> Option<Diff> {
         map(self.len(), other.len(), self.iter(), |k| other.get(k))
             .or_else(|| map(other.len(), self.len(), other.iter(), |k| self.get(k)))
+    }
+
+    fn state_ne(&self, other: &Self) -> bool {
+        self.len() != other.len()
+            || self
+                .iter()
+                .any(|(k, a)| other.get(k).is_none_or(|b| a.state_ne(b)))
     }
 
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
@@ -761,6 +852,10 @@ impl<K: Ord + Hash + Debug> StateEq for BTreeSet<K> {
         set(self.iter(), |k| other.contains(k)).or_else(|| set(other.iter(), |k| self.contains(k)))
     }
 
+    fn state_ne(&self, other: &Self) -> bool {
+        self != other
+    }
+
     fn state_hash(&self, h: &mut StateHasher) {
         h.word(self.len() as u64);
         for k in self {
@@ -772,6 +867,10 @@ impl<K: Ord + Hash + Debug> StateEq for BTreeSet<K> {
 impl<K: Eq + Hash + Debug, S: BuildHasher> StateEq for HashSet<K, S> {
     fn state_diff(&self, other: &Self) -> Option<Diff> {
         set(self.iter(), |k| other.contains(k)).or_else(|| set(other.iter(), |k| self.contains(k)))
+    }
+
+    fn state_ne(&self, other: &Self) -> bool {
+        self.len() != other.len() || self.iter().any(|k| !other.contains(k))
     }
 
     fn state_hash(&self, h: &mut StateHasher) {
@@ -802,6 +901,16 @@ macro_rules! tuple {
                     }
                 )*
                 None
+            }
+
+            #[inline]
+            fn state_ne(&self, other: &Self) -> bool {
+                $(
+                    if self.$n.state_ne(&other.$n) {
+                        return true;
+                    }
+                )*
+                false
             }
 
             fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
@@ -1009,5 +1118,40 @@ mod tests {
         m3.insert(50, 50.5);
         assert_ne!(hash(&m1), hash(&m3));
         assert_ne!(hash(&Some(0u32)), hash(&None::<u32>));
+    }
+
+    #[test]
+    fn state_ne_matches_state_diff_across_types() {
+        use std::collections::BTreeMap;
+
+        let a = outer(1.0, vec![1, 2], vec![]);
+        assert!(!a.state_ne(&outer(1.0, vec![1, 2], vec![9])));
+        assert!(a.state_ne(&outer(1.0, vec![1, 3], vec![])));
+        assert!(outer(0.0, vec![], vec![]).state_ne(&outer(-0.0, vec![], vec![])));
+        let nan = f32::from_bits(0x7FC0_0001);
+        assert!(!outer(nan, vec![], vec![]).state_ne(&outer(nan, vec![], vec![])));
+        assert!(outer(nan, vec![], vec![]).state_ne(&outer(f32::NAN, vec![], vec![])));
+        assert!(c_like().state_ne(&Outer {
+            e: E::A(0),
+            ..c_like()
+        }));
+
+        let s1 = Shared::new(vec![1u32, 2, 3]);
+        let s2 = s1.clone();
+        let s3 = Shared::new(vec![1u32, 2, 4]);
+        assert!(!s1.state_ne(&s2));
+        assert!(s1.state_ne(&s3));
+
+        let b1: BTreeMap<u32, f32> = [(1, 0.0), (2, 1.0)].into();
+        let b2: BTreeMap<u32, f32> = [(1, -0.0), (2, 1.0)].into();
+        let b3: BTreeMap<u32, f32> = [(1, 0.0), (2, 1.0)].into();
+        assert!(!b1.state_ne(&b3));
+        assert!(b1.state_ne(&b2));
+
+        let m1: HashMap<u32, f32> = [(1, 1.0), (2, 2.0)].into();
+        let m2: HashMap<u32, f32> = [(2, 2.0), (1, 1.0)].into();
+        let m3: HashMap<u32, f32> = [(2, 2.0), (1, -1.0)].into();
+        assert!(!m1.state_ne(&m2));
+        assert!(m1.state_ne(&m3));
     }
 }

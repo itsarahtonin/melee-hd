@@ -210,6 +210,29 @@ pub(crate) fn swap_fitting_spare<T>(buf: &mut Vec<T>, spares: &mut Vec<Vec<T>>, 
     }
 }
 
+/// Like [`swap_fitting_spare`], but only borrows a spare buffer when one actually satisfies
+/// `needed` (`cap >= needed`), avoiding stealing a smaller spare that a subsequent smaller slot
+/// could reuse without growing.
+fn swap_only_if_fits<T>(buf: &mut Vec<T>, spares: &mut Vec<Vec<T>>, needed: usize) {
+    if buf.capacity() >= needed {
+        return;
+    }
+    let best = spares
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.capacity() >= needed)
+        .min_by_key(|(_, v)| v.capacity())
+        .map(|(i, _)| i);
+    if let Some(i) = best {
+        let mut replacement = spares.swap_remove(i);
+        std::mem::swap(buf, &mut replacement);
+        if replacement.capacity() > 0 && spares.len() < spares.capacity() {
+            replacement.clear();
+            spares.push(replacement);
+        }
+    }
+}
+
 /// Rearranges backing `Vec<E>` buffers across `dst[..shared]` (and `spares`) before `clone_from`
 /// so arbitrary k-way capacity permutations (e.g. `[16, 8, 4]` -> `[8, 4, 16]`) reuse existing
 /// allocations with zero heap allocations. Fast-paths in O(shared) when every slot already fits.
@@ -285,12 +308,12 @@ pub(crate) fn match_slot_capacities<T, E>(
                 let (left, right) = dst.split_at_mut(hi);
                 std::mem::swap(vec_mut(&mut left[lo]), vec_mut(&mut right[0]));
             }
-            swap_fitting_spare(vec_mut(&mut dst[i]), spares, max_need);
+            swap_only_if_fits(vec_mut(&mut dst[i]), spares, max_need);
         }
     }
     for i in tracked..shared {
         let needed = src_len(&src[i]);
-        swap_fitting_spare(vec_mut(&mut dst[i]), spares, needed);
+        swap_only_if_fits(vec_mut(&mut dst[i]), spares, needed);
     }
 }
 
@@ -1581,5 +1604,19 @@ mod tests {
             assert_eq!(dst[1].as_ptr(), big_ptr);
             assert!(dst[1].capacity() >= src[1].len());
         }
+    }
+
+    #[test]
+    fn match_slot_capacities_does_not_steal_non_fitting_spare_from_smaller_slot() {
+        let mut dst: Vec<Vec<u32>> = vec![Vec::with_capacity(16), Vec::with_capacity(4)];
+        let src: Vec<Vec<u32>> = vec![vec![1u32; 32], vec![2u32; 17]];
+        let spare: Vec<u32> = Vec::with_capacity(18);
+        let spare_ptr = spare.as_ptr();
+        let mut spares = vec![spare];
+        super::match_slot_capacities(&mut dst, &src, &mut spares, |v| v, Vec::len);
+        // Slot 0 (need 32) cannot fit in spare (cap 18) and will grow anyway, so it must leave
+        // the cap-18 spare intact for slot 1 (need 17), saving one heap allocation.
+        assert_eq!(dst[1].as_ptr(), spare_ptr);
+        assert!(dst[1].capacity() >= src[1].len());
     }
 }

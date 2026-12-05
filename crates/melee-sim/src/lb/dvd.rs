@@ -156,12 +156,10 @@ pub struct Dvd {
     pub memory: LbMemory,
     pub heaps: LbHeaps,
     pub cache: PreloadCache,
-    #[clone_from(if_changed)]
-    pub sizes: Vec<(i32, u32)>,
+    pub sizes: crate::state_eq::Shared<Vec<(i32, u32)>>,
     /// The disc entries of the files a game cache may preload, by name
     /// (`DVDConvertPathToEntrynum`).
-    #[clone_from(if_changed)]
-    pub names: Vec<(String, i32)>,
+    pub names: crate::state_eq::Shared<Vec<(String, i32)>>,
     /// The preloads' reads into main memory since the heap's image last took them up
     /// ([`crate::game::state::Running::image_preload_reads`]): each block, its length and the
     /// file's disc entry (-1 for an `HSD_Archive` block, which a parse fills). Not memory of
