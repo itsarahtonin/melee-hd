@@ -101,6 +101,18 @@ impl Counts {
     }
 }
 
+/// Splits an XF write starting at `addr` into valid 16-word FIFO packets within the 16-bit XF
+/// address space (`0x0000..=0xFFFF`). Empty slices and addresses past `0xFFFF` yield nothing.
+pub fn xf_chunks(addr: u32, words: &[u32]) -> impl Iterator<Item = (u16, &[u32])> {
+    let start = usize::try_from(addr).unwrap_or(usize::MAX);
+    let avail = 0x1_0000usize.saturating_sub(start);
+    let clamped = &words[..words.len().min(avail)];
+    clamped
+        .chunks(16)
+        .enumerate()
+        .map(move |(i, chunk)| ((start + i * 16) as u16, chunk))
+}
+
 impl Records {
     pub fn clear(&mut self) {
         self.ops.clear();
@@ -118,16 +130,15 @@ impl Records {
     }
 
     /// Adds an XF write of `words` from `addr`, split into at most 16-word FIFO packets.
-    pub fn xf(&mut self, mut addr: u16, words: &[u32]) {
-        for chunk in words.chunks(16) {
+    pub fn xf(&mut self, addr: u16, words: &[u32]) {
+        for (chunk_addr, chunk) in xf_chunks(u32::from(addr), words) {
             let at = self.words.len() as u32;
             self.words.extend_from_slice(chunk);
             self.ops.push(Op::Xf {
-                addr,
+                addr: chunk_addr,
                 len: chunk.len() as u16,
                 at,
             });
-            addr = addr.wrapping_add(chunk.len() as u16);
         }
     }
 
@@ -522,5 +533,24 @@ mod tests {
         for (i, &w) in words.iter().enumerate() {
             assert_eq!(sa.xf[0x0010 + i], w);
         }
+
+        // Writes crossing 0xFFFF stop at the end of XF address space instead of wrapping to 0.
+        let mut wrap_r = Records::default();
+        let tail = [0xDEAD_BEEF; 20];
+        wrap_r.xf(0xFFF8, &tail);
+        assert_eq!(wrap_r.len(), 1);
+        assert!(matches!(
+            wrap_r.ops[0],
+            Op::Xf {
+                addr: 0xFFF8,
+                len: 8,
+                ..
+            }
+        ));
+        let (mut wa, mut wb) = (State::new(), State::new());
+        wa.feed(&ZeroMem, &wrap_r.encode(), &mut Vec::new(), false);
+        wb.run_records(&ZeroMem, &wrap_r, &mut Vec::new(), false, &mut counts);
+        assert_eq!(wa.xf, wb.xf);
+        assert_eq!(wa.xf[0], 0);
     }
 }

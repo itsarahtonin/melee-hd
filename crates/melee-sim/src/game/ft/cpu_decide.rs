@@ -1044,13 +1044,12 @@ impl Running<'_> {
         let geo = self.game.geometry.as_ref().expect("no collision geometry");
         let same_island = me.ground_or_air != GroundOrAir::Air
             && p.ground_or_air != GroundOrAir::Air
-            && geo
-                .island_of_line(me.coll_data.floor.index)
-                .is_some_and(|i| geo.island_of_line(p.coll_data.floor.index) == Some(i));
+            && p_island.is_some()
+            && geo.island_of_line(me.coll_data.floor.index) == p_island;
         if same_island || matches!(me.motion_id, 252 | 253) {
             return;
         }
-        let Some(island) = geo.island_of_line(p.coll_data.floor.index) else {
+        let Some(island) = p_island else {
             return;
         };
         let isl = *geo.island(island);

@@ -275,14 +275,20 @@ impl Gx {
     pub(crate) fn write_xf_words(&mut self, addr: u32, words: &[u32]) {
         match &mut self.records {
             None => {
-                self.fifo.push(0x10);
-                let head = ((words.len() as u32 - 1) << 16) | (addr & 0xFFFF);
-                self.fifo.extend_from_slice(&head.to_be_bytes());
-                for w in words {
-                    self.fifo.extend_from_slice(&w.to_be_bytes());
+                for (chunk_addr, chunk) in melee_gx::records::xf_chunks(addr, words) {
+                    self.fifo.push(0x10);
+                    let head = ((chunk.len() as u32 - 1) << 16) | u32::from(chunk_addr);
+                    self.fifo.extend_from_slice(&head.to_be_bytes());
+                    for w in chunk {
+                        self.fifo.extend_from_slice(&w.to_be_bytes());
+                    }
                 }
             }
-            Some(r) => r.xf(addr as u16, words),
+            Some(r) => {
+                if let Ok(a) = u16::try_from(addr) {
+                    r.xf(a, words);
+                }
+            }
         }
     }
 
