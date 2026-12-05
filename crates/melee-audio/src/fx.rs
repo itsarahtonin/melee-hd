@@ -236,8 +236,10 @@ impl ReverbStd {
         };
         let damping = p.damping.max(0.05);
         let damping = 1.0f32 - (0.05f32 + 0.8f32 * damping);
-        let pre_delay_time = if p.pre_delay != 0.0 {
-            (32000.0f32 * p.pre_delay) as usize
+        const MAX_PRE_DELAY_SAMPLES: usize = 32_000 * 10;
+        let pre_delay_time = if p.pre_delay.is_finite() && p.pre_delay > 0.0 {
+            let samples = (32000.0f32 * p.pre_delay).min(MAX_PRE_DELAY_SAMPLES as f32) as usize;
+            if samples == 1 { 2 } else { samples }
         } else {
             0
         };
@@ -455,13 +457,17 @@ impl Delay {
     #[doc(alias = "AXFXDelayInit")]
     #[doc(alias = "AXFXDelaySettings")]
     pub fn new(p: &DelayParams) -> Delay {
-        let size: [u32; 3] =
-            std::array::from_fn(|k| (((p.delay[k] - 5) << 5) + 0x9F) / SAMPLES as u32);
+        const MAX_DELAY_FRAMES: u32 = 4096;
+        let size: [u32; 3] = std::array::from_fn(|k| {
+            let ms = p.delay[k].saturating_sub(5);
+            let frames = ms.saturating_mul(32).saturating_add(0x9F) / SAMPLES as u32;
+            frames.clamp(1, MAX_DELAY_FRAMES)
+        });
         Delay {
             size,
             pos: [0; 3],
-            feedback: std::array::from_fn(|k| (p.feedback[k] << 7) / 100),
-            output: std::array::from_fn(|k| (p.output[k] << 7) / 100),
+            feedback: std::array::from_fn(|k| p.feedback[k].saturating_mul(128) / 100),
+            output: std::array::from_fn(|k| p.output[k].saturating_mul(128) / 100),
             lines: std::array::from_fn(|k| vec![0; size[k] as usize * SAMPLES]),
         }
     }
@@ -660,5 +666,23 @@ mod tests {
 
         // Zero-sized Delay line must return None instead of panicking on process().
         assert!(Effect::from_memory(&boot, 0x8000_0002, 0x8000_0400).is_none());
+    }
+
+    #[test]
+    fn public_fx_constructors_handle_extreme_and_small_parameters_without_panicking() {
+        let mut bufs = [1234i32; 3 * SAMPLES];
+        for pre_delay in [0.0, 1.0 / 32000.0, -1.0, f32::NAN, f32::INFINITY, 1e9] {
+            let mut r = ReverbStd::new(&ReverbStdParams {
+                pre_delay,
+                ..ReverbStdParams::MELEE
+            });
+            r.process(&mut bufs);
+        }
+        let mut d = Delay::new(&DelayParams {
+            delay: [0, 5, u32::MAX],
+            feedback: [0, 100, u32::MAX],
+            output: [0, 100, u32::MAX],
+        });
+        d.process(&mut bufs);
     }
 }

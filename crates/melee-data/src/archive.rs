@@ -146,8 +146,9 @@ fn data_block_owned(b: Vec<u8>) -> Arc<Vec<u8>> {
 
 impl Archives {
     pub fn add(&mut self, archive: Archive) -> ArchiveId {
+        let id = u16::try_from(self.list.len()).expect("archive table exceeds u16::MAX");
         self.list.push(Arc::new(archive));
-        ArchiveId((self.list.len() - 1) as u16)
+        ArchiveId(id)
     }
 
     pub fn get(&self, id: ArchiveId) -> &Archive {
@@ -162,8 +163,9 @@ impl Archives {
         if let Some(found) = raw.then(|| self.find_raw_arc(&a.data)).flatten() {
             return found;
         }
+        let id = u16::try_from(self.list.len()).expect("archive table exceeds u16::MAX");
         self.list.push(Arc::clone(a));
-        ArchiveId((self.list.len() - 1) as u16)
+        ArchiveId(id)
     }
 
     /// Like [`Archives::find_raw`], short-circuiting byte comparisons when two archives already

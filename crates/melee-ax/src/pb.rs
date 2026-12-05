@@ -80,7 +80,11 @@ impl Pb {
             words(addr, &mut w, &mut buf);
         } else {
             words(addr, &mut w[..LPF], &mut buf);
-            words(addr + 2 * LPF as u32, &mut w[LOOP_COUNTER..], &mut buf);
+            words(
+                addr.wrapping_add(2 * LPF as u32),
+                &mut w[LOOP_COUNTER..],
+                &mut buf,
+            );
         }
         Pb { w }
     }
@@ -102,7 +106,7 @@ impl Pb {
             write_words(bus, addr, &self.w[..LPF], &mut buf);
             write_words(
                 bus,
-                addr + 2 * LPF as u32,
+                addr.wrapping_add(2 * LPF as u32),
                 &self.w[LOOP_COUNTER..],
                 &mut buf,
             );
@@ -111,6 +115,9 @@ impl Pb {
 
     /// Millisecond `ms`'s updates from `updates` (32 pairs of word offset and value).
     pub fn apply_updates(&mut self, ms: usize, updates: &[u16]) {
+        if ms >= 5 {
+            return;
+        }
         let start: usize = self.w[UPDATES_NUM..UPDATES_NUM + ms]
             .iter()
             .map(|&n| usize::from(n))
@@ -119,7 +126,7 @@ impl Pb {
             return;
         }
         let count = usize::from(self.w[UPDATES_NUM + ms]);
-        if count > 32 - start {
+        if count > 32 - start || 2 * (start + count) > updates.len() {
             return;
         }
         for i in start..start + count {

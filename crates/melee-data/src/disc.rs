@@ -11,6 +11,167 @@ use nod::disc::fst::{Fst, Node};
 use crate::nkit::NKitError;
 use nod::read::{DiscOptions, DiscReader, PartitionMeta, PartitionOptions, PartitionReader};
 
+/// Maximum single file size read from a disc into memory (256 MiB; retail Melee's largest file
+/// is under 40 MiB, leaving ample headroom for modded discs while blocking multi-GB OOMs).
+const MAX_DISC_FILE_BYTES: u32 = 256 * 1024 * 1024;
+
+/// Validates CISO, GCZ, WIA, and RVZ container headers before handing `path` to `nod`, catching
+/// zero block sizes, non-monotonic GCZ offset tables, and implausible table counts before `nod`
+/// divides by zero or allocates gigabytes.
+pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
+    const CISO_MAGIC: [u8; 4] = *b"CISO";
+    const GCZ_MAGIC: [u8; 4] = [0x01, 0xC0, 0x0B, 0xB1];
+    const WIA_MAGIC: [u8; 4] = *b"WIA\x01";
+    const RVZ_MAGIC: [u8; 4] = *b"RVZ\x01";
+    const SECTOR_SIZE: u64 = 0x8000;
+    const MAX_BLOCK_SIZE: u32 = 64 * 1024 * 1024;
+    const MAX_GCZ_BLOCKS: u32 = 2_000_000;
+    const MAX_WIA_DISC_SIZE: u32 = 4096;
+    const MAX_WIA_PARTITIONS: u32 = 64;
+    const MAX_WIA_RAW_DATA: u32 = 65_536;
+    const MAX_WIA_GROUPS: u32 = 2_000_000;
+    const MAX_WIA_TABLE_BYTES: u32 = 32 * 1024 * 1024;
+
+    let invalid = |msg: &'static str| {
+        DiscError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+    };
+    let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let le64 = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    let be64 = |b: &[u8], at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap());
+
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let file_len = meta.len();
+    if file_len < 4 {
+        return Ok(());
+    }
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)?;
+
+    if magic == CISO_MAGIC {
+        if file_len < SECTOR_SIZE {
+            return Err(invalid("truncated CISO header"));
+        }
+        let mut bs = [0u8; 4];
+        file.read_exact(&mut bs)?;
+        let block_size = u32::from_le_bytes(bs);
+        if block_size == 0
+            || !u64::from(block_size).is_multiple_of(SECTOR_SIZE)
+            || block_size > MAX_BLOCK_SIZE
+        {
+            return Err(invalid("invalid CISO block size"));
+        }
+    } else if magic == GCZ_MAGIC {
+        if file_len < 32 {
+            return Err(invalid("truncated GCZ header"));
+        }
+        let mut hdr = [0u8; 32];
+        hdr[..4].copy_from_slice(&magic);
+        file.read_exact(&mut hdr[4..])?;
+        let compressed_size = le64(&hdr, 8);
+        let block_size = le32(&hdr, 24);
+        let block_count = le32(&hdr, 28);
+        if block_size == 0 || block_size > MAX_BLOCK_SIZE || block_count > MAX_GCZ_BLOCKS {
+            return Err(invalid("invalid GCZ block geometry"));
+        }
+        let table_bytes = u64::from(block_count)
+            .checked_mul(12)
+            .and_then(|n| n.checked_add(32))
+            .ok_or_else(|| invalid("GCZ table overflow"))?;
+        if table_bytes > file_len {
+            return Err(invalid("truncated GCZ block table"));
+        }
+        if block_count > 0 {
+            const CHUNK: usize = 4096;
+            let mut buf = vec![0u8; (block_count as usize).min(CHUNK) * 8];
+            let mut prev: Option<u64> = None;
+            let mut remaining = block_count as usize;
+            while remaining > 0 {
+                let n = remaining.min(CHUNK);
+                file.read_exact(&mut buf[..n * 8])?;
+                for i in 0..n {
+                    let off = le64(&buf, i * 8) & !(1u64 << 63);
+                    if let Some(p) = prev
+                        && (off < p || off - p > u64::from(block_size))
+                    {
+                        return Err(invalid("corrupt GCZ block offset table"));
+                    }
+                    prev = Some(off);
+                }
+                remaining -= n;
+            }
+            if let Some(last) = prev
+                && (compressed_size < last || compressed_size - last > u64::from(block_size))
+            {
+                return Err(invalid("corrupt GCZ final block span"));
+            }
+        }
+    } else if magic == WIA_MAGIC || magic == RVZ_MAGIC {
+        if file_len < 0x48 {
+            return Err(invalid("truncated WIA/RVZ header"));
+        }
+        let mut hdr = [0u8; 0x48];
+        hdr[..4].copy_from_slice(&magic);
+        file.read_exact(&mut hdr[4..])?;
+        let disc_size = be32(&hdr, 0x0C);
+        if disc_size == 0
+            || disc_size > MAX_WIA_DISC_SIZE
+            || 0x48u64
+                .checked_add(u64::from(disc_size))
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(invalid("invalid WIA/RVZ disc header size"));
+        }
+        let mut disc = [0u8; 0xDC];
+        let to_read = (disc_size as usize).min(disc.len());
+        file.read_exact(&mut disc[..to_read])?;
+        let chunk_size = be32(&disc, 0x0C);
+        if chunk_size < SECTOR_SIZE as u32 || chunk_size > MAX_BLOCK_SIZE {
+            return Err(invalid("invalid WIA/RVZ chunk size"));
+        }
+        let num_partitions = be32(&disc, 0x90);
+        let partition_type_size = be32(&disc, 0x94);
+        let partition_offset = be64(&disc, 0x98);
+        let part_bytes = u64::from(num_partitions)
+            .checked_mul(u64::from(partition_type_size))
+            .ok_or_else(|| invalid("WIA/RVZ partition table overflow"))?;
+        if num_partitions > MAX_WIA_PARTITIONS
+            || partition_offset
+                .checked_add(part_bytes)
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(invalid("corrupt WIA/RVZ partition table"));
+        }
+        let num_raw_data = be32(&disc, 0xB4);
+        let raw_data_offset = be64(&disc, 0xB8);
+        let raw_data_size = be32(&disc, 0xC0);
+        if num_raw_data > MAX_WIA_RAW_DATA
+            || raw_data_size > MAX_WIA_TABLE_BYTES
+            || raw_data_offset
+                .checked_add(u64::from(raw_data_size))
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(invalid("corrupt WIA/RVZ raw data table"));
+        }
+        let num_groups = be32(&disc, 0xC4);
+        let group_offset = be64(&disc, 0xC8);
+        let group_size = be32(&disc, 0xD0);
+        if num_groups > MAX_WIA_GROUPS
+            || group_size > MAX_WIA_TABLE_BYTES
+            || group_offset
+                .checked_add(u64::from(group_size))
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(invalid("corrupt WIA/RVZ group table"));
+        }
+    }
+    Ok(())
+}
+
 /// Game ID and revision of the supported disc.
 pub const GAME_ID: &str = "GALE01";
 pub const REVISION: u8 = 2;
@@ -114,38 +275,64 @@ fn find_fst_node(fst: &Fst<'_>, path: &str) -> Result<Option<(usize, Node)>, Dis
 }
 
 /// Iterates all file nodes in `fst` using a validated directory-bound stack (matching
-/// [`find_fst_node`]), rejecting corrupt directory ends instead of delegating to `nod::Fst::iter`
-/// which can leak stale directory prefixes on corrupt bounds.
+/// [`find_fst_node`]) and a single reusable path buffer, rejecting corrupt directory ends and
+/// path-amplifying trees instead of cloning full prefixes per depth.
 fn walk_fst_files(fst: &Fst<'_>) -> Result<Vec<(i32, String)>, DiscError> {
+    const MAX_FST_DEPTH: usize = 64;
+    const MAX_PATH_LEN: usize = 4096;
+    const MAX_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
+
     if fst.nodes.is_empty() {
         return Err(DiscError::InvalidFst("empty FST"));
     }
     let total = fst.nodes.len();
     let mut out = Vec::new();
-    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut prefix = String::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut total_path_bytes = 0usize;
     for (idx, &node) in fst.nodes.iter().enumerate().skip(1) {
-        while stack.last().is_some_and(|&(_, end)| idx >= end) {
-            stack.pop();
+        while let Some(&(prev_len, end)) = stack.last() {
+            if idx >= end {
+                prefix.truncate(prev_len);
+                stack.pop();
+            } else {
+                break;
+            }
         }
         let parent_end = stack.last().map_or(total, |&(_, end)| end);
         let name = fst
             .get_name(node)
             .map_err(|_| DiscError::InvalidFst("corrupt FST string table"))?;
+        let sep = usize::from(!prefix.is_empty());
+        let path_len = prefix.len().saturating_add(sep).saturating_add(name.len());
+        if path_len > MAX_PATH_LEN {
+            return Err(DiscError::InvalidFst("FST path exceeds maximum length"));
+        }
         if node.is_dir() {
             let end = node.length() as usize;
             if end <= idx || end > parent_end {
                 return Err(DiscError::InvalidFst("corrupt directory bounds"));
             }
-            let prefix = match stack.last() {
-                Some((parent, _)) => format!("{parent}/{name}"),
-                None => name.into_owned(),
-            };
-            stack.push((prefix, end));
+            if stack.len() >= MAX_FST_DEPTH {
+                return Err(DiscError::InvalidFst("FST directory nesting too deep"));
+            }
+            let prev_len = prefix.len();
+            if sep != 0 {
+                prefix.push('/');
+            }
+            prefix.push_str(&name);
+            stack.push((prev_len, end));
         } else {
-            let path = match stack.last() {
-                Some((parent, _)) => format!("{parent}/{name}"),
-                None => name.into_owned(),
-            };
+            total_path_bytes = total_path_bytes.saturating_add(path_len);
+            if total_path_bytes > MAX_TOTAL_PATH_BYTES {
+                return Err(DiscError::InvalidFst("FST paths exceed total size budget"));
+            }
+            let mut path = String::with_capacity(path_len);
+            if !prefix.is_empty() {
+                path.push_str(&prefix);
+                path.push('/');
+            }
+            path.push_str(&name);
             out.push((idx as i32, path));
         }
     }
@@ -176,8 +363,21 @@ fn preflight_meta(partition: &mut dyn PartitionReader) -> Result<(), DiscError> 
     let dol_off = u64::from(be32(&boot, 0x420)) << shift;
     let fst_off = u64::from(be32(&boot, 0x424)) << shift;
     let fst_size = u64::from(be32(&boot, 0x428)) << shift;
-    if fst_size > MAX_FST || fst_off.checked_add(fst_size).is_none_or(|e| e > disc_len) {
+    if !(12..=MAX_FST).contains(&fst_size)
+        || fst_off.checked_add(fst_size).is_none_or(|e| e > disc_len)
+    {
         return Err(invalid("corrupt FST bounds"));
+    }
+    partition.seek(SeekFrom::Start(fst_off))?;
+    let mut fst_root = [0u8; 12];
+    partition.read_exact(&mut fst_root)?;
+    let root_entries = u64::from(be32(&fst_root, 8));
+    if root_entries == 0
+        || root_entries
+            .checked_mul(12)
+            .is_none_or(|bytes| bytes > fst_size)
+    {
+        return Err(invalid("corrupt FST root entry count"));
     }
 
     if APPLOADER_OFF
@@ -232,6 +432,47 @@ fn preflight_meta(partition: &mut dyn PartitionReader) -> Result<(), DiscError> 
     Ok(())
 }
 
+/// Reads a single FST file node from `partition` after checking its size cap and disc span.
+fn read_bounded_file(
+    partition: &mut dyn PartitionReader,
+    node: Node,
+    path: &str,
+) -> Result<Vec<u8>, DiscError> {
+    let len = node.length();
+    if len > MAX_DISC_FILE_BYTES {
+        return Err(DiscError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("disc file {path} exceeds size limit ({len} bytes)"),
+        )));
+    }
+    let offset = node.offset(partition.is_wii());
+    let disc_len = partition.seek(SeekFrom::End(0))?;
+    if offset
+        .checked_add(u64::from(len))
+        .is_none_or(|end| end > disc_len)
+    {
+        return Err(DiscError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("truncated disc file {path}: extends past partition end"),
+        )));
+    }
+    let mut data = Vec::with_capacity((len as usize).min(64 * 1024 * 1024));
+    partition
+        .open_file(node)?
+        .take(u64::from(len))
+        .read_to_end(&mut data)?;
+    if data.len() != len as usize {
+        return Err(DiscError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "truncated disc file {path}: read {} of {len} bytes",
+                data.len()
+            ),
+        )));
+    }
+    Ok(data)
+}
+
 impl BackgroundReader {
     /// Reads `path`'s entry number, file bytes, and the 0..31-byte 32-byte-aligned disc tail past
     /// its end ([`Disc::entrynum`], [`Disc::read_file`], [`Disc::read_after`]).
@@ -244,17 +485,7 @@ impl BackgroundReader {
             .filter(|(_, node)| node.is_file())
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))?;
         let len = node.length();
-        let mut data = Vec::with_capacity((len as usize).min(64 * 1024 * 1024));
-        self.partition.open_file(node)?.read_to_end(&mut data)?;
-        if data.len() != len as usize {
-            return Err(DiscError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!(
-                    "truncated disc file {path}: read {} of {len} bytes",
-                    data.len()
-                ),
-            )));
-        }
+        let data = read_bounded_file(self.partition.as_mut(), node, path)?;
         let offset = node.offset(self.partition.is_wii());
         let tail = read_tail_from(self.partition.as_mut(), offset, len)?;
         Ok((idx as i32, data, tail))
@@ -289,6 +520,8 @@ impl Disc {
     /// Opens a disc image and checks that it is Melee NTSC 1.02, refusing an NKit image of it
     /// ([`DiscError::NKit`]), which nod would open as a disc of another layout.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DiscError> {
+        let path = path.as_ref();
+        preflight_disc_image(path)?;
         let disc = Disc::from_reader(DiscReader::new(path, &DiscOptions::default())?)?;
         match crate::nkit::Header::read(&disc.reader) {
             Ok(None) => Ok(disc),
@@ -371,22 +604,7 @@ impl Disc {
         let (_, node) = find_fst_node(&fst, path)?
             .filter(|(_, node)| node.is_file())
             .ok_or_else(|| DiscError::FileNotFound(path.to_owned()))?;
-        let len = node.length();
-        let mut data = Vec::with_capacity((len as usize).min(64 * 1024 * 1024));
-        self.with_partition(|partition| {
-            partition.open_file(node)?.read_to_end(&mut data)?;
-            Ok(())
-        })?;
-        if data.len() != len as usize {
-            return Err(DiscError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!(
-                    "truncated disc file {path}: read {} of {len} bytes",
-                    data.len()
-                ),
-            )));
-        }
-        Ok(data)
+        self.with_partition(|partition| read_bounded_file(partition, node, path))
     }
 
     /// The bytes a disc read of the file brings past its end (`DVDRead`'s lengths are 32-byte
@@ -628,6 +846,61 @@ mod tests {
             matches!(bg_err, DiscError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
             "expected UnexpectedEof from BackgroundReader, got {bg_err:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_rejects_malformed_compressed_containers_and_deep_fst() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-data-preflight-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. CISO with block_size = 0 (would divide by zero inside nod).
+        let mut ciso = vec![0u8; 0x8000];
+        ciso[0..4].copy_from_slice(b"CISO");
+        let ciso_path = dir.join("bad.ciso");
+        std::fs::write(&ciso_path, &ciso).unwrap();
+        assert!(Disc::open(&ciso_path).is_err());
+
+        // 2. GCZ with non-monotonic block offset table (would underflow inside nod).
+        let mut gcz = vec![0u8; 32 + 2 * 12];
+        gcz[0..4].copy_from_slice(&[0x01, 0xC0, 0x0B, 0xB1]);
+        gcz[8..16].copy_from_slice(&64u64.to_le_bytes()); // compressed_size
+        gcz[24..28].copy_from_slice(&0x4000u32.to_le_bytes()); // block_size
+        gcz[28..32].copy_from_slice(&2u32.to_le_bytes()); // block_count
+        gcz[32..40].copy_from_slice(&100u64.to_le_bytes()); // block 0 off = 100
+        gcz[40..48].copy_from_slice(&50u64.to_le_bytes()); // block 1 off = 50 (< 100!)
+        let gcz_path = dir.join("bad.gcz");
+        std::fs::write(&gcz_path, &gcz).unwrap();
+        assert!(Disc::open(&gcz_path).is_err());
+
+        // 3. RVZ with huge num_groups (would OOM inside nod).
+        let mut rvz = vec![0u8; 0x48 + 0xDC];
+        rvz[0..4].copy_from_slice(b"RVZ\x01");
+        rvz[0x0C..0x10].copy_from_slice(&(0xDCu32).to_be_bytes());
+        rvz[0x48 + 0x0C..0x48 + 0x10].copy_from_slice(&0x8000u32.to_be_bytes()); // chunk_size
+        rvz[0x48 + 0xC4..0x48 + 0xC8].copy_from_slice(&0x1000_0000u32.to_be_bytes()); // num_groups
+        let rvz_path = dir.join("bad.rvz");
+        std::fs::write(&rvz_path, &rvz).unwrap();
+        assert!(Disc::open(&rvz_path).is_err());
+
+        // 4. Path-amplifying deeply nested FST (> 64 levels) rejected cleanly.
+        let depth = 80usize;
+        let total = depth + 2;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&fst_entry(true, 0, 0, total as u32));
+        for d in 0..depth {
+            raw.extend_from_slice(&fst_entry(true, 0, d as u32, total as u32));
+        }
+        raw.extend_from_slice(&fst_entry(false, 0, 0x3000, 16));
+        raw.extend_from_slice(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0");
+        let fst = Fst::new(&raw).unwrap();
+        assert!(matches!(
+            walk_fst_files(&fst),
+            Err(DiscError::InvalidFst(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

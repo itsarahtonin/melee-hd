@@ -107,7 +107,7 @@ impl Ax {
         while done < out.len() {
             let n = (out.len() - done).min(CHUNK);
             let b = &mut buf[..2 * n];
-            bus.read(addr + (2 * done) as u32, b);
+            bus.read(addr.wrapping_add((2 * done) as u32), b);
             for i in 0..n {
                 out[done + i] = be16(b, 2 * i);
             }
@@ -122,7 +122,7 @@ impl Ax {
         while done < out.len() {
             let n = (out.len() - done).min(CHUNK);
             let b = &mut buf[..4 * n];
-            bus.read(addr + (4 * done) as u32, b);
+            bus.read(addr.wrapping_add((4 * done) as u32), b);
             for i in 0..n {
                 out[done + i] = be32(b, 4 * i);
             }
@@ -140,7 +140,7 @@ impl Ax {
             for (i, &s) in samples[done..done + n].iter().enumerate() {
                 b[4 * i..4 * i + 4].copy_from_slice(&s.to_be_bytes());
             }
-            bus.write(addr + (4 * done) as u32, b);
+            bus.write(addr.wrapping_add((4 * done) as u32), b);
             done += n;
         }
     }
@@ -412,10 +412,14 @@ impl Ax {
 
     fn process_pbs(&mut self, bus: &mut dyn Bus, mut addr: u32) {
         const MAX_PBS: usize = 4096;
+        // Upper bound on accelerator sample reads per 5 ms frame (~50x retail 64-voice max) so
+        // corrupt SRC ratios or cyclic PB lists cannot spin for billions of reads.
+        const MAX_FRAME_READS: usize = 2_000_000;
         let has_lpf = self.crc != CRC_EARLY;
         let mut updates = [0u16; 64];
         let mut count = 0usize;
-        while addr != 0 && count < MAX_PBS {
+        let mut reads_left = MAX_FRAME_READS;
+        while addr != 0 && count < MAX_PBS && reads_left > 0 {
             count += 1;
             let mut pb = Pb::read(bus, addr, has_lpf);
             let has_updates = pb.w[pb::UPDATES_NUM..pb::UPDATES_NUM + 5]
@@ -430,27 +434,37 @@ impl Ax {
                 for ms in 0..5 {
                     pb.apply_updates(ms, &updates);
                     let mctrl = self.mix_control(pb.w[pb::MIXER_CONTROL]);
-                    self.voice(bus, &mut pb, ms * 32, mctrl);
+                    self.voice(bus, &mut pb, ms * 32, mctrl, &mut reads_left);
+                    if reads_left == 0 {
+                        break;
+                    }
                 }
             } else if pb.w[pb::RUNNING] == 1 {
                 let mctrl = self.mix_control(pb.w[pb::MIXER_CONTROL]);
                 for ms in 0..5 {
-                    self.voice(bus, &mut pb, ms * 32, mctrl);
+                    self.voice(bus, &mut pb, ms * 32, mctrl, &mut reads_left);
+                    if reads_left == 0 {
+                        break;
+                    }
                 }
             }
             pb.write(bus, addr, has_lpf);
-            addr = hilo(pb.w[pb::NEXT_PB], pb.w[pb::NEXT_PB + 1]);
+            let next = hilo(pb.w[pb::NEXT_PB], pb.w[pb::NEXT_PB + 1]);
+            if next == addr {
+                break;
+            }
+            addr = next;
         }
     }
 
     /// One millisecond (32 samples) of a voice, into the buses from sample `at`.
-    fn voice(&mut self, bus: &dyn Bus, pb: &mut Pb, at: usize, mctrl: u32) {
+    fn voice(&mut self, bus: &dyn Bus, pb: &mut Pb, at: usize, mctrl: u32, reads_left: &mut usize) {
         const N: usize = 32;
         if pb.w[pb::RUNNING] != 1 {
             return;
         }
         let mut samples = [0i16; N];
-        self.input_samples(bus, pb, &mut samples);
+        self.input_samples(bus, pb, &mut samples, reads_left);
         // The volume envelope, signed on the GameCube.
         for s in &mut samples {
             let volume = i32::from(pb.w[pb::VOL_ENV] as i16);
@@ -464,7 +478,10 @@ impl Ax {
             );
             for s in &mut samples {
                 let yn1 = i32::from(pb.w[pb::LPF + 1] as i16);
-                let v = clamp_s16(i64::from((a0 * i32::from(*s) + b0 * yn1) >> 15));
+                let sum = a0
+                    .wrapping_mul(i32::from(*s))
+                    .wrapping_add(b0.wrapping_mul(yn1));
+                let v = clamp_s16(i64::from(sum >> 15));
                 *s = v;
                 pb.w[pb::LPF + 1] = v as u16;
             }
@@ -498,7 +515,13 @@ impl Ax {
     }
 
     /// A voice's samples for one millisecond, read through the accelerator and resampled.
-    fn input_samples(&self, bus: &dyn Bus, pb: &mut Pb, out: &mut [i16; 32]) {
+    fn input_samples(
+        &self,
+        bus: &dyn Bus,
+        pb: &mut Pb,
+        out: &mut [i16; 32],
+        reads_left: &mut usize,
+    ) {
         let mut acc = Accelerator::setup(pb);
         let coeffs = self.coeffs.as_deref().and_then(|c| {
             let off = usize::from(pb.w[pb::COEF_SELECT]).checked_mul(0x200)?;
@@ -512,14 +535,24 @@ impl Ax {
         for (k, l) in last.iter_mut().enumerate() {
             *l = pb.w[pb::SRC_LAST + k] as i16;
         }
-        let mut read = |pb: &mut Pb| acc.read_sample(bus, pb) as i16;
+        let mut read = |pb: &mut Pb| -> Option<i16> {
+            if *reads_left == 0 {
+                return None;
+            }
+            *reads_left -= 1;
+            Some(acc.read_sample(bus, pb) as i16)
+        };
         if let (Some(c), 0) = (coeffs, src_type) {
             let mut temp = last;
             let mut idx = 4u32;
             for o in out.iter_mut() {
                 pos = pos.wrapping_add(ratio);
                 while pos >= 0x10000 {
-                    temp[(idx & 3) as usize] = read(pb);
+                    let Some(sample) = read(pb) else {
+                        pos &= 0xFFFF;
+                        break;
+                    };
+                    temp[(idx & 3) as usize] = sample;
                     idx = idx.wrapping_add(1);
                     pos -= 0x10000;
                 }
@@ -541,7 +574,11 @@ impl Ax {
             for o in out.iter_mut() {
                 pos = pos.wrapping_add(ratio);
                 while pos >= 0x10000 {
-                    temp[(idx & 3) as usize] = read(pb);
+                    let Some(sample) = read(pb) else {
+                        pos &= 0xFFFF;
+                        break;
+                    };
+                    temp[(idx & 3) as usize] = sample;
                     idx = idx.wrapping_add(1);
                     pos -= 0x10000;
                 }
@@ -564,7 +601,7 @@ impl Ax {
             }
         } else {
             for o in out.iter_mut() {
-                *o = read(pb);
+                *o = read(pb).unwrap_or(0);
             }
             last.copy_from_slice(&out[out.len() - 4..]);
         }
@@ -581,7 +618,7 @@ impl Ax {
             for i in 0..3 {
                 Self::write_samples(
                     bus,
-                    write + (i * SAMPLES * 4) as u32,
+                    write.wrapping_add((i * SAMPLES * 4) as u32),
                     &self.buffers[first + i],
                 );
             }
@@ -600,7 +637,7 @@ impl Ax {
         for i in 0..3 {
             Self::write_samples(
                 bus,
-                addr + (i * SAMPLES * 4) as u32,
+                addr.wrapping_add((i * SAMPLES * 4) as u32),
                 &self.buffers[MAIN_L + i],
             );
         }
@@ -631,18 +668,20 @@ impl Ax {
         });
         let frame_bytes = (SAMPLES * 2) as u32;
         let offset = if triggered {
-            let o = self.compressor_pos * frame_bytes;
+            let o = self.compressor_pos.wrapping_mul(frame_bytes);
             self.compressor_pos = release_frames;
             o
         } else if self.compressor_pos != 0 {
             self.compressor_pos -= 1;
             // The release ramps follow the 11 attack ramps.
-            (11 + self.compressor_pos) * frame_bytes
+            11u32
+                .wrapping_add(self.compressor_pos)
+                .wrapping_mul(frame_bytes)
         } else {
             return;
         };
         let mut ramp = [0u16; SAMPLES];
-        Self::read_words_into(bus, table + offset, &mut ramp);
+        Self::read_words_into(bus, table.wrapping_add(offset), &mut ramp);
         for (i, &c) in ramp.iter().enumerate() {
             let c = i64::from(c);
             self.buffers[MAIN_L][i] = ((i64::from(self.buffers[MAIN_L][i]) * c) >> 15) as i32;
@@ -729,7 +768,8 @@ mod tests {
         pb.w[pb::COEF_SELECT] = 999;
         pb.w[pb::SRC_TYPE] = 0;
         let mut out = [0i16; 32];
-        ax.input_samples(&ZeroBus, &mut pb, &mut out);
+        let mut reads_left = 10_000;
+        ax.input_samples(&ZeroBus, &mut pb, &mut out, &mut reads_left);
         assert_eq!(out, [0i16; 32]);
     }
 
@@ -782,5 +822,21 @@ mod tests {
         // PB at 0x100: NEXT_PB points back to 0x100 (words 0..2).
         mem.0[0x100..0x104].copy_from_slice(&0x0000_0100u32.to_be_bytes());
         ax.run(&mut mem, 0, 5);
+
+        // 4. Running PB with extreme SRC_RATIO + LPF + wrapping address terminates cleanly within
+        // the per-frame accelerator read budget without debug arithmetic overflow panics.
+        let mut ax_lpf = Ax::new(0x07F8_8145, None);
+        let mut pb = Pb { w: [0; pb::WORDS] };
+        pb.w[pb::RUNNING] = 1;
+        pb.w[pb::SRC_RATIO] = 0xFFFF;
+        pb.w[pb::SRC_RATIO + 1] = 0xFFFF;
+        pb.w[pb::LPF] = 1;
+        pb.w[pb::LPF + 1] = 0x8000;
+        pb.w[pb::LPF + 2] = 0xFFFF;
+        pb.w[pb::LPF + 3] = 0x8000;
+        pb.apply_updates(5, &[]);
+        pb.apply_updates(0, &[]);
+        pb.write(&mut mem, 0x100, true);
+        ax_lpf.run(&mut mem, 0, 5);
     }
 }

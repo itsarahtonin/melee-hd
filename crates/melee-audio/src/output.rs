@@ -334,6 +334,9 @@ struct Resampler {
     fade_out_rem: usize,
     /// Remaining frames of fade-in when re-priming after an underrun, pause, or cutoff.
     fade_in_rem: usize,
+    /// Last emitted sample before a catch-up cursor skip and remaining ramp frames bridging it.
+    skip_from: [f32; 2],
+    skip_rem: usize,
     /// Whether the next prime should fade in (false on initial cold prime so boot audio is exact).
     need_fade_in: bool,
     /// Smoothed playback gain and its per-frame linear ramp step (~10 ms full-scale).
@@ -368,6 +371,8 @@ impl Resampler {
             fade_len,
             fade_out_rem: 0,
             fade_in_rem: 0,
+            skip_from: [0.0; 2],
+            skip_rem: 0,
             need_fade_in: false,
             gain,
             gain_step,
@@ -388,6 +393,7 @@ impl Resampler {
             }
             self.frac = 0.0;
             self.primed = false;
+            self.skip_rem = 0;
             self.dry = None;
             self.silent = 0.0;
             self.need_fade_in = true;
@@ -407,6 +413,7 @@ impl Resampler {
             r = cutoff;
             self.frac = 0.0;
             self.primed = false;
+            self.skip_rem = 0;
             self.dry = None;
             self.silent = 0.0;
             self.need_fade_in = true;
@@ -433,6 +440,10 @@ impl Resampler {
             meters.dropped.fetch_add(w - start - r, Ordering::Relaxed);
             r = w - start;
             self.frac = 0.0;
+            if self.primed {
+                self.skip_from = self.last_out;
+                self.skip_rem = self.fade_len;
+            }
             meters.skips.fetch_add(1, Ordering::Relaxed);
         }
         if !self.primed && self.fade_out_rem == 0 && w - r >= start {
@@ -502,14 +513,23 @@ impl Resampler {
                     g *= k;
                     self.fade_in_rem -= 1;
                 }
-                let out = [
+                let mut out = [
                     (a[0] + (b[0] - a[0]) * t) * g,
                     (a[1] + (b[1] - a[1]) * t) * g,
                 ];
+                if self.skip_rem > 0 {
+                    let k = self.skip_rem as f32 / (self.fade_len + 1) as f32;
+                    out = [
+                        self.skip_from[0] * k + out[0] * (1.0 - k),
+                        self.skip_from[1] * k + out[1] * (1.0 - k),
+                    ];
+                    self.skip_rem -= 1;
+                }
                 self.last_out = out;
                 out
             } else {
                 self.frac = 0.0;
+                self.skip_rem = 0;
                 if playing {
                     silent_in_loop += 1;
                 }
@@ -1883,6 +1903,44 @@ mod tests {
         assert!(
             (post.last().unwrap()[0] - (-0.5)).abs() < 1e-3,
             "expected settled new timeline -0.5, got {:?}",
+            post.last()
+        );
+    }
+
+    /// A catch-up cursor skip bridges from `last_out` with a short ramp instead of emitting a
+    /// full-scale discontinuity step when opposite-polarity waveforms meet across the jump.
+    #[test]
+    fn catch_up_skip_ramps_smoothly_from_last_sample() {
+        let ring = Arc::new(Ring::new());
+        let mut r = Resampler::new(ring.clone(), RATE);
+        // Prime on +0.5 constant samples.
+        ring.push(&vec![[16_384i16, 16_384i16]; 2000], false);
+        let mut pre = Vec::new();
+        r.fill(128, |s| pre.push(s));
+        assert!(r.primed);
+        let prev_out = pre.last().unwrap()[0];
+        assert!((prev_out - 0.5).abs() < 1e-3);
+
+        // Push a large backlog of -0.5 samples so the next callback triggers a catch-up skip.
+        let skips_before = ring.meters.skips.load(Ordering::Relaxed);
+        ring.push(&vec![[-16_384i16, -16_384i16]; TOO_LONG + 4000], false);
+        let mut post = Vec::new();
+        r.fill(128, |s| post.push(s));
+        assert_eq!(ring.meters.skips.load(Ordering::Relaxed), skips_before + 1);
+
+        // Step from prev_out (+0.5) into post[0] must be ramped, not a ~1.0 hard step.
+        let mut max_step = (post[0][0] - prev_out).abs();
+        for w in post.windows(2) {
+            max_step = max_step.max((w[1][0] - w[0][0]).abs());
+        }
+        assert!(
+            max_step < 0.08,
+            "catch-up skip caused hard click step {max_step} (prev={prev_out}, first={})",
+            post[0][0]
+        );
+        assert!(
+            (post.last().unwrap()[0] - (-0.5)).abs() < 1e-3,
+            "expected settled -0.5 after ramp, got {:?}",
             post.last()
         );
     }

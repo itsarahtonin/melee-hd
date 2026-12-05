@@ -9,8 +9,10 @@
 //! thread of its own while melee-hd's window shows how far it has come, with Cancel
 //! ([`crate::progress`]), or, for a match or replay the command line asks for, prints it.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use melee_data::disc::{GAME_ID, REVISION};
 use melee_data::nkit::{Header, NKitError, Stage, Step};
@@ -66,36 +68,62 @@ fn stamp_for(rvz: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn file_stamp(rvz: &Path, crc32: u32) -> Option<String> {
+fn file_identity(rvz: &Path) -> Option<(u64, u64, u32)> {
     let meta = std::fs::metadata(rvz).ok()?;
     let mtime = meta
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
-    Some(format!(
-        "{} {} {} {crc32:08X}\n",
-        meta.len(),
-        mtime.as_secs(),
-        mtime.subsec_nanos()
-    ))
+    Some((meta.len(), mtime.as_secs(), mtime.subsec_nanos()))
+}
+
+type VerifiedKey = (PathBuf, u64, u64, u32, u32);
+
+fn verified_cache() -> &'static Mutex<HashSet<VerifiedKey>> {
+    static CACHE: OnceLock<Mutex<HashSet<VerifiedKey>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn write_stamp(rvz: &Path, crc32: u32) {
-    if let Some(stamp) = file_stamp(rvz, crc32) {
+    if let Some((len, secs, nanos)) = file_identity(rvz) {
+        let stamp = format!("{len} {secs} {nanos} {crc32:08X}\n");
         let _ = crate::pipelines::write_cache_atomic(&stamp_for(rvz), stamp.as_bytes());
+        verified_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((rvz.to_path_buf(), len, secs, nanos, crc32));
     }
 }
 
 fn stamp_matches(rvz: &Path, crc32: u32) -> bool {
-    let Some(expected) = file_stamp(rvz, crc32) else {
+    let Some((len, secs, nanos)) = file_identity(rvz) else {
         return false;
     };
-    std::fs::read_to_string(stamp_for(rvz)).is_ok_and(|got| got == expected)
+    if verified_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(rvz.to_path_buf(), len, secs, nanos, crc32))
+    {
+        return true;
+    }
+    let expected = format!("{len} {secs} {nanos} {crc32:08X}\n");
+    if std::fs::read_to_string(stamp_for(rvz)).is_ok_and(|got| got == expected) {
+        verified_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((rvz.to_path_buf(), len, secs, nanos, crc32));
+        return true;
+    }
+    false
 }
 
 /// Removes a cached restored RVZ and its verification stamp so the next start re-restores it.
 pub fn invalidate(rvz: &Path) {
+    verified_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(p, ..)| p != rvz);
     let _ = std::fs::remove_file(stamp_for(rvz));
     let _ = std::fs::remove_file(rvz);
 }
@@ -107,15 +135,17 @@ fn restored(path: &Path) -> Option<PathBuf> {
 
 /// [`restored`] with the cache folder `cache`: verifies that the cached RVZ opens as a disc and
 /// matches its verified identity stamp (re-verifying the full CRC32 when the stamp is missing or
-/// stale, and removing corrupt cache files so NKit recovery is never permanently blocked).
+/// stale, and removing corrupt cache files only if the file identity hasn't changed meanwhile so
+/// NKit recovery is never permanently blocked and a newer replacement is never unlinked).
 fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     let header = Header::of(path).ok().flatten()?;
     let rvz = rvz_in(cache, header.crc32);
     if !rvz.is_file() {
         return None;
     }
+    let before = file_identity(&rvz);
     if let Err(e) = melee_data::disc::Disc::open(&rvz) {
-        if !e.is_io() {
+        if !e.is_io() && file_identity(&rvz) == before {
             invalidate(&rvz);
         }
         return None;
@@ -125,11 +155,13 @@ fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     }
     match melee_data::nkit::verify_file(&rvz, header.crc32) {
         Ok(()) => {
-            write_stamp(&rvz, header.crc32);
+            if file_identity(&rvz) == before {
+                write_stamp(&rvz, header.crc32);
+            }
             Some(rvz)
         }
         Err(e) => {
-            if !e.is_io() {
+            if !e.is_io() && file_identity(&rvz) == before {
                 invalidate(&rvz);
             }
             None
@@ -196,7 +228,7 @@ impl Pending {
         let result = std::fs::create_dir_all(self.out.parent().expect("discs/"))
             .map_err(NKitError::Io)
             .and_then(|()| {
-                melee_data::nkit::restore(&self.nkit, &self.out, |step| {
+                melee_data::nkit::restore_expected(&self.nkit, self.crc32, &self.out, |step| {
                     let (what, fraction) = meter(step);
                     tell(what, fraction)
                 })
@@ -215,6 +247,11 @@ impl Pending {
         }
         result.map_err(|e| match e {
             NKitError::Cancelled => None,
+            e if e.is_io() => Some(format!(
+                "couldn't restore {} to {} ({e}).",
+                self.file(),
+                self.out.display()
+            )),
             e => Some(refusal(&e)),
         })
     }

@@ -398,7 +398,7 @@ struct Format {
 }
 
 impl Format {
-    /// A format of our own making.
+    /// A format of our own making (`WAVEFORMATEXTENSIBLE`).
     fn new(rate: u32, channels: u16, sample: Sample) -> Format {
         let bytes = sample.bytes();
         let block = bytes * channels;
@@ -425,6 +425,36 @@ impl Format {
             } else {
                 KSDATAFORMAT_SUBTYPE_PCM
             },
+        };
+        Format {
+            wave,
+            sample,
+            channels: usize::from(channels),
+            rate,
+        }
+    }
+
+    /// Plain `WAVEFORMATEX` format for mono/stereo exclusive drivers that reject
+    /// `WAVE_FORMAT_EXTENSIBLE`.
+    fn plain(rate: u32, channels: u16, sample: Sample) -> Format {
+        let bytes = sample.bytes();
+        let block = bytes * channels;
+        let tag = if sample == Sample::F32 {
+            WAVE_FORMAT_IEEE_FLOAT as u16
+        } else {
+            WAVE_FORMAT_PCM as u16
+        };
+        let wave = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: tag,
+                nChannels: channels,
+                nSamplesPerSec: rate,
+                nAvgBytesPerSec: rate * u32::from(block),
+                nBlockAlign: block,
+                wBitsPerSample: bytes * 8,
+                cbSize: 0,
+            },
+            ..Default::default()
         };
         Format {
             wave,
@@ -478,7 +508,9 @@ impl Format {
         let sample = match (float, pcm, base.wBitsPerSample) {
             (true, _, 32) => Sample::F32,
             (_, true, 16) => Sample::I16,
-            (_, true, 32) => Sample::I32 { bits: valid },
+            (_, true, 32) if valid == 0 || valid <= 32 => Sample::I32 {
+                bits: if valid == 0 { 32 } else { valid },
+            },
             _ => {
                 let bits = base.wBitsPerSample;
                 return Err(format!(
@@ -486,6 +518,14 @@ impl Format {
                 ));
             }
         };
+        let expected_block = base.nChannels.checked_mul(sample.bytes());
+        if expected_block != Some(base.nBlockAlign) {
+            let got = base.nBlockAlign;
+            return Err(format!(
+                "the mix format has mismatched block alignment ({got} bytes for {channels}x{} bytes)",
+                sample.bytes()
+            ));
+        }
         Ok(Format {
             wave,
             sample,
@@ -716,7 +756,12 @@ impl Device {
             let mut candidates = Vec::new();
             for &r in &rates {
                 for &c in &channels {
-                    candidates.extend(samples.iter().map(|&s| Format::new(r, c, s)));
+                    for &s in &samples {
+                        candidates.push(Format::new(r, c, s));
+                        if c <= 2 && !matches!(s, Sample::I32 { bits } if bits != 32) {
+                            candidates.push(Format::plain(r, c, s));
+                        }
+                    }
                 }
             }
             let format = candidates
@@ -741,8 +786,10 @@ impl Device {
             let client = match init(&client, min) {
                 Ok(()) => client,
                 Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
-                    // The period the device can do near the smallest, on a new client.
+                    // The period the device can do near the smallest, on a new client; release
+                    // the rejected client first per WASAPI's alignment retry sequence.
                     let frames = client.GetBufferSize().map_err(err("the buffer size"))?;
+                    drop(client);
                     let client: IAudioClient = device
                         .Activate(CLSCTX_ALL, None)
                         .map_err(err("the audio client"))?;
@@ -769,10 +816,12 @@ impl Device {
         period: u32,
         how: String,
     ) -> Result<Device, String> {
-        // SAFETY: plain COM and kernel calls on this thread's objects.
+        // SAFETY: plain COM and kernel calls on this thread's objects. `event` is bound before
+        // `client` so any early error drops `client` (and its services) before `CloseHandle`.
         unsafe {
             let event =
                 EventHandle(CreateEventW(None, false, false, None).map_err(err("an event"))?);
+            let client = client;
             client
                 .SetEventHandle(event.0)
                 .map_err(err("the stream's event"))?;
@@ -928,8 +977,12 @@ impl Device {
                     };
                     let n = frames as usize;
                     let ch = self.format.channels;
-                    write(&mut resampler, data, n, ch, self.format.sample);
-                    if let Err(e) = self.render.ReleaseBuffer(frames, 0) {
+                    let flags = if write(&mut resampler, data, n, ch, self.format.sample) {
+                        0
+                    } else {
+                        AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+                    };
+                    if let Err(e) = self.render.ReleaseBuffer(frames, flags) {
                         break LoopExit::Error("the device's buffer", e);
                     }
                     written += u64::from(frames);
@@ -952,36 +1005,41 @@ impl Device {
 }
 
 /// Fills `frames` frames of `channels` samples at `data` from the resampler using unaligned-safe
-/// byte writes.
+/// writes into potentially uninitialized WASAPI buffer memory. Returns `false` if the buffer could
+/// not be written and must be released with `AUDCLNT_BUFFERFLAGS_SILENT`.
 ///
 /// # Safety
-/// `data` points at `frames * channels * sample.bytes()` writable bytes.
+/// `data` points at `frames * channels * sample.bytes()` writable bytes (need not be initialized).
 unsafe fn write(
     resampler: &mut Resampler,
     data: *mut u8,
     frames: usize,
     channels: usize,
     sample: Sample,
-) {
+) -> bool {
     if data.is_null() || frames == 0 || channels == 0 {
-        return;
+        return false;
     }
     let Some(total_bytes) = frames
         .checked_mul(channels)
         .and_then(|n| n.checked_mul(usize::from(sample.bytes())))
     else {
-        return;
+        return false;
     };
-    // SAFETY: `data` is non-null and points at `total_bytes` writable bytes; alignment of `u8` is 1.
-    let out = unsafe { std::slice::from_raw_parts_mut(data, total_bytes) };
-    write_bytes(resampler, out, frames, channels, sample);
+    // SAFETY: `data` is non-null and points at `total_bytes` writable bytes; `MaybeUninit<u8>` has
+    // alignment 1 and does not require the backing WASAPI packet memory to be initialized.
+    let out = unsafe {
+        std::slice::from_raw_parts_mut(data.cast::<std::mem::MaybeUninit<u8>>(), total_bytes)
+    };
+    write_uninit(resampler, out, frames, channels, sample);
+    true
 }
 
-/// Fills a raw byte buffer of `frames` frames of `channels` samples in `sample`'s native-endian
-/// format, with no alignment requirement on `out`.
-fn write_bytes(
+/// Fills an uninitialized raw byte buffer of `frames` frames of `channels` samples in `sample`'s
+/// native-endian format, with no alignment or prior initialization requirement on `out`.
+fn write_uninit(
     resampler: &mut Resampler,
-    out: &mut [u8],
+    out: &mut [std::mem::MaybeUninit<u8>],
     frames: usize,
     channels: usize,
     sample: Sample,
@@ -999,9 +1057,26 @@ fn write_bytes(
                     _ => 0.0,
                 };
                 match sample {
-                    Sample::F32 => slot.copy_from_slice(&v.to_ne_bytes()),
-                    Sample::I16 => slot.copy_from_slice(&i16::from_sample(v).to_ne_bytes()),
-                    Sample::I32 { .. } => slot.copy_from_slice(&i32::from_sample(v).to_ne_bytes()),
+                    Sample::F32 => {
+                        for (dst, b) in slot.iter_mut().zip(v.to_ne_bytes()) {
+                            dst.write(b);
+                        }
+                    }
+                    Sample::I16 => {
+                        for (dst, b) in slot.iter_mut().zip(i16::from_sample(v).to_ne_bytes()) {
+                            dst.write(b);
+                        }
+                    }
+                    Sample::I32 { bits } => {
+                        let mut sample_i32 = i32::from_sample(v);
+                        let pad = 32u32.saturating_sub(u32::from(bits));
+                        if pad > 0 && pad < 32 {
+                            sample_i32 &= !((1i32 << pad) - 1);
+                        }
+                        for (dst, b) in slot.iter_mut().zip(sample_i32.to_ne_bytes()) {
+                            dst.write(b);
+                        }
+                    }
                 }
             }
         }
@@ -1029,6 +1104,13 @@ mod tests {
         assert_eq!({ base.cbSize }, 22);
         let samples = f.wave.Samples;
         assert_eq!(unsafe { samples.wValidBitsPerSample }, 24);
+
+        let plain = Format::plain(48_000, 2, Sample::I16);
+        let pbase = plain.wave.Format;
+        assert_eq!({ pbase.wFormatTag }, WAVE_FORMAT_PCM as u16);
+        assert_eq!({ pbase.nBlockAlign }, 4);
+        assert_eq!({ pbase.cbSize }, 0);
+        assert!(Format::from_raw(pbase, None).is_ok());
     }
 
     #[test]
@@ -1055,19 +1137,33 @@ mod tests {
         let mut zero_ch = valid;
         zero_ch.Format.nChannels = 0;
         assert!(Format::from_raw(zero_ch.Format, Some(zero_ch)).is_err());
+
+        // Mismatched nBlockAlign.
+        let mut bad_align = valid;
+        bad_align.Format.nBlockAlign = 4;
+        assert!(Format::from_raw(bad_align.Format, Some(bad_align)).is_err());
     }
 
     #[test]
-    fn write_bytes_handles_unaligned_output_buffers() {
+    fn write_uninit_handles_unaligned_and_24_in_32_buffers() {
         let ring = Arc::new(Ring::new());
         let src = vec![[16_384i16, -16_384i16]; 1200];
         ring.push(&src, false);
-        let mut r = Resampler::new(ring, super::super::RATE);
-        let mut raw = [0xAAu8; 1 + 4 * 2 * 4];
-        write_bytes(&mut r, &mut raw[1..], 4, 2, Sample::F32);
-        let l = f32::from_ne_bytes(raw[1..5].try_into().unwrap());
-        let r_ch = f32::from_ne_bytes(raw[5..9].try_into().unwrap());
+        let mut r = Resampler::new(ring.clone(), super::super::RATE);
+        let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 1 + 4 * 2 * 4];
+        write_uninit(&mut r, &mut raw[1..], 4, 2, Sample::F32);
+        let init: [u8; 8] = std::array::from_fn(|i| unsafe { raw[1 + i].assume_init() });
+        let l = f32::from_ne_bytes(init[0..4].try_into().unwrap());
+        let r_ch = f32::from_ne_bytes(init[4..8].try_into().unwrap());
         assert!((l - 0.5).abs() < 1e-4, "left={l}");
         assert!((r_ch + 0.5).abs() < 1e-4, "right={r_ch}");
+
+        let mut raw24 = [std::mem::MaybeUninit::<u8>::uninit(); 4 * 2 * 4];
+        write_uninit(&mut r, &mut raw24, 4, 2, Sample::I32 { bits: 24 });
+        for chunk in raw24.as_chunks::<4>().0 {
+            let b: [u8; 4] = std::array::from_fn(|i| unsafe { chunk[i].assume_init() });
+            let v = i32::from_ne_bytes(b);
+            assert_eq!(v & 0xFF, 0, "24-in-32 low padding byte must be zeroed");
+        }
     }
 }

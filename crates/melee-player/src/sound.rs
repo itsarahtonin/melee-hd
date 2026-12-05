@@ -112,6 +112,10 @@ pub struct Sound {
     /// the last finished tick.
     dry_start: Duration,
     tick_dry: Duration,
+    /// Music gain and Early SFX flag snapshotted at [`Sound::begin_tick`] so live settings edits
+    /// during long async-load ticks take effect cleanly on the next tick boundary.
+    tick_music: f32,
+    tick_early: bool,
 }
 
 impl Sound {
@@ -129,6 +133,8 @@ impl Sound {
             pushed: 0,
             dry_start: Duration::ZERO,
             tick_dry: Duration::ZERO,
+            tick_music: music_gain(),
+            tick_early: EARLY.load(Ordering::Relaxed),
         }
     }
 
@@ -137,6 +143,8 @@ impl Sound {
         self.samples.clear();
         self.streamed = false;
         self.pushed = 0;
+        self.tick_music = music_gain();
+        self.tick_early = EARLY.load(Ordering::Relaxed);
         self.dry_start = self
             .output
             .as_ref()
@@ -168,8 +176,8 @@ impl Sound {
         {
             return 0;
         }
-        self.mixer.set_music(music_gain());
-        self.mixer.set_early(EARLY.load(Ordering::Relaxed));
+        self.mixer.set_music(self.tick_music);
+        self.mixer.set_early(self.tick_early);
         let prev = self.samples.len();
         let mixed = self.mixer.mix_ready(audio, data, &mut self.samples);
         if mixed > 0 {
@@ -191,7 +199,9 @@ impl Sound {
         data: &Archives,
         long: bool,
     ) {
-        mix_with(&mut self.mixer, audio, data, &mut self.samples);
+        self.mixer.set_music(self.tick_music);
+        self.mixer.set_early(self.tick_early);
+        self.mixer.mix(audio, data, &mut self.samples);
         let whole = long || self.streamed;
         self.push_range(self.pushed, whole);
         self.pushed = self.samples.len();

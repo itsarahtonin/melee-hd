@@ -158,6 +158,8 @@ impl Header {
 
     /// The header of the disc image at `path`, as [`Header::read`].
     pub fn of(path: impl AsRef<Path>) -> Result<Option<Header>, NKitError> {
+        let path = path.as_ref();
+        preflight_path(path)?;
         Header::read(&DiscReader::new(path, &DiscOptions::default())?)
     }
 
@@ -321,6 +323,19 @@ struct Walk<'a> {
     pieces: Vec<Piece>,
 }
 
+/// Validates compressed-disc container headers before calling `nod::DiscReader::new`.
+fn preflight_path(path: &Path) -> Result<(), NKitError> {
+    crate::disc::preflight_disc_image(path).map_err(|e| match e {
+        crate::disc::DiscError::Io(io) => NKitError::Io(io),
+        crate::disc::DiscError::Nod(n) => NKitError::Nod(n),
+        other => NKitError::Io(io::Error::new(io::ErrorKind::InvalidData, other)),
+    })
+}
+
+/// Upper bound on coalesced layout pieces (retail GameCube discs have a few thousand pieces;
+/// capping at 262,144 keeps layout metadata under ~8 MiB even on hostile gap streams).
+const MAX_LAYOUT_PIECES: usize = 262_144;
+
 impl Walk<'_> {
     fn push(&mut self, kind: Kind, len: u64) -> Result<(), NKitError> {
         if len == 0 {
@@ -331,10 +346,26 @@ impl Walk<'_> {
             .checked_add(len)
             .filter(|&end| end <= self.limit)
             .ok_or(NKitError::Damaged("gap encoding"))?;
-        self.pieces.push(Piece {
-            start: self.dst,
-            kind,
-        });
+        let coalesced = self
+            .pieces
+            .last()
+            .is_some_and(|prev| match (prev.kind, kind) {
+                (Kind::Zero, Kind::Zero) | (Kind::Junk, Kind::Junk) => true,
+                (Kind::Fill(a), Kind::Fill(b)) => a == b,
+                (Kind::Image(prev_src), Kind::Image(cur_src)) => {
+                    prev_src.checked_add(self.dst - prev.start) == Some(cur_src)
+                }
+                _ => false,
+            });
+        if !coalesced {
+            if self.pieces.len() >= MAX_LAYOUT_PIECES {
+                return Err(NKitError::Damaged("gap encoding"));
+            }
+            self.pieces.push(Piece {
+                start: self.dst,
+                kind,
+            });
+        }
         self.dst = next;
         Ok(())
     }
@@ -459,6 +490,17 @@ impl Walk<'_> {
 impl Layout {
     /// The retail disc's layout from an NKit image (NKit's `ParseGameCube`).
     fn read(disc: &mut DiscReader, header: Header) -> Result<Layout, NKitError> {
+        Self::read_with_cancel(disc, header, &mut || ControlFlow::Continue(()))
+    }
+
+    fn read_with_cancel(
+        disc: &mut DiscReader,
+        header: Header,
+        cancel: &mut impl FnMut() -> ControlFlow<()>,
+    ) -> Result<Layout, NKitError> {
+        if cancel().is_break() {
+            return Err(NKitError::Cancelled);
+        }
         let len = disc.disc_size();
         let mut image = Image { disc, len };
         let mut boot = [0u8; BOOT];
@@ -503,6 +545,9 @@ impl Layout {
             w.gap(&mut head, fst_at, Some(&files[0]), true, gap)?;
         }
         for (i, f) in files.iter().enumerate() {
+            if i.is_multiple_of(64) && cancel().is_break() {
+                return Err(NKitError::Cancelled);
+            }
             let last = i == files.len() - 1;
             w.src = w.src.max(f.offset);
             let at = fst_at + f.entry + 4;
@@ -624,6 +669,8 @@ impl Restored {
     /// The NKit image at `path` (`.nkit.iso`, or one inside a format nod reads, such as GCZ),
     /// restored.
     pub fn open(path: impl AsRef<Path>) -> Result<Restored, NKitError> {
+        let path = path.as_ref();
+        preflight_path(path)?;
         Restored::new(DiscReader::new(path, &DiscOptions::default())?)
     }
 
@@ -632,6 +679,35 @@ impl Restored {
     pub fn new(mut image: DiscReader) -> Result<Restored, NKitError> {
         let header = Header::read(&image)?.ok_or(NKitError::Damaged("NKit header"))?;
         let layout = Layout::read(&mut image, header)?;
+        Ok(Restored {
+            image,
+            layout: Arc::new(layout),
+        })
+    }
+
+    fn open_with_cancel(
+        path: &Path,
+        expected_crc32: Option<u32>,
+        progress: &mut impl FnMut(Step) -> ControlFlow<()>,
+    ) -> Result<Restored, NKitError> {
+        preflight_path(path)?;
+        let mut image = DiscReader::new(path, &DiscOptions::default())?;
+        let header = Header::read(&image)?.ok_or(NKitError::Damaged("NKit header"))?;
+        if let Some(expected) = expected_crc32
+            && header.crc32 != expected
+        {
+            return Err(NKitError::Mismatch {
+                found: header.crc32,
+                recorded: expected,
+            });
+        }
+        let layout = Layout::read_with_cancel(&mut image, header, &mut || {
+            progress(Step {
+                stage: Stage::Writing,
+                done: 0,
+                of: header.size,
+            })
+        })?;
         Ok(Restored {
             image,
             layout: Arc::new(layout),
@@ -713,9 +789,21 @@ const RVZ_LEVEL: i8 = 5;
 pub fn restore(
     nkit: &Path,
     out: &Path,
-    progress: impl FnMut(Step) -> ControlFlow<()>,
+    mut progress: impl FnMut(Step) -> ControlFlow<()>,
 ) -> Result<(), NKitError> {
-    Restored::open(nkit)?.write_rvz(out, progress)
+    Restored::open_with_cancel(nkit, None, &mut progress)?.write_rvz(out, progress)
+}
+
+/// Like [`restore`], additionally verifying that the opened NKit header still matches
+/// `expected_crc32` before writing to `out` (preventing a swapped source image from being
+/// published under an earlier CRC cache key).
+pub fn restore_expected(
+    nkit: &Path,
+    expected_crc32: u32,
+    out: &Path,
+    mut progress: impl FnMut(Step) -> ControlFlow<()>,
+) -> Result<(), NKitError> {
+    Restored::open_with_cancel(nkit, Some(expected_crc32), &mut progress)?.write_rvz(out, progress)
 }
 
 /// Checks the disc image at `path` against the CRC32 `recorded`, read whole through nod.
@@ -730,6 +818,7 @@ fn verify_file_with(
     recorded: u32,
     mut progress: impl FnMut(Step) -> ControlFlow<()>,
 ) -> Result<(), NKitError> {
+    preflight_path(path)?;
     let mut disc = DiscReader::new(path, &DiscOptions::default())?;
     let size = disc.disc_size();
     let mut crc = crc32fast::Hasher::new();
@@ -980,12 +1069,18 @@ fn acquire_restore_lock(lock_path: &Path) -> Result<Option<std::fs::File>, NKitE
     }
     #[cfg(not(unix))]
     {
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        // Omit FILE_SHARE_DELETE on Windows so `RestoreLock::drop`'s `remove_file` cannot
+        // POSIX-delete the lock file while a sibling process holds an open handle to it.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x1;
+            const FILE_SHARE_WRITE: u32 = 0x2;
+            opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        let lock_file = opts.open(lock_path)?;
         match lock_file.try_lock() {
             Ok(()) => Ok(Some(lock_file)),
             Err(TryLockError::WouldBlock) => Err(io::Error::new(
