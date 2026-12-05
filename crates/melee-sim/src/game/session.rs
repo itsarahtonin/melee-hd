@@ -199,12 +199,14 @@ pub trait Console {
         true
     }
     /// Hints that the session will soon need the disc file at `path`, allowing a live player
-    /// console to read it on a background thread before a tick ingests it.
+    /// console to read and pre-parse it on a background thread before a deterministic barrier
+    /// tick ingests it.
     fn prefetch(&mut self, _path: &str) {}
-    /// Whether `path` can be read via [`Console::file`] (and [`Console::file_after`]) without
-    /// blocking on disc I/O. Synchronous consoles (the oracle, tests) return `true`.
-    fn is_ready(&self, _path: &str) -> bool {
-        true
+    /// Returns an off-thread pre-parsed `.dat`/`.usd` archive `(entrynum, byte_len, archive)` if
+    /// already cached by the host prefetcher, avoiding synchronous disc read and parse work at
+    /// deterministic load barriers without changing `ArchiveId` assignment order or `StateEq`.
+    fn prefetched_archive(&mut self, _path: &str) -> Option<(i32, u32, Archive)> {
+        None
     }
 }
 
@@ -1535,15 +1537,20 @@ impl Session {
         if self.has_archive(name) {
             return;
         }
-        let file = console.file(name);
-        let len = file.bytes.len() as u32;
-        let a = Archive::parse_in(&file.bytes, &console.file_after(name))
-            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let (entrynum, len, a) = if let Some(ready) = console.prefetched_archive(name) {
+            ready
+        } else {
+            let file = console.file(name);
+            let len = file.bytes.len() as u32;
+            let a = Archive::parse_in(&file.bytes, &console.file_after(name))
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            (file.entrynum, len, a)
+        };
         let id = self.data.add(a);
         let files = &mut self.game.ft.data.files;
         files.archives.push((name.to_owned(), id));
         if !files.entries.iter().any(|e| e.0 == name) {
-            files.entries.push((name.to_owned(), file.entrynum, len));
+            files.entries.push((name.to_owned(), entrynum, len));
         }
     }
 
@@ -1694,34 +1701,25 @@ impl Session {
         });
     }
 
-    /// Prefetches unloaded trophy model archives and ingests up to `budget` ready ones per tick,
-    /// or loads all remaining ones synchronously when `barrier` is set right before consumption.
-    fn pace_trophy_models(
-        &mut self,
-        models: &[String],
-        budget: usize,
-        barrier: bool,
-        console: &mut dyn Console,
-    ) {
-        let mut loaded = 0usize;
+    /// Prefetches unloaded trophy model archives off-thread and ingests them in deterministic
+    /// table order only when `barrier` is reached, so host background-thread timing never alters
+    /// `ArchiveId` assignments or `StateEq` hashes.
+    fn pace_trophy_models(&mut self, models: &[String], barrier: bool, console: &mut dyn Console) {
         for name in models {
             if self.has_archive(name) {
                 continue;
             }
             if barrier {
                 self.ensure_archive(name, console);
-            } else if loaded < budget && console.is_ready(name) {
-                self.ensure_archive(name, console);
-                loaded += 1;
             } else {
                 console.prefetch(name);
             }
         }
     }
 
-    /// Prefetches the opposite language's sound bank, `.ssm` slots, and localized archives and
-    /// ingests at most one ready file per tick, or loads all remaining ones synchronously when
-    /// `barrier` is set right before a language change or full-data erase can execute.
+    /// Prefetches the opposite language's sound bank, `.ssm` slots, and localized archives
+    /// off-thread and ingests them in deterministic order only when `barrier` is reached before a
+    /// language change or full-data erase can execute.
     fn pace_other_language_files(
         &mut self,
         other_lang: usize,
@@ -1738,19 +1736,13 @@ impl Session {
             self.ensure_lang_archive(other_us, "TyDatai.usd", "TyDatai.dat", console);
             return;
         }
-        let mut ingested = false;
         if self.game.audio.lang_banks[other_lang].is_none() {
             let path = if other_lang == 0 {
                 SOUND_BANK_JP
             } else {
                 SOUND_BANK
             };
-            if !ingested && console.is_ready(path) {
-                self.ensure_lang_bank(other_lang, console);
-                ingested = true;
-            } else {
-                console.prefetch(path);
-            }
+            console.prefetch(path);
         }
         let dir = if other_us { "audio/us/" } else { "audio/" };
         for slot in [0x33usize, 1, 0x36, 2, 3] {
@@ -1760,13 +1752,7 @@ impl Session {
             let Some((_, name)) = Self::ssm_slot_info(slot, other_us) else {
                 continue;
             };
-            let path = format!("{dir}{name}");
-            if !ingested && console.is_ready(&path) {
-                self.ensure_ssm_slot(slot, other_us, console);
-                ingested = true;
-            } else {
-                console.prefetch(&path);
-            }
+            console.prefetch(&format!("{dir}{name}"));
         }
         for name in [
             if other_us { "IfAll.usd" } else { "IfAll.dat" },
@@ -1776,20 +1762,14 @@ impl Session {
                 "TyDatai.dat"
             },
         ] {
-            if self.has_archive(name) {
-                continue;
-            }
-            if !ingested && console.is_ready(name) {
-                self.ensure_archive(name, console);
-                ingested = true;
-            } else {
+            if !self.has_archive(name) {
                 console.prefetch(name);
             }
         }
     }
 
-    /// Prefetches the Data menu's two movies and songs, ingesting at most one ready file per tick,
-    /// and synchronously ensuring the hovered movie and song once the user can press A/Start.
+    /// Prefetches the Data menu's two movies and songs off-thread and ingests the hovered movie
+    /// and song in deterministic order only once `barrier` is reached (the user can press A/Start).
     fn pace_gallery_movies(&mut self, hovered: u8, barrier: bool, console: &mut dyn Console) {
         let items: [(&str, usize); 2] = if hovered == 0 {
             [
@@ -1806,24 +1786,13 @@ impl Session {
             self.ensure_movie(items[0].0, console);
             self.ensure_song(items[0].1, console);
         }
-        let mut ingested = false;
         for (movie, song) in items {
             if !self.has_movie(movie) {
-                if !ingested && console.is_ready(movie) {
-                    self.ensure_movie(movie, console);
-                    ingested = true;
-                } else {
-                    console.prefetch(movie);
-                }
+                console.prefetch(movie);
             }
             if !self.has_song(song) {
                 let path = format!("audio/{}", crate::lb::audio::HPS_NAMES[song]);
-                if !ingested && console.is_ready(&path) {
-                    self.ensure_song(song, console);
-                    ingested = true;
-                } else {
-                    console.prefetch(&path);
-                }
+                console.prefetch(&path);
             }
         }
     }
@@ -1849,15 +1818,14 @@ impl Session {
         }
     }
 
-    /// Prefetches all `.ssm` sound banks for Sound Test, ingesting up to `budget` ready banks per
-    /// tick, or loading all remaining ones synchronously once the player enters a category's sounds.
-    fn pace_all_ssm(&mut self, us: bool, budget: usize, barrier: bool, console: &mut dyn Console) {
+    /// Prefetches all `.ssm` sound banks for Sound Test off-thread and ingests them in
+    /// deterministic slot order only once `barrier` is reached (the player enters a category).
+    fn pace_all_ssm(&mut self, us: bool, barrier: bool, console: &mut dyn Console) {
         if barrier {
             self.ensure_all_ssm(us, console);
             return;
         }
         let dir = if us { "audio/us/" } else { "audio/" };
-        let mut loaded = 0usize;
         for slot in 0..crate::lb::audio::SSM_NAMES.len() {
             if self.has_ssm_slot(slot, us) {
                 continue;
@@ -1865,13 +1833,7 @@ impl Session {
             let Some((_, name)) = Self::ssm_slot_info(slot, us) else {
                 continue;
             };
-            let path = format!("{dir}{name}");
-            if loaded < budget && console.is_ready(&path) {
-                self.ensure_ssm_slot(slot, us, console);
-                loaded += 1;
-            } else {
-                console.prefetch(&path);
-            }
+            console.prefetch(&format!("{dir}{name}"));
         }
     }
 
@@ -2003,7 +1965,7 @@ impl Session {
                         })
                         .is_some_and(|d| d.view == 2);
                     let us = self.game.audio.lb.ssm_stem_pos == 10;
-                    self.pace_all_ssm(us, 2, barrier, console);
+                    self.pace_all_ssm(us, barrier, console);
                 } else if cur == super::mn::options::LANGUAGE || cur == super::mn::options::ERASE {
                     let other_lang = usize::from(self.game.audio.lb.lang == 0);
                     let barrier = if cur == super::mn::options::LANGUAGE {
@@ -2041,7 +2003,7 @@ impl Session {
                 let l = &self.game.toys.lottery;
                 let barrier = l.drawing != 0 && l.state == 6 && l.state_frames <= 1;
                 let models = all_trophy_model_names(&self.game, &self.data);
-                self.pace_trophy_models(&models, 8, barrier, console);
+                self.pace_trophy_models(&models, barrier, console);
             }
             Some(GameScene::TrophyGallery) => {
                 if !self.any_trophy_model_missing_cached() {
@@ -2092,7 +2054,7 @@ impl Session {
                 } else {
                     owned_trophy_model_names(&self.game, &self.data)
                 };
-                self.pace_trophy_models(&models, 8, editor_barrier, console);
+                self.pace_trophy_models(&models, editor_barrier, console);
             }
             Some(GameScene::OpeningMovie)
                 if self.game.opening.logo_shown && !self.game.opening.preloaded =>
@@ -4499,12 +4461,13 @@ mod tests {
     }
 
     /// Mock console that separates non-blocking `prefetch` hints from synchronous `file` reads,
-    /// returning `is_ready(path) == true` only for paths explicitly marked ready.
+    /// optionally serving pre-parsed archives via `prefetched_archive`.
     struct AsyncMockDisc<'a> {
         disc: &'a melee_data::disc::Disc,
         ready: std::collections::HashSet<String>,
         prefetched: Vec<String>,
         file_calls: Vec<String>,
+        prefetched_archive_hits: Vec<String>,
     }
 
     impl<'a> AsyncMockDisc<'a> {
@@ -4514,6 +4477,7 @@ mod tests {
                 ready: std::collections::HashSet::new(),
                 prefetched: Vec::new(),
                 file_calls: Vec::new(),
+                prefetched_archive_hits: Vec::new(),
             }
         }
     }
@@ -4563,80 +4527,120 @@ mod tests {
             }
         }
 
-        fn is_ready(&self, path: &str) -> bool {
-            self.ready.contains(path.trim_start_matches('/'))
+        fn prefetched_archive(&mut self, path: &str) -> Option<(i32, u32, Archive)> {
+            let path = path.trim_start_matches('/');
+            if !self.ready.remove(path) {
+                return None;
+            }
+            self.prefetched_archive_hits.push(path.to_owned());
+            let entrynum = self
+                .disc
+                .entrynum(path)
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            let bytes = self
+                .disc
+                .read_file(path)
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            let tail = self
+                .disc
+                .read_after(path)
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            let len = bytes.len() as u32;
+            let archive =
+                Archive::parse_in(&bytes, &tail).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+            Some((entrynum, len, archive))
         }
     }
 
     #[test]
     fn trophy_lottery_defers_models_paces_ingestion_and_honors_barrier() {
+        use crate::state_eq::StateEq;
         let Ok(disc_path) = std::env::var("SSBM_DISC") else {
             melee_local_data::skip!("no SSBM_DISC: skipping");
             return;
         };
         let disc = melee_data::disc::Disc::open(&disc_path).expect("disc");
-        let mut console = AsyncMockDisc::new(&disc);
-        let mut s = Session::new(Setup::default());
-        s.boot(&mut console);
-        console.file_calls.clear();
-        console.prefetched.clear();
+        let mut console_a = AsyncMockDisc::new(&disc);
+        let mut s_a = Session::new(Setup::default());
+        s_a.boot(&mut console_a);
+        let mut s_b = s_a.clone();
+        let mut console_b = AsyncMockDisc::new(&disc);
+        console_a.file_calls.clear();
+        console_a.prefetched.clear();
 
-        let models = all_trophy_model_names(&s.game, &s.data);
+        let models = all_trophy_model_names(&s_a.game, &s_a.data);
         assert!(models.len() > 200, "expected ~293 trophy models");
 
         // Scene entry loads only the lightweight scene files and queues trophy models via prefetch.
-        s.ensure_scene_files(
+        s_a.ensure_scene_files(
             GameMode::TrophyLottery.id(),
             GameScene::TrophyLottery,
-            &mut console,
+            &mut console_a,
+        );
+        s_b.ensure_scene_files(
+            GameMode::TrophyLottery.id(),
+            GameScene::TrophyLottery,
+            &mut console_b,
         );
         for name in &models {
             assert!(
-                s.game.ft.data.files.archive_id(name).is_none(),
+                s_a.game.ft.data.files.archive_id(name).is_none(),
                 "{name} must not block scene entry"
             );
         }
-        assert_eq!(console.prefetched.len(), models.len());
+        assert_eq!(console_a.prefetched.len(), models.len());
 
-        // Set scene_info to TrophyLottery and test post-tick pacing with zero ready files.
+        // Set scene_info to TrophyLottery. Pre-barrier ticks only hint prefetch and never mutate
+        // `Session::data` or `files.archives`, even when background prefetch finishes out of order.
         let lot_state = crate::game::gm::registry::states(GameMode::TrophyLottery.id())
             .iter()
             .position(|st| st.scene == GameScene::TrophyLottery)
             .expect("lottery state") as u8;
-        s.game.machine.scene_info = Some((GameMode::TrophyLottery.id(), lot_state));
-        console.file_calls.clear();
-        s.load_post_tick_files(&mut console);
-        assert!(
-            console.file_calls.is_empty(),
-            "zero blocking reads when no prefetched trophy models are ready"
-        );
-
-        // Mark 10 models ready; one tick ingests at most 8.
-        for name in &models[..10] {
-            console.ready.insert(name.clone());
+        s_a.game.machine.scene_info = Some((GameMode::TrophyLottery.id(), lot_state));
+        s_b.game.machine.scene_info = Some((GameMode::TrophyLottery.id(), lot_state));
+        console_a.file_calls.clear();
+        console_b.file_calls.clear();
+        // Mark a reverse-order subset ready ONLY on console_a; state must stay bit-identical to s_b.
+        for name in models.iter().rev().take(10) {
+            console_a.ready.insert(name.clone());
         }
-        s.load_post_tick_files(&mut console);
-        assert_eq!(console.file_calls.len(), 8);
-        assert!(s.game.ft.data.files.archive_id(&models[7]).is_some());
-        assert!(s.game.ft.data.files.archive_id(&models[8]).is_none());
+        s_a.load_post_tick_files(&mut console_a);
+        s_b.load_post_tick_files(&mut console_b);
+        assert!(
+            console_a.file_calls.is_empty() && console_a.prefetched_archive_hits.is_empty(),
+            "pre-barrier ticks must not ingest archives into simulation state"
+        );
+        assert_eq!(s_a.game.state_diff(&s_b.game), None);
 
         // Safety barrier one tick before `lot_reveal` (`drawing != 0 && state == 6 && state_frames <= 1`)
-        // synchronously loads all remaining trophy models even if not yet ready.
-        s.game.toys.lottery.drawing = 1;
-        s.game.toys.lottery.state = 6;
-        s.game.toys.lottery.state_frames = 1;
-        s.load_post_tick_files(&mut console);
+        // ingests all trophy models in deterministic table order, using pre-parsed archives when ready.
+        for s in [&mut s_a, &mut s_b] {
+            s.game.toys.lottery.drawing = 1;
+            s.game.toys.lottery.state = 6;
+            s.game.toys.lottery.state_frames = 1;
+        }
+        s_a.load_post_tick_files(&mut console_a);
+        s_b.load_post_tick_files(&mut console_b);
+        assert_eq!(console_a.prefetched_archive_hits.len(), 10);
+        assert!(console_b.prefetched_archive_hits.is_empty());
         for name in &models {
             assert!(
-                s.game.ft.data.files.archive_id(name).is_some(),
+                s_a.game.ft.data.files.archive_id(name).is_some(),
                 "barrier must ensure {name}"
             );
         }
+        // Regardless of which archives finished prefetching off-thread, both sessions arrive at the
+        // exact same `ArchiveId`s and `StateEq` state.
+        assert_eq!(
+            s_a.game.state_diff(&s_b.game),
+            None,
+            "prefetch readiness timing must never alter simulation state or ArchiveIds"
+        );
 
         // Steady state after all models are loaded makes zero console calls.
-        console.file_calls.clear();
-        s.load_post_tick_files(&mut console);
-        assert!(console.file_calls.is_empty());
+        console_a.file_calls.clear();
+        s_a.load_post_tick_files(&mut console_a);
+        assert!(console_a.file_calls.is_empty());
     }
 
     #[test]
@@ -4656,7 +4660,8 @@ mod tests {
             .expect("menu state") as u8;
         s.game.machine.scene_info = Some((GameMode::Menu.id(), menu_state));
 
-        // Language Options: first tick defers all 8 opposite-language files into prefetch.
+        // Language Options: pre-barrier ticks defer all 8 opposite-language files into prefetch
+        // without mutating simulation state even if some are ready.
         s.game.menu.flow.cur_menu = crate::game::mn::options::LANGUAGE;
         let lang_gobj = s.game.world.create(0, 1, 0);
         s.game.world.init_user_data(
@@ -4683,22 +4688,23 @@ mod tests {
         );
         assert_eq!(console.prefetched.len(), 8);
 
-        // Marking 3 ready ingests only 1 per tick.
         for p in console.prefetched.iter().take(3) {
             console.ready.insert(p.clone());
         }
         s.load_post_tick_files(&mut console);
-        assert_eq!(console.file_calls.len(), 1);
+        assert!(
+            console.file_calls.is_empty(),
+            "pre-barrier Language Options tick must not ingest based on host readiness"
+        );
 
-        // Moving cursor to the other language triggers the barrier so all 8 are ready before A.
+        // Moving cursor to the other language triggers the barrier so all 8 are loaded deterministically.
         s.game.options.menus.get_mut(&0x1000).unwrap().cursor = 0;
         s.load_post_tick_files(&mut console);
-        assert_eq!(console.file_calls.len(), 8);
         assert!(s.game.audio.lang_banks[0].is_some());
         assert!(s.game.ft.data.files.archive_id("IfAll.dat").is_some());
         assert!(s.game.ft.data.files.archive_id("TyDatai.dat").is_some());
 
-        // Sound Test: defers unloaded `.ssm` banks, ingests 2/tick when ready, barriers on view==2.
+        // Sound Test: defers unloaded `.ssm` banks into prefetch and ingests deterministically on view==2.
         s.game.menu.flow.cur_menu = crate::game::mn::sound_test::SOUND_TEST;
         let st_gobj = s.game.world.create(0, 1, 0);
         s.game
@@ -4726,7 +4732,10 @@ mod tests {
             console.ready.insert(p.clone());
         }
         s.load_post_tick_files(&mut console);
-        assert_eq!(console.file_calls.len(), 2);
+        assert!(
+            console.file_calls.is_empty(),
+            "pre-barrier Sound Test tick must not ingest based on host readiness"
+        );
 
         s.game.sound_test.data.get_mut(&0x2000).unwrap().view = 2;
         s.load_post_tick_files(&mut console);

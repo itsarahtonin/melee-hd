@@ -347,16 +347,10 @@ impl Renderer {
         todo.len()
     }
 
-    /// Gives `texture` an id, reusing a free one.
-    fn insert_texture(&mut self, texture: wgpu::Texture, levels: u32, decoded: u64) -> u32 {
-        self.decoded_bytes += decoded;
-        let entry = TexEntry {
-            view: texture.create_view(&Default::default()),
-            _texture: texture,
-            levels,
-            last_used: self.frame,
-            decoded,
-        };
+    /// Gives `entry` an id, reusing a free one.
+    fn insert_tex_entry(&mut self, mut entry: TexEntry) -> u32 {
+        self.decoded_bytes += entry.decoded;
+        entry.last_used = self.frame;
         let free = self
             .textures
             .iter()
@@ -372,6 +366,67 @@ impl Renderer {
                 self.textures.push(Some(entry));
                 (self.textures.len() - 1) as u32
             }
+        }
+    }
+
+    /// Gives `texture` an id, reusing a free one.
+    fn insert_texture(&mut self, texture: wgpu::Texture, levels: u32, decoded: u64) -> u32 {
+        let entry = TexEntry {
+            view: texture.create_view(&Default::default()),
+            _texture: texture,
+            levels,
+            last_used: self.frame,
+            decoded,
+        };
+        self.insert_tex_entry(entry)
+    }
+
+    /// Moves retained EFB-to-texture copies (both GPU-resident textures and CPU-encoded rows,
+    /// along with copy footprints and numbering) from `old` into `self` on the same GPU device so
+    /// mid-session renderer rebuilds (such as toggling MSAA or Fast/Exact) do not lose once-copied
+    /// EFB textures like results-screen portraits or Pokémon Stadium's jumbotron.
+    pub fn share_efb_copies(&mut self, old: &mut Self) {
+        let mut moved = false;
+        for (addr, mut c) in old.gpu_copies.drain() {
+            let new_id = c.id.and_then(|id| {
+                let entry = old.textures.get_mut(id as usize)?.take()?;
+                old.decoded_bytes = old.decoded_bytes.saturating_sub(entry.decoded);
+                Some(self.insert_tex_entry(entry))
+            });
+            let new_scaled = c.scaled.and_then(|(s, k)| {
+                let entry = old.textures.get_mut(s as usize)?.take()?;
+                old.decoded_bytes = old.decoded_bytes.saturating_sub(entry.decoded);
+                Some((self.insert_tex_entry(entry), k))
+            });
+            if new_id.is_some() || new_scaled.is_some() {
+                c.id = new_id;
+                c.scaled = new_scaled;
+                self.gpu_copies.insert(addr, c);
+                moved = true;
+            }
+        }
+        if moved {
+            let textures = &old.textures;
+            old.texture_ids
+                .retain(|_, id| textures[*id as usize].is_some());
+            old.by_content
+                .retain(|_, id| textures[*id as usize].is_some());
+            old.bind_groups
+                .retain(|ids, _| ids.iter().all(|&id| textures[id as usize].is_some()));
+        }
+        if !old.copies.is_empty() {
+            self.copies.append(&mut old.copies);
+            moved = true;
+        }
+        if !old.on_cpu.is_empty() {
+            self.on_cpu.extend(old.on_cpu.drain());
+            moved = true;
+        }
+        self.footprints = std::mem::take(&mut old.footprints);
+        self.copies_made = self.copies_made.max(old.copies_made);
+        if moved {
+            self.hashes.clear();
+            self.materials.clear();
         }
     }
 
@@ -781,7 +836,7 @@ impl Renderer {
 
     /// Reads a GPU copy's texels at the game's size (`c.width` by `c.height`): directly from
     /// `c.id` when present, or by downsampling `c.scaled` when the 1x copy was omitted.
-    fn read_copy_texels(&self, c: &copy::Copied) -> Option<Vec<u8>> {
+    pub(crate) fn read_copy_texels(&self, c: &copy::Copied) -> Option<Vec<u8>> {
         if let Some(id) = c.id {
             let entry = self.textures.get(id as usize)?.as_ref()?;
             return Some(self.read_texture(&entry._texture, c.width, c.height));

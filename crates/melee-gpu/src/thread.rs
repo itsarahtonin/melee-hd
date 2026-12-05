@@ -291,6 +291,24 @@ impl Threaded {
         let gpu_transforms = renderer.gpu_transforms;
         let copies_to_memory = renderer.copies_to_memory.clone();
         let on_cpu = renderer.on_cpu.clone();
+        let footprints = std::mem::take(&mut renderer.footprints);
+        let gpu_copies: FxHashMap<u32, TrackedGpuCopy> = renderer
+            .gpu_copies
+            .iter()
+            .map(|(&addr, c)| {
+                (
+                    addr,
+                    TrackedGpuCopy {
+                        copy: c.copy,
+                        format: c.format,
+                        width: c.width,
+                        height: c.height,
+                        footprint: c.footprint,
+                        last_used: 0,
+                    },
+                )
+            })
+            .collect();
         let efb_scale = renderer.scale;
         let efb_width = renderer.width;
         // Both threads number the copies to textures as the renderer does (copy::Gone).
@@ -369,8 +387,8 @@ impl Threaded {
             arrays: FxHashMap::default(),
             done,
             frames: 0,
-            footprints: copy::Footprints::default(),
-            gpu_copies: FxHashMap::default(),
+            footprints,
+            gpu_copies,
             on_cpu,
             texture_scratch: Vec::new(),
             copies,
@@ -443,7 +461,10 @@ impl Threaded {
 
     /// Stops the threads once they've drawn what was sent, and gives the renderer back.
     pub fn into_renderer(mut self) -> Renderer {
-        self.stop().expect("the render thread")
+        let mut r = self.stop().expect("the render thread");
+        r.footprints = std::mem::take(&mut self.footprints);
+        r.track_copies = true;
+        r
     }
 
     /// The render thread's share of what it and this thread hold, gone once it has ended
@@ -479,8 +500,8 @@ impl Threaded {
 
     /// Makes the renderer's EFB `scale` times the console's tall and `width` wide, between
     /// frames, and clears it with `state` (`Renderer::resize_efb`): on the render thread, in
-    /// its turn after what was sent before. The copies made from the old EFB go with it, so
-    /// this thread forgets where they went.
+    /// its turn after what was sent before. Retained EFB copies stay resident at their recorded
+    /// scale until overwritten.
     pub fn resize_efb(&mut self, state: &State, scale: u32, width: u32) {
         self.changes(state);
         self.batch.packets.push(Packet::Resize {
@@ -492,9 +513,6 @@ impl Threaded {
         if (norm_scale, norm_width) != (self.efb_scale, self.efb_width) {
             self.efb_scale = norm_scale;
             self.efb_width = norm_width;
-            self.footprints = copy::Footprints::default();
-            self.gpu_copies.clear();
-            self.on_cpu.clear();
         }
     }
 
@@ -511,9 +529,6 @@ impl Threaded {
         if (norm_scale, norm_width) != (self.efb_scale, self.efb_width) {
             self.efb_scale = norm_scale;
             self.efb_width = norm_width;
-            self.footprints = copy::Footprints::default();
-            self.gpu_copies.clear();
-            self.on_cpu.clear();
         }
     }
 

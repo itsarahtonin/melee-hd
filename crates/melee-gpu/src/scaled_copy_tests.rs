@@ -156,6 +156,9 @@ fn copies_follow_the_render_scale() {
     let mut worst = [0u32; 6];
     for (scale, width) in VIEWS {
         r.resize_efb(scale, width);
+        // Each view runs an independent format sweep (I4 -> RGB565 -> RGB5A3) at the same test
+        // addresses; clear the previous view's larger RGB5A3 copies so the next view starts fresh.
+        r.forget_memory(0, 0x0400_0000);
         for format in [0, 4, 5] {
             for half in 0..2 {
                 for (n, &(w, h)) in [(80u32, 60u32), (64, 64), (250, 160), (37, 21), (640, 406)]
@@ -366,5 +369,70 @@ fn gpu_copy_reuse_keeps_material_texture_cache() {
         r.materials.stats.textures_kept,
         kept_after_first + 1,
         "reused gpu_copy should hit material texture cache"
+    );
+}
+
+/// Retained scaled-only EFB copies (such as once-copied results-screen portraits or Pokémon
+/// Stadium's jumbotron) must survive both `resize_efb` (scale/aspect changes) and
+/// `share_efb_copies` across a same-device renderer rebuild (MSAA or Fast/Exact toggle) without
+/// losing texels or writing into game RAM.
+#[test]
+fn retained_scaled_copy_survives_resize_efb_and_share_efb_copies() {
+    use melee_gx::texture::{SETIMAGE0, SETIMAGE3, reg};
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    r.resize_efb(2, EFB_WIDTH * 2);
+    let mut rng = Rng(0x5EED_C091_0000_0043);
+    fill(&r, &mut rng, 1);
+    let addr = 0x0040_0000;
+    let (cs, cv) = copy(4, 0, false, [0, 0, 16, 16], addr);
+    r.copy(&cs, cv, &NoMemory);
+    let before_texels = r
+        .read_copy_texels(r.gpu_copies.get(&addr).expect("copy on GPU"))
+        .expect("readback before resize");
+
+    // Resizing the EFB across 3x and 1x must retain the 2x GPU copy intact.
+    r.resize_efb(3, EFB_WIDTH * 3);
+    r.resize_efb(1, EFB_WIDTH);
+    let mut sample = State::new();
+    sample.bp[reg(SETIMAGE0, 0)] = 15 | (15 << 10) | (4 << 20);
+    sample.bp[reg(SETIMAGE3, 0)] = addr >> 5;
+    let (id_after_resize, levels_after_resize, _) = r.texture_resolved(&sample, 0, &NoMemory);
+    assert_eq!(
+        levels_after_resize,
+        1 | (2 << 8),
+        "retained copy keeps its recorded scale across resize_efb"
+    );
+    assert!(r.textures[id_after_resize as usize].is_some());
+    assert_eq!(
+        r.read_copy_texels(r.gpu_copies.get(&addr).expect("copy still on GPU"))
+            .expect("readback after resize"),
+        before_texels
+    );
+
+    // Rebuilding a fresh Renderer on the same wgpu::Device and transferring EFB copies must keep
+    // the exact copy texture accessible on the new renderer and through Threaded::spawn.
+    let mut r2 =
+        crate::Renderer::with_device_efb(r.device.clone(), r.queue.raw().clone(), 1, EFB_WIDTH, 1);
+    r2.share_efb_copies(&mut r);
+    assert!(!r.gpu_copies.contains_key(&addr));
+    let (id_after_share, levels_after_share, _) = r2.texture_resolved(&sample, 0, &NoMemory);
+    assert_eq!(levels_after_share, 1 | (2 << 8));
+    assert!(r2.textures[id_after_share as usize].is_some());
+    assert_eq!(
+        r2.read_copy_texels(r2.gpu_copies.get(&addr).expect("copy moved to r2"))
+            .expect("readback on r2"),
+        before_texels
+    );
+
+    // Round-tripping through Threaded preserves the retained copy across spawn -> into_renderer.
+    let threaded = crate::Threaded::spawn_synced(r2);
+    let r3 = threaded.into_renderer();
+    assert!(r3.gpu_copies.contains_key(&addr));
+    assert_eq!(
+        r3.read_copy_texels(r3.gpu_copies.get(&addr).expect("copy survives Threaded"))
+            .expect("readback after Threaded"),
+        before_texels
     );
 }

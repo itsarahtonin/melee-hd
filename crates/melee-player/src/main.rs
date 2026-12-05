@@ -3213,6 +3213,7 @@ impl App {
             s.registers_from(&o.state);
             old_state = Some(s);
             let mut old_r = o.into_renderer();
+            r.share_efb_copies(&mut old_r);
             if fast {
                 r.share_transforms(&mut old_r);
             }
@@ -5336,6 +5337,7 @@ fn renew(
         s.registers_from(&o.state);
         old_state = Some(s);
         let mut old_r = o.into_renderer();
+        r.share_efb_copies(&mut old_r);
         if fast {
             r.share_transforms(&mut old_r);
         }

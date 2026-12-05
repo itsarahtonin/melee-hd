@@ -195,8 +195,10 @@ pub enum Source<'a> {
 /// A disc file prefetched on the background thread, awaiting consumption by the simulation tick.
 struct Prefetched {
     entrynum: i32,
+    bytes_len: u32,
     bytes: Option<Vec<u8>>,
     tail: Option<Vec<u8>>,
+    archive: Option<melee_data::archive::Archive>,
 }
 
 /// Shared state between the main thread and background prefetch worker.
@@ -262,14 +264,23 @@ impl Prefetch {
                         }
                     }
                     if let Ok((entrynum, bytes, tail)) = reader.read_file_with_tail(&path) {
+                        let bytes_len = bytes.len() as u32;
+                        let is_dat = path.rsplit_once('.').is_some_and(|(_, ext)| {
+                            ext.eq_ignore_ascii_case("dat") || ext.eq_ignore_ascii_case("usd")
+                        });
+                        let archive = is_dat
+                            .then(|| melee_data::archive::Archive::parse_in(&bytes, &tail).ok())
+                            .flatten();
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.wanted.contains(&path) {
                             st.ready.insert(
                                 path,
                                 Prefetched {
                                     entrynum,
+                                    bytes_len,
                                     bytes: Some(bytes),
                                     tail: Some(tail),
+                                    archive,
                                 },
                             );
                         }
@@ -312,14 +323,29 @@ impl Prefetch {
         st.ready.remove(path);
     }
 
-    /// Non-blocking check whether `path`'s bytes are ready in memory. Uses `try_lock` so the
-    /// simulation tick never stalls behind the worker's brief map insert.
+    /// Non-blocking check whether `path`'s bytes are ready in memory (tests).
+    #[cfg(test)]
     pub fn is_ready(&self, path: &str) -> bool {
         let path = path.trim_start_matches('/');
         self.state
             .try_lock()
             .ok()
             .is_some_and(|st| st.ready.get(path).is_some_and(|e| e.bytes.is_some()))
+    }
+
+    /// Consumes a pre-parsed `.dat`/`.usd` archive along with its disc entry number and raw file
+    /// length, dropping the cached raw bytes and tail at once.
+    pub fn take_archive(&mut self, path: &str) -> Option<(i32, u32, melee_data::archive::Archive)> {
+        let path = path.trim_start_matches('/');
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = st.ready.get_mut(path)?;
+        let archive = entry.archive.take()?;
+        let entrynum = entry.entrynum;
+        let bytes_len = entry.bytes_len;
+        st.ready.remove(path);
+        st.wanted.remove(path);
+        self.queued.remove(path);
+        Some((entrynum, bytes_len, archive))
     }
 
     /// Consumes a prefetched file's bytes, retaining only a non-empty 32-byte disc tail (<= 31 B)
@@ -459,8 +485,11 @@ impl session::Console for Live<'_> {
         }
     }
 
-    fn is_ready(&self, path: &str) -> bool {
-        self.prefetch.as_deref().is_none_or(|p| p.is_ready(path))
+    fn prefetched_archive(
+        &mut self,
+        path: &str,
+    ) -> Option<(i32, u32, melee_data::archive::Archive)> {
+        self.prefetch.as_deref_mut()?.take_archive(path)
     }
 
     fn file_after(&mut self, path: &str) -> Vec<u8> {

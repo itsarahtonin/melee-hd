@@ -484,11 +484,12 @@ impl Renderer {
     /// frames, as [`Renderer::with_device_efb`] would make it: a resized window's. Only what
     /// the EFB's size decides is made again: the EFB, its depth and multisampled targets, and
     /// the bind groups of the copies that read it (to textures and to the XFB, whose frames
-    /// are made at each copy's size). The copies made from the old EFB are dropped, as their
-    /// texels are its pixels averaged, with what they wrote to memory and the bind groups
-    /// naming them, so the next copies are made from the new EFB as a new renderer's would be.
-    /// Textures, pipelines (the sample count stays), samplers and buffers are kept. Clear the
-    /// new EFB ([`Renderer::clear_efb`]) before drawing to it.
+    /// are made at each copy's size). Retained EFB-to-texture copies stay resident at their
+    /// recorded scale so once-copied textures (such as results-screen fighter portraits or
+    /// Pokémon Stadium's jumbotron) continue rendering cleanly across resizes until the game
+    /// writes a fresh copy at the new scale. Textures, pipelines (the sample count stays),
+    /// samplers and buffers are kept. Clear the new EFB ([`Renderer::clear_efb`]) before
+    /// drawing to it.
     pub fn resize_efb(&mut self, scale: u32, width: u32) {
         let (scale, width) = (scale.clamp(1, 8), width.max(1));
         if (scale, width) == (self.scale, self.width) {
@@ -508,29 +509,5 @@ impl Renderer {
         self.known = Known::new();
         (self.scale, self.width) = (scale, width);
         self.efb_readback = None;
-        for (_, c) in self.gpu_copies.drain() {
-            if let Some(id) = c.id
-                && let Some(e) = self.textures[id as usize].take()
-            {
-                self.decoded_bytes -= e.decoded;
-            }
-            if let Some((s, _)) = c.scaled
-                && let Some(e) = self.textures[s as usize].take()
-            {
-                self.decoded_bytes -= e.decoded;
-            }
-        }
-        let textures = &self.textures;
-        self.texture_ids
-            .retain(|_, id| textures[*id as usize].is_some());
-        self.by_content
-            .retain(|_, id| textures[*id as usize].is_some());
-        self.bind_groups
-            .retain(|ids, _| ids.iter().all(|&id| textures[id as usize].is_some()));
-        self.copies.clear();
-        self.on_cpu.clear();
-        self.footprints = copy::Footprints::default();
-        self.hashes.clear();
-        self.materials.clear();
     }
 }
