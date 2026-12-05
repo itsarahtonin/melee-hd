@@ -1034,10 +1034,8 @@ impl Running<'_> {
         if self.cpu_island_unsafe(p_island) {
             return;
         }
-        let below = mem(fp::frsp(fp::fsub(reg(ppos.y), 2.0)));
-        let above = mem(fp::frsp(fp::fadd(2.0, reg(ppos.y))));
-        // Either way his position: the floor check only decides which copy.
-        let _ = self.cpu_floor(ppos.x, above, ppos.x, below);
+        // The original calls `cpu_floor(ppos.x, ppos.y + 2, ppos.x, ppos.y - 2)` here and
+        // sets destination to `ppos` in both branches; that search has no persistent side effects.
         self.cpu_set_destination(f, ppos.x, ppos.y, reach);
         let me = &self.game.fighters[f.0];
         let p = &self.game.fighters[partner.0];

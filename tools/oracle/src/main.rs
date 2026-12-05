@@ -483,16 +483,22 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
         key_buf.clear();
         key_buf.extend(fighters.iter().map(|a| (a.0, a.1, a.2, a.3, a.4)));
         let candidates: &[usize] = by_placement.get(&key_buf).map_or(&[], Vec::as_slice);
-        let expected = at.map(|(t, c)| t as i64 + i64::from(count.wrapping_sub(c) as i32));
+        // Maximum drift from the scene-frame-count-predicted tick before treating a frame as
+        // unplaced rather than re-anchoring across a divergent span.
+        const MAX_TICK_DRIFT: i64 = 2;
+        let expected = at.map(|(t, c)| (t, t as i64 + i64::from(count.wrapping_sub(c) as i32)));
         let tick = match expected {
-            Some(e) if !candidates.is_empty() => {
-                // `candidates` is sorted ascending; pick the nearest tick, preferring the earlier
-                // tick on exact ties (matching `Iterator::min_by_key`).
+            Some((prev_t, e)) if !candidates.is_empty() => {
+                // `candidates` is sorted ascending; pick the nearest admissible tick strictly
+                // after `prev_t` within `MAX_TICK_DRIFT` of `e`, preferring earlier on exact ties.
                 let hi = candidates.partition_point(|&t| (t as i64) < e);
-                match (
-                    hi.checked_sub(1).map(|i| candidates[i]),
-                    candidates.get(hi).copied(),
-                ) {
+                let admissible = |t: usize| t > prev_t && (t as i64 - e).abs() <= MAX_TICK_DRIFT;
+                let lo = hi
+                    .checked_sub(1)
+                    .map(|i| candidates[i])
+                    .filter(|&t| admissible(t));
+                let hi_t = candidates.get(hi).copied().filter(|&t| admissible(t));
+                match (lo, hi_t) {
                     (Some(lo), Some(hi_t)) => {
                         if (lo as i64 - e).abs() <= (hi_t as i64 - e).abs() {
                             Some(lo)
@@ -513,7 +519,7 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
         let tick = match tick {
             Some(t) => t,
             None => {
-                if let Some(e) = expected {
+                if let Some((_, e)) = expected {
                     unplaced += 1;
                     if (0..ticks.len() as i64).contains(&e) {
                         unplaced_in_trace += 1;
@@ -538,7 +544,7 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
             parted = Some((*frame, tick));
             break;
         }
-        if !anchored_here && expected != Some(tick as i64) {
+        if !anchored_here && expected.map(|(_, e)| e) != Some(tick as i64) {
             shifted += 1;
         }
         at = Some((tick, *count));

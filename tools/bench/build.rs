@@ -20,14 +20,24 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src");
     if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
         println!("cargo:rerun-if-changed={head}");
+    }
+    if let Some(index) = git(&["rev-parse", "--git-path", "index"]) {
+        println!("cargo:rerun-if-changed={index}");
     }
     if let Some(sym) = git(&["symbolic-ref", "-q", "HEAD"])
         && let Some(ref_path) = git(&["rev-parse", "--git-path", &sym])
     {
         println!("cargo:rerun-if-changed={ref_path}");
     }
-    let rev = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown commit".into());
+    let rev = match git(&["rev-parse", "--short=8", "HEAD"]) {
+        Some(hash) => {
+            let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
+            if dirty { format!("{hash}-dirty") } else { hash }
+        }
+        None => "unknown commit".into(),
+    };
     println!("cargo:rustc-env=MELEE_BENCH_GIT_REV={rev}");
 }
