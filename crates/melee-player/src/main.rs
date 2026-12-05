@@ -2885,7 +2885,7 @@ impl App {
         }
         let Some(f) = &mut self.front else { return };
         f.panel.open = true;
-        f.panel.look_at_save();
+        f.panel.look_at_save_async();
         f.panel.look_at_devices();
         f.panel.recordings.refresh();
         let s = f.panel.settings.clone();
@@ -4128,7 +4128,7 @@ impl App {
         }
         if let Some(v) = &mut self.viewer {
             v.seek = None;
-            v.rewinding = None;
+            v.stop_rewind();
             v.finished = false;
         }
         let at = last.and_then(|l| l.at);
@@ -4265,20 +4265,24 @@ impl App {
                 return None;
             };
             let rewound = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                v.rewind_step(s, self.ticks)
+                v.rewind_slice(s, self.ticks, now + viewer::SEEK_SLICE)
             })) {
-                Ok(f) => f,
+                Ok(step) => step,
                 Err(p) => {
                     self.record_stop(panic_text(&p), report::take_last());
                     return None;
                 }
             };
-            if let Some(f) = rewound {
-                self.ticks -= 1;
-                if !f.draws.is_empty() {
-                    self.draw_frame(&f.draws, now, None);
+            match rewound {
+                viewer::RewindStep::Busy => return Some(ControlFlow::Poll),
+                viewer::RewindStep::Frame(f) => {
+                    self.ticks -= 1;
+                    if !f.draws.is_empty() {
+                        self.draw_frame(&f.draws, now, None);
+                    }
+                    self.keep_still(f);
                 }
-                self.keep_still(f);
+                viewer::RewindStep::AtStart => {}
             }
             let period = match self.speed() {
                 viewer::Speed::Fast => Duration::ZERO,

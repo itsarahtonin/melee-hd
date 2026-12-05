@@ -445,6 +445,28 @@ struct Rewind {
     states: Vec<Run>,
 }
 
+/// An in-progress sliced rewind span build, replaying from keyframe `from` toward `target` across
+/// UI slices so rewinding across a keyframe boundary never freezes the window thread.
+struct RewindBuild {
+    target: u64,
+    from: u64,
+    at: u64,
+    step: u64,
+    states: Vec<Run>,
+    /// Spare `Run` buffers recycled from the previous rewind span via `clone_from`.
+    reuse: Vec<Run>,
+}
+
+/// One slice of [`Viewer::rewind_slice`].
+pub enum RewindStep {
+    /// Still building the rewind span from the preceding keyframe; keep showing the last frame.
+    Busy,
+    /// Reached `now - 1` and produced its frame to show.
+    Frame(Frame),
+    /// Already at tick 1 (the replay's start).
+    AtStart,
+}
+
 /// A seek under way: the session is at `at` ticks, going to `target` ([`Viewer::seek_step`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Seek {
@@ -498,6 +520,7 @@ pub struct Viewer {
     /// Rewinding (held), and when its next step is due.
     pub rewinding: Option<Instant>,
     rewind: Option<Rewind>,
+    rewind_build: Option<RewindBuild>,
     pub seek: Option<Seek>,
     /// The last seek as it finished (its ticks run), once over.
     pub sought: Option<Seek>,
@@ -553,6 +576,7 @@ impl Viewer {
             speed: Speed::Normal,
             rewinding: None,
             rewind: None,
+            rewind_build: None,
             seek: None,
             sought: None,
             plan: Plan {
@@ -694,13 +718,20 @@ impl Viewer {
         )
     }
 
+    /// Stops any active rewind and frees its cached span states (~up to 33 full `Run` clones).
+    pub fn stop_rewind(&mut self) {
+        self.rewinding = None;
+        self.rewind = None;
+        self.rewind_build = None;
+    }
+
     /// The replay's match ended (Sarah, 2026-11-28: "stop without exiting"): it stays on its last
     /// frame, paused, the bar showing, so it can be rewound, sought or stepped back from there.
     /// Nothing reaches the game; a seek back takes it on again.
     pub fn finish(&mut self) {
         self.finished = true;
         self.paused = true;
-        self.rewinding = None;
+        self.stop_rewind();
     }
 
     /// Whether the bar shows at `now`.
@@ -737,14 +768,15 @@ impl Viewer {
         self.sync_last(s);
         let target = target.clamp(1, self.end().max(1));
         self.take_ahead();
-        self.rewinding = None;
-        self.rewind = None;
+        let in_flight_seek = self.seek.is_some();
+        self.stop_rewind();
         self.finished = false;
-        // After a rewind (its mix log off) the mixer is behind and the frames skipped the
-        // warm-up: a keyframe restores them.
+        // After a rewind (its mix log off) or while retargeting an in-flight seek (whose renderer
+        // may have jumped to a keyframe or run quiet ticks), the renderer and mixer are not in a
+        // completed straight-run state: restore from a keyframe and rebuild any modeled copies.
         let rewound = std::mem::take(&mut self.rewound)
             || (s.sound.is_some() && s.game().audio.mix.is_none());
-        let near = target > now && target - now <= WARM_FRAMES && !rewound;
+        let near = target > now && target - now <= WARM_FRAMES && !rewound && !in_flight_seek;
         self.plan = if near {
             // The frames up to now are the straight run's: drawing on keeps them so.
             Plan {
@@ -771,7 +803,11 @@ impl Viewer {
             None => self.screens.known() + 1,
         };
         let k = self.keyframes.at_or_before(first - 1);
-        let from_now = target > now && !rewound && now < first && k.is_none_or(|k| k.tick <= now);
+        let from_now = target > now
+            && !rewound
+            && !in_flight_seek
+            && now < first
+            && k.is_none_or(|k| k.tick <= now);
         let at = if from_now {
             now
         } else {
@@ -907,11 +943,13 @@ impl Viewer {
         Step::Quiet
     }
 
-    /// One step back from `now` ticks while rewinding: the session at `now - 1`, run from the
-    /// nearest state the rewind keeps (kept first, over the keyframe's stretch, if need be) with
-    /// the mix log off and the sound quiet; the tick's frame to show, none at the first tick.
-    pub fn rewind_step(&mut self, s: &mut Session, now: u64) -> Option<Frame> {
-        let target = now.checked_sub(1).filter(|&t| t >= 1)?;
+    /// One step back from `now` ticks while rewinding, slicing span rebuilds at `until` so
+    /// crossing a keyframe boundary never blocks the window thread. Keeps the last shown frame
+    /// until the target state is ready and recycles previous span buffers via `clone_from`.
+    pub fn rewind_slice(&mut self, s: &mut Session, now: u64, until: Instant) -> RewindStep {
+        let Some(target) = now.checked_sub(1).filter(|&t| t >= 1) else {
+            return RewindStep::AtStart;
+        };
         self.finished = false;
         self.rewound = true;
         if let Some(snd) = &mut s.sound {
@@ -924,23 +962,69 @@ impl Viewer {
             .as_ref()
             .is_some_and(|r| r.from < target && target <= r.from + r.step * r.states.len() as u64);
         if !covered {
-            let k = self.keyframes.at_or_before(target - 1)?;
-            restore(s, &k.run);
-            let from = k.tick;
-            let step = (target - from)
-                .div_ceil(MAX_REWIND_STATES as u64)
-                .max(REWIND_EVERY);
-            let mut states = vec![s.run.clone()];
+            let needs_start = self
+                .rewind_build
+                .as_ref()
+                .is_none_or(|b| b.target != target);
+            if needs_start {
+                let Some(k) = self.keyframes.at_or_before(target - 1) else {
+                    return RewindStep::AtStart;
+                };
+                restore(s, &k.run);
+                let from = k.tick;
+                let step = (target - from)
+                    .div_ceil(MAX_REWIND_STATES as u64)
+                    .max(REWIND_EVERY);
+                let mut reuse = self
+                    .rewind
+                    .take()
+                    .map(|r| r.states)
+                    .or_else(|| self.rewind_build.take().map(|b| b.states))
+                    .unwrap_or_default();
+                let first_state = match reuse.pop() {
+                    Some(mut buf) => {
+                        buf.clone_from(&s.run);
+                        buf
+                    }
+                    None => s.run.clone(),
+                };
+                self.rewind_build = Some(RewindBuild {
+                    target,
+                    from,
+                    at: from,
+                    step,
+                    states: vec![first_state],
+                    reuse,
+                });
+            }
+            let b = self.rewind_build.as_mut().expect("rewind build active");
             s.game_mut().objs.display.state_only = true;
-            for t in from + 1..target {
+            while b.at + 1 < b.target {
                 let f = s.tick(none);
                 s.recycle(f);
-                if (t - from).is_multiple_of(step) {
-                    states.push(s.run.clone());
+                b.at += 1;
+                if (b.at - b.from).is_multiple_of(b.step) {
+                    let snap = match b.reuse.pop() {
+                        Some(mut buf) => {
+                            buf.clone_from(&s.run);
+                            buf
+                        }
+                        None => s.run.clone(),
+                    };
+                    b.states.push(snap);
+                }
+                if b.at + 1 < b.target && Instant::now() >= until {
+                    s.game_mut().objs.display.state_only = false;
+                    return RewindStep::Busy;
                 }
             }
             s.game_mut().objs.display.state_only = false;
-            self.rewind = Some(Rewind { from, step, states });
+            let b = self.rewind_build.take().expect("rewind build finished");
+            self.rewind = Some(Rewind {
+                from: b.from,
+                step: b.step,
+                states: b.states,
+            });
         }
         let r = self.rewind.as_ref().expect("the rewind's states");
         let i = ((target - 1 - r.from) / r.step) as usize;
@@ -955,7 +1039,21 @@ impl Viewer {
         s.game_mut().objs.display.state_only = false;
         let f = s.tick(none);
         self.read_frame(s, target);
-        Some(f)
+        RewindStep::Frame(f)
+    }
+
+    /// One step back from `now` ticks while rewinding: the session at `now - 1`, run from the
+    /// nearest state the rewind keeps (kept first, over the keyframe's stretch, if need be) with
+    /// the mix log off and the sound quiet; the tick's frame to show, none at the first tick.
+    #[cfg(test)]
+    pub fn rewind_step(&mut self, s: &mut Session, now: u64) -> Option<Frame> {
+        loop {
+            match self.rewind_slice(s, now, Instant::now() + Duration::from_secs(60)) {
+                RewindStep::Busy => continue,
+                RewindStep::Frame(f) => return Some(f),
+                RewindStep::AtStart => return None,
+            }
+        }
     }
 
     /// The bar's text for the replay at `tick` ticks.
@@ -1561,7 +1659,30 @@ mod tests {
         v.begin_seek(&mut s, 50, 20);
         assert!(v.rewinding.is_none(), "begin_seek must clear rewinding");
         assert!(v.rewind.is_none());
+        assert!(v.rewind_build.is_none());
         assert_eq!(v.seek.map(|seek| seek.target), Some(20));
+    }
+
+    /// Retargeting an in-flight seek within `WARM_FRAMES` must not take the `near` shortcut
+    /// (which assumes the renderer already holds the straight run's completed presentation state).
+    #[test]
+    fn retargeting_in_flight_seek_does_not_assume_straight_run_near_shortcut() {
+        let mut s = dummy_session(bench_replay("fox-fox-fd.slp"), None);
+        let mut v = Viewer::new(&s).expect("viewer");
+        v.stadium = true;
+        v.begin_seek(&mut s, 0, 200);
+        // Simulate an in-flight seek whose current simulation tick is 5 ticks behind the new target.
+        v.seek.as_mut().unwrap().at = 100;
+        v.begin_seek(&mut s, 100, 105);
+        assert!(
+            v.plan.modeled,
+            "retargeting an in-flight Stadium seek must rebuild a modeled plan instead of taking the near shortcut"
+        );
+        assert_eq!(
+            v.seek.map(|seek| seek.at),
+            Some(0),
+            "retargeting an in-flight seek must restore from a known keyframe rather than continuing from partial seek state"
+        );
     }
 
     /// In live mirror mode (`s.cli.is_some()`), `Viewer::end()` grows as `s.replay` receives new

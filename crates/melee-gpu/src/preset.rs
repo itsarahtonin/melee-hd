@@ -481,6 +481,19 @@ mod chain {
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
         }
+        // Parse the preset file and its `#reference` chain on the CPU before acquiring the GPU
+        // error-scope mutex so ready filters do not stall behind disk/parse work.
+        let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            librashader_presets::ShaderPreset::try_parse(
+                path,
+                librashader_presets::ShaderFeatures::NONE,
+            )
+            .map_err(|e| message(&e))
+        }))
+        .map_err(|_| "the shader compiler stopped".to_owned())??;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
+        }
         let _scope_guard = ERROR_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
@@ -510,11 +523,6 @@ mod chain {
                 label: Some("librashader load cmd"),
             });
             let chain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let parsed = librashader_presets::ShaderPreset::try_parse(
-                    path,
-                    librashader_presets::ShaderFeatures::NONE,
-                )
-                .map_err(|e| message(&e))?;
                 FilterChainWgpu::load_from_preset_deferred(
                     parsed,
                     device,

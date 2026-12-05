@@ -139,17 +139,24 @@ pub fn presets_in(folder: &std::path::Path) -> Vec<String> {
         if found.len() >= MAX_PRESETS || *visited >= MAX_PRESET_VISITS {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
             return;
         };
-        let budget = MAX_PRESET_VISITS.saturating_sub(*visited);
-        let mut entries: Vec<_> = entries.flatten().take(budget).collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            if found.len() >= MAX_PRESETS || *visited >= MAX_PRESET_VISITS {
-                return;
+        // Charge the visit budget as entries are pulled so parent directories cannot over-collect
+        // past `MAX_PRESET_VISITS` before nested scans run.
+        let mut entries = Vec::new();
+        for e in read_dir.flatten() {
+            if *visited >= MAX_PRESET_VISITS {
+                break;
             }
             *visited += 1;
+            entries.push(e);
+        }
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            if found.len() >= MAX_PRESETS {
+                return;
+            }
             let name = e.file_name().to_string_lossy().into_owned();
             let path = if at.is_empty() {
                 name.clone()
@@ -1369,6 +1376,11 @@ pub struct Panel {
     /// The presets in the Screen filter's folder, by the folder they were listed from (listed
     /// again when the folder changes, or [`Panel::look_at_presets`] asks).
     pub presets: Option<(String, Vec<String>)>,
+    /// In-flight background scans so opening Settings or switching preset folders never stalls
+    /// the UI thread or live unpaused ticks.
+    devices_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    save_rx: Option<std::sync::mpsc::Receiver<(Option<bool>, String)>>,
+    presets_rx: Option<(String, std::sync::mpsc::Receiver<Vec<String>>)>,
     /// Live display & latency telemetry for the CRT latency guide chart.
     pub latency_telemetry: crate::crt_feel::Telemetry,
     /// Measured `(scroll_rect, footer_rect)` from the last [`Panel::show`] call, for layout tests.
@@ -1403,6 +1415,9 @@ impl Panel {
             phob: Default::default(),
             update: Default::default(),
             presets: None,
+            devices_rx: None,
+            save_rx: None,
+            presets_rx: None,
             latency_telemetry: crate::crt_feel::Telemetry::default(),
             #[cfg(test)]
             last_layout: None,
@@ -1412,26 +1427,118 @@ impl Panel {
     }
 
     /// Reads what the saves folder holds, for the panel's save line.
-    pub fn look_at_save(&mut self) {
+    fn read_save_status() -> (Option<bool>, String) {
         let dir = crate::saves::dir();
         let path = dir.join(crate::saves::SAVE_FILE);
-        self.unlocked = crate::saves::unlocked(&dir);
-        self.save_line = match std::fs::metadata(&path).and_then(|m| m.modified()) {
+        let unlocked = crate::saves::unlocked(&dir);
+        let line = match std::fs::metadata(&path).and_then(|m| m.modified()) {
             Ok(t) => {
                 Text::SaveLine.with(&[("file", &crate::saves::SAVE_FILE), ("when", &written_at(t))])
             }
             Err(_) => Text::SaveNone.get().to_owned(),
         };
+        (unlocked, line)
+    }
+
+    /// Reads what the saves folder holds synchronously (for startup and explicit post-action
+    /// refreshes), cancelling any older background save refresh.
+    pub fn look_at_save(&mut self) {
+        self.save_rx = None;
+        let (unlocked, line) = Self::read_save_status();
+        self.unlocked = unlocked;
+        self.save_line = line;
+    }
+
+    /// Refreshes the save line on a background thread so opening unpaused Settings never blocks
+    /// on scanning the saves folder and reconstructing a card.
+    pub fn look_at_save_async(&mut self) {
+        if self.save_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("save-status".into())
+            .spawn(move || {
+                let _ = tx.send(Self::read_save_status());
+            })
+            .is_ok()
+        {
+            self.save_rx = Some(rx);
+        }
     }
 
     /// Lists the Screen filter's presets again when the panel shows them next.
     pub fn look_at_presets(&mut self) {
         self.presets = None;
+        self.presets_rx = None;
     }
 
-    /// Looks at the output devices there are now, for the Audio section.
+    /// Refreshes the output devices on a background thread so opening unpaused Settings never
+    /// blocks on WASAPI/CoreAudio property-store enumeration.
     pub fn look_at_devices(&mut self) {
-        self.devices = melee_audio::output::devices();
+        if self.devices_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("audio-devices".into())
+            .spawn(move || {
+                let _ = tx.send(melee_audio::output::devices());
+            })
+            .is_ok()
+        {
+            self.devices_rx = Some(rx);
+        }
+    }
+
+    /// Polls any in-flight background panel scans and requests a gentle repaint while pending.
+    fn poll_background_scans(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.devices_rx {
+            match rx.try_recv() {
+                Ok(list) => {
+                    self.devices = list;
+                    self.devices_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.devices_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        if let Some(rx) = &self.save_rx {
+            match rx.try_recv() {
+                Ok((unlocked, line)) => {
+                    self.unlocked = unlocked;
+                    self.save_line = line;
+                    self.save_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.save_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        if let Some((folder, rx)) = &self.presets_rx {
+            match rx.try_recv() {
+                Ok(list) => {
+                    let folder = folder.clone();
+                    if folder == self.settings.preset_folder {
+                        self.presets = Some((folder, list));
+                    }
+                    self.presets_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.presets_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
     }
 
     /// The open tab's width, in egui's points.
@@ -1453,6 +1560,7 @@ impl Panel {
 
     /// Lays the panel out; what was pressed, if anything.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        self.poll_background_scans(ui.ctx());
         clear_context_help(ui.ctx());
         let mut action = None;
         let avail_rect = ui.available_rect_before_wrap();
@@ -1838,33 +1946,71 @@ impl Panel {
                     });
                     ui.end_row();
                     if !s.preset_folder.is_empty() {
-                        if self
+                        let cached = self
                             .presets
                             .as_ref()
-                            .is_none_or(|(folder, _)| *folder != s.preset_folder)
+                            .filter(|(folder, _)| *folder == s.preset_folder);
+                        if cached.is_none()
+                            && self
+                                .presets_rx
+                                .as_ref()
+                                .is_none_or(|(folder, _)| *folder != s.preset_folder)
                         {
-                            let list = presets_in(std::path::Path::new(&s.preset_folder));
-                            self.presets = Some((s.preset_folder.clone(), list));
+                            let folder = s.preset_folder.clone();
+                            let scan_dir = std::path::PathBuf::from(&folder);
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            if std::thread::Builder::new()
+                                .name("presets-scan".into())
+                                .spawn(move || {
+                                    let _ = tx.send(presets_in(&scan_dir));
+                                })
+                                .is_ok()
+                            {
+                                self.presets_rx = Some((folder, rx));
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(50));
+                            }
                         }
-                        let list = &self.presets.as_ref().expect("listed").1;
                         ui.label(Text::Preset.get());
-                        if list.is_empty() {
-                            ui.weak(Text::PresetNoneFound.get());
-                        } else {
-                            let shown = if s.preset.is_empty() {
-                                Text::PresetNonePicked.get()
-                            } else {
-                                &s.preset
-                            };
-                            egui::ComboBox::from_id_salt("screen-preset")
-                                .selected_text(shown)
-                                .width(260.0)
-                                .height(360.0)
-                                .show_ui(ui, |ui| {
-                                    for p in list {
-                                        ui.selectable_value(&mut s.preset, p.clone(), p);
-                                    }
-                                });
+                        match self
+                            .presets
+                            .as_ref()
+                            .filter(|(folder, _)| *folder == s.preset_folder)
+                            .map(|(_, list)| list)
+                        {
+                            None => {
+                                ui.weak(Text::PresetLoading.get());
+                            }
+                            Some(list) if list.is_empty() => {
+                                ui.weak(Text::PresetNoneFound.get());
+                            }
+                            Some(list) => {
+                                let shown = if s.preset.is_empty() {
+                                    Text::PresetNonePicked.get()
+                                } else {
+                                    &s.preset
+                                };
+                                egui::ComboBox::from_id_salt("screen-preset")
+                                    .selected_text(shown)
+                                    .width(260.0)
+                                    .height(360.0)
+                                    .show_ui(ui, |ui| {
+                                        let row_h = ui.text_style_height(&egui::TextStyle::Button)
+                                            + ui.spacing().button_padding.y * 2.0;
+                                        egui::ScrollArea::vertical()
+                                            .auto_shrink([false, true])
+                                            .show_rows(ui, row_h, list.len(), |ui, range| {
+                                                for p in &list[range] {
+                                                    if ui
+                                                        .selectable_label(s.preset == *p, p)
+                                                        .clicked()
+                                                    {
+                                                        s.preset = p.clone();
+                                                    }
+                                                }
+                                            });
+                                    });
+                            }
                         }
                         ui.end_row();
                     }
@@ -3552,5 +3698,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn background_preset_scan_discards_stale_folder_and_accepts_current() {
+        let mut panel = Panel::new(Settings::default(), String::new());
+        panel.settings.preset_folder = "folder-b".to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(vec!["stale.slangp".to_owned()]).unwrap();
+        panel.presets_rx = Some(("folder-a".to_owned(), rx));
+        let ctx = crate::ui::context();
+        panel.poll_background_scans(&ctx);
+        assert!(
+            panel.presets.is_none(),
+            "stale scan result for an older preset folder must be discarded"
+        );
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        tx2.send(vec!["crt/royale.slangp".to_owned()]).unwrap();
+        panel.presets_rx = Some(("folder-b".to_owned(), rx2));
+        panel.poll_background_scans(&ctx);
+        assert_eq!(
+            panel.presets,
+            Some(("folder-b".to_owned(), vec!["crt/royale.slangp".to_owned()]))
+        );
     }
 }
