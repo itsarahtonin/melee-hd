@@ -600,7 +600,20 @@ pub fn align(a: &[Event], b: &[Event]) -> Vec<(Option<usize>, Option<usize>)> {
     align_keys(&sa, &sb)
 }
 
-fn align_keys<T: Eq>(sa: &[T], sb: &[T]) -> Vec<(Option<usize>, Option<usize>)> {
+fn align_keys<T: Eq + std::hash::Hash>(sa: &[T], sb: &[T]) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut out = Vec::with_capacity(sa.len().max(sb.len()));
+    align_region(sa, sb, 0, 0, 8, &mut out);
+    out
+}
+
+fn align_region<T: Eq + std::hash::Hash>(
+    sa: &[T],
+    sb: &[T],
+    off_a: usize,
+    off_b: usize,
+    depth: usize,
+    out: &mut Vec<(Option<usize>, Option<usize>)>,
+) {
     const MAX_LCS_CELLS: usize = 16_000_000;
     let (n, m) = (sa.len(), sb.len());
     let mut prefix = 0usize;
@@ -612,14 +625,14 @@ fn align_keys<T: Eq>(sa: &[T], sb: &[T]) -> Vec<(Option<usize>, Option<usize>)> 
     {
         suffix += 1;
     }
-    let mid_n = n - prefix - suffix;
-    let mid_m = m - prefix - suffix;
-    let mut out = Vec::with_capacity(n.max(m));
     for k in 0..prefix {
-        out.push((Some(k), Some(k)));
+        out.push((Some(off_a + k), Some(off_b + k)));
     }
     let ma = &sa[prefix..n - suffix];
     let mb = &sb[prefix..m - suffix];
+    let (mid_n, mid_m) = (ma.len(), mb.len());
+    let base_a = off_a + prefix;
+    let base_b = off_b + prefix;
     let cells = mid_n.checked_add(1).and_then(|r| r.checked_mul(mid_m + 1));
     if cells.is_some_and(|c| c <= MAX_LCS_CELLS) {
         // lcs[i][j]: the longest common subsequence of ma[i..] and mb[j..].
@@ -637,64 +650,152 @@ fn align_keys<T: Eq>(sa: &[T], sb: &[T]) -> Vec<(Option<usize>, Option<usize>)> 
         let (mut i, mut j) = (0, 0);
         while i < mid_n && j < mid_m {
             if ma[i] == mb[j] {
-                out.push((Some(prefix + i), Some(prefix + j)));
+                out.push((Some(base_a + i), Some(base_b + j)));
                 i += 1;
                 j += 1;
             } else if lcs[at(i + 1, j)] >= lcs[at(i, j + 1)] {
-                out.push((Some(prefix + i), None));
+                out.push((Some(base_a + i), None));
                 i += 1;
             } else {
-                out.push((None, Some(prefix + j)));
+                out.push((None, Some(base_b + j)));
                 j += 1;
             }
         }
-        out.extend((i..mid_n).map(|i| (Some(prefix + i), None)));
-        out.extend((j..mid_m).map(|j| (None, Some(prefix + j))));
+        out.extend((i..mid_n).map(|i| (Some(base_a + i), None)));
+        out.extend((j..mid_m).map(|j| (None, Some(base_b + j))));
+    } else if depth > 0 {
+        // Patience-diff unique-anchor splitting before falling back to local lookahead so large
+        // interior shifts (> WINDOW) stay accurately aligned without quadratic memory.
+        let anchors = unique_anchor_lis(ma, mb);
+        if anchors.is_empty() {
+            align_window(ma, mb, base_a, base_b, out);
+        } else {
+            let (mut pa, mut pb) = (0, 0);
+            for (ai, bi) in anchors {
+                align_region(
+                    &ma[pa..ai],
+                    &mb[pb..bi],
+                    base_a + pa,
+                    base_b + pb,
+                    depth - 1,
+                    out,
+                );
+                out.push((Some(base_a + ai), Some(base_b + bi)));
+                pa = ai + 1;
+                pb = bi + 1;
+            }
+            align_region(
+                &ma[pa..],
+                &mb[pb..],
+                base_a + pa,
+                base_b + pb,
+                depth - 1,
+                out,
+            );
+        }
     } else {
-        // Bounded-memory lookahead fallback when the middle difference region is huge.
-        const WINDOW: usize = 64;
-        let (mut i, mut j) = (0, 0);
-        while i < mid_n && j < mid_m {
-            if ma[i] == mb[j] {
-                out.push((Some(prefix + i), Some(prefix + j)));
-                i += 1;
-                j += 1;
-            } else {
-                let b_hit = mb[j + 1..(j + 1 + WINDOW).min(mid_m)]
-                    .iter()
-                    .position(|x| *x == ma[i]);
-                let a_hit = ma[i + 1..(i + 1 + WINDOW).min(mid_n)]
-                    .iter()
-                    .position(|x| *x == mb[j]);
-                match (a_hit, b_hit) {
-                    (Some(da), Some(db)) if db < da => {
-                        out.push((None, Some(prefix + j)));
-                        j += 1;
-                    }
-                    (Some(_), _) => {
-                        out.push((Some(prefix + i), None));
-                        i += 1;
-                    }
-                    (None, Some(_)) => {
-                        out.push((None, Some(prefix + j)));
-                        j += 1;
-                    }
-                    (None, None) => {
-                        out.push((Some(prefix + i), None));
-                        out.push((None, Some(prefix + j)));
-                        i += 1;
-                        j += 1;
-                    }
+        align_window(ma, mb, base_a, base_b, out);
+    }
+    for k in 0..suffix {
+        out.push((Some(off_a + n - suffix + k), Some(off_b + m - suffix + k)));
+    }
+}
+
+/// Finds the longest increasing subsequence of positions of keys occurring exactly once in both
+/// `ma` and `mb` (patience sort, O(n log n)).
+fn unique_anchor_lis<T: Eq + std::hash::Hash>(ma: &[T], mb: &[T]) -> Vec<(usize, usize)> {
+    use std::collections::HashMap;
+    let mut pos_a: HashMap<&T, Option<usize>> = HashMap::with_capacity(ma.len());
+    for (i, k) in ma.iter().enumerate() {
+        pos_a.entry(k).and_modify(|v| *v = None).or_insert(Some(i));
+    }
+    let mut pos_b: HashMap<&T, Option<usize>> = HashMap::with_capacity(mb.len());
+    for (j, k) in mb.iter().enumerate() {
+        if pos_a.get(k).is_some_and(Option::is_some) {
+            pos_b.entry(k).and_modify(|v| *v = None).or_insert(Some(j));
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, k) in ma.iter().enumerate() {
+        if let Some(Some(j)) = pos_b.get(k)
+            && pos_a.get(k) == Some(&Some(i))
+        {
+            pairs.push((i, *j));
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+    for (idx, &(_, j)) in pairs.iter().enumerate() {
+        let slot = tails.partition_point(|&t| pairs[t].1 < j);
+        if slot > 0 {
+            prev[idx] = Some(tails[slot - 1]);
+        }
+        if slot == tails.len() {
+            tails.push(idx);
+        } else {
+            tails[slot] = idx;
+        }
+    }
+    let mut lis = Vec::with_capacity(tails.len());
+    let mut cur = tails.last().copied();
+    while let Some(idx) = cur {
+        lis.push(pairs[idx]);
+        cur = prev[idx];
+    }
+    lis.reverse();
+    lis
+}
+
+/// Bounded-memory lookahead fallback when a large region has no unique anchors.
+fn align_window<T: Eq>(
+    ma: &[T],
+    mb: &[T],
+    base_a: usize,
+    base_b: usize,
+    out: &mut Vec<(Option<usize>, Option<usize>)>,
+) {
+    const WINDOW: usize = 64;
+    let (mid_n, mid_m) = (ma.len(), mb.len());
+    let (mut i, mut j) = (0, 0);
+    while i < mid_n && j < mid_m {
+        if ma[i] == mb[j] {
+            out.push((Some(base_a + i), Some(base_b + j)));
+            i += 1;
+            j += 1;
+        } else {
+            let b_hit = mb[j + 1..(j + 1 + WINDOW).min(mid_m)]
+                .iter()
+                .position(|x| *x == ma[i]);
+            let a_hit = ma[i + 1..(i + 1 + WINDOW).min(mid_n)]
+                .iter()
+                .position(|x| *x == mb[j]);
+            match (a_hit, b_hit) {
+                (Some(da), Some(db)) if db < da => {
+                    out.push((None, Some(base_b + j)));
+                    j += 1;
+                }
+                (Some(_), _) => {
+                    out.push((Some(base_a + i), None));
+                    i += 1;
+                }
+                (None, Some(_)) => {
+                    out.push((None, Some(base_b + j)));
+                    j += 1;
+                }
+                (None, None) => {
+                    out.push((Some(base_a + i), None));
+                    out.push((None, Some(base_b + j)));
+                    i += 1;
+                    j += 1;
                 }
             }
         }
-        out.extend((i..mid_n).map(|i| (Some(prefix + i), None)));
-        out.extend((j..mid_m).map(|j| (None, Some(prefix + j))));
     }
-    for k in 0..suffix {
-        out.push((Some(n - suffix + k), Some(m - suffix + k)));
-    }
-    out
+    out.extend((i..mid_n).map(|i| (Some(base_a + i), None)));
+    out.extend((j..mid_m).map(|j| (None, Some(base_b + j))));
 }
 
 /// Whether two copies are the same but for where they copy to (BP 0x4B, an address).
@@ -729,5 +830,19 @@ mod align_tests {
         let aligned = align_keys(&big, &big);
         assert_eq!(aligned.len(), 70_000);
         assert_eq!(aligned.last(), Some(&(Some(69_999), Some(69_999))));
+
+        // Large interior region (> MAX_LCS_CELLS) shifted by 128 (> WINDOW=64) aligns all 4,096
+        // shared unique keys cleanly via patience anchors instead of losing sync.
+        let mut a_shift: Vec<u32> = (10_000..14_096).collect();
+        a_shift.push(99_999);
+        let mut b_shift: Vec<u32> = (0..128).collect();
+        b_shift.extend(10_000..14_096);
+        b_shift.push(88_888);
+        let aligned = align_keys(&a_shift, &b_shift);
+        let matched = aligned
+            .iter()
+            .filter(|(ia, ib)| ia.is_some() && ib.is_some())
+            .count();
+        assert_eq!(matched, 4_096);
     }
 }

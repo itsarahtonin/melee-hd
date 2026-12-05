@@ -148,10 +148,11 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     if start > last {
         return None;
     }
-    // If one or more eligible offsets match the initial N-sample window exactly, rank ties by
-    // full-overlap exact sample count so an early matching snippet with a differing tail never
-    // masks a later fully exact copy.
-    let mut best_exact: Option<(usize, usize)> = None;
+    // If one or more eligible offsets match the initial N-sample window exactly, rank ties so any
+    // mismatch-free overlap always beats any mismatching candidate, then by fewest mismatches and
+    // longest overlap.
+    type ExactRank = (bool, std::cmp::Reverse<usize>, usize);
+    let mut best_exact: Option<(ExactRank, usize)> = None;
     for o in start..=last {
         if theirs[o..o + N] == *w {
             let offset = o - start;
@@ -161,9 +162,11 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
                 .zip(&theirs[offset..offset + overlap])
                 .filter(|(a, b)| a == b)
                 .count();
-            if best_exact.is_none_or(|(best_m, _)| matched > best_m) {
-                best_exact = Some((matched, offset));
-                if matched == overlap && overlap == ours.len() {
+            let mismatches = overlap - matched;
+            let rank = (mismatches == 0, std::cmp::Reverse(mismatches), overlap);
+            if best_exact.is_none_or(|(best_rank, _)| rank > best_rank) {
+                best_exact = Some((rank, offset));
+                if mismatches == 0 && overlap == ours.len() {
                     break;
                 }
             }
@@ -638,5 +641,20 @@ mod tests {
         two_exact.resize(2000, [0i16; 2]);
         two_exact.extend_from_slice(&ours);
         assert_eq!(align(&ours, &two_exact), Some((2000, "exactly")));
+
+        // A fully exact >=90% overlap must beat an earlier longer overlap that has a mismatch.
+        let mut long_ours = Vec::with_capacity(2048);
+        for i in 0..2048 {
+            let v = (((i * 41) % 1000) as i16 - 500) * 20;
+            long_ours.push([v, -v]);
+        }
+        let mut exact_vs_mismatch = long_ours.clone();
+        exact_vs_mismatch[1500][0] = exact_vs_mismatch[1500][0].wrapping_add(100);
+        // Append an exact 1,848-sample overlap (>= 90% of 2,048 = 1,844) at offset 2048.
+        exact_vs_mismatch.extend_from_slice(&long_ours[..1848]);
+        assert_eq!(
+            align(&long_ours, &exact_vs_mismatch),
+            Some((2048, "exactly"))
+        );
     }
 }

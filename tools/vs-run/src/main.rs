@@ -40,8 +40,24 @@ fn run(args: Vec<String>) -> ExitCode {
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--from" => from = Some(it.next().expect("--from CAPTURE.call")),
-            "--frames" => frames = it.next().and_then(|n| n.parse().ok()).expect("--frames N"),
+            "--from" => {
+                let Some(path) = it.next() else {
+                    eprintln!(
+                        "usage: melee-vs-run DISC REPLAY.slp [--from CAPTURE.call] [--frames N]"
+                    );
+                    return ExitCode::from(2);
+                };
+                from = Some(path);
+            }
+            "--frames" => {
+                let Some(n) = it.next().and_then(|s| s.parse().ok()) else {
+                    eprintln!(
+                        "usage: melee-vs-run DISC REPLAY.slp [--from CAPTURE.call] [--frames N]"
+                    );
+                    return ExitCode::from(2);
+                };
+                frames = n;
+            }
             _ => pos.push(a),
         }
     }
@@ -121,7 +137,9 @@ fn run(args: Vec<String>) -> ExitCode {
             Ok(f) => {
                 stepped += 1;
                 events += f.events.len();
-                if f.ended {
+                let ended = f.ended;
+                m.recycle(f);
+                if ended {
                     println!("the match ended after {stepped} frames");
                     break;
                 }

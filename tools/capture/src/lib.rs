@@ -63,8 +63,10 @@ impl Capture {
     /// The call saved at `path` (`DIR/NAME.call`): from `DIR`'s pack when it holds it
     /// ([`pack`]), from the file otherwise.
     pub fn read(path: &Path) -> Self {
-        if let Some(call) = pack::read(path) {
-            return Capture { call };
+        match pack::try_read(path) {
+            Ok(Some(call)) => return Capture { call },
+            Ok(None) => {}
+            Err(e) => panic!("{}: {e}", path.display()),
         }
         let packed = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let bytes =

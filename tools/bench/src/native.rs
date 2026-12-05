@@ -95,6 +95,9 @@ impl Bench {
         }
         let want = post_frames(&original);
         let last = replay_last_frame(&original);
+        if last < FIRST_FRAME {
+            return Err(format!("invalid last frame {last} (< {FIRST_FRAME})"));
+        }
         Ok(Bench {
             name: name.to_owned(),
             replay,
@@ -189,8 +192,8 @@ fn run_once(b: &Bench, files: &mut Files) -> Run {
     m.game.objs.display.state_only = state_only();
     let mut device = Device(&b.replay);
     // A sample per frame, kept cheap inside the timed loop: compared afterwards.
-    let frames = (b.last - FIRST_FRAME + 1) as usize;
-    let mut samples: Vec<(i32, [Option<Fighter>; 8])> = Vec::with_capacity(frames + 16);
+    let mut samples: Vec<(i32, [Option<Fighter>; 8])> =
+        Vec::with_capacity(b.replay.frames.len().saturating_add(16));
     let mut ticks = 0u64;
     let mut stopped = None;
     let t = Instant::now();
@@ -369,7 +372,7 @@ pub fn main(args: &[String]) {
                     continue;
                 }
             };
-            let frames = b.last - FIRST_FRAME + 1;
+            let frames = i64::from(b.last) - i64::from(FIRST_FRAME) + 1;
             let mut speeds = Vec::new();
             let mut sync = Vec::new();
             let mut partial = None;
@@ -498,10 +501,21 @@ pub fn snapshots(args: &[String]) {
             let clone_us = median_us(200, || {
                 std::hint::black_box((**game).clone());
             });
+            let mut diverged = snap.clone();
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                for _ in 0..ROLLBACK_TICKS {
+                    let f = diverged.step_replay(&mut device);
+                    diverged.recycle(f);
+                }
+            }));
             let mut target = copy.clone();
-            let restore_us = median_us(200, || {
-                target.clone_from(std::hint::black_box(game.as_ref()));
-            });
+            let restore_us = crate::median_us_with_setup(
+                50,
+                &mut target,
+                |t| t.clone_from(&diverged.game),
+                |t| t.clone_from(std::hint::black_box(game.as_ref())),
+            );
+            target.clone_from(&diverged.game);
             let ((), restore_allocs, _) = counted(|| target.clone_from(game.as_ref()));
             // A restore, then the ticks after it: the rollback's work.
             let mut work = snap.clone();

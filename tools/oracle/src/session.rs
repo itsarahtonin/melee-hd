@@ -2465,13 +2465,16 @@ fn playing_theirs(image: &Image) -> Playing {
             },
         ));
         let Some(next) = image.get_u32(at.wrapping_add(4)) else {
+            eprintln!("playing_theirs: out-of-MEM1 next pointer at {at:#010x}");
             break;
         };
         at = next;
         if at != 0 && at.checked_sub(sms).is_none_or(|d| !d.is_multiple_of(0x34)) {
+            eprintln!("playing_theirs: misaligned SMS pointer {at:#010x} (base {sms:#010x})");
             break;
         }
         if out.len() > 256 {
+            eprintln!("playing_theirs: truncated SMS list at {at:#010x} (>256 entries)");
             break;
         }
     }

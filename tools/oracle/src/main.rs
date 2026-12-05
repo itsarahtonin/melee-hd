@@ -404,20 +404,50 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
         let be = |at: usize| u32::from_be_bytes(p[at..at + 4].try_into().unwrap());
         match e.command {
             replay::event::FRAME_START => {
-                frames.push((be(0) as i32, be(8), Vec::new(), Vec::new()))
+                if p.len() < 12 {
+                    eprintln!(
+                        "{replay_path}: FRAME_START payload too short ({} bytes, need 12)",
+                        p.len()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                frames.push((be(0) as i32, be(8), Vec::new(), Vec::new()));
             }
             replay::event::ITEM => {
-                let f = frames
-                    .last_mut()
-                    .expect("an item update before a frame start");
+                if p.len() < 0x1B {
+                    eprintln!(
+                        "{replay_path}: ITEM payload too short ({} bytes, need 27)",
+                        p.len()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                let Some(f) = frames.last_mut() else {
+                    eprintln!("{replay_path}: an item update before a frame start");
+                    return ExitCode::FAILURE;
+                };
                 let kind = u32::from(u16::from_be_bytes([p[4], p[5]]));
                 f.3.push((kind, be(0x13), be(0x17)));
             }
             replay::event::POST_FRAME => {
-                let f = frames
-                    .last_mut()
-                    .expect("a post-frame update before a frame start");
-                assert_eq!(f.0, be(0) as i32, "a post-frame update outside its frame");
+                if p.len() < 0x2A {
+                    eprintln!(
+                        "{replay_path}: POST_FRAME payload too short ({} bytes, need 42)",
+                        p.len()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                let Some(f) = frames.last_mut() else {
+                    eprintln!("{replay_path}: a post-frame update before a frame start");
+                    return ExitCode::FAILURE;
+                };
+                let frame_no = be(0) as i32;
+                if f.0 != frame_no {
+                    eprintln!(
+                        "{replay_path}: a post-frame update for frame {frame_no} outside active frame {}",
+                        f.0
+                    );
+                    return ExitCode::FAILURE;
+                }
                 f.2.push((
                     p[4],
                     p[5] != 0,
@@ -435,30 +465,48 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
         f.2.sort();
         f.3.sort();
     }
-    let placed = |f: &[Fighter], t: &[Fighter]| {
-        f.len() == t.len()
-            && f.iter()
-                .zip(t)
-                .all(|(a, b)| (a.0, a.1, a.2, a.3, a.4) == (b.0, b.1, b.2, b.3, b.4))
-    };
+    type PlacementKey = Vec<(u8, bool, u32, u32, u32)>;
+    let placement_key =
+        |fs: &[Fighter]| -> PlacementKey { fs.iter().map(|a| (a.0, a.1, a.2, a.3, a.4)).collect() };
+    let mut by_placement: HashMap<PlacementKey, Vec<usize>> = HashMap::with_capacity(ticks.len());
+    for (t, fv) in ticks.iter().enumerate() {
+        by_placement.entry(placement_key(fv)).or_default().push(t);
+    }
     let (mut checked, mut updates, mut marked, mut unplaced, mut shifted) = (0, 0, 0, 0, 0);
     let mut differ = Vec::new();
     let mut at: Option<(usize, u32)> = None;
     let mut first = None;
     let mut parted = None;
+    let mut key_buf: PlacementKey = Vec::new();
     for (frame, count, fighters, its) in &frames {
-        let candidates: Vec<usize> = (0..ticks.len())
-            .filter(|&t| placed(fighters, &ticks[t]))
-            .collect();
+        key_buf.clear();
+        key_buf.extend(fighters.iter().map(|a| (a.0, a.1, a.2, a.3, a.4)));
+        let candidates: &[usize] = by_placement.get(&key_buf).map_or(&[], Vec::as_slice);
         let expected = at.map(|(t, c)| t as i64 + i64::from(count.wrapping_sub(c) as i32));
         let tick = match expected {
-            Some(e) => candidates
-                .iter()
-                .copied()
-                .min_by_key(|&t| (t as i64 - e).abs()),
+            Some(e) if !candidates.is_empty() => {
+                // `candidates` is sorted ascending; pick the nearest tick, preferring the earlier
+                // tick on exact ties (matching `Iterator::min_by_key`).
+                let hi = candidates.partition_point(|&t| (t as i64) < e);
+                match (
+                    hi.checked_sub(1).map(|i| candidates[i]),
+                    candidates.get(hi).copied(),
+                ) {
+                    (Some(lo), Some(hi_t)) => {
+                        if (lo as i64 - e).abs() <= (hi_t as i64 - e).abs() {
+                            Some(lo)
+                        } else {
+                            Some(hi_t)
+                        }
+                    }
+                    (Some(lo), None) => Some(lo),
+                    (None, Some(hi_t)) => Some(hi_t),
+                    (None, None) => None,
+                }
+            }
             // The first frame: its fighters at their spawns stand still for a while, so the
             // frame is placed from the first frame whose fighters move instead.
-            None => None,
+            _ => None,
         };
         let Some(tick) = tick else {
             if expected.is_some() {
@@ -780,18 +828,35 @@ fn trace_world(trace_path: &str, tick: &str) -> ExitCode {
         let heads = image
             .get_u32(melee_capture::import::sym("HSD_GObjPLinkHead"))
             .unwrap_or(0);
+        let mut corrupt = false;
+        let mut seen_gobj = std::collections::HashSet::new();
+        let mut seen_proc = std::collections::HashSet::new();
         for link in 0..64 {
+            seen_gobj.clear();
             let mut g = image.get_u32(heads.wrapping_add(4 * link)).unwrap_or(0);
             while g != 0 {
+                if !seen_gobj.insert(g) {
+                    eprintln!("p_link {link}: GObj pointer cycle at {g:#010x}");
+                    corrupt = true;
+                    break;
+                }
                 let Some(kinds) = image.get_u32(g) else {
                     eprintln!("p_link {link}: out-of-MEM1 GObj pointer {g:#010x}");
+                    corrupt = true;
                     break;
                 };
                 let mut procs = Vec::new();
+                seen_proc.clear();
                 let mut p = image.get_u32(g.wrapping_add(0x18)).unwrap_or(0);
                 while p != 0 {
+                    if !seen_proc.insert(p) {
+                        eprintln!("p_link {link}: GObjProc pointer cycle at {p:#010x}");
+                        corrupt = true;
+                        break;
+                    }
                     let Some(f) = image.get_u32(p.wrapping_add(0x14)) else {
                         eprintln!("p_link {link}: out-of-MEM1 GObjProc pointer {p:#010x}");
+                        corrupt = true;
                         break;
                     };
                     let name = ssbm_types::symbol_at(f).map_or("?", |s| s.1);
@@ -819,10 +884,17 @@ fn trace_world(trace_path: &str, tick: &str) -> ExitCode {
             >> 16
             & 0xFF;
         for link in 0..=max + 1 {
+            seen_gobj.clear();
             let mut g = image.get_u32(gx.wrapping_add(4 * link)).unwrap_or(0);
             while g != 0 {
+                if !seen_gobj.insert(g) {
+                    eprintln!("gx_link {link}: GObj pointer cycle at {g:#010x}");
+                    corrupt = true;
+                    break;
+                }
                 let Some(f) = image.get_u32(g.wrapping_add(0x1C)) else {
                     eprintln!("gx_link {link}: out-of-MEM1 GObj pointer {g:#010x}");
+                    corrupt = true;
                     break;
                 };
                 let name = ssbm_types::symbol_at(f).map_or("?", |s| s.1);
@@ -838,7 +910,11 @@ fn trace_world(trace_path: &str, tick: &str) -> ExitCode {
                 g = image.get_u32(g.wrapping_add(0x10)).unwrap_or(0);
             }
         }
-        return ExitCode::SUCCESS;
+        return if corrupt {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
     }
     eprintln!("{trace_path}: no tick {tick}");
     ExitCode::FAILURE

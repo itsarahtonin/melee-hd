@@ -136,6 +136,29 @@ fn median_us(n: u32, mut f: impl FnMut()) -> f64 {
     runs[2]
 }
 
+/// Like [`median_us`], running an untimed `setup` on `state` before each timed call of `f`.
+fn median_us_with_setup<T>(
+    n: u32,
+    state: &mut T,
+    mut setup: impl FnMut(&mut T),
+    mut f: impl FnMut(&mut T),
+) -> f64 {
+    let mut runs: Vec<f64> = (0..5)
+        .map(|_| {
+            let mut total = std::time::Duration::ZERO;
+            for _ in 0..n {
+                setup(state);
+                let t = Instant::now();
+                f(state);
+                total += t.elapsed();
+            }
+            total.as_secs_f64() * 1e6 / f64::from(n)
+        })
+        .collect();
+    runs.sort_by(f64::total_cmp);
+    runs[2]
+}
+
 fn snapshot(paths: &[String]) {
     let disc = Disc::open(std::env::var("SSBM_DISC").expect("SSBM_DISC")).unwrap();
     println!(
@@ -157,10 +180,22 @@ fn snapshot(paths: &[String]) {
         let clone_us = median_us(200, || {
             std::hint::black_box(game.clone());
         });
+        // Reset `target` to a diverged state before each timed restore so `#[clone_from(if_changed)]`
+        // fields actually restore instead of short-circuiting on an already-identical target.
+        let mut diverged = copy.clone();
+        diverged.scene = Default::default();
+        diverged.camera = Default::default();
+        diverged.vs = Default::default();
+        diverged.objs.jobjs.pool = Default::default();
+        diverged.world.gobjs = Default::default();
         let mut target = copy.clone();
-        let restore_us = median_us(200, || {
-            target.clone_from(std::hint::black_box(&game));
-        });
+        let restore_us = median_us_with_setup(
+            50,
+            &mut target,
+            |t| t.clone_from(&diverged),
+            |t| t.clone_from(std::hint::black_box(&game)),
+        );
+        target.clone_from(&diverged);
         let ((), restore_allocs, _) = counted(|| target.clone_from(&game));
         let name = std::path::Path::new(path)
             .file_name()

@@ -29,6 +29,9 @@ pub const FILE_NAME: &str = "calls.pack";
 const MAGIC: &[u8; 8] = b"MHDCALLS";
 const VERSION: u32 = 1;
 const PAGE: usize = 0x1000;
+const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MEM1_LEN: usize = 32 * 1024 * 1024;
+const MAX_LOCKED_LEN: usize = 1024 * 1024;
 
 /// The page id of a page of zeros, which isn't stored.
 const ZERO: u32 = 0;
@@ -97,7 +100,16 @@ impl Pack {
             return Err(bad("a pack's pages-per-block is invalid"));
         }
         let index_len = u32_at(&data, &mut at)? as usize;
-        let index = zstd::decode_all(bytes_at(&data, &mut at, index_len)?)?;
+        let index_src = bytes_at(&data, &mut at, index_len)?;
+        let mut decoder = zstd::stream::Decoder::new(index_src)?;
+        let mut index = Vec::new();
+        decoder
+            .by_ref()
+            .take((MAX_INDEX_BYTES + 1) as u64)
+            .read_to_end(&mut index)?;
+        if index.len() > MAX_INDEX_BYTES {
+            return Err(bad("a pack's index exceeds the size limit"));
+        }
         let mut i = 0;
         let n_blocks = u32_at(&index, &mut i)? as usize;
         if n_blocks > (index.len() - i) / 4 {
@@ -132,6 +144,9 @@ impl Pack {
                 .ok_or_else(|| bad("a call's head"))?;
             let mem1_len = u32_at(&index, &mut i)? as usize;
             let locked_len = u32_at(&index, &mut i)? as usize;
+            if mem1_len > MAX_MEM1_LEN || locked_len > MAX_LOCKED_LEN {
+                return Err(bad("a call's memory length exceeds bounds"));
+            }
             let n = mem1_len
                 .div_ceil(PAGE)
                 .checked_add(locked_len.div_ceil(PAGE))
@@ -262,14 +277,34 @@ pub fn in_dir(dir: &Path) -> Option<Arc<Pack>> {
     static OPEN: OnceLock<Open> = OnceLock::new();
     // One pack however the directory is named.
     let path = dir.canonicalize().ok()?.join(FILE_NAME);
-    let mut open = OPEN.get_or_init(Default::default).lock().unwrap();
-    open.entry(path)
-        .or_insert_with_key(|path| {
-            path.is_file().then(|| {
-                Arc::new(Pack::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
-            })
-        })
-        .clone()
+    let cache = OPEN.get_or_init(Default::default);
+    if let Some(found) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&path)
+        .cloned()
+    {
+        return found;
+    }
+    // Open outside the cache lock so I/O and decompression neither block other callers nor
+    // poison `OPEN` if a pack is corrupt.
+    let loaded = path
+        .is_file()
+        .then(|| Arc::new(Pack::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))));
+    let mut open = cache.lock().unwrap_or_else(|e| e.into_inner());
+    open.entry(path).or_insert(loaded).clone()
+}
+
+/// The call saved at `path` (`DIR/NAME.call`) when `DIR`'s pack holds it, returning an error if
+/// the pack entry exists but fails to decode.
+pub fn try_read(path: &Path) -> io::Result<Option<Call>> {
+    let Some(pack) = path.parent().and_then(in_dir) else {
+        return Ok(None);
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    pack.try_call(name)
 }
 
 /// The call saved at `path` (`DIR/NAME.call`) when `DIR`'s pack holds it.
@@ -594,6 +629,28 @@ mod tests {
         let pack = Pack::open(&p_short).unwrap();
         assert!(pack.try_call("short.call").is_err());
         assert!(pack.call("short.call").is_none());
+
+        // 3. Implausibly large mem1_len in index must be rejected in Pack::open.
+        let mut big_index = Vec::new();
+        big_index.extend_from_slice(&0u32.to_le_bytes()); // n_blocks = 0
+        big_index.extend_from_slice(&1u32.to_le_bytes()); // n_calls = 1
+        big_index.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        big_index.extend_from_slice(name);
+        big_index.extend_from_slice(&(head_bytes.len() as u32).to_le_bytes());
+        big_index.extend_from_slice(&head_bytes);
+        big_index.extend_from_slice(&((MAX_MEM1_LEN + PAGE) as u32).to_le_bytes());
+        big_index.extend_from_slice(&0u32.to_le_bytes());
+        let c_big = zstd::bulk::compress(&big_index, 1).unwrap();
+        let mut big_pack = Vec::new();
+        big_pack.extend_from_slice(MAGIC);
+        big_pack.extend_from_slice(&VERSION.to_le_bytes());
+        big_pack.extend_from_slice(&(PAGE as u32).to_le_bytes());
+        big_pack.extend_from_slice(&4u32.to_le_bytes());
+        big_pack.extend_from_slice(&(c_big.len() as u32).to_le_bytes());
+        big_pack.extend_from_slice(&c_big);
+        let p_big = dir.join("big.pack");
+        std::fs::write(&p_big, &big_pack).unwrap();
+        assert!(Pack::open(&p_big).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
