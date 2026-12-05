@@ -310,31 +310,24 @@ fn on_sim_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T
         .unwrap()
 }
 
-/// What this build is: the commit of the melee-hd checkout it was built from.
-fn version() -> String {
-    let rev = std::process::Command::new("git")
-        .args([
-            "-C",
-            env!("CARGO_MANIFEST_DIR"),
-            "rev-parse",
-            "--short",
-            "HEAD",
-        ])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown commit".into());
-    let pass = if state_only() {
-        "state-only display pass"
-    } else {
-        "draws built"
-    };
+/// What this build is: the commit compiled into this `melee-bench` executable, and its
+/// display-pass mode description.
+fn version_for(pass: &str) -> String {
+    let rev = env!("MELEE_BENCH_GIT_REV");
     format!(
         "melee-hd {rev} ({} build, one core, {:?}, {pass})",
         build_profile(),
         bench_fp()
     )
+}
+
+fn version() -> String {
+    let pass = if state_only() {
+        "state-only display pass"
+    } else {
+        "draws built"
+    };
+    version_for(pass)
 }
 
 /// The profile this executable was built with, its folder's name in the target folder
@@ -699,8 +692,9 @@ pub fn rollback_split(args: &[String]) {
         .first()
         .cloned()
         .unwrap_or_else(|| "fox-marth-ps".into());
+    let draws = RollbackDraws::from_env();
     println!("{}", crate::machine());
-    println!("{}", version());
+    println!("{}", version_for(draws.banner()));
     on_sim_thread(move || {
         let mut files = files();
         let b = Bench::open(&dir, &name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -724,7 +718,6 @@ pub fn rollback_split(args: &[String]) {
                 break;
             }
         }
-        let draws = RollbackDraws::from_env();
         println!(
             "{name}: {runs} restores and {ROLLBACK_TICKS} ticks a state, {}",
             draws.describe()
@@ -850,6 +843,14 @@ impl RollbackDraws {
             Ok("none") => RollbackDraws::None,
             Ok("all") | Err(_) => RollbackDraws::All,
             Ok(v) => panic!("MELEE_BENCH_ROLLBACK_DRAWS={v}: all, last or none"),
+        }
+    }
+
+    fn banner(self) -> &'static str {
+        match self {
+            RollbackDraws::All => "draws built",
+            RollbackDraws::Last => "last pass draws built",
+            RollbackDraws::None => "state-only display pass",
         }
     }
 

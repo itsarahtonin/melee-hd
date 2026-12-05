@@ -472,7 +472,8 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
     for (t, fv) in ticks.iter().enumerate() {
         by_placement.entry(placement_key(fv)).or_default().push(t);
     }
-    let (mut checked, mut updates, mut marked, mut unplaced, mut shifted) = (0, 0, 0, 0, 0);
+    let (mut checked, mut updates, mut marked, mut unplaced, mut unplaced_in_trace, mut shifted) =
+        (0, 0, 0, 0, 0, 0);
     let mut differ = Vec::new();
     let mut at: Option<(usize, u32)> = None;
     let mut first = None;
@@ -512,8 +513,11 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
         let tick = match tick {
             Some(t) => t,
             None => {
-                if expected.is_some() {
+                if let Some(e) = expected {
                     unplaced += 1;
+                    if (0..ticks.len() as i64).contains(&e) {
+                        unplaced_in_trace += 1;
+                    }
                     continue;
                 }
                 // Place the first frame later, from one whose fighters stand in one tick only.
@@ -567,6 +571,12 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
     if checked == 0 {
         eprintln!(
             "{replay_path}: aligned at frame {first_frame} (tick {first_tick}) but checked 0 frames"
+        );
+        return ExitCode::FAILURE;
+    }
+    if unplaced_in_trace > 0 {
+        eprintln!(
+            "{replay_path}: {unplaced_in_trace} frame(s) expected inside the trace could not be placed"
         );
         return ExitCode::FAILURE;
     }

@@ -80,15 +80,15 @@ impl Stats {
         let Ok(count) = (unsafe { sc.GetLastPresentCount() }) else {
             return;
         };
-        // A new swap chain counts from the start again; an equal count means a present did not
-        // advance the counter (e.g., occluded), so update the latest entry rather than wiping
-        // the whole history.
+        // A new swap chain counts from the start again; an equal count means this present did not
+        // advance the counter (e.g., occluded), so keep the original mapping for the earlier
+        // successful present instead of attributing its feedback to a newer frame.
         if let Some(&(c, _, _)) = self.presents.back() {
             if c > count {
                 self.presents.clear();
                 self.last = None;
             } else if c == count {
-                self.presents.pop_back();
+                return;
             }
         }
         if self.presents.len() == KEPT {
