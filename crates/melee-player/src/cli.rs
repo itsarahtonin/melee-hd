@@ -225,9 +225,8 @@ pub(crate) fn parse_args_os(args: Vec<std::ffi::OsString>) -> Result<Args, Strin
         if let Some(rest) =
             std::os::unix::ffi::OsStrExt::as_bytes(arg.as_os_str()).strip_prefix(b"--replay=")
         {
-            replay_override = Some(std::path::PathBuf::from(
-                std::os::unix::ffi::OsStrExt::from_bytes(rest),
-            ));
+            let rest: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(rest);
+            replay_override = Some(std::path::PathBuf::from(rest));
             continue;
         }
         match arg.into_string() {
