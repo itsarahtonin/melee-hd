@@ -21,9 +21,10 @@ fn git(args: &[&str]) -> Option<String> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
     println!("cargo:rerun-if-changed=../../crates");
     println!("cargo:rerun-if-changed=../../tools");
-    println!("cargo:rerun-if-changed=../../Cargo.lock");
     if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
         println!("cargo:rerun-if-changed={head}");
     }
@@ -37,7 +38,19 @@ fn main() {
     }
     let rev = match git(&["rev-parse", "--short=8", "HEAD"]) {
         Some(hash) => {
-            let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
+            // Scope the dirty check to the exact workspace paths watched by Cargo above so an
+            // unstaged edit cannot desync the cached clean banner.
+            let dirty = git(&[
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--",
+                ":(top)Cargo.toml",
+                ":(top)Cargo.lock",
+                ":(top)crates",
+                ":(top)tools",
+            ])
+            .is_some();
             if dirty { format!("{hash}-dirty") } else { hash }
         }
         None => "unknown commit".into(),

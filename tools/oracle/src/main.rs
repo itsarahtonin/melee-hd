@@ -528,7 +528,7 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
             None => {
                 if let Some((_, e)) = expected {
                     unplaced += 1;
-                    if (0..ticks.len() as i64).contains(&e) {
+                    if unplaced_in_trace_range(anchored, e, ticks.len()) {
                         unplaced_in_trace += 1;
                     }
                     continue;
@@ -955,4 +955,27 @@ fn trace_world(trace_path: &str, tick: &str) -> ExitCode {
     }
     eprintln!("{trace_path}: no tick {tick}");
     ExitCode::FAILURE
+}
+
+/// Whether an unplaced replay frame belongs inside a trace of `trace_len` ticks, judged against
+/// the stable segment anchor rather than the drifted previous-frame prediction.
+fn unplaced_in_trace_range(anchored: Option<i64>, expected: i64, trace_len: usize) -> bool {
+    let ref_tick = anchored.unwrap_or(expected);
+    (0..trace_len as i64).contains(&ref_tick)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unplaced_in_trace_range;
+
+    /// An accepted `+2` shift near the end of an 11-tick trace can push the local prediction `e`
+    /// past `trace_len` (tick 11) while the stable segment anchor still places the unplaced frame
+    /// inside the trace (tick 9); it must still be counted as an in-trace failure.
+    #[test]
+    fn unplaced_in_trace_uses_stable_anchor_not_drifted_prediction() {
+        assert!(unplaced_in_trace_range(Some(9), 11, 11));
+        assert!(!unplaced_in_trace_range(Some(11), 9, 11));
+        assert!(unplaced_in_trace_range(None, 5, 11));
+        assert!(!unplaced_in_trace_range(None, 11, 11));
+    }
 }
