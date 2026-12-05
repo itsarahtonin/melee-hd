@@ -140,17 +140,10 @@ pub struct SnapWrite {
     pub jpeg: Option<crate::hsd::jpeg::Work>,
     /// Whether the frontend renders and hands in each snapshot's frame ([`Self::will_give_frames`]).
     renders: bool,
-    /// The console's last frame copied for a snapshot (from the renderer or headless heap buffer)
-    /// paired with a precomputed content digest so `StateEq::state_hash` is O(1).
-    frame: Option<(Arc<[u8]>, u64)>,
+    /// The console's last frame copied for a snapshot (from the renderer or headless heap buffer).
+    frame: Option<Arc<[u8]>>,
     /// Buffer address `frame` was captured from when running without a renderer (`renders == false`).
     frame_at: u32,
-}
-
-fn frame_digest(bytes: &[u8]) -> u64 {
-    let mut h = StateHasher::new();
-    h.bytes(bytes);
-    h.finish()
 }
 
 impl Default for SnapWrite {
@@ -201,7 +194,7 @@ impl StateEq for SnapWrite {
         }
         match (&self.frame, &other.frame) {
             (None, None) => None,
-            (Some((a, _)), Some((b, _))) => {
+            (Some(a), Some(b)) => {
                 if Arc::ptr_eq(a, b) {
                     None
                 } else {
@@ -235,7 +228,7 @@ impl StateEq for SnapWrite {
         out.extend(sub.drain(..).map(|d| d.field("frame_at")));
         match (&self.frame, &other.frame) {
             (None, None) => {}
-            (Some((a, _)), Some((b, _))) => {
+            (Some(a), Some(b)) => {
                 if !Arc::ptr_eq(a, b) {
                     a.state_diffs(b, &mut sub);
                     out.extend(sub.drain(..).map(|d| d.field("frame")));
@@ -255,16 +248,16 @@ impl StateEq for SnapWrite {
         self.save.state_hash(h);
         self.jpeg.state_hash(h);
         // Only mix in snapshot-frame state when non-default so non-Camera-Mode match hashes
-        // remain unchanged while any state carrying snapshot frame data hashes distinctly in O(1).
+        // remain unchanged while any state carrying snapshot frame data hashes its exact bytes.
         if self.renders || self.frame.is_some() || self.frame_at != 0 {
             h.word(0x534E_4150_4652_414D);
             self.renders.state_hash(h);
             self.frame_at.state_hash(h);
-            match &self.frame {
+            match self.frame.as_deref() {
                 None => h.word(0),
-                Some((_, digest)) => {
+                Some(b) => {
                     h.word(1);
-                    h.word(*digest);
+                    h.bytes(b);
                 }
             }
         }
@@ -285,9 +278,8 @@ impl SnapWrite {
             IMAGE_SIZE as usize,
             "a snapshot's frame's size"
         );
-        let digest = frame_digest(&pixels);
         self.renders = true;
-        self.frame = Some((Arc::from(pixels), digest));
+        self.frame = Some(Arc::from(pixels));
         self.frame_at = 0;
     }
 
@@ -313,8 +305,7 @@ impl SnapWrite {
         } else if !kept {
             // Without a renderer, a buffer copied into before still holds what it held then.
             let (bytes, known) = held();
-            let digest = frame_digest(&bytes);
-            self.frame = Some((Arc::from(bytes), digest));
+            self.frame = Some(Arc::from(bytes));
             self.frame_at = at;
             return known.iter().position(|k| !k);
         }
@@ -323,7 +314,7 @@ impl SnapWrite {
 
     /// The frame the copy left in the snapshot's image.
     fn take_frame(&self) -> Option<Arc<[u8]>> {
-        self.frame.as_ref().map(|(bytes, _)| Arc::clone(bytes))
+        self.frame.clone()
     }
 }
 

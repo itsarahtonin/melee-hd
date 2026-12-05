@@ -257,9 +257,12 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
             if node.is_dir() {
                 continue;
             }
+            let len = node.length();
+            if len == 0 {
+                continue;
+            }
             let off = u32::try_from(node.offset(false))
                 .map_err(|_| invalid("corrupt TGC file offset exceeds u32"))?;
-            let len = node.length();
             let rel = off
                 .checked_sub(gcm_files_start)
                 .ok_or_else(|| invalid("corrupt TGC file offset before gcm_files_start"))?;
@@ -1064,6 +1067,17 @@ mod tests {
         let tgc_bad_file_path = dir.join("bad-file-offset.tgc");
         std::fs::write(&tgc_bad_file_path, &tgc_bad_file).unwrap();
         assert!(preflight_disc_image(&tgc_bad_file_path).is_err());
+
+        // Zero-length FST file entry at offset 0 must be accepted by TGC preflight.
+        let mut tgc_zero_len = tgc_bad_file.clone();
+        let mut zero_len_fst = Vec::new();
+        zero_len_fst.extend_from_slice(&fst_entry(true, 0, 0, 2));
+        zero_len_fst.extend_from_slice(&fst_entry(false, 0, 0, 0));
+        zero_len_fst.extend_from_slice(b"empty.dat\0");
+        tgc_zero_len[0x10_0040..0x10_0040 + zero_len_fst.len()].copy_from_slice(&zero_len_fst);
+        let tgc_zero_len_path = dir.join("zero-len.tgc");
+        std::fs::write(&tgc_zero_len_path, &tgc_zero_len).unwrap();
+        assert!(preflight_disc_image(&tgc_zero_len_path).is_ok());
 
         let mut nfs = vec![0u8; 0x200];
         nfs[0..4].copy_from_slice(b"EGGS");

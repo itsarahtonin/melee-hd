@@ -725,6 +725,20 @@ impl Viewer {
         self.rewind_build = None;
     }
 
+    /// Whether a sliced rewind span build is mid-flight, meaning `session.run` is at an
+    /// intermediate replay tick that does not match the last committed still frame's draws.
+    pub fn rewind_building(&self) -> bool {
+        self.rewind_build.is_some()
+    }
+
+    /// Abandons an in-flight seek (e.g. when starting a rewind), marking presentation state dirty
+    /// so any subsequent seek before the rewind runs cannot assume straight-run presentation state.
+    pub fn abandon_seek(&mut self) {
+        if self.seek.take().is_some() {
+            self.rewound = true;
+        }
+    }
+
     /// The replay's match ended (Sarah, 2026-11-28: "stop without exiting"): it stays on its last
     /// frame, paused, the bar showing, so it can be rewound, sought or stepped back from there.
     /// Nothing reaches the game; a seek back takes it on again.
@@ -1020,11 +1034,19 @@ impl Viewer {
             }
             s.game_mut().objs.display.state_only = false;
             let b = self.rewind_build.take().expect("rewind build finished");
+            let built_at = b.at;
             self.rewind = Some(Rewind {
                 from: b.from,
                 step: b.step,
                 states: b.states,
             });
+            // `s` is already positioned at `target - 1`, so step straight into `target` without
+            // restoring a cached state and replaying the tail a second time.
+            if built_at + 1 == target {
+                let f = s.tick(none);
+                self.read_frame(s, target);
+                return RewindStep::Frame(f);
+            }
         }
         let r = self.rewind.as_ref().expect("the rewind's states");
         let i = ((target - 1 - r.from) / r.step) as usize;

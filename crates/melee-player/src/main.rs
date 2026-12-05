@@ -2108,6 +2108,7 @@ impl App {
     fn draw_still(&mut self) -> bool {
         if self.renderer.is_none()
             || (self.ended() && !self.viewer.as_ref().is_some_and(|v| v.finished))
+            || self.viewer.as_ref().is_some_and(|v| v.rewind_building())
             || self.hold.holds(Instant::now())
         {
             return false;
@@ -2210,6 +2211,7 @@ impl App {
         if self.capture_next.is_none()
             || self.renderer.is_none()
             || (self.ended() && !self.viewer.as_ref().is_some_and(|v| v.finished))
+            || self.viewer.as_ref().is_some_and(|v| v.rewind_building())
             || self.hold.holds(Instant::now())
         {
             return false;
@@ -4059,7 +4061,7 @@ impl App {
                 self.pending_step = false;
                 if v.rewinding.is_none() {
                     v.rewinding = Some(Instant::now());
-                    v.seek = None;
+                    v.abandon_seek();
                 }
             }
             Control::Rewind(false) => {
@@ -4282,7 +4284,9 @@ impl App {
                     }
                     self.keep_still(f);
                 }
-                viewer::RewindStep::AtStart => {}
+                viewer::RewindStep::AtStart => {
+                    return Some(ControlFlow::WaitUntil(poll));
+                }
             }
             let period = match self.speed() {
                 viewer::Speed::Fast => Duration::ZERO,

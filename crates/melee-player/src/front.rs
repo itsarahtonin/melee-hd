@@ -1330,6 +1330,12 @@ fn label_help(ui: &mut egui::Ui, label: &str, help: &str) {
     let _ = with_help(ui, r, help);
 }
 
+/// In-flight background refresh receiver for `(unlocked, save_line)`.
+type SaveStatusRx = (
+    std::time::Instant,
+    std::sync::mpsc::Receiver<(Option<bool>, String)>,
+);
+
 /// The panel: the settings and what it shows of the save and the disc.
 pub struct Panel {
     /// The tab showing.
@@ -1376,11 +1382,15 @@ pub struct Panel {
     /// The presets in the Screen filter's folder, by the folder they were listed from (listed
     /// again when the folder changes, or [`Panel::look_at_presets`] asks).
     pub presets: Option<(String, Vec<String>)>,
-    /// In-flight background scans so opening Settings or switching preset folders never stalls
-    /// the UI thread or live unpaused ticks.
-    devices_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
-    save_rx: Option<std::sync::mpsc::Receiver<(Option<bool>, String)>>,
-    presets_rx: Option<(String, std::sync::mpsc::Receiver<Vec<String>>)>,
+    /// In-flight background scans (with spawn timestamps so a hung enumeration times out cleanly)
+    /// so opening Settings or switching preset folders never stalls the UI thread or live ticks.
+    devices_rx: Option<(std::time::Instant, std::sync::mpsc::Receiver<Vec<String>>)>,
+    save_rx: Option<SaveStatusRx>,
+    presets_rx: Option<(
+        String,
+        std::time::Instant,
+        std::sync::mpsc::Receiver<Vec<String>>,
+    )>,
     /// Live display & latency telemetry for the CRT latency guide chart.
     pub latency_telemetry: crate::crt_feel::Telemetry,
     /// Measured `(scroll_rect, footer_rect)` from the last [`Panel::show`] call, for layout tests.
@@ -1450,11 +1460,9 @@ impl Panel {
     }
 
     /// Refreshes the save line on a background thread so opening unpaused Settings never blocks
-    /// on scanning the saves folder and reconstructing a card.
+    /// on scanning the saves folder and reconstructing a card. Replaces any stale in-flight
+    /// refresh so reopening Settings always gets the latest state.
     pub fn look_at_save_async(&mut self) {
-        if self.save_rx.is_some() {
-            return;
-        }
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("save-status".into())
@@ -1463,7 +1471,7 @@ impl Panel {
             })
             .is_ok()
         {
-            self.save_rx = Some(rx);
+            self.save_rx = Some((std::time::Instant::now(), rx));
         }
     }
 
@@ -1476,9 +1484,6 @@ impl Panel {
     /// Refreshes the output devices on a background thread so opening unpaused Settings never
     /// blocks on WASAPI/CoreAudio property-store enumeration.
     pub fn look_at_devices(&mut self) {
-        if self.devices_rx.is_some() {
-            return;
-        }
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("audio-devices".into())
@@ -1487,13 +1492,16 @@ impl Panel {
             })
             .is_ok()
         {
-            self.devices_rx = Some(rx);
+            self.devices_rx = Some((std::time::Instant::now(), rx));
         }
     }
 
-    /// Polls any in-flight background panel scans and requests a gentle repaint while pending.
+    /// Polls any in-flight background panel scans and requests a gentle repaint while pending,
+    /// timing out stuck scans after 5 seconds so hung OS/filesystem calls never pin repaints.
     fn poll_background_scans(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.devices_rx {
+        const SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let now = std::time::Instant::now();
+        if let Some((started, rx)) = &self.devices_rx {
             match rx.try_recv() {
                 Ok(list) => {
                     self.devices = list;
@@ -1503,11 +1511,15 @@ impl Panel {
                     self.devices_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    if now.saturating_duration_since(*started) >= SCAN_TIMEOUT {
+                        self.devices_rx = None;
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    }
                 }
             }
         }
-        if let Some(rx) = &self.save_rx {
+        if let Some((started, rx)) = &self.save_rx {
             match rx.try_recv() {
                 Ok((unlocked, line)) => {
                     self.unlocked = unlocked;
@@ -1518,11 +1530,15 @@ impl Panel {
                     self.save_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    if now.saturating_duration_since(*started) >= SCAN_TIMEOUT {
+                        self.save_rx = None;
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    }
                 }
             }
         }
-        if let Some((folder, rx)) = &self.presets_rx {
+        if let Some((folder, started, rx)) = &self.presets_rx {
             match rx.try_recv() {
                 Ok(list) => {
                     let folder = folder.clone();
@@ -1532,10 +1548,22 @@ impl Panel {
                     self.presets_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let folder = folder.clone();
+                    if folder == self.settings.preset_folder {
+                        self.presets = Some((folder, Vec::new()));
+                    }
                     self.presets_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    if now.saturating_duration_since(*started) >= SCAN_TIMEOUT {
+                        let folder = folder.clone();
+                        if folder == self.settings.preset_folder {
+                            self.presets = Some((folder, Vec::new()));
+                        }
+                        self.presets_rx = None;
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    }
                 }
             }
         }
@@ -1954,7 +1982,7 @@ impl Panel {
                             && self
                                 .presets_rx
                                 .as_ref()
-                                .is_none_or(|(folder, _)| *folder != s.preset_folder)
+                                .is_none_or(|(folder, _, _)| *folder != s.preset_folder)
                         {
                             let folder = s.preset_folder.clone();
                             let scan_dir = std::path::PathBuf::from(&folder);
@@ -1966,7 +1994,7 @@ impl Panel {
                                 })
                                 .is_ok()
                             {
-                                self.presets_rx = Some((folder, rx));
+                                self.presets_rx = Some((folder, std::time::Instant::now(), rx));
                                 ui.ctx()
                                     .request_repaint_after(std::time::Duration::from_millis(50));
                             }
@@ -1998,6 +2026,7 @@ impl Panel {
                                         let row_h = ui.text_style_height(&egui::TextStyle::Button)
                                             + ui.spacing().button_padding.y * 2.0;
                                         egui::ScrollArea::vertical()
+                                            .max_height(360.0)
                                             .auto_shrink([false, true])
                                             .show_rows(ui, row_h, list.len(), |ui, range| {
                                                 for p in &list[range] {
@@ -3706,7 +3735,7 @@ mod tests {
         panel.settings.preset_folder = "folder-b".to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(vec!["stale.slangp".to_owned()]).unwrap();
-        panel.presets_rx = Some(("folder-a".to_owned(), rx));
+        panel.presets_rx = Some(("folder-a".to_owned(), std::time::Instant::now(), rx));
         let ctx = crate::ui::context();
         panel.poll_background_scans(&ctx);
         assert!(
@@ -3716,7 +3745,7 @@ mod tests {
 
         let (tx2, rx2) = std::sync::mpsc::channel();
         tx2.send(vec!["crt/royale.slangp".to_owned()]).unwrap();
-        panel.presets_rx = Some(("folder-b".to_owned(), rx2));
+        panel.presets_rx = Some(("folder-b".to_owned(), std::time::Instant::now(), rx2));
         panel.poll_background_scans(&ctx);
         assert_eq!(
             panel.presets,
