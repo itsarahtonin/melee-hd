@@ -156,9 +156,7 @@ fn a_replay_leaves_melee_as_it_was() {
             let mut replay_args = args.clone();
             replay_args.replay = Some(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../data/bench/fox-fox-fd.slp")
-                    .display()
-                    .to_string(),
+                    .join("../../data/bench/fox-fox-fd.slp"),
             );
             replay_args.power_on = false;
             let mut r = Session::start(&replay_args).expect("the replay's match");

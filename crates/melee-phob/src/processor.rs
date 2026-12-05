@@ -76,6 +76,10 @@ pub struct Processor {
     c_rev: u64,
     a: StickParams,
     c: StickParams,
+    /// Latest sibling-port calibration deferred while that stick is actively calibrating here,
+    /// applied if the local calibration is canceled or fails to fit.
+    pending_sibling_a: Option<Option<StickCal>>,
+    pending_sibling_c: Option<Option<StickCal>>,
     gains: FilterGains,
     gains_for: Option<(f32, Settings)>,
     sticks: Sticks,
@@ -98,6 +102,8 @@ impl Processor {
             revision: 0,
             a_rev: 0,
             c_rev: 0,
+            pending_sibling_a: None,
+            pending_sibling_c: None,
             gains: GAINS,
             gains_for: None,
             sticks: Sticks::default(),
@@ -123,17 +129,27 @@ impl Processor {
     }
 
     /// Updates saved stick calibrations from a sibling port sharing the same profile without
-    /// cancelling an active calibration on this port (and skipping whichever stick is currently
-    /// being calibrated here).
+    /// cancelling an active calibration on this port. Any update for a stick currently being
+    /// calibrated here is deferred and applied if that calibration is canceled or fails to fit.
     pub fn sync_sibling_calibrations(&mut self, a: Option<StickCal>, c: Option<StickCal>) {
         let active = self.cal.as_ref().map(|cal| cal.stick);
-        if active != Some(WhichStick::A) && self.profile.a != a {
-            self.profile.a = a;
-            self.a = params(&self.profile.a);
+        if active == Some(WhichStick::A) {
+            self.pending_sibling_a = Some(a);
+        } else {
+            self.pending_sibling_a = None;
+            if self.profile.a != a {
+                self.profile.a = a;
+                self.a = params(&self.profile.a);
+            }
         }
-        if active != Some(WhichStick::C) && self.profile.c != c {
-            self.profile.c = c;
-            self.c = params(&self.profile.c);
+        if active == Some(WhichStick::C) {
+            self.pending_sibling_c = Some(c);
+        } else {
+            self.pending_sibling_c = None;
+            if self.profile.c != c {
+                self.profile.c = c;
+                self.c = params(&self.profile.c);
+            }
         }
     }
 
@@ -141,6 +157,8 @@ impl Processor {
     /// calibration in progress is cancelled (restoring saved stick parameters before comparing)
     /// and the calibration revision resets to 0.
     pub fn set_profile(&mut self, profile: Profile) {
+        self.pending_sibling_a = None;
+        self.pending_sibling_c = None;
         self.cancel_calibration();
         self.revision = 0;
         self.a_rev = 0;
@@ -179,12 +197,23 @@ impl Processor {
         }
     }
 
-    /// Stops calibrating, keeping the calibration the stick had.
+    /// Stops calibrating, keeping the calibration the stick had (or applying any sibling-port
+    /// calibration that arrived while this stick was calibrating).
     pub fn cancel_calibration(&mut self) {
         if let Some(cal) = self.cal.take() {
             match cal.stick {
-                WhichStick::A => self.a = params(&self.profile.a),
-                WhichStick::C => self.c = params(&self.profile.c),
+                WhichStick::A => {
+                    if let Some(pending) = self.pending_sibling_a.take() {
+                        self.profile.a = pending;
+                    }
+                    self.a = params(&self.profile.a);
+                }
+                WhichStick::C => {
+                    if let Some(pending) = self.pending_sibling_c.take() {
+                        self.profile.c = pending;
+                    }
+                    self.c = params(&self.profile.c);
+                }
             }
         }
     }
@@ -251,10 +280,12 @@ impl Processor {
             if fit_ok {
                 match stick {
                     WhichStick::A => {
+                        self.pending_sibling_a = None;
                         self.profile.a = Some(done);
                         self.a_rev += 1;
                     }
                     WhichStick::C => {
+                        self.pending_sibling_c = None;
                         self.profile.c = Some(done);
                         self.c_rev += 1;
                     }
@@ -262,10 +293,21 @@ impl Processor {
                 self.revision += 1;
             } else {
                 // Reject a singular/failed fit instead of saving a calibration with a dead axis;
-                // restore the previous calibration parameters (or raw passthrough if none).
+                // restore the previous calibration (or any newer sibling calibration deferred
+                // during this attempt).
                 match stick {
-                    WhichStick::A => self.a = params(&self.profile.a),
-                    WhichStick::C => self.c = params(&self.profile.c),
+                    WhichStick::A => {
+                        if let Some(pending) = self.pending_sibling_a.take() {
+                            self.profile.a = pending;
+                        }
+                        self.a = params(&self.profile.a);
+                    }
+                    WhichStick::C => {
+                        if let Some(pending) = self.pending_sibling_c.take() {
+                            self.profile.c = pending;
+                        }
+                        self.c = params(&self.profile.c);
+                    }
                 }
             }
         }
@@ -758,6 +800,15 @@ mod tests {
             p.profile().c,
             Some(cal_c_local),
             "sibling C update must be skipped while C is actively calibrating"
+        );
+
+        // Cancelling C's active calibration applies the deferred sibling C calibration rather than
+        // reverting to the stale pre-sibling value.
+        p.cancel_calibration();
+        assert_eq!(
+            p.profile().c,
+            Some(cal_c_sibling),
+            "cancelling active calibration must apply deferred sibling calibration"
         );
     }
 }

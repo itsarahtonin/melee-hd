@@ -32,9 +32,13 @@ const SPLIT_MESSAGE_DATA_LEN: usize = 512;
 /// few KiB), preventing unbounded memory growth from unterminated `SPLIT_MESSAGE` streams.
 const MAX_SPLIT_MESSAGE_BYTES: usize = 1 << 20;
 const GAME_SHEIK_INTERNAL: u8 = 0x07;
-/// Maximum distinct frame entries retained from one replay (~4.6 hours at 60 Hz), preventing
+/// Maximum distinct frame entries retained from one replay (~69 minutes at 60 Hz), preventing
 /// memory blowup from sparse/corrupt frame indices even within the `.slpz` byte cap.
-const MAX_FRAMES: usize = 1_000_000;
+const MAX_FRAMES: usize = 250_000;
+/// Minimum event bytes expected per distinct frame beyond `MIN_FREE_FRAMES` so a crafted stream
+/// of 9-byte `FRAME_START`-only events cannot amplify memory ~55x into hundreds of MiB.
+const MIN_BYTES_PER_FRAME: usize = 32;
+const MIN_FREE_FRAMES: usize = 4096;
 /// Bounded read chunk size for [`LiveParser::extend_file`] (strictly larger than the maximum
 /// single Slippi event, 1 + u16::MAX = 65,536 bytes, so every complete event fits in one chunk).
 const LIVE_CHUNK_BYTES: usize = 1 << 20;
@@ -285,6 +289,7 @@ pub struct LiveParser {
     raw_offset: usize,
     raw_end: Option<usize>,
     raw_at: usize,
+    event_bytes: usize,
     sizes: [Option<usize>; 256],
     split: Vec<u8>,
     has_game_start: bool,
@@ -338,6 +343,7 @@ impl LiveParser {
             raw_offset,
             raw_end,
             raw_at: 0,
+            event_bytes: 0,
             sizes,
             split: Vec::new(),
             has_game_start: false,
@@ -354,7 +360,7 @@ impl LiveParser {
             raw_live: raw_offset == 15 && raw_end.is_none(),
             ..Replay::default()
         };
-        let (valid_len, hit_unknown) = parser.validate_raw(raw, &replay.frames)?;
+        let (valid_len, hit_unknown) = parser.validate_raw(raw, &replay)?;
         parser.consume_raw(&mut replay, &raw[..valid_len])?;
         parser.update_tail_checkpoint(&raw[..valid_len]);
         if hit_unknown {
@@ -461,7 +467,7 @@ impl LiveParser {
             }
             let before = self.raw_at;
             let data = std::mem::take(&mut self.buf);
-            let valid = self.validate_raw(&data[..filled], &replay.frames);
+            let valid = self.validate_raw(&data[..filled], replay);
             let res = valid.and_then(|(valid_len, hit_unknown)| {
                 self.consume_raw(replay, &data[..valid_len])?;
                 self.update_tail_checkpoint(&data[..valid_len]);
@@ -552,16 +558,15 @@ impl LiveParser {
     /// truncated `GAME_START` payloads, or distinct frame-key overflows (including split-message
     /// frame events) fail atomically without leaving partial mutations on `replay`. Returns the
     /// byte length of valid complete events and whether parsing stopped on an unknown command.
-    fn validate_raw(
-        &self,
-        chunk: &[u8],
-        existing_frames: &BTreeMap<i32, Frame>,
-    ) -> Result<(usize, bool), ReplayError> {
+    fn validate_raw(&self, chunk: &[u8], replay: &Replay) -> Result<(usize, bool), ReplayError> {
         let mut at = 0;
         let mut hit_unknown = false;
         let mut split_buf = self.split.clone();
         let mut new_keys: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        let mut extra_event_bytes = 0usize;
         let mut check_event = |cmd: u8, payload: &[u8]| -> Result<(), ReplayError> {
+            extra_event_bytes =
+                extra_event_bytes.saturating_add(1usize.saturating_add(payload.len()));
             match cmd {
                 event::GAME_START if payload.len() < MIN_GAME_START_BYTES => {
                     return Err(ReplayError::Truncated);
@@ -572,9 +577,10 @@ impl LiveParser {
                     } else {
                         0
                     };
-                    if !existing_frames.contains_key(&frame)
+                    let limit = frame_limit(self.event_bytes.saturating_add(extra_event_bytes));
+                    if !replay.frames.contains_key(&frame)
                         && new_keys.insert(frame)
-                        && existing_frames.len() + new_keys.len() > MAX_FRAMES
+                        && replay.frames.len() + new_keys.len() > limit
                     {
                         return Err(ReplayError::TooLarge);
                     }
@@ -651,12 +657,18 @@ impl LiveParser {
                         payload[SPLIT_MESSAGE_DATA_LEN + 2],
                         &self.split,
                         &mut self.has_game_start,
+                        &mut self.event_bytes,
                     )?;
                     self.split.clear();
                 }
                 continue;
             }
-            replay.apply_event(command, payload, &mut self.has_game_start)?;
+            replay.apply_event(
+                command,
+                payload,
+                &mut self.has_game_start,
+                &mut self.event_bytes,
+            )?;
         }
         self.raw_at += at;
         Ok(())
@@ -690,8 +702,9 @@ impl Replay {
             ..Replay::default()
         };
         let mut has_game_start = false;
+        let mut event_bytes = 0usize;
         visit_events(raw, |command, payload| {
-            replay.apply_event(command, payload, &mut has_game_start)?;
+            replay.apply_event(command, payload, &mut has_game_start, &mut event_bytes)?;
             if keep_events {
                 replay.events.push(Event {
                     command,
@@ -709,8 +722,8 @@ impl Replay {
         Ok(replay)
     }
 
-    fn frame_mut(&mut self, frame: i32) -> Result<&mut Frame, ReplayError> {
-        if self.frames.len() >= MAX_FRAMES && !self.frames.contains_key(&frame) {
+    fn frame_mut(&mut self, frame: i32, limit: usize) -> Result<&mut Frame, ReplayError> {
+        if self.frames.len() >= limit && !self.frames.contains_key(&frame) {
             return Err(ReplayError::TooLarge);
         }
         Ok(self.frames.entry(frame).or_default())
@@ -721,7 +734,10 @@ impl Replay {
         command: u8,
         payload: &[u8],
         has_game_start: &mut bool,
+        event_bytes: &mut usize,
     ) -> Result<(), ReplayError> {
+        *event_bytes = event_bytes.saturating_add(1usize.saturating_add(payload.len()));
+        let limit = frame_limit(*event_bytes);
         let mut r = Reader {
             data: payload,
             at: 0,
@@ -756,7 +772,7 @@ impl Replay {
                 // A rollback retry re-emits `FRAME_START` for an existing frame index; reset the
                 // slot so stale leader/follower inputs or `complete` from the discarded attempt
                 // cannot bleed into the finalized frame.
-                *self.frame_mut(frame)? = Frame {
+                *self.frame_mut(frame, limit)? = Frame {
                     random_seed: Some(seed),
                     ..Frame::default()
                 };
@@ -770,7 +786,7 @@ impl Replay {
                 let follower = r.u8() != 0;
                 let p = pre_frame(&mut r);
                 self.latest_index = frame;
-                let f = self.frame_mut(frame)?;
+                let f = self.frame_mut(frame, limit)?;
                 if follower {
                     f.followers[port] = Some(p);
                 } else {
@@ -787,7 +803,7 @@ impl Replay {
                 if frame == GAME_FIRST_FRAME && r.u8() == GAME_SHEIK_INTERNAL {
                     self.sheik_start[port] = true;
                 }
-                self.frame_mut(frame)?.complete = true;
+                self.frame_mut(frame, limit)?.complete = true;
             }
             event::FRAME_BOOKEND => {
                 if payload.len() >= 8 {
@@ -848,6 +864,10 @@ impl Replay {
     pub fn version_at_least(&self, major: u8, minor: u8) -> bool {
         (self.version[0], self.version[1]) >= (major, minor)
     }
+}
+
+fn frame_limit(event_bytes: usize) -> usize {
+    (event_bytes / MIN_BYTES_PER_FRAME).clamp(MIN_FREE_FRAMES, MAX_FRAMES)
 }
 
 fn pre_frame(r: &mut Reader) -> PlayerFrame {
@@ -1425,15 +1445,16 @@ mod tests {
     #[test]
     fn live_parser_latches_unknown_command_and_bounds_metadata_and_chunk_reads() {
         let gs_len = MIN_GAME_START_BYTES as u16;
+        let pre_len = MIN_PRE_FRAME_BYTES as u16;
         let mut raw = vec![
             event::PAYLOAD_SIZES,
             7,
             event::GAME_START,
             (gs_len >> 8) as u8,
             (gs_len & 0xFF) as u8,
-            event::FRAME_START,
-            0,
-            8,
+            event::PRE_FRAME,
+            (pre_len >> 8) as u8,
+            (pre_len & 0xFF) as u8,
         ];
         let mut gs = vec![0u8; MIN_GAME_START_BYTES];
         gs[0] = 3;
@@ -1454,17 +1475,19 @@ mod tests {
         let (mut replay, mut parser) = LiveParser::start(&slp).unwrap();
         assert!(!parser.stopped);
 
-        // Append more than one LIVE_CHUNK_BYTES of valid FRAME_START events (distinct frames),
+        // Append more than one LIVE_CHUNK_BYTES of valid PRE_FRAME events (distinct frames),
         // then an unknown command byte (0xEE) followed by trailing garbage.
         {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().append(true).open(&tmp).unwrap();
-            let count = (LIVE_CHUNK_BYTES / 9) + 32;
-            let mut batch = Vec::with_capacity(count * 9 + 64);
+            let ev_len = 1 + MIN_PRE_FRAME_BYTES;
+            let count = (LIVE_CHUNK_BYTES / ev_len) + 32;
+            let mut batch = Vec::with_capacity(count * ev_len + 64);
+            let mut pre = [0u8; MIN_PRE_FRAME_BYTES];
             for i in 0..count {
-                batch.push(event::FRAME_START);
-                batch.extend_from_slice(&(i as i32).to_be_bytes());
-                batch.extend_from_slice(&(i as u32).to_be_bytes());
+                pre[0..4].copy_from_slice(&(i as i32).to_be_bytes());
+                batch.push(event::PRE_FRAME);
+                batch.extend_from_slice(&pre);
             }
             batch.push(0xEE); // unknown command
             batch.extend_from_slice(&[0xAA; 63]);
@@ -1563,5 +1586,34 @@ mod tests {
         ));
         assert!(parser.split.len() <= MAX_SPLIT_MESSAGE_BYTES);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn sparse_frame_start_bomb_is_rejected_with_too_large() {
+        let mut raw = Vec::new();
+        // PAYLOAD_SIZES: GAME_START (MIN_GAME_START_BYTES), FRAME_START (8 bytes).
+        raw.push(event::PAYLOAD_SIZES);
+        raw.push(1 + 2 * 3);
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&(MIN_GAME_START_BYTES as u16).to_be_bytes());
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&8u16.to_be_bytes());
+        raw.push(event::GAME_START);
+        raw.resize(raw.len() + MIN_GAME_START_BYTES, 0);
+        // Append 5,000 distinct 9-byte FRAME_START events (~45 KB total): exceeds
+        // `(event_bytes / 32).max(4096)` without ever approaching MAX_FRAMES.
+        for f in 0..5_000i32 {
+            raw.push(event::FRAME_START);
+            raw.extend_from_slice(&f.to_be_bytes());
+            raw.extend_from_slice(&0u32.to_be_bytes());
+        }
+        let mut full = b"{U\x03raw[$U#l".to_vec();
+        full.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        full.extend_from_slice(&raw);
+        full.push(b'}');
+        assert!(matches!(
+            Replay::parse_playback(&full),
+            Err(ReplayError::TooLarge)
+        ));
     }
 }

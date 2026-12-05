@@ -28,7 +28,7 @@ pub(crate) struct Args {
     pub(crate) stage: u16,
     pub(crate) stocks: u8,
     pub(crate) minutes: u8,
-    pub(crate) replay: Option<String>,
+    pub(crate) replay: Option<std::path::PathBuf>,
     pub(crate) adapter: bool,
     /// Writes each tick's latency measures to this CSV, with a summary at exit.
     pub(crate) latency_log: Option<String>,
@@ -206,18 +206,60 @@ pub(crate) fn usage() -> String {
 }
 
 pub(crate) fn parse_args() -> Result<Args, String> {
-    parse_args_from(std::env::args().skip(1).collect())
+    parse_args_os(std::env::args_os().skip(1).collect())
+}
+
+/// [`parse_args`] from raw OS arguments without panicking on non-UTF-8 paths (preserving raw
+/// `--replay` paths losslessly).
+pub(crate) fn parse_args_os(args: Vec<std::ffi::OsString>) -> Result<Args, String> {
+    let mut replay_override: Option<std::path::PathBuf> = None;
+    let mut utf8_args = Vec::with_capacity(args.len());
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--replay" {
+            let path = it.next().ok_or("--replay expects a value")?;
+            replay_override = Some(std::path::PathBuf::from(path));
+            continue;
+        }
+        #[cfg(unix)]
+        if let Some(rest) =
+            std::os::unix::ffi::OsStrExt::as_bytes(arg.as_os_str()).strip_prefix(b"--replay=")
+        {
+            replay_override = Some(std::path::PathBuf::from(
+                std::os::unix::ffi::OsStrExt::from_bytes(rest),
+            ));
+            continue;
+        }
+        match arg.into_string() {
+            Ok(s) => utf8_args.push(s),
+            Err(raw) => {
+                return Err(format!(
+                    "argument is not valid UTF-8: {}",
+                    raw.to_string_lossy()
+                ));
+            }
+        }
+    }
+    parse_args_from_inner(utf8_args, replay_override)
 }
 
 /// [`parse_args`] for these arguments.
+#[cfg(test)]
 pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
+    parse_args_from_inner(args, None)
+}
+
+fn parse_args_from_inner(
+    args: Vec<String>,
+    replay_override: Option<std::path::PathBuf>,
+) -> Result<Args, String> {
     let mut a = Args {
         disc: std::env::var("SSBM_DISC").unwrap_or_default(),
         players: vec![(2, 0), (2, 1)],
         stage: 32,
         stocks: 4,
         minutes: 8,
-        replay: None,
+        replay: replay_override.clone(),
         adapter: true,
         latency_log: None,
         present: present::Present::Mailbox,
@@ -289,7 +331,7 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
         hidden: false,
     };
     // Whether the command line names a match.
-    let mut chosen = false;
+    let mut chosen = replay_override.is_some();
     let mut it = comm::split_long_values(args).into_iter();
     let size = |s: &str| -> Result<(u32, u32), String> {
         let (w, h) = s.split_once('x').ok_or("a size is WxH")?;
@@ -354,7 +396,7 @@ pub(crate) fn parse_args_from(args: Vec<String>) -> Result<Args, String> {
                 a.minutes = value()?.parse().map_err(|_| "--minutes N")?;
             }
             "--replay" => {
-                a.replay = Some(value()?);
+                a.replay = Some(std::path::PathBuf::from(value()?));
                 chosen = true;
             }
             "--no-adapter" => a.adapter = false,

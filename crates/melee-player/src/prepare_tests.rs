@@ -26,7 +26,7 @@ fn a_prepared_match_draws_the_same_frames_and_decodes_next_to_nothing() {
         let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
         args.disc = disc;
         args.mute = true;
-        args.replay = Some(crate::predict_tests::REPLAY.to_owned());
+        args.replay = Some(std::path::PathBuf::from(crate::predict_tests::REPLAY));
         let mut s = Session::start(&args).expect("the replay's match");
         let new = |s: &Session| {
             let mut f = melee_render::frame::Frames::new();

@@ -85,73 +85,52 @@ pub fn unlocks_and_played_on(file: &[u8]) -> (Option<Unlocks>, Option<String>) {
 }
 
 /// Like [`unlocks_and_played_on`], returning `None` when the buffer does not yet hold a complete
-/// top-level UBJSON object (e.g. a live `.slp` whose trailing metadata is still being written),
-/// and `Some((None, None))` when the top-level object is complete but omits `metadata`.
+/// top-level UBJSON object (e.g. a live `.slp` whose trailing metadata is still being written) or
+/// exceeds the parser's depth/step budget, and `Some((None, None))` when the top-level object is
+/// complete but omits `metadata`. Streams directly without building an intermediate UBJSON tree.
 pub(crate) fn parse_unlocks_and_played_on(
     file: &[u8],
 ) -> Option<(Option<Unlocks>, Option<String>)> {
     let mut r = Ubjson::new(file);
-    let Value::Object(top) = r.value()? else {
+    if r.byte()? != b'{' {
         return None;
-    };
-    let Some(Value::Object(meta)) = field(&top, "metadata") else {
-        return Some((None, None));
-    };
-    Some((unlocks_from(meta), played_on_from(meta)))
-}
-
-fn unlocks_from(meta: &[(String, Value)]) -> Option<Unlocks> {
-    let Value::Object(u) = field(meta, UNLOCKS)? else {
-        return None;
-    };
-    let int = |k: &str| match field(u, k)? {
-        Value::Int(v) => Some(*v),
-        _ => None,
-    };
-    let codes = match int(CODES) {
-        Some(c) => u16::try_from(c).ok()?,
-        None => OLD_CODES
-            .iter()
-            .filter(|(k, _)| matches!(field(u, k), Some(Value::Bool(true))))
-            .fold(0, |c, (_, bit)| c | bit),
-    };
-    Some(Unlocks {
-        characters: u16::try_from(int(CHARACTERS)?).ok()?,
-        stages: u16::try_from(int(STAGES)?).ok()?,
-        language: u8::try_from(int(LANGUAGE)?).ok()?,
-        records: int(RECORDS)? as u32,
-        trophy_11a: u8::try_from(int(TROPHY_11A)?).ok()?,
-        codes,
-    })
-}
-
-fn played_on_from(meta: &[(String, Value)]) -> Option<String> {
-    match field(meta, "playedOn")? {
-        Value::Str(s) => Some(s.clone()),
-        _ => None,
     }
-}
-
-fn field<'a>(o: &'a [(String, Value)], k: &str) -> Option<&'a Value> {
-    o.iter().find(|(n, _)| n == k).map(|(_, v)| v)
-}
-
-/// A UBJSON value, as far as the metadata needs: numbers that fit, booleans, strings and
-/// containers; floats and typed arrays are read past.
-enum Value {
-    Int(i64),
-    Bool(bool),
-    Str(String),
-    Object(Vec<(String, Value)>),
-    Other,
+    let mut out = (None, None);
+    let mut seen_metadata = false;
+    r.depth += 1;
+    loop {
+        if r.data.get(r.at) == Some(&b'}') {
+            break;
+        }
+        r.step()?;
+        let k = r.key_bytes()?;
+        if !seen_metadata && k == b"metadata" {
+            seen_metadata = true;
+            if r.data.get(r.at) == Some(&b'{') {
+                r.at += 1;
+                out = r.parse_metadata_object()?;
+            } else {
+                r.skip_value()?;
+            }
+        } else {
+            r.skip_value()?;
+        }
+    }
+    Some(out)
 }
 
 const MAX_UBJSON_DEPTH: usize = 64;
+/// Maximum UBJSON items/entries traversed while scanning optional metadata so crafted shallow
+/// objects cannot cause excessive CPU work or unbounded heap allocations.
+const MAX_UBJSON_STEPS: usize = 256_000;
+/// Maximum byte length retained for the optional `playedOn` label.
+const MAX_PLAYED_ON_BYTES: usize = 4096;
 
 struct Ubjson<'a> {
     data: &'a [u8],
     at: usize,
     depth: usize,
+    steps_left: usize,
 }
 
 impl<'a> Ubjson<'a> {
@@ -160,10 +139,17 @@ impl<'a> Ubjson<'a> {
             data,
             at: 0,
             depth: 0,
+            steps_left: MAX_UBJSON_STEPS,
         }
     }
 
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
+    #[inline]
+    fn step(&mut self) -> Option<()> {
+        self.steps_left = self.steps_left.checked_sub(1)?;
+        Some(())
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.at.checked_add(n)?;
         let b = self.data.get(self.at..end)?;
         self.at = end;
@@ -192,52 +178,174 @@ impl<'a> Ubjson<'a> {
         usize::try_from(self.int(m)?).ok()
     }
 
-    fn string(&mut self) -> Option<String> {
+    fn key_bytes(&mut self) -> Option<&'a [u8]> {
         let n = self.len()?;
-        Some(String::from_utf8_lossy(self.take(n)?).into_owned())
+        self.take(n)
     }
 
-    fn value(&mut self) -> Option<Value> {
+    fn parse_metadata_object(&mut self) -> Option<(Option<Unlocks>, Option<String>)> {
+        if self.depth >= MAX_UBJSON_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let mut unlocks = None;
+        let mut seen_unlocks = false;
+        let mut played_on = None;
+        let mut seen_played_on = false;
+        loop {
+            if self.data.get(self.at) == Some(&b'}') {
+                self.at += 1;
+                break;
+            }
+            self.step()?;
+            let k = self.key_bytes()?;
+            if !seen_unlocks && k == UNLOCKS.as_bytes() {
+                seen_unlocks = true;
+                if self.data.get(self.at) == Some(&b'{') {
+                    self.at += 1;
+                    unlocks = self.parse_unlocks_object()?;
+                } else {
+                    self.skip_value()?;
+                }
+            } else if !seen_played_on && k == b"playedOn" {
+                seen_played_on = true;
+                let m = self.byte()?;
+                if matches!(m, b'S' | b'H') {
+                    let bytes = self.key_bytes()?;
+                    if bytes.len() <= MAX_PLAYED_ON_BYTES {
+                        played_on = Some(String::from_utf8_lossy(bytes).into_owned());
+                    }
+                } else {
+                    self.skip_value_of(m)?;
+                }
+            } else {
+                self.skip_value()?;
+            }
+        }
+        self.depth -= 1;
+        Some((unlocks, played_on))
+    }
+
+    fn parse_unlocks_object(&mut self) -> Option<Option<Unlocks>> {
+        if self.depth >= MAX_UBJSON_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let mut characters: Option<i64> = None;
+        let mut stages: Option<i64> = None;
+        let mut language: Option<i64> = None;
+        let mut records: Option<i64> = None;
+        let mut trophy_11a: Option<i64> = None;
+        let mut codes_int: Option<i64> = None;
+        let mut old_bits = 0u16;
+        let mut seen_scalar = [false; 6];
+        let mut seen_old = [false; OLD_CODES.len()];
+        loop {
+            if self.data.get(self.at) == Some(&b'}') {
+                self.at += 1;
+                break;
+            }
+            self.step()?;
+            let k = self.key_bytes()?;
+            let m = self.byte()?;
+            let as_int = |r: &mut Self, m: u8| -> Option<Option<i64>> {
+                if matches!(m, b'i' | b'U' | b'I' | b'l' | b'L') {
+                    Some(Some(r.int(m)?))
+                } else {
+                    r.skip_value_of(m)?;
+                    Some(None)
+                }
+            };
+            if k == CHARACTERS.as_bytes() && !seen_scalar[0] {
+                seen_scalar[0] = true;
+                characters = as_int(self, m)?;
+            } else if k == STAGES.as_bytes() && !seen_scalar[1] {
+                seen_scalar[1] = true;
+                stages = as_int(self, m)?;
+            } else if k == LANGUAGE.as_bytes() && !seen_scalar[2] {
+                seen_scalar[2] = true;
+                language = as_int(self, m)?;
+            } else if k == RECORDS.as_bytes() && !seen_scalar[3] {
+                seen_scalar[3] = true;
+                records = as_int(self, m)?;
+            } else if k == TROPHY_11A.as_bytes() && !seen_scalar[4] {
+                seen_scalar[4] = true;
+                trophy_11a = as_int(self, m)?;
+            } else if k == CODES.as_bytes() && !seen_scalar[5] {
+                seen_scalar[5] = true;
+                codes_int = as_int(self, m)?;
+            } else if let Some((idx, &(_, bit))) = OLD_CODES
+                .iter()
+                .enumerate()
+                .find(|(i, (name, _))| !seen_old[*i] && k == name.as_bytes())
+            {
+                seen_old[idx] = true;
+                if m == b'T' {
+                    old_bits |= bit;
+                } else if m != b'F' {
+                    self.skip_value_of(m)?;
+                }
+            } else {
+                self.skip_value_of(m)?;
+            }
+        }
+        self.depth -= 1;
+        let built = (|| -> Option<Unlocks> {
+            let codes = match codes_int {
+                Some(c) => u16::try_from(c).ok()?,
+                None => old_bits,
+            };
+            Some(Unlocks {
+                characters: u16::try_from(characters?).ok()?,
+                stages: u16::try_from(stages?).ok()?,
+                language: u8::try_from(language?).ok()?,
+                records: records? as u32,
+                trophy_11a: u8::try_from(trophy_11a?).ok()?,
+                codes,
+            })
+        })();
+        Some(built)
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
         let m = self.byte()?;
-        self.value_of(m)
+        self.skip_value_of(m)
     }
 
-    fn value_of(&mut self, m: u8) -> Option<Value> {
-        Some(match m {
-            b'i' | b'U' | b'I' | b'l' | b'L' => Value::Int(self.int(m)?),
-            b'T' => Value::Bool(true),
-            b'F' => Value::Bool(false),
-            b'Z' | b'N' => Value::Other,
+    fn skip_value_of(&mut self, m: u8) -> Option<()> {
+        match m {
+            b'i' | b'U' | b'I' | b'l' | b'L' => {
+                self.int(m)?;
+            }
+            b'T' | b'F' | b'Z' | b'N' => {}
             b'd' => {
                 self.take(4)?;
-                Value::Other
             }
             b'D' => {
                 self.take(8)?;
-                Value::Other
             }
             b'C' => {
                 self.take(1)?;
-                Value::Other
             }
-            b'S' | b'H' => Value::Str(self.string()?),
+            b'S' | b'H' => {
+                let n = self.len()?;
+                self.take(n)?;
+            }
             b'{' => {
                 if self.depth >= MAX_UBJSON_DEPTH {
                     return None;
                 }
                 self.depth += 1;
-                let mut o = Vec::new();
                 loop {
                     if self.data.get(self.at) == Some(&b'}') {
                         self.at += 1;
                         break;
                     }
-                    let k = self.string()?;
-                    let v = self.value()?;
-                    o.push((k, v));
+                    self.step()?;
+                    let _ = self.key_bytes()?;
+                    self.skip_value()?;
                 }
                 self.depth -= 1;
-                Value::Object(o)
             }
             b'[' => {
                 if self.depth >= MAX_UBJSON_DEPTH {
@@ -256,7 +364,7 @@ impl<'a> Ubjson<'a> {
                         // Zero-byte element types carry no payload regardless of count.
                         b'Z' | b'T' | b'F' | b'N' => {
                             self.depth -= 1;
-                            return Some(Value::Other);
+                            return Some(());
                         }
                         b'U' | b'i' | b'C' => 1,
                         b'I' => 2,
@@ -271,20 +379,22 @@ impl<'a> Ubjson<'a> {
                             return None;
                         }
                         for _ in 0..n {
-                            self.value_of(t)?;
+                            self.step()?;
+                            self.skip_value_of(t)?;
                         }
                     }
                 } else {
                     while self.data.get(self.at) != Some(&b']') {
-                        self.value()?;
+                        self.step()?;
+                        self.skip_value()?;
                     }
                     self.at += 1;
                 }
                 self.depth -= 1;
-                Value::Other
             }
             _ => return None,
-        })
+        }
+        Some(())
     }
 }
 
@@ -352,5 +462,13 @@ mod tests {
         let mut overflow = vec![b'{', b'U', 1, b'a', b'S', b'L'];
         overflow.extend_from_slice(&i64::MAX.to_be_bytes());
         assert_eq!(played_on(&overflow), None);
+
+        // Huge shallow object exceeding MAX_UBJSON_STEPS is rejected cleanly without tree OOM.
+        let mut wide = vec![b'{'];
+        for _ in 0..=MAX_UBJSON_STEPS {
+            wide.extend_from_slice(&[b'U', 0, b'Z']);
+        }
+        wide.push(b'}');
+        assert_eq!(parse_unlocks_and_played_on(&wide), None);
     }
 }

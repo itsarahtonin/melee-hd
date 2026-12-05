@@ -533,6 +533,7 @@ impl Resampler {
         let ring = Arc::clone(&self.ring);
         if ring.restart_asked.swap(false, Ordering::Acquire) {
             ring.restart();
+            self.cutoff_gen = ring.cutoff_gen.load(Ordering::Acquire);
             if self.primed && self.last_out != [0.0; 2] {
                 self.fade_out_rem = self.fade_len;
             }
@@ -548,12 +549,16 @@ impl Resampler {
         meters
             .callback_frames
             .store(frames as u32, Ordering::Relaxed);
+        // Load `cutoff_gen` before `head` and `cutoff`: `discard_queued` writes `cutoff` (Release)
+        // before bumping `cutoff_gen` (Release), so gating strictly on `cutoff_gen` guarantees each
+        // discard resets the resampler and advances `r` past `cutoff` exactly once with no
+        // double-reset interleaving.
+        let cutoff_gen = ring.cutoff_gen.load(Ordering::Acquire);
         let w = ring.head.load(Ordering::Acquire);
         let keep = ring.keep.load(Ordering::Acquire);
         let mut r = ring.tail.load(Ordering::Relaxed);
-        let cutoff_gen = ring.cutoff_gen.load(Ordering::Acquire);
-        let cutoff = ring.cutoff.load(Ordering::Acquire).min(w);
-        if r < cutoff || cutoff_gen != self.cutoff_gen {
+        if cutoff_gen != self.cutoff_gen {
+            let cutoff = ring.cutoff.load(Ordering::Acquire).min(w);
             self.cutoff_gen = cutoff_gen;
             if self.primed && self.last_out != [0.0; 2] {
                 self.fade_out_rem = self.fade_len;

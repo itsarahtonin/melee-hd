@@ -125,9 +125,13 @@ fn files_of_import_card(image: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Strin
     Ok(files)
 }
 
-/// Melee's `.gci`s in a folder, by name; unreadable ones and other games' are skipped, so
-/// the card holds Melee's files alone (the boot's search for a Pikmin save, which gives a
-/// trophy, never finds one: `bootOnLeave`'s stop, melee-sim's menus audit).
+/// Maximum size accepted for a single `.gci` file in the saves folder (16 MiB covers the largest
+/// 2043-block GameCube memory card geometry, matching `dialogs::import`).
+const MAX_GCI_FILE_BYTES: u64 = 16 << 20;
+
+/// Melee's `.gci`s in a folder, by name; unreadable, non-regular, oversized, and other games'
+/// files are skipped, so the card holds Melee's files alone (the boot's search for a Pikmin save,
+/// which gives a trophy, never finds one: `bootOnLeave`'s stop, melee-sim's menus audit).
 pub fn read_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -136,7 +140,8 @@ pub fn read_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     for e in entries.flatten() {
         let p = e.path();
         if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gci"))
-            && let (Some(name), Ok(bytes)) = (p.file_name(), std::fs::read(&p))
+            && let Some(name) = p.file_name()
+            && let Ok(bytes) = crate::recordings::read_regular_capped(&p, MAX_GCI_FILE_BYTES)
             && melee_file(&bytes)
         {
             out.insert(name.to_string_lossy().into_owned(), bytes);
@@ -154,6 +159,8 @@ pub struct Kept {
     /// Files whose damaged on-disk copy failed to quarantine at boot; skip rotating them into
     /// the last-known-good `.bak` on the first overwrite.
     skip_backup_once: BTreeSet<String>,
+    /// Whether we already logged a non-contention failure acquiring `backups/.import.lock`.
+    warned_lock: bool,
     #[cfg(test)]
     image_compares: u64,
     files: BTreeMap<String, Vec<u8>>,
@@ -196,6 +203,7 @@ impl Kept {
             last_write_gen: None,
             retry_after: None,
             skip_backup_once,
+            warned_lock: false,
             #[cfg(test)]
             image_compares: 0,
         };
@@ -246,10 +254,20 @@ impl Kept {
         if image == self.image.as_slice() {
             return (Vec::new(), true);
         }
-        // Serialize against concurrent save imports or unlocks without blocking gameplay ticks;
-        // if an import currently holds the directory lock, defer via the existing retry backoff.
-        let Ok(_lock) = try_acquire_import_lock(&self.dir) else {
-            return (Vec::new(), false);
+        // Serialize against concurrent save imports or unlocks without blocking gameplay ticks:
+        // defer via `RETRY_BACKOFF` only when another process holds the lock (`WouldBlock`). Any
+        // other I/O error (e.g. unwritable or non-directory `backups/`) logs once and saves
+        // unlocked, matching `write_keeping`'s contract so saves are never silently lost.
+        let _lock = match try_acquire_import_lock(&self.dir) {
+            Ok(lock) => Some(lock),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return (Vec::new(), false),
+            Err(e) => {
+                if !self.warned_lock {
+                    self.warned_lock = true;
+                    eprintln!("couldn't lock save folder backups: {e}; saving without import lock");
+                }
+                None
+            }
         };
         let now = files_of(image);
         let mut written = Vec::new();
@@ -257,6 +275,16 @@ impl Kept {
         for (name, bytes) in &now {
             if self.files.get(name) == Some(bytes) {
                 continue;
+            }
+            // If another process modified or imported `dir/name` since this session last observed
+            // it, archive the external copy under a unique `.external-*` backup before writing so
+            // a stale session never rotates a newer external save out of the single `.bak`.
+            if let Ok(on_disk) =
+                crate::recordings::read_regular_capped(&self.dir.join(name), MAX_GCI_FILE_BYTES)
+                && self.files.get(name).map(Vec::as_slice) != Some(on_disk.as_slice())
+                && on_disk.as_slice() != bytes.as_slice()
+            {
+                preserve_external_copy(&self.dir, name, &on_disk);
             }
             let keep_bak = !self.skip_backup_once.contains(name);
             let res = if keep_bak {
@@ -283,6 +311,12 @@ impl Kept {
             .cloned()
             .collect();
         for name in removed {
+            if let Ok(on_disk) =
+                crate::recordings::read_regular_capped(&self.dir.join(&name), MAX_GCI_FILE_BYTES)
+                && self.files.get(&name).map(Vec::as_slice) != Some(on_disk.as_slice())
+            {
+                preserve_external_copy(&self.dir, &name, &on_disk);
+            }
             match back_up(&self.dir, &name) {
                 Ok(()) => {
                     self.files.remove(&name);
@@ -302,6 +336,32 @@ impl Kept {
             self.image.clear();
         }
         (written, all_ok)
+    }
+}
+
+/// Archives an externally modified save file under a unique `.external-*` backup name before a
+/// stale session overwrites or removes it, so neither version is rotated out of the single `.bak`.
+fn preserve_external_copy(dir: &Path, name: &str, bytes: &[u8]) {
+    static EXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let pid = std::process::id();
+    let seq = EXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let backup_dir = backups(dir);
+    if std::fs::create_dir_all(&backup_dir).is_ok() {
+        let dest = backup_dir.join(format!("{name}.external-{stamp}-{pid}-{seq}.bak"));
+        if let Err(e) = melee_save::card::write_atomic(&dest, bytes) {
+            eprintln!(
+                "couldn't preserve external save copy {}: {e}",
+                dest.display()
+            );
+        } else {
+            eprintln!(
+                "save {name} changed on disk externally; archived prior copy to {}",
+                dest.display()
+            );
+        }
     }
 }
 
@@ -473,10 +533,35 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
                     continue;
                 };
                 let name = name_os.to_string_lossy().into_owned();
-                let bytes = match std::fs::read(&p) {
+                let bytes = match crate::recordings::read_regular_capped(&p, MAX_GCI_FILE_BYTES) {
                     Ok(b) => b,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e),
+                    Err(crate::recordings::ReadCappedError::Io(e))
+                        if e.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        continue;
+                    }
+                    Err(crate::recordings::ReadCappedError::Io(e)) => return Err(e),
+                    Err(crate::recordings::ReadCappedError::NotRegular) => {
+                        if name.eq_ignore_ascii_case(SAVE_FILE) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("existing save {name} is not a regular file"),
+                            ));
+                        }
+                        continue;
+                    }
+                    Err(crate::recordings::ReadCappedError::TooLarge(_)) => {
+                        if name.eq_ignore_ascii_case(SAVE_FILE) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "existing save {name} exceeds {} MiB",
+                                    MAX_GCI_FILE_BYTES >> 20
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
                 };
                 if melee_file(&bytes) {
                     previous_melee.insert(name.clone(), bytes.clone());
@@ -1279,5 +1364,65 @@ mod tests {
         let lock2 = acquire_import_lock(&dir).expect("reacquire after drop succeeds");
         drop(lock2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_update_saves_when_backups_cannot_be_locked_and_archives_external_changes() {
+        let mut gci_bytes = vec![0u8; 0x40 + 0x2000];
+        gci_bytes[0..4].copy_from_slice(b"GALE");
+        gci_bytes[4..6].copy_from_slice(b"01");
+        gci_bytes[8..8 + FILENAME.len()].copy_from_slice(FILENAME);
+        gci_bytes[0x38..0x3A].copy_from_slice(&1u16.to_be_bytes());
+        gci_bytes[0x40] = 0x5A;
+        let gci = Gci::parse(&gci_bytes).unwrap();
+        let insert_gci = |card: &mut Card| {
+            let console = console();
+            let mut clock = Clock::at(0);
+            let (mut mounted, _) = card.mount(&console, &mut clock);
+            mounted.insert(&gci.entry, &gci.data).unwrap();
+        };
+
+        // Case 1: `backups` is a regular file so `try_acquire_import_lock` fails with a
+        // non-WouldBlock I/O error; `Kept::update` must still persist the save instead of
+        // deferring forever.
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-kept-unlocked-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (img0, mut kept) = Kept::open(&dir);
+        let mut card = Card::from_image(img0).unwrap();
+        insert_gci(&mut card);
+        // Block `backups` creation with a regular file.
+        std::fs::write(backups(&dir), b"not a directory").unwrap();
+        let written = kept.update(card.image());
+        assert_eq!(written, vec![SAVE_FILE.to_owned()]);
+        assert!(dir.join(SAVE_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Case 2: Another process updates `SAVE_FILE` on disk while `Kept` is open; the next
+        // `Kept::update` preserves the external copy under `backups/*.external-*.bak`.
+        let dir2 = std::env::temp_dir().join(format!(
+            "melee-hd-kept-external-conflict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let (img1, mut kept2) = Kept::open(&dir2);
+        let external_bytes = b"EXTERNAL_NEWER_SAVE_COPY".to_vec();
+        std::fs::write(dir2.join(SAVE_FILE), &external_bytes).unwrap();
+        let mut card2 = Card::from_image(img1).unwrap();
+        insert_gci(&mut card2);
+        let written2 = kept2.update(card2.image());
+        assert_eq!(written2, vec![SAVE_FILE.to_owned()]);
+        let archived: Vec<_> = std::fs::read_dir(backups(&dir2))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".external-"))
+            .collect();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(std::fs::read(archived[0].path()).unwrap(), external_bytes);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

@@ -26,7 +26,7 @@ fn the_first_frames_drawn_ahead_find_their_pipelines_made() {
         let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
         args.disc = disc;
         args.mute = true;
-        args.replay = Some(crate::predict_tests::REPLAY.to_owned());
+        args.replay = Some(std::path::PathBuf::from(crate::predict_tests::REPLAY));
         // A command line's replay, as `--replay` runs it: not the front end's power-on.
         args.front = false;
         args.power_on = false;

@@ -646,17 +646,16 @@ impl PhobPanel {
         if self.pending_saves.is_empty() {
             self.save_error = None;
         }
-        for (i, (prev, cur)) in prev_ports.iter().zip(self.ports.iter()).enumerate() {
-            if prev.profile == name && cur.profile == fallback {
-                self.diag[i].last_capture = None;
-                if cur.on
-                    && let Some(a) = adapter
-                    && let Some(prof) = self.profiles.get(&fallback)
-                {
-                    a.set_phob(i, Some(prof.clone()));
-                    self.saved[i] = a.phob(i, |proc| proc.revision()).unwrap_or(0);
-                }
-            }
+        let affected: Vec<usize> = prev_ports
+            .iter()
+            .zip(self.ports.iter())
+            .enumerate()
+            .filter_map(|(i, (prev, cur))| {
+                (prev.profile == name && cur.profile == fallback).then_some(i)
+            })
+            .collect();
+        for i in affected {
+            self.sync_port_profile(i, adapter);
         }
         true
     }

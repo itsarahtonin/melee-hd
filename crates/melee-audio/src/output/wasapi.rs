@@ -133,6 +133,10 @@ impl IMMNotificationClient_Impl for Notify_Impl {
     }
 }
 
+const WATCH_STARTING: u8 = 0;
+const WATCH_ALIVE: u8 = 1;
+const WATCH_DEAD: u8 = 2;
+
 /// Off-render-thread watcher that resolves endpoint notifications / option changes without
 /// blocking the Pro Audio render loop with mutex locks, COM calls, or CPAL device enumeration.
 struct DeviceWatch {
@@ -141,6 +145,10 @@ struct DeviceWatch {
     active: std::sync::Mutex<(u64, Option<(String, bool)>)>,
     reopen: std::sync::atomic::AtomicBool,
     stop: std::sync::atomic::AtomicBool,
+    /// Watcher thread lifecycle (`WATCH_STARTING` -> `WATCH_ALIVE` -> `WATCH_DEAD`) so the render
+    /// loop falls back to handling `control.recheck` directly if the watcher fails to spawn or
+    /// initialize COM.
+    state: std::sync::atomic::AtomicU8,
 }
 
 impl DeviceWatch {
@@ -149,7 +157,12 @@ impl DeviceWatch {
             active: std::sync::Mutex::new((0, None)),
             reopen: std::sync::atomic::AtomicBool::new(false),
             stop: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::atomic::AtomicU8::new(WATCH_STARTING),
         })
+    }
+
+    fn is_dead(&self) -> bool {
+        self.state.load(Ordering::Acquire) == WATCH_DEAD
     }
 
     fn set_active(&self, active: Option<(String, bool)>) {
@@ -159,12 +172,23 @@ impl DeviceWatch {
         self.reopen.store(false, Ordering::Release);
     }
 
-    fn spawn(self: &Arc<Self>, control: &Arc<Control>) -> Option<std::thread::JoinHandle<()>> {
+    fn spawn(
+        self: &Arc<Self>,
+        control: &Arc<Control>,
+        listening: bool,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        struct DeadOnDrop(Arc<DeviceWatch>);
+        impl Drop for DeadOnDrop {
+            fn drop(&mut self) {
+                self.0.state.store(WATCH_DEAD, Ordering::Release);
+            }
+        }
         let watch = Arc::clone(self);
         let control = Arc::clone(control);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("audio-watch".into())
             .spawn(move || {
+                let _dead = DeadOnDrop(Arc::clone(&watch));
                 // SAFETY: COM is initialized once on this watcher thread for its lifetime.
                 unsafe {
                     let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
@@ -173,9 +197,15 @@ impl DeviceWatch {
                             Ok(e) => e,
                             Err(_) => return,
                         };
+                    watch.state.store(WATCH_ALIVE, Ordering::Release);
                     let mut pending_recheck = false;
+                    let mut last_poll = std::time::Instant::now();
                     while !watch.stop.load(Ordering::Relaxed) && !control.stopping() {
                         if control.recheck.swap(false, Ordering::Acquire) {
+                            pending_recheck = true;
+                        }
+                        if !listening && last_poll.elapsed() >= Duration::from_secs(1) {
+                            last_poll = std::time::Instant::now();
                             pending_recheck = true;
                         }
                         if pending_recheck {
@@ -207,7 +237,11 @@ impl DeviceWatch {
                     }
                 }
             })
-            .ok()
+            .ok();
+        if handle.is_none() {
+            self.state.store(WATCH_DEAD, Ordering::Release);
+        }
+        handle
     }
 }
 
@@ -238,7 +272,7 @@ unsafe fn keep(
             .RegisterEndpointNotificationCallback(&notify)
             .is_ok();
         let watch = DeviceWatch::new();
-        let watch_thread = watch.spawn(control);
+        let watch_thread = watch.spawn(control, listening);
         let mut first = Some(first);
         let mut said = false;
         while !control.stopping() {
@@ -266,9 +300,24 @@ unsafe fn keep(
                         break;
                     }
                     watch.set_active(Some((d.id.clone(), d.options.exclusive)));
-                    // Force a fresh check once active in case the user changed device/options
-                    // while `Device::open` was in flight.
-                    control.recheck.store(true, Ordering::Release);
+                    if watch.is_dead() {
+                        // Watcher unavailable: check right here (outside Pro Audio) whether
+                        // options or the target endpoint changed while `Device::open` ran.
+                        if control.recheck.swap(false, Ordering::AcqRel) {
+                            let cur_opts = control.options();
+                            let wanted_id = endpoint(&enumerator, &cur_opts).map(|e| e.1);
+                            if cur_opts.exclusive != d.options.exclusive
+                                || wanted_id.as_deref() != Ok(d.id.as_str())
+                            {
+                                watch.set_active(None);
+                                continue;
+                            }
+                        }
+                    } else {
+                        // Force a fresh check once active in case the user changed device/options
+                        // while `Device::open` was in flight.
+                        control.recheck.store(true, Ordering::Release);
+                    }
                     let started_at = std::time::Instant::now();
                     let play_res = d.play(ring, control, &watch);
                     watch.set_active(None);
@@ -931,7 +980,9 @@ impl Device {
                     if control.failed() {
                         break LoopExit::TestFailed;
                     }
-                    if watch.reopen.swap(false, Ordering::Acquire) {
+                    if watch.reopen.swap(false, Ordering::Acquire)
+                        || (watch.is_dead() && control.recheck.swap(false, Ordering::AcqRel))
+                    {
                         break LoopExit::DeviceChanged;
                     }
                     if control.lost.swap(false, Ordering::Relaxed) {

@@ -140,7 +140,7 @@ fn a_slippi_replay_plays_in_slippis_float_mode() {
         let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
         args.disc = disc;
         args.mute = true;
-        args.replay = Some(crate::predict_tests::REPLAY.to_owned());
+        args.replay = Some(std::path::PathBuf::from(crate::predict_tests::REPLAY));
         melee_sim::gekko_fp::set_fp_mode(FpMode::Slippi);
         let s = Session::start(&args).expect("the replay's match");
         assert_eq!(s.fp, FpMode::Hardware, "ssbm-rs's benchmark replay");

@@ -2665,7 +2665,7 @@ impl App {
             )
         });
         let what = match &self.args.replay {
-            Some(r) => format!("replay {r}"),
+            Some(r) => format!("replay {}", r.display()),
             None => {
                 let names: Vec<&str> = self
                     .args
@@ -2809,7 +2809,8 @@ impl App {
             )
         });
         self.session = Some(session);
-        self.audio_dirty_during_load = false;
+        self.flush_pending_panel_sync();
+        self.reconcile_session_after_load();
         let aspect = self.aspect;
         self.set_aspect(aspect);
         let wanted = (self.scale, self.msaa, aspect);
@@ -2869,6 +2870,7 @@ impl App {
         self.pending_panel_actions.clear();
         self.panel_settings_dirty = false;
         self.panel_was_paused = false;
+        self.pending_panel_sync = None;
         self.audio_dirty_during_load = false;
         self.motors = [false; 4];
         self.inputs.rumble(self.motors);
@@ -2966,7 +2968,9 @@ impl App {
                 p.compress_replays = s.compress_replays;
             }
         }
-        let deferred_replays = (self.session.is_none() && self.loading.is_some()).then(|| {
+        let deferred_replays = (self.session.is_none()
+            && (self.loading.is_some() || self.booting.is_some()))
+        .then(|| {
             (
                 s.record.then(|| self.args.replays.clone()),
                 s.compress_replays,
@@ -2981,7 +2985,7 @@ impl App {
         if let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) {
             p.hooks.after_panel(&pads, self.pad_nav.drove);
             self.pending_panel_sync = None;
-        } else if self.loading.is_some() {
+        } else if self.loading.is_some() || self.booting.is_some() {
             let sync = self
                 .pending_panel_sync
                 .get_or_insert_with(|| PendingPanelSync {
@@ -3666,7 +3670,7 @@ impl App {
         );
         eprintln!("playing the replay {}", path.display());
         let mut args = self.args.clone();
-        args.replay = Some(path.display().to_string());
+        args.replay = Some(path.clone());
         args.power_on = false;
         args.inputs = None;
         // Melee's output device plays the replay's sound (`sound::hand_over`) when Melee is set
@@ -5826,7 +5830,7 @@ fn run(
         if ahead_args.replay.is_none()
             && let Some(p) = &session.cli
         {
-            ahead_args.replay = Some(p.comm.current.path.clone());
+            ahead_args.replay = Some(std::path::PathBuf::from(&p.comm.current.path));
         }
         let n = if session.is_match() {
             ahead::ticks()

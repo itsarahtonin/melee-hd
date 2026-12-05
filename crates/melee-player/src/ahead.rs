@@ -433,7 +433,7 @@ mod tests {
         let mut replay = defaults.clone();
         replay.front = false;
         replay.power_on = false;
-        replay.replay = Some("r.slp".to_owned());
+        replay.replay = Some(std::path::PathBuf::from("r.slp"));
         replay.record_session = Some("x.inputs".to_owned());
         replay.latency_log = Some("l.csv".to_owned());
         let a = second_match(&replay).expect("a replay's drawn ahead");
@@ -462,7 +462,7 @@ mod tests {
         let mut comm_with_replay = replay.clone();
         comm_with_replay.comm = Some("play.json".to_owned());
         let a = second_match(&comm_with_replay).expect("comm with replay path");
-        assert_eq!(a.replay.as_deref(), Some("r.slp"));
+        assert_eq!(a.replay.as_deref(), Some(std::path::Path::new("r.slp")));
     }
 
     /// The drawing ahead keeps ahead of the replay: it draws before the replay starts and while
