@@ -264,12 +264,14 @@ impl Ring {
     fn discard_queued(&self) {
         let w = self.head(Ordering::Relaxed);
         self.cutoff.fetch_max(w, Ordering::Release);
-        self.cutoff_gen.fetch_add(1, Ordering::Release);
         let _ = self
             .keep
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |k| {
                 (k <= w).then_some(0)
             });
+        // Bump `cutoff_gen` last (Release) so a consumer observing the new generation via its
+        // `cutoff_gen` seqlock snapshot also sees both the updated `cutoff` and cleared `keep`.
+        self.cutoff_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Whether `discard_queued` marked queued samples that the audio callback has not yet
@@ -634,13 +636,20 @@ impl Resampler {
         meters
             .callback_frames
             .store(frames as u32, Ordering::Relaxed);
-        // Load `cutoff_gen` before `head` and `cutoff`: `discard_queued` writes `cutoff` (Release)
-        // before bumping `cutoff_gen` (Release), so gating strictly on `cutoff_gen` guarantees each
-        // discard resets the resampler and advances `r` past `cutoff` exactly once with no
-        // double-reset interleaving.
-        let cutoff_gen = ring.cutoff_gen.load(Ordering::Acquire);
-        let w = ring.head(Ordering::Acquire);
-        let keep = ring.keep.load(Ordering::Acquire);
+        // Snapshot `(cutoff_gen, head, keep)` consistently by bracketing `head`/`keep` with two
+        // Acquire loads of `cutoff_gen`: because `discard_queued` updates `cutoff`/`keep` before
+        // bumping `cutoff_gen` (Release) and any post-discard `push` advances `head` afterward, a
+        // matching `(g1 == g2)` snapshot can never pair a pre-discard `cutoff_gen` with a
+        // post-discard `head` and interpolate across an abandoned timeline boundary.
+        let (cutoff_gen, w, keep) = loop {
+            let g1 = ring.cutoff_gen.load(Ordering::Acquire);
+            let w = ring.head(Ordering::Acquire);
+            let keep = ring.keep.load(Ordering::Acquire);
+            let g2 = ring.cutoff_gen.load(Ordering::Acquire);
+            if g1 == g2 {
+                break (g1, w, keep);
+            }
+        };
         let mut r = ring.tail.load(Ordering::Relaxed);
         if cutoff_gen != self.cutoff_gen {
             let cutoff = ring.cutoff.load(Ordering::Acquire).min(w);

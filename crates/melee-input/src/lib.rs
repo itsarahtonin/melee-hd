@@ -592,8 +592,12 @@ impl Inputs {
         self.ui_taps.clear();
         self.pump(true);
         self.fill_present(&gc);
-        let present = &self.present_scratch;
-        let ports = self.ports.clone().assign(present, config);
+        self.preview_devices(&self.present_scratch, config)
+    }
+
+    fn preview_devices(&self, present: &[DeviceId], config: &Config) -> Vec<DeviceInfo> {
+        let mut preview = self.ports.clone();
+        let ports = preview.assign(present, config);
         let name = |names: &[(DeviceId, String)], d: &DeviceId| {
             names
                 .iter()
@@ -620,7 +624,7 @@ impl Inputs {
                 });
             }
         }
-        for (d, port) in self.ports.away(present) {
+        for (d, port) in preview.away(present) {
             if config.chosen(d).is_none() && !config.ports.iter().any(|c| c.port == Some(port)) {
                 out.push(DeviceInfo {
                     id: d.clone(),
@@ -1267,5 +1271,39 @@ mod tests {
             "fresh left press after release_keyboard must not inherit pre-blur SOCD lock (got {})",
             p4.stick_x
         );
+    }
+
+    /// When four pads are auto-assigned and one is unplugged while a new pad takes its port in
+    /// `Inputs::look`, the preview must enumerate `away()` from the same mutated preview map so
+    /// the unplugged pad is not also listed as owning that port.
+    #[test]
+    fn look_preview_does_not_duplicate_lent_port_for_absent_pad() {
+        let mut inputs = keyboard_only();
+        let d0 = DeviceId::Adapter(0);
+        let d1 = DeviceId::Adapter(1);
+        let d2 = DeviceId::Adapter(2);
+        let d3 = DeviceId::Adapter(3);
+        let cfg = Config::default();
+        // Auto-assign all four physical ports: Adapter(0..=3) -> P1..=P4.
+        let initial = inputs
+            .ports
+            .assign(&[d0.clone(), d1.clone(), d2.clone(), d3.clone()], &cfg);
+        assert_eq!(initial, vec![Some(0), Some(1), Some(2), Some(3)]);
+
+        // Unplug Adapter(0) and connect a new Gamepad as a 5th device (takes P1 in preview).
+        let pad5 = DeviceId::Gamepad {
+            uuid: [5; 16],
+            nth: 0,
+        };
+        let present = vec![d1, d2, d3, pad5.clone()];
+        let info = inputs.preview_devices(&present, &cfg);
+        let p1_holders: Vec<_> = info.iter().filter(|d| d.port == Some(0)).collect();
+        assert_eq!(
+            p1_holders.len(),
+            1,
+            "preview_devices reported duplicate P1 holders: {p1_holders:?}"
+        );
+        assert_eq!(p1_holders[0].id, pad5);
+        assert!(p1_holders[0].connected);
     }
 }
