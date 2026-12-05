@@ -787,23 +787,29 @@ fn make_pipeline_dedup(
     key: PipelineKey,
     fragment: &wgpu::ShaderModule,
     primed: &Mutex<bool>,
+    mode: SlotMode,
 ) -> wgpu::RenderPipeline {
     if maker.dedup_shader_compile {
-        let mut done = primed.lock().unwrap_or_else(|e| e.into_inner());
-        if !*done {
-            let p = crate::make_pipeline(
-                &maker.device,
-                &maker.layout,
-                maker.cache.as_ref(),
-                maker.samples,
-                key,
-                &maker.uber,
-                fragment,
-            );
-            *done = true;
-            return p;
+        let guard = match mode {
+            SlotMode::Blocking => Some(primed.lock().unwrap_or_else(|e| e.into_inner())),
+            SlotMode::NonBlockingConsume | SlotMode::NonBlockingPeek => primed.try_lock().ok(),
+        };
+        if let Some(mut done) = guard {
+            if !*done {
+                let p = crate::make_pipeline(
+                    &maker.device,
+                    &maker.layout,
+                    maker.cache.as_ref(),
+                    maker.samples,
+                    key,
+                    &maker.uber,
+                    fragment,
+                );
+                *done = true;
+                return p;
+            }
+            drop(done);
         }
-        drop(done);
     }
     crate::make_pipeline(
         &maker.device,
@@ -856,7 +862,7 @@ fn make(maker: &Maker, modules: &Modules, job: &Job, mode: SlotMode) -> Made {
                 .unwrap_or_else(|e| e.into_inner())
                 .uber_primed[usize::from(early)]
             .clone();
-            make_pipeline_dedup(maker, job.key, fragment, &primed)
+            make_pipeline_dedup(maker, job.key, fragment, &primed, mode)
         } else {
             crate::make_pipeline(
                 &maker.device,
@@ -892,12 +898,12 @@ fn make(maker: &Maker, modules: &Modules, job: &Job, mode: SlotMode) -> Made {
                 if let Some(ready) = slot.get() {
                     ready.clone()
                 } else {
-                    let built = Arc::new(SharedModule {
+                    // Keep the render thread's private module private: `OnceLock::set` can block
+                    // behind a worker currently inside `get_or_init`.
+                    Arc::new(SharedModule {
                         module: maker.module(&job.uid, job.key.early_z, job.aniso),
                         primed: Mutex::new(false),
-                    });
-                    let _ = slot.set(built.clone());
-                    built
+                    })
                 }
             }
             SlotMode::NonBlockingPeek => {
@@ -913,7 +919,7 @@ fn make(maker: &Maker, modules: &Modules, job: &Job, mode: SlotMode) -> Made {
                 })
             }
         };
-        make_pipeline_dedup(maker, job.key, &entry.module, &entry.primed)
+        make_pipeline_dedup(maker, job.key, &entry.module, &entry.primed, mode)
     };
     Made {
         key: job.key,
@@ -1327,7 +1333,7 @@ impl Specializer {
             aniso,
         };
         if self.mode == TevMode::Sync {
-            let res = make_checked(&self.maker, &self.modules, &job, SlotMode::Blocking);
+            let res = make_checked(&self.maker, &self.modules, &job, SlotMode::NonBlockingPeek);
             self.note_result(res);
             return id;
         }
@@ -1453,7 +1459,7 @@ impl Specializer {
             uid: Uid([0; UID_WORDS]),
             aniso: false,
         };
-        let res = make_checked(&self.maker, &self.modules, &job, SlotMode::Blocking);
+        let res = make_checked(&self.maker, &self.modules, &job, SlotMode::NonBlockingPeek);
         self.note_result(res);
         self.stats.uber_waited += 1;
         crate::made::add(crate::made::What::Pipeline, start);
