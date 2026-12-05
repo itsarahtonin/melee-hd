@@ -640,7 +640,7 @@ impl Comm {
                 let r = Replay::parse_playback(&bytes).ok()?;
                 (r, None)
             }
-            Err(LiveReadError::Failed) => return None,
+            Err(LiveReadError::Failed | LiveReadError::Io) => return None,
         };
         self.previous_replay = path.clone();
         self.previous_command = self.settings.command_id.clone();
@@ -683,6 +683,7 @@ pub fn read_replay(path: &Path) -> Result<Replay, String> {
 }
 
 enum LiveReadError {
+    Io,
     Deferred(Vec<u8>),
     Failed,
 }
@@ -690,7 +691,7 @@ enum LiveReadError {
 /// Reads a replay file and, when uncompressed `.slp`, returns an incremental [`LiveParser`] so
 /// subsequent live-growth polls read only newly appended bytes.
 fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveReadError> {
-    let bytes = std::fs::read(path).map_err(|_| LiveReadError::Failed)?;
+    let bytes = std::fs::read(path).map_err(|_| LiveReadError::Io)?;
     if melee_slippi::slpz::is_slpz(&bytes) {
         Replay::parse_playback(&bytes)
             .map(|r| (r, None))
@@ -754,6 +755,14 @@ struct LiveWait {
     last_latest: i32,
     last_finalized: Option<i32>,
     last_stat: Option<(u64, Option<SystemTime>)>,
+    retry_after: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshOutcome {
+    Progressed,
+    Idle,
+    RetryableIo,
 }
 
 /// The playback Dolphin's part of a replay's play: the comm file, the `--cout` lines and the
@@ -774,9 +783,13 @@ pub struct Player {
     /// Set once a live replay file is replaced by a different match (different header or seed), so
     /// subsequent polls never splice the replacement match into the active simulation state.
     live_replaced: bool,
-    /// File `(len, modified)` latched after a live parse failure so polling does not repeatedly
-    /// full-reparse an unchanged oversized or malformed file.
+    /// File `(len, modified)` latched after a deterministic parse failure so polling does not
+    /// repeatedly full-reparse an unchanged malformed file (never set for transient I/O errors).
     live_failed_stat: Option<(u64, Option<SystemTime>)>,
+    /// File length at which `ReplayError::TooLarge` was hit: appending further bytes to the same
+    /// stream cannot shrink it back under the limit, so full re-reads stay suppressed until the
+    /// file shrinks/replaces.
+    live_too_large_len: Option<u64>,
     /// Active non-blocking live-wait state for windowed playback.
     live_wait: Option<LiveWait>,
     /// One-shot frame index certified ready (or timed out) by [`Player::poll_wait`], consumed by
@@ -802,6 +815,7 @@ impl Player {
             live_parser: None,
             live_replaced: false,
             live_failed_stat: None,
+            live_too_large_len: None,
             live_wait: None,
             ready_for: None,
         }
@@ -818,6 +832,7 @@ impl Player {
         self.live_parser = parser;
         self.live_replaced = false;
         self.live_failed_stat = None;
+        self.live_too_large_len = None;
         self.live_wait = None;
         self.ready_for = None;
         let watch = self.comm.current.clone();
@@ -888,34 +903,49 @@ impl Player {
 
     /// Incrementally reads newly appended bytes of the active live replay into `replay`, falling
     /// back to a full re-parse only if the file shrank, was replaced, or isn't uncompressed `.slp`.
-    fn refresh_live(&mut self, replay: &mut Arc<Replay>, path: &Path) -> bool {
+    fn refresh_live(&mut self, replay: &mut Arc<Replay>, path: &Path) -> RefreshOutcome {
         if self.live_replaced {
-            return false;
+            return RefreshOutcome::Idle;
         }
         let stat = std::fs::metadata(path)
             .map(|m| (m.len(), m.modified().ok()))
             .ok();
-        if self.live_parser.is_none() && stat.is_some() && stat == self.live_failed_stat {
-            return false;
+        if let Some(too_large_len) = self.live_too_large_len {
+            if stat.is_some_and(|(len, _)| len >= too_large_len) {
+                return RefreshOutcome::Idle;
+            }
+            self.live_too_large_len = None;
         }
-        if let Some(parser) = &mut self.live_parser
-            && let Ok(mut file) = std::fs::File::open(path)
-        {
+        if self.live_parser.is_none() && stat.is_some() && stat == self.live_failed_stat {
+            return RefreshOutcome::Idle;
+        }
+        if let Some(parser) = &mut self.live_parser {
+            let mut file = match std::fs::File::open(path) {
+                Ok(f) => f,
+                Err(_) => return RefreshOutcome::RetryableIo,
+            };
             match parser.extend_file(Arc::make_mut(replay), &mut file) {
                 Ok(progressed) => {
                     self.live_failed_stat = None;
                     self.latest = latest_index(replay);
-                    return progressed;
+                    return if progressed {
+                        RefreshOutcome::Progressed
+                    } else {
+                        RefreshOutcome::Idle
+                    };
                 }
-                Err(melee_slippi::replay::LiveError::Io(_)) => return false,
+                Err(melee_slippi::replay::LiveError::Io(_)) => {
+                    return RefreshOutcome::RetryableIo;
+                }
                 Err(melee_slippi::replay::LiveError::Replay(
                     melee_slippi::replay::ReplayError::TooLarge,
                 )) => {
-                    // Don't fall back to a full-file `std::fs::read` on an oversized stream; wait
-                    // until the file's `(len, modified)` changes before retrying.
+                    // Don't fall back to a full-file read on an oversized stream, and stay latched
+                    // even if further bytes are appended until the file shrinks or is replaced.
                     self.live_parser = None;
+                    self.live_too_large_len = stat.map(|(len, _)| len);
                     self.live_failed_stat = stat;
-                    return false;
+                    return RefreshOutcome::Idle;
                 }
                 Err(melee_slippi::replay::LiveError::Reset)
                 | Err(melee_slippi::replay::LiveError::Replay(_)) => {
@@ -923,24 +953,31 @@ impl Player {
                 }
             }
         }
-        if let Ok((r, parser)) = read_replay_live(path) {
-            // On every full re-parse, verify match identity: if the file at the same path was
-            // replaced by a different match (different header or seed), latch `live_replaced` so
-            // subsequent polls never splice it under the active simulation state.
-            if r.header != replay.header || r.random_seed != replay.random_seed {
-                self.live_replaced = true;
-                self.live_parser = None;
+        match read_replay_live(path) {
+            Ok((r, parser)) => {
+                // On every full re-parse, verify match identity: if the file at the same path was
+                // replaced by a different match (different header or seed), latch `live_replaced` so
+                // subsequent polls never splice it under the active simulation state.
+                if r.header != replay.header || r.random_seed != replay.random_seed {
+                    self.live_replaced = true;
+                    self.live_parser = None;
+                    self.live_failed_stat = None;
+                    self.live_too_large_len = None;
+                    return RefreshOutcome::Idle;
+                }
+                *replay = Arc::new(r);
+                self.live_parser = parser;
                 self.live_failed_stat = None;
-                return false;
+                self.live_too_large_len = None;
+                self.latest = latest_index(replay);
+                RefreshOutcome::Progressed
             }
-            *replay = Arc::new(r);
-            self.live_parser = parser;
-            self.live_failed_stat = None;
-            self.latest = latest_index(replay);
-            true
-        } else {
-            self.live_failed_stat = stat;
-            false
+            Err(LiveReadError::Io) => RefreshOutcome::RetryableIo,
+            Err(LiveReadError::Deferred(_)) => RefreshOutcome::Idle,
+            Err(LiveReadError::Failed) => {
+                self.live_failed_stat = stat;
+                RefreshOutcome::Idle
+            }
         }
     }
 
@@ -974,6 +1011,7 @@ impl Player {
             last_latest: latest_before,
             last_finalized: finalized_before,
             last_stat: None,
+            retry_after: None,
         });
         if wait.next != index {
             *wait = LiveWait {
@@ -982,15 +1020,25 @@ impl Player {
                 last_latest: latest_before,
                 last_finalized: finalized_before,
                 last_stat: None,
+                retry_after: None,
             };
         }
         let stat = std::fs::metadata(&path)
             .map(|m| (m.len(), m.modified().ok()))
             .ok();
         let changed = stat != wait.last_stat;
-        if changed {
-            wait.last_stat = stat;
-            let _ = self.refresh_live(replay, &path);
+        let retry_due = wait.retry_after.is_some_and(|t| now >= t);
+        if changed || retry_due {
+            let outcome = self.refresh_live(replay, &path);
+            let wait = self.live_wait.as_mut().expect("live wait");
+            if outcome == RefreshOutcome::RetryableIo {
+                // Keep `last_stat` uncommitted and schedule a short retry so a transient sharing
+                // violation or AV lock cannot strand the final frame under an unchanged stat.
+                wait.retry_after = Some(now + std::time::Duration::from_millis(50));
+            } else {
+                wait.last_stat = stat;
+                wait.retry_after = None;
+            }
             if holds(replay, index) || self.ends_at(index) {
                 self.live_wait = None;
                 self.ready_for = Some(index);
@@ -1025,14 +1073,26 @@ impl Player {
     ) {
         let path = PathBuf::from(&self.comm.current.path);
         let mut last_stat = None;
+        let mut retry_after: Option<Instant> = None;
         while !holds(replay, index) && !self.ends_at(index) {
             let stat = std::fs::metadata(&path)
                 .map(|m| (m.len(), m.modified().ok()))
                 .ok();
-            if stat != last_stat {
-                last_stat = stat;
-                if self.refresh_live(replay, &path) {
-                    continue;
+            let now = Instant::now();
+            if stat != last_stat || retry_after.is_some_and(|t| now >= t) {
+                match self.refresh_live(replay, &path) {
+                    RefreshOutcome::Progressed => {
+                        last_stat = stat;
+                        retry_after = None;
+                        continue;
+                    }
+                    RefreshOutcome::Idle => {
+                        last_stat = stat;
+                        retry_after = None;
+                    }
+                    RefreshOutcome::RetryableIo => {
+                        retry_after = Some(now + std::time::Duration::from_millis(20));
+                    }
                 }
             }
             if give_up(replay) {
@@ -1734,13 +1794,36 @@ mod tests {
             }
         }
 
-        assert!(!player.refresh_live(&mut replay, &slp_path));
+        assert_eq!(
+            player.refresh_live(&mut replay, &slp_path),
+            RefreshOutcome::Idle
+        );
         assert!(player.live_parser.is_none());
-        assert!(player.live_failed_stat.is_some());
-        // Polling again while file is unchanged short-circuits without resetting live_failed_stat.
-        let latched = player.live_failed_stat;
-        assert!(!player.refresh_live(&mut replay, &slp_path));
-        assert_eq!(player.live_failed_stat, latched);
+        assert!(player.live_too_large_len.is_some());
+        // Even if further bytes are appended to the oversized stream, polling stays latched.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&slp_path)
+                .unwrap();
+            f.write_all(&[0u8; 32]).unwrap();
+        }
+        let latched_len = player.live_too_large_len;
+        assert_eq!(
+            player.refresh_live(&mut replay, &slp_path),
+            RefreshOutcome::Idle
+        );
+        assert_eq!(player.live_too_large_len, latched_len);
+
+        // A transient I/O error (missing path) must return RetryableIo and NEVER latch failed_stat.
+        let missing = dir.join("missing.slp");
+        let mut p2 = Player::new(&comm_path, false, Box::new(Vec::new()));
+        assert_eq!(
+            p2.refresh_live(&mut replay, &missing),
+            RefreshOutcome::RetryableIo
+        );
+        assert!(p2.live_failed_stat.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

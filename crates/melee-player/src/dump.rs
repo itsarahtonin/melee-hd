@@ -252,11 +252,19 @@ impl Wav {
     }
 
     fn resize(&mut self) -> std::io::Result<()> {
-        self.file.flush()?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&wav_header(self.bytes))?;
-        self.file.seek(SeekFrom::End(0))?;
-        Ok(())
+        let res = (|| -> std::io::Result<()> {
+            self.file.flush()?;
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.write_all(&wav_header(self.bytes))?;
+            self.file.seek(SeekFrom::End(0))?;
+            Ok(())
+        })();
+        if res.is_err() {
+            // Never leave the file cursor inside the 44-byte header if a resize write or seek
+            // fails; restore the cursor to the committed end of sample data.
+            self.truncate_to_committed();
+        }
+        res
     }
 
     pub fn finish(mut self) -> std::io::Result<u32> {
@@ -291,7 +299,7 @@ pub struct FfmpegPipe {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-const FFMPEG_PIPE_CAPACITY: usize = 4;
+const FFMPEG_PIPE_CAPACITY: usize = 2;
 const FFMPEG_DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum PipeMsg {
@@ -351,7 +359,7 @@ impl FfmpegPipe {
                             {
                                 st.err = Some(e.to_string());
                             }
-                            if st.spare.len() < FFMPEG_PIPE_CAPACITY {
+                            if st.spare.len() + st.queue.len() < FFMPEG_PIPE_CAPACITY {
                                 st.spare.push(buf);
                             }
                             cvar.notify_all();
@@ -510,9 +518,28 @@ impl FfmpegPipe {
         cvar.notify_all();
     }
 
-    fn join(&mut self) {
-        if let Some(t) = self.thread.take() {
+    /// Waits up to `timeout` for the writer thread to finish and joins it if it exited; detaches
+    /// rather than blocking forever if a rogue descendant still holds the pipe read end open.
+    fn join_bounded(&mut self, timeout: Duration) {
+        let (lock, cvar) = &*self.state;
+        let deadline = Instant::now() + timeout;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, _) = cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        let finished = st.done;
+        drop(st);
+        if finished && let Some(t) = self.thread.take() {
             let _ = t.join();
+        } else {
+            // Detach the handle so dropping FfmpegPipe doesn't block after timeout.
+            self.thread.take();
         }
     }
 }
@@ -710,7 +737,7 @@ impl Video {
                                 let _ = c.wait();
                             }
                             p.abort();
-                            p.join();
+                            p.join_bounded(Duration::from_millis(500));
                             return Err(format!(
                                 "ffmpeg timed out after {} ms flushing input",
                                 pipe_timeout.as_millis()
@@ -744,7 +771,7 @@ fn kill_and_join_ffmpeg(child: &mut Option<Child>, pipe: &mut Option<FfmpegPipe>
     }
     if let Some(mut p) = pipe.take() {
         p.abort();
-        p.join();
+        p.join_bounded(Duration::from_millis(500));
     }
 }
 
@@ -799,7 +826,7 @@ impl Drop for Video {
                         let _ = c.kill();
                         let _ = c.wait();
                     }
-                    p.join();
+                    p.join_bounded(Duration::from_millis(500));
                 }
             }
             if let Some(mut c) = child.take() {
@@ -1042,23 +1069,25 @@ impl Dump {
     /// Everything written so far handed on (the WAV's sizes rewritten, `ffmpeg` given every
     /// frame): a replay's end does it, so a tool that stops the program then keeps it all.
     pub fn flush(&mut self) -> Result<(), String> {
-        if let Some(w) = &mut self.wav {
-            w.resize().map_err(|e| format!("the audio dump: {e}"))?;
-        }
-        if let Some(v) = &mut self.video {
-            v.flush()?;
-        }
-        Ok(())
+        let wav_res = self.wav.as_mut().map_or(Ok(()), |w| {
+            w.resize().map_err(|e| format!("the audio dump: {e}"))
+        });
+        let vid_res = self.video.as_mut().map_or(Ok(()), Video::flush);
+        wav_res?;
+        vid_res
     }
 
     pub fn finish(self) -> Result<(), String> {
-        if let Some(w) = self.wav {
-            w.finish().map_err(|e| format!("the audio dump: {e}"))?;
-        }
-        if let Some(v) = self.video {
-            v.finish()?;
-        }
-        Ok(())
+        // Finish audio and video sinks independently so a WAV finalization error never drops
+        // queued video frames into `Video::drop`.
+        let wav_res = self.wav.map_or(Ok(()), |w| {
+            w.finish()
+                .map(|_| ())
+                .map_err(|e| format!("the audio dump: {e}"))
+        });
+        let vid_res = self.video.map_or(Ok(()), Video::finish);
+        wav_res?;
+        vid_res
     }
 }
 

@@ -193,7 +193,7 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
         }
     };
     let at_entry_cap = |zip: &Zip<std::io::BufWriter<std::fs::File>>| {
-        zip.entries as usize >= MAX_ENTRIES.saturating_sub(1)
+        zip.entries as usize >= MAX_ENTRIES.saturating_sub(1) || zip.written >= MAX_TOTAL_BYTES
     };
     let add_capped = |zip: &mut Zip<std::io::BufWriter<std::fs::File>>,
                       skipped: &mut Vec<String>,
@@ -377,20 +377,21 @@ fn write(r: &Report, folder: &Path, path: &Path) -> Result<u64, String> {
             }
         }
     }
-    // The captures this run took: stop walking and reading once the archive's entry cap (leaving
-    // one slot for `report.txt`) is reached.
+    // The captures this run took: stop walking and reading once the archive's entry or byte cap
+    // (leaving one slot for `report.txt`) is reached, while keeping a generous traversal budget so
+    // unreadable/oversized files do not starve later valid files out of unused slots.
     let captures = captures(&crate::capture::base(), r.started);
     let mut captures_truncated = false;
     for dir in &captures {
         let remaining_slots = MAX_ENTRIES
             .saturating_sub(1)
             .saturating_sub(zip.entries as usize);
-        if remaining_slots == 0 {
+        if remaining_slots == 0 || zip.written >= MAX_TOTAL_BYTES {
             captures_truncated = true;
             break;
         }
         let top = file_name(dir);
-        let (files, truncated) = files_under_capped(dir, remaining_slots);
+        let (files, truncated) = files_under_capped(dir, remaining_slots.saturating_mul(4));
         captures_truncated |= truncated;
         for (rel, f) in files {
             if at_entry_cap(&zip) {

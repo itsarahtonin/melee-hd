@@ -1386,8 +1386,10 @@ pub struct Panel {
     /// and per-kind busy flags so stuck OS/network scans never pile up duplicate worker threads.
     devices_rx: Option<(std::time::Instant, std::sync::mpsc::Receiver<Vec<String>>)>,
     devices_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    devices_pending: bool,
     save_rx: Option<SaveStatusRx>,
     save_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    save_pending: bool,
     presets_rx: Option<(
         String,
         std::time::Instant,
@@ -1433,8 +1435,10 @@ impl Panel {
             presets: None,
             devices_rx: None,
             devices_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            devices_pending: false,
             save_rx: None,
             save_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            save_pending: false,
             presets_rx: None,
             presets_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             presets_timed_out: None,
@@ -1464,6 +1468,7 @@ impl Panel {
     /// refreshes), cancelling any older background save refresh.
     pub fn look_at_save(&mut self) {
         self.save_rx = None;
+        self.save_pending = false;
         let (unlocked, line) = Self::read_save_status();
         self.unlocked = unlocked;
         self.save_line = line;
@@ -1471,7 +1476,8 @@ impl Panel {
 
     /// Refreshes the save line on a background thread so opening unpaused Settings never blocks
     /// on scanning the saves folder and reconstructing a card. Keeps at most one worker in flight
-    /// so a hung filesystem call cannot accumulate stuck threads across Settings reopens.
+    /// so a hung filesystem call cannot accumulate stuck threads across Settings reopens, while
+    /// queuing one follow-up refresh if requested mid-scan.
     pub fn look_at_save_async(&mut self) {
         if self.save_rx.is_some()
             || self
@@ -1484,8 +1490,10 @@ impl Panel {
                 )
                 .is_err()
         {
+            self.save_pending = true;
             return;
         }
+        self.save_pending = false;
         let busy = std::sync::Arc::clone(&self.save_busy);
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
@@ -1517,7 +1525,8 @@ impl Panel {
     }
 
     /// Refreshes the output devices on a background thread so opening unpaused Settings never
-    /// blocks on WASAPI/CoreAudio property-store enumeration. Keeps at most one worker in flight.
+    /// blocks on WASAPI/CoreAudio property-store enumeration. Keeps at most one worker in flight,
+    /// queuing one follow-up refresh if requested mid-scan.
     pub fn look_at_devices(&mut self) {
         // Reopening Settings also gives any previously timed-out preset folder another try.
         self.presets_timed_out = None;
@@ -1532,8 +1541,10 @@ impl Panel {
                 )
                 .is_err()
         {
+            self.devices_pending = true;
             return;
         }
+        self.devices_pending = false;
         let busy = std::sync::Arc::clone(&self.devices_busy);
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
@@ -1557,8 +1568,9 @@ impl Panel {
         }
     }
 
-    /// Polls any in-flight background panel scans and requests a gentle repaint while pending,
-    /// timing out stuck scans after 5 seconds so hung OS/filesystem calls never pin repaints.
+    /// Polls any in-flight background panel scans and requests a gentle repaint while pending.
+    /// After 5 seconds repaints stop being pinned, while receivers stay attached so late worker
+    /// completions still update the open panel and trigger any queued follow-up refresh.
     fn poll_background_scans(&mut self, ctx: &egui::Context) {
         const SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         let now = std::time::Instant::now();
@@ -1567,18 +1579,26 @@ impl Panel {
                 Ok(list) => {
                     self.devices = list;
                     self.devices_rx = None;
+                    if self.devices_pending {
+                        self.look_at_devices();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.devices_rx = None;
+                    if self.devices_pending {
+                        self.look_at_devices();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    if now.saturating_duration_since(*started) >= SCAN_TIMEOUT {
-                        self.devices_rx = None;
-                    } else {
+                    if now.saturating_duration_since(*started) < SCAN_TIMEOUT {
                         ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     }
                 }
             }
+        } else if self.devices_pending
+            && !self.devices_busy.load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.look_at_devices();
         }
         if let Some((started, rx)) = &self.save_rx {
             match rx.try_recv() {
@@ -1586,18 +1606,24 @@ impl Panel {
                     self.unlocked = unlocked;
                     self.save_line = line;
                     self.save_rx = None;
+                    if self.save_pending {
+                        self.look_at_save_async();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.save_rx = None;
+                    if self.save_pending {
+                        self.look_at_save_async();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    if now.saturating_duration_since(*started) >= SCAN_TIMEOUT {
-                        self.save_rx = None;
-                    } else {
+                    if now.saturating_duration_since(*started) < SCAN_TIMEOUT {
                         ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     }
                 }
             }
+        } else if self.save_pending && !self.save_busy.load(std::sync::atomic::Ordering::Acquire) {
+            self.look_at_save_async();
         }
         if let Some((folder, started, rx)) = &self.presets_rx {
             match rx.try_recv() {
@@ -1622,7 +1648,6 @@ impl Panel {
                         if folder == self.settings.preset_folder {
                             self.presets_timed_out = Some(folder);
                         }
-                        self.presets_rx = None;
                     } else {
                         ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     }
@@ -2057,7 +2082,8 @@ impl Panel {
                                 .presets_rx
                                 .as_ref()
                                 .is_none_or(|(folder, _, _)| *folder != s.preset_folder)
-                            && self
+                        {
+                            if self
                                 .presets_busy
                                 .compare_exchange(
                                     false,
@@ -2066,34 +2092,43 @@ impl Panel {
                                     std::sync::atomic::Ordering::Acquire,
                                 )
                                 .is_ok()
-                        {
-                            let folder = s.preset_folder.clone();
-                            let scan_dir = std::path::PathBuf::from(&folder);
-                            let busy = std::sync::Arc::clone(&self.presets_busy);
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            if std::thread::Builder::new()
-                                .name("presets-scan".into())
-                                .spawn(move || {
-                                    struct ClearOnDrop(
-                                        std::sync::Arc<std::sync::atomic::AtomicBool>,
-                                    );
-                                    impl Drop for ClearOnDrop {
-                                        fn drop(&mut self) {
-                                            self.0
-                                                .store(false, std::sync::atomic::Ordering::Release);
-                                        }
-                                    }
-                                    let _guard = ClearOnDrop(busy);
-                                    let _ = tx.send(presets_in(&scan_dir));
-                                })
-                                .is_ok()
                             {
-                                self.presets_rx = Some((folder, std::time::Instant::now(), rx));
-                                ui.ctx()
-                                    .request_repaint_after(std::time::Duration::from_millis(50));
+                                let folder = s.preset_folder.clone();
+                                let scan_dir = std::path::PathBuf::from(&folder);
+                                let busy = std::sync::Arc::clone(&self.presets_busy);
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                if std::thread::Builder::new()
+                                    .name("presets-scan".into())
+                                    .spawn(move || {
+                                        struct ClearOnDrop(
+                                            std::sync::Arc<std::sync::atomic::AtomicBool>,
+                                        );
+                                        impl Drop for ClearOnDrop {
+                                            fn drop(&mut self) {
+                                                self.0.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
+                                            }
+                                        }
+                                        let _guard = ClearOnDrop(busy);
+                                        let _ = tx.send(presets_in(&scan_dir));
+                                    })
+                                    .is_ok()
+                                {
+                                    self.presets_rx = Some((folder, std::time::Instant::now(), rx));
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_millis(50),
+                                    );
+                                } else {
+                                    self.presets_busy
+                                        .store(false, std::sync::atomic::Ordering::Release);
+                                }
                             } else {
-                                self.presets_busy
-                                    .store(false, std::sync::atomic::Ordering::Release);
+                                // Previous folder's worker is still finishing: poll gently so the
+                                // new folder starts as soon as the busy flag clears.
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(250));
                             }
                         }
                         ui.label(Text::Preset.get());
@@ -3866,9 +3901,9 @@ mod tests {
         panel.look_at_save_async();
         assert!(panel.save_rx.is_none());
 
-        // A timed-out preset scan leaves `presets` uncached (`None`) while marking the folder
-        // timed out so `show()` doesn't respawn every frame; `look_at_presets()` clears it.
-        let (_tx, rx) = std::sync::mpsc::channel();
+        // A timed-out preset scan leaves `presets` uncached (`None`) while keeping `presets_rx`
+        // attached so a late completion still populates the open panel.
+        let (tx, rx) = std::sync::mpsc::channel();
         let expired = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(10))
             .unwrap();
@@ -3877,7 +3912,16 @@ mod tests {
         panel.poll_background_scans(&ctx);
         assert!(panel.presets.is_none());
         assert_eq!(panel.presets_timed_out.as_deref(), Some("slow-share"));
-        panel.look_at_presets();
+        assert!(panel.presets_rx.is_some());
+        // Late completion arrives: panel accepts it and clears timed-out marker.
+        tx.send(vec!["crt/late.slangp".to_owned()]).unwrap();
+        panel.poll_background_scans(&ctx);
+        assert_eq!(
+            panel.presets,
+            Some(("slow-share".to_owned(), vec!["crt/late.slangp".to_owned()]))
+        );
         assert!(panel.presets_timed_out.is_none());
+        panel.look_at_presets();
+        assert!(panel.presets.is_none());
     }
 }

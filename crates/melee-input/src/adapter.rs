@@ -348,27 +348,86 @@ impl Inner {
     fn read_link(&self, mut link: Box<dyn Link>) -> Result<Infallible, String> {
         const RUMBLE_BACKOFF_MIN: Duration = Duration::from_millis(50);
         const RUMBLE_BACKOFF_MAX: Duration = Duration::from_secs(1);
+        const MAX_RUMBLE_FAILURES: u32 = 4;
 
         // Explicitly silence motors on (re)open so a motor left running across reconnect/crash
-        // doesn't stay stuck on; leave `s.sent` as `None` if this write fails so the loop retries.
+        // doesn't stay stuck on; use non-blocking submission where supported so an unpowered or
+        // stalled OUT rail never blocks controller IN polling.
         self.lock().sent = None;
         let mut rumble_backoff = Duration::ZERO;
         let mut rumble_retry_at: Option<Instant> = None;
-        match link.send(&[RUMBLE, 0, 0, 0, 0]) {
-            Ok(()) => self.lock().sent = Some([false; 4]),
-            Err(SendError::Disconnected(e)) => return Err(e),
-            Err(SendError::Recoverable(_)) => {
-                rumble_backoff = RUMBLE_BACKOFF_MIN;
-                rumble_retry_at = Some(Instant::now() + rumble_backoff);
+        let mut rumble_failures: u32 = 0;
+        let mut rumble_disabled = false;
+        let mut rumble_pending = Some([false; 4]);
+        let handle_send_outcome = |res: Result<(), SendError>,
+                                   pending: &mut Option<[bool; 4]>,
+                                   backoff: &mut Duration,
+                                   retry_at: &mut Option<Instant>,
+                                   failures: &mut u32,
+                                   disabled: &mut bool|
+         -> Result<(), String> {
+            let sent_target = pending.take();
+            match res {
+                Ok(()) => {
+                    if let Some(m) = sent_target {
+                        self.lock().sent = Some(m);
+                    }
+                    *backoff = Duration::ZERO;
+                    *retry_at = None;
+                    *failures = 0;
+                    Ok(())
+                }
+                Err(SendError::Disconnected(e)) => Err(e),
+                Err(SendError::Recoverable(_)) => {
+                    *failures = failures.saturating_add(1);
+                    if *failures >= MAX_RUMBLE_FAILURES {
+                        // Repeated OUT failures (e.g. grey USB plug unplugged): disable rumble
+                        // for the rest of this session rather than retrying indefinitely.
+                        *disabled = true;
+                        *retry_at = None;
+                    } else {
+                        *backoff = if backoff.is_zero() {
+                            RUMBLE_BACKOFF_MIN
+                        } else {
+                            (*backoff * 2).min(RUMBLE_BACKOFF_MAX)
+                        };
+                        *retry_at = Some(Instant::now() + *backoff);
+                    }
+                    Ok(())
+                }
             }
+        };
+
+        if let Some(res) = link.send_async(&[RUMBLE, 0, 0, 0, 0]) {
+            handle_send_outcome(
+                res,
+                &mut rumble_pending,
+                &mut rumble_backoff,
+                &mut rumble_retry_at,
+                &mut rumble_failures,
+                &mut rumble_disabled,
+            )?;
         }
         let mut first = true;
         let mut data = [0; MAX_REPORT];
         let mut last_valid = Instant::now();
         loop {
             if self.stop.load(Ordering::Acquire) {
-                let _ = link.send(&[RUMBLE, 0, 0, 0, 0]);
+                link.cancel_send();
+                if !rumble_disabled {
+                    let _ = link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]);
+                }
                 return Err("closed".into());
+            }
+            if let Some(res) = link.poll_send() {
+                handle_send_outcome(
+                    res,
+                    &mut rumble_pending,
+                    &mut rumble_backoff,
+                    &mut rumble_retry_at,
+                    &mut rumble_failures,
+                    &mut rumble_disabled,
+                )?;
             }
             let stall_limit = if first {
                 Duration::from_millis(1500)
@@ -389,7 +448,10 @@ impl Inner {
                 s.ports = Default::default();
                 s.sent = None;
                 drop(s);
-                let _ = link.send(&[RUMBLE, 0, 0, 0, 0]);
+                link.cancel_send();
+                if !rumble_disabled {
+                    let _ = link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]);
+                }
                 return Err(if first {
                     "adapter stalled (no valid report after start)".into()
                 } else {
@@ -416,27 +478,23 @@ impl Inner {
                 }
                 (s.sent != Some(want)).then_some(want)
             };
-            if let Some(m) = rumble
+            if !rumble_disabled
+                && !link.send_in_flight()
+                && let Some(m) = rumble
                 && rumble_retry_at.is_none_or(|t| Instant::now() >= t)
             {
-                match link.send(&[RUMBLE, m[0] as u8, m[1] as u8, m[2] as u8, m[3] as u8]) {
-                    Ok(()) => {
-                        self.lock().sent = Some(m);
-                        rumble_backoff = Duration::ZERO;
-                        rumble_retry_at = None;
-                    }
-                    Err(SendError::Disconnected(e)) => return Err(e),
-                    Err(SendError::Recoverable(_)) => {
-                        // A stalled/unpowered OUT rumble transfer (e.g. grey USB plug unplugged)
-                        // must not tear down healthy IN controller polling: retry with bounded
-                        // backoff while leaving `s.sent` unconfirmed.
-                        rumble_backoff = if rumble_backoff.is_zero() {
-                            RUMBLE_BACKOFF_MIN
-                        } else {
-                            (rumble_backoff * 2).min(RUMBLE_BACKOFF_MAX)
-                        };
-                        rumble_retry_at = Some(Instant::now() + rumble_backoff);
-                    }
+                rumble_pending = Some(m);
+                if let Some(res) =
+                    link.send_async(&[RUMBLE, m[0] as u8, m[1] as u8, m[2] as u8, m[3] as u8])
+                {
+                    handle_send_outcome(
+                        res,
+                        &mut rumble_pending,
+                        &mut rumble_backoff,
+                        &mut rumble_retry_at,
+                        &mut rumble_failures,
+                        &mut rumble_disabled,
+                    )?;
                 }
             }
         }
@@ -691,9 +749,33 @@ impl SendError {
 
 /// A way to the adapter: raw over USB ([`Usb`]), or macOS's HID driver ([`hid::Hid`]).
 trait Link {
-    /// Sends a command: its first byte says which (`START`, `RUMBLE`), as the adapter's
-    /// numbered reports do.
+    /// Sends a command synchronously (used for `START` during open, and as fallback for HID).
     fn send(&mut self, bytes: &[u8]) -> Result<(), SendError>;
+
+    /// Submits a steady-state rumble command without blocking IN polling where supported.
+    /// Returns `None` if submitted asynchronously (check [`Link::poll_send`]), or `Some(res)` if
+    /// completed synchronously.
+    fn send_async(&mut self, bytes: &[u8]) -> Option<Result<(), SendError>> {
+        Some(self.send(bytes))
+    }
+
+    /// Polls any in-flight asynchronous rumble command without blocking.
+    fn poll_send(&mut self) -> Option<Result<(), SendError>> {
+        None
+    }
+
+    /// Whether an asynchronous rumble command is currently in flight.
+    fn send_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Cancels any in-flight asynchronous rumble command.
+    fn cancel_send(&mut self) {}
+
+    /// Best-effort short-timeout motor silence on close/stall.
+    fn send_close_silence(&mut self, bytes: &[u8]) -> Result<(), SendError> {
+        self.send(bytes)
+    }
 
     /// The next report into `out`, its length and when it arrived (PhobGCC's filters step
     /// by the time between reports); none when none came within about 100 ms. An error when
@@ -704,6 +786,7 @@ trait Link {
 /// The adapter's interface claimed over USB with nusb, four reads kept in flight.
 struct Usb {
     out: nusb::Endpoint<Interrupt, Out>,
+    out_submitted_at: Option<Instant>,
     input: nusb::Endpoint<Interrupt, In>,
 }
 
@@ -723,7 +806,11 @@ impl Usb {
         let input = intf
             .endpoint::<Interrupt, In>(0x81)
             .map_err(|e| e.to_string())?;
-        let mut usb = Usb { out, input };
+        let mut usb = Usb {
+            out,
+            out_submitted_at: None,
+            input,
+        };
         usb.send(&[START]).map_err(SendError::into_string)?;
         let len = usb.input.max_packet_size();
         for _ in 0..4 {
@@ -731,21 +818,70 @@ impl Usb {
         }
         Ok(usb)
     }
+
+    fn map_out_status(status: Result<(), nusb::transfer::TransferError>) -> Result<(), SendError> {
+        status.map_err(|e| match e {
+            nusb::transfer::TransferError::Disconnected => SendError::Disconnected(e.to_string()),
+            _ => SendError::Recoverable(e.to_string()),
+        })
+    }
 }
 
 impl Link for Usb {
     fn send(&mut self, bytes: &[u8]) -> Result<(), SendError> {
         let mut b = Buffer::new(bytes.len());
         b.extend_from_slice(bytes);
-        self.out
-            .transfer_blocking(b, Duration::from_millis(100))
-            .status
-            .map_err(|e| match e {
-                nusb::transfer::TransferError::Disconnected => {
-                    SendError::Disconnected(e.to_string())
-                }
-                _ => SendError::Recoverable(e.to_string()),
-            })
+        Self::map_out_status(
+            self.out
+                .transfer_blocking(b, Duration::from_millis(100))
+                .status,
+        )
+    }
+
+    fn send_async(&mut self, bytes: &[u8]) -> Option<Result<(), SendError>> {
+        let mut b = Buffer::new(bytes.len());
+        b.extend_from_slice(bytes);
+        self.out.submit(b);
+        self.out_submitted_at = Some(Instant::now());
+        None
+    }
+
+    fn poll_send(&mut self) -> Option<Result<(), SendError>> {
+        let submitted_at = self.out_submitted_at?;
+        if let Some(c) = self.out.wait_next_complete(Duration::ZERO) {
+            self.out_submitted_at = None;
+            return Some(Self::map_out_status(c.status));
+        }
+        if submitted_at.elapsed() >= Duration::from_millis(250) {
+            self.out.cancel_all();
+            let _ = self.out.wait_next_complete(Duration::from_millis(5));
+            self.out_submitted_at = None;
+            return Some(Err(SendError::Recoverable(
+                "rumble transfer timed out".into(),
+            )));
+        }
+        None
+    }
+
+    fn send_in_flight(&self) -> bool {
+        self.out_submitted_at.is_some()
+    }
+
+    fn cancel_send(&mut self) {
+        if self.out_submitted_at.take().is_some() {
+            self.out.cancel_all();
+            let _ = self.out.wait_next_complete(Duration::from_millis(10));
+        }
+    }
+
+    fn send_close_silence(&mut self, bytes: &[u8]) -> Result<(), SendError> {
+        let mut b = Buffer::new(bytes.len());
+        b.extend_from_slice(bytes);
+        Self::map_out_status(
+            self.out
+                .transfer_blocking(b, Duration::from_millis(20))
+                .status,
+        )
     }
 
     fn next(&mut self, out: &mut [u8; MAX_REPORT]) -> Result<Option<(usize, Instant)>, String> {

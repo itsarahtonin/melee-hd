@@ -505,17 +505,21 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         .collect();
     static TXN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let txn_id = TXN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let txn_stamp = std::time::SystemTime::now()
+    let txn_pid = std::process::id();
+    let txn_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+        .map_or(0, |d| d.as_nanos());
+    let txn_stamp = (txn_nanos / 1_000_000_000) as u64;
+    let txn_tag = format!("{txn_nanos}-{txn_pid}-{txn_id}");
     let backup_dir = backups(dir);
+    let _import_lock = acquire_import_lock(dir)?;
     let mut staged_baks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     let mut written_new = Vec::new();
     let mut removed_old = Vec::new();
     let res: std::io::Result<()> = (|| {
-        // Stage backups of healthy previous files under transaction-unique `.bak.<ts>-<txn>.new`
+        // Stage backups of healthy previous files under process-and-transaction-unique `.new`
         // paths (and any damaged primary save, including corrupt-header or case-variant files,
-        // under distinct `.damaged-<ts>.new` paths) BEFORE replacing primaries so an unwritable
+        // under distinct `.damaged-*` paths) BEFORE replacing primaries so an unwritable
         // backup directory aborts cleanly and retries never overwrite a retained recovery copy.
         let stage_damaged = |source_name: &str,
                              old_bytes: &[u8],
@@ -533,12 +537,12 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
                 .find(|p| !p.exists() && !staged_baks.iter().any(|(_, _, dst)| dst == p))
                 .unwrap_or_else(|| {
                     backup_dir.join(format!(
-                        "{SAVE_FILE}.damaged-{txn_stamp}-{}",
+                        "{SAVE_FILE}.damaged-{txn_tag}-{}",
                         staged_baks.len()
                     ))
                 });
             let mut tmp_os = final_damaged.as_os_str().to_os_string();
-            tmp_os.push(format!(".{txn_id}.new"));
+            tmp_os.push(format!(".{txn_tag}.new"));
             let tmp_damaged = PathBuf::from(tmp_os);
             melee_save::card::write_atomic(&tmp_damaged, old_bytes)?;
             staged_baks.push((source_name.to_owned(), tmp_damaged, final_damaged));
@@ -553,7 +557,7 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
                 stage_damaged(name, old_bytes, &mut staged_baks)?;
                 continue;
             }
-            let tmp_bak = backup_dir.join(format!("{name}.bak.{txn_stamp}-{txn_id}.new"));
+            let tmp_bak = backup_dir.join(format!("{name}.bak.{txn_tag}.new"));
             let final_bak = backup_dir.join(format!("{name}.bak"));
             melee_save::card::write_atomic(&tmp_bak, old_bytes)?;
             staged_baks.push((name.clone(), tmp_bak, final_bak));
@@ -617,7 +621,7 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     for (source_name, tmp_bak, final_bak) in &staged_baks {
         let prev_bak = if final_bak.is_file() {
             let mut p = final_bak.as_os_str().to_os_string();
-            p.push(format!(".{txn_stamp}-{txn_id}.prev"));
+            p.push(format!(".{txn_tag}.prev"));
             let prev = PathBuf::from(p);
             if let Err(e) = std::fs::rename(final_bak, &prev) {
                 eprintln!(
@@ -663,7 +667,7 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         // Restore any `.bak` files displaced before the failing promotion. If a promoted `.bak`
         // holds the only surviving copy of a primary whose restore failed, move that promoted
         // copy to a unique non-overwriting `.recovery-*` path BEFORE restoring `.prev` over it.
-        rollback_displaced_baks(displaced_baks, &restored_primaries, txn_stamp, txn_id);
+        rollback_displaced_baks(displaced_baks, &restored_primaries, &txn_tag);
         for (source_name, created) in created_baks {
             if restored_primaries.contains(&source_name) {
                 let _ = std::fs::remove_file(created);
@@ -682,33 +686,96 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     Ok(())
 }
 
+struct ImportLock {
+    path: PathBuf,
+}
+
+impl Drop for ImportLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Serializes concurrent save imports targeting the same save directory (including across separate
+/// player processes) via an atomic `create_new` lock file under `backups(dir)`.
+fn acquire_import_lock(dir: &Path) -> std::io::Result<ImportLock> {
+    let lock_dir = backups(dir);
+    std::fs::create_dir_all(&lock_dir)?;
+    let path = lock_dir.join(".import.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "pid={}", std::process::id());
+                return Ok(ImportLock { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Reclaim a stale lock left behind by a crashed process after 60 s.
+                if let Ok(meta) = std::fs::metadata(&path)
+                    && let Ok(modified) = meta.modified()
+                    && modified
+                        .elapsed()
+                        .is_ok_and(|age| age > std::time::Duration::from_secs(60))
+                {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "another save import is already in progress",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn rollback_displaced_baks(
     displaced_baks: Vec<(String, PathBuf, PathBuf)>,
     restored_primaries: &BTreeSet<String>,
-    txn_stamp: u64,
-    txn_id: u64,
+    txn_tag: &str,
 ) {
     for (source_name, prev_bak, final_bak) in displaced_baks {
         if !restored_primaries.contains(&source_name) && final_bak.is_file() {
-            let recovery = (0u32..1000)
-                .map(|seq| {
-                    let mut p = final_bak.as_os_str().to_os_string();
-                    if seq == 0 {
-                        p.push(format!(".recovery-{txn_stamp}-{txn_id}"));
-                    } else {
-                        p.push(format!(".recovery-{txn_stamp}-{txn_id}-{seq}"));
-                    }
-                    PathBuf::from(p)
-                })
-                .find(|p| !p.exists())
-                .unwrap_or_else(|| {
-                    let mut p = final_bak.as_os_str().to_os_string();
-                    p.push(format!(".recovery-{txn_stamp}-{txn_id}-last"));
-                    PathBuf::from(p)
-                });
-            if std::fs::rename(&final_bak, &recovery).is_err() {
+            let mut preserved = false;
+            for seq in 0u32..1000 {
+                let mut p = final_bak.as_os_str().to_os_string();
+                if seq == 0 {
+                    p.push(format!(".recovery-{txn_tag}"));
+                } else {
+                    p.push(format!(".recovery-{txn_tag}-{seq}"));
+                }
+                let recovery = PathBuf::from(p);
+                // Reserve the unique destination atomically before moving into it so a concurrent
+                // process can never collide with or clobber an existing recovery file.
+                if recovery.exists() {
+                    continue;
+                }
+                if std::fs::hard_link(&final_bak, &recovery).is_ok() {
+                    let _ = std::fs::remove_file(&final_bak);
+                    preserved = true;
+                    break;
+                }
+                if !recovery.exists() && std::fs::rename(&final_bak, &recovery).is_ok() {
+                    preserved = true;
+                    break;
+                }
+            }
+            if !preserved {
                 // Could not preserve the promoted primary bytes; leave them in place rather
                 // than overwriting them with `.prev`.
+                eprintln!(
+                    "couldn't preserve promoted backup {}; leaving it in place",
+                    final_bak.display()
+                );
                 continue;
             }
         }
@@ -1160,8 +1227,7 @@ mod tests {
         rollback_displaced_baks(
             vec![("A.gci".to_owned(), prev_bak.clone(), final_bak.clone())],
             &restored,
-            100,
-            1,
+            "100-1",
         );
         assert_eq!(std::fs::read(&final_bak).unwrap(), older_bak_bytes);
         let recoveries: Vec<_> = std::fs::read_dir(&dir)
@@ -1174,6 +1240,20 @@ mod tests {
             std::fs::read(recoveries[0].path()).unwrap(),
             promoted_primary_bytes
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_lock_serializes_concurrent_imports_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-import-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = acquire_import_lock(&dir).expect("first lock succeeds");
+        let err = acquire_import_lock(&dir).err().expect("second lock blocks");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(lock);
+        let lock2 = acquire_import_lock(&dir).expect("reacquire after drop succeeds");
+        drop(lock2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
