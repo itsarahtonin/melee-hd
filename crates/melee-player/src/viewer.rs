@@ -482,6 +482,9 @@ pub struct Seek {
     pub from: u64,
     /// When it started, for the log and the meter.
     pub started: Instant,
+    /// Whether this seek already replanned after hitting `s.ended` on an unrendered pass (guards
+    /// against repeated backward keyframe walks if `comm.json` switches replays mid-seek).
+    replanned: bool,
 }
 
 impl Seek {
@@ -577,7 +580,8 @@ pub struct Position {
 fn viewer_last(r: &melee_slippi::Replay, is_cli: bool) -> Option<i32> {
     let last_frame = *r.frames.keys().next_back()?;
     if is_cli {
-        Some(last_frame.min(crate::comm::playable_latest(r)))
+        let first = *r.frames.keys().next()?;
+        Some(crate::comm::playable_latest(r).map_or(first, |p| last_frame.min(p)))
     } else {
         Some(last_frame)
     }
@@ -867,6 +871,7 @@ impl Viewer {
             at,
             from: at,
             started: Instant::now(),
+            replanned: false,
         });
     }
 
@@ -917,13 +922,17 @@ impl Viewer {
                 // Learning the screens' ticks: the full pass, nothing drawn.
                 let f = self.seek_tick(s, &mut seek, true);
                 if s.ended {
-                    // Hit match end before the learning pass installed a plan: treat the observed
-                    // terminal tick as the target and replay the now-known warm stretches so the
-                    // final picture has reconstructed Stadium screen copies.
-                    self.replan_at_end(s, &mut seek);
-                    s.recycle(f);
-                    self.seek = Some(seek);
-                    return Step::Quiet;
+                    if Self::should_replan_at_end(s, &seek) {
+                        // Hit match end before the learning pass installed a plan: treat the
+                        // observed terminal tick as the target and replay the now-known warm
+                        // stretches so the final picture has reconstructed Stadium screen copies.
+                        self.replan_at_end(s, &mut seek);
+                        s.recycle(f);
+                        self.seek = Some(seek);
+                        return Step::Quiet;
+                    }
+                    self.sought = Some(seek);
+                    return Step::Ended(f);
                 }
                 return self.after_quiet(s, seek, f);
             }
@@ -955,7 +964,7 @@ impl Viewer {
         }
         let f = self.seek_tick(s, &mut seek, draw);
         if s.ended {
-            if !draw {
+            if !draw && Self::should_replan_at_end(s, &seek) {
                 // Reached match end on a state-only quiet tick before the planned warm-up stretch:
                 // retarget to this terminal tick and run its warm stretch before ending.
                 self.replan_at_end(s, &mut seek);
@@ -977,12 +986,24 @@ impl Viewer {
         Step::Warm(f)
     }
 
+    /// Whether an unrendered-pass EOF should replan and replay warm stretches: at most once per
+    /// seek, and never when `comm.json` switched to a new replay or a live mirror timed out on a
+    /// missing frame (which would otherwise walk backward through keyframes or wait another 30 s).
+    fn should_replan_at_end(s: &mut Session, seek: &Seek) -> bool {
+        !seek.replanned
+            && !s
+                .cli
+                .as_mut()
+                .is_some_and(|p| p.timed_out() || p.comm.is_new_replay())
+    }
+
     /// Replans a seek that reached `s.ended` during an unrendered pass (either Stadium screen
     /// learning or a state-only quiet tick before the warm stretch) so the warm stretches ending
     /// at the observed terminal tick are rendered before completing the seek.
     fn replan_at_end(&mut self, s: &mut Session, seek: &mut Seek) {
         let terminal = seek.at.max(1);
         seek.target = terminal;
+        seek.replanned = true;
         let p = if self.plan.modeled {
             self.screens.plan(terminal)
         } else {
@@ -1797,6 +1818,7 @@ mod tests {
             at: 350,
             from: 100,
             started: Instant::now(),
+            replanned: false,
         };
         assert_eq!(seek.done(), 0.25);
         assert_eq!(Seek { at: 1100, ..seek }.done(), 1.0);

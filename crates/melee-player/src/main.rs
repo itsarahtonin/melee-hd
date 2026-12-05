@@ -3883,9 +3883,10 @@ impl App {
             return;
         };
         let target = if p.comm.settings.mirror() {
-            s.replay
-                .as_ref()
-                .map_or(p.latest, |r| comm::playable_latest(r))
+            let Some(playable) = s.replay.as_ref().and_then(|r| comm::playable_latest(r)) else {
+                return;
+            };
+            playable
         } else {
             p.comm.current.start_frame
         };

@@ -722,16 +722,31 @@ fn finalization_gated(r: &Replay) -> bool {
     !r.game_ended && r.raw_live && r.has_bookend_finalization && r.version_at_least(3, 7)
 }
 
-/// The newest frame index that playback can currently feed without waiting: equals
-/// [`latest_index`] except during live Slippi 3.7+ netplay where unfinalized rollback frames
-/// are held behind `latest_finalized_frame` so mirror fast-forward clears at the finalized edge.
-pub fn playable_latest(r: &Replay) -> i32 {
-    if finalization_gated(r) {
-        r.latest_finalized_frame
-            .map_or(r.latest_index, |fin| r.latest_index.min(fin))
-    } else {
-        r.latest_index
+/// The newest complete, playable frame index that [`holds`] accepts without waiting, or `None`
+/// while a live stream has not yet completed (and finalized, when Slippi 3.7+ bookends apply) any
+/// playable frame. Matches [`holds`] so mirror startup seeks never target an unplayable frame.
+pub fn playable_latest(r: &Replay) -> Option<i32> {
+    if r.game_ended {
+        return Some(r.latest_index);
     }
+    if finalization_gated(r) {
+        let fin = r.latest_finalized_frame?;
+        return r
+            .frames
+            .range(..=fin)
+            .rev()
+            .find(|(_, f)| f.complete)
+            .map(|(&idx, _)| idx);
+    }
+    if r.raw_live {
+        return r
+            .frames
+            .iter()
+            .rev()
+            .find(|(_, f)| f.complete)
+            .map(|(&idx, _)| idx);
+    }
+    Some(r.latest_index)
 }
 
 /// The last frame the replay holds, as the playback Dolphin counts it (`GetLatestIndex`): the
@@ -804,6 +819,13 @@ pub struct Player {
     /// One-shot frame index certified ready (or timed out) by [`Player::poll_wait`], consumed by
     /// the next tick so callers that skip `poll_wait` never accidentally terminate early.
     ready_for: Option<i32>,
+    /// Highest frame index already consumed by the active simulation so a live-file full reparse
+    /// never splices in a replacement take whose header and seed match but whose played prefix
+    /// differs.
+    last_consumed: Option<i32>,
+    /// Set if [`Player::poll_wait`] timed out waiting on a missing live frame so EOF replanning
+    /// does not replay the same missing frame and wait out another 30-second timeout.
+    timed_out_at: Option<i32>,
     /// Whether the active replay was loaded in mirror mode; latched on [`Player::poll`] so a
     /// transient truncated/unparseable `comm.json` rewrite during `ends_at` never clears mirror
     /// growth eligibility and terminates an active live mirror replay.
@@ -831,6 +853,8 @@ impl Player {
             live_too_large_len: None,
             live_wait: None,
             ready_for: None,
+            last_consumed: None,
+            timed_out_at: None,
             live_mirror: false,
         }
     }
@@ -849,6 +873,8 @@ impl Player {
         self.live_too_large_len = None;
         self.live_wait = None;
         self.ready_for = None;
+        self.last_consumed = None;
+        self.timed_out_at = None;
         self.live_mirror = self.comm.settings.mirror();
         let watch = self.comm.current.clone();
         self.latest = latest_index(&replay);
@@ -891,10 +917,20 @@ impl Player {
             && self.live_too_large_len.is_none()
     }
 
+    /// Whether [`Player::poll_wait`] timed out waiting for a live frame on the active replay.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out_at.is_some()
+    }
+
+    fn note_consumed(&mut self, index: i32) {
+        self.last_consumed = Some(self.last_consumed.map_or(index, |m| m.max(index)));
+    }
+
     /// The game read frame `index` (`prepareFrameData`), the replay holding frames up to
     /// `latest`: its line printed, and whether the frame is fast-forwarded (run, not drawn nor
     /// heard).
     pub fn read(&mut self, index: i32, latest: i32) -> bool {
+        self.note_consumed(index);
         let w = &self.comm.current;
         if self.cout && !self.printing && index >= w.start_frame {
             self.printing = true;
@@ -998,10 +1034,21 @@ impl Player {
         }
         match read_replay_live(path) {
             Ok((r, parser)) => {
-                // On every full re-parse, verify match identity: if the file at the same path was
-                // replaced by a different match (different header or seed), latch `live_replaced` so
-                // subsequent polls never splice it under the active simulation state.
-                if r.header != replay.header || r.random_seed != replay.random_seed {
+                // On every full re-parse, verify match identity: reject both different header/seed
+                // and any replacement take whose already-consumed frames differ from what the
+                // active simulation and keyframes already played.
+                let prefix_changed = match self.last_consumed {
+                    Some(max_read) => replay
+                        .frames
+                        .range(..=max_read)
+                        .filter(|(_, f)| f.complete)
+                        .any(|(&idx, old_f)| r.frames.get(&idx) != Some(old_f)),
+                    None => false,
+                };
+                if r.header != replay.header
+                    || r.random_seed != replay.random_seed
+                    || prefix_changed
+                {
                     self.live_replaced = true;
                     self.live_parser = None;
                     self.live_failed_stat = None;
@@ -1103,6 +1150,7 @@ impl Player {
         }
         if now.saturating_duration_since(wait.since) > PATIENCE {
             self.live_wait = None;
+            self.timed_out_at = Some(index);
             self.ready_for = Some(index);
             return true;
         }
@@ -1209,7 +1257,7 @@ pub fn step_now(
         (Some((bi, bf)), Some((ai, af))) if ai != bi && (af != bf || !decided) => Some(ai),
         _ => None,
     };
-    let playable = playable_latest(replay);
+    let playable = playable_latest(replay).unwrap_or_else(|| latest_index(replay));
     (f, read.map(|i| (i, player.read(i, playable))))
 }
 
@@ -1266,6 +1314,7 @@ impl melee_sim::game::playback::Source for Feed<'_> {
         if self.player.ends_at(index) || !holds(self.replay, index) {
             return melee_sim::game::playback::Frame::terminate();
         }
+        self.player.note_consumed(index);
         melee_slippi::Device(self.replay).frame(index)
     }
 
@@ -1822,28 +1871,31 @@ mod tests {
         };
         r.frames.insert(10, frame);
 
-        // Before any FRAME_BOOKEND arrives, frame 10 is still rollbackable.
+        // Before any FRAME_BOOKEND arrives, frame 10 is still rollbackable and playable_latest is None.
         assert!(!holds(&r, 10));
-        // Bookend finalized only through frame 9: frame 10 is still held back.
+        assert_eq!(playable_latest(&r), None);
+        // Bookend finalized only through frame 9: frame 10 is still held back and no complete
+        // frame <= 9 exists yet.
         r.latest_finalized_frame = Some(9);
         assert!(!holds(&r, 10));
-        assert_eq!(playable_latest(&r), 9);
+        assert_eq!(playable_latest(&r), None);
         // Bookend finalized through frame 10: now safe to feed, and playable_latest matches 10
         // so mirror fast-forward clears even while latest_index is ahead at 14.
         r.latest_finalized_frame = Some(10);
         assert!(holds(&r, 10));
-        assert_eq!(playable_latest(&r), 10);
+        assert_eq!(playable_latest(&r), Some(10));
         // Closed file (raw_live == false) without GAME_END plays complete frames without waiting
         // on bookend finalization.
         r.raw_live = false;
         r.latest_finalized_frame = None;
         assert!(holds(&r, 10));
-        assert_eq!(playable_latest(&r), 14);
+        assert_eq!(playable_latest(&r), Some(14));
         // GAME_END overrides waiting for further bookends even on live streams.
         r.raw_live = true;
         r.latest_finalized_frame = Some(8);
         r.game_ended = true;
         assert!(holds(&r, 10));
+        assert_eq!(playable_latest(&r), Some(14));
     }
 
     #[test]
@@ -1929,6 +1981,62 @@ mod tests {
             RefreshOutcome::RetryableIo
         );
         assert!(p2.live_failed_stat.is_none());
+
+        // Replacing a live file with another take having the exact same header and seed but
+        // different inputs in an already-consumed frame must latch `live_replaced` rather than
+        // splicing the replacement take under the active simulation.
+        let make_take = |buttons: u32| {
+            let mut raw = Vec::new();
+            raw.push(melee_slippi::replay::event::PAYLOAD_SIZES);
+            raw.push(1 + 3 * 3);
+            raw.push(melee_slippi::replay::event::GAME_START);
+            raw.extend_from_slice(&350u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::PRE_FRAME);
+            raw.extend_from_slice(&63u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::POST_FRAME);
+            raw.extend_from_slice(&52u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::GAME_START);
+            raw.resize(raw.len() + 350, 0);
+            raw.push(melee_slippi::replay::event::PRE_FRAME);
+            let pre_start = raw.len();
+            raw.resize(pre_start + 63, 0);
+            raw[pre_start..pre_start + 4].copy_from_slice(&(-123i32).to_be_bytes());
+            raw[pre_start + 44..pre_start + 48].copy_from_slice(&buttons.to_be_bytes());
+            raw.push(melee_slippi::replay::event::POST_FRAME);
+            let post_start = raw.len();
+            raw.resize(post_start + 52, 0);
+            raw[post_start..post_start + 4].copy_from_slice(&(-123i32).to_be_bytes());
+            raw[post_start + 7..post_start + 11].copy_from_slice(&buttons.to_be_bytes());
+            let mut file = b"{U\x03raw[$U#l".to_vec();
+            file.extend_from_slice(&0u32.to_be_bytes());
+            file.extend_from_slice(&raw);
+            file
+        };
+        let take_path = dir.join("take.slp");
+        let take1 = make_take(0x0100);
+        std::fs::write(&take_path, &take1).unwrap();
+        let (r1, parser1) = read_replay_live(&take_path)
+            .ok()
+            .expect("initial take parses");
+        let mut replay_arc = Arc::new(r1);
+        let mut p3 = Player::new(&comm_path, false, Box::new(Vec::new()));
+        p3.live_parser = parser1;
+        p3.note_consumed(-123);
+        let take2 = make_take(0x0200);
+        std::fs::write(&take_path, &take2).unwrap();
+        assert_eq!(
+            p3.refresh_live(&mut replay_arc, &take_path),
+            RefreshOutcome::Idle
+        );
+        assert!(
+            p3.live_replaced,
+            "replacement take with altered consumed frame must latch live_replaced"
+        );
+        assert_eq!(
+            replay_arc.frames[&-123].players[0].unwrap().buttons,
+            0x0100,
+            "original replay must not be spliced with replacement take"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

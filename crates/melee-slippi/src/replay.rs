@@ -477,6 +477,11 @@ impl LiveParser {
                 filled += n;
             }
             if filled == 0 {
+                // Premature EOF before `limit`: re-stat so a concurrent truncation resets cleanly
+                // rather than falling through to the stale `file_len >= raw_end` close check.
+                if file.metadata()?.len() < cur_offset {
+                    return Err(LiveError::Reset);
+                }
                 break;
             }
             let before = self.raw_at;
@@ -499,10 +504,12 @@ impl LiveParser {
             }
         }
 
-        // Once the file's raw length is finalized, mark the stream closed and parse the trailing
-        // UBJSON metadata suffix so `unlocks` and `played_on` match a full `Replay::parse_playback`.
+        // Once the file's raw length is finalized and parsing actually consumed through `raw_end`,
+        // mark the stream closed and parse the trailing UBJSON metadata suffix so `unlocks` and
+        // `played_on` match a full `Replay::parse_playback`.
         if let Some(raw_end) = self.raw_end {
-            if replay.raw_live && file_len >= raw_end as u64 {
+            if replay.raw_live && self.file_offset() >= raw_end as u64 && file_len >= raw_end as u64
+            {
                 replay.raw_live = false;
                 progressed = true;
             }
@@ -1717,5 +1724,49 @@ mod tests {
             LiveParser::start(&full),
             Err(ReplayError::NotSlippi)
         ));
+    }
+
+    /// A live stream whose header later acquires a nonzero `raw_end` must not clear `raw_live`
+    /// unless parsing actually consumed through `raw_end` (e.g. if a short read stops early).
+    #[test]
+    fn short_read_before_raw_end_does_not_falsely_close_live_replay() {
+        let mut raw = Vec::new();
+        raw.push(event::PAYLOAD_SIZES);
+        raw.push(1 + 2 * 3);
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&(MIN_GAME_START_BYTES as u16).to_be_bytes());
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&8u16.to_be_bytes());
+        raw.push(event::GAME_START);
+        raw.resize(raw.len() + MIN_GAME_START_BYTES, 0);
+
+        let mut initial = b"{U\x03raw[$U#l".to_vec();
+        initial.extend_from_slice(&0u32.to_be_bytes()); // live (raw_len == 0)
+        initial.extend_from_slice(&raw);
+
+        let (mut replay, mut parser) = LiveParser::start(&initial).unwrap();
+        assert!(replay.raw_live);
+
+        // Write a truncated file whose header claims a longer raw payload than the file contains
+        // (simulating an incomplete/truncated event at EOF after raw_len is finalized).
+        let declared_raw_len = (raw.len() + 9) as u32; // one 9-byte FRAME_START declared
+        let mut truncated = b"{U\x03raw[$U#l".to_vec();
+        truncated.extend_from_slice(&declared_raw_len.to_be_bytes());
+        truncated.extend_from_slice(&raw);
+        truncated.push(event::FRAME_START); // only 1 byte of the 9-byte event present
+        // Pad enough trailing bytes only if needed — here `truncated.len() < raw_end`, or even if
+        // trailing metadata bytes made `file_len >= raw_end`, parsing stopped before `raw_end`!
+        let tmp = std::env::temp_dir().join(format!(
+            "melee-slippi-short-close-{}.slp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &truncated).unwrap();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        let _ = parser.extend_file_capped(&mut replay, &mut f, 1024 * 1024);
+        assert!(
+            replay.raw_live,
+            "live replay must stay raw_live when parser did not consume through raw_end"
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }
