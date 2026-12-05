@@ -804,6 +804,10 @@ pub struct Player {
     /// One-shot frame index certified ready (or timed out) by [`Player::poll_wait`], consumed by
     /// the next tick so callers that skip `poll_wait` never accidentally terminate early.
     ready_for: Option<i32>,
+    /// Whether the active replay was loaded in mirror mode; latched on [`Player::poll`] so a
+    /// transient truncated/unparseable `comm.json` rewrite during `ends_at` never clears mirror
+    /// growth eligibility and terminates an active live mirror replay.
+    live_mirror: bool,
 }
 
 /// A replay the comm file named, loaded.
@@ -827,6 +831,7 @@ impl Player {
             live_too_large_len: None,
             live_wait: None,
             ready_for: None,
+            live_mirror: false,
         }
     }
 
@@ -844,6 +849,7 @@ impl Player {
         self.live_too_large_len = None;
         self.live_wait = None;
         self.ready_for = None;
+        self.live_mirror = self.comm.settings.mirror();
         let watch = self.comm.current.clone();
         self.latest = latest_index(&replay);
         if self.cout {
@@ -878,7 +884,7 @@ impl Player {
     /// length or `.slpz`), non-mirror modes (`normal`/`queue`), finished games (`game_ended`), and
     /// streams latched after replacement or exceeding `MAX_REPLAY_BYTES` cannot grow further.
     pub fn can_grow(&self, replay: &Replay) -> bool {
-        self.comm.settings.mirror()
+        self.live_mirror
             && !replay.game_ended
             && replay.raw_live
             && !self.live_replaced
@@ -1755,6 +1761,20 @@ mod tests {
                 "{mode} closed recording must not wait in wait_for"
             );
         }
+
+        // (d) A transient partial/truncated rewrite of `comm.json` while waiting at EOF on an
+        // active live mirror replay must NOT clear `can_grow` and terminate playback.
+        f.write(&format!(
+            r#"{{"mode":"mirror","replay":"{live}","commandId":"f"}}"#
+        ));
+        let mut replay = Arc::new(p.poll().expect("live mirror replay loads").replay);
+        assert!(p.can_grow(&replay));
+        f.write("{");
+        assert!(
+            !p.poll_wait(&mut replay, 10, Instant::now()),
+            "partial comm.json rewrite must keep waiting instead of terminating mirror playback"
+        );
+        assert!(p.can_grow(&replay));
     }
 
     #[test]

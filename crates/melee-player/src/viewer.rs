@@ -1324,11 +1324,11 @@ impl Pads {
             }
             let port_bit = 1u8 << i;
             if pressed & BUTTON_LEFT != 0 {
-                let was_empty = self.rewinding == 0;
                 self.rewinding |= port_bit;
-                if was_empty {
-                    out.push(Control::Rewind(true));
-                }
+                // Always emit `Rewind(true)` on a fresh Left press so another port can start
+                // rewinding even if an earlier rewind was stopped externally (e.g. by a seek or
+                // keyboard Comma release) while another port was still holding Left.
+                out.push(Control::Rewind(true));
             }
             if released & BUTTON_LEFT != 0 && self.rewinding & port_bit != 0 {
                 self.rewinding &= !port_bit;
@@ -1652,16 +1652,33 @@ mod tests {
         );
         // Port 0 releases its pre-held Left: port 1's rewind must NOT stop.
         assert_eq!(mp.read(&pads_of(0, BUTTON_LEFT), ms(1910)), vec![]);
-        // Port 0 freshly presses Left while port 1 still holds Left: no duplicate Rewind(true).
+        // Port 0 freshly presses Left while port 1 still holds Left: emits `Rewind(true)` so a
+        // fresh press always restarts rewind even if a seek stopped port 1's rewind earlier.
         assert_eq!(
             mp.read(&pads_of(BUTTON_LEFT, BUTTON_LEFT), ms(1920)),
-            vec![]
+            vec![Control::Rewind(true)]
         );
         // Port 1 releases Left while port 0 still holds Left: still rewinding.
         assert_eq!(mp.read(&pads_of(BUTTON_LEFT, 0), ms(1930)), vec![]);
         // Port 0 (the last active rewind source) releases Left: now Rewind(false) fires.
         assert_eq!(
             mp.read(&pads_of(0, 0), ms(1940)),
+            vec![Control::Rewind(false)]
+        );
+        // Clearing rewind on seek keeps held-button history intact while allowing another port's
+        // fresh Left press to restart rewind cleanly.
+        assert_eq!(
+            mp.read(&pads_of(BUTTON_LEFT, 0), ms(1950)),
+            vec![Control::Rewind(true)]
+        );
+        mp.clear_rewind();
+        assert_eq!(
+            mp.read(&pads_of(BUTTON_LEFT, BUTTON_LEFT), ms(1960)),
+            vec![Control::Rewind(true)]
+        );
+        assert_eq!(mp.read(&pads_of(0, BUTTON_LEFT), ms(1970)), vec![]);
+        assert_eq!(
+            mp.read(&pads_of(0, 0), ms(1980)),
             vec![Control::Rewind(false)]
         );
     }

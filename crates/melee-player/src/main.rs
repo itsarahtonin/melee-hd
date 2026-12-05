@@ -4185,6 +4185,7 @@ impl App {
 
     /// Starts a seek to `target` ticks, run a slice at a time ([`App::run_viewer`]).
     fn viewer_seek(&mut self, target: u64) {
+        self.viewer_pads.clear_rewind();
         let (Some(v), Some(s)) = (&mut self.viewer, &mut self.session) else {
             return;
         };

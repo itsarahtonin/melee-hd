@@ -551,10 +551,16 @@ impl Adapter {
 
     /// The four ports as `PADRead` would report them; `None` where no controller is plugged in.
     pub fn ports(&self) -> [Option<PadStatus>; 4] {
+        self.ports_with_time().0
+    }
+
+    /// The four ports together with the arrival timestamp of the exact USB report they were
+    /// decoded from, captured under one lock so latency attribution never mixes reports.
+    pub fn ports_with_time(&self) -> ([Option<PadStatus>; 4], Option<Instant>) {
         let mut s = self.inner.lock();
-        let Some((report, _)) = s.report else {
+        let Some((report, report_at)) = s.report else {
             s.ports = Default::default();
-            return [None; 4];
+            return ([None; 4], None);
         };
         let mut out = [None; 4];
         let Shared { ports, phob, .. } = &mut *s;
@@ -597,17 +603,45 @@ impl Adapter {
                 ));
             }
         }
-        out
+        (out, Some(report_at))
     }
 
     /// Turns PhobGCC's processing on for an adapter port with `profile`, or off with `None`.
     /// On a port it's already on for, the new profile replaces the old (a calibration in
     /// progress is cancelled) and the filters keep their history.
     pub fn set_phob(&self, port: usize, profile: Option<melee_phob::Profile>) {
+        let _ = self.swap_phob(port, profile, 0, (0, 0));
+    }
+
+    /// Atomically harvests any uncollected stick calibrations completed on `port`'s outgoing
+    /// processor (relative to `prev_rev` / `(prev_a, prev_c)`) and replaces or disables the
+    /// processor under one adapter lock so a calibration finished during `ports.txt` writes is
+    /// never dropped.
+    #[allow(clippy::type_complexity)]
+    pub fn swap_phob(
+        &self,
+        port: usize,
+        profile: Option<melee_phob::Profile>,
+        prev_rev: u64,
+        prev_sticks: (u64, u64),
+    ) -> Option<(
+        Option<Option<melee_phob::StickCal>>,
+        Option<Option<melee_phob::StickCal>>,
+    )> {
         let mut s = self.inner.lock();
         if port >= s.phob.len() {
-            return;
+            return None;
         }
+        let harvested = s.phob[port].as_ref().and_then(|p| {
+            let rev = p.processor.revision();
+            if rev == prev_rev {
+                return None;
+            }
+            let (a_rev, c_rev) = p.processor.stick_revisions();
+            let new_a = (a_rev != prev_sticks.0).then_some(p.processor.profile().a);
+            let new_c = (c_rev != prev_sticks.1).then_some(p.processor.profile().c);
+            Some((new_a, new_c))
+        });
         match (&mut s.phob[port], profile) {
             (slot, None) => {
                 if slot.is_some() {
@@ -623,6 +657,7 @@ impl Adapter {
                 s.diag_gen[port] = s.diag_gen[port].wrapping_add(1);
             }
         }
+        harvested
     }
 
     /// Runs `f` on an adapter port's PhobGCC processing, while it's on: for its settings, its

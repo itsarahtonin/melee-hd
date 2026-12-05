@@ -244,9 +244,11 @@ pub(crate) fn match_slot_capacities<T, E>(
         let Some(i) = target else { break };
         fixed |= 1u64 << i;
         let cur_cap = vec_mut(&mut dst[i]).capacity();
-        // Find the largest available capacity among `i` and all remaining unfixed slots.
+        // Find the largest and smallest available capacities among `i` and remaining unfixed slots.
         let mut best_idx = i;
         let mut best_cap = cur_cap;
+        let mut min_idx = i;
+        let mut min_cap = cur_cap;
         for (j, slot) in dst.iter_mut().enumerate().take(tracked) {
             if j == i || fixed & (1u64 << j) != 0 {
                 continue;
@@ -255,6 +257,10 @@ pub(crate) fn match_slot_capacities<T, E>(
             if cap > best_cap {
                 best_cap = cap;
                 best_idx = j;
+            }
+            if cap < min_cap {
+                min_cap = cap;
+                min_idx = j;
             }
         }
         if best_cap >= max_need {
@@ -268,6 +274,17 @@ pub(crate) fn match_slot_capacities<T, E>(
                 std::mem::swap(vec_mut(&mut left[lo]), vec_mut(&mut right[0]));
             }
         } else {
+            // No unfixed buffer fits `max_need`: move the smallest unfixed buffer into `i` first
+            // so larger unfixed buffers stay available for later smaller needs, then check spares.
+            if min_idx != i {
+                let (lo, hi) = if i < min_idx {
+                    (i, min_idx)
+                } else {
+                    (min_idx, i)
+                };
+                let (left, right) = dst.split_at_mut(hi);
+                std::mem::swap(vec_mut(&mut left[lo]), vec_mut(&mut right[0]));
+            }
             swap_fitting_spare(vec_mut(&mut dst[i]), spares, max_need);
         }
     }
@@ -1549,5 +1566,20 @@ mod tests {
             .unwrap();
         let d_plain = cases[2].state_diff(&cases[3]).unwrap();
         assert_eq!(d_compact.path(), d_plain.path());
+    }
+
+    #[test]
+    fn match_slot_capacities_preserves_larger_buffer_when_largest_need_must_grow() {
+        for (dst_caps, src_lens) in [([16usize, 4], [32usize, 8]), ([4, 0], [8, 4])] {
+            let mut dst: Vec<Vec<u32>> = dst_caps.into_iter().map(Vec::with_capacity).collect();
+            let src: Vec<Vec<u32>> = src_lens.into_iter().map(|n| vec![7u32; n]).collect();
+            let big_ptr = dst[0].as_ptr();
+            let mut spares: Vec<Vec<u32>> = Vec::new();
+            super::match_slot_capacities(&mut dst, &src, &mut spares, |v| v, Vec::len);
+            // Slot 0 must grow anyway, so it must swap with the smaller buffer first and leave
+            // the larger existing buffer (`big_ptr`) untouched in slot 1.
+            assert_eq!(dst[1].as_ptr(), big_ptr);
+            assert!(dst[1].capacity() >= src[1].len());
+        }
     }
 }

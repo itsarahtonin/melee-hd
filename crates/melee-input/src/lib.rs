@@ -510,12 +510,12 @@ impl Inputs {
             ..PadStatus::default()
         };
         let now = Instant::now();
+        let (gc, adapter_at) = self
+            .adapter
+            .as_ref()
+            .map_or(([None; 4], None), |a| a.ports_with_time());
         self.ages = InputAges {
-            adapter: self
-                .adapter
-                .as_ref()
-                .and_then(|a| a.report_time())
-                .map(|t| now.saturating_duration_since(t)),
+            adapter: adapter_at.map(|t| now.saturating_duration_since(t)),
             keyboard: self
                 .keyboard
                 .changed
@@ -523,7 +523,6 @@ impl Inputs {
                 .map(|t| now.saturating_duration_since(t)),
             gamepad: None,
         };
-        let gc = self.adapter.as_ref().map_or([None; 4], |a| a.ports());
         let newest = self.pump(false);
         self.ages.gamepad = newest.map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
         self.fill_present(&gc);

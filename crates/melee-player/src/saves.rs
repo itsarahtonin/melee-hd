@@ -293,6 +293,12 @@ impl Kept {
                 }
             }
         }
+        for name in self.files.keys().filter(|n| !now.contains_key(*n)) {
+            eprintln!(
+                "couldn't remove deleted save {name} on exit; canonical file remains in {}",
+                self.dir.display()
+            );
+        }
         all_written
     }
 

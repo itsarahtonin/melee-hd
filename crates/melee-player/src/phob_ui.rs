@@ -655,26 +655,61 @@ impl PhobPanel {
             })
             .collect();
         for i in affected {
-            self.sync_port_profile(i, adapter);
+            self.sync_port_profile(i, None, adapter);
         }
         true
     }
 
-    /// Pushes `port`'s active profile to `adapter` and syncs `self.saved[port]` with the
-    /// processor's current revision so switching profiles never spuriously triggers
-    /// [`take_calibration`].
-    fn sync_port_profile(&mut self, port: usize, adapter: Option<&Adapter>) {
+    /// Pushes `port`'s active profile to `adapter` and resets `self.saved[port]` atomically under
+    /// one adapter lock. Any calibration that finished on `prev_profile` while `ports.txt` was
+    /// being written is harvested under the same lock and persisted to `prev_profile`.
+    fn sync_port_profile(
+        &mut self,
+        port: usize,
+        prev_profile: Option<&str>,
+        adapter: Option<&Adapter>,
+    ) {
         self.diag[port].last_capture = None;
-        if let Some(a) = adapter {
-            a.set_phob(port, self.profile_on(port).cloned());
-            let (rev, sticks) = a
-                .phob(port, |p| (p.revision(), p.stick_revisions()))
-                .unwrap_or((0, (0, 0)));
-            self.saved[port] = rev;
-            self.saved_sticks[port] = sticks;
+        let harvested = if let Some(a) = adapter {
+            let h = a.swap_phob(
+                port,
+                self.profile_on(port).cloned(),
+                self.saved[port],
+                self.saved_sticks[port],
+            );
+            self.saved[port] = 0;
+            self.saved_sticks[port] = (0, 0);
+            h
         } else {
             self.saved[port] = 0;
             self.saved_sticks[port] = (0, 0);
+            None
+        };
+        if let (Some((new_a, new_c)), Some(old_name)) = (harvested, prev_profile)
+            && let Some(stored) = self.profiles.get_mut(old_name)
+        {
+            if let Some(a) = new_a {
+                stored.a = a;
+            }
+            if let Some(c) = new_c {
+                stored.c = c;
+            }
+            let updated = stored.clone();
+            if let Some(a) = adapter {
+                for (i, p) in self.ports.iter().enumerate() {
+                    if i != port && p.on && p.profile == old_name {
+                        let expected_rev = self.saved[i];
+                        a.phob(i, |proc| {
+                            if proc.revision() == expected_rev {
+                                proc.sync_sibling_calibrations(updated.a, updated.c);
+                            }
+                        });
+                    }
+                }
+            }
+            self.pending_saves
+                .insert(old_name.to_owned(), std::time::Instant::now());
+            self.flush_pending_saves();
         }
     }
 
@@ -833,7 +868,8 @@ impl PhobPanel {
             self.save_error = Some(Text::PhobSaveFailed);
             return;
         }
-        self.sync_port_profile(port, adapter);
+        let prev_name = prev.on.then_some(prev.profile.as_str());
+        self.sync_port_profile(port, prev_name, adapter);
     }
 
     /// Offline PhobGCC Profiles editor (shown when no GameCube USB adapter is detected).
@@ -1123,7 +1159,8 @@ impl PhobPanel {
                 self.ports[port].profile = prev;
                 self.save_error = Some(Text::PhobSaveFailed);
             } else {
-                self.sync_port_profile(port, adapter);
+                let prev_name = self.ports[port].on.then_some(prev.as_str());
+                self.sync_port_profile(port, prev_name, adapter);
                 self.renaming = None;
                 self.deleting = None;
             }
