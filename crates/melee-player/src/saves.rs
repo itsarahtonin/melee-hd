@@ -455,13 +455,32 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     let mut written_new = Vec::new();
     let mut removed_old = Vec::new();
     let res: std::io::Result<()> = (|| {
-        // Stage backups of healthy previous files under `.bak.new` so existing `.bak` files are
-        // never overwritten before the new primary files succeed.
+        // Stage backups of healthy previous files under `.bak.new` (and a damaged primary save
+        // under `.damaged-<ts>.new`) BEFORE replacing primaries so an unwritable backup directory
+        // aborts cleanly without destroying any previous save, and rollback deletes staged temps.
         for (name, old_bytes) in &previous {
+            std::fs::create_dir_all(&backup_dir)?;
             if active_save_damaged && name == SAVE_FILE {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let final_damaged = (0u32..1000)
+                    .map(|seq| {
+                        if seq == 0 {
+                            backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}"))
+                        } else {
+                            backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}-{seq}"))
+                        }
+                    })
+                    .find(|p| !p.exists())
+                    .unwrap_or_else(|| backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}-new")));
+                let mut tmp_os = final_damaged.as_os_str().to_os_string();
+                tmp_os.push(".new");
+                let tmp_damaged = PathBuf::from(tmp_os);
+                melee_save::card::write_atomic(&tmp_damaged, old_bytes)?;
+                staged_baks.push((tmp_damaged, final_damaged));
                 continue;
             }
-            std::fs::create_dir_all(&backup_dir)?;
             let tmp_bak = backup_dir.join(format!("{name}.bak.new"));
             let final_bak = backup_dir.join(format!("{name}.bak"));
             melee_save::card::write_atomic(&tmp_bak, old_bytes)?;
@@ -543,11 +562,6 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         for name in written_new {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        for name in import.files.keys() {
-            if !previous.contains_key(name) {
-                let _ = std::fs::remove_file(dir.join(name));
-            }
-        }
         let mut all_restored = true;
         for (name, bytes) in &previous {
             if melee_save::card::write_atomic(dir.join(name), bytes).is_err() {
@@ -573,27 +587,6 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     }
     for (prev_bak, _) in displaced_baks {
         let _ = std::fs::remove_file(prev_bak);
-    }
-    // Quarantine the damaged previous save only after the new primaries and backups commit, so a
-    // failed import rollback never leaves duplicate `.damaged-*` copies in `backups/`.
-    if active_save_damaged
-        && let Some(damaged_bytes) = previous.get(SAVE_FILE)
-        && std::fs::create_dir_all(&backup_dir).is_ok()
-    {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        for seq in 0u32..1000 {
-            let dest = if seq == 0 {
-                backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}"))
-            } else {
-                backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}-{seq}"))
-            };
-            if !dest.exists() {
-                let _ = melee_save::card::write_atomic(&dest, damaged_bytes);
-                break;
-            }
-        }
     }
     Ok(())
 }

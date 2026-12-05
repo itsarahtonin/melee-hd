@@ -1,7 +1,7 @@
 //! The player's Melee NTSC 1.02 disc, through nod (ISO, RVZ, CISO, GCZ and the rest), or restored
 //! from an NKit image ([`crate::nkit`]).
 
-use std::io::{Read, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -234,6 +234,21 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
         {
             return Err(invalid("corrupt TGC header bounds"));
         }
+        // Validate TGC's FST root count, directory bounds, depth, and path budget before handing
+        // it to `nod::io::tgc::BlockReaderTGC`, which parses and walks the FST eagerly on open.
+        file.seek(SeekFrom::Start(fst_off))?;
+        let mut raw_fst = vec![0u8; fst_size as usize];
+        file.read_exact(&mut raw_fst)?;
+        let root_entries = u64::from(be32(&raw_fst, 8));
+        if root_entries == 0
+            || root_entries
+                .checked_mul(12)
+                .is_none_or(|bytes| bytes > u64::from(fst_size))
+        {
+            return Err(invalid("corrupt TGC FST root entry count"));
+        }
+        let fst = Fst::new(&raw_fst).map_err(DiscError::InvalidFst)?;
+        let _ = walk_fst_files(&fst)?;
     } else if magic == NFS_MAGIC {
         if file_len < 0x200 {
             return Err(invalid("truncated NFS header"));
@@ -242,12 +257,16 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
         hdr[..4].copy_from_slice(&magic);
         file.read_exact(&mut hdr[4..])?;
         let num_ranges = be32(&hdr, 0x10);
-        if num_ranges > 61 || hdr[0x1FC..0x200] != NFS_END_MAGIC {
+        if num_ranges == 0 || num_ranges > 61 || hdr[0x1FC..0x200] != NFS_END_MAGIC {
             return Err(invalid("invalid NFS header"));
         }
         let mut total_sectors = 0u32;
         for i in 0..num_ranges as usize {
+            let start = be32(&hdr, 0x14 + i * 8);
             let num = be32(&hdr, 0x14 + i * 8 + 4);
+            if start.checked_add(num).is_none() {
+                return Err(invalid("NFS LBA range endpoint overflow"));
+            }
             total_sectors = total_sectors
                 .checked_add(num)
                 .ok_or_else(|| invalid("NFS LBA sector count overflow"))?;
@@ -986,6 +1005,17 @@ mod tests {
         std::fs::write(&tgc_path, &tgc).unwrap();
         assert!(Disc::open(&tgc_path).is_err());
 
+        // TGC with valid outer spans but corrupt FST root count (would panic in nod::Fst::new).
+        let mut tgc_bad_fst = vec![0u8; 0x10_0100];
+        tgc_bad_fst[0..4].copy_from_slice(&[0xAE, 0x0F, 0x38, 0xA2]);
+        tgc_bad_fst[0x08..0x0C].copy_from_slice(&0x40u32.to_be_bytes()); // header_offset
+        tgc_bad_fst[0x10..0x14].copy_from_slice(&0x10_0040u32.to_be_bytes()); // fst_offset
+        tgc_bad_fst[0x14..0x18].copy_from_slice(&0x40u32.to_be_bytes()); // fst_size
+        tgc_bad_fst[0x10_0048..0x10_004C].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes()); // root_entries
+        let tgc_bad_fst_path = dir.join("bad-fst.tgc");
+        std::fs::write(&tgc_bad_fst_path, &tgc_bad_fst).unwrap();
+        assert!(Disc::open(&tgc_bad_fst_path).is_err());
+
         let mut nfs = vec![0u8; 0x200];
         nfs[0..4].copy_from_slice(b"EGGS");
         nfs[0x10..0x14].copy_from_slice(&2u32.to_be_bytes());
@@ -995,6 +1025,24 @@ mod tests {
         let nfs_path = dir.join("bad.nfs");
         std::fs::write(&nfs_path, &nfs).unwrap();
         assert!(Disc::open(&nfs_path).is_err());
+
+        // NFS with empty range table and with single-range endpoint overflow.
+        let mut nfs_empty = vec![0u8; 0x200];
+        nfs_empty[0..4].copy_from_slice(b"EGGS");
+        nfs_empty[0x1FC..0x200].copy_from_slice(b"SGGE");
+        let nfs_empty_path = dir.join("empty.nfs");
+        std::fs::write(&nfs_empty_path, &nfs_empty).unwrap();
+        assert!(preflight_disc_image(&nfs_empty_path).is_err());
+
+        let mut nfs_end = vec![0u8; 0x200];
+        nfs_end[0..4].copy_from_slice(b"EGGS");
+        nfs_end[0x10..0x14].copy_from_slice(&1u32.to_be_bytes());
+        nfs_end[0x14..0x18].copy_from_slice(&0xFFFF_FF00u32.to_be_bytes()); // start
+        nfs_end[0x18..0x1C].copy_from_slice(&0x200u32.to_be_bytes()); // start + num overflows u32
+        nfs_end[0x1FC..0x200].copy_from_slice(b"SGGE");
+        let nfs_end_path = dir.join("overflow.nfs");
+        std::fs::write(&nfs_end_path, &nfs_end).unwrap();
+        assert!(preflight_disc_image(&nfs_end_path).is_err());
 
         // 5. Path-amplifying deeply nested FST (> 64 levels) rejected cleanly.
         let depth = 80usize;

@@ -249,6 +249,7 @@ impl Index {
     }
 
     /// The summary kept for `path`, if it's still the file indexed.
+    #[cfg(test)]
     pub fn get(&self, path: &Path, key: Key) -> Option<&Summary> {
         self.kept
             .get(path)
@@ -256,11 +257,32 @@ impl Index {
             .map(|(_, s)| s.as_ref())
     }
 
+    /// A shared handle to the summary kept for `path`, if it's still the file indexed.
+    pub fn get_arc(&self, path: &Path, key: Key) -> Option<Arc<Summary>> {
+        self.kept
+            .get(path)
+            .filter(|(k, _)| *k == key)
+            .map(|(_, s)| Arc::clone(s))
+    }
+
     /// Keeps `path`'s summary.
+    #[cfg(test)]
     pub fn put(&mut self, path: &Path, key: Key, s: &Summary) {
         if self.get(path, key) != Some(s) {
             self.kept
                 .insert(path.to_owned(), (key, Arc::new(s.clone())));
+            self.dirty = true;
+        }
+    }
+
+    /// Keeps `path`'s shared summary without cloning it when already boxed in an `Arc`.
+    pub fn put_arc(&mut self, path: &Path, key: Key, s: &Arc<Summary>) {
+        let same = self
+            .kept
+            .get(path)
+            .is_some_and(|(k, old)| *k == key && old.as_ref() == s.as_ref());
+        if !same {
+            self.kept.insert(path.to_owned(), (key, Arc::clone(s)));
             self.dirty = true;
         }
     }

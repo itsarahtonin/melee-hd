@@ -151,16 +151,20 @@ fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
         return Some(rvz);
     }
     // Hold the same per-output lock as `write_rvz` before verifying, stamping, or invalidating
-    // so a concurrent restore's replacement is never unlinked or mis-stamped.
-    let Ok(_lock) = melee_data::nkit::try_lock_output(&rvz) else {
-        return None;
+    // so a concurrent restore's replacement is never unlinked or mis-stamped. If another process
+    // currently holds the lock (`WouldBlock`), return `None`; on read-only cache directories where
+    // the lock file cannot be created, fall back to read-only verification without mutating disk.
+    let (_lock, can_mutate) = match melee_data::nkit::try_lock_output(&rvz) {
+        Ok(lock) => (lock, true),
+        Err(NKitError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+        Err(_) => (None, false),
     };
     if !rvz.is_file() {
         return None;
     }
     let before = file_identity(&rvz);
     if let Err(e) = melee_data::disc::Disc::open(&rvz) {
-        if !e.is_io() && file_identity(&rvz) == before {
+        if can_mutate && !e.is_io() && file_identity(&rvz) == before {
             invalidate(&rvz);
         }
         return None;
@@ -173,12 +177,19 @@ fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
             if let Some(id) = before
                 && file_identity(&rvz) == Some(id)
             {
-                write_stamp_for(&rvz, id, header.crc32);
+                if can_mutate {
+                    write_stamp_for(&rvz, id, header.crc32);
+                } else {
+                    verified_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((rvz.clone(), id.0, id.1, id.2, header.crc32));
+                }
             }
             Some(rvz)
         }
         Err(e) => {
-            if !e.is_io() && file_identity(&rvz) == before {
+            if can_mutate && !e.is_io() && file_identity(&rvz) == before {
                 invalidate(&rvz);
             }
             None

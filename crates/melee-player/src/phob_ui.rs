@@ -206,12 +206,11 @@ pub struct PhobPanel {
     /// Actual disk filename for each profile (normally `file_name(name)`, but preserves hand-named
     /// stems like `My.Profile.txt` so edits and deletions never split or resurrect files).
     disk_files: BTreeMap<String, String>,
-    /// The processor's revision each port's profile was last applied to in memory and last saved
-    /// to disk; keeping them separate lets failed calibration writes retry with backoff until the
-    /// profile file becomes writable again.
-    applied: [u64; 4],
+    /// The processor's revision each port's profile was last absorbed into memory.
     saved: [u64; 4],
-    save_retry_at: [Option<std::time::Instant>; 4],
+    /// Profiles with unsaved in-memory calibration edits waiting for retry (keyed by profile name
+    /// so switching/disabling a port never drops pending persistence), with next retry deadline.
+    pending_saves: BTreeMap<String, std::time::Instant>,
     save_error: Option<Text>,
     renaming: Option<RenameState>,
     deleting: Option<DeleteConfirm>,
@@ -330,9 +329,8 @@ impl PhobPanel {
             ports,
             profiles,
             disk_files,
-            applied: [0; 4],
             saved: [0; 4],
-            save_retry_at: [None; 4],
+            pending_saves: BTreeMap::new(),
             save_error: None,
             renaming: None,
             deleting: None,
@@ -577,6 +575,11 @@ impl PhobPanel {
         self.profiles.insert(new.clone(), profile);
         self.disk_files.remove(old);
         self.disk_files.insert(new.clone(), new_file);
+        self.pending_saves.remove(old);
+        self.pending_saves.remove(&new);
+        if self.pending_saves.is_empty() {
+            self.save_error = None;
+        }
         Ok(new)
     }
 
@@ -591,6 +594,10 @@ impl PhobPanel {
         let old_file = self.disk_file_for(name);
         self.profiles.remove(name);
         self.disk_files.remove(name);
+        self.pending_saves.remove(name);
+        if self.pending_saves.is_empty() {
+            self.save_error = None;
+        }
         let _ = std::fs::remove_file(self.folder.join(old_file));
         for (i, p) in self.ports.iter_mut().enumerate() {
             if p.profile == name {
@@ -601,10 +608,7 @@ impl PhobPanel {
                     && let Some(prof) = self.profiles.get(&fallback)
                 {
                     a.set_phob(i, Some(prof.clone()));
-                    let rev = a.phob(i, |proc| proc.revision()).unwrap_or(0);
-                    self.applied[i] = rev;
-                    self.saved[i] = rev;
-                    self.save_retry_at[i] = None;
+                    self.saved[i] = a.phob(i, |proc| proc.revision()).unwrap_or(0);
                 }
             }
         }
@@ -622,14 +626,37 @@ impl PhobPanel {
         self.diag[port].last_capture = None;
         if let Some(a) = adapter {
             a.set_phob(port, self.profile_on(port).cloned());
-            let rev = a.phob(port, |p| p.revision()).unwrap_or(0);
-            self.applied[port] = rev;
-            self.saved[port] = rev;
+            self.saved[port] = a.phob(port, |p| p.revision()).unwrap_or(0);
         } else {
-            self.applied[port] = 0;
             self.saved[port] = 0;
         }
-        self.save_retry_at[port] = None;
+    }
+
+    /// Retries any profile whose calibration save previously failed (independent of which port is
+    /// selected or enabled).
+    fn flush_pending_saves(&mut self) {
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+        if self.pending_saves.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let due: Vec<String> = self
+            .pending_saves
+            .iter()
+            .filter(|&(_, &at)| now >= at)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in due {
+            if !self.profiles.contains_key(&name) || self.save_profile(&name) {
+                self.pending_saves.remove(&name);
+            } else {
+                self.pending_saves.insert(name, now + RETRY_DELAY);
+                self.save_error = Some(Text::PhobSaveFailed);
+            }
+        }
+        if self.pending_saves.is_empty() {
+            self.save_error = None;
+        }
     }
 
     /// After a profile changed: every port on with it gets it (the processor's own included).
@@ -649,10 +676,9 @@ impl PhobPanel {
     }
 
     /// Picks up a calibration the processor finished: updates the in-memory profile and sibling
-    /// ports once, then persists it to disk, retrying on a bounded backoff and surfacing any
-    /// failure in the workspace instead of silently acknowledging an unsaved revision.
+    /// ports, queues persistence by profile name, and retries with bounded backoff until written.
     fn take_calibration(&mut self, port: usize, adapter: Option<&Adapter>) {
-        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+        self.flush_pending_saves();
         let Some(adapter) = adapter else { return };
         let Some((rev, profile)) = adapter.phob(port, |p| (p.revision(), p.profile().clone()))
         else {
@@ -661,43 +687,20 @@ impl PhobPanel {
         if rev == self.saved[port] {
             return;
         }
+        self.saved[port] = rev;
         let name = self.ports[port].profile.clone();
-        if rev != self.applied[port] {
-            self.applied[port] = rev;
-            self.save_retry_at[port] = None;
-            if let Some(stored) = self.profiles.get_mut(&name) {
-                stored.a = profile.a;
-                stored.c = profile.c;
-                let stored = stored.clone();
-                for (i, p) in self.ports.iter().enumerate() {
-                    if i != port && p.on && p.profile == name {
-                        adapter.set_phob(i, Some(stored.clone()));
-                        let sib_rev = adapter.phob(i, |proc| proc.revision()).unwrap_or(0);
-                        self.applied[i] = sib_rev;
-                        self.saved[i] = sib_rev;
-                        self.save_retry_at[i] = None;
-                    }
+        if let Some(stored) = self.profiles.get_mut(&name) {
+            stored.a = profile.a;
+            stored.c = profile.c;
+            let stored = stored.clone();
+            for (i, p) in self.ports.iter().enumerate() {
+                if i != port && p.on && p.profile == name {
+                    adapter.set_phob(i, Some(stored.clone()));
+                    self.saved[i] = adapter.phob(i, |proc| proc.revision()).unwrap_or(0);
                 }
             }
-        }
-        let now = std::time::Instant::now();
-        if self.save_retry_at[port].is_some_and(|at| now < at) {
-            return;
-        }
-        if !self.profiles.contains_key(&name) {
-            self.saved[port] = rev;
-            self.save_retry_at[port] = None;
-            return;
-        }
-        if self.save_profile(&name) {
-            self.saved[port] = rev;
-            self.save_retry_at[port] = None;
-            if self.save_retry_at.iter().all(Option::is_none) {
-                self.save_error = None;
-            }
-        } else {
-            self.save_retry_at[port] = Some(now + RETRY_DELAY);
-            self.save_error = Some(Text::PhobSaveFailed);
+            self.pending_saves.insert(name, std::time::Instant::now());
+            self.flush_pending_saves();
         }
     }
 
@@ -801,6 +804,7 @@ impl PhobPanel {
             self.deleting = None;
         }
 
+        self.flush_pending_saves();
         self.show_rename_or_delete_bar(ui, None, None);
 
         let name = self.offline_profile.clone();

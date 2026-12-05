@@ -1317,7 +1317,11 @@ impl App {
         let neutral = self.panel_open();
         let neutral_pads = self.neutral_pads();
         let mut inputs = (!neutral).then(|| self.inputs.lend());
-        let mut delay = std::mem::take(&mut self.delay);
+        let delay_frames = self.delay.frames();
+        let mut delay = std::mem::replace(
+            &mut self.delay,
+            melee_input::Delay::placeholder(delay_frames),
+        );
         let sim_delay = self.sim_delay;
         let presampled = if neutral {
             self.pending_sample = None;

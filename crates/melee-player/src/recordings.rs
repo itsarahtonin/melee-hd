@@ -406,7 +406,7 @@ enum State {
     /// Waiting in the background read's queue.
     Queued,
     Asked,
-    Read(Result<Summary, String>),
+    Read(Result<std::sync::Arc<Summary>, String>),
 }
 
 /// A replay in the folder.
@@ -1083,8 +1083,8 @@ impl Recordings {
                 // What the index knows of each file as it is: read already.
                 let index = self.index();
                 for e in &mut listed.entries {
-                    if let Some(s) = e.key.and_then(|k| index.get(&e.path, k)) {
-                        e.set_summary(State::Read(Ok(s.clone())));
+                    if let Some(s) = e.key.and_then(|k| index.get_arc(&e.path, k)) {
+                        e.set_summary(State::Read(Ok(s)));
                     }
                 }
                 self.entries = listed.entries;
@@ -1258,9 +1258,10 @@ impl Recordings {
             let Some(e) = self.entries.get_mut(i) else {
                 continue;
             };
+            let s = s.map(std::sync::Arc::new);
             if let (Ok(s), Some(key)) = (&s, e.key) {
                 let path = e.path.clone();
-                self.index().put(&path, key, s);
+                self.index().put_arc(&path, key, s);
             }
             self.entries[i].set_summary(State::Read(s));
         }
@@ -1722,7 +1723,7 @@ mod tests {
         // Chosen in the tab: refused, so nothing plays; the retail one plays.
         let entry = |name: &str, summary: Summary| {
             let mut e = Entry::new(PathBuf::from(name), name.into(), String::new(), None, false);
-            e.set_summary(State::Read(Ok(summary)));
+            e.set_summary(State::Read(Ok(std::sync::Arc::new(summary))));
             e
         };
         let mut tab = Recordings {
@@ -1837,13 +1838,13 @@ mod tests {
                 None,
                 false,
             );
-            e.set_summary(State::Read(Ok(Summary {
+            e.set_summary(State::Read(Ok(std::sync::Arc::new(Summary {
                 players: players.into(),
                 stage: stage.into(),
                 last_frame: last,
                 names: vec!["aitch".into(), "AITCH#1".into()],
                 refused: None,
-            })));
+            }))));
             e
         };
         let unread = Entry::new(
@@ -1867,13 +1868,13 @@ mod tests {
             None,
             false,
         );
-        named.set_summary(State::Read(Ok(Summary {
+        named.set_summary(State::Read(Ok(std::sync::Arc::new(Summary {
             players: "Peach vs Sheik".into(),
             stage: "Battlefield".into(),
             last_frame: Some(9000),
             names: vec!["zain".into(), "ZAIN#0".into()],
             refused: None,
-        })));
+        }))));
         vec![
             read(
                 "2026-11-01 10:00",
@@ -2050,7 +2051,7 @@ mod tests {
                 let State::Read(Ok(s)) = &e.summary else {
                     panic!("{}: not from the index: {:?}", e.shown, e.summary);
                 };
-                assert_eq!(Ok(s), read(&e.path).as_ref(), "{}", e.shown);
+                assert_eq!(Ok(s.as_ref()), read(&e.path).as_ref(), "{}", e.shown);
             }
             assert!(tab.store.index.as_ref().unwrap().len() >= n);
         }

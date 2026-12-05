@@ -190,12 +190,19 @@ impl Writer {
             } else {
                 dir.join(format!("{base}-{n}.inputs"))
             };
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            // On Windows, omit FILE_SHARE_DELETE (instead of a mandatory LockFileEx byte-range
+            // lock) so bug reports (`report::gather`) and external readers can still read the live
+            // `.inputs` file while `prune_old`'s `remove_file` fails with a sharing violation.
+            #[cfg(windows)]
             {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_READ: u32 = 0x1;
+                const FILE_SHARE_WRITE: u32 = 0x2;
+                opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            }
+            match opts.open(&candidate) {
                 Ok(f) => break (candidate, f),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     n += 1;
@@ -203,10 +210,11 @@ impl Writer {
                 Err(e) => return Err(e),
             }
         };
-        // Hold an exclusive advisory/OS lock on `.inputs` for the writer's lifetime so concurrent
-        // instances' `prune_old` never unlinks a live recording that has been paused past
-        // `ACTIVE_GRACE`. Ignore `Unsupported` on filesystems without locking.
-        let _ = file.try_lock();
+        // On Unix, hold an advisory shared lock for the writer's lifetime: readers (such as
+        // `report::gather`) are unaffected while `prune_old`'s exclusive `try_lock()` detects live
+        // sessions even after they have been paused longer than `ACTIVE_GRACE`.
+        #[cfg(unix)]
+        let _ = file.try_lock_shared();
         if let Some(card) = &setup.card
             && let Err(e) = melee_save::card::write_atomic(path.with_extension("card"), card)
         {
@@ -352,6 +360,26 @@ fn is_auto_session_name(name: &str) -> bool {
 }
 
 fn prune_old(dir: &Path, keep: Option<&Path>, now: std::time::SystemTime) {
+    // Serialize concurrent pruners on the sessions directory so two simultaneous starts cannot
+    // take overlapping snapshots and delete below `KEEP`.
+    let prune_lock_path = dir.join(".prune.lock");
+    let _prune_lock = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0x1 | 0x2);
+        }
+        match opts.open(&prune_lock_path) {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => Some(f),
+                Err(std::fs::TryLockError::WouldBlock) => return,
+                Err(std::fs::TryLockError::Error(_)) => None,
+            },
+            Err(_) => None,
+        }
+    };
     let mut old: Vec<(std::time::SystemTime, String, PathBuf)> = std::fs::read_dir(dir)
         .map(|r| {
             r.flatten()
@@ -392,8 +420,10 @@ fn prune_old(dir: &Path, keep: Option<&Path>, now: std::time::SystemTime) {
         {
             continue;
         }
-        // Also acquire the file's exclusive lock before unlinking so a live recording paused
-        // longer than `ACTIVE_GRACE` in another instance is never pruned out from under it.
+        // On Unix, acquire an exclusive advisory lock before unlinking so a live recording paused
+        // longer than `ACTIVE_GRACE` in another instance is never pruned out from under it. On
+        // Windows, live writers omit `FILE_SHARE_DELETE`, so `remove_file` fails directly.
+        #[cfg(unix)]
         let lock_file = match std::fs::OpenOptions::new().read(true).write(true).open(&p) {
             Ok(f) => match f.try_lock() {
                 Ok(()) => Some(f),
@@ -405,17 +435,28 @@ fn prune_old(dir: &Path, keep: Option<&Path>, now: std::time::SystemTime) {
                 }
                 Err(std::fs::TryLockError::Error(_)) => continue,
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => continue,
         };
-        #[cfg(not(unix))]
-        drop(lock_file);
         if std::fs::remove_file(&p).is_ok() {
             let _ = std::fs::remove_file(p.with_extension("card"));
             remaining -= 1;
         }
         #[cfg(unix)]
         drop(lock_file);
+    }
+    if let Some(f) = _prune_lock {
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&prune_lock_path);
+            let _ = f.unlock();
+            drop(f);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = f.unlock();
+            drop(f);
+            let _ = std::fs::remove_file(&prune_lock_path);
+        }
     }
 }
 
@@ -595,29 +636,30 @@ mod tests {
         assert!(manual.is_file() && manual_card.is_file());
         assert!(auto_files.iter().all(|p| p.is_file()));
 
-        // Once older than ACTIVE_GRACE, the two oldest auto sessions (and their cards) are pruned,
-        // while manual files and the kept auto sessions remain intact.
+        // Create a real live `Writer::create_auto` sorting oldest (`20261204T070000`), verify that
+        // readers (like bug reports) can read it while open, AND that `prune_old` past
+        // `ACTIVE_GRACE` leaves it intact while pruning the two oldest unlocked sessions instead.
+        let live_setup = crate::power::setup(vec![0xCC; 16], 1, 0, Ruleset::Vanilla, false);
+        let (live_path, mut live_writer) =
+            Writer::create_auto(&dir, [2026, 12, 4, 7, 0, 0], &live_setup).unwrap();
+        live_writer.flush();
+        assert!(
+            !std::fs::read(&live_path).unwrap().is_empty(),
+            "readers (e.g. bug reports) must be able to read a live session recording"
+        );
+
         let later = now + ACTIVE_GRACE + std::time::Duration::from_secs(5);
-        // Hold a live lock on the oldest auto session (simulating another instance paused longer
-        // than ACTIVE_GRACE): `prune_old` must skip it and prune the next oldest unlocked ones.
-        let live_lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&auto_files[0])
-            .unwrap();
-        let locked = live_lock.try_lock().is_ok();
         prune_old(&dir, None, later);
         assert!(manual.is_file() && manual_card.is_file());
-        if locked {
-            assert!(
-                auto_files[0].is_file() && auto_files[0].with_extension("card").is_file(),
-                "locked live session must not be pruned past ACTIVE_GRACE"
-            );
-            assert!(!auto_files[1].exists() && !auto_files[1].with_extension("card").exists());
-            assert!(!auto_files[2].exists() && !auto_files[2].with_extension("card").exists());
-            assert!(auto_files[3..].iter().all(|p| p.is_file()));
-        }
-        drop(live_lock);
+        assert!(
+            live_path.is_file() && live_path.with_extension("card").is_file(),
+            "live session must not be pruned past ACTIVE_GRACE"
+        );
+        assert!(!auto_files[0].exists() && !auto_files[0].with_extension("card").exists());
+        assert!(!auto_files[1].exists() && !auto_files[1].with_extension("card").exists());
+        assert!(!auto_files[2].exists() && !auto_files[2].with_extension("card").exists());
+        assert!(auto_files[3..].iter().all(|p| p.is_file()));
+        drop(live_writer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

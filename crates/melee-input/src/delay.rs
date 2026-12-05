@@ -30,6 +30,15 @@ impl Delay {
         Delay { frames, queue }
     }
 
+    /// Allocation-free placeholder preserving `frames()` while the live `Delay` queue is
+    /// temporarily lent to another thread (e.g. during beside-frame ticking).
+    pub fn placeholder(frames: u32) -> Delay {
+        Delay {
+            frames: frames.min(MAX_FRAMES),
+            queue: VecDeque::new(),
+        }
+    }
+
     /// Overwrites any queued reads with `neutral` (preserving delay depth), so opening a UI
     /// overlay immediately stops pre-overlay gameplay inputs from draining into ticks.
     pub fn neutralize(&mut self, neutral: [PadStatus; 4]) {
