@@ -462,7 +462,15 @@ impl Resampler {
         let fade_len = (device_rate as usize / 1000).max(1);
         let gain_step = 1.0 / (device_rate as f32 * 0.010).max(1.0);
         let gain = ring.gain();
-        let cutoff_gen = ring.cutoff_gen.load(Ordering::Acquire);
+        let cutoff_gen = {
+            let g = ring.cutoff_gen.load(Ordering::Acquire);
+            let r = ring.tail.load(Ordering::Relaxed);
+            let c = ring.cutoff.load(Ordering::Acquire);
+            // If a discard cutoff is still ahead of `tail` (e.g. published after `ring.restart()`
+            // and before constructing this replacement resampler), leave `cutoff_gen` behind so
+            // the first `fill()` advances past it.
+            if c > r { g.wrapping_sub(1) } else { g }
+        };
         Ok(Resampler {
             ring,
             step: f64::from(RATE) / f64::from(device_rate),
@@ -532,8 +540,11 @@ impl Resampler {
     fn fill(&mut self, frames: usize, mut put: impl FnMut([f32; 2])) {
         let ring = Arc::clone(&self.ring);
         if ring.restart_asked.swap(false, Ordering::Acquire) {
+            // Snapshot `cutoff_gen` before `ring.restart()` so a concurrent `discard_queued()`
+            // published after `restart()` remains pending for the cutoff check immediately below.
+            let pre_gen = ring.cutoff_gen.load(Ordering::Acquire);
             ring.restart();
-            self.cutoff_gen = ring.cutoff_gen.load(Ordering::Acquire);
+            self.cutoff_gen = pre_gen;
             if self.primed && self.last_out != [0.0; 2] {
                 self.fade_out_rem = self.fade_len;
             }
@@ -2255,6 +2266,32 @@ mod tests {
             (post.last().unwrap()[0] - (-0.5)).abs() < 0.05,
             "expected settled -0.5 after cutoff, got {:?}",
             post.last()
+        );
+    }
+
+    /// A replacement `Resampler` created after `ring.restart()` and a subsequent `discard_queued()`
+    /// must still skip pre-cutoff samples rather than treating the pending cutoff as already seen.
+    #[test]
+    fn replacement_resampler_honors_pending_cutoff_ahead_of_tail() {
+        let ring = Arc::new(Ring::new());
+        ring.restart();
+        // Old timeline pushed after restart, then discarded before the new resampler is constructed.
+        ring.push(&vec![[16_384i16, 16_384i16]; 1600], false);
+        ring.discard_queued();
+        ring.push(&vec![[-16_384i16, -16_384i16]; 2000], false);
+
+        let mut r = Resampler::new(ring.clone(), 48_000);
+        let mut out = Vec::new();
+        r.fill(480, |s| out.push(s));
+        assert!(
+            out.iter().all(|s| s[0] <= 1e-4),
+            "replacement resampler emitted pre-cutoff positive samples: {:?}",
+            &out[..8]
+        );
+        assert!(
+            (out.last().unwrap()[0] - (-0.5)).abs() < 0.05,
+            "expected post-cutoff -0.5 samples, got {:?}",
+            out.last()
         );
     }
 }

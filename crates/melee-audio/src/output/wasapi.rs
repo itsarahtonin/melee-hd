@@ -165,6 +165,10 @@ impl DeviceWatch {
         self.state.load(Ordering::Acquire) == WATCH_DEAD
     }
 
+    fn is_alive(&self) -> bool {
+        self.state.load(Ordering::Acquire) == WATCH_ALIVE
+    }
+
     fn set_active(&self, active: Option<(String, bool)>) {
         let mut slot = self.active.lock().unwrap_or_else(|e| e.into_inner());
         slot.0 = slot.0.wrapping_add(1);
@@ -198,7 +202,9 @@ impl DeviceWatch {
                             Err(_) => return,
                         };
                     watch.state.store(WATCH_ALIVE, Ordering::Release);
-                    let mut pending_recheck = false;
+                    // Run an initial check once active in case the device or options changed while
+                    // `Device::open` or watcher startup was in flight.
+                    let mut pending_recheck = true;
                     let mut last_poll = std::time::Instant::now();
                     while !watch.stop.load(Ordering::Relaxed) && !control.stopping() {
                         if control.recheck.swap(false, Ordering::Acquire) {
@@ -300,26 +306,25 @@ unsafe fn keep(
                         break;
                     }
                     watch.set_active(Some((d.id.clone(), d.options.exclusive)));
-                    if watch.is_dead() {
-                        // Watcher unavailable: check right here (outside Pro Audio) whether
-                        // options or the target endpoint changed while `Device::open` ran.
-                        if control.recheck.swap(false, Ordering::AcqRel) {
-                            let cur_opts = control.options();
-                            let wanted_id = endpoint(&enumerator, &cur_opts).map(|e| e.1);
-                            if cur_opts.exclusive != d.options.exclusive
-                                || wanted_id.as_deref() != Ok(d.id.as_str())
-                            {
-                                watch.set_active(None);
-                                continue;
-                            }
-                        }
-                    } else {
+                    if watch.is_alive() {
                         // Force a fresh check once active in case the user changed device/options
                         // while `Device::open` was in flight.
                         control.recheck.store(true, Ordering::Release);
+                    } else if control.recheck.swap(false, Ordering::AcqRel) {
+                        // Watcher still starting or unavailable: check right here (outside Pro
+                        // Audio) without setting a stale `recheck` flag that could trigger a
+                        // spurious reopen if watcher startup fails.
+                        let cur_opts = control.options();
+                        let wanted_id = endpoint(&enumerator, &cur_opts).map(|e| e.1);
+                        if cur_opts.exclusive != d.options.exclusive
+                            || wanted_id.as_deref() != Ok(d.id.as_str())
+                        {
+                            watch.set_active(None);
+                            continue;
+                        }
                     }
                     let started_at = std::time::Instant::now();
-                    let play_res = d.play(ring, control, &watch);
+                    let play_res = d.play(ring, control, &watch, &enumerator, listening);
                     watch.set_active(None);
                     if let Err(e) = play_res {
                         eprintln!("sound: {e}; opening the output again");
@@ -946,6 +951,8 @@ impl Device {
         ring: &Arc<Ring>,
         control: &Control,
         watch: &DeviceWatch,
+        enumerator: &IMMDeviceEnumerator,
+        listening: bool,
     ) -> Result<(), String> {
         enum LoopExit {
             Stop,
@@ -972,6 +979,7 @@ impl Device {
                 let _mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task)
                     .ok()
                     .map(MmcssGuard);
+                let mut last_fallback_poll = std::time::Instant::now();
                 loop {
                     if control.stopping() {
                         break LoopExit::Stop;
@@ -980,10 +988,22 @@ impl Device {
                     if control.failed() {
                         break LoopExit::TestFailed;
                     }
-                    if watch.reopen.swap(false, Ordering::Acquire)
-                        || (watch.is_dead() && control.recheck.swap(false, Ordering::AcqRel))
-                    {
+                    if watch.reopen.swap(false, Ordering::Acquire) {
                         break LoopExit::DeviceChanged;
+                    }
+                    if watch.is_dead()
+                        && (control.recheck.swap(false, Ordering::AcqRel)
+                            || (!listening
+                                && last_fallback_poll.elapsed() >= Duration::from_secs(1)))
+                    {
+                        last_fallback_poll = std::time::Instant::now();
+                        let cur_opts = control.options();
+                        let wanted_id = endpoint(enumerator, &cur_opts).map(|e| e.1);
+                        if cur_opts.exclusive != self.options.exclusive
+                            || wanted_id.as_deref() != Ok(self.id.as_str())
+                        {
+                            break LoopExit::DeviceChanged;
+                        }
                     }
                     if control.lost.swap(false, Ordering::Relaxed) {
                         break LoopExit::Lost;

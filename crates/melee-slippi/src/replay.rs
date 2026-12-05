@@ -32,9 +32,9 @@ const SPLIT_MESSAGE_DATA_LEN: usize = 512;
 /// few KiB), preventing unbounded memory growth from unterminated `SPLIT_MESSAGE` streams.
 const MAX_SPLIT_MESSAGE_BYTES: usize = 1 << 20;
 const GAME_SHEIK_INTERNAL: u8 = 0x07;
-/// Maximum distinct frame entries retained from one replay (~69 minutes at 60 Hz), preventing
-/// memory blowup from sparse/corrupt frame indices even within the `.slpz` byte cap.
-const MAX_FRAMES: usize = 250_000;
+/// Maximum distinct frame entries retained from one replay (~4.6 hours at 60 Hz, well above the
+/// 99-minute VS timer), while [`MIN_BYTES_PER_FRAME`] prevents sparse-event memory amplification.
+const MAX_FRAMES: usize = 1_000_000;
 /// Minimum event bytes expected per distinct frame beyond `MIN_FREE_FRAMES` so a crafted stream
 /// of 9-byte `FRAME_START`-only events cannot amplify memory ~55x into hundreds of MiB.
 const MIN_BYTES_PER_FRAME: usize = 32;
@@ -572,17 +572,14 @@ impl LiveParser {
                     return Err(ReplayError::Truncated);
                 }
                 event::FRAME_START | event::PRE_FRAME | event::POST_FRAME => {
-                    let frame = if payload.len() >= 4 {
-                        i32::from_be_bytes(payload[..4].try_into().unwrap())
-                    } else {
-                        0
-                    };
-                    let limit = frame_limit(self.event_bytes.saturating_add(extra_event_bytes));
-                    if !replay.frames.contains_key(&frame)
-                        && new_keys.insert(frame)
-                        && replay.frames.len() + new_keys.len() > limit
-                    {
-                        return Err(ReplayError::TooLarge);
+                    if let Some(frame) = frame_event_index(cmd, payload) {
+                        let limit = frame_limit(self.event_bytes.saturating_add(extra_event_bytes));
+                        if !replay.frames.contains_key(&frame)
+                            && new_keys.insert(frame)
+                            && replay.frames.len() + new_keys.len() > limit
+                        {
+                            return Err(ReplayError::TooLarge);
+                        }
                     }
                 }
                 _ => {}
@@ -868,6 +865,22 @@ impl Replay {
 
 fn frame_limit(event_bytes: usize) -> usize {
     (event_bytes / MIN_BYTES_PER_FRAME).clamp(MIN_FREE_FRAMES, MAX_FRAMES)
+}
+
+/// Extracts the frame index for a frame-keyed event only when `payload` meets the minimum length
+/// that [`Replay::apply_event`] actually ingests, so `LiveParser::validate_raw` and offline
+/// parsing agree on short/truncated frame events.
+fn frame_event_index(cmd: u8, payload: &[u8]) -> Option<i32> {
+    let min_len = match cmd {
+        event::FRAME_START => 8,
+        event::PRE_FRAME => MIN_PRE_FRAME_BYTES,
+        event::POST_FRAME => MIN_POST_FRAME_BYTES,
+        _ => return None,
+    };
+    if payload.len() < min_len {
+        return None;
+    }
+    Some(i32::from_be_bytes(payload[..4].try_into().unwrap()))
 }
 
 fn pre_frame(r: &mut Reader) -> PlayerFrame {

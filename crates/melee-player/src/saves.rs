@@ -161,6 +161,12 @@ pub struct Kept {
     skip_backup_once: BTreeSet<String>,
     /// Whether we already logged a non-contention failure acquiring `backups/.import.lock`.
     warned_lock: bool,
+    /// FNV-1a hash of the last externally-modified on-disk bytes already archived per filename,
+    /// preventing repeated `.external-*.bak` creation on every retry when writes keep failing.
+    preserved_external: BTreeMap<String, u64>,
+    /// FNV-1a hash of the last pending update bytes written to a sibling `.unsaved-*` recovery
+    /// file when an external on-disk change could not be archived into `backups/`.
+    saved_recovery: BTreeMap<String, u64>,
     #[cfg(test)]
     image_compares: u64,
     files: BTreeMap<String, Vec<u8>>,
@@ -204,6 +210,8 @@ impl Kept {
             retry_after: None,
             skip_backup_once,
             warned_lock: false,
+            preserved_external: BTreeMap::new(),
+            saved_recovery: BTreeMap::new(),
             #[cfg(test)]
             image_compares: 0,
         };
@@ -277,24 +285,59 @@ impl Kept {
                 continue;
             }
             // If another process modified or imported `dir/name` since this session last observed
-            // it, archive the external copy under a unique `.external-*` backup before writing so
-            // a stale session never rotates a newer external save out of the single `.bak`.
-            if let Ok(on_disk) =
-                crate::recordings::read_regular_capped(&self.dir.join(name), MAX_GCI_FILE_BYTES)
+            // it, require archiving the external copy under a unique `.external-*` backup before
+            // overwriting so a newer external save can never be lost if `backups/` is unwritable.
+            let dest = self.dir.join(name);
+            let on_disk = match crate::recordings::read_regular_capped(&dest, MAX_GCI_FILE_BYTES) {
+                Ok(b) => Some(b),
+                Err(crate::recordings::ReadCappedError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(e) => {
+                    all_ok = false;
+                    eprintln!("couldn't read existing save {name} before update: {e}");
+                    continue;
+                }
+            };
+            if let Some(ref on_disk) = on_disk
                 && self.files.get(name).map(Vec::as_slice) != Some(on_disk.as_slice())
                 && on_disk.as_slice() != bytes.as_slice()
             {
-                preserve_external_copy(&self.dir, name, &on_disk);
+                let disk_hash = fnv1a_64(on_disk);
+                if self.preserved_external.get(name) != Some(&disk_hash) {
+                    match preserve_external_copy(&self.dir, name, on_disk) {
+                        Ok(()) => {
+                            self.preserved_external.insert(name.clone(), disk_hash);
+                        }
+                        Err(e) => {
+                            all_ok = false;
+                            eprintln!(
+                                "couldn't archive externally modified {name} ({e}); keeping canonical file"
+                            );
+                            let pending_hash = fnv1a_64(bytes);
+                            if self.saved_recovery.get(name) != Some(&pending_hash)
+                                && write_pending_recovery(&self.dir, name, bytes).is_ok()
+                            {
+                                self.saved_recovery.insert(name.clone(), pending_hash);
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
             let keep_bak = !self.skip_backup_once.contains(name);
             let res = if keep_bak {
-                write_keeping(&self.dir, name, bytes)
+                write_keeping_prior(&self.dir, name, bytes, on_disk.as_deref())
             } else {
                 write_without_backup(&self.dir, name, bytes)
             };
             match res {
                 Ok(()) => {
                     self.skip_backup_once.remove(name);
+                    self.preserved_external.remove(name);
+                    self.saved_recovery.remove(name);
                     self.files.insert(name.clone(), bytes.clone());
                     written.push(name.clone());
                 }
@@ -311,14 +354,43 @@ impl Kept {
             .cloned()
             .collect();
         for name in removed {
-            if let Ok(on_disk) =
-                crate::recordings::read_regular_capped(&self.dir.join(&name), MAX_GCI_FILE_BYTES)
+            let dest = self.dir.join(&name);
+            let on_disk = match crate::recordings::read_regular_capped(&dest, MAX_GCI_FILE_BYTES) {
+                Ok(b) => Some(b),
+                Err(crate::recordings::ReadCappedError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(e) => {
+                    all_ok = false;
+                    eprintln!("couldn't read existing save {name} before removal: {e}");
+                    continue;
+                }
+            };
+            if let Some(ref on_disk) = on_disk
                 && self.files.get(&name).map(Vec::as_slice) != Some(on_disk.as_slice())
             {
-                preserve_external_copy(&self.dir, &name, &on_disk);
+                let disk_hash = fnv1a_64(on_disk);
+                if self.preserved_external.get(&name) != Some(&disk_hash) {
+                    match preserve_external_copy(&self.dir, &name, on_disk) {
+                        Ok(()) => {
+                            self.preserved_external.insert(name.clone(), disk_hash);
+                        }
+                        Err(e) => {
+                            all_ok = false;
+                            eprintln!(
+                                "couldn't archive externally modified {name} before removal ({e}); keeping canonical file"
+                            );
+                            continue;
+                        }
+                    }
+                }
             }
             match back_up(&self.dir, &name) {
                 Ok(()) => {
+                    self.preserved_external.remove(&name);
+                    self.saved_recovery.remove(&name);
                     self.files.remove(&name);
                 }
                 Err(e) => {
@@ -339,9 +411,18 @@ impl Kept {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// Archives an externally modified save file under a unique `.external-*` backup name before a
 /// stale session overwrites or removes it, so neither version is rotated out of the single `.bak`.
-fn preserve_external_copy(dir: &Path, name: &str, bytes: &[u8]) {
+fn preserve_external_copy(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     static EXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -349,20 +430,32 @@ fn preserve_external_copy(dir: &Path, name: &str, bytes: &[u8]) {
     let pid = std::process::id();
     let seq = EXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let backup_dir = backups(dir);
-    if std::fs::create_dir_all(&backup_dir).is_ok() {
-        let dest = backup_dir.join(format!("{name}.external-{stamp}-{pid}-{seq}.bak"));
-        if let Err(e) = melee_save::card::write_atomic(&dest, bytes) {
-            eprintln!(
-                "couldn't preserve external save copy {}: {e}",
-                dest.display()
-            );
-        } else {
-            eprintln!(
-                "save {name} changed on disk externally; archived prior copy to {}",
-                dest.display()
-            );
-        }
-    }
+    std::fs::create_dir_all(&backup_dir)?;
+    let dest = backup_dir.join(format!("{name}.external-{stamp}-{pid}-{seq}.bak"));
+    melee_save::card::write_atomic(&dest, bytes)?;
+    eprintln!(
+        "save {name} changed on disk externally; archived prior copy to {}",
+        dest.display()
+    );
+    Ok(())
+}
+
+/// Saves pending in-memory save bytes under a sibling `.unsaved-*` recovery file when an
+/// externally modified canonical file cannot be archived into `backups/`.
+fn write_pending_recovery(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    static REC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let pid = std::process::id();
+    let seq = REC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dest = dir.join(format!("{name}.unsaved-{stamp}-{pid}-{seq}.bak"));
+    melee_save::card::write_atomic(&dest, bytes)?;
+    eprintln!(
+        "wrote pending save update for {name} to recovery file {}",
+        dest.display()
+    );
+    Ok(())
 }
 
 /// Moves `dir/name` into the backups as `name.bak`, replacing an older one.
@@ -411,19 +504,40 @@ fn write_without_backup(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result
 /// `backups/{name}.bak` without leaving `dir/name` missing mid-save. A transient failure updating
 /// the backup copy is logged but does not block saving `dir/name`.
 pub fn write_keeping(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     let dest = dir.join(name);
-    if dest.exists() {
-        let bak_res = std::fs::read(&dest).and_then(|old| {
+    let prior = match crate::recordings::read_regular_capped(&dest, MAX_GCI_FILE_BYTES) {
+        Ok(b) => Some(b),
+        Err(crate::recordings::ReadCappedError::Io(ref e))
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            None
+        }
+        Err(e) => {
+            eprintln!("couldn't read existing {name} for backup: {e}");
+            None
+        }
+    };
+    write_keeping_prior(dir, name, bytes, prior.as_deref())
+}
+
+fn write_keeping_prior(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    prior: Option<&[u8]>,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    if let Some(old) = prior {
+        let bak_res = (|| -> std::io::Result<()> {
             let b = backups(dir);
             std::fs::create_dir_all(&b)?;
-            melee_save::card::write_atomic(b.join(format!("{name}.bak")), &old)
-        });
+            melee_save::card::write_atomic(b.join(format!("{name}.bak")), old)
+        })();
         if let Err(e) = bak_res {
             eprintln!("couldn't update the backup for {name}: {e}");
         }
     }
-    melee_save::card::write_atomic(&dest, bytes)
+    melee_save::card::write_atomic(dir.join(name), bytes)
 }
 
 /// What an import found: the card files to bring in, by name.
@@ -1424,5 +1538,30 @@ mod tests {
         assert_eq!(archived.len(), 1);
         assert_eq!(std::fs::read(archived[0].path()).unwrap(), external_bytes);
         let _ = std::fs::remove_dir_all(&dir2);
+
+        // Case 3: External change on disk while `backups` is unwritable (blocked by a regular
+        // file): must keep the newer external canonical file intact, write our pending bytes once
+        // to a sibling `.unsaved-*` recovery file, and not duplicate recovery files across retries.
+        let dir3 = std::env::temp_dir().join(format!(
+            "melee-hd-kept-external-unwritable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir3);
+        std::fs::create_dir_all(&dir3).unwrap();
+        let (img2, mut kept3) = Kept::open(&dir3);
+        std::fs::write(dir3.join(SAVE_FILE), &external_bytes).unwrap();
+        std::fs::write(backups(&dir3), b"not a directory").unwrap();
+        let mut card3 = Card::from_image(img2).unwrap();
+        insert_gci(&mut card3);
+        assert!(kept3.update(card3.image()).is_empty());
+        assert!(kept3.update(card3.image()).is_empty());
+        assert_eq!(std::fs::read(dir3.join(SAVE_FILE)).unwrap(), external_bytes);
+        let recoveries: Vec<_> = std::fs::read_dir(&dir3)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".unsaved-"))
+            .collect();
+        assert_eq!(recoveries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 }
