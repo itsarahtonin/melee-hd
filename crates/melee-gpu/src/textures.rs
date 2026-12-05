@@ -15,15 +15,15 @@ use crate::{PHYS_MASK, Renderer, bits, copy, gpu_time, hash_bytes, lost, made};
 /// envelope so non-overlapping texture lookups skip scanning the map completely.
 pub(crate) struct GpuCopies {
     map: FxHashMap<u32, copy::Copied>,
-    min_start: u32,
-    max_end: u32,
+    min_start: u64,
+    max_end: u64,
 }
 
 impl Default for GpuCopies {
     fn default() -> Self {
         Self {
             map: FxHashMap::default(),
-            min_start: u32::MAX,
+            min_start: u64::MAX,
             max_end: 0,
         }
     }
@@ -40,7 +40,12 @@ impl std::ops::Index<&u32> for GpuCopies {
 impl GpuCopies {
     #[inline]
     pub(crate) fn may_overlap_range(&self, start: u32, end: u32) -> bool {
-        !self.map.is_empty() && start < end && end > self.min_start && start < self.max_end
+        if self.map.is_empty() || start >= end {
+            return false;
+        }
+        let segs = crate::phys_segments(start, u64::from(end - start));
+        segs.into_iter()
+            .any(|(s, e)| s < e && e > self.min_start && s < self.max_end)
     }
 
     #[inline]
@@ -64,24 +69,25 @@ impl GpuCopies {
         self.map.values()
     }
 
+    fn expand_bounds(&mut self, s: u32, e: u32) {
+        if s >= e {
+            return;
+        }
+        for (ps, pe) in crate::phys_segments(s, u64::from(e - s)) {
+            if ps < pe {
+                self.min_start = self.min_start.min(ps);
+                self.max_end = self.max_end.max(pe);
+            }
+        }
+    }
+
     pub(crate) fn insert(&mut self, addr: u32, copied: copy::Copied) -> Option<copy::Copied> {
         let (s, e) = copied.footprint.span();
         let prev = self.map.insert(addr, copied);
         match prev.as_ref().map(|p| p.footprint.span()) {
             Some((ps, pe)) if (ps, pe) == (s, e) => {}
-            Some((ps, pe)) if ps > self.min_start && pe < self.max_end => {
-                if s < e {
-                    self.min_start = self.min_start.min(s);
-                    self.max_end = self.max_end.max(e);
-                }
-            }
             Some(_) => self.recompute_bounds(),
-            None => {
-                if s < e {
-                    self.min_start = self.min_start.min(s);
-                    self.max_end = self.max_end.max(e);
-                }
-            }
+            None => self.expand_bounds(s, e),
         }
         prev
     }
@@ -103,19 +109,23 @@ impl GpuCopies {
     }
 
     pub(crate) fn drain(&mut self) -> std::collections::hash_map::Drain<'_, u32, copy::Copied> {
-        self.min_start = u32::MAX;
+        self.min_start = u64::MAX;
         self.max_end = 0;
         self.map.drain()
     }
 
     fn recompute_bounds(&mut self) {
-        let mut min_s = u32::MAX;
-        let mut max_e = 0u32;
+        let mut min_s = u64::MAX;
+        let mut max_e = 0u64;
         for c in self.map.values() {
             let (s, e) = c.footprint.span();
             if s < e {
-                min_s = min_s.min(s);
-                max_e = max_e.max(e);
+                for (ps, pe) in crate::phys_segments(s, u64::from(e - s)) {
+                    if ps < pe {
+                        min_s = min_s.min(ps);
+                        max_e = max_e.max(pe);
+                    }
+                }
             }
         }
         self.min_start = min_s;
@@ -1283,5 +1293,16 @@ mod tests {
         };
         assert!(split.remove_covered(single_wrap));
         assert!(split.is_empty());
+
+        // Wrapped physical overlap must detect BOTH directions: a wrapping copy overlapping a
+        // sample at 0x0, AND a write at 0x0 overlapping a wrapping read/footprint at 0x03FF_FFE0.
+        assert!(single_wrap.overlaps_range(0x0000_0000, 0x0000_0020));
+        assert!(crate::phys_ranges_overlap(0x0000_0000, 32, 0x03FF_FFE0, 64));
+        assert!(!crate::phys_ranges_overlap(
+            0x0000_0040,
+            32,
+            0x03FF_FFE0,
+            64
+        ));
     }
 }

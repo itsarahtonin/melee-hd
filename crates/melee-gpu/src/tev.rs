@@ -1099,7 +1099,14 @@ impl Specializer {
             let queue = Arc::new(Queue::default());
             let (tx, made) = mpsc::channel();
             let n = threads();
-            let mut threads = Vec::with_capacity(n);
+            // Construct the `Workers` guard before spawning so if a later thread spawn panics,
+            // `Drop` closes the queue and joins every thread already started instead of leaking
+            // detached threads holding GPU handles.
+            let mut workers = Workers {
+                queue: queue.clone(),
+                made,
+                threads: Vec::with_capacity(n),
+            };
             for i in 0..n {
                 let (queue, tx, maker, modules) = (
                     queue.clone(),
@@ -1153,13 +1160,9 @@ impl Specializer {
                         }
                     })
                     .expect("a shader thread");
-                threads.push(thread);
+                workers.threads.push(thread);
             }
-            Workers {
-                queue,
-                made,
-                threads,
-            }
+            workers
         })
     }
 

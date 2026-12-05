@@ -112,6 +112,41 @@ pub(crate) fn phys_span(start: u32, end: u32) -> (u32, u64) {
     (s, u64::from(s) + len)
 }
 
+/// Splits a physical byte range `[addr & PHYS_MASK, addr & PHYS_MASK + len)` into up to two
+/// non-wrapping segments within `[0, PHYS_SPACE)`.
+#[inline]
+pub(crate) fn phys_segments(addr: u32, len: u64) -> [(u64, u64); 2] {
+    if len == 0 {
+        return [(0, 0), (0, 0)];
+    }
+    let s = u64::from(addr & PHYS_MASK);
+    let len = len.min(PHYS_SPACE);
+    let e = s + len;
+    if e <= PHYS_SPACE {
+        [(s, e), (0, 0)]
+    } else {
+        [(s, PHYS_SPACE), (0, e - PHYS_SPACE)]
+    }
+}
+
+/// Whether two physical byte ranges (each wrapping modulo `PHYS_SPACE`) share any byte.
+#[inline]
+pub(crate) fn phys_ranges_overlap(a_addr: u32, a_len: u64, b_addr: u32, b_len: u64) -> bool {
+    let a = phys_segments(a_addr, a_len);
+    let b = phys_segments(b_addr, b_len);
+    for (as0, ae0) in a {
+        if as0 >= ae0 {
+            continue;
+        }
+        for (bs0, be0) in b {
+            if bs0 < be0 && as0 < be0 && bs0 < ae0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn bits(v: u32, at: u32, width: u32) -> u32 {
     (v >> at) & ((1 << width) - 1)
 }

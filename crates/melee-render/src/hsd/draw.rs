@@ -845,46 +845,58 @@ impl<'a> Ctx<'a> {
         let descs = &self.hsd.shape_descs;
         let vertex = &self.hsd.shape_verts;
         let normal = &self.hsd.shape_norms;
-        let byte = |i: u32| data.u8(display.at(i));
-        let length = u32::from(n_display) << 5;
-        let (mut l, mut at) = (0u32, 0u32);
+        let length = (u32::from(n_display) << 5) as usize;
+        let Some(list) = data
+            .get(display.archive)
+            .data()
+            .get(display.offset as usize..)
+            .and_then(|s| s.get(..length))
+        else {
+            return;
+        };
+        let mut at = 0usize;
         let mut skipped_attr = false;
-        while l + 3 < length {
-            let op = byte(at);
-            let n = (u16::from(byte(at + 1)) << 8) | u16::from(byte(at + 2));
-            let mut m = 3u32;
+        while at + 3 < list.len() {
+            let op = list[at];
+            let n = u16::from_be_bytes([list[at + 1], list[at + 2]]);
             if u32::from(op) & 0xF8 == 0 {
                 break;
             }
+            let Some(m) =
+                validate_morph_primitive(&list[at..], descs, n, vertex.len(), normal.len())
+            else {
+                break;
+            };
             self.gx.begin(u32::from(op) & 0xF8, u32::from(op) & 7, n);
-            let next = |m: &mut u32| {
-                let b = byte(at + *m);
-                *m += 1;
+            let mut pos = at + 3;
+            let next = |pos: &mut usize| -> u8 {
+                let b = list[*pos];
+                *pos += 1;
                 b
             };
             for _ in 0..n {
                 for &(attr, ty, comp) in descs {
-                    let mut idx = u16::from(next(&mut m));
+                    let mut idx = u16::from(next(&mut pos));
                     let wide = ty == GX_INDEX16;
                     match attr {
                         GX_VA_PNMTXIDX..=GX_VA_TEX7MTXIDX => self.gx.tex_coord1u8(idx as u8),
                         GX_VA_POS => {
                             if wide {
-                                idx = (idx << 8) | u16::from(next(&mut m));
+                                idx = (idx << 8) | u16::from(next(&mut pos));
                             }
                             let v = vertex[usize::from(idx)];
                             self.gx.position3f32(v[0], v[1], v[2]);
                         }
                         GX_VA_NRM => {
                             if wide {
-                                idx = (idx << 8) | u16::from(next(&mut m));
+                                idx = (idx << 8) | u16::from(next(&mut pos));
                             }
                             let v = normal[usize::from(idx)];
                             self.gx.normal3f32(v[0], v[1], v[2]);
                         }
                         GX_VA_NBT => {
                             if wide {
-                                idx = (idx << 8) | u16::from(next(&mut m));
+                                idx = (idx << 8) | u16::from(next(&mut pos));
                             }
                             let i = usize::from(idx) * 3;
                             for v in &normal[i..i + 3] {
@@ -893,7 +905,7 @@ impl<'a> Ctx<'a> {
                         }
                         GX_VA_TEX0..=GX_VA_TEX7 => {
                             if wide {
-                                idx = (idx << 8) | u16::from(next(&mut m));
+                                idx = (idx << 8) | u16::from(next(&mut pos));
                                 self.gx.tex_coord1x16(idx);
                             } else {
                                 self.gx.tex_coord1x8(idx as u8);
@@ -901,25 +913,24 @@ impl<'a> Ctx<'a> {
                         }
                         GX_VA_CLR0 | GX_VA_CLR1 => {
                             if wide {
-                                idx = (idx << 8) | u16::from(next(&mut m));
+                                idx = (idx << 8) | u16::from(next(&mut pos));
                                 self.gx.color1x16(idx);
                             } else if ty == GX_INDEX8 {
                                 self.gx.color1x8(idx as u8);
                             } else {
                                 match comp {
                                     GX_RGB565 | GX_RGBA4 => {
-                                        let lo = u16::from(next(&mut m));
+                                        let lo = u16::from(next(&mut pos));
                                         self.gx.color1u16((idx << 8) | lo);
                                     }
                                     GX_RGB8 | GX_RGBA6 => {
-                                        let (g, b) = (byte(at + m), byte(at + m + 1));
-                                        m += 2;
+                                        let (g, b) = (list[pos], list[pos + 1]);
+                                        pos += 2;
                                         self.gx.color3u8(idx as u8, g, b);
                                     }
                                     GX_RGBA8 | GX_RGBX8 => {
-                                        let (g, b, a) =
-                                            (byte(at + m), byte(at + m + 1), byte(at + m + 2));
-                                        m += 3;
+                                        let (g, b, a) = (list[pos], list[pos + 1], list[pos + 2]);
+                                        pos += 3;
                                         self.gx.color4u8(idx as u8, g, b, a);
                                     }
                                     _ => {}
@@ -928,7 +939,7 @@ impl<'a> Ctx<'a> {
                         }
                         _ => {
                             if wide {
-                                next(&mut m);
+                                next(&mut pos);
                             }
                             skipped_attr = true;
                         }
@@ -936,7 +947,6 @@ impl<'a> Ctx<'a> {
                 }
             }
             self.gx.end();
-            l += m;
             at += m;
         }
         if skipped_attr {
@@ -1468,5 +1478,112 @@ impl<'a> Ctx<'a> {
             TRSP_XLU => "xlu",
             _ => "?",
         }
+    }
+}
+
+/// Validates that a morph display-list primitive at the start of `slice` fits inside `slice` and
+/// that every position/normal index it references is within `vertex_len`/`normal_len`, returning
+/// the exact number of bytes consumed by the primitive (including its 3-byte header).
+fn validate_morph_primitive(
+    slice: &[u8],
+    descs: &[(u32, u32, u32)],
+    n: u16,
+    vertex_len: usize,
+    normal_len: usize,
+) -> Option<usize> {
+    let mut m = 3usize;
+    for _ in 0..n {
+        for &(attr, ty, comp) in descs {
+            let b0 = *slice.get(m)?;
+            m += 1;
+            let mut idx = u16::from(b0);
+            let wide = ty == GX_INDEX16;
+            match attr {
+                GX_VA_PNMTXIDX..=GX_VA_TEX7MTXIDX => {}
+                GX_VA_POS => {
+                    if wide {
+                        idx = (idx << 8) | u16::from(*slice.get(m)?);
+                        m += 1;
+                    }
+                    if usize::from(idx) >= vertex_len {
+                        return None;
+                    }
+                }
+                GX_VA_NRM => {
+                    if wide {
+                        idx = (idx << 8) | u16::from(*slice.get(m)?);
+                        m += 1;
+                    }
+                    if usize::from(idx) >= normal_len {
+                        return None;
+                    }
+                }
+                GX_VA_NBT => {
+                    if wide {
+                        idx = (idx << 8) | u16::from(*slice.get(m)?);
+                        m += 1;
+                    }
+                    let end = usize::from(idx).checked_mul(3)?.checked_add(3)?;
+                    if end > normal_len {
+                        return None;
+                    }
+                }
+                GX_VA_TEX0..=GX_VA_TEX7 => {
+                    if wide {
+                        slice.get(m)?;
+                        m += 1;
+                    }
+                }
+                GX_VA_CLR0 | GX_VA_CLR1 => {
+                    if wide {
+                        slice.get(m)?;
+                        m += 1;
+                    } else if ty != GX_INDEX8 {
+                        let extra = match comp {
+                            GX_RGB565 | GX_RGBA4 => 1,
+                            GX_RGB8 | GX_RGBA6 => 2,
+                            GX_RGBA8 | GX_RGBX8 => 3,
+                            _ => 0,
+                        };
+                        if m.checked_add(extra)? > slice.len() {
+                            return None;
+                        }
+                        m += extra;
+                    }
+                }
+                _ => {
+                    if wide {
+                        slice.get(m)?;
+                        m += 1;
+                    }
+                }
+            }
+        }
+    }
+    Some(m)
+}
+
+#[cfg(test)]
+mod morph_tests {
+    use super::*;
+
+    #[test]
+    fn validate_morph_primitive_rejects_truncated_lists_and_oob_indices() {
+        let descs = [(GX_VA_POS, GX_INDEX16, 0), (GX_VA_NRM, GX_INDEX8, 0)];
+        // 2 vertices need 3 + 2*(2+1) = 9 bytes; a 7-byte slice must fail instead of reading past.
+        let truncated = [0x90, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(validate_morph_primitive(&truncated, &descs, 2, 4, 4), None);
+
+        // Position index 5 >= vertex_len 4 must fail.
+        let oob_pos = [0x90, 0x00, 0x01, 0x00, 0x05, 0x00];
+        assert_eq!(validate_morph_primitive(&oob_pos, &descs, 1, 4, 4), None);
+
+        // Normal index 4 >= normal_len 4 must fail.
+        let oob_nrm = [0x90, 0x00, 0x01, 0x00, 0x01, 0x04];
+        assert_eq!(validate_morph_primitive(&oob_nrm, &descs, 1, 4, 4), None);
+
+        // Valid primitive returns exact consumed byte count.
+        let valid = [0x90, 0x00, 0x01, 0x00, 0x03, 0x02];
+        assert_eq!(validate_morph_primitive(&valid, &descs, 1, 4, 4), Some(6));
     }
 }

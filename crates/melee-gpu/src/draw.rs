@@ -1114,14 +1114,88 @@ impl Renderer {
         };
         let tg = d.texgens;
         let stride = 6 + 3 * tg;
+        let use_gpu_copy = self.gpu_meshes.is_some() && !self.cpu_frame();
+        let added_copy_indices = if use_gpu_copy { d.indices.len() } else { 0 };
         if !self.commands.is_empty()
             && let Some(meshes) = &self.gpu_meshes
         {
             let next_words = self.vertices.len().next_multiple_of(stride as usize) + d.words.len();
             let next_indices = self.indices.len() + d.indices.len();
-            if !meshes.can_append_cpu(&self.device, next_words, next_indices, 0) {
+            if !meshes.can_append_cpu(&self.device, next_words, next_indices, added_copy_indices) {
                 self.flush_unresolved();
             }
+        }
+        // If even on an empty batch this single expanded mesh exceeds the device's storage buffer
+        // limit (e.g. hundreds of thousands of expanded point/line quads), stream its primitive
+        // runs in chunks bounded by `Pool::max_bytes` so we never allocate an oversized GPU buffer.
+        let single_fits = match &self.gpu_meshes {
+            Some(meshes) => meshes.can_append_cpu(
+                &self.device,
+                self.vertices.len().next_multiple_of(stride as usize) + d.words.len(),
+                self.indices.len() + d.indices.len(),
+                added_copy_indices,
+            ),
+            None => {
+                let max_bytes = gpu_mesh::Pool::max_bytes(&self.device);
+                let w_bytes = (self.vertices.len().next_multiple_of(stride as usize)
+                    + d.words.len())
+                .saturating_mul(4) as u64;
+                let i_bytes = (self.indices.len() + d.indices.len()).saturating_mul(4) as u64;
+                w_bytes <= max_bytes && i_bytes <= max_bytes
+            }
+        };
+        if !single_fits {
+            if !self.commands.is_empty() {
+                self.flush_unresolved();
+            }
+            let max_bytes = gpu_mesh::Pool::max_bytes(&self.device);
+            let stride_us = stride as usize;
+            let max_tris_words = (max_bytes / (4 * u64::from(stride) * 3)).max(1) as usize;
+            let idx_per_tri = if use_gpu_copy { 6u64 } else { 3u64 };
+            let max_tris_idx = (max_bytes / (4 * idx_per_tri)).max(1) as usize;
+            let max_chunk_indices = max_tris_words.min(max_tris_idx) * 3;
+            let front_cw = vp.wd < 0.0;
+            let mut from = d.indices.start;
+            let runs = std::mem::take(&mut self.scratch.runs);
+            for &(triangles, end) in &runs {
+                let mut cur = from;
+                from = end;
+                while cur < end {
+                    let chunk_end = (cur + max_chunk_indices).min(end);
+                    let at = self.vertices.len().next_multiple_of(stride_us);
+                    self.vertices.resize(at, 0);
+                    let first = self.indices.len() as u32;
+                    for &word_off in &built.indices[cur..chunk_end] {
+                        let v_idx = (self.vertices.len() / stride_us) as u32;
+                        let src_start = d.words.start + word_off as usize;
+                        self.vertices
+                            .extend_from_slice(&built.words[src_start..src_start + stride_us]);
+                        self.indices.push(v_idx);
+                    }
+                    let count = (chunk_end - cur) as u32;
+                    let run_first = if use_gpu_copy {
+                        self.gpu_meshes()
+                            .draw_cpu(first..first + count, stride)
+                            .start
+                    } else {
+                        first
+                    };
+                    let g = Geometry {
+                        first: run_first,
+                        count,
+                        vertices: Vertices::for_mesh(
+                            if triangles { cull as u8 } else { 0 },
+                            front_cw,
+                        ),
+                    };
+                    self.push_state(state, tg, scissor, &[g], mem);
+                    self.flush_unresolved();
+                    cur = chunk_end;
+                }
+            }
+            self.scratch.runs = runs;
+            self.built = built;
+            return;
         }
         let at = self.vertices.len().next_multiple_of(stride as usize);
         self.vertices.resize(at, 0);
@@ -1144,8 +1218,20 @@ impl Renderer {
             if count == 0 {
                 continue;
             }
+            // In a fast-renderer frame whose flush runs `GpuMeshes::flush`, CPU-fallback mesh
+            // indices must be routed through `draw_cpu` so they sit in the merged mesh index
+            // buffer with `words_at` vertex offset applied instead of aliasing GPU mesh slices.
+            let run_first = if use_gpu_copy {
+                self.gpu_meshes
+                    .as_mut()
+                    .expect("gpu_meshes initialized")
+                    .draw_cpu(first..first + count, stride)
+                    .start
+            } else {
+                first
+            };
             geometry.push(Geometry {
-                first,
+                first: run_first,
                 count,
                 // Match `draw_gpu_mesh`'s pipeline key so a first frame built on the CPU while
                 // transforms compile hits the shipped first-run pipeline list.

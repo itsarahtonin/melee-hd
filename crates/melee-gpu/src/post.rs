@@ -347,6 +347,10 @@ impl Post {
 
     /// Releases cached intermediate textures and frame bind groups that `filters` does not use.
     pub fn release_unused(&mut self, filters: &Filters) {
+        self.release_unused_for(filters, true);
+    }
+
+    fn release_unused_for(&mut self, filters: &Filters, allow_preset: bool) {
         if filters.is_off() {
             self.mid = None;
             self.screen_mids = [None, None, None];
@@ -372,7 +376,9 @@ impl Post {
             }
             Screen::Preset(_) | Screen::Royale(_) => {
                 if self.preset.is_ready() {
-                    self.mid = None;
+                    if allow_preset || filters.sharpening.is_none() {
+                        self.mid = None;
+                    }
                     if filters.sharpening.is_none() {
                         self.screen_mids[1] = None;
                     }
@@ -558,7 +564,7 @@ impl Post {
         if poll_preset {
             self.want(device, queue, filters);
         }
-        self.release_unused(filters);
+        self.release_unused_for(filters, allow_preset);
         let use_screen = filters.screen != Screen::None
             && (allow_preset || !matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_)));
         if use_screen

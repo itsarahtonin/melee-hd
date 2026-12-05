@@ -78,7 +78,7 @@ pub(crate) struct Pool {
 impl Pool {
     const MIN_BYTES: u64 = 1 << 20;
 
-    fn max_bytes(device: &wgpu::Device) -> u64 {
+    pub(crate) fn max_bytes(device: &wgpu::Device) -> u64 {
         let limits = device.limits();
         limits
             .max_buffer_size

@@ -220,20 +220,9 @@ impl Materials {
         if start >= end {
             return;
         }
-        let (s, e) = crate::phys_span(start, end);
-        let s = u64::from(s);
-        self.textures.retain(|_, r| {
-            let (a, len) = (u64::from(r.span.0), u64::from(r.span.1));
-            let row_e = a + len;
-            if e <= crate::PHYS_SPACE {
-                row_e <= s || a >= e
-            } else {
-                let wrap_e = (e - crate::PHYS_SPACE).min(crate::PHYS_SPACE);
-                let hits_hi = row_e > s && a < crate::PHYS_SPACE;
-                let hits_lo = a < wrap_e;
-                !hits_hi && !hits_lo
-            }
-        });
+        let len = u64::from(end - start);
+        self.textures
+            .retain(|_, r| !crate::phys_ranges_overlap(start, len, r.span.0, u64::from(r.span.1)));
         self.last_ids = None;
     }
 

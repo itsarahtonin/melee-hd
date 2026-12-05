@@ -74,20 +74,22 @@ impl Footprint {
         self.rows <= 1 || self.stride <= self.row_bytes
     }
 
-    /// Whether any block row of this copy overlaps `[start, end)`.
+    /// Whether any block row of this copy overlaps `[start, end)` in physical memory (wrapping
+    /// both operands modulo `PHYS_SPACE`).
     pub fn overlaps_range(&self, start: u32, end: u32) -> bool {
         if start >= end || self.rows == 0 || self.row_bytes == 0 {
             return false;
         }
+        let len = u64::from(end.saturating_sub(start));
         let (s0, e0) = self.span();
-        if e0 <= start || end <= s0 {
+        if !crate::phys_ranges_overlap(s0, u64::from(e0.saturating_sub(s0)), start, len) {
             return false;
         }
         if self.is_packed() {
             return true;
         }
         self.rows()
-            .any(|(a, len)| a < end && a.saturating_add(len) > start)
+            .any(|(a, rlen)| crate::phys_ranges_overlap(a, u64::from(rlen), start, len))
     }
 
     /// Whether every block row of this copy lies completely inside `[start, end)`.
@@ -99,14 +101,20 @@ impl Footprint {
         s0 >= start && e0 <= end
     }
 
-    /// Whether any block row of this copy overlaps any block row of `other`.
+    /// Whether any block row of this copy overlaps any block row of `other` (wrapping modulo
+    /// `PHYS_SPACE`).
     pub fn overlaps(&self, other: &Footprint) -> bool {
         if self.rows == 0 || self.row_bytes == 0 || other.rows == 0 || other.row_bytes == 0 {
             return false;
         }
         let (s0, e0) = self.span();
         let (s1, e1) = other.span();
-        if e0 <= s1 || e1 <= s0 {
+        if !crate::phys_ranges_overlap(
+            s0,
+            u64::from(e0.saturating_sub(s0)),
+            s1,
+            u64::from(e1.saturating_sub(s1)),
+        ) {
             return false;
         }
         if self.is_packed() && other.is_packed() {
