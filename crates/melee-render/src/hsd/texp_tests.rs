@@ -57,21 +57,21 @@ fn stage(stage: u32, color: u32, clr: [u32; 4], alpha: [u32; 4]) -> HsdTevDesc {
         map: NULL,
         color,
         conf: TevConf {
-            clr_op: GX_TEV_ADD,
-            clr_a: clr[0],
-            clr_b: clr[1],
-            clr_c: clr[2],
-            clr_d: clr[3],
+            clr_op: GX_TEV_ADD as u8,
+            clr_a: clr[0] as u8,
+            clr_b: clr[1] as u8,
+            clr_c: clr[2] as u8,
+            clr_d: clr[3] as u8,
             clr_clamp: 1,
-            clr_out_reg: GX_TEVPREV,
-            alpha_op: GX_TEV_ADD,
-            alpha_a: alpha[0],
-            alpha_b: alpha[1],
-            alpha_c: alpha[2],
-            alpha_d: alpha[3],
+            clr_out_reg: GX_TEVPREV as u8,
+            alpha_op: GX_TEV_ADD as u8,
+            alpha_a: alpha[0] as u8,
+            alpha_b: alpha[1] as u8,
+            alpha_c: alpha[2] as u8,
+            alpha_d: alpha[3] as u8,
             alpha_clamp: 1,
-            alpha_out_reg: GX_TEVPREV,
-            mode: GX_TC_LINEAR,
+            alpha_out_reg: GX_TEVPREV as u8,
+            mode: GX_TC_LINEAR as u8,
             ..TevConf::default()
         },
     }
@@ -121,7 +121,7 @@ fn diffuse_without_textures() {
         [ZC, GX_CC_KONST, GX_CC_RASC, ZC],
         [ZA, GX_CA_A0, GX_CA_RASA, ZA],
     );
-    want.conf.kcsel = GX_TEV_KCSEL_K0;
+    want.conf.kcsel = GX_TEV_KCSEL_K0 as u8;
     assert_eq!(stages(&d), [want]);
     assert_eq!(d.stages[0].tobj, None);
     assert_eq!(
@@ -150,7 +150,7 @@ fn diffuse_and_specular() {
         [ZC, GX_CC_KONST, GX_CC_RASC, ZC],
         [ZA, GX_CA_A0, GX_CA_RASA, ZA],
     );
-    lit.conf.kcsel = GX_TEV_KCSEL_K1;
+    lit.conf.kcsel = GX_TEV_KCSEL_K1 as u8;
     // The specular color times channel 1, added to the lit diffuse color.
     let mut spec = stage(
         1,
@@ -158,7 +158,7 @@ fn diffuse_and_specular() {
         [ZC, GX_CC_KONST, GX_CC_RASC, GX_CC_CPREV],
         [ZA, ZA, ZA, GX_CA_APREV],
     );
-    spec.conf.kcsel = GX_TEV_KCSEL_K0;
+    spec.conf.kcsel = GX_TEV_KCSEL_K0 as u8;
     assert_eq!(stages(&d), [lit, spec]);
     assert_eq!(
         d.cnsts,
@@ -190,7 +190,7 @@ fn modulated_diffuse_map() {
         [ZC, GX_CC_KONST, GX_CC_TEXC, ZC],
         [ZA, GX_CA_A0, GX_CA_TEXA, ZA],
     );
-    tex.conf.kcsel = GX_TEV_KCSEL_K0;
+    tex.conf.kcsel = GX_TEV_KCSEL_K0 as u8;
     tex.coord = GX_TEXCOORD_NULL;
     tex.map = GX_TEXMAP_NULL;
     let lit = stage(
@@ -212,7 +212,7 @@ fn blended_diffuse_map() {
     let d = compile_material(&objs, m, &[t]);
     // The diffuse color alone, its alpha unused here.
     let mut color = stage(0, NULL, [ZC, ZC, ZC, GX_CC_KONST], [ZA, ZA, ZA, ZA]);
-    color.conf.kcsel = GX_TEV_KCSEL_K0;
+    color.conf.kcsel = GX_TEV_KCSEL_K0 as u8;
     color.conf.alpha_clamp = 0;
     // Blended toward the texture by the blending factor in konst 1's alpha.
     let mut blend = stage(
@@ -221,7 +221,7 @@ fn blended_diffuse_map() {
         [GX_CC_CPREV, GX_CC_TEXC, GX_CC_KONST, ZC],
         [ZA, ZA, ZA, GX_CA_APREV],
     );
-    blend.conf.kcsel = GX_TEV_KCSEL_K1_A;
+    blend.conf.kcsel = GX_TEV_KCSEL_K1_A as u8;
     blend.conf.alpha_clamp = 0;
     blend.coord = GX_TEXCOORD_NULL;
     blend.map = GX_TEXMAP_NULL;
@@ -290,7 +290,7 @@ fn toon() {
         [ZC, GX_CC_KONST, GX_CC_TEXC, ZC],
         [ZA, GX_CA_A0, GX_CA_RASA, ZA],
     );
-    want.conf.kcsel = GX_TEV_KCSEL_K0;
+    want.conf.kcsel = GX_TEV_KCSEL_K0 as u8;
     want.coord = GX_TEXCOORD_NULL;
     want.map = GX_TEXMAP_NULL;
     assert_eq!(stages(&d), [want]);
@@ -326,7 +326,7 @@ fn texture_tev_konst() {
         [ZC, GX_CC_KONST, GX_CC_RASC, ZC],
         [ZA, GX_CA_A0, GX_CA_RASA, ZA],
     );
-    want.conf.kcsel = GX_TEV_KCSEL_K0;
+    want.conf.kcsel = GX_TEV_KCSEL_K0 as u8;
     assert_eq!(stages(&d), [want]);
     assert_eq!(d.stages[0].tobj, None);
     assert_eq!(

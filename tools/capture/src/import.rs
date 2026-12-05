@@ -1703,13 +1703,17 @@ impl Importer<'_> {
             mat,
             pe,
             aobj,
-            heap: melee_sim::hsd::mobj::MObjHeap {
+            tev: None,
+            ..MObj::default()
+        };
+        self.game.objs.mobjs.set_heap(
+            id,
+            melee_sim::hsd::mobj::MObjHeap {
                 mat: self.u32(a + 0xC),
                 pe: self.u32(a + 0x10),
                 ..Default::default()
             },
-            tev: None,
-        };
+        );
         self.game.objs.mobjs.pool.set_addr(id.0, a);
         let cap = self.cap;
         let u32 = |x: u32| cap.u32(x);
@@ -1831,9 +1835,10 @@ impl Importer<'_> {
             tlut_addr: self.u32(a + 0x5C),
             tev_addr: self.u32(a + 0xA8),
             tluttbl_addr,
-            tluttbl_tluts,
+            ..TObj::default()
         };
         self.game.objs.tobjs[id] = o;
+        self.game.objs.tobjs.set_tluttbl_tluts(id, &tluttbl_tluts);
         self.game.objs.tobjs.pool.set_addr(id.0, a);
         id
     }

@@ -835,34 +835,45 @@ impl TExpList {
         init_cprev: &mut bool,
         init_aprev: &mut bool,
     ) -> TevStage {
-        const DST: [u32; 4] = [GX_TEVREG0, GX_TEVREG1, GX_TEVREG2, GX_TEVPREV];
+        const DST: [u8; 4] = [
+            GX_TEVREG0 as u8,
+            GX_TEVREG1 as u8,
+            GX_TEVREG2 as u8,
+            GX_TEVPREV as u8,
+        ];
         let tev = self.tev(t);
-        let or = |v: u8, d: u32| if v == TE_UNDEF { d } else { u32::from(v) };
+        let or = |v: u8, d: u32| {
+            if v == TE_UNDEF {
+                u8::try_from(d).expect("GX TEV enum fits in u8")
+            } else {
+                v
+            }
+        };
         let mut conf = TevConf {
             ras_swap: or(tev.ras_swap, 0),
             tex_swap: or(tev.tex_swap, 0),
             kcsel: or(tev.kcsel, 0),
             kasel: or(tev.kasel, 0),
-            mode: GX_TC_LINEAR,
+            mode: GX_TC_LINEAR as u8,
             ..TevConf::default()
         };
         if tev.c_op == TE_UNDEF || (tev.c_ref == 0 && !(8..=0xD).contains(&tev.a_op)) {
-            conf.clr_op = GX_TEV_ADD;
-            conf.clr_a = GX_CC_ZERO;
-            conf.clr_b = GX_CC_ZERO;
-            conf.clr_c = GX_CC_ZERO;
+            conf.clr_op = GX_TEV_ADD as u8;
+            conf.clr_a = GX_CC_ZERO as u8;
+            conf.clr_b = GX_CC_ZERO as u8;
+            conf.clr_c = GX_CC_ZERO as u8;
             conf.clr_d = if *init_cprev {
                 *init_cprev = false;
-                GX_CC_ZERO
+                GX_CC_ZERO as u8
             } else {
-                GX_CC_CPREV
+                GX_CC_CPREV as u8
             };
             conf.clr_scale = 0;
             conf.clr_bias = 0;
             conf.clr_clamp = 0;
-            conf.clr_out_reg = GX_TEVPREV;
+            conf.clr_out_reg = GX_TEVPREV as u8;
         } else {
-            conf.clr_op = u32::from(tev.c_op);
+            conf.clr_op = tev.c_op;
             conf.clr_a = or(tev.c_in[0].arg, GX_CC_ZERO);
             conf.clr_b = or(tev.c_in[1].arg, GX_CC_ZERO);
             conf.clr_c = or(tev.c_in[2].arg, GX_CC_ZERO);
@@ -872,27 +883,27 @@ impl TExpList {
             conf.clr_clamp = u8::from(tev.c_clamp != 0);
             assert_ne!(tev.c_dst, TE_UNDEF);
             conf.clr_out_reg = DST[usize::from(tev.c_dst)];
-            if conf.clr_out_reg == GX_TEVPREV {
+            if conf.clr_out_reg == GX_TEVPREV as u8 {
                 *init_cprev = false;
             }
         }
         if tev.a_op == TE_UNDEF || tev.a_ref == 0 {
-            conf.alpha_op = GX_TEV_ADD;
-            conf.alpha_a = GX_CA_ZERO;
-            conf.alpha_b = GX_CA_ZERO;
-            conf.alpha_c = GX_CA_ZERO;
+            conf.alpha_op = GX_TEV_ADD as u8;
+            conf.alpha_a = GX_CA_ZERO as u8;
+            conf.alpha_b = GX_CA_ZERO as u8;
+            conf.alpha_c = GX_CA_ZERO as u8;
             conf.alpha_d = if *init_aprev {
                 *init_aprev = false;
-                GX_CA_ZERO
+                GX_CA_ZERO as u8
             } else {
-                GX_CA_APREV
+                GX_CA_APREV as u8
             };
             conf.alpha_scale = 0;
             conf.alpha_bias = 0;
             conf.alpha_clamp = 0;
-            conf.alpha_out_reg = GX_TEVPREV;
+            conf.alpha_out_reg = GX_TEVPREV as u8;
         } else {
-            conf.alpha_op = u32::from(tev.a_op);
+            conf.alpha_op = tev.a_op;
             conf.alpha_a = or(tev.a_in[0].arg, GX_CA_ZERO);
             conf.alpha_b = or(tev.a_in[1].arg, GX_CA_ZERO);
             conf.alpha_c = or(tev.a_in[2].arg, GX_CA_ZERO);
@@ -902,7 +913,7 @@ impl TExpList {
             conf.alpha_clamp = u8::from(tev.a_clamp != 0);
             assert_ne!(tev.a_dst, TE_UNDEF);
             conf.alpha_out_reg = DST[usize::from(tev.a_dst)];
-            if conf.alpha_out_reg == GX_TEVPREV {
+            if conf.alpha_out_reg == GX_TEVPREV as u8 {
                 *init_aprev = false;
             }
         }
@@ -917,7 +928,11 @@ impl TExpList {
                 stage,
                 coord,
                 map,
-                color: or(tev.chan, u32::from(TE_UNDEF)),
+                color: u32::from(if tev.chan == TE_UNDEF {
+                    TE_UNDEF
+                } else {
+                    tev.chan
+                }),
                 conf,
             },
             tobj: tev.tex,

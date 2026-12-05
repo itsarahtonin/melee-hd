@@ -102,8 +102,8 @@ impl Objects {
     pub fn forget_heap(&mut self) {
         self.jobjs.retire();
         self.dobjs.pool.retire();
-        self.mobjs.pool.retire();
-        self.tobjs.pool.retire();
+        self.mobjs.retire();
+        self.tobjs.retire();
         self.pobjs.pool.retire();
         self.cobjs.pool.retire();
         self.wobjs.retire();

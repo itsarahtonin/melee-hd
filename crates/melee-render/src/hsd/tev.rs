@@ -325,31 +325,43 @@ pub fn setup_tev_stage(gx: &mut Gx, d: &HsdTevDesc) {
     let c = &d.conf;
     gx.set_tev_order(d.stage, d.coord, d.map, d.color);
     if d.flags == 0 {
-        gx.set_tev_op(d.stage, c.clr_op);
+        gx.set_tev_op(d.stage, u32::from(c.clr_op));
         gx.set_tev_swap_mode(d.stage, GX_TEV_SWAP0, GX_TEV_SWAP0);
         return;
     }
     gx.set_tev_color_op(
         d.stage,
-        c.clr_op,
-        c.clr_bias,
-        c.clr_scale,
+        u32::from(c.clr_op),
+        u32::from(c.clr_bias),
+        u32::from(c.clr_scale),
         c.clr_clamp,
-        c.clr_out_reg,
+        u32::from(c.clr_out_reg),
     );
-    gx.set_tev_color_in(d.stage, c.clr_a, c.clr_b, c.clr_c, c.clr_d);
+    gx.set_tev_color_in(
+        d.stage,
+        u32::from(c.clr_a),
+        u32::from(c.clr_b),
+        u32::from(c.clr_c),
+        u32::from(c.clr_d),
+    );
     gx.set_tev_alpha_op(
         d.stage,
-        c.alpha_op,
-        c.alpha_bias,
-        c.alpha_scale,
+        u32::from(c.alpha_op),
+        u32::from(c.alpha_bias),
+        u32::from(c.alpha_scale),
         c.alpha_clamp,
-        c.alpha_out_reg,
+        u32::from(c.alpha_out_reg),
     );
-    gx.set_tev_alpha_in(d.stage, c.alpha_a, c.alpha_b, c.alpha_c, c.alpha_d);
-    gx.set_tev_swap_mode(d.stage, c.ras_swap, c.tex_swap);
-    gx.set_tev_k_color_sel(d.stage, c.kcsel);
-    gx.set_tev_k_alpha_sel(d.stage, c.kasel);
+    gx.set_tev_alpha_in(
+        d.stage,
+        u32::from(c.alpha_a),
+        u32::from(c.alpha_b),
+        u32::from(c.alpha_c),
+        u32::from(c.alpha_d),
+    );
+    gx.set_tev_swap_mode(d.stage, u32::from(c.ras_swap), u32::from(c.tex_swap));
+    gx.set_tev_k_color_sel(d.stage, u32::from(c.kcsel));
+    gx.set_tev_k_alpha_sel(d.stage, u32::from(c.kasel));
 }
 
 /// How many channels a channel ID needs, `HSD_Channel2Num`.

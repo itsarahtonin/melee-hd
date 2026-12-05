@@ -466,10 +466,10 @@ pub fn mobj(objs: &Objects, img: &mut Image, m: MObjId) {
     l.u32(0, o.class.heap().info_addr());
     l.u32(4, o.rendermode);
     l.u32(8, addr_of(o.tobj, |x| objs.tobjs.pool.addr(x.0)));
-    l.u32(0xC, if o.mat.is_some() { o.heap.mat } else { 0 });
-    l.u32(0x10, if o.pe.is_some() { o.heap.pe } else { 0 });
+    let h = objs.mobjs.heap(m);
+    l.u32(0xC, if o.mat.is_some() { h.mat } else { 0 });
+    l.u32(0x10, if o.pe.is_some() { h.pe } else { 0 });
     l.u32(0x14, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.0)));
-    let h = &o.heap;
     if o.tev.is_none() {
         l.u32(0x18, 0);
         l.u32(0x1C, 0);
@@ -480,7 +480,7 @@ pub fn mobj(objs: &Objects, img: &mut Image, m: MObjId) {
     l.put(img);
     mobj_tev(objs, img, m);
     if let Some(mat) = &o.mat {
-        let mut l = Lay::new(o.heap.mat, 0x14);
+        let mut l = Lay::new(h.mat, 0x14);
         for (i, c) in [mat.ambient, mat.diffuse, mat.specular].iter().enumerate() {
             l.bytes(4 * i as u32, &[c.r, c.g, c.b, c.a]);
         }
@@ -489,7 +489,7 @@ pub fn mobj(objs: &Objects, img: &mut Image, m: MObjId) {
         l.put(img);
     }
     if let Some(pe) = &o.pe {
-        let mut l = Lay::new(o.heap.pe, 0xC);
+        let mut l = Lay::new(h.pe, 0xC);
         l.bytes(
             0,
             &[
@@ -516,7 +516,7 @@ pub fn mobj(objs: &Objects, img: &mut Image, m: MObjId) {
 pub fn mobj_tev(objs: &Objects, img: &mut Image, m: MObjId) {
     let o = &objs.mobjs[m];
     let Some(tev) = &o.tev else { return };
-    let h = &o.heap;
+    let h = objs.mobjs.heap(m);
     let n = usize::from(h.n_tevdesc).min(tev.stages.len());
     for (k, s) in tev.stages[..n].iter().enumerate() {
         let mut l = Lay::new(h.tevdesc[k], 0x78);
@@ -562,7 +562,7 @@ pub fn mobj_tev(objs: &Objects, img: &mut Image, m: MObjId) {
             (0x6C, c.kcsel),
             (0x70, c.kasel),
         ] {
-            l.u32(off, v);
+            l.u32(off, u32::from(v));
         }
         l.u8(0x34, c.clr_clamp);
         l.u8(0x58, c.alpha_clamp);
@@ -588,7 +588,11 @@ pub fn mobj_tev(objs: &Objects, img: &mut Image, m: MObjId) {
 fn cnst_val(objs: &Objects, m: MObjId, c: super::texp::Cnst) -> u32 {
     use super::texp::Cnst;
     let o = &objs.mobjs[m];
-    let mat = if o.mat.is_some() { o.heap.mat } else { 0 };
+    let mat = if o.mat.is_some() {
+        objs.mobjs.heap(m).mat
+    } else {
+        0
+    };
     let tev_of = |t: super::tobj::TObjId| objs.tobjs[t].tev_addr;
     let ta = |t: super::tobj::TObjId| objs.tobjs.pool.addr(t.0);
     match c {
@@ -891,7 +895,7 @@ pub fn tlut_names(objs: &Objects, data: &melee_data::archive::Archives) {
                 (
                     o.tluttbl
                         .and_then(|tbl| data.ptr(tbl.table.at(4 * u32::from(o.tlut_no)))),
-                    o.tluttbl_tluts.get(k).copied(),
+                    t.tluttbl_tlut(x, k),
                 )
             } else {
                 (o.tlut, o.tlut.map(|_| o.tlut_addr))

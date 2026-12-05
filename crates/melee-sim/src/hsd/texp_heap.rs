@@ -44,7 +44,7 @@ pub fn alloc_exprs(objs: &mut Objects, m: MObjId, s: &mut Scratch) {
 /// [`super::mobj::MObjHeap`].
 pub fn finish(objs: &mut Objects, m: MObjId, s: &Scratch, num: usize) {
     {
-        let h = &mut objs.mobjs[m].heap;
+        let h = objs.mobjs.heap_mut(m);
         assert!(num <= h.tevdesc.len(), "{num} TEV stages");
         // Each stage goes on the front of the list.
         // `TExp2TevDesc` writes the fields one by one, leaving the padding after each clamp.
@@ -56,7 +56,7 @@ pub fn finish(objs: &mut Objects, m: MObjId, s: &Scratch, num: usize) {
     }
     // What the freed expressions' pieces hold as they go, for a session's leftovers.
     super::export::with_image(|img| super::export::freed_texps(objs, img, m, &s.list, &s.addrs));
-    let h = &mut objs.mobjs[m].heap;
+    let h = objs.mobjs.heap_mut(m);
     // `HSD_TExpFreeList(list, HSD_TE_TEV, 1)`, then `(list, HSD_TE_CNST, 0)`: the list runs
     // newest first.
     for (node, &addr) in s.list.nodes.iter().zip(&s.addrs).rev() {
@@ -80,7 +80,10 @@ pub fn finish(objs: &mut Objects, m: MObjId, s: &Scratch, num: usize) {
 /// The pieces the material's last compile kept, back to the model.
 pub fn free_kept(objs: &mut Objects, m: MObjId) {
     super::export::with_image(|img| super::export::mobj_tev(objs, img, m));
-    let h = &mut objs.mobjs[m].heap;
+    if objs.mobjs[m].heap_slot == super::mobj::MObjHeapSlot::default() {
+        return;
+    }
+    let h = objs.mobjs.heap_mut(m);
     for &p in &h.tevdesc[..usize::from(h.n_tevdesc)] {
         heap::piece_free(p, TEVDESC_SIZE);
     }

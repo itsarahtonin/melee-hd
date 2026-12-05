@@ -433,7 +433,7 @@ impl States<'_> {
                 map: GX_TEXMAP_NULL,
                 color: GX_COLOR0A0,
                 conf: TevConf {
-                    clr_op: GX_PASSCLR,
+                    clr_op: GX_PASSCLR as u8,
                     ..TevConf::default()
                 },
             };

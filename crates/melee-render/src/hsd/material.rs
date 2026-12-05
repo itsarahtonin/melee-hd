@@ -35,29 +35,29 @@ fn tevdesc_tmpl(clr_clamp: u8) -> HsdTevDesc {
         map: GX_TEXMAP_NULL,
         color: GX_COLOR_NULL,
         conf: TevConf {
-            clr_op: GX_TEV_ADD,
-            clr_a: GX_CC_CPREV,
-            clr_b: GX_CC_ZERO,
-            clr_c: GX_CC_ZERO,
-            clr_d: GX_CC_ZERO,
-            clr_scale: GX_CS_SCALE_1,
-            clr_bias: GX_TB_ZERO,
+            clr_op: GX_TEV_ADD as u8,
+            clr_a: GX_CC_CPREV as u8,
+            clr_b: GX_CC_ZERO as u8,
+            clr_c: GX_CC_ZERO as u8,
+            clr_d: GX_CC_ZERO as u8,
+            clr_scale: GX_CS_SCALE_1 as u8,
+            clr_bias: GX_TB_ZERO as u8,
             clr_clamp,
-            clr_out_reg: GX_TEVPREV,
-            alpha_op: GX_TEV_ADD,
-            alpha_a: GX_CA_ZERO,
-            alpha_b: GX_CA_ZERO,
-            alpha_c: GX_CA_ZERO,
-            alpha_d: GX_CA_APREV,
-            alpha_scale: GX_CS_SCALE_1,
-            alpha_bias: GX_TB_ZERO,
+            clr_out_reg: GX_TEVPREV as u8,
+            alpha_op: GX_TEV_ADD as u8,
+            alpha_a: GX_CA_ZERO as u8,
+            alpha_b: GX_CA_ZERO as u8,
+            alpha_c: GX_CA_ZERO as u8,
+            alpha_d: GX_CA_APREV as u8,
+            alpha_scale: GX_CS_SCALE_1 as u8,
+            alpha_bias: GX_TB_ZERO as u8,
             alpha_clamp: GX_DISABLE,
-            alpha_out_reg: GX_TEVPREV,
-            mode: GX_TC_LINEAR,
-            ras_swap: GX_TEV_SWAP0,
-            tex_swap: GX_TEV_SWAP0,
-            kcsel: GX_TEV_KCSEL_1,
-            kasel: GX_TEV_KASEL_1,
+            alpha_out_reg: GX_TEVPREV as u8,
+            mode: GX_TC_LINEAR as u8,
+            ras_swap: GX_TEV_SWAP0 as u8,
+            tex_swap: GX_TEV_SWAP0 as u8,
+            kcsel: GX_TEV_KCSEL_1 as u8,
+            kasel: GX_TEV_KASEL_1 as u8,
         },
     }
 }
@@ -184,12 +184,12 @@ impl Ctx<'_> {
         let mut d = tevdesc_tmpl(clamp);
         d.stage = self.hsd.tev.assign_tev();
         d.color = GX_ALPHA0;
-        d.conf.clr_a = GX_CC_ZERO;
-        d.conf.clr_b = color_arg(reg);
-        d.conf.clr_c = GX_CC_RASA;
-        d.conf.clr_d = GX_CC_CPREV;
+        d.conf.clr_a = GX_CC_ZERO as u8;
+        d.conf.clr_b = color_arg(reg) as u8;
+        d.conf.clr_c = GX_CC_RASA as u8;
+        d.conf.clr_d = GX_CC_CPREV as u8;
         if reg < 4 {
-            d.conf.kcsel = kcsel(reg);
+            d.conf.kcsel = kcsel(reg) as u8;
         }
         setup_tev_stage(self.gx, &d);
         reg as u8
@@ -236,17 +236,17 @@ impl Ctx<'_> {
         set_reg_values(self.gx, &mut self.hsd.tev, &cnsts[..n_cnsts]);
         let mut d = tevdesc_tmpl(clamp);
         d.stage = self.hsd.tev.assign_tev();
-        d.conf.clr_b = color_arg(reg1);
-        d.conf.clr_c = color_arg(reg2);
+        d.conf.clr_b = color_arg(reg1) as u8;
+        d.conf.clr_c = color_arg(reg2) as u8;
         if reg1 < 4 {
-            d.conf.kcsel = kcsel(reg1);
+            d.conf.kcsel = kcsel(reg1) as u8;
         } else if reg2 < 4 {
-            d.conf.kcsel = kcsel(reg2);
+            d.conf.kcsel = kcsel(reg2) as u8;
         }
         if alpha.is_some() {
-            d.conf.alpha_d = alpha_arg(reg2);
+            d.conf.alpha_d = alpha_arg(reg2) as u8;
             if reg2 < 4 {
-                d.conf.kasel = kasel(reg2);
+                d.conf.kasel = kasel(reg2) as u8;
             }
         }
         setup_tev_stage(self.gx, &d);
@@ -462,12 +462,12 @@ impl Ctx<'_> {
                         0xFF,
                     )],
                 );
-                d.conf.clr_b = color_arg(reg1);
-                d.conf.clr_c = color_arg(reg2);
+                d.conf.clr_b = color_arg(reg1) as u8;
+                d.conf.clr_c = color_arg(reg2) as u8;
                 if reg1 < 4 {
-                    d.conf.kcsel = kcsel(reg1);
+                    d.conf.kcsel = kcsel(reg1) as u8;
                 } else if reg2 < 4 {
-                    d.conf.kcsel = kcsel(reg2);
+                    d.conf.kcsel = kcsel(reg2) as u8;
                 }
             }
             if gp.flags.tinted {
@@ -480,9 +480,9 @@ impl Ctx<'_> {
                     &mut self.hsd.tev,
                     &[(CnstValue::F32(gp.material_alpha), COMP_A, reg as u8, 0xFF)],
                 );
-                d.conf.alpha_b = GX_CA_APREV;
-                d.conf.alpha_c = alpha_arg(reg);
-                d.conf.alpha_d = GX_CA_ZERO;
+                d.conf.alpha_b = GX_CA_APREV as u8;
+                d.conf.alpha_c = alpha_arg(reg) as u8;
+                d.conf.alpha_d = GX_CA_ZERO as u8;
             }
             setup_tev_stage(self.gx, &d);
         }

@@ -145,8 +145,24 @@ impl PeDesc {
     }
 }
 
+/// Opaque handle into [`MObjs`]'s side table for a material's allocator-model addresses
+/// (`MObjHeap`). Its inner index is private so callers can construct [`MObj`] with
+/// `..MObj::default()` without forging out-of-bounds indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MObjHeapSlot(u32);
+
+impl MObjHeapSlot {
+    const NONE: Self = Self(u32::MAX);
+}
+
+impl Default for MObjHeapSlot {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 /// `HSD_MObj`.
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(melee_derive::CloneFrom, Debug, Default)]
 pub struct MObj {
     pub class: MObjClass,
     pub rendermode: u32,
@@ -159,8 +175,10 @@ pub struct MObj {
     /// textures then; `HSD_MObjSetup` draws with it whatever its textures have become since.
     /// Only the display pass reads it. Null until compiled.
     pub tev: Option<super::texp::TevDesc>,
-    /// Where the original's allocators put its parts (`docs/engine.md`).
-    pub heap: MObjHeap,
+    /// Side-table handle for where the original's allocators put its parts (`docs/engine.md`), or
+    /// [`MObjHeapSlot::NONE`] when the allocator model is off (all zeros). Kept out-of-line so
+    /// gameplay snapshots don't copy 140 bytes of zeros per material.
+    pub heap_slot: MObjHeapSlot,
 }
 
 /// Where an MObj's parts are in the original: its material and pixel engine settings, and the
@@ -199,12 +217,81 @@ impl MObj {
     fn mat(&mut self) -> &mut Material {
         self.mat.as_mut().expect("an MObj without a material")
     }
+
+    fn state_diff_with(
+        &self,
+        self_heap: MObjHeap,
+        other: &Self,
+        other_heap: MObjHeap,
+    ) -> Option<crate::state_eq::Diff> {
+        use crate::state_eq::StateEq;
+        None.or_else(|| {
+            self.class
+                .state_diff(&other.class)
+                .map(|d| d.field("class"))
+        })
+        .or_else(|| {
+            self.rendermode
+                .state_diff(&other.rendermode)
+                .map(|d| d.field("rendermode"))
+        })
+        .or_else(|| self.tobj.state_diff(&other.tobj).map(|d| d.field("tobj")))
+        .or_else(|| self.mat.state_diff(&other.mat).map(|d| d.field("mat")))
+        .or_else(|| self.pe.state_diff(&other.pe).map(|d| d.field("pe")))
+        .or_else(|| self.aobj.state_diff(&other.aobj).map(|d| d.field("aobj")))
+        .or_else(|| self.tev.state_diff(&other.tev).map(|d| d.field("tev")))
+        .or_else(|| self_heap.state_diff(&other_heap).map(|d| d.field("heap")))
+    }
+
+    fn state_diffs_with(
+        &self,
+        self_heap: MObjHeap,
+        other: &Self,
+        other_heap: MObjHeap,
+        out: &mut Vec<crate::state_eq::Diff>,
+    ) {
+        use crate::state_eq::{Diff, StateEq};
+        macro_rules! field {
+            ($name:literal, $a:expr, $b:expr) => {{
+                let s = out.len();
+                $a.state_diffs(&$b, out);
+                for d in &mut out[s..] {
+                    *d = std::mem::replace(d, Diff::new(String::new())).field($name);
+                }
+            }};
+        }
+        field!("class", self.class, other.class);
+        field!("rendermode", self.rendermode, other.rendermode);
+        field!("tobj", self.tobj, other.tobj);
+        field!("mat", self.mat, other.mat);
+        field!("pe", self.pe, other.pe);
+        field!("aobj", self.aobj, other.aobj);
+        field!("tev", self.tev, other.tev);
+        field!("heap", self_heap, other_heap);
+    }
+
+    fn state_hash_with(&self, heap: MObjHeap, h: &mut crate::state_eq::StateHasher) {
+        use crate::state_eq::StateEq;
+        self.class.state_hash(h);
+        self.rendermode.state_hash(h);
+        self.tobj.state_hash(h);
+        self.mat.state_hash(h);
+        self.pe.state_hash(h);
+        self.aobj.state_hash(h);
+        self.tev.state_hash(h);
+        heap.state_hash(h);
+    }
 }
 
 /// The MObj pool and mobj.c's globals.
-#[derive(Debug, Default, melee_derive::StateEq)]
+#[derive(Debug)]
 pub struct MObjs {
     pub pool: Pool<MObj>,
+    /// Out-of-line [`MObjHeap`] storage (empty when the allocator model is off) with an intrusive
+    /// free list stored in reclaimed slots' `mat` field so slot reuse and restores never allocate
+    /// a free-list buffer.
+    heaps: Vec<MObjHeap>,
+    heap_free_head: u32,
     /// The MObj the display pass is drawing (`current_mobj`).
     pub current: Option<MObjId>,
     /// The toon-shading texture put before toon materials' textures (`tobj_toon`).
@@ -212,15 +299,143 @@ pub struct MObjs {
     /// Shadow textures put after shadowed materials' textures (`tobj_shadows`).
     pub shadows: Option<TObjId>,
     /// Room the TEV compiles keep (`hsd::texp_heap`).
-    #[clone_from(keep)]
     pub texp_scratch: super::texp_heap::Scratch,
     /// Heap storage of compiled TEVs too long to hold inline ([`TevDesc`]) that a restore
     /// would have dropped, for the restores and compiles that need some: no state, so a
     /// restore keeps the target's and a snapshot starts without.
-    #[clone_from(keep)]
     pub spare_stages: Vec<Vec<TevStage>>,
-    #[clone_from(keep)]
     pub spare_cnsts: Vec<Vec<CnstReg>>,
+}
+
+impl Default for MObjs {
+    fn default() -> Self {
+        Self {
+            pool: Pool::default(),
+            heaps: Vec::new(),
+            heap_free_head: MObjHeapSlot::NONE.0,
+            current: None,
+            toon: None,
+            shadows: None,
+            texp_scratch: Default::default(),
+            spare_stages: Vec::new(),
+            spare_cnsts: Vec::new(),
+        }
+    }
+}
+
+impl MObjs {
+    /// Allocates a material slot at `addr`, reclaiming any side-table heap entry owned by the
+    /// overwritten freed slot onto the intrusive free list without allocating.
+    pub fn alloc_at(&mut self, addr: u32, value: MObj) -> MObjId {
+        let (slot, replaced) = self.pool.alloc_at_replacing(addr, value);
+        if let Some(old) = replaced
+            && old.heap_slot != MObjHeapSlot::NONE
+        {
+            let idx = old.heap_slot.0;
+            self.heaps[idx as usize].mat = self.heap_free_head;
+            self.heap_free_head = idx;
+        }
+        MObjId(slot)
+    }
+
+    /// Retires the pool and clears its side-table allocator records.
+    pub fn retire(&mut self) {
+        self.pool.retire();
+        self.heaps.clear();
+        self.heap_free_head = MObjHeapSlot::NONE.0;
+    }
+
+    #[inline]
+    fn heap_of(&self, o: &MObj) -> MObjHeap {
+        if o.heap_slot == MObjHeapSlot::NONE {
+            MObjHeap::default()
+        } else {
+            self.heaps[o.heap_slot.0 as usize]
+        }
+    }
+
+    /// Material `m`'s allocator-model addresses (`MObjHeap::default()` when none were recorded).
+    #[inline]
+    pub fn heap(&self, m: MObjId) -> MObjHeap {
+        self.heap_of(&self.pool[m.0])
+    }
+
+    /// Mutable access to material `m`'s allocator-model addresses, allocating a side-table entry
+    /// on first mutation.
+    pub fn heap_mut(&mut self, m: MObjId) -> &mut MObjHeap {
+        let slot = self.pool[m.0].heap_slot;
+        let idx = if slot != MObjHeapSlot::NONE {
+            slot.0
+        } else {
+            let idx = if self.heap_free_head != MObjHeapSlot::NONE.0 {
+                let free = self.heap_free_head;
+                self.heap_free_head = self.heaps[free as usize].mat;
+                self.heaps[free as usize] = MObjHeap::default();
+                free
+            } else {
+                let idx = u32::try_from(self.heaps.len()).expect("MObjHeap pool overflow");
+                assert!(idx != MObjHeapSlot::NONE.0, "MObjHeap pool overflow");
+                self.heaps.push(MObjHeap::default());
+                idx
+            };
+            self.pool[m.0].heap_slot = MObjHeapSlot(idx);
+            idx
+        };
+        &mut self.heaps[idx as usize]
+    }
+
+    /// Sets material `m`'s allocator-model addresses, keeping `heaps` empty if `heap` is default
+    /// and `m` has no existing side-table entry.
+    pub fn set_heap(&mut self, m: MObjId, heap: MObjHeap) {
+        if heap == MObjHeap::default() && self.pool[m.0].heap_slot == MObjHeapSlot::NONE {
+            return;
+        }
+        *self.heap_mut(m) = heap;
+    }
+}
+
+impl crate::state_eq::StateEq for MObjs {
+    fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
+        self.pool
+            .state_diff_with(&other.pool, |a, b| {
+                a.state_diff_with(self.heap_of(a), b, other.heap_of(b))
+            })
+            .map(|d| d.field("pool"))
+            .or_else(|| {
+                self.current
+                    .state_diff(&other.current)
+                    .map(|d| d.field("current"))
+            })
+            .or_else(|| self.toon.state_diff(&other.toon).map(|d| d.field("toon")))
+            .or_else(|| {
+                self.shadows
+                    .state_diff(&other.shadows)
+                    .map(|d| d.field("shadows"))
+            })
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<crate::state_eq::Diff>) {
+        use crate::state_eq::{Diff, diffs_in};
+        let s = out.len();
+        self.pool.state_diffs_with(&other.pool, out, |a, b, out| {
+            a.state_diffs_with(self.heap_of(a), b, other.heap_of(b), out);
+        });
+        for d in &mut out[s..] {
+            *d = std::mem::replace(d, Diff::new(String::new())).field("pool");
+        }
+        diffs_in(&self.current, &other.current, out, ".current");
+        diffs_in(&self.toon, &other.toon, out, ".toon");
+        diffs_in(&self.shadows, &other.shadows, out, ".shadows");
+    }
+
+    fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {
+        self.pool.state_hash_with(h, |m, h| {
+            m.state_hash_with(self.heap_of(m), h);
+        });
+        self.current.state_hash(h);
+        self.toon.state_hash(h);
+        self.shadows.state_hash(h);
+    }
 }
 
 /// How many spare lists of each kind an [`MObjs`] keeps at most.
@@ -280,6 +495,8 @@ impl Clone for MObjs {
     fn clone(&self) -> Self {
         MObjs {
             pool: self.pool.clone(),
+            heaps: self.heaps.clone(),
+            heap_free_head: self.heap_free_head,
             current: self.current,
             toon: self.toon,
             shadows: self.shadows,
@@ -311,6 +528,8 @@ impl Clone for MObjs {
             }
         }
         self.pool.clone_from(&source.pool);
+        self.heaps.clone_from(&source.heaps);
+        self.heap_free_head = source.heap_free_head;
         self.current = source.current;
         self.toon = source.toon;
         self.shadows = source.shadows;
@@ -454,7 +673,7 @@ pub fn alloc(mobjs: &mut MObjs) -> MObjId {
         keep_heap(&mut tev.stages, &mut mobjs.spare_stages);
         keep_heap(&mut tev.cnsts, &mut mobjs.spare_cnsts);
     }
-    MObjId(mobjs.pool.alloc_at(addr, MObj::default()))
+    mobjs.alloc_at(addr, MObj::default())
 }
 
 /// `sizeof(HSD_Material)` and `sizeof(HSD_PEDesc)`, the pieces an MObj's material and pixel
@@ -484,12 +703,19 @@ pub fn load_desc(objs: &mut Objects, data: &Archives, desc: Option<DataRef>) -> 
     o.rendermode = data.u32(d.at(4)) | patched | RENDER_TOON;
     o.tobj = tobj;
     o.mat = Some(mat);
-    o.heap.mat = super::heap::piece_alloc(MATERIAL_SIZE);
-    if let Some(pe) = data.ptr(d.at(0x14)) {
+    let mat_addr = super::heap::piece_alloc(MATERIAL_SIZE);
+    let pe_addr = if let Some(pe) = data.ptr(d.at(0x14)) {
         o.pe = Some(PeDesc::read(data, pe));
-        o.heap.pe = super::heap::piece_alloc(PE_SIZE);
-    }
+        super::heap::piece_alloc(PE_SIZE)
+    } else {
+        0
+    };
     o.aobj = None;
+    if mat_addr != 0 || pe_addr != 0 {
+        let h = objs.mobjs.heap_mut(m);
+        h.mat = mat_addr;
+        h.pe = pe_addr;
+    }
     compile_tev(objs, Some(m));
     Some(m)
 }
@@ -583,7 +809,7 @@ pub fn compile_tev(objs: &mut Objects, m: Option<MObjId>) {
     debug_assert_eq!(tev.cnsts.len(), cnsts);
     // `TExp2TevDesc` writes no map or coordinates for a stage that samples a texture: its
     // piece keeps what it held there until the first setup.
-    let at = mobjs[m].heap.tevdesc;
+    let at = mobjs.heap(m).tevdesc;
     super::export::with_image(|img| {
         for (k, st) in tev.stages.iter().take(num).enumerate() {
             if st.tobj.is_some() {
@@ -608,7 +834,7 @@ pub fn setup(objs: &mut Objects, m: MObjId) {
     tobj::setup(tobjs, first);
     // `HSD_TExpSetupTev` writes each texture's stage the texture's map and coordinates, which
     // only a session's heap image reads (the display pass takes them from the textures).
-    let n = usize::from(mobjs[m].heap.n_tevdesc);
+    let n = usize::from(mobjs.heap(m).n_tevdesc);
     if super::heap::image_on()
         && let Some(tev) = &mut mobjs[m].tev
     {
@@ -676,7 +902,7 @@ pub fn remove(objs: &mut Objects, m: Option<MObjId>) {
     let Some(m) = m else { return };
     super::export::with_image(|img| super::export::mobj(objs, img, m));
     jobj::remove_aobj(objs, objs.mobjs[m].aobj);
-    let h = objs.mobjs[m].heap;
+    let h = objs.mobjs.heap(m);
     if objs.mobjs[m].mat.is_some() {
         super::heap::piece_free(h.mat, MATERIAL_SIZE);
     }
@@ -742,4 +968,138 @@ pub fn delete_shadow_texture(objs: &mut Objects, t: Option<TObjId>) {
 pub fn amnesia(mobjs: &mut MObjs) {
     mobjs.toon = None;
     mobjs.shadows = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state_eq::{StateEq, StateHasher};
+
+    #[derive(melee_derive::StateEq)]
+    struct InlineMObj {
+        class: MObjClass,
+        rendermode: u32,
+        tobj: Option<TObjId>,
+        mat: Option<Material>,
+        pe: Option<PeDesc>,
+        aobj: Option<AObjId>,
+        tev: Option<super::super::texp::TevDesc>,
+        heap: MObjHeap,
+    }
+
+    #[derive(melee_derive::StateEq)]
+    struct InlineMObjs {
+        pool: Pool<InlineMObj>,
+        current: Option<MObjId>,
+        toon: Option<TObjId>,
+        shadows: Option<TObjId>,
+    }
+
+    fn hash_of<T: StateEq>(v: &T) -> u64 {
+        let mut h = StateHasher::new();
+        v.state_hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn mobj_size_is_halved_and_heap_side_table_preserves_state_eq() {
+        assert!(
+            std::mem::size_of::<MObj>() <= 400,
+            "MObj grew to {} bytes",
+            std::mem::size_of::<MObj>()
+        );
+        let h1 = MObjHeap {
+            mat: 0x8001_0000,
+            pe: 0x8001_0020,
+            n_tevdesc: 2,
+            ..Default::default()
+        };
+        let h2 = MObjHeap {
+            mat: 0x8002_0000,
+            pe: 0,
+            n_cnsts: 1,
+            ..Default::default()
+        };
+        let mut ours = MObjs::default();
+        let mut inline = InlineMObjs {
+            pool: Pool::default(),
+            current: None,
+            toon: None,
+            shadows: None,
+        };
+
+        // Unmodelled material leaves side table completely empty while hashing identically.
+        let m0 = ours.alloc_at(0, MObj::default());
+        ours.set_heap(m0, MObjHeap::default());
+        assert!(ours.heaps.is_empty());
+        let im0 = inline.pool.alloc_at(
+            0,
+            InlineMObj {
+                class: MObjClass::Hsd,
+                rendermode: 0,
+                tobj: None,
+                mat: None,
+                pe: None,
+                aobj: None,
+                tev: None,
+                heap: MObjHeap::default(),
+            },
+        );
+        assert_eq!(m0.0, im0);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        // Modelled material stores heap out-of-line, retains it on free, and reclaims on reuse.
+        let m1 = ours.alloc_at(0x8000_1000, MObj::default());
+        ours.set_heap(m1, h1);
+        let im1 = inline.pool.alloc_at(
+            0x8000_1000,
+            InlineMObj {
+                class: MObjClass::Hsd,
+                rendermode: 0,
+                tobj: None,
+                mat: None,
+                pe: None,
+                aobj: None,
+                tev: None,
+                heap: h1,
+            },
+        );
+        assert_eq!(m1.0, im1);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        ours.pool.free(m1.0);
+        inline.pool.free(im1);
+        assert_eq!(ours.heap(m1), h1);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        let m2 = ours.alloc_at(0x8000_2000, MObj::default());
+        assert_eq!(m2, m1);
+        assert_eq!(ours.heap(m2), MObjHeap::default());
+        ours.set_heap(m2, h2);
+        assert_eq!(ours.heaps.len(), 1);
+        let im2 = inline.pool.alloc_at(
+            0x8000_2000,
+            InlineMObj {
+                class: MObjClass::Hsd,
+                rendermode: 0,
+                tobj: None,
+                mat: None,
+                pe: None,
+                aobj: None,
+                tev: None,
+                heap: h2,
+            },
+        );
+        assert_eq!(m2.0, im2);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        let mut other = ours.clone();
+        other.set_heap(m2, h1);
+        let diff = ours.state_diff(&other).expect("heap diff");
+        assert!(
+            diff.path().starts_with(".pool.slots[1].heap"),
+            "unexpected diff path: {}",
+            diff.path()
+        );
+    }
 }

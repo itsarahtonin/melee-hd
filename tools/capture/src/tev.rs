@@ -45,30 +45,35 @@ pub fn read(
             return Err(format!("MObj {a:#x}: a TEV stage list without an end"));
         }
         let f = |o: u32| w(d + o);
+        let fb = |o: u32| -> Result<u8, String> {
+            let v = f(o);
+            u8::try_from(v)
+                .map_err(|_| format!("MObj {a:#x}: TEV conf field at +{o:#x} = {v:#x} > u8::MAX"))
+        };
         let conf = TevConf {
-            clr_op: f(0x18),
-            clr_a: f(0x1C),
-            clr_b: f(0x20),
-            clr_c: f(0x24),
-            clr_d: f(0x28),
-            clr_scale: f(0x2C),
-            clr_bias: f(0x30),
+            clr_op: fb(0x18)?,
+            clr_a: fb(0x1C)?,
+            clr_b: fb(0x20)?,
+            clr_c: fb(0x24)?,
+            clr_d: fb(0x28)?,
+            clr_scale: fb(0x2C)?,
+            clr_bias: fb(0x30)?,
             clr_clamp: (mem.u8)(d + 0x34),
-            clr_out_reg: f(0x38),
-            alpha_op: f(0x3C),
-            alpha_a: f(0x40),
-            alpha_b: f(0x44),
-            alpha_c: f(0x48),
-            alpha_d: f(0x4C),
-            alpha_scale: f(0x50),
-            alpha_bias: f(0x54),
+            clr_out_reg: fb(0x38)?,
+            alpha_op: fb(0x3C)?,
+            alpha_a: fb(0x40)?,
+            alpha_b: fb(0x44)?,
+            alpha_c: fb(0x48)?,
+            alpha_d: fb(0x4C)?,
+            alpha_scale: fb(0x50)?,
+            alpha_bias: fb(0x54)?,
             alpha_clamp: (mem.u8)(d + 0x58),
-            alpha_out_reg: f(0x5C),
-            mode: f(0x60),
-            ras_swap: f(0x64),
-            tex_swap: f(0x68),
-            kcsel: f(0x6C),
-            kasel: f(0x70),
+            alpha_out_reg: fb(0x5C)?,
+            mode: fb(0x60)?,
+            ras_swap: fb(0x64)?,
+            tex_swap: fb(0x68)?,
+            kcsel: fb(0x6C)?,
+            kasel: fb(0x70)?,
         };
         let ta = f(0x74);
         let stage_tobj = match ta {

@@ -784,7 +784,15 @@ fn play(
                         "{what}: bare MObj field {off:#x}"
                     );
                 }
-                assert_eq!(s.objs.mobjs[om2], Default::default());
+                let bare = &s.objs.mobjs[om2];
+                assert_eq!(bare.class, mobj::MObjClass::Hsd);
+                assert_eq!(bare.rendermode, 0);
+                assert_eq!(bare.tobj, None);
+                assert_eq!(bare.mat, None);
+                assert_eq!(bare.pe, None);
+                assert_eq!(bare.aobj, None);
+                assert_eq!(bare.tev, None);
+                assert_eq!(s.objs.mobjs.heap(om2), mobj::MObjHeap::default());
                 let mat = fns::HSD_MaterialAlloc(ctx).addr();
                 assert_eq!(
                     Some(s.view().bytes(mat, 0x14)),
@@ -937,20 +945,20 @@ fn cmp_tev(s: &Sides, tm: u32, om: Option<MObjId>, what: &str) {
         let c = &d.conf;
         for (off, ours, name) in [
             (0x14, d.color, "color"),
-            (0x18, c.clr_op, "clr_op"),
-            (0x1C, c.clr_a, "clr_a"),
-            (0x20, c.clr_b, "clr_b"),
-            (0x24, c.clr_c, "clr_c"),
-            (0x28, c.clr_d, "clr_d"),
-            (0x38, c.clr_out_reg, "clr_out_reg"),
-            (0x3C, c.alpha_op, "alpha_op"),
-            (0x40, c.alpha_a, "alpha_a"),
-            (0x44, c.alpha_b, "alpha_b"),
-            (0x48, c.alpha_c, "alpha_c"),
-            (0x4C, c.alpha_d, "alpha_d"),
-            (0x5C, c.alpha_out_reg, "alpha_out_reg"),
-            (0x6C, c.kcsel, "kcsel"),
-            (0x70, c.kasel, "kasel"),
+            (0x18, u32::from(c.clr_op), "clr_op"),
+            (0x1C, u32::from(c.clr_a), "clr_a"),
+            (0x20, u32::from(c.clr_b), "clr_b"),
+            (0x24, u32::from(c.clr_c), "clr_c"),
+            (0x28, u32::from(c.clr_d), "clr_d"),
+            (0x38, u32::from(c.clr_out_reg), "clr_out_reg"),
+            (0x3C, u32::from(c.alpha_op), "alpha_op"),
+            (0x40, u32::from(c.alpha_a), "alpha_a"),
+            (0x44, u32::from(c.alpha_b), "alpha_b"),
+            (0x48, u32::from(c.alpha_c), "alpha_c"),
+            (0x4C, u32::from(c.alpha_d), "alpha_d"),
+            (0x5C, u32::from(c.alpha_out_reg), "alpha_out_reg"),
+            (0x6C, u32::from(c.kcsel), "kcsel"),
+            (0x70, u32::from(c.kasel), "kasel"),
         ] {
             assert_eq!(
                 ctx.read_u32(t + off),

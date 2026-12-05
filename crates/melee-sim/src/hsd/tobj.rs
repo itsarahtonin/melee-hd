@@ -170,8 +170,46 @@ impl TObjTev {
     }
 }
 
+/// Compact 4-byte handle for a texture animation's palette-copy addresses (`tluttbl_tluts`).
+///
+/// With bit 31 clear, the value is a zero-run length `[0u32; len]` requiring zero heap storage
+/// (covering all gameplay runs where the allocator model is off). With bit 31 set, the low 31 bits
+/// index [`TObjs`]'s side table of real modeled addresses. Keeping this 4 bytes makes [`TObj`]
+/// `Copy` so `Pool<TObj>::clone_from` reduces to a single `memcpy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlutAddrs(u32);
+
+impl TlutAddrs {
+    const TABLE_TAG: u32 = 1 << 31;
+    const NO_FREE: u32 = u32::MAX;
+
+    #[inline]
+    fn zeros(len: usize) -> Self {
+        let n = u32::try_from(len).expect("tluttbl length overflow");
+        assert!(n & Self::TABLE_TAG == 0, "tluttbl length overflow");
+        Self(n)
+    }
+
+    #[inline]
+    fn table(idx: u32) -> Self {
+        assert!(idx & Self::TABLE_TAG == 0, "tluttbl table overflow");
+        Self(idx | Self::TABLE_TAG)
+    }
+
+    #[inline]
+    fn table_index(self) -> Option<usize> {
+        (self.0 & Self::TABLE_TAG != 0).then_some((self.0 & !Self::TABLE_TAG) as usize)
+    }
+}
+
+#[derive(melee_derive::CloneFrom, Debug, Default)]
+struct TlutTableEntry {
+    addrs: Vec<u32>,
+    next_free: u32,
+}
+
 /// `HSD_TObj`. Its `HSD_Obj` reference counts are never used for TObjs, so they aren't kept.
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TObj {
     pub next: Option<TObjId>,
     /// `GXTexMapID`, reassigned by [`assign_resources`].
@@ -211,15 +249,292 @@ pub struct TObj {
     pub tlut_addr: u32,
     pub tev_addr: u32,
     pub tluttbl_addr: u32,
-    pub tluttbl_tluts: Vec<u32>,
+    pub tluttbl_tluts: TlutAddrs,
+}
+
+impl TObj {
+    fn state_diff_with(
+        &self,
+        self_tluts: TlutSlice<'_>,
+        other: &Self,
+        other_tluts: TlutSlice<'_>,
+    ) -> Option<crate::state_eq::Diff> {
+        use crate::state_eq::StateEq;
+        None.or_else(|| self.next.state_diff(&other.next).map(|d| d.field("next")))
+            .or_else(|| self.id.state_diff(&other.id).map(|d| d.field("id")))
+            .or_else(|| self.src.state_diff(&other.src).map(|d| d.field("src")))
+            .or_else(|| {
+                self.mtxid
+                    .state_diff(&other.mtxid)
+                    .map(|d| d.field("mtxid"))
+            })
+            .or_else(|| {
+                self.rotate
+                    .state_diff(&other.rotate)
+                    .map(|d| d.field("rotate"))
+            })
+            .or_else(|| {
+                self.scale
+                    .state_diff(&other.scale)
+                    .map(|d| d.field("scale"))
+            })
+            .or_else(|| {
+                self.translate
+                    .state_diff(&other.translate)
+                    .map(|d| d.field("translate"))
+            })
+            .or_else(|| {
+                self.wrap_s
+                    .state_diff(&other.wrap_s)
+                    .map(|d| d.field("wrap_s"))
+            })
+            .or_else(|| {
+                self.wrap_t
+                    .state_diff(&other.wrap_t)
+                    .map(|d| d.field("wrap_t"))
+            })
+            .or_else(|| {
+                self.repeat_s
+                    .state_diff(&other.repeat_s)
+                    .map(|d| d.field("repeat_s"))
+            })
+            .or_else(|| {
+                self.repeat_t
+                    .state_diff(&other.repeat_t)
+                    .map(|d| d.field("repeat_t"))
+            })
+            .or_else(|| {
+                self.flags
+                    .state_diff(&other.flags)
+                    .map(|d| d.field("flags"))
+            })
+            .or_else(|| {
+                self.blending
+                    .state_diff(&other.blending)
+                    .map(|d| d.field("blending"))
+            })
+            .or_else(|| {
+                self.mag_filt
+                    .state_diff(&other.mag_filt)
+                    .map(|d| d.field("mag_filt"))
+            })
+            .or_else(|| {
+                self.imagedesc
+                    .state_diff(&other.imagedesc)
+                    .map(|d| d.field("imagedesc"))
+            })
+            .or_else(|| self.tlut.state_diff(&other.tlut).map(|d| d.field("tlut")))
+            .or_else(|| self.lod.state_diff(&other.lod).map(|d| d.field("lod")))
+            .or_else(|| self.aobj.state_diff(&other.aobj).map(|d| d.field("aobj")))
+            .or_else(|| {
+                self.imagetbl
+                    .state_diff(&other.imagetbl)
+                    .map(|d| d.field("imagetbl"))
+            })
+            .or_else(|| {
+                self.tluttbl
+                    .state_diff(&other.tluttbl)
+                    .map(|d| d.field("tluttbl"))
+            })
+            .or_else(|| {
+                self.tlut_no
+                    .state_diff(&other.tlut_no)
+                    .map(|d| d.field("tlut_no"))
+            })
+            .or_else(|| self.mtx.state_diff(&other.mtx).map(|d| d.field("mtx")))
+            .or_else(|| {
+                self.coord
+                    .state_diff(&other.coord)
+                    .map(|d| d.field("coord"))
+            })
+            .or_else(|| self.tev.state_diff(&other.tev).map(|d| d.field("tev")))
+            .or_else(|| {
+                self.tlut_addr
+                    .state_diff(&other.tlut_addr)
+                    .map(|d| d.field("tlut_addr"))
+            })
+            .or_else(|| {
+                self.tev_addr
+                    .state_diff(&other.tev_addr)
+                    .map(|d| d.field("tev_addr"))
+            })
+            .or_else(|| {
+                self.tluttbl_addr
+                    .state_diff(&other.tluttbl_addr)
+                    .map(|d| d.field("tluttbl_addr"))
+            })
+            .or_else(|| {
+                self_tluts
+                    .state_diff(&other_tluts)
+                    .map(|d| d.field("tluttbl_tluts"))
+            })
+    }
+
+    fn state_diffs_with(
+        &self,
+        self_tluts: TlutSlice<'_>,
+        other: &Self,
+        other_tluts: TlutSlice<'_>,
+        out: &mut Vec<crate::state_eq::Diff>,
+    ) {
+        use crate::state_eq::{Diff, StateEq};
+        macro_rules! field {
+            ($name:literal, $a:expr, $b:expr) => {{
+                let s = out.len();
+                $a.state_diffs(&$b, out);
+                for d in &mut out[s..] {
+                    *d = std::mem::replace(d, Diff::new(String::new())).field($name);
+                }
+            }};
+        }
+        field!("next", self.next, other.next);
+        field!("id", self.id, other.id);
+        field!("src", self.src, other.src);
+        field!("mtxid", self.mtxid, other.mtxid);
+        field!("rotate", self.rotate, other.rotate);
+        field!("scale", self.scale, other.scale);
+        field!("translate", self.translate, other.translate);
+        field!("wrap_s", self.wrap_s, other.wrap_s);
+        field!("wrap_t", self.wrap_t, other.wrap_t);
+        field!("repeat_s", self.repeat_s, other.repeat_s);
+        field!("repeat_t", self.repeat_t, other.repeat_t);
+        field!("flags", self.flags, other.flags);
+        field!("blending", self.blending, other.blending);
+        field!("mag_filt", self.mag_filt, other.mag_filt);
+        field!("imagedesc", self.imagedesc, other.imagedesc);
+        field!("tlut", self.tlut, other.tlut);
+        field!("lod", self.lod, other.lod);
+        field!("aobj", self.aobj, other.aobj);
+        field!("imagetbl", self.imagetbl, other.imagetbl);
+        field!("tluttbl", self.tluttbl, other.tluttbl);
+        field!("tlut_no", self.tlut_no, other.tlut_no);
+        field!("mtx", self.mtx, other.mtx);
+        field!("coord", self.coord, other.coord);
+        field!("tev", self.tev, other.tev);
+        field!("tlut_addr", self.tlut_addr, other.tlut_addr);
+        field!("tev_addr", self.tev_addr, other.tev_addr);
+        field!("tluttbl_addr", self.tluttbl_addr, other.tluttbl_addr);
+        field!("tluttbl_tluts", self_tluts, other_tluts);
+    }
+
+    fn state_hash_with(&self, tluts: TlutSlice<'_>, h: &mut crate::state_eq::StateHasher) {
+        use crate::state_eq::StateEq;
+        self.next.state_hash(h);
+        self.id.state_hash(h);
+        self.src.state_hash(h);
+        self.mtxid.state_hash(h);
+        self.rotate.state_hash(h);
+        self.scale.state_hash(h);
+        self.translate.state_hash(h);
+        self.wrap_s.state_hash(h);
+        self.wrap_t.state_hash(h);
+        self.repeat_s.state_hash(h);
+        self.repeat_t.state_hash(h);
+        self.flags.state_hash(h);
+        self.blending.state_hash(h);
+        self.mag_filt.state_hash(h);
+        self.imagedesc.state_hash(h);
+        self.tlut.state_hash(h);
+        self.lod.state_hash(h);
+        self.aobj.state_hash(h);
+        self.imagetbl.state_hash(h);
+        self.tluttbl.state_hash(h);
+        self.tlut_no.state_hash(h);
+        self.mtx.state_hash(h);
+        self.coord.state_hash(h);
+        self.tev.state_hash(h);
+        self.tlut_addr.state_hash(h);
+        self.tev_addr.state_hash(h);
+        self.tluttbl_addr.state_hash(h);
+        tluts.state_hash(h);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TlutSlice<'a> {
+    Zeros(usize),
+    Addrs(&'a [u32]),
+}
+
+impl TlutSlice<'_> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            TlutSlice::Zeros(n) => n,
+            TlutSlice::Addrs(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    fn get(self, i: usize) -> Option<u32> {
+        match self {
+            TlutSlice::Zeros(n) => (i < n).then_some(0),
+            TlutSlice::Addrs(s) => s.get(i).copied(),
+        }
+    }
+}
+
+impl crate::state_eq::StateEq for TlutSlice<'_> {
+    fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
+        let (a_len, b_len) = (self.len(), other.len());
+        let n = a_len.min(b_len);
+        for i in 0..n {
+            let (a, b) = (self.get(i).unwrap(), other.get(i).unwrap());
+            if let Some(d) = a.state_diff(&b) {
+                return Some(d.index(i));
+            }
+        }
+        (a_len != b_len).then(|| crate::state_eq::Diff::new(format!("length {a_len} != {b_len}")))
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<crate::state_eq::Diff>) {
+        let (a_len, b_len) = (self.len(), other.len());
+        let n = a_len.min(b_len);
+        for i in 0..n {
+            let (a, b) = (self.get(i).unwrap(), other.get(i).unwrap());
+            if let Some(d) = a.state_diff(&b) {
+                out.push(d.index(i));
+            }
+        }
+        if a_len != b_len {
+            out.push(crate::state_eq::Diff::new(format!(
+                "length {a_len} != {b_len}"
+            )));
+        }
+    }
+
+    fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {
+        match *self {
+            TlutSlice::Zeros(n) => {
+                h.word(n as u64);
+                for _ in 0..n {
+                    0u32.state_hash(h);
+                }
+            }
+            TlutSlice::Addrs(s) => s.state_hash(h),
+        }
+    }
 }
 
 /// The TObj pool and `tobj_head`.
-#[derive(melee_derive::CloneFrom, Debug, Default, melee_derive::StateEq)]
+#[derive(melee_derive::CloneFrom, Debug)]
 pub struct TObjs {
     pub pool: Pool<TObj>,
+    tlut_tables: Vec<TlutTableEntry>,
+    tlut_free_head: u32,
     /// The chain the display pass last set up (`tobj_head`).
     pub head: Option<TObjId>,
+}
+
+impl Default for TObjs {
+    fn default() -> Self {
+        Self {
+            pool: Pool::default(),
+            tlut_tables: Vec::new(),
+            tlut_free_head: TlutAddrs::NO_FREE,
+            head: None,
+        }
+    }
 }
 
 impl Index<TObjId> for TObjs {
@@ -240,6 +555,118 @@ impl TObjs {
     pub fn chain(&self, first: Option<TObjId>) -> impl Iterator<Item = TObjId> + '_ {
         std::iter::successors(first, |&t| self[t].next)
     }
+
+    /// Allocates a texture slot at `addr`, reclaiming any side-table palette address list owned
+    /// by the overwritten freed slot onto the intrusive free list.
+    pub fn alloc_at(&mut self, addr: u32, value: TObj) -> TObjId {
+        let (slot, replaced) = self.pool.alloc_at_replacing(addr, value);
+        if let Some(old) = replaced
+            && let Some(idx) = old.tluttbl_tluts.table_index()
+        {
+            self.reclaim_tlut_table(idx);
+        }
+        TObjId(slot)
+    }
+
+    /// Retires the pool and clears its side-table palette address lists.
+    pub fn retire(&mut self) {
+        self.pool.retire();
+        self.tlut_tables.clear();
+        self.tlut_free_head = TlutAddrs::NO_FREE;
+    }
+
+    fn reclaim_tlut_table(&mut self, idx: usize) {
+        self.tlut_tables[idx].addrs.clear();
+        self.tlut_tables[idx].next_free = self.tlut_free_head;
+        self.tlut_free_head = idx as u32;
+    }
+
+    #[inline]
+    fn tlut_slice(&self, o: &TObj) -> TlutSlice<'_> {
+        match o.tluttbl_tluts.table_index() {
+            Some(idx) => TlutSlice::Addrs(&self.tlut_tables[idx].addrs),
+            None => TlutSlice::Zeros(o.tluttbl_tluts.0 as usize),
+        }
+    }
+
+    /// The `k`th palette copy's allocator address for `t`, if in range.
+    #[inline]
+    pub fn tluttbl_tlut(&self, t: TObjId, k: usize) -> Option<u32> {
+        self.tlut_slice(&self.pool[t.0]).get(k)
+    }
+
+    /// Length of `t`'s palette-copy address list.
+    #[inline]
+    pub fn tluttbl_tluts_len(&self, t: TObjId) -> usize {
+        self.tlut_slice(&self.pool[t.0]).len()
+    }
+
+    /// Mutable access to `t`'s side-table palette-copy address list (reusing an existing or
+    /// reclaimed `Vec<u32>` so modelled runs don't allocate a temporary buffer in `add_anim`).
+    pub fn tluttbl_buf_mut(&mut self, t: TObjId) -> &mut Vec<u32> {
+        let idx = if let Some(existing) = self.pool[t.0].tluttbl_tluts.table_index() {
+            existing
+        } else if self.tlut_free_head != TlutAddrs::NO_FREE {
+            let free = self.tlut_free_head as usize;
+            self.tlut_free_head = self.tlut_tables[free].next_free;
+            free
+        } else {
+            let idx = self.tlut_tables.len();
+            self.tlut_tables.push(TlutTableEntry::default());
+            idx
+        };
+        self.pool[t.0].tluttbl_tluts = TlutAddrs::table(idx as u32);
+        &mut self.tlut_tables[idx].addrs
+    }
+
+    /// Replaces `t`'s palette-copy address list, keeping zero runs inline with zero allocation.
+    pub fn set_tluttbl_tluts(&mut self, t: TObjId, addrs: &[u32]) {
+        if addrs.iter().all(|&p| p == 0) {
+            self.set_tluttbl_zeros(t, addrs.len());
+            return;
+        }
+        let dst = self.tluttbl_buf_mut(t);
+        dst.clear();
+        dst.extend_from_slice(addrs);
+    }
+
+    /// Sets `t`'s palette-copy address list to `len` zero addresses without touching the heap.
+    pub fn set_tluttbl_zeros(&mut self, t: TObjId, len: usize) {
+        if let Some(idx) = self.pool[t.0].tluttbl_tluts.table_index() {
+            self.reclaim_tlut_table(idx);
+        }
+        self.pool[t.0].tluttbl_tluts = TlutAddrs::zeros(len);
+    }
+}
+
+impl crate::state_eq::StateEq for TObjs {
+    fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
+        self.pool
+            .state_diff_with(&other.pool, |a, b| {
+                a.state_diff_with(self.tlut_slice(a), b, other.tlut_slice(b))
+            })
+            .map(|d| d.field("pool"))
+            .or_else(|| self.head.state_diff(&other.head).map(|d| d.field("head")))
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<crate::state_eq::Diff>) {
+        use crate::state_eq::{Diff, diffs_in};
+        let s = out.len();
+        self.pool.state_diffs_with(&other.pool, out, |a, b, out| {
+            a.state_diffs_with(self.tlut_slice(a), b, other.tlut_slice(b), out);
+        });
+        for d in &mut out[s..] {
+            *d = std::mem::replace(d, Diff::new(String::new())).field("pool");
+        }
+        diffs_in(&self.head, &other.head, out, ".head");
+    }
+
+    fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {
+        self.pool.state_hash_with(h, |t, h| {
+            t.state_hash_with(self.tlut_slice(t), h);
+        });
+        self.head.state_hash(h);
+    }
 }
 
 /// A new, zeroed TObj, `HSD_TObjAlloc`.
@@ -250,22 +677,7 @@ impl TObjs {
 #[doc(alias = "HSD_TObjAlloc")]
 pub fn alloc(tobjs: &mut TObjs) -> TObjId {
     let addr = super::heap::class_alloc(super::heap::Class::TObj);
-    // The palette copies' list keeps the storage the slot's last TObj had, emptied.
-    let mut tluts = tobjs
-        .pool
-        .reused_at(addr)
-        .and_then(|slot| tobjs.pool.get_mut(slot))
-        .map(|t| std::mem::take(&mut t.tluttbl_tluts))
-        .unwrap_or_default();
-    tluts.clear();
-    let t = tobjs.pool.alloc_at(
-        addr,
-        TObj {
-            tluttbl_tluts: tluts,
-            ..TObj::default()
-        },
-    );
-    TObjId(t)
+    tobjs.alloc_at(addr, TObj::default())
 }
 
 /// Returns a TObj to the pool without releasing what it holds (its AObj stays allocated),
@@ -289,15 +701,17 @@ fn release(objs: &mut Objects, t: TObjId) {
     if o.tev.is_some() {
         super::heap::piece_free(o.tev_addr, TEV_SIZE);
     }
-    free_tluttbl(&objs.tobjs[t]);
+    free_tluttbl(&objs.tobjs, t);
 }
 
 /// Frees a TObj's animation's palette copies, then their table.
-fn free_tluttbl(o: &TObj) {
+fn free_tluttbl(tobjs: &TObjs, t: TObjId) {
+    let o = &tobjs[t];
     if let Some(table) = o.tluttbl {
-        assert_eq!(o.tluttbl_tluts.len(), usize::from(table.len));
-        for &p in &o.tluttbl_tluts {
-            super::heap::piece_free(p, TLUT_SIZE);
+        let len = tobjs.tluttbl_tluts_len(t);
+        assert_eq!(len, usize::from(table.len));
+        for k in 0..len {
+            super::heap::piece_free(tobjs.tluttbl_tlut(t, k).unwrap(), TLUT_SIZE);
         }
         super::heap::mem_free(o.tluttbl_addr);
     }
@@ -435,7 +849,7 @@ pub fn add_anim(objs: &mut Objects, data: &Archives, t: Option<TObjId>, texanim:
         jobj::remove_aobj(objs, Some(a));
     }
     let a = jobj::load_aobj(objs, data, data.ptr(ta.at(8)));
-    free_tluttbl(&objs.tobjs[t]);
+    free_tluttbl(&objs.tobjs, t);
     let o = &mut objs.tobjs[t];
     o.aobj = a;
     o.imagetbl = data.ptr(ta.at(0xC));
@@ -447,26 +861,31 @@ pub fn add_anim(objs: &mut Objects, data: &Archives, t: Option<TObjId>, texanim:
     });
     if len != 0 {
         // The table, a null-ended list of the palettes' copies, then each copy.
-        o.tluttbl_addr = super::heap::mem_alloc((u32::from(len) + 1) * 4);
-        o.tluttbl_tluts.clear();
+        let at = super::heap::mem_alloc((u32::from(len) + 1) * 4);
+        o.tluttbl_addr = at;
         let table = o.tluttbl.map(|t| t.table);
-        for i in 0..len {
-            let p = super::heap::piece_alloc(TLUT_SIZE);
-            if let Some(d) = table.and_then(|t| data.ptr(t.at(4 * u32::from(i)))) {
-                super::export::hold_tlut(p, d);
+        if !super::heap::modelled() {
+            objs.tobjs.set_tluttbl_zeros(t, usize::from(len));
+        } else {
+            let tluts = objs.tobjs.tluttbl_buf_mut(t);
+            tluts.clear();
+            for i in 0..len {
+                let p = super::heap::piece_alloc(TLUT_SIZE);
+                if let Some(d) = table.and_then(|t| data.ptr(t.at(4 * u32::from(i)))) {
+                    super::export::hold_tlut(p, d);
+                }
+                tluts.push(p);
             }
-            o.tluttbl_tluts.push(p);
+            super::export::with_image(|img| {
+                let mut words: Vec<u8> = tluts.iter().flat_map(|p| p.to_be_bytes()).collect();
+                words.extend([0; 4]);
+                img.put(at, &words);
+            });
         }
-        let (at, tluts) = (o.tluttbl_addr, &o.tluttbl_tluts);
-        super::export::with_image(|img| {
-            let mut words: Vec<u8> = tluts.iter().flat_map(|p| p.to_be_bytes()).collect();
-            words.extend([0; 4]);
-            img.put(at, &words);
-        });
     } else {
-        o.tluttbl_tluts.clear();
+        objs.tobjs.set_tluttbl_zeros(t, 0);
     }
-    o.tlut_no = 0xFF;
+    objs.tobjs[t].tlut_no = 0xFF;
 }
 
 /// [`add_anim`] for each TObj of a chain, `HSD_TObjAddAnimAll`.
@@ -860,4 +1279,144 @@ pub fn index_to_texmap(index: u32) -> u32 {
 pub fn texmap_to_index(map: u32) -> u32 {
     assert!(map < 8, "texmap {map}");
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state_eq::{StateEq, StateHasher};
+
+    #[derive(melee_derive::StateEq)]
+    struct InlineTObj {
+        next: Option<TObjId>,
+        id: u32,
+        src: u32,
+        mtxid: u32,
+        rotate: Quat,
+        scale: Vec3,
+        translate: Vec3,
+        wrap_s: u32,
+        wrap_t: u32,
+        repeat_s: u8,
+        repeat_t: u8,
+        flags: u32,
+        blending: f32,
+        mag_filt: u32,
+        imagedesc: Option<ImageRef>,
+        tlut: Option<DataRef>,
+        lod: Option<DataRef>,
+        aobj: Option<AObjId>,
+        imagetbl: Option<DataRef>,
+        tluttbl: Option<TlutTable>,
+        tlut_no: u8,
+        mtx: Mtx34,
+        coord: u32,
+        tev: Option<TObjTev>,
+        tlut_addr: u32,
+        tev_addr: u32,
+        tluttbl_addr: u32,
+        tluttbl_tluts: Vec<u32>,
+    }
+
+    #[derive(melee_derive::StateEq)]
+    struct InlineTObjs {
+        pool: Pool<InlineTObj>,
+        head: Option<TObjId>,
+    }
+
+    fn hash_of<T: StateEq>(v: &T) -> u64 {
+        let mut h = StateHasher::new();
+        v.state_hash(&mut h);
+        h.finish()
+    }
+
+    fn inline_default(tluttbl_tluts: Vec<u32>) -> InlineTObj {
+        let d = TObj::default();
+        InlineTObj {
+            next: d.next,
+            id: d.id,
+            src: d.src,
+            mtxid: d.mtxid,
+            rotate: d.rotate,
+            scale: d.scale,
+            translate: d.translate,
+            wrap_s: d.wrap_s,
+            wrap_t: d.wrap_t,
+            repeat_s: d.repeat_s,
+            repeat_t: d.repeat_t,
+            flags: d.flags,
+            blending: d.blending,
+            mag_filt: d.mag_filt,
+            imagedesc: d.imagedesc,
+            tlut: d.tlut,
+            lod: d.lod,
+            aobj: d.aobj,
+            imagetbl: d.imagetbl,
+            tluttbl: d.tluttbl,
+            tlut_no: d.tlut_no,
+            mtx: d.mtx,
+            coord: d.coord,
+            tev: d.tev,
+            tlut_addr: d.tlut_addr,
+            tev_addr: d.tev_addr,
+            tluttbl_addr: d.tluttbl_addr,
+            tluttbl_tluts,
+        }
+    }
+
+    #[test]
+    fn tobj_is_copy_compact_and_tluttbl_handle_preserves_state_eq() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<TObj>();
+        assert!(
+            std::mem::size_of::<TObj>() <= 264,
+            "TObj grew to {} bytes",
+            std::mem::size_of::<TObj>()
+        );
+        let mut ours = TObjs::default();
+        let mut inline = InlineTObjs {
+            pool: Pool::default(),
+            head: None,
+        };
+
+        // Zero-run palette table uses no side-table storage and matches Vec<u32> hash exactly.
+        let t0 = ours.alloc_at(0, TObj::default());
+        ours.set_tluttbl_zeros(t0, 5);
+        assert!(ours.tlut_tables.is_empty());
+        let it0 = inline.pool.alloc_at(0, inline_default(vec![0; 5]));
+        assert_eq!(t0.0, it0);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        // Nonzero modeled addresses go to the side table and reclaim on slot reuse.
+        let t1 = ours.alloc_at(0x8000_1000, TObj::default());
+        ours.set_tluttbl_tluts(t1, &[0x8001_0000, 0x8001_0010]);
+        let it1 = inline
+            .pool
+            .alloc_at(0x8000_1000, inline_default(vec![0x8001_0000, 0x8001_0010]));
+        assert_eq!(t1.0, it1);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        ours.pool.free(t1.0);
+        inline.pool.free(it1);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        let t2 = ours.alloc_at(0x8000_2000, TObj::default());
+        assert_eq!(t2, t1);
+        ours.set_tluttbl_tluts(t2, &[0x8002_0000]);
+        assert_eq!(ours.tlut_tables.len(), 1);
+        let it2 = inline
+            .pool
+            .alloc_at(0x8000_2000, inline_default(vec![0x8002_0000]));
+        assert_eq!(t2.0, it2);
+        assert_eq!(hash_of(&ours), hash_of(&inline));
+
+        let mut other = ours.clone();
+        other.set_tluttbl_tluts(t2, &[0x8002_0000, 0x8002_0010]);
+        let diff = ours.state_diff(&other).expect("tluttbl_tluts diff");
+        assert!(
+            diff.path().starts_with(".pool.slots[1].tluttbl_tluts"),
+            "unexpected diff path: {}",
+            diff.path()
+        );
+    }
 }
