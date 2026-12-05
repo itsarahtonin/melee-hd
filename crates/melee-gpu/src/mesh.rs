@@ -222,21 +222,19 @@ impl Mesh {
         let mut taken: Vec<usize> = Vec::new();
         for (kind, run) in self.runs_for(true) {
             let per = kind.per();
-            let mut prim_start = parts.last().expect("a part").elements.len() as u32;
-            for e in self.elements[run.start as usize..run.end as usize].chunks_exact(per) {
-                let mut part = parts.last_mut().expect("a part");
-                if part.len() + per > limit && !part.elements.is_empty() {
-                    let prim_end = part.elements.len() as u32;
-                    if prim_start < prim_end {
-                        part.prim_runs.push((*kind, prim_start..prim_end));
-                    }
-                    for v in taken.drain(..) {
-                        local[v] = u32::MAX;
-                    }
-                    parts.push(empty());
-                    part = parts.last_mut().expect("a part");
-                    prim_start = 0;
+            // Keep each original FIFO primitive indivisible so two-pass early-Z draws never
+            // split a single primitive's depth and color passes across parts.
+            if parts.last().expect("a part").len() >= limit
+                && !parts.last().expect("a part").elements.is_empty()
+            {
+                for v in taken.drain(..) {
+                    local[v] = u32::MAX;
                 }
+                parts.push(empty());
+            }
+            let part = parts.last_mut().expect("a part");
+            let prim_start = part.elements.len() as u32;
+            for e in self.elements[run.start as usize..run.end as usize].chunks_exact(per) {
                 let start = part.elements.len() as u32;
                 for &v in e {
                     let v = v as usize;
@@ -253,7 +251,6 @@ impl Mesh {
                     _ => part.runs.push((*kind, start..end)),
                 }
             }
-            let part = parts.last_mut().expect("a part");
             let prim_end = part.elements.len() as u32;
             if prim_start < prim_end {
                 part.prim_runs.push((*kind, prim_start..prim_end));
@@ -469,6 +466,7 @@ fn expand(primitive: u8, n: usize, mut out: impl FnMut(&[usize])) -> Kind {
 /// builds it into `built` as [`crate::build`] builds the list's draws: the GPU's words for its
 /// vertices and its triangles (back faces culled), and lines and points as quads, in the list's
 /// order. Leaves its normals in `scratch`.
+#[cfg(test)]
 pub(crate) fn build(
     state: &State,
     mesh: &Mesh,
@@ -525,6 +523,8 @@ pub(crate) fn build_runs(
     let cull = bits(state.bp[0x00], 14, 2);
     let (outs, screens, clips) = (&s.outs, &s.screens, &s.clips);
     let mut note: Option<(&'static str, u64)> = None;
+    let r0 = built.run_ends.len();
+    let emit_runs = per_primitive && !mesh.prim_runs.is_empty();
     s.runs.clear();
     for (kind, run) in mesh.runs_for(per_primitive) {
         let els = &mesh.elements[run.start as usize..run.end as usize];
@@ -570,11 +570,16 @@ pub(crate) fn build_runs(
                 }
             }
         }
-        s.runs.push((*kind == Kind::Triangles, built.indices.len()));
+        let end = built.indices.len();
+        s.runs.push((*kind == Kind::Triangles, end));
+        if emit_runs {
+            built.run_ends.push(end);
+        }
     }
     Some(BuiltDraw {
         words: w0..built.words.len(),
         indices: i0..built.indices.len(),
+        run_ends: r0..built.run_ends.len(),
         vertices: mesh.stream_vertices,
         texgens: tg as u32,
         note,

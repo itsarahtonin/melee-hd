@@ -775,8 +775,8 @@ impl Renderer {
 
     /// Drops textures unused for a while ([`to_evict`]).
     pub(crate) fn evict(&mut self) {
-        let over_budget =
-            self.decoded_bytes > TEXTURE_BUDGET && self.decoded_bytes != self.evict_stalled_bytes;
+        let over_budget = self.decoded_bytes > TEXTURE_BUDGET
+            && (self.decoded_bytes != self.evict_stalled_bytes || self.frame.is_multiple_of(8));
         if over_budget || self.frame.is_multiple_of(60) {
             // Keep paired native/scaled copy slots' `last_used` in lockstep (e.g. when the fast
             // material cache touches only `c.scaled`) so a live copy is never evicted.

@@ -529,35 +529,91 @@ fn two_pass_early_z_preserves_primitive_order_and_pool_compaction_keeps_survivor
         "fast GPU mesh must match exact FIFO on two-pass early-Z overlapping primitives"
     );
 
-    // Trigger GPU-to-GPU pool compaction by uploading temporary meshes, dropping them, and
-    // advancing to frame 60: `uploaded` must not increase and `mesh` must still render identically.
+    // Also verify the serial F2 path (`gpu_transforms = false`) and threaded F2 path (`Threaded`
+    // with `gpu_transforms = false`) match Exact FIFO on the same two-pass early-Z mesh.
+    let Some(mut serial_f2) = crate::testing::renderer() else {
+        return;
+    };
+    serial_f2.clear_efb(&state);
+    serial_f2.draw_mesh(&state, &mesh, &mem);
+    serial_f2.flush();
+    let serial_f2_px = serial_f2.read_efb();
+    assert_eq!(
+        &serial_f2_px[center..center + 3],
+        &[255, 0, 0],
+        "serial F2 draw_mesh must match exact FIFO on two-pass early-Z overlapping primitives"
+    );
+
+    let Some(mut base_threaded) = crate::testing::renderer() else {
+        return;
+    };
+    base_threaded.clear_efb(&state);
+    let mut threaded_f2 = crate::Threaded::spawn_synced(base_threaded);
+    state.track_changes();
+    threaded_f2.draw_mesh(&state, &mesh, &mem);
+    threaded_f2.send_now();
+    let mut back = threaded_f2.into_renderer();
+    back.flush();
+    let threaded_f2_px = back.read_efb();
+    assert_eq!(
+        &threaded_f2_px[center..center + 3],
+        &[255, 0, 0],
+        "threaded F2 Packet::Mesh must match exact FIFO on two-pass early-Z overlapping primitives"
+    );
+
+    // Trigger GPU-to-GPU pool compaction with dead meshes uploaded FIRST (so the surviving mesh
+    // starts at a nonzero offset and is remapped to 0), verify cached bind groups are cleared so
+    // old pools are released immediately, and verify empty-survivor compaction works too.
+    let Some(mut compact) = crate::testing::renderer() else {
+        return;
+    };
+    compact.gpu_transforms = true;
     let mut temps = Vec::new();
     for _ in 0..4 {
         let temp = Arc::new((*mesh).clone());
-        fast.draw_mesh(&state, &temp, &mem);
+        compact.draw_mesh(&state, &temp, &mem);
         temps.push(temp);
     }
-    fast.flush_unresolved();
-    let uploaded_before = fast.gpu_meshes.as_ref().unwrap().uploaded;
+    compact.draw_mesh(&state, &mesh, &mem);
+    compact.flush_unresolved();
+    let uploaded_before = compact.gpu_meshes.as_ref().unwrap().uploaded;
     drop(temps);
-    fast.frame = 60;
-    fast.gpu_meshes
+    compact.frame = 60;
+    compact
+        .gpu_meshes
         .as_mut()
         .unwrap()
-        .end_frame(&fast.device, &fast.queue, 60);
-    let gm = fast.gpu_meshes.as_ref().unwrap();
+        .end_frame(&compact.device, &compact.queue, 60);
+    let gm = compact.gpu_meshes.as_ref().unwrap();
     assert_eq!(
         gm.uploaded, uploaded_before,
         "GPU-to-GPU compaction must not re-upload surviving meshes"
     );
     assert_eq!(gm.resident_count(), 1);
-    fast.clear_efb(&state);
-    fast.draw_mesh(&state, &mesh, &mem);
-    fast.flush();
-    let after_compact = fast.read_efb();
+    assert!(
+        !gm.has_cached_groups(),
+        "compaction must clear cached bind groups so old pools are released"
+    );
+    compact.clear_efb(&state);
+    compact.draw_mesh(&state, &mesh, &mem);
+    compact.flush();
+    let after_compact = compact.read_efb();
     assert_eq!(
         &after_compact[center..center + 3],
         &[255, 0, 0],
-        "surviving mesh must render identically after GPU-to-GPU pool compaction"
+        "surviving mesh must render identically after nonzero-to-zero GPU-to-GPU compaction"
     );
+    // Drop the last mesh (and `fast`, which also holds a reference in its own pool) and compact
+    // empty survivors back to minimum pool size cleanly.
+    drop(fast);
+    drop(mesh);
+    compact.frame = 120;
+    compact
+        .gpu_meshes
+        .as_mut()
+        .unwrap()
+        .end_frame(&compact.device, &compact.queue, 120);
+    let gm = compact.gpu_meshes.as_ref().unwrap();
+    assert_eq!(gm.resident_count(), 0);
+    assert!(!gm.has_cached_groups());
 }

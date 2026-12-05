@@ -1113,10 +1113,9 @@ impl Blit {
                 filters,
                 gpu.timer.as_ref(),
             );
-            let state = post.preset_state();
+            let (state, loading_since) = post.preset_status();
             if FILTERS_VER.load(Ordering::Acquire) == ver {
-                *PRESET_LOADING.lock().unwrap_or_else(|e| e.into_inner()) =
-                    post.preset_loading_since();
+                *PRESET_LOADING.lock().unwrap_or_else(|e| e.into_inner()) = loading_since;
                 (self.notice.lock().unwrap_or_else(|e| e.into_inner())).found(
                     &filters.screen,
                     &state,

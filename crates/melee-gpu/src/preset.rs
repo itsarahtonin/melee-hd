@@ -533,20 +533,28 @@ mod chain {
                             let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
                             queue.submit([cmd.finish()])
                         };
-                        let _g = crate::lost::guard(crate::lost::Op::DevicePoll);
+                        let deadline = Instant::now() + std::time::Duration::from_secs(30);
                         let mut waited = Ok(());
                         loop {
                             if cancelled.load(Ordering::Acquire) {
                                 waited = Err("cancelled".to_owned());
                                 break;
                             }
-                            match crate::lost::poll(
-                                device,
-                                wgpu::PollType::Wait {
-                                    submission_index: Some(submission.clone()),
-                                    timeout: Some(std::time::Duration::from_secs(1)),
-                                },
-                            ) {
+                            if Instant::now() >= deadline {
+                                waited = Err("timed out initializing preset on the GPU".to_owned());
+                                break;
+                            }
+                            let polled = {
+                                let _g = crate::lost::guard(crate::lost::Op::DevicePoll);
+                                crate::lost::poll(
+                                    device,
+                                    wgpu::PollType::Wait {
+                                        submission_index: Some(submission.clone()),
+                                        timeout: Some(std::time::Duration::from_secs(1)),
+                                    },
+                                )
+                            };
+                            match polled {
                                 Ok(_) => break,
                                 Err(crate::lost::Failed::Poll(wgpu::PollError::Timeout)) => {
                                     continue;
@@ -691,6 +699,23 @@ mod chain {
                 .flatten()
         }
 
+        /// Snapshot of the current preset state and loading start time without polling the
+        /// background loader, so callers inspecting state right after drawing observe the exact
+        /// state that was rendered instead of racing a worker that finished mid-frame.
+        pub fn status_now(&self) -> (State, Option<Instant>) {
+            let state = match (&self.source, &self.chain, &self.failed) {
+                (None, _, _) => State::Off,
+                (_, _, Some(e)) => State::Failed(e.clone()),
+                (_, Some(_), _) => State::Ready,
+                _ => State::Loading,
+            };
+            let loading_since =
+                (self.source.is_some() && self.chain.is_none() && self.failed.is_none())
+                    .then_some(self.since)
+                    .flatten();
+            (state, loading_since)
+        }
+
         /// Waits for the preset to load, if it's loading.
         pub fn wait(&mut self) {
             self.poll(true);
@@ -800,6 +825,14 @@ mod chain {
 
         pub fn loading_since(&mut self) -> Option<Instant> {
             None
+        }
+
+        pub fn status_now(&self) -> (State, Option<Instant>) {
+            let state = match self.source {
+                None => State::Off,
+                Some(_) => State::Failed("this build of melee-hd has no presets".to_owned()),
+            };
+            (state, None)
         }
 
         pub(crate) fn poll_now(&mut self) {}

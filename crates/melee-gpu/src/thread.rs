@@ -1008,7 +1008,13 @@ fn work(
                     built.draws.push(d);
                 }
                 Packet::Mesh { mesh, worker } if *worker == k => {
-                    let d = crate::mesh::build(&state, mesh, &mut scratch, &mut built);
+                    let d = crate::mesh::build_runs(
+                        &state,
+                        mesh,
+                        &mut scratch,
+                        &mut built,
+                        !mesh.prim_runs.is_empty(),
+                    );
                     built.draws.push(d);
                 }
                 // Only the normals it leaves.

@@ -106,6 +106,9 @@ pub(crate) fn snap(v: f32) -> f32 {
 pub(crate) struct Built {
     pub(crate) words: Vec<u32>,
     pub(crate) indices: Vec<u32>,
+    /// Per-primitive ending offsets into `indices` for meshes that merged adjacent primitives,
+    /// sliced by [`BuiltDraw::run_ends`].
+    pub(crate) run_ends: Vec<usize>,
     /// Each draw built, or none for one whose scissor leaves nothing to draw.
     pub(crate) draws: Vec<Option<BuiltDraw>>,
     /// The normals the draws before left, for each mesh drawn on the GPU.
@@ -116,6 +119,7 @@ impl Built {
     pub(crate) fn clear(&mut self) {
         self.words.clear();
         self.indices.clear();
+        self.run_ends.clear();
         self.draws.clear();
         self.normals.clear();
     }
@@ -126,6 +130,8 @@ pub(crate) struct BuiltDraw {
     /// Its words and indices in the `Built`'s.
     pub(crate) words: std::ops::Range<usize>,
     pub(crate) indices: std::ops::Range<usize>,
+    /// Per-primitive ending offsets in `Built::run_ends` (empty unless a mesh merged primitives).
+    pub(crate) run_ends: std::ops::Range<usize>,
     /// The vertices it was given, and their texture coordinates.
     pub(crate) vertices: u32,
     pub(crate) texgens: u32,
@@ -302,6 +308,7 @@ pub(crate) fn build(
     Some(BuiltDraw {
         words: w0..built.words.len(),
         indices: i0..built.indices.len(),
+        run_ends: 0..0,
         vertices: n as u32,
         texgens: tg as u32,
         note,
@@ -909,28 +916,7 @@ impl Renderer {
             p.xform += t.elapsed();
         }
         if let Some(d) = &d {
-            if two_passes && self.scratch.runs.len() > 1 {
-                let mut from = d.indices.start;
-                let runs = std::mem::take(&mut self.scratch.runs);
-                for &(_, end) in &runs {
-                    if end > from {
-                        let first_sub = from == d.indices.start;
-                        let sub = BuiltDraw {
-                            words: d.words.clone(),
-                            indices: from..end,
-                            vertices: if first_sub { d.vertices } else { 0 },
-                            texgens: d.texgens,
-                            note: if first_sub { d.note } else { None },
-                            first: d.first,
-                        };
-                        self.draw_outs(state, 0x90, &built, &sub, mem);
-                    }
-                    from = end;
-                }
-                self.scratch.runs = runs;
-            } else {
-                self.draw_outs(state, 0x90, &built, d, mem);
-            }
+            self.draw_outs(state, 0x90, &built, d, mem);
         }
         self.built = built;
     }
@@ -1158,7 +1144,7 @@ impl Renderer {
         if count == 0 {
             return;
         }
-        let geometry = if self.gpu_transforms {
+        let base_geometry = if self.gpu_transforms {
             // The fast renderer's: its indices name its vertices and are copied into the
             // flush's run with the meshes' (F3), so draws with the same state, a mesh's or
             // not, are drawn as one, the GPU culling triangles as for the meshes. In a frame
@@ -1198,7 +1184,30 @@ impl Renderer {
                 vertices: Vertices::default(),
             }
         };
-        self.push_state(state, tg as u32, scissor, &[geometry], mem);
+        let run_ends = &built.run_ends[d.run_ends.clone()];
+        let split_runs =
+            run_ends.len() > 1 && DrawPlan::is_two_pass(state, |at| self.alpha_can_fail(at));
+        if split_runs {
+            let mut geometry = std::mem::take(&mut self.mesh_geometry);
+            geometry.clear();
+            let mut from = d.indices.start;
+            for &end in run_ends {
+                let sub_count = (end - from) as u32;
+                if sub_count > 0 {
+                    let offset = (from - d.indices.start) as u32;
+                    geometry.push(Geometry {
+                        first: base_geometry.first + offset,
+                        count: sub_count,
+                        vertices: base_geometry.vertices,
+                    });
+                }
+                from = end;
+            }
+            self.push_state(state, tg as u32, scissor, &geometry, mem);
+            self.mesh_geometry = geometry;
+        } else {
+            self.push_state(state, tg as u32, scissor, &[base_geometry], mem);
+        }
     }
 
     /// Queues a draw's calls with its state: from its material's record (F4), or built from

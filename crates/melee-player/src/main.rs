@@ -830,6 +830,57 @@ impl App {
         }
     }
 
+    /// Requests a redraw when a lost-surface retry deadline has expired or a preset is still
+    /// loading/deferred, and clamps `flow` so paused/idle windows wake up instead of staying
+    /// black or unfiltered.
+    fn clamp_surface_retry(&mut self, mut flow: ControlFlow, now: Instant) -> ControlFlow {
+        if present::preset_loading_since().is_some() {
+            let next = self.meter_drawn + progress::FRAME;
+            if now >= next {
+                self.meter_drawn = now;
+                if let Some(s) = &self.shown {
+                    s.window.request_redraw();
+                }
+                let wake = now + progress::FRAME;
+                flow = match flow {
+                    ControlFlow::Wait => ControlFlow::WaitUntil(wake),
+                    ControlFlow::WaitUntil(t) => ControlFlow::WaitUntil(t.min(wake)),
+                    ControlFlow::Poll => ControlFlow::Poll,
+                };
+            } else {
+                flow = match flow {
+                    ControlFlow::Wait => ControlFlow::WaitUntil(next),
+                    ControlFlow::WaitUntil(t) => ControlFlow::WaitUntil(t.min(next)),
+                    ControlFlow::Poll => ControlFlow::Poll,
+                };
+            }
+        }
+        let Some(at) = self
+            .shown
+            .as_ref()
+            .and_then(present::Shown::surface_retry_at)
+        else {
+            return flow;
+        };
+        if at <= now {
+            if let Some(s) = &self.shown {
+                s.window.request_redraw();
+            }
+            return match flow {
+                ControlFlow::Wait => ControlFlow::WaitUntil(now + Duration::from_millis(50)),
+                ControlFlow::WaitUntil(t) => {
+                    ControlFlow::WaitUntil(t.min(now + Duration::from_millis(50)))
+                }
+                ControlFlow::Poll => ControlFlow::Poll,
+            };
+        }
+        match flow {
+            ControlFlow::Wait => ControlFlow::WaitUntil(at),
+            ControlFlow::WaitUntil(t) => ControlFlow::WaitUntil(t.min(at)),
+            ControlFlow::Poll => ControlFlow::Poll,
+        }
+    }
+
     /// How ticks are placed now, with the display's refreshes where they're known; says so when
     /// it changes.
     fn sync(&mut self) -> (jit::Policy, Option<jit::Grid>) {
@@ -1097,17 +1148,21 @@ impl App {
     }
 
     /// Runs the ticks that are due: controllers read, tick, and with Off its frame drawn and
-    /// presented. Returns `(next_start, yielded)` where `yielded` is true when the per-turn
-    /// catch-up budget tripped and `about_to_wait` must yield back to winit.
-    fn run_due(&mut self) -> (Instant, bool) {
+    /// presented. Uses the caller's shared `(turn_ticks, turn_start)` budget across repeated calls
+    /// in one `about_to_wait` turn, returning `(next_start, yielded)` where `yielded` is true when
+    /// the budget tripped and `about_to_wait` must yield back to winit.
+    fn run_due(&mut self, turn_ticks: &mut u32, turn_start: Instant) -> (Instant, bool) {
         const MAX_TICKS_PER_TURN: u32 = 4;
         const MAX_TURN_BUDGET: Duration = Duration::from_millis(50);
-        let turn_start = Instant::now();
-        let mut ran_ticks = 0u32;
         loop {
             self.collect_done();
             let now = Instant::now();
-            self.poll_loading(now);
+            if self.poll_loading(now) {
+                *turn_ticks += 1;
+                if *turn_ticks >= MAX_TICKS_PER_TURN || turn_start.elapsed() >= MAX_TURN_BUDGET {
+                    return (Instant::now(), true);
+                }
+            }
             if let Some(pending) = &self.loading {
                 let poll = now + load::POLL;
                 let next = if pending.start() > now {
@@ -1166,8 +1221,8 @@ impl App {
             }
             // Yield back to the winit event loop between bursts on slow machines so window
             // close, resize, Settings, focus, and device-loss events are never starved.
-            ran_ticks += 1;
-            if ran_ticks >= MAX_TICKS_PER_TURN || turn_start.elapsed() >= MAX_TURN_BUDGET {
+            *turn_ticks += 1;
+            if *turn_ticks >= MAX_TICKS_PER_TURN || turn_start.elapsed() >= MAX_TURN_BUDGET {
                 return (Instant::now(), true);
             }
         }
@@ -3578,7 +3633,7 @@ impl App {
             // If that landing stopped or ended Melee, drop it instead of parking a dead session
             // or leaking Melee's `self.stopped` onto the replay.
             self.finish_loading();
-            if self.stopped.is_some() || self.ended() {
+            if self.stopped.is_some() || (self.session.is_some() && self.ended()) {
                 if let Some(stop) = self.stopped.take() {
                     self.last_stop = Some(stop);
                 }
@@ -4891,7 +4946,10 @@ impl ApplicationHandler for App {
         // A replay's viewer: its controllers read, a seek's slice or a rewind's step run; while
         // it doesn't play on the clock, the loop waits on it.
         if let Some(flow) = self.run_viewer(paneled) {
-            event_loop.set_control_flow(self.clamp_cursor_wait(flow, Instant::now()));
+            let now = Instant::now();
+            let flow = self.clamp_cursor_wait(flow, now);
+            let flow = self.clamp_surface_retry(flow, now);
+            event_loop.set_control_flow(flow);
             return;
         }
         // A controller's Start may have opened the panel.
@@ -4930,8 +4988,10 @@ impl ApplicationHandler for App {
             // Ticks and frames that are due run; the event loop sleeps until shortly before the
             // next (it wakes for window events too), and a precise wait takes it the rest of the
             // way. The fixed timer only sleeps.
+            let turn_start = Instant::now();
+            let mut turn_ticks = 0u32;
             for _ in 0..32 {
-                let (next_tick, yielded) = self.run_due();
+                let (next_tick, yielded) = self.run_due(&mut turn_ticks, turn_start);
                 if self.ended()
                     || self.panel_asked()
                     || !self.pending_panel_actions.is_empty()
@@ -5012,9 +5072,9 @@ impl ApplicationHandler for App {
         }
         if self.viewer.as_ref().is_some_and(|v| v.finished) && !paneled {
             let now = Instant::now();
-            event_loop.set_control_flow(
-                self.clamp_cursor_wait(ControlFlow::WaitUntil(now + pad_nav::POLL), now),
-            );
+            let flow = self.clamp_cursor_wait(ControlFlow::WaitUntil(now + pad_nav::POLL), now);
+            let flow = self.clamp_surface_retry(flow, now);
+            event_loop.set_control_flow(flow);
             return;
         }
         if self.session.is_some() && !self.panel_pauses() && self.ended() {
@@ -5085,15 +5145,6 @@ impl ApplicationHandler for App {
             }
         }
         let now = Instant::now();
-        let retry_at = self
-            .shown
-            .as_ref()
-            .and_then(present::Shown::surface_retry_at);
-        if let (Some(at), Some(s)) = (retry_at, &self.shown)
-            && at <= now
-        {
-            s.window.request_redraw();
-        }
         let poll = now + pad_nav::POLL;
         let flow = match self.front.as_mut().and_then(|f| f.window.as_mut()) {
             Some(w) if paneled => match w.repaint_at {
@@ -5109,15 +5160,7 @@ impl ApplicationHandler for App {
             },
             _ => ControlFlow::Wait,
         };
-        let flow = match retry_at {
-            Some(at) if at > now => match flow {
-                ControlFlow::Wait => ControlFlow::WaitUntil(at),
-                ControlFlow::WaitUntil(t) => ControlFlow::WaitUntil(t.min(at)),
-                ControlFlow::Poll => ControlFlow::Poll,
-            },
-            Some(_) => ControlFlow::WaitUntil(now + Duration::from_millis(50)),
-            None => flow,
-        };
+        let flow = self.clamp_surface_retry(flow, now);
         event_loop.set_control_flow(flow);
     }
 }

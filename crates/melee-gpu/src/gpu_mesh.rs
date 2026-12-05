@@ -605,6 +605,12 @@ impl GpuMeshes {
         self.resident.len()
     }
 
+    /// Whether any cached compute bind group currently holds references to the pool buffers.
+    #[cfg(test)]
+    pub(crate) fn has_cached_groups(&self) -> bool {
+        self.group.is_some() || self.copy_group.is_some()
+    }
+
     /// The mesh on the GPU, uploaded if it isn't; marked used in `frame`.
     fn resident(
         &mut self,
@@ -953,6 +959,8 @@ impl GpuMeshes {
         }
         self.arena = new_arena;
         self.index = new_index;
+        self.group = None;
+        self.copy_group = None;
         self.dead = (0, 0);
         crate::made::add(crate::made::What::Pool, made);
     }

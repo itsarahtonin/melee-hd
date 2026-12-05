@@ -153,6 +153,9 @@ pub struct Post {
     /// Cached `(frame texture, params slot, bind group)` entries for the caller's frame ring.
     frame_groups: Vec<(wgpu::Texture, usize, wgpu::BindGroup)>,
     preset: Preset,
+    /// Set when a ready preset had to fall back to unfiltered for one frame because an abandoned
+    /// background loader still held the error-scope lock, so the caller schedules another redraw.
+    preset_deferred: Option<std::time::Instant>,
 }
 
 /// A cached intermediate texture in `slot` `w` by `h`, made anew when its size changes.
@@ -306,6 +309,7 @@ impl Post {
             screen_mids: [None, None, None],
             frame_groups: Vec::new(),
             preset: Preset::default(),
+            preset_deferred: None,
         }
     }
 
@@ -319,6 +323,14 @@ impl Post {
         self.preset.loading_since()
     }
 
+    /// Non-polling snapshot of the preset state and loading timer as last observed when drawing,
+    /// keeping the loading timer active if a ready preset fell back for one frame so paused
+    /// windows still schedule a redraw to present it.
+    pub fn preset_status(&self) -> (preset::State, Option<std::time::Instant>) {
+        let (state, since) = self.preset.status_now();
+        (state, since.or(self.preset_deferred))
+    }
+
     /// Waits for the preset asked for to load (for frames drawn to look at, not the player's).
     pub fn wait_for_preset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, f: &Filters) {
         self.want(device, queue, f);
@@ -329,6 +341,7 @@ impl Post {
     /// the filters no longer pass through here.
     pub fn forget_preset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.preset.want(None, device, queue);
+        self.preset_deferred = None;
         self.release_unused(&Filters::OFF);
     }
 
@@ -454,6 +467,7 @@ impl Post {
         filters: &Filters,
         timer: Option<&GpuTimer>,
     ) -> bool {
+        self.preset_deferred = None;
         self.want(device, queue, filters);
         self.preset.poll_now();
         let preset_ready = matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_))
@@ -495,6 +509,7 @@ impl Post {
                 }
                 return false;
             }
+            self.preset_deferred = Some(std::time::Instant::now());
             self.encode_inner(
                 device, queue, encoder, frame, view, rect, filters, timer, false, false,
             );
