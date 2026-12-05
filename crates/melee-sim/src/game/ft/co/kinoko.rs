@@ -583,10 +583,10 @@ impl Running<'_> {
         o.scale = crate::vec::Vec3::new(1.0, 1.0, 1.0);
         o.translate = crate::vec::Vec3::new(0.0, 0.0, 0.0);
         o.mtx = crate::mtx::Mtx34::IDENTITY;
-        o.scl = None;
+        o.set_scl(None);
         let key = crate::hsd::id::address_key(SCALE_JOINT_DESC);
         objs.ids.insert(key, j);
-        objs.jobjs[j].id = Some(key);
+        objs.jobjs[j].id = crate::hsd::pool::OptDataRef::some(key);
         j
     }
 

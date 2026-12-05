@@ -259,7 +259,7 @@ impl View<'_> {
             Some(ImageRef::Shadow(sh)) => format!("H{sh:?}"),
         };
         let tlut_at = |r: Option<DataRef>| r.map_or(0, |r| self.addr(r));
-        let tluttbl: String = match o.tluttbl {
+        let tluttbl: String = match o.tluttbl() {
             None => "-".into(),
             Some(tb) => (0..u32::from(tb.len))
                 .map(|i| {
@@ -284,9 +284,9 @@ impl View<'_> {
             o.blending.to_bits(),
             o.mag_filt,
             image,
-            self.tlut(tlut_at(o.tlut)),
-            self.ptr_ours(o.lod),
-            self.ptr_ours(o.imagetbl),
+            self.tlut(tlut_at(o.tlut.get())),
+            self.ptr_ours(o.lod.get()),
+            self.ptr_ours(o.imagetbl.get()),
             tluttbl,
             o.tlut_no,
             bits(o.mtx.m.as_flattened()),

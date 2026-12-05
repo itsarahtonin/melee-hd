@@ -16,7 +16,7 @@ use super::Objects;
 use super::aobj::{self, AObjId};
 use super::fobj::Value;
 use super::jobj;
-use super::pool::Pool;
+use super::pool::{OptDataRef, Pool};
 use crate::fpu::{copy, mem, reg};
 use crate::mtx::Mtx34;
 use crate::quat::Quat;
@@ -232,13 +232,17 @@ pub struct TObj {
     pub mag_filt: u32,
     pub imagedesc: Option<ImageRef>,
     /// The palette's `HSD_TlutDesc` (see [`TlutTable`]).
-    pub tlut: Option<DataRef>,
+    pub tlut: OptDataRef,
     /// `HSD_TexLODDesc`, in loaded data.
-    pub lod: Option<DataRef>,
+    pub lod: OptDataRef,
     pub aobj: Option<AObjId>,
     /// The texture animation's image table (`HSD_ImageDesc*[]`).
-    pub imagetbl: Option<DataRef>,
-    pub tluttbl: Option<TlutTable>,
+    pub imagetbl: OptDataRef,
+    /// The texture animation's palette table (`TlutTable`), packed as an 8-byte `OptDataRef`
+    /// plus a `u16` length that fits beside `repeat_s`/`repeat_t`/`tlut_no`. Prefer
+    /// [`TObj::tluttbl`] and [`TObj::set_tluttbl`].
+    pub tluttbl_table: OptDataRef,
+    pub tluttbl_len: u16,
     /// The palette animation's choice from `tluttbl`, 0xFF for `tlut`.
     pub tlut_no: u8,
     pub mtx: Mtx34,
@@ -254,6 +258,29 @@ pub struct TObj {
 }
 
 impl TObj {
+    /// The texture animation's palette table (`tluttbl`), if set.
+    #[inline]
+    pub fn tluttbl(&self) -> Option<TlutTable> {
+        self.tluttbl_table.get().map(|table| TlutTable {
+            table,
+            len: self.tluttbl_len,
+        })
+    }
+
+    /// Sets or clears the texture animation's palette table (`tluttbl`).
+    #[inline]
+    pub fn set_tluttbl(&mut self, table: Option<TlutTable>) {
+        match table {
+            Some(t) => {
+                self.tluttbl_table = OptDataRef::some(t.table);
+                self.tluttbl_len = t.len;
+            }
+            None => {
+                self.tluttbl_table = OptDataRef::NONE;
+                self.tluttbl_len = 0;
+            }
+        }
+    }
     fn state_diff_with(
         &self,
         self_tluts: TlutSlice<'_>,
@@ -333,8 +360,8 @@ impl TObj {
                     .map(|d| d.field("imagetbl"))
             })
             .or_else(|| {
-                self.tluttbl
-                    .state_diff(&other.tluttbl)
+                self.tluttbl()
+                    .state_diff(&other.tluttbl())
                     .map(|d| d.field("tluttbl"))
             })
             .or_else(|| {
@@ -407,7 +434,7 @@ impl TObj {
         field!("lod", self.lod, other.lod);
         field!("aobj", self.aobj, other.aobj);
         field!("imagetbl", self.imagetbl, other.imagetbl);
-        field!("tluttbl", self.tluttbl, other.tluttbl);
+        field!("tluttbl", self.tluttbl(), other.tluttbl());
         field!("tlut_no", self.tlut_no, other.tlut_no);
         field!("mtx", self.mtx, other.mtx);
         field!("coord", self.coord, other.coord);
@@ -439,7 +466,7 @@ impl TObj {
         self.lod.state_hash(h);
         self.aobj.state_hash(h);
         self.imagetbl.state_hash(h);
-        self.tluttbl.state_hash(h);
+        self.tluttbl().state_hash(h);
         self.tlut_no.state_hash(h);
         self.mtx.state_hash(h);
         self.coord.state_hash(h);
@@ -574,6 +601,7 @@ impl Clone for TObjs {
             .iter_mut()
             .zip(&source.tlut_tables[..shared])
         {
+            super::pool::swap_fitting_spare(&mut dst.addrs, &mut self.spare_tluts, src.addrs.len());
             dst.addrs.clone_from(&src.addrs);
             dst.next_free = src.next_free;
         }
@@ -667,22 +695,20 @@ impl TObjs {
     /// replay allocates zero buffers regardless of size order).
     pub fn tluttbl_buf_mut(&mut self, t: TObjId, needed: usize) -> &mut Vec<u32> {
         let idx = if let Some(existing) = self.pool[t.raw()].tluttbl_tluts.table_index() {
+            super::pool::swap_fitting_spare(
+                &mut self.tlut_tables[existing].addrs,
+                &mut self.spare_tluts,
+                needed,
+            );
             existing
         } else if self.tlut_free_head != TlutAddrs::NO_FREE {
             let free = self.tlut_free_head as usize;
             self.tlut_free_head = self.tlut_tables[free].next_free;
-            if self.tlut_tables[free].addrs.capacity() < needed && !self.spare_tluts.is_empty() {
-                let mut replacement = super::pool::take_spare_vec(&mut self.spare_tluts, needed);
-                if replacement.capacity() > self.tlut_tables[free].addrs.capacity() {
-                    std::mem::swap(&mut self.tlut_tables[free].addrs, &mut replacement);
-                }
-                if replacement.capacity() > 0
-                    && self.spare_tluts.len() < self.spare_tluts.capacity()
-                {
-                    replacement.clear();
-                    self.spare_tluts.push(replacement);
-                }
-            }
+            super::pool::swap_fitting_spare(
+                &mut self.tlut_tables[free].addrs,
+                &mut self.spare_tluts,
+                needed,
+            );
             free
         } else {
             if self.spare_tluts.capacity() == 0 {
@@ -788,7 +814,7 @@ fn release(objs: &mut Objects, t: TObjId) {
 /// Frees a TObj's animation's palette copies, then their table.
 fn free_tluttbl(tobjs: &TObjs, t: TObjId) {
     let o = &tobjs[t];
-    if let Some(table) = o.tluttbl {
+    if let Some(table) = o.tluttbl() {
         let len = tobjs.tluttbl_tluts_len(t);
         assert_eq!(len, usize::from(table.len));
         for k in 0..len {
@@ -862,9 +888,9 @@ pub fn load_desc(tobjs: &mut TObjs, data: &Archives, desc: Option<DataRef>) -> O
     o.blending = copy(f(0x44));
     o.mag_filt = data.u32(td.at(0x48));
     o.imagedesc = data.ptr(td.at(0x4C)).map(ImageRef::Data);
-    o.tlut = data.ptr(td.at(0x50));
-    o.lod = data.ptr(td.at(0x54));
-    if let Some(d) = o.tlut {
+    o.tlut = data.ptr(td.at(0x50)).into();
+    o.lod = data.ptr(td.at(0x54)).into();
+    if let Some(d) = o.tlut.get() {
         o.tlut_addr = super::heap::piece_alloc(TLUT_SIZE);
         super::export::hold_tlut(o.tlut_addr, d);
     }
@@ -933,18 +959,18 @@ pub fn add_anim(objs: &mut Objects, data: &Archives, t: Option<TObjId>, texanim:
     free_tluttbl(&objs.tobjs, t);
     let o = &mut objs.tobjs[t];
     o.aobj = a;
-    o.imagetbl = data.ptr(ta.at(0xC));
+    o.imagetbl = data.ptr(ta.at(0xC)).into();
     let len = data.u16(ta.at(0x16));
-    o.tluttbl = (len != 0).then(|| TlutTable {
+    o.set_tluttbl((len != 0).then(|| TlutTable {
         // A count with no table would make the original read through null.
         table: data.ptr(ta.at(0x10)).expect("a TexAnim's palettes"),
         len,
-    });
+    }));
     if len != 0 {
         // The table, a null-ended list of the palettes' copies, then each copy.
         let at = super::heap::mem_alloc((u32::from(len) + 1) * 4);
         o.tluttbl_addr = at;
-        let table = o.tluttbl.map(|t| t.table);
+        let table = o.tluttbl().map(|t| t.table);
         if !super::heap::modelled() {
             objs.tobjs.set_tluttbl_zeros(t, usize::from(len));
         } else {
@@ -1030,6 +1056,7 @@ pub fn update(objs: &mut Objects, data: &Archives, t: TObjId, ty: u8, value: Val
         A_TIMG => {
             let tbl = o
                 .imagetbl
+                .get()
                 .expect("an image animation without an image table");
             let n = fp::fctiwz(reg(v));
             let slot = DataRef {
@@ -1041,7 +1068,7 @@ pub fn update(objs: &mut Objects, data: &Archives, t: TObjId, ty: u8, value: Val
             }
         }
         A_TCLT => {
-            if o.tluttbl.is_some() {
+            if o.tluttbl().is_some() {
                 o.tlut_no = fp::fctiwz(reg(v)) as u8;
             }
         }
@@ -1429,11 +1456,11 @@ mod tests {
             blending: d.blending,
             mag_filt: d.mag_filt,
             imagedesc: d.imagedesc,
-            tlut: d.tlut,
-            lod: d.lod,
+            tlut: d.tlut.get(),
+            lod: d.lod.get(),
             aobj: d.aobj,
-            imagetbl: d.imagetbl,
-            tluttbl: d.tluttbl,
+            imagetbl: d.imagetbl.get(),
+            tluttbl: d.tluttbl(),
             tlut_no: d.tlut_no,
             mtx: d.mtx,
             coord: d.coord,
@@ -1450,7 +1477,7 @@ mod tests {
         fn assert_copy<T: Copy>() {}
         assert_copy::<TObj>();
         assert!(
-            std::mem::size_of::<TObj>() <= 264,
+            std::mem::size_of::<TObj>() <= 244,
             "TObj grew to {} bytes",
             std::mem::size_of::<TObj>()
         );

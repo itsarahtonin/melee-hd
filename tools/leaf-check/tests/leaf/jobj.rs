@@ -218,7 +218,13 @@ impl Sides<'_> {
     }
 
     fn ours_id(&self, j: Option<JObjId>) -> Option<u32> {
-        j.map(|j| self.objs.jobjs[j].id.expect("joint without an ID").offset)
+        j.map(|j| {
+            self.objs.jobjs[j]
+                .id
+                .get()
+                .expect("joint without an ID")
+                .offset
+        })
     }
 
     fn compare_aobj(&self, t: u32, o: Option<AObjId>, what: &str) {
@@ -343,10 +349,10 @@ impl Sides<'_> {
                     self.data_offset(ctx.read_u32(t + 0x10)),
                 ),
                 (
-                    po.verts.map(|v| v.offset),
+                    po.verts.get().map(|v| v.offset),
                     po.flags,
                     po.n_display,
-                    po.display.map(|d| d.offset)
+                    po.display.get().map(|d| d.offset)
                 ),
                 "{what}: PObj"
             );
@@ -505,7 +511,7 @@ impl Sides<'_> {
             let scl = ctx.read_u32(t + 0x74);
             assert_eq!(
                 (scl != 0).then(|| self.floats(scl, 3)),
-                j.scl
+                j.scl()
                     .map(|v| vec![v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]),
                 "{what}: scl"
             );
@@ -525,7 +531,7 @@ impl Sides<'_> {
             match j.u {
                 Contents::Spline(s) | Contents::Particles(s) => assert_eq!(
                     self.data_offset(u),
-                    s.map(|s| s.offset),
+                    s.get().map(|s| s.offset),
                     "{what}: spline or particles"
                 ),
                 Contents::DObjs(first) => self.compare_dobjs(&mut ids, u, first, &what),
@@ -931,7 +937,7 @@ fn random_op(
             "request subtree"
         }
         10 => {
-            let joint = s.objs.jobjs[o.unwrap()].id.unwrap();
+            let joint = s.objs.jobjs[o.unwrap()].id.get().unwrap();
             fns::HSD_JObjResetRST(ctx, h(t), handle(ctx, s.base + joint.offset));
             jobj::reset_rst(&mut s.objs.jobjs, &s.archives, o, Some(joint));
             "reset SRT"

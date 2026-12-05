@@ -445,7 +445,7 @@ impl<'a> Ctx<'a> {
             self.tobj_setup_mtx(t);
             let Some(img) = self.image(t) else { continue };
             let data = self.data;
-            let lod = match self.game.objs.tobjs[t].lod {
+            let lod = match self.game.objs.tobjs[t].lod.get() {
                 Some(l) => Some((
                     data.u32(l),
                     data.f32(l.at(4)),
@@ -464,10 +464,10 @@ impl<'a> Ctx<'a> {
             match img.format {
                 GX_TF_C4 | GX_TF_C8 | GX_TF_C14X2 => {
                     let tlut = if o.tlut_no != 0xFF {
-                        o.tluttbl
+                        o.tluttbl()
                             .and_then(|tbl| data.ptr(tbl.table.at(4 * u32::from(o.tlut_no))))
                     } else {
-                        o.tlut
+                        o.tlut.get()
                     };
                     let Some(tlut) = tlut else {
                         self.hsd
@@ -738,7 +738,7 @@ impl<'a> Ctx<'a> {
         }
         let objs = &self.game.objs;
         let po = &objs.pobjs[p];
-        let (Some(verts), Some(display)) = (po.verts, po.display) else {
+        let (Some(verts), Some(display)) = (po.verts.get(), po.display.get()) else {
             return;
         };
         let n_display = po.n_display;

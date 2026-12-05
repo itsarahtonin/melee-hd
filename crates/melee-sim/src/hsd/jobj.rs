@@ -15,7 +15,7 @@ use super::dobj::{self, DObjId};
 use super::fobj::{self, Value};
 use super::heap;
 use super::particle;
-use super::pool::Pool;
+use super::pool::{OptDataRef, Pool};
 use super::robj::{self, RObjId, inv_length};
 use super::spline;
 use crate::fpu::{copy, mem, reg};
@@ -88,8 +88,8 @@ pub mod channel {
 pub enum Contents {
     DObjs(Option<DObjId>),
     /// A particle list in the joint's archive.
-    Particles(Option<DataRef>),
-    Spline(Option<DataRef>),
+    Particles(OptDataRef),
+    Spline(OptDataRef),
 }
 
 impl Default for Contents {
@@ -148,8 +148,11 @@ pub struct JObj {
     pub scale: Vec3,
     pub translate: Vec3,
     pub mtx: Mtx34,
-    /// The accumulated scale (`HSD_VecAlloc`ed in the original), for classical scaling.
-    pub scl: Option<Vec3>,
+    /// The accumulated scale (`HSD_VecAlloc`ed in the original), for classical scaling; packed as
+    /// `scl_val` + `has_scl` so the discriminant shares padding with `stale_w`/`named`/`class`.
+    /// Prefer [`JObj::scl`] and [`JObj::set_scl`].
+    pub scl_val: Vec3,
+    pub has_scl: bool,
     /// Handle into [`JObjs`]'s side table for the bind pose's inverse (`HSD_MtxAlloc`ed) and its
     /// allocator address, or [`EnvelopeSlot::NONE`] when absent. Kept out-of-line so non-enveloped
     /// joints don't pay 52 bytes per slot on every rollback snapshot and restore.
@@ -157,7 +160,7 @@ pub struct JObj {
     pub aobj: Option<AObjId>,
     pub robj: Option<RObjId>,
     /// The joint descriptor it was loaded from, its ID table key.
-    pub id: Option<DataRef>,
+    pub id: OptDataRef,
     /// The ID table names it by keys other than its own (a fighter's part joints, which
     /// `ftParts` keys by the skeleton's descriptors): as it goes, those entries name its
     /// address ([`DANGLING`]), as the original's keep the freed pointer.
@@ -184,11 +187,12 @@ impl Default for JObj {
             scale: Vec3::new(1.0, 1.0, 1.0),
             translate: Vec3::default(),
             mtx: Mtx34::default(),
-            scl: None,
+            scl_val: Vec3::default(),
+            has_scl: false,
             envelopemtx_slot: EnvelopeSlot::NONE,
             aobj: None,
             robj: None,
-            id: None,
+            id: OptDataRef::NONE,
             named: false,
             class: heap::Class::JObj,
             scl_addr: 0,
@@ -197,6 +201,26 @@ impl Default for JObj {
 }
 
 impl JObj {
+    /// The accumulated scale (`scl`), if present.
+    #[inline]
+    pub fn scl(&self) -> Option<Vec3> {
+        self.has_scl.then_some(self.scl_val)
+    }
+
+    /// Sets or clears the accumulated scale (`scl`).
+    #[inline]
+    pub fn set_scl(&mut self, scl: Option<Vec3>) {
+        match scl {
+            Some(v) => {
+                self.scl_val = v;
+                self.has_scl = true;
+            }
+            None => {
+                self.scl_val = Vec3::default();
+                self.has_scl = false;
+            }
+        }
+    }
     /// The display objects, if it holds them (`union_type_dobj`).
     pub fn dobj(&self) -> Option<DObjId> {
         match self.u {
@@ -279,7 +303,7 @@ impl JObj {
                 .map(|d| d.field("translate"))
         })
         .or_else(|| self.mtx.state_diff(&other.mtx).map(|d| d.field("mtx")))
-        .or_else(|| self.scl.state_diff(&other.scl).map(|d| d.field("scl")))
+        .or_else(|| self.scl().state_diff(&other.scl()).map(|d| d.field("scl")))
         .or_else(|| se.state_diff(&oe).map(|d| d.field("envelopemtx")))
         .or_else(|| self.aobj.state_diff(&other.aobj).map(|d| d.field("aobj")))
         .or_else(|| self.robj.state_diff(&other.robj).map(|d| d.field("robj")))
@@ -343,7 +367,7 @@ impl JObj {
         field!("scale", self.scale, other.scale);
         field!("translate", self.translate, other.translate);
         field!("mtx", self.mtx, other.mtx);
-        field!("scl", self.scl, other.scl);
+        field!("scl", self.scl(), other.scl());
         field!("envelopemtx", se, oe);
         field!("aobj", self.aobj, other.aobj);
         field!("robj", self.robj, other.robj);
@@ -372,7 +396,7 @@ impl JObj {
         self.scale.state_hash(h);
         self.translate.state_hash(h);
         self.mtx.state_hash(h);
-        self.scl.state_hash(h);
+        self.scl().state_hash(h);
         e.state_hash(h);
         self.aobj.state_hash(h);
         self.robj.state_hash(h);
@@ -661,32 +685,33 @@ pub fn make_matrix(objs: &mut Objects, data: &Archives, j: JObjId) {
     let (parent_scl, parent_mtx) = match parent {
         Some(p) => {
             let po = &jobjs[p];
-            (po.scl, Some(po.mtx))
+            (po.scl(), Some(po.mtx))
         }
         None => (None, None),
     };
     let o = &mut jobjs[j];
     // The original keeps `scl` in a block of its own, made when first needed and freed when
     // a classically scaled joint's parent has none.
-    if o.scl.is_none() && (parent_scl.is_some() || o.flags & CLASSICAL_SCALE == 0) {
+    let had_scl = o.scl();
+    if had_scl.is_none() && (parent_scl.is_some() || o.flags & CLASSICAL_SCALE == 0) {
         o.scl_addr = heap::obj_alloc(heap::Kind::Vec);
-    } else if o.scl.is_some() && parent_scl.is_none() && o.flags & CLASSICAL_SCALE != 0 {
+    } else if had_scl.is_some() && parent_scl.is_none() && o.flags & CLASSICAL_SCALE != 0 {
         // The block holds the scale as it was (docs/engine.md, a session's heap leftovers).
-        let (at, s) = (o.scl_addr, o.scl);
-        super::export::with_image(|img| super::export::scl(img, at, s));
+        let at = o.scl_addr;
+        super::export::with_image(|img| super::export::scl(img, at, had_scl));
         heap::obj_free(heap::Kind::Vec, o.scl_addr);
     }
     if o.flags & CLASSICAL_SCALE != 0 {
-        o.scl = parent_scl;
+        o.set_scl(parent_scl);
     } else {
-        o.scl = Some(match parent_scl {
+        o.set_scl(Some(match parent_scl {
             Some(p) => Vec3::new(
                 mem(fp::fmuls(reg(o.scale.x), reg(p.x))),
                 mem(fp::fmuls(reg(o.scale.y), reg(p.y))),
                 mem(fp::fmuls(reg(o.scale.z), reg(p.z))),
             ),
             None => o.scale,
-        });
+        }));
     }
     let m = made_matrix(
         j.raw(),
@@ -1122,9 +1147,10 @@ pub fn update_with(
             }
             let a = jobjs[j].aobj.expect("jobj->aobj");
             let path = objs.aobjs[a].hsd_obj.expect("jp");
-            let Contents::Spline(Some(s)) = objs.jobjs[path].u else {
+            let Contents::Spline(s) = objs.jobjs[path].u else {
                 panic!("jp->u.spline")
             };
+            let s = s.get().expect("jp->u.spline");
             let Some(p) = spline::arc_length_point(data, s, t) else {
                 // The original moves the joint to whatever its stack held.
                 objs.stale_reads += 1;
@@ -1348,9 +1374,9 @@ fn load_as(
         JObjClass::FighterIntp => None,
     };
     if o.flags & SPLINE != 0 {
-        o.u = Contents::Spline(u);
+        o.u = Contents::Spline(u.into());
     } else if o.flags & PTCL != 0 {
-        o.u = Contents::Particles(u);
+        o.u = Contents::Particles(u.into());
         let mut entry = u;
         while let Some(e) = entry {
             objs.jobj.pending_ptcl.insert(e);
@@ -1369,7 +1395,7 @@ fn load_as(
     o.scale = data_vec(data, joint.at(0x20));
     o.translate = data_vec(data, joint.at(0x2C));
     o.mtx = Mtx34::IDENTITY;
-    o.scl = None;
+    o.set_scl(None);
     if let Some(m) = data.ptr(joint.at(0x38)) {
         let mut e = Mtx34::default();
         for (i, v) in e.m.iter_mut().flatten().enumerate() {
@@ -1379,7 +1405,7 @@ fn load_as(
         objs.jobjs.set_envelopemtx(j, e, env_addr);
     }
     objs.ids.insert(key, j);
-    objs.jobjs[j].id = Some(key);
+    objs.jobjs[j].id = OptDataRef::some(key);
 }
 
 /// Loads a joint alone from a copy of its descriptor the caller made on its stack with its
@@ -1533,7 +1559,7 @@ pub fn unref_this(objs: &mut Objects, j: Option<JObjId>) {
 #[doc(alias = "JObjRelease")]
 fn delete(objs: &mut Objects, j: JObjId) {
     release_child(objs, j);
-    let id = objs.jobjs[j].id;
+    let id = objs.jobjs[j].id.get();
     if let Some(id) = id
         && objs.ids.get(id) == Some(j)
     {
@@ -1555,7 +1581,7 @@ fn delete(objs: &mut Objects, j: JObjId) {
     // What the joint's block holds as it goes, for a session's leftovers.
     super::export::with_image(|img| super::export::jobj(objs, img, j));
     let o = &objs.jobjs[j];
-    if o.scl.is_some() {
+    if o.scl().is_some() {
         heap::obj_free(heap::Kind::Vec, o.scl_addr);
     }
     if let Some((_, env_addr)) = objs.jobjs.envelopemtx_with_addr(j) {
@@ -1932,7 +1958,7 @@ fn resolve_ik_joint1(objs: &mut Objects, data: &Archives, j: JObjId) {
     let mut len2 = 0.0f64;
     let joint2 = first_with_role(&objs.jobjs, objs.jobjs[j].child, JOINT2);
     let mut origin = Vec3::default();
-    let s = objs.jobjs[j].scl.unwrap_or(Vec3::new(1.0, 1.0, 1.0));
+    let s = objs.jobjs[j].scl().unwrap_or(Vec3::new(1.0, 1.0, 1.0));
     let (bone_length, rotate_x, _) = ik_hint(objs, j);
     let len1 = fp::fmuls(reg(bone_length), reg(s.x));
     let eff = match joint2 {
@@ -2039,12 +2065,12 @@ fn resolve_ik_joint2(objs: &mut Objects, j: JObjId) {
     let Some(parent) = objs.jobjs[j].parent else {
         return;
     };
-    let s = objs.jobjs[j].scl.unwrap_or(Vec3::new(1.0, 1.0, 1.0));
+    let s = objs.jobjs[j].scl().unwrap_or(Vec3::new(1.0, 1.0, 1.0));
     let pm = objs.jobjs[parent].mtx;
     let base = col(&pm, 3);
     let mut dir = col(&pm, 0);
     dir = dir.sdk_scale(inv_length(dir));
-    let parent_scale = objs.jobjs[parent].scl.map_or(1.0, |p| p.x);
+    let parent_scale = objs.jobjs[parent].scl().map_or(1.0, |p| p.x);
     let (bone_length, _, _) = ik_hint(objs, parent);
     dir = dir.sdk_scale(mem(fp::fmuls(reg(bone_length), reg(parent_scale))));
     let elbow = base.sdk_add(dir);
@@ -2123,7 +2149,7 @@ pub fn setup_matrix_sub(objs: &mut Objects, data: &Archives, j: JObjId) {
                 let pm = objs.jobjs[parent].mtx;
                 let mut x = col(&pm, 0);
                 x = x.sdk_scale(inv_length(x));
-                let scale = objs.jobjs[parent].scl.map_or(1.0, |p| p.x);
+                let scale = objs.jobjs[parent].scl().map_or(1.0, |p| p.x);
                 x = x.sdk_scale(mem(fp::fmuls(reg(bone_length), reg(scale))));
                 let t = col(&pm, 3).sdk_add(x);
                 let m = &mut objs.jobjs[j].mtx.m;
@@ -2293,7 +2319,7 @@ mod tests {
     #[test]
     fn jobj_size_stays_compact_and_envelope_side_table_preserves_state_eq() {
         assert!(
-            std::mem::size_of::<JObj>() <= 192,
+            std::mem::size_of::<JObj>() <= 180,
             "JObj grew to {} bytes",
             std::mem::size_of::<JObj>()
         );

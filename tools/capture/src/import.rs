@@ -1306,7 +1306,7 @@ impl Importer<'_> {
         let child = link(self, a + 0x10);
         let u = self.u32(a + 0x18);
         let contents = if flags & jobj::SPLINE != 0 {
-            Contents::Spline(self.data(u))
+            Contents::Spline(self.data(u).into())
         } else if flags & jobj::PTCL != 0 {
             // Entries still to spawn have their word's top bit set (`JObjLoad`).
             let mut p = u;
@@ -1318,7 +1318,7 @@ impl Importer<'_> {
                 }
                 p = self.u32(p);
             }
-            Contents::Particles(self.data(u))
+            Contents::Particles(self.data(u).into())
         } else {
             Contents::DObjs((u != 0).then(|| self.dobj(u)))
         };
@@ -1328,7 +1328,7 @@ impl Importer<'_> {
         let robj = (robj != 0).then(|| self.robj(robj));
         let scl = self.u32(a + 0x74);
         let env = self.u32(a + 0x78);
-        let j = JObj {
+        let mut j = JObj {
             ref_count: self.u16(a + 4),
             ref_count_individual: self.u16(a + 6),
             next,
@@ -1346,15 +1346,15 @@ impl Importer<'_> {
             scale: self.vec3(a + 0x2C),
             translate: self.vec3(a + 0x38),
             mtx: self.mtx(a + 0x44),
-            scl: (scl != 0).then(|| self.vec3(scl)),
             aobj,
             robj,
-            id: self.data(self.u32(a + 0x84)),
+            id: self.data(self.u32(a + 0x84)).into(),
             named: false,
             class: crate::heap::class_of(self.u32(a), melee_sim::hsd::heap::Class::JObj),
             scl_addr: scl,
             ..JObj::default()
         };
+        j.set_scl((scl != 0).then(|| self.vec3(scl)));
         self.game.objs.jobjs[id] = j;
         if env != 0 {
             let m = self.mtx(env);
@@ -1802,7 +1802,7 @@ impl Importer<'_> {
         };
         let lod = self.u32(a + 0x60);
         let imagetbl = self.u32(a + 0x68);
-        let o = TObj {
+        let mut o = TObj {
             next,
             id: self.u32(a + 0xC),
             src: self.u32(a + 0x10),
@@ -1823,11 +1823,10 @@ impl Importer<'_> {
             blending: self.f32(a + 0x50),
             mag_filt: self.u32(a + 0x54),
             imagedesc: image,
-            tlut: None,
-            lod: self.data(lod),
+            tlut: melee_sim::hsd::pool::OptDataRef::NONE,
+            lod: self.data(lod).into(),
             aobj,
-            imagetbl: self.data(imagetbl),
-            tluttbl,
+            imagetbl: self.data(imagetbl).into(),
             tlut_no: self.u8(a + 0x70),
             mtx: self.mtx(a + 0x74),
             coord: self.u32(a + 0xA4),
@@ -1837,6 +1836,7 @@ impl Importer<'_> {
             tluttbl_addr,
             ..TObj::default()
         };
+        o.set_tluttbl(tluttbl);
         self.game.objs.tobjs[id] = o;
         self.game.objs.tobjs.set_tluttbl_tluts(id, &tluttbl_tluts);
         self.game.objs.tobjs.pool.set_addr(id.raw(), a);
@@ -1850,10 +1850,10 @@ impl Importer<'_> {
         let class = crate::heap::class_of(self.u32(a), melee_sim::hsd::heap::Class::PObj);
         let id = PObjId::new(self.game.objs.pobjs.pool.alloc(PObj {
             next: None,
-            verts: None,
+            verts: melee_sim::hsd::pool::OptDataRef::NONE,
             flags: 0,
             n_display: 0,
-            display: None,
+            display: melee_sim::hsd::pool::OptDataRef::NONE,
             u: Binding::Skin(None),
             class,
         }));
@@ -1903,11 +1903,11 @@ impl Importer<'_> {
                     flags: set_flags,
                     nb_shape,
                     nb_vertex_index: self.u32(u + 4) as i32,
-                    vertex_desc: self.data(self.u32(u + 8)),
-                    vertex_idx_list: self.data(self.u32(u + 0xC)),
+                    vertex_desc: self.data(self.u32(u + 8)).into(),
+                    vertex_idx_list: self.data(self.u32(u + 0xC)).into(),
                     nb_normal_index: self.u32(u + 0x10) as i32,
-                    normal_desc: self.data(self.u32(u + 0x14)),
-                    normal_idx_list: self.data(self.u32(u + 0x18)),
+                    normal_desc: self.data(self.u32(u + 0x14)).into(),
+                    normal_idx_list: self.data(self.u32(u + 0x18)).into(),
                     blend,
                     aobj: (ao != 0).then(|| self.aobj(ao)),
                     addr: u,
@@ -1919,10 +1919,10 @@ impl Importer<'_> {
         };
         self.game.objs.pobjs[id] = PObj {
             next,
-            verts: self.data(self.u32(a + 8)),
+            verts: self.data(self.u32(a + 8)).into(),
             flags,
             n_display: self.u16(a + 0xE),
-            display: self.data(self.u32(a + 0x10)),
+            display: self.data(self.u32(a + 0x10)).into(),
             u: binding,
             class,
         };

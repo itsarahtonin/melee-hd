@@ -508,10 +508,11 @@ impl Gpu {
             let Some(ImageRef::Data(d)) = o.imagedesc else {
                 continue;
             };
-            if !seen.insert((d, o.tlut)) {
+            let tlut = o.tlut.get();
+            if !seen.insert((d, tlut)) {
                 continue;
             }
-            if let Some(p) = prep(data, d, o.tlut) {
+            if let Some(p) = prep(data, d, tlut) {
                 preps.push(p);
             }
         }

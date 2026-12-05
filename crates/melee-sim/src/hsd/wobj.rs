@@ -93,9 +93,10 @@ pub fn update(objs: &mut Objects, data: &Archives, w: WObjId, ty: u8, value: Val
             }
             let a = objs.wobjs[w.0].aobj.expect("wobj->aobj");
             let path = objs.aobjs[a].hsd_obj.expect("jp");
-            let Contents::Spline(Some(s)) = objs.jobjs[path].u else {
+            let Contents::Spline(s) = objs.jobjs[path].u else {
                 panic!("jp->u.spline")
             };
+            let s = s.get().expect("jp->u.spline");
             let Some(p) = spline::arc_length_point(data, s, t) else {
                 // The original moves the position to whatever its stack held.
                 objs.stale_reads += 1;

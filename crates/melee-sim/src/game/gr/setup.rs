@@ -584,7 +584,7 @@ fn scale_joint(game: &mut Game, s: f32, frame: u32) -> JObjId {
     let j = jobj::alloc(&mut game.objs);
     let key = crate::hsd::id::stack_key(frame.wrapping_sub(game.gr.setup_deeper));
     game.objs.ids.insert(key, j);
-    game.objs.jobjs[j].id = Some(key);
+    game.objs.jobjs[j].id = crate::hsd::pool::OptDataRef::some(key);
     let o = &mut game.objs.jobjs[j];
     o.rotate.x = 0.0;
     o.rotate.y = 0.0;
@@ -592,7 +592,7 @@ fn scale_joint(game: &mut Game, s: f32, frame: u32) -> JObjId {
     o.scale = Vec3::new(copy(s), copy(s), copy(s));
     o.translate = Vec3::default();
     o.mtx = Mtx34::IDENTITY;
-    o.scl = None;
+    o.set_scl(None);
     j
 }
 
@@ -736,7 +736,7 @@ pub fn stage_gobj(r: &mut Running, map_id: i32, frame: u32) -> Option<GObjId> {
     } else {
         let model = jobj::alloc(&mut game.objs);
         game.objs.jobjs[model].mtx = Mtx34::IDENTITY;
-        game.objs.jobjs[model].scl = None;
+        game.objs.jobjs[model].set_scl(None);
         let sj = scale_joint(game, scale(game), frame - EMPTY_MAP_SLOT);
         jobj::add_next(&mut game.objs.jobjs, Some(model), Some(sj));
         game.world.set_obj(gobj, OBJ_JOBJ, Obj::JObj(sj));

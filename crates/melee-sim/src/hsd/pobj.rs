@@ -10,7 +10,7 @@ use super::Objects;
 use super::aobj;
 use super::fobj::Value;
 use super::jobj::{self, JObjId};
-use super::pool::Pool;
+use super::pool::{OptDataRef, Pool};
 use crate::fpu::copy;
 use crate::inline_vec::InlineVec;
 use crate::state_eq::{Diff, StateEq, StateHasher, nest};
@@ -73,7 +73,10 @@ pub fn blend_shape_into(
 ) {
     use crate::fpu::{mem, reg};
     use gekko_fp as fp;
-    let nbt = set.normal_desc.is_some_and(|d| data.u32(d) == GX_VA_NBT);
+    let nbt = set
+        .normal_desc
+        .get()
+        .is_some_and(|d| data.u32(d) == GX_VA_NBT);
     let per = if nbt { 9 } else { 3 };
     vertices.clear();
     vertices.resize(set.nb_vertex_index.max(0) as usize, [0.0f32; 3]);
@@ -144,10 +147,10 @@ pub fn blend_shape_into(
                     }
                 }
             };
-        if let (Some(desc), Some(list)) = (set.vertex_desc, set.vertex_idx_list) {
+        if let (Some(desc), Some(list)) = (set.vertex_desc.get(), set.vertex_idx_list.get()) {
             mix(vertices, desc, list, set.nb_vertex_index.max(0) as usize, 3);
         }
-        if let (Some(desc), Some(list)) = (set.normal_desc, set.normal_idx_list) {
+        if let (Some(desc), Some(list)) = (set.normal_desc.get(), set.normal_idx_list.get()) {
             mix(normals, desc, list, normals_n, per);
         }
     } else {
@@ -174,10 +177,10 @@ pub fn blend_shape_into(
                     }
                 }
             };
-        if let (Some(desc), Some(list)) = (set.vertex_desc, set.vertex_idx_list) {
+        if let (Some(desc), Some(list)) = (set.vertex_desc.get(), set.vertex_idx_list.get()) {
             add(vertices, desc, list, set.nb_vertex_index.max(0) as usize, 3);
         }
-        if let (Some(desc), Some(list)) = (set.normal_desc, set.normal_idx_list) {
+        if let (Some(desc), Some(list)) = (set.normal_desc.get(), set.normal_idx_list.get()) {
             add(normals, desc, list, normals_n, per);
         }
     }
@@ -420,11 +423,11 @@ pub struct ShapeSet {
     pub flags: u16,
     pub nb_shape: u16,
     pub nb_vertex_index: i32,
-    pub vertex_desc: Option<DataRef>,
-    pub vertex_idx_list: Option<DataRef>,
+    pub vertex_desc: OptDataRef,
+    pub vertex_idx_list: OptDataRef,
     pub nb_normal_index: i32,
-    pub normal_desc: Option<DataRef>,
-    pub normal_idx_list: Option<DataRef>,
+    pub normal_desc: OptDataRef,
+    pub normal_idx_list: OptDataRef,
     /// The blend: one weight per shape when additive, else one position between shapes.
     pub blend: Vec<f32>,
     pub aobj: Option<super::aobj::AObjId>,
@@ -461,10 +464,10 @@ pub enum Binding {
 #[derive(melee_derive::CloneFrom, Debug, PartialEq)]
 pub struct PObj {
     pub next: Option<PObjId>,
-    pub verts: Option<DataRef>,
+    pub verts: OptDataRef,
     pub flags: u16,
     pub n_display: u16,
-    pub display: Option<DataRef>,
+    pub display: OptDataRef,
     pub u: Binding,
     /// Its class: HAL's, or the fighters' `ftPObj`.
     pub class: super::heap::Class,
@@ -593,17 +596,31 @@ impl Clone for PObjs {
             .iter_mut()
             .zip(&source.shape_sets[..shared])
         {
+            super::pool::swap_fitting_spare(
+                &mut dst.set.blend,
+                &mut self.spare_shape_blends,
+                src.set.blend.len(),
+            );
             dst.clone_from(src);
         }
         for src in &source.shape_sets[shared..] {
             let mut blend =
                 super::pool::take_spare_vec(&mut self.spare_shape_blends, src.set.blend.len());
             blend.clone_from(&src.set.blend);
-            let mut set = ShapeSet {
+            let set = ShapeSet {
+                flags: src.set.flags,
+                nb_shape: src.set.nb_shape,
+                nb_vertex_index: src.set.nb_vertex_index,
+                vertex_desc: src.set.vertex_desc,
+                vertex_idx_list: src.set.vertex_idx_list,
+                nb_normal_index: src.set.nb_normal_index,
+                normal_desc: src.set.normal_desc,
+                normal_idx_list: src.set.normal_idx_list,
                 blend,
-                ..Default::default()
+                aobj: src.set.aobj,
+                addr: src.set.addr,
+                blend_addr: src.set.blend_addr,
             };
-            set.clone_from(&src.set);
             self.shape_sets.push(ShapeSetEntry {
                 set,
                 next_free: src.next_free,
@@ -1018,10 +1035,10 @@ pub fn load_desc(pobjs: &mut PObjs, data: &Archives, desc: Option<DataRef>) -> O
     };
     let blank = || PObj {
         next: None,
-        verts: None,
+        verts: OptDataRef::NONE,
         flags: 0,
         n_display: 0,
-        display: None,
+        display: OptDataRef::NONE,
         u: Binding::Skin(None),
         class,
     };
@@ -1041,17 +1058,20 @@ pub fn load_desc(pobjs: &mut PObjs, data: &Archives, desc: Option<DataRef>) -> O
     };
     pobjs[p] = PObj {
         next,
-        verts: data.ptr(desc.at(8)),
+        verts: data.ptr(desc.at(8)).into(),
         flags,
         n_display: data.u16(desc.at(0xE)),
-        display: data.ptr(desc.at(0x10)),
+        display: data.ptr(desc.at(0x10)).into(),
         u,
         class,
     };
     if pobjs.default_class == PObjClass::Fighter
         && let Some(patch) = refract_load(&pobjs[p], data)
     {
-        let display = pobjs[p].display.expect("a shape without a display list");
+        let display = pobjs[p]
+            .display
+            .get()
+            .expect("a shape without a display list");
         let len = u32::from(pobjs[p].n_display) << 5;
         let entry = (len, patch.0, patch.1, patch.2);
         if pobjs.refract_patches.insert(display, entry) != Some(entry) {
@@ -1102,7 +1122,7 @@ fn refract_load(p: &PObj, data: &Archives) -> Option<(u8, u8, u8)> {
         return None;
     }
     let (mut stride, mut pnmtx, mut last) = (0i32, -1i32, -1i32);
-    let mut v = p.verts;
+    let mut v = p.verts.get();
     while let Some(at) = v {
         let attr = data.u32(at);
         // GX_VA_NULL.
@@ -1162,11 +1182,11 @@ fn load_shape_set(pobjs: &mut PObjs, data: &Archives, d: DataRef) -> ShapeSet {
         flags,
         nb_shape,
         nb_vertex_index: data.u32(d.at(4)) as i32,
-        vertex_desc: data.ptr(d.at(8)),
-        vertex_idx_list: data.ptr(d.at(0xC)),
+        vertex_desc: data.ptr(d.at(8)).into(),
+        vertex_idx_list: data.ptr(d.at(0xC)).into(),
         nb_normal_index: data.u32(d.at(0x10)) as i32,
-        normal_desc: data.ptr(d.at(0x14)),
-        normal_idx_list: data.ptr(d.at(0x18)),
+        normal_desc: data.ptr(d.at(0x14)).into(),
+        normal_idx_list: data.ptr(d.at(0x18)).into(),
         blend,
         aobj: None,
         addr,
@@ -1506,10 +1526,10 @@ mod tests {
                 0,
                 PObj {
                     next: None,
-                    verts: None,
+                    verts: OptDataRef::NONE,
                     flags: 0,
                     n_display: 0,
-                    display: None,
+                    display: OptDataRef::NONE,
                     u: Binding::Envelopes(flat.clone()),
                     class: heap::Class::PObj,
                 },
@@ -1547,8 +1567,8 @@ mod tests {
     #[test]
     fn pobj_out_of_line_shape_set_shrinks_layout_and_preserves_state_eq() {
         assert!(
-            std::mem::size_of::<PObj>() <= 88,
-            "PObj grew past 88 bytes: {}",
+            std::mem::size_of::<PObj>() <= 80,
+            "PObj grew past 80 bytes: {}",
             std::mem::size_of::<PObj>()
         );
 
@@ -1594,10 +1614,10 @@ mod tests {
             0x8040_0000,
             PObj {
                 next: None,
-                verts: None,
+                verts: OptDataRef::NONE,
                 flags: SHAPEANIM,
                 n_display: 3,
-                display: None,
+                display: OptDataRef::NONE,
                 u: Binding::ShapeSet(slot),
                 class: heap::Class::PObj,
             },
@@ -1607,10 +1627,10 @@ mod tests {
             0x8040_0020,
             PObj {
                 next: Some(p_id),
-                verts: None,
+                verts: OptDataRef::NONE,
                 flags: ENVELOPE,
                 n_display: 1,
-                display: None,
+                display: OptDataRef::NONE,
                 u: Binding::Envelopes(envs.clone()),
                 class: heap::Class::FtPObj,
             },
@@ -1619,10 +1639,10 @@ mod tests {
             0x8040_0040,
             PObj {
                 next: None,
-                verts: None,
+                verts: OptDataRef::NONE,
                 flags: SKIN,
                 n_display: 1,
-                display: None,
+                display: OptDataRef::NONE,
                 u: Binding::Skin(Some(JObjId::new(5))),
                 class: heap::Class::PObj,
             },
@@ -1697,10 +1717,10 @@ mod tests {
             0x8050_0000,
             PObj {
                 next: None,
-                verts: None,
+                verts: OptDataRef::NONE,
                 flags: SHAPEANIM,
                 n_display: 0,
-                display: None,
+                display: OptDataRef::NONE,
                 u: Binding::ShapeSet(warm),
                 class: heap::Class::PObj,
             },

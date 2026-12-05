@@ -398,7 +398,7 @@ pub fn jobj(objs: &Objects, img: &mut Image, j: JObjId) {
     l.u32(0x14, o.flags);
     let u = match o.u {
         Contents::DObjs(d) => Some(addr_of(d, |d| objs.dobjs.pool.addr(d.raw()))),
-        Contents::Particles(d) | Contents::Spline(d) => data_addr(img, d),
+        Contents::Particles(d) | Contents::Spline(d) => data_addr(img, d.get()),
     };
     l.word(0x18, u);
     l.f32s(0x1C, &[o.rotate.x, o.rotate.y, o.rotate.z]);
@@ -409,11 +409,12 @@ pub fn jobj(objs: &Objects, img: &mut Image, j: JObjId) {
     l.f32s(0x38, &[o.translate.x, o.translate.y, o.translate.z]);
     l.f32s(0x44, o.mtx.m.as_flattened());
     let env = objs.jobjs.envelopemtx_with_addr(j);
-    l.u32(0x74, if o.scl.is_some() { o.scl_addr } else { 0 });
+    let scl_val = o.scl();
+    l.u32(0x74, if scl_val.is_some() { o.scl_addr } else { 0 });
     l.u32(0x78, env.map_or(0, |(_, addr)| addr));
     l.u32(0x7C, addr_of(o.aobj, |a| objs.aobjs.pool.addr(a.raw())));
     l.u32(0x80, addr_of(o.robj, |r| objs.robjs.pool.addr(r.raw())));
-    let id = match o.id {
+    let id = match o.id.get() {
         Some(k) if k.archive == super::id::STACK || k.archive == super::id::ADDRESS => {
             Some(k.offset)
         }
@@ -421,7 +422,7 @@ pub fn jobj(objs: &Objects, img: &mut Image, j: JObjId) {
     };
     l.word(0x84, id);
     l.put(img);
-    scl(img, o.scl_addr, o.scl);
+    scl(img, o.scl_addr, scl_val);
     if let Some((m, env_addr)) = env {
         let mut l = Lay::new(env_addr, 0x30);
         l.f32s(0, m.m.as_flattened());
@@ -726,10 +727,10 @@ pub fn pobj(objs: &Objects, img: &mut Image, p: PObjId) {
     let mut l = Lay::new(at, 0x18);
     l.u32(0, o.class.info_addr());
     l.u32(4, addr_of(o.next, |x| objs.pobjs.pool.addr(x.raw())));
-    l.word(8, data_addr(img, o.verts));
+    l.word(8, data_addr(img, o.verts.get()));
     l.u16(0xC, o.flags);
     l.u16(0xE, o.n_display);
-    l.word(0x10, data_addr(img, o.display));
+    l.word(0x10, data_addr(img, o.display.get()));
     let u = match &o.u {
         Binding::Skin(j) => Some(addr_of(*j, ja)),
         Binding::ShapeSet(s) => Some(objs.pobjs.shape_set_of(*s).addr),
@@ -746,11 +747,11 @@ pub fn pobj(objs: &Objects, img: &mut Image, p: PObjId) {
         l.u16(0, set.flags);
         l.u16(2, set.nb_shape);
         l.u32(4, set.nb_vertex_index as u32);
-        l.word(8, data_addr(img, set.vertex_desc));
-        l.word(0xC, data_addr(img, set.vertex_idx_list));
+        l.word(8, data_addr(img, set.vertex_desc.get()));
+        l.word(0xC, data_addr(img, set.vertex_idx_list.get()));
         l.u32(0x10, set.nb_normal_index as u32);
-        l.word(0x14, data_addr(img, set.normal_desc));
-        l.word(0x18, data_addr(img, set.normal_idx_list));
+        l.word(0x14, data_addr(img, set.normal_desc.get()));
+        l.word(0x18, data_addr(img, set.normal_idx_list.get()));
         if additive {
             l.u32(0x1C, set.blend_addr);
         } else {
@@ -837,14 +838,14 @@ pub fn tobj(objs: &Objects, img: &mut Image, t: super::tobj::TObjId) {
     let lod = match o.imagedesc {
         Some(ImageRef::RefractFrame) => Some(REFRACT_LODDESC0),
         Some(ImageRef::Refract(_)) => Some(REFRACT_LODDESC1),
-        _ => data_addr(img, o.lod),
+        _ => data_addr(img, o.lod.get()),
     };
     l.word(0x60, lod);
     l.u32(0x64, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.raw())));
-    l.word(0x68, data_addr(img, o.imagetbl));
+    l.word(0x68, data_addr(img, o.imagetbl.get()));
     l.u32(
         0x6C,
-        if o.tluttbl.is_some() {
+        if o.tluttbl().is_some() {
             o.tluttbl_addr
         } else {
             0
@@ -894,12 +895,13 @@ pub fn tlut_names(objs: &Objects, data: &melee_data::archive::Archives) {
             let (desc, piece) = if o.tlut_no != 0xFF {
                 let k = usize::from(o.tlut_no);
                 (
-                    o.tluttbl
+                    o.tluttbl()
                         .and_then(|tbl| data.ptr(tbl.table.at(4 * u32::from(o.tlut_no)))),
                     t.tluttbl_tlut(x, k),
                 )
             } else {
-                (o.tlut, o.tlut.map(|_| o.tlut_addr))
+                let tlut = o.tlut.get();
+                (tlut, tlut.map(|_| o.tlut_addr))
             };
             let (Some(desc), Some(piece)) = (desc, piece) else {
                 continue;
@@ -930,7 +932,7 @@ pub fn tlut_names(objs: &Objects, data: &melee_data::archive::Archives) {
 /// setups last wrote there ([`tlut_names`]).
 pub fn tobj_tlut(objs: &Objects, img: &mut Image, t: super::tobj::TObjId) {
     let o = &objs.tobjs[t];
-    let Some(d) = o.tlut else { return };
+    let Some(d) = o.tlut.get() else { return };
     for (lo, hi) in [(0, 8), (0xC, 0x10)] {
         if let Some(src) = img.file_src(d.at(lo)) {
             img.put_src(o.tlut_addr + lo, o.tlut_addr + hi, src);

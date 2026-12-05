@@ -379,7 +379,7 @@ fn resolve_dir_up(objs: &mut Objects, data: &Archives, first: Option<RObjId>, j:
             up = Vec3::new(0.0, 0.0, 1.0);
         }
     }
-    let scale = objs.jobjs[j].scl.unwrap_or(Vec3::new(1.0, 1.0, 1.0));
+    let scale = objs.jobjs[j].scl().unwrap_or(Vec3::new(1.0, 1.0, 1.0));
     dir_up_matrix(objs, data, j, pos, up, scale);
 }
 

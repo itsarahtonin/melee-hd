@@ -193,6 +193,23 @@ pub(crate) fn take_spare_vec<T>(spares: &mut Vec<Vec<T>>, needed: usize) -> Vec<
     }
 }
 
+/// Ensures `buf` has capacity for at least `needed` elements by swapping in a larger recycled
+/// buffer from `spares` when available, returning any replaced non-empty buffer if `spares` has
+/// room (never growing `spares` itself so rollback `clone_from` stays zero-allocation).
+pub(crate) fn swap_fitting_spare<T>(buf: &mut Vec<T>, spares: &mut Vec<Vec<T>>, needed: usize) {
+    if buf.capacity() >= needed || spares.is_empty() {
+        return;
+    }
+    let mut replacement = take_spare_vec(spares, needed);
+    if replacement.capacity() > buf.capacity() {
+        std::mem::swap(buf, &mut replacement);
+    }
+    if replacement.capacity() > 0 && spares.len() < spares.capacity() {
+        replacement.clear();
+        spares.push(replacement);
+    }
+}
+
 /// Defines a 4-byte HSD pool handle backed by [`NonMaxU32`] so `Option<Id>` occupies 4 bytes via
 /// Rust's niche optimization while preserving identical `Debug` output and `StateEq` hashes/diffs.
 #[macro_export]

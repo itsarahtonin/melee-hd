@@ -206,7 +206,7 @@ pub fn sign_model(r: &Running) -> Option<DataRef> {
 /// A joint's spline (`jobj->u.spline`).
 fn spline_of(game: &Game, j: Option<JObjId>) -> Option<DataRef> {
     match game.objs.jobjs[j?].u {
-        jobj::Contents::Spline(s) => s,
+        jobj::Contents::Spline(s) => s.get(),
         _ => None,
     }
 }

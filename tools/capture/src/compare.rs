@@ -1116,18 +1116,18 @@ impl<'a> Comparer<'a> {
             self.check(
                 &path,
                 "scl",
-                j.scl
+                j.scl()
                     .map(|v| vec![v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]),
                 (scl != 0).then(|| floats(self, scl, 3)),
             );
             // A stack descriptor's key is a stack address in memory, which isn't data.
-            let id = j.id.filter(|&k| melee_sim::hsd::id::is_data_key(k));
+            let id = j.id.get().filter(|&k| melee_sim::hsd::id::is_data_key(k));
             self.check(&path, "id", id, self.data_ref_as(id, self.u32(t + 0x84)));
             let u = self.u32(t + 0x18);
             match j.u {
-                Contents::Spline(s) => self.check(&path, "contents", s, self.data_ref(u)),
+                Contents::Spline(s) => self.check(&path, "contents", s.get(), self.data_ref(u)),
                 Contents::Particles(s) => {
-                    self.check(&path, "contents", s, self.data_ref(u));
+                    self.check(&path, "contents", s.get(), self.data_ref(u));
                     // Which entries are still to spawn: the top bit of each entry's word.
                     let mut p = u;
                     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
@@ -1267,6 +1267,7 @@ impl<'a> Comparer<'a> {
             jo.map(|j| {
                 self.game.objs.jobjs[j]
                     .id
+                    .get()
                     .filter(|&k| melee_sim::hsd::id::is_data_key(k))
             }),
             (self.u32(t + 0x18) != 0).then(|| self.data_ref(self.u32(self.u32(t + 0x18) + 0x84))),

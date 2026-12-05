@@ -234,7 +234,7 @@ impl Meshes {
             let Some(p) = pool.get(h).filter(|_| !pool.is_free(h)) else {
                 continue;
             };
-            let (Some(verts), Some(display)) = (p.verts, p.display) else {
+            let (Some(verts), Some(display)) = (p.verts.get(), p.display.get()) else {
                 continue;
             };
             if p.ty() == melee_sim::hsd::pobj::SHAPEANIM || space.patch(display).is_some() {

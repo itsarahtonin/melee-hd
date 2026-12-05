@@ -446,37 +446,72 @@ fn extend_ends(
     (mem(x0), mem(y0), mem(x1), mem(y1))
 }
 
-/// Whether a floor or ceiling from (`x0`, `y0`) to (`x1`, `y1`) (its vertices; a floor raised
-/// by `y_offset`) lies too far from the segment's box `seg` (left, right, bottom, top) to be
-/// crossed: [`Surface::cross_r5`] of its extended ends finds nothing then. Both of
-/// `cross_r5`'s tests reject a line wholly beside the segment on either axis (by more than
-/// 0.0001 for a level line's height). The extension moves the first end by a unit and the
-/// second by (length + 1) / length units (its direction measured from the first end already
-/// moved: up to a thousand units for the shortest lines), so only lines at least a unit long
-/// are passed over, by a box four units wider each way, safe whatever the rounding. Never
-/// true for coordinates that aren't finite.
-fn misses_box(x0: f32, y0: f32, x1: f32, y1: f32, y_offset: f32, seg: [f64; 4]) -> bool {
+/// Prevalidated query box for [`Geometry::search_impl`] so floors and ceilings too far from the
+/// segment to cross skip [`extend_ends`] without re-validating the query bounds per candidate.
+/// Both of [`Surface::cross_r5`]'s tests reject a line wholly beside the segment on either axis
+/// (by more than 0.0001 for a level line's height). The extension moves the first end by a unit
+/// and the second by `(length + 1) / length` units (its direction measured from the first end
+/// already moved: up to a thousand units for the shortest lines), so only lines at least a unit
+/// long are passed over, by a box four units wider each way, safe whatever the rounding. Never
+/// constructed or true for coordinates that aren't finite.
+#[derive(Clone, Copy)]
+struct QueryBox {
+    seg: [f64; 4],
+    yo: f64,
+}
+
+impl QueryBox {
     const MARGIN: f64 = 4.0;
     const MAX_COORD: f64 = 1_048_576.0; // 2^20: keeps f32/fadds rounding well inside MARGIN
-    let v = [x0, y0, x1, y1, y_offset].map(f64::from);
-    if !v
+
+    #[inline]
+    fn new(ax: f32, ay: f32, bx: f32, by: f32, y_offset: f32) -> Option<Self> {
+        let [ax, ay, bx, by, yo] = [ax, ay, bx, by, y_offset].map(f64::from);
+        if ![ax, ay, bx, by, yo]
+            .iter()
+            .all(|x| x.is_finite() && x.abs() < Self::MAX_COORD)
+        {
+            return None;
+        }
+        let (seg_x0, seg_x1) = if ax < bx { (ax, bx) } else { (bx, ax) };
+        let (seg_y0, seg_y1) = if ay < by { (ay, by) } else { (by, ay) };
+        Some(Self {
+            seg: [seg_x0, seg_x1, seg_y0, seg_y1],
+            yo,
+        })
+    }
+
+    #[inline]
+    fn misses(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        let v = [x0, y0, x1, y1].map(f64::from);
+        if !v.iter().all(|x| x.is_finite() && x.abs() < Self::MAX_COORD) {
+            return false;
+        }
+        let [x0, y0, x1, y1] = v;
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        if dx * dx + dy * dy < 1.0 {
+            return false;
+        }
+        let (lo_x, hi_x) = if x0 < x1 { (x0, x1) } else { (x1, x0) };
+        let (lo_y, hi_y) = if y0 < y1 { (y0, y1) } else { (y1, y0) };
+        hi_x + Self::MARGIN < self.seg[0]
+            || lo_x - Self::MARGIN > self.seg[1]
+            || hi_y + self.yo + Self::MARGIN < self.seg[2]
+            || lo_y + self.yo - Self::MARGIN > self.seg[3]
+    }
+}
+
+#[cfg(test)]
+fn misses_box(x0: f32, y0: f32, x1: f32, y1: f32, y_offset: f32, seg: [f64; 4]) -> bool {
+    let yo = f64::from(y_offset);
+    if !seg
         .iter()
-        .chain(&seg)
-        .all(|x| x.is_finite() && x.abs() < MAX_COORD)
+        .chain(&[yo])
+        .all(|x| x.is_finite() && x.abs() < QueryBox::MAX_COORD)
     {
         return false;
     }
-    let [x0, y0, x1, y1, yo] = v;
-    let (dx, dy) = (x1 - x0, y1 - y0);
-    if dx * dx + dy * dy < 1.0 {
-        return false;
-    }
-    let (lo_x, hi_x) = if x0 < x1 { (x0, x1) } else { (x1, x0) };
-    let (lo_y, hi_y) = if y0 < y1 { (y0, y1) } else { (y1, y0) };
-    hi_x + MARGIN < seg[0]
-        || lo_x - MARGIN > seg[1]
-        || hi_y + yo + MARGIN < seg[2]
-        || lo_y + yo - MARGIN > seg[3]
+    QueryBox { seg, yo }.misses(x0, y0, x1, y1)
 }
 
 /// Precomputed bounds for [`Geometry::sweep`] so wall vertices whose remapped-to-current
@@ -599,9 +634,17 @@ impl<K: Kinds> Geometry<K> {
     }
 
     /// A floor's or ceiling's ends as [`Self::search_r5`] tests them: extended, a floor's
-    /// raised by `y_offset`.
-    fn tested_ends(&self, surface: Surface, id: i32, y_offset: f32) -> (f64, f64, f64, f64) {
-        let (x0, y0, x1, y1) = self.extended_ends(id);
+    /// raised by `y_offset`, reusing already-loaded vertices and continuation flags.
+    #[inline]
+    fn tested_ends_from(
+        surface: Surface,
+        a: (f32, f32),
+        b: (f32, f32),
+        has_prev: bool,
+        has_next: bool,
+        y_offset: f32,
+    ) -> (f64, f64, f64, f64) {
+        let (x0, y0, x1, y1) = extend_ends(a, b, has_prev, has_next);
         match surface {
             Surface::Floor => {
                 let y0 = mem(fp::fadds(reg(y0), reg(y_offset)));
@@ -610,6 +653,24 @@ impl<K: Kinds> Geometry<K> {
             }
             _ => (reg(x0), reg(y0), reg(x1), reg(y1)),
         }
+    }
+
+    /// A floor's or ceiling's ends as [`Self::search_r5`] tests them: extended, a floor's
+    /// raised by `y_offset`.
+    fn tested_ends(&self, surface: Surface, id: i32, y_offset: f32) -> (f64, f64, f64, f64) {
+        let line = &self.lines[id as usize];
+        let (a, b) = (
+            self.vertices[line.v0 as usize].pos,
+            self.vertices[line.v1 as usize].pos,
+        );
+        Self::tested_ends_from(
+            surface,
+            (a.x, a.y),
+            (b.x, b.y),
+            self.prev_of(line) != -1,
+            self.next_of(line) != -1,
+            y_offset,
+        )
     }
 
     /// The search all four static surface checks share: the hit nearest the segment's start
@@ -666,9 +727,13 @@ impl<K: Kinds> Geometry<K> {
         if !already_checked {
             self.check_bounding_segment(ax, ay, bx, by);
         }
-        // The segment's box, to pass over the floors and ceilings it can't cross without
-        // extending their ends ([`misses_box`]).
-        let seg = [ax.min(bx), ax.max(bx), ay.min(by), ay.max(by)].map(f64::from);
+        // Pre-validate the segment's box once so floors and ceilings too far to cross skip
+        // extending their ends ([`QueryBox::misses`]).
+        let query_box = match surface {
+            Surface::Floor => QueryBox::new(ax, ay, bx, by, y_offset),
+            Surface::Ceiling => QueryBox::new(ax, ay, bx, by, 0.0),
+            Surface::LeftWall | Surface::RightWall => None,
+        };
         let (ax, ay, bx, by) = (reg(ax), reg(ay), reg(bx), reg(by));
         let mut min_dist2 = f64::from(f32::MAX);
         let mut best = None;
@@ -682,30 +747,34 @@ impl<K: Kinds> Geometry<K> {
                 {
                     continue;
                 }
-                if line_skip == id || !searchable(self.lines[l].flags, surface.kind()) {
+                let line = &self.lines[l];
+                if line_skip == id || !searchable(line.flags, surface.kind()) {
                     continue;
                 }
+                let (a, b) = (
+                    self.vertices[line.v0 as usize].pos,
+                    self.vertices[line.v1 as usize].pos,
+                );
                 let (x0, y0, x1, y1) = match surface {
                     Surface::Floor | Surface::Ceiling => {
-                        let line = &self.lines[l];
-                        let (a, b) = (
-                            self.vertices[line.v0 as usize].pos,
-                            self.vertices[line.v1 as usize].pos,
-                        );
-                        let yo = if surface == Surface::Floor {
-                            y_offset
-                        } else {
-                            0.0
-                        };
-                        if misses_box(a.x, a.y, b.x, b.y, yo, seg) {
+                        if query_box.is_some_and(|q| q.misses(a.x, a.y, b.x, b.y)) {
                             if NEED_R5 {
                                 passed = Some(id);
                             }
                             continue;
                         }
-                        self.tested_ends(surface, id, y_offset)
+                        Self::tested_ends_from(
+                            surface,
+                            (a.x, a.y),
+                            (b.x, b.y),
+                            self.prev_of(line) != -1,
+                            self.next_of(line) != -1,
+                            y_offset,
+                        )
                     }
-                    Surface::LeftWall | Surface::RightWall => self.line_ends(id),
+                    Surface::LeftWall | Surface::RightWall => {
+                        (reg(a.x), reg(a.y), reg(b.x), reg(b.y))
+                    }
                 };
                 if NEED_R5 {
                     passed = None;
@@ -725,7 +794,7 @@ impl<K: Kinds> Geometry<K> {
                     best = Some(Hit {
                         pos: Vec3::new(copy(ix), copy(iy), 0.0),
                         line: id,
-                        flags: u32::from(self.lines[l].lo_flags),
+                        flags: u32::from(line.lo_flags),
                         normal: if sloped {
                             Self::normal(x0, y0, x1, y1)
                         } else {
@@ -765,14 +834,14 @@ impl<K: Kinds> Geometry<K> {
         if !already_checked {
             self.check_bounding_segment(ax, ay, bx, by);
         }
-        let (old_x, old_y) = (reg(ax), reg(ay));
-        let (bx, by) = (reg(bx), reg(by));
-        let seg = [old_x.min(bx), old_x.max(bx), old_y.min(by), old_y.max(by)];
         let yo_cull = if matches!(surface, Surface::Floor) {
             y_offset
         } else {
             0.0
         };
+        let query_box = QueryBox::new(ax, ay, bx, by, yo_cull);
+        let (old_x, old_y) = (reg(ax), reg(ay));
+        let (bx, by) = (reg(bx), reg(by));
         let mut min_dist2 = f64::from(f32::MAX);
         let mut best = None;
         for joint in self.searched_joints(joint_skip, joint_only) {
@@ -784,37 +853,37 @@ impl<K: Kinds> Geometry<K> {
                 {
                     continue;
                 }
-                if line_skip == id || !searchable(self.lines[l].flags, surface.kind()) {
+                let line = &self.lines[l];
+                if line_skip == id || !searchable(line.flags, surface.kind()) {
                     continue;
                 }
-                if !moving {
-                    let line = &self.lines[l];
-                    let (a, b) = (
-                        self.vertices[line.v0 as usize].pos,
-                        self.vertices[line.v1 as usize].pos,
-                    );
-                    if misses_box(a.x, a.y, b.x, b.y, yo_cull, seg) {
-                        continue;
-                    }
+                let v0 = &self.vertices[line.v0 as usize];
+                let v1 = &self.vertices[line.v1 as usize];
+                let (a, b) = (v0.pos, v1.pos);
+                if !moving && query_box.is_some_and(|q| q.misses(a.x, a.y, b.x, b.y)) {
+                    continue;
                 }
                 let (x0, y0, x1, y1) = match surface {
                     Surface::Floor => {
-                        let (x0, y0, x1, y1) = self.line_ends(id);
+                        let (x0, y0, x1, y1) = (reg(a.x), reg(a.y), reg(b.x), reg(b.y));
                         let yo = reg(y_offset);
                         (x0, fp::fadds(yo, y0), x1, fp::fadds(yo, y1))
                     }
                     Surface::Ceiling => {
-                        let (x0, y0, x1, y1) = self.extended_ends(id);
+                        let (x0, y0, x1, y1) = extend_ends(
+                            (a.x, a.y),
+                            (b.x, b.y),
+                            self.prev_of(line) != -1,
+                            self.next_of(line) != -1,
+                        );
                         (reg(x0), reg(y0), reg(x1), reg(y1))
                     }
-                    Surface::LeftWall | Surface::RightWall => self.line_ends(id),
+                    Surface::LeftWall | Surface::RightWall => {
+                        (reg(a.x), reg(a.y), reg(b.x), reg(b.y))
+                    }
                 };
                 let (ax, ay) = if moving {
-                    let line = &self.lines[l];
-                    let (p0, p1) = (
-                        self.vertices[line.v0 as usize].prev,
-                        self.vertices[line.v1 as usize].prev,
-                    );
+                    let (p0, p1) = (v0.prev, v1.prev);
                     let (x, y) = remap(
                         reg(p0.x),
                         reg(p0.y),

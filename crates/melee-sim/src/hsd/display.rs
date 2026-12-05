@@ -632,7 +632,7 @@ pub fn jobj_disp(
     match objs.jobjs[j].u {
         Contents::DObjs(_) => jobj_disp_dobj(objs, data, j, vmtx, trsp, rendermode),
         Contents::Particles(list) if objs.jobj.sptcl => {
-            let mut entry = list;
+            let mut entry = list.get();
             while let Some(e) = entry {
                 if objs.jobj.pending_ptcl.contains(&e) {
                     let w = data.u32(e.at(4));

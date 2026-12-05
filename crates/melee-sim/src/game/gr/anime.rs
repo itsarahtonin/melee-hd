@@ -370,7 +370,7 @@ pub fn add_tex_anim(
     let old = objs.tobjs[t].aobj;
     if let Some(a) = reload(objs, data, old, data.ptr(ta.at(8))) {
         objs.tobjs[t].aobj = a;
-        objs.tobjs[t].imagetbl = data.ptr(ta.at(0xC));
+        objs.tobjs[t].imagetbl = data.ptr(ta.at(0xC)).into();
     }
 }
 

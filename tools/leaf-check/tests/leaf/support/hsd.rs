@@ -158,7 +158,7 @@ impl Hsd {
                 assert_ne!(tj, 0, "{what}: ours binds a joint, theirs none");
                 let jo = &self.objs.jobjs[j];
                 let mut ours = vec![
-                    jo.id.map_or(0, |d| data.addr + d.offset),
+                    jo.id.get().map_or(0, |d| data.addr + d.offset),
                     u32::from(jo.ref_count),
                     jo.flags,
                 ];

@@ -56,7 +56,7 @@ fn placing_joint(r: &mut Running) -> JObjId {
     let j = jobj::alloc(&mut r.game.objs);
     let o = &mut r.game.objs.jobjs[j];
     o.mtx = Mtx34::IDENTITY;
-    o.scl = None;
+    o.set_scl(None);
     j
 }
 

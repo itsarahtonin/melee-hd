@@ -551,7 +551,7 @@ pub fn make_model(r: &mut Running, gobj: GObjId) {
         None => {
             let j = jobj::alloc(&mut r.game.objs);
             r.game.objs.jobjs[j].mtx = crate::mtx::Mtx34::IDENTITY;
-            r.game.objs.jobjs[j].scl = None;
+            r.game.objs.jobjs[j].set_scl(None);
             j
         }
     };

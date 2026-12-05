@@ -1035,7 +1035,7 @@ fn drawable(s: &Sides, m: MObjId) -> bool {
         if !paletted(format) {
             return true;
         }
-        match (o.tlut_no, o.tluttbl) {
+        match (o.tlut_no, o.tluttbl()) {
             (0xFF, _) => o.tlut.is_some(),
             (n, Some(tb)) => {
                 u16::from(n) < tb.len && s.archives.ptr(tb.table.at(4 * u32::from(n))).is_some()

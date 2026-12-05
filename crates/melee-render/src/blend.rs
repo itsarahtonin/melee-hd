@@ -39,6 +39,7 @@
 
 use crate::cosmetic::{PassCameras, Unshake};
 use crate::gx::enums::{GX_MIRROR, GX_REPEAT};
+#[cfg(test)]
 use melee_data::archive::DataRef;
 use melee_sim::game::state::{Game, Obj};
 use melee_sim::hsd::Objects;
@@ -114,7 +115,7 @@ struct Joint {
     /// Allocation generation of the joint's pool slot when A was captured.
     alloc_gen: u16,
     /// The descriptor the joint was loaded from, which a reused handle rarely shares.
-    id: Option<DataRef>,
+    id: melee_sim::hsd::pool::OptDataRef,
     mtx: Mtx34,
     /// Its rotation about z, which a rotating billboard turns by.
     rotate_z: f32,
@@ -157,7 +158,7 @@ struct TexObj {
     stamp: u32,
     alloc_gen: u16,
     imagedesc: Option<ImageRef>,
-    imagetbl: Option<DataRef>,
+    imagetbl: melee_sim::hsd::pool::OptDataRef,
     wrap_s: u32,
     wrap_t: u32,
     mtx: Mtx34,
@@ -1676,7 +1677,7 @@ mod tests {
         let mut game = Game::default();
         let objs = &mut game.objs;
         let desc = |offset| {
-            Some(DataRef {
+            melee_sim::hsd::pool::OptDataRef::some(DataRef {
                 archive: ArchiveId(0),
                 offset,
             })
@@ -1690,10 +1691,10 @@ mod tests {
         };
         let pobj = PObjId::new(objs.pobjs.pool.alloc(PObj {
             next: None,
-            verts: None,
+            verts: melee_sim::hsd::pool::OptDataRef::NONE,
             flags: 0,
             n_display: 0,
-            display: None,
+            display: melee_sim::hsd::pool::OptDataRef::NONE,
             u: Binding::Skin(None),
             class: Default::default(),
         }));
@@ -1988,10 +1989,10 @@ mod tests {
         let jobj = JObjId::new(game.objs.jobjs.pool.alloc(JObj::default()));
         let pobj = PObjId::new(game.objs.pobjs.pool.alloc(PObj {
             next: None,
-            verts: None,
+            verts: melee_sim::hsd::pool::OptDataRef::NONE,
             flags: 0,
             n_display: 0,
-            display: None,
+            display: melee_sim::hsd::pool::OptDataRef::NONE,
             u: Binding::Skin(None),
             class: Default::default(),
         }));
@@ -2024,11 +2025,11 @@ mod tests {
         assert_eq!(blend.tobj(&game.objs, tobj), uv_mtx(0.0, 0.14));
 
         // Animated flipbook texture (shared imagetbl) advancing image while scrolling -> blends.
-        let tbl1 = Some(DataRef {
+        let tbl1 = melee_sim::hsd::pool::OptDataRef::some(DataRef {
             archive: ArchiveId(0),
             offset: 0x100,
         });
-        let tbl2 = Some(DataRef {
+        let tbl2 = melee_sim::hsd::pool::OptDataRef::some(DataRef {
             archive: ArchiveId(0),
             offset: 0x200,
         });
@@ -2416,17 +2417,17 @@ mod tests {
                 let joint = |objs: &mut Objects, x: f32, id| {
                     JObjId::new(objs.jobjs.pool.alloc(JObj {
                         mtx: trs(x, 0.0, [1.0; 3]),
-                        id: desc(id),
+                        id: desc(id).into(),
                         ..JObj::default()
                     }))
                 };
                 let new_pobj = |objs: &mut Objects| {
                     PObjId::new(objs.pobjs.pool.alloc(PObj {
                         next: None,
-                        verts: None,
+                        verts: melee_sim::hsd::pool::OptDataRef::NONE,
                         flags: 0,
                         n_display: 0,
-                        display: None,
+                        display: melee_sim::hsd::pool::OptDataRef::NONE,
                         u: Binding::Skin(None),
                         class: Default::default(),
                     }))
@@ -2486,7 +2487,7 @@ mod tests {
                 // Free and reallocate the exact same JObj slot with the same descriptor `d0`.
                 game.objs.jobjs.pool.free(j.raw());
                 let j2 = JObjId::new(game.objs.jobjs.pool.alloc(JObj {
-                    id: d0,
+                    id: d0.into(),
                     mtx: trs(1.0, 0.0, [1.0; 3]),
                     ..Default::default()
                 }));
@@ -2624,10 +2625,10 @@ mod tests {
                 let d = DObjId::new(game.objs.dobjs.pool.alloc(Default::default()));
                 let p = PObjId::new(game.objs.pobjs.pool.alloc(melee_sim::hsd::pobj::PObj {
                     next: None,
-                    verts: None,
+                    verts: melee_sim::hsd::pool::OptDataRef::NONE,
                     flags: 0,
                     n_display: 0,
-                    display: None,
+                    display: melee_sim::hsd::pool::OptDataRef::NONE,
                     u: Binding::Skin(None),
                     class: Default::default(),
                 }));
