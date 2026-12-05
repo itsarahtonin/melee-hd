@@ -389,31 +389,33 @@ impl Renderer {
         self.queue.drain();
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        // A lost device reads zeros (`lost`).
-        let data = match lost::wait(&self.device).then(|| slice.get_mapped_range()) {
+        // A lost device reads zeros (`lost`). Downsample directly from the mapped slice when
+        // scaled or padded instead of allocating and copying the full scaled image (up to ~32 MiB
+        // at 4K) into a temporary Vec.
+        let unscaled_exact = self.scale == 1 && self.width == EFB_WIDTH && row == width * 4;
+        match lost::wait(&self.device).then(|| slice.get_mapped_range()) {
             Some(Ok(d)) => {
-                let data = d.to_vec();
+                let out = if unscaled_exact {
+                    d.to_vec()
+                } else {
+                    let s = self.scale as usize;
+                    let (w, h) = (EFB_WIDTH as usize, EFB_HEIGHT as usize);
+                    let mut out = vec![0u8; w * h * 4];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let px = (self.px_x(x as u32) + self.px_x(x as u32 + 1)) as usize / 2;
+                            let at = (y * s + s / 2) * row as usize + px * 4;
+                            out[(y * w + x) * 4..][..4].copy_from_slice(&d[at..at + 4]);
+                        }
+                    }
+                    out
+                };
                 drop(d);
                 buffer.unmap();
-                data
+                out
             }
-            _ => vec![0; (row * height) as usize],
-        };
-        if self.scale == 1 && self.width == EFB_WIDTH && row == width * 4 {
-            return data;
+            _ => vec![0; (EFB_WIDTH * EFB_HEIGHT * 4) as usize],
         }
-        // At the console's size: each pixel the scaled block's middle sample.
-        let s = self.scale as usize;
-        let (w, h) = (EFB_WIDTH as usize, EFB_HEIGHT as usize);
-        let mut out = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let px = (self.px_x(x as u32) + self.px_x(x as u32 + 1)) as usize / 2;
-                let at = (y * s + s / 2) * row as usize + px * 4;
-                out[(y * w + x) * 4..][..4].copy_from_slice(&data[at..at + 4]);
-            }
-        }
-        out
     }
 
     /// The EFB's depth, read back as encode.rs takes it for a depth copy: RGBA rows of 640, each
@@ -439,17 +441,23 @@ impl Renderer {
     pub(crate) fn read_texture(&self, texture: &wgpu::Texture, width: u32, height: u32) -> Vec<u8> {
         let row = width * 4;
         let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frame readback"),
-            size: u64::from(padded * height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let size = u64::from(padded * height);
+        let mut cached = self.texture_readback.borrow_mut();
+        if cached.as_ref().is_none_or(|(s, _)| *s != size) {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("frame readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            *cached = Some((size, buffer));
+        }
+        let buffer = &cached.as_ref().unwrap().1;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
+                buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded),
@@ -509,5 +517,6 @@ impl Renderer {
         self.known = Known::new();
         (self.scale, self.width) = (scale, width);
         self.efb_readback = None;
+        self.texture_readback.get_mut().take();
     }
 }

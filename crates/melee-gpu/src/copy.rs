@@ -283,11 +283,28 @@ pub(crate) fn encode_texels(c: &Copied, texels: &[u8]) -> Vec<(u32, Vec<u8>)> {
 /// that hash was last confirmed unchanged. The game never sees what a copy writes (the renderer
 /// keeps it), so memory that later hashes differently was written over by the game, and on
 /// hardware the copy would be gone.
-#[derive(Default)]
 pub(crate) struct Footprints {
     entries: FxHashMap<u32, (Footprint, u64, u64, Option<u64>)>,
+    /// Physical-space bounding envelope (`[min_start, max_end)`) over all active entries so
+    /// per-draw range checks short-circuit in two comparisons for unrelated textures.
+    min_start: u64,
+    max_end: u64,
+    /// Same-frame verification set used only when `mem.write_generation()` is `None`; generation-
+    /// tracked memory compares `verified_gen == write_gen` directly so mid-frame writes are caught.
     checked: FxHashSet<u32>,
     scratch: Vec<u8>,
+}
+
+impl Default for Footprints {
+    fn default() -> Self {
+        Footprints {
+            entries: FxHashMap::default(),
+            min_start: u64::MAX,
+            max_end: 0,
+            checked: FxHashSet::default(),
+            scratch: Vec::new(),
+        }
+    }
 }
 
 fn hash_footprint(f: &Footprint, mem: &dyn Memory, scratch: &mut Vec<u8>) -> u64 {
@@ -328,19 +345,74 @@ fn hash_footprint(f: &Footprint, mem: &dyn Memory, scratch: &mut Vec<u8>) -> u64
 }
 
 impl Footprints {
+    fn expand_bounds(&mut self, s: u32, e: u32) {
+        if s >= e {
+            return;
+        }
+        for (ps, pe) in crate::phys_segments(s, u64::from(e - s)) {
+            if ps < pe {
+                self.min_start = self.min_start.min(ps);
+                self.max_end = self.max_end.max(pe);
+            }
+        }
+    }
+
+    fn recompute_bounds(&mut self) {
+        self.min_start = u64::MAX;
+        self.max_end = 0;
+        for (f, _, _, _) in self.entries.values() {
+            let (s, e) = f.span();
+            if s < e {
+                for (ps, pe) in crate::phys_segments(s, u64::from(e - s)) {
+                    if ps < pe {
+                        self.min_start = self.min_start.min(ps);
+                        self.max_end = self.max_end.max(pe);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn may_overlap_range(&self, start: u32, end: u32) -> bool {
+        if self.entries.is_empty() || start >= end {
+            return false;
+        }
+        crate::phys_segments(start, u64::from(end - start))
+            .into_iter()
+            .any(|(s, e)| s < e && e > self.min_start && s < self.max_end)
+    }
+
     /// Notes copy number `copy` to `f`, with the memory under it as it stands.
     pub fn record(&mut self, f: Footprint, copy: u64, mem: &dyn Memory) {
         let write_gen = mem.write_generation();
         let hash = hash_footprint(&f, mem, &mut self.scratch);
         self.checked.remove(&f.address);
-        self.entries.insert(f.address, (f, copy, hash, write_gen));
+        let (s, e) = f.span();
+        let prev = self.entries.insert(f.address, (f, copy, hash, write_gen));
+        match prev.map(|(pf, _, _, _)| pf.span()) {
+            Some((ps, pe)) if (ps, pe) == (s, e) => {}
+            Some(_) => self.recompute_bounds(),
+            None => self.expand_bounds(s, e),
+        }
+    }
+
+    /// Retires the footprint at `address` if it still belongs to copy number `copy` (used when an
+    /// unmaterialized GPU copy ages out so dead destinations do not accumulate).
+    pub fn remove_if_copy(&mut self, address: u32, copy: u64) {
+        if self.entries.get(&address).is_some_and(|e| e.1 == copy) {
+            self.entries.remove(&address);
+            self.checked.remove(&address);
+            self.recompute_bounds();
+        }
     }
 
     /// Forgets the copies that reach into `start..end` (wrapping modulo `PHYS_SPACE`).
     pub fn forget(&mut self, start: u32, end: u32) {
-        if start >= end {
+        if !self.may_overlap_range(start, end) {
             return;
         }
+        let before = self.entries.len();
         let checked = &mut self.checked;
         self.entries.retain(|addr, (f, _, _, _)| {
             if f.overlaps_range(start, end) {
@@ -350,6 +422,9 @@ impl Footprints {
                 true
             }
         });
+        if self.entries.len() != before {
+            self.recompute_bounds();
+        }
     }
 
     /// Forgets which copies were found unchanged: the game's memory may have changed since
@@ -368,23 +443,27 @@ impl Footprints {
     #[cfg(test)]
     pub fn take_if_overwritten(&mut self, address: u32, mem: &dyn Memory) -> Option<Gone> {
         let (f, copy, hash, verified_gen) = *self.entries.get(&address)?;
-        if self.checked.contains(&address) {
-            return None;
-        }
         let write_gen = mem.write_generation();
-        if write_gen.is_some() && verified_gen == write_gen {
-            self.checked.insert(address);
+        if write_gen.is_some() {
+            if verified_gen == write_gen {
+                return None;
+            }
+        } else if self.checked.contains(&address) {
             return None;
         }
         if hash_footprint(&f, mem, &mut self.scratch) == hash {
             if let Some(entry) = self.entries.get_mut(&address) {
                 entry.3 = write_gen;
             }
-            self.checked.insert(address);
+            if write_gen.is_none() {
+                self.checked.insert(address);
+            }
             return None;
         }
         let gone = Gone::of(&f, copy);
         self.entries.remove(&address);
+        self.checked.remove(&address);
+        self.recompute_bounds();
         Some(gone)
     }
 
@@ -396,54 +475,75 @@ impl Footprints {
         end: u32,
         mem: &dyn Memory,
     ) -> Vec<Gone> {
-        if self.entries.is_empty() || start >= end {
+        if !self.may_overlap_range(start, end) {
             return Vec::new();
         }
         let write_gen = mem.write_generation();
         let mut gone = Vec::new();
+        let mut removed = Vec::new();
         let checked = &mut self.checked;
         let scratch = &mut self.scratch;
-        self.entries.retain(|addr, (f, copy, hash, verified_gen)| {
-            if checked.contains(addr) || !f.overlaps_range(start, end) {
-                return true;
+        for (&addr, (f, copy, hash, verified_gen)) in &mut self.entries {
+            if !f.overlaps_range(start, end) {
+                continue;
             }
-            if write_gen.is_some() && *verified_gen == write_gen {
-                checked.insert(*addr);
-                return true;
+            if write_gen.is_some() {
+                if *verified_gen == write_gen {
+                    continue;
+                }
+            } else if checked.contains(&addr) {
+                continue;
             }
             if hash_footprint(f, mem, scratch) == *hash {
                 *verified_gen = write_gen;
-                checked.insert(*addr);
-                true
+                if write_gen.is_none() {
+                    checked.insert(addr);
+                }
             } else {
+                removed.push(addr);
                 gone.push(Gone::of(f, *copy));
-                false
             }
-        });
+        }
+        if !removed.is_empty() {
+            for addr in removed {
+                self.entries.remove(&addr);
+                self.checked.remove(&addr);
+            }
+            self.recompute_bounds();
+        }
         gone
     }
 
     /// Forgets the copies whose memory the game has written since, returning their invalidations.
     pub fn take_overwritten(&mut self, mem: &dyn Memory) -> Vec<Gone> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
         let mut gone = Vec::new();
         let write_gen = mem.write_generation();
-        let checked = &self.checked;
+        let before = self.entries.len();
+        let checked = &mut self.checked;
         let scratch = &mut self.scratch;
         self.entries.retain(|addr, (f, copy, hash, verified_gen)| {
-            if checked.contains(addr) {
-                return true;
-            }
-            if write_gen.is_some() && *verified_gen == write_gen {
+            if write_gen.is_some() {
+                if *verified_gen == write_gen {
+                    return true;
+                }
+            } else if checked.contains(addr) {
                 return true;
             }
             let same = hash_footprint(f, mem, scratch) == *hash;
             if same {
                 *verified_gen = write_gen;
             } else {
+                checked.remove(addr);
                 gone.push(Gone::of(f, *copy));
             }
             same
         });
+        if self.entries.len() != before {
+            self.recompute_bounds();
+        }
         gone
     }
 }

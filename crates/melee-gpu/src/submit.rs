@@ -101,9 +101,12 @@ impl Ordered {
         if self.thread.is_some() {
             return;
         }
+        const MAX_SPARE_BUFS: usize = 8;
+        const MAX_SPARE_BYTES: usize = 256 << 10;
+        const MAX_SPARE_WORDS: usize = MAX_SPARE_BYTES / 4;
         let (tx, rx) = mpsc::channel::<Op>();
-        let (spare_tx, spare) = mpsc::channel();
-        let (words_tx, spare_words) = mpsc::channel();
+        let (spare_tx, spare) = mpsc::sync_channel(MAX_SPARE_BUFS);
+        let (words_tx, spare_words) = mpsc::sync_channel(MAX_SPARE_BUFS);
         let queue = self.queue.clone();
         let times: Arc<[AtomicU64; 5]> = Arc::default();
         let spent = times.clone();
@@ -124,10 +127,15 @@ impl Ordered {
                             add(0, t);
                             spent[3].fetch_add(1, Ordering::Relaxed);
                             spent[4].fetch_add(data.bytes().len() as u64, Ordering::Relaxed);
-                            let _ = match data {
-                                Data::Bytes(b) => spare_tx.send(b).is_ok(),
-                                Data::Words(w) => words_tx.send(w).is_ok(),
-                            };
+                            match data {
+                                Data::Bytes(b) if b.capacity() <= MAX_SPARE_BYTES => {
+                                    let _ = spare_tx.try_send(b);
+                                }
+                                Data::Words(w) if w.capacity() <= MAX_SPARE_WORDS => {
+                                    let _ = words_tx.try_send(w);
+                                }
+                                _ => {}
+                            }
                         }
                         Op::Submit(encoder) => {
                             let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);

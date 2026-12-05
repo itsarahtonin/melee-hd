@@ -894,3 +894,82 @@ fn non_base_sample_invalidates_overwritten_efb_copy() {
         "overwritten EFB copy must be forgotten rather than materialized as stale pixels"
     );
 }
+
+/// For generation-tracked memory (`write_generation().is_some()`), a same-frame host write that
+/// advances the generation must invalidate an already-verified footprint on the very next sample
+/// instead of being bypassed by a frame-scoped `checked` set.
+#[test]
+fn same_frame_write_generation_change_invalidates_verified_footprint() {
+    use std::cell::{Cell, RefCell};
+    struct GenRam {
+        bytes: RefCell<Vec<u8>>,
+        gen_counter: Cell<u64>,
+    }
+    impl melee_gx::Memory for GenRam {
+        fn read(&self, phys: u32, out: &mut [u8]) {
+            let at = phys as usize;
+            out.copy_from_slice(&self.bytes.borrow()[at..at + out.len()]);
+        }
+        fn write_generation(&self) -> Option<u64> {
+            Some(self.gen_counter.get())
+        }
+    }
+    let ram = GenRam {
+        bytes: RefCell::new(vec![0x22; 0x4000]),
+        gen_counter: Cell::new(1),
+    };
+    let mut fp = copy::Footprints::default();
+    let f = copy::Footprint {
+        address: 0x1000,
+        stride: 128,
+        row_bytes: 128,
+        rows: 4,
+    };
+    fp.record(f, 0, &ram);
+    // Mid-frame check at generation 1: unchanged.
+    assert!(
+        fp.take_overwritten_in_range(0x1000, 0x1200, &ram)
+            .is_empty()
+    );
+    // Same-frame host write bumps generation to 2; must be caught before new_frame().
+    ram.bytes.borrow_mut()[0x1080] = 0x77;
+    ram.gen_counter.set(2);
+    let gone = fp.take_overwritten_in_range(0x1000, 0x1200, &ram);
+    assert_eq!(gone.len(), 1);
+    assert!(fp.is_empty());
+}
+
+/// Expiring an unmaterialized GPU copy in `Renderer::evict` also retires its footprint entry so
+/// dead historical destinations do not accumulate.
+#[test]
+fn evicting_expired_gpu_copy_retires_its_footprint() {
+    use melee_gx::{Memory, Sink};
+    struct ZeroMem;
+    impl Memory for ZeroMem {
+        fn read(&self, _phys: u32, out: &mut [u8]) {
+            out.fill(0);
+        }
+    }
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    let addr = 0x0004_0000;
+    let mut s = State::new();
+    s.bp[0x43] = 0;
+    s.bp[0x4A] = 15 | (15 << 10);
+    s.bp[0x4B] = addr >> 5;
+    s.bp[0x4D] = (4 * 32) >> 5;
+    let copy_val = (4 * 2) << 3 | 0x52 << 24;
+    r.copy(&s, copy_val, &ZeroMem);
+    assert!(r.gpu_copies.contains_key(&addr));
+    assert!(!r.footprints.is_empty());
+
+    // Advance past COPY_KEPT_FOR and evict: both the GPU copy and its footprint must retire.
+    r.frame += crate::textures::COPY_KEPT_FOR + 1;
+    r.evict();
+    assert!(!r.gpu_copies.contains_key(&addr));
+    assert!(
+        r.footprints.is_empty(),
+        "expired GPU copy footprint should be retired on eviction"
+    );
+}

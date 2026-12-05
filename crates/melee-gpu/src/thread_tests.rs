@@ -64,6 +64,7 @@ fn copies_to_memory_returns_written_rows_with_before_snapshot() {
         depth: Some(0x80_0000),
     };
     let mut t = Threaded::spawn_synced(r);
+    t.set_keep_before(true);
     let ram = Ram(RefCell::new(vec![0x5A; 0x20_0000]));
     let addr = 0x0004_0000;
     // Format 4 (RGB565) is kept on the GPU unless also written back via `copies_to_memory`.

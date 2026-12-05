@@ -244,6 +244,9 @@ pub struct Threaded {
     texture_scratch: Vec<u8>,
     /// Copies to textures sent.
     copies: u64,
+    /// Whether to capture pre-copy memory snapshots for `Written::before` (opt-in; production
+    /// callers only read `Written::address` and `Written::bytes`).
+    keep_before: bool,
     /// The memory under each copy the renderer encodes into memory, as the copy found it, by
     /// which copy it is: its first byte's physical address and the bytes to its last.
     before: VecDeque<(u64, u32, Vec<u8>)>,
@@ -399,6 +402,7 @@ impl Threaded {
             on_cpu,
             texture_scratch: Vec::new(),
             copies,
+            keep_before: false,
             before: VecDeque::new(),
             spare_before: Vec::new(),
             copies_to_memory,
@@ -406,6 +410,14 @@ impl Threaded {
             efb_width,
             gpu_transforms,
             waited: std::time::Duration::ZERO,
+        }
+    }
+
+    /// Enables or disables capturing pre-copy memory snapshots in `Written::before`.
+    pub fn set_keep_before(&mut self, keep: bool) {
+        self.keep_before = keep;
+        if !keep {
+            self.before.clear();
         }
     }
 
@@ -676,7 +688,10 @@ impl Sink for Threaded {
             let entry = self.before.pop_front_if(|b| b.0 == copy);
             for (at, bytes) in rows {
                 let before = entry.as_ref().and_then(|(_, start, before)| {
-                    let from = (at & crate::PHYS_MASK).wrapping_sub(*start) as usize;
+                    // Wrap row offset inside the 26-bit physical address space so copies wrapping
+                    // past `0x0400_0000` still locate their pre-copy bytes.
+                    let from =
+                        ((at & crate::PHYS_MASK).wrapping_sub(*start) & crate::PHYS_MASK) as usize;
                     before.get(from..from + bytes.len()).map(Vec::from)
                 });
                 out.push(melee_gx::Written {
@@ -710,14 +725,23 @@ impl Sink for Threaded {
             self.footprints.new_frame();
         } else if let Some(f) = copy::footprint(state, value) {
             // Expire stale mirror entries before overlap routing so a copy already dropped by
-            // `Renderer::evict` never triggers a bogus `on_cpu` marker on a later overlapping copy.
+            // `Renderer::evict` never triggers a bogus `on_cpu` marker on a later overlapping copy,
+            // and retire their footprints so dead destinations do not accumulate.
             let frames = self.frames;
-            self.gpu_copies
-                .retain(|_, c| !crate::textures::copy_expired(c.last_used, frames));
+            let footprints = &mut self.footprints;
+            self.gpu_copies.retain(|&addr, c| {
+                if crate::textures::copy_expired(c.last_used, frames) {
+                    footprints.remove_if_copy(addr, c.copy);
+                    false
+                } else {
+                    true
+                }
+            });
             let request = copy::request(state, value);
-            if request
-                .as_ref()
-                .is_none_or(|r| self.copies_to_memory.contains(&r.format))
+            if self.keep_before
+                && request
+                    .as_ref()
+                    .is_none_or(|r| self.copies_to_memory.contains(&r.format))
             {
                 let (start, end) = f.span();
                 let start = start & crate::PHYS_MASK;
@@ -950,7 +974,9 @@ impl Threaded {
                     self.gpu_copies.remove(&image.address);
                     self.on_cpu.insert(image.address, entry);
                 } else {
+                    let copy = c.copy;
                     self.gpu_copies.remove(&image.address);
+                    self.footprints.remove_if_copy(image.address, copy);
                 }
             }
             // Any remaining GPU copy overlapping the sampled byte range will be materialized on
@@ -968,7 +994,9 @@ impl Threaded {
                 }
                 for (addr, expired, entry) in overlapping {
                     self.gpu_copies.remove(&addr);
-                    if !expired {
+                    if expired {
+                        self.footprints.remove_if_copy(addr, entry.1);
+                    } else {
                         self.on_cpu.insert(addr, entry);
                     }
                 }

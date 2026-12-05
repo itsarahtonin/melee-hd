@@ -435,6 +435,7 @@ pub struct Renderer {
     uniform_buffer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     /// Reusable `MAP_READ` staging buffer for `read_efb`, keyed by byte size.
     efb_readback: Option<(u64, wgpu::Buffer)>,
+    texture_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     textures: Vec<Option<TexEntry>>,
     texture_ids: FxHashMap<TexKey, u32>,
     /// Each texture by what it's decoded from, wherever it is ([`Content`]): a texture prepared
@@ -754,6 +755,7 @@ impl Renderer {
             index_buffer: None,
             uniform_buffer: None,
             efb_readback: None,
+            texture_readback: std::cell::RefCell::new(None),
             textures: Vec::new(),
             texture_ids: FxHashMap::default(),
             by_content: FxHashMap::default(),

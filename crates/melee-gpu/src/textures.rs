@@ -1210,7 +1210,8 @@ impl Renderer {
             if expired_copy {
                 let frame = self.frame;
                 let textures = &mut self.textures;
-                self.gpu_copies.retain(|_, c| {
+                let footprints = &mut self.footprints;
+                self.gpu_copies.retain(|&addr, c| {
                     let used =
                         c.id.and_then(|id| textures.get(id as usize).and_then(Option::as_ref))
                             .or_else(|| {
@@ -1226,6 +1227,7 @@ impl Renderer {
                         if let Some((s, _)) = c.scaled {
                             textures[s as usize].take();
                         }
+                        footprints.remove_if_copy(addr, c.copy);
                         false
                     } else {
                         true
