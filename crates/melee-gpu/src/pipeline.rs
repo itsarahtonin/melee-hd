@@ -461,7 +461,7 @@ pub(crate) fn alpha_passes(at: u32, a: u32) -> bool {
 /// together on every shader thread and this one; a command only the uber shader draws waits for
 /// its own. Nothing to do once every uber pipeline asked for is made.
 pub(crate) fn ready(commands: &[Command], tev: &mut tev::Specializer) {
-    if !tev.uber_pending() && !tev.take_failures() {
+    if !tev.uber_pending() && !tev.has_failed_uber() && !tev.take_failures() {
         return;
     }
     let mut wanted = Vec::new();
@@ -470,8 +470,10 @@ pub(crate) fn ready(commands: &[Command], tev: &mut tev::Specializer) {
         if tev.uber(c.pipeline).is_some() || tev.pipeline(c.pipeline, c.tev).is_some() {
             continue;
         }
-        if c.tev == tev::UBER {
-            uber.push(c.pipeline);
+        if c.tev == tev::UBER || tev.is_failed(c.pipeline, c.tev) {
+            if !tev.is_failed(c.pipeline, tev::UBER) {
+                uber.push(c.pipeline);
+            }
         } else {
             wanted.push((c.pipeline, c.tev));
         }

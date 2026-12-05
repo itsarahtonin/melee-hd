@@ -850,7 +850,7 @@ impl<'a> Ctx<'a> {
             .get(display.archive)
             .data()
             .get(display.offset as usize..)
-            .and_then(|s| s.get(..length))
+            .map(|s| &s[..length.min(s.len())])
         else {
             return;
         };

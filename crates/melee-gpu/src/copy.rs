@@ -92,13 +92,28 @@ impl Footprint {
             .any(|(a, rlen)| crate::phys_ranges_overlap(a, u64::from(rlen), start, len))
     }
 
-    /// Whether every block row of this copy lies completely inside `[start, end)`.
+    /// Whether every block row of this copy lies completely inside `[start, end)` in physical
+    /// memory (wrapping modulo `PHYS_SPACE`).
     pub fn covered_by_range(&self, start: u32, end: u32) -> bool {
         if self.rows == 0 || self.row_bytes == 0 {
             return true;
         }
+        if start >= end {
+            return false;
+        }
+        let cov_len = u64::from(end - start);
+        if cov_len >= crate::PHYS_SPACE {
+            return true;
+        }
         let (s0, e0) = self.span();
-        s0 >= start && e0 <= end
+        let self_segs = crate::phys_segments(s0, u64::from(e0.saturating_sub(s0)));
+        let cov_segs = crate::phys_segments(start, cov_len);
+        self_segs.into_iter().all(|(a0, a1)| {
+            a0 >= a1
+                || cov_segs
+                    .into_iter()
+                    .any(|(b0, b1)| b0 < b1 && a0 >= b0 && a1 <= b1)
+        })
     }
 
     /// Whether any block row of this copy overlaps any block row of `other` (wrapping modulo
@@ -314,15 +329,20 @@ impl Footprints {
         self.entries.insert(f.address, (f, copy, hash, write_gen));
     }
 
-    /// Forgets the copies that reach into `start..end`.
+    /// Forgets the copies that reach into `start..end` (wrapping modulo `PHYS_SPACE`).
     pub fn forget(&mut self, start: u32, end: u32) {
-        self.entries.retain(|_, (f, _, _, _)| {
-            let (s, e) = f.span();
-            let (s, e) = (s & crate::PHYS_MASK, e & crate::PHYS_MASK);
-            !melee_gx::overlaps(s, e.saturating_sub(s), start, end)
+        if start >= end {
+            return;
+        }
+        let checked = &mut self.checked;
+        self.entries.retain(|addr, (f, _, _, _)| {
+            if f.overlaps_range(start, end) {
+                checked.remove(addr);
+                false
+            } else {
+                true
+            }
         });
-        self.checked
-            .retain(|a| !(start..end).contains(&(a & crate::PHYS_MASK)));
     }
 
     /// Forgets which copies were found unchanged: the game's memory may have changed since
@@ -406,10 +426,16 @@ impl Gone {
         }
     }
 
-    /// Whether copy number `copy` spanning `start..end` went with it.
+    /// Whether copy number `copy` spanning `start..end` went with it (wrapping modulo
+    /// `PHYS_SPACE`).
     pub fn takes(&self, start: u32, end: u32, copy: u64) -> bool {
-        melee_gx::overlaps(start, end.saturating_sub(start), self.start, self.end)
-            && copy <= self.copy
+        copy <= self.copy
+            && crate::phys_ranges_overlap(
+                start,
+                u64::from(end.saturating_sub(start)),
+                self.start,
+                u64::from(self.end.saturating_sub(self.start)),
+            )
     }
 }
 
@@ -779,5 +805,37 @@ impl DepthReader {
         }
         queue.submit(encoder);
         self.target.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ZeroMem;
+    impl Memory for ZeroMem {
+        fn read(&self, _address: u32, dst: &mut [u8]) {
+            dst.fill(0);
+        }
+    }
+
+    #[test]
+    fn wrapped_footprint_coverage_and_invalidation() {
+        let f = Footprint {
+            address: 0x03FF_FF80,
+            stride: 0x100,
+            row_bytes: 0x100,
+            rows: 1,
+        };
+        assert!(f.covered_by_range(0x03FF_FF00, 0x0400_0100));
+        assert!(!f.covered_by_range(0x03FF_FF00, 0x0400_0040));
+        assert!(Gone::all(0x0000_0000, 0x0000_0040).takes(0x03FF_FF80, 0x0400_0080, 1));
+        assert!(!Gone::all(0x0000_0080, 0x0000_0100).takes(0x03FF_FF80, 0x0400_0080, 1));
+
+        let mut fps = Footprints::default();
+        fps.record(f, 1, &ZeroMem);
+        fps.forget(0x0000_0000, 0x0000_0040);
+        assert!(fps.entries.is_empty());
+        assert!(fps.checked.is_empty());
     }
 }

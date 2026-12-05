@@ -242,25 +242,42 @@ impl CpuCopies {
             return false;
         }
         let before = self.rows.len();
-        if f.is_contiguous() && !wraps {
-            self.retain(|(a, b, _)| !(*a >= s && u64::from(*a) + b.len() as u64 <= e));
-        } else {
-            for row in 0..f.rows {
-                let at = f.address.wrapping_add(row.wrapping_mul(f.stride)) & PHYS_MASK;
-                let end = u64::from(at) + u64::from(f.row_bytes);
-                if end <= crate::PHYS_SPACE {
-                    self.retain(|(a, b, _)| !(*a >= at && u64::from(*a) + b.len() as u64 <= end));
-                } else {
-                    let wrap_end = (end - crate::PHYS_SPACE).min(crate::PHYS_SPACE);
-                    self.retain(|(a, b, _)| {
-                        let rs = u64::from(*a);
-                        let re = rs + b.len() as u64;
-                        let covered_hi = rs >= u64::from(at) && re <= crate::PHYS_SPACE;
-                        let covered_lo = re <= wrap_end;
-                        !covered_hi && !covered_lo
-                    });
-                }
+        if f.is_contiguous() {
+            if e.saturating_sub(u64::from(s)) >= crate::PHYS_SPACE {
+                self.rows.clear();
+                self.recompute_bounds();
+            } else if !wraps {
+                self.retain(|(a, b, _)| !(*a >= s && u64::from(*a) + b.len() as u64 <= e));
+            } else {
+                let wrap_end = (e - crate::PHYS_SPACE).min(crate::PHYS_SPACE);
+                self.retain(|(a, b, _)| {
+                    let rs = u64::from(*a);
+                    let re = rs + b.len() as u64;
+                    let covered_hi = rs >= u64::from(s) && re <= crate::PHYS_SPACE;
+                    let covered_lo = re <= wrap_end;
+                    !covered_hi && !covered_lo
+                });
             }
+        } else {
+            self.retain(|(a, b, _)| {
+                let rs = u64::from(*a);
+                let re = rs + b.len() as u64;
+                for row in 0..f.rows {
+                    let at = f.address.wrapping_add(row.wrapping_mul(f.stride)) & PHYS_MASK;
+                    let end = u64::from(at) + u64::from(f.row_bytes);
+                    if end <= crate::PHYS_SPACE {
+                        if rs >= u64::from(at) && re <= end {
+                            return false;
+                        }
+                    } else {
+                        let wrap_end = (end - crate::PHYS_SPACE).min(crate::PHYS_SPACE);
+                        if (rs >= u64::from(at) && re <= crate::PHYS_SPACE) || re <= wrap_end {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
         }
         self.rows.len() != before
     }
@@ -1095,12 +1112,18 @@ impl Renderer {
     /// Reads a copy kept on the GPU back and keeps its bytes as the encoder would have written
     /// them to memory, for a texture that samples it in another format or size.
     pub(crate) fn materialize(&mut self, address: u32) {
+        self.materialize_inner(address, true);
+    }
+
+    fn materialize_inner(&mut self, address: u32, pin_on_cpu: bool) {
         let Some(c) = self.gpu_copies.remove(&address) else {
             return;
         };
-        // Its later copies go to memory too, rather than back and forth.
         let (start, end) = c.footprint.span();
-        self.on_cpu.insert(address, (start, end));
+        if pin_on_cpu {
+            // Its later copies go to memory too, rather than back and forth.
+            self.on_cpu.insert(address, (start, end));
+        }
         self.materials.forget(start, end);
         let Some(texels) = self.read_copy_texels(&c) else {
             return;
@@ -1115,7 +1138,9 @@ impl Renderer {
     /// Forgets what's kept of memory in `start..end` by address, which holds other bytes from
     /// now on (`Sink::forget_memory`): the hashes of its ranges, and the copies there.
     pub(crate) fn forget_memory(&mut self, start: u32, end: u32) {
-        let keep = |&(a, len): &(u32, u32)| !melee_gx::overlaps(a, len, start, end);
+        let flen = u64::from(end.saturating_sub(start));
+        let keep =
+            |&(a, len): &(u32, u32)| !crate::phys_ranges_overlap(a, u64::from(len), start, flen);
         self.stable_hashes.retain(|k, _| keep(k));
         self.held_hashes.retain(|k, _| keep(k));
         self.footprints.forget(start, end);
@@ -1127,13 +1152,15 @@ impl Renderer {
     /// footprint shows it.
     pub(crate) fn forget(&mut self, gone: copy::Gone) {
         let (start, end) = (gone.start, gone.end);
+        let flen = u64::from(end.saturating_sub(start));
         self.materials.forget(start, end);
         self.gpu_copies.retain(|_, c| {
             let (cs, ce) = c.footprint.span();
             !gone.takes(cs, ce, c.copy)
         });
-        self.on_cpu
-            .retain(|_, &mut (cs, ce)| !melee_gx::overlaps(cs, ce.saturating_sub(cs), start, end));
+        self.on_cpu.retain(|_, &mut (cs, ce)| {
+            !crate::phys_ranges_overlap(cs, u64::from(ce.saturating_sub(cs)), start, flen)
+        });
         if start < end {
             let (s, e) = crate::phys_span(start, end);
             let s = u64::from(s);
@@ -1185,6 +1212,25 @@ impl Renderer {
             // `evict()` runs after `self.frame += 1` at end of frame, so pass the just-finished
             // frame number to protect decoded textures drawn in the frame that just completed.
             let gone = to_evict(&entries, self.frame.saturating_sub(1), TEXTURE_BUDGET);
+            if !gone.is_empty() {
+                // Any live GPU-resident EFB copy whose texture slot is about to be evicted holds
+                // the only copy of those EFB pixels (never written to RAM). Materialize it to
+                // `self.copies` before dropping its GPU texture so later draws sampling that
+                // address still see its pixels, without pinning future copies to CPU readback.
+                let evicting: rustc_hash::FxHashSet<u32> = gone.iter().map(|&s| s as u32).collect();
+                let copy_addrs: Vec<u32> = self
+                    .gpu_copies
+                    .iter()
+                    .filter_map(|(&addr, c)| {
+                        (c.id.is_some_and(|id| evicting.contains(&id))
+                            || c.scaled.is_some_and(|(s, _)| evicting.contains(&s)))
+                        .then_some(addr)
+                    })
+                    .collect();
+                for addr in copy_addrs {
+                    self.materialize_inner(addr, false);
+                }
+            }
             for &slot in &gone {
                 if let Some(entry) = self.textures[slot].take() {
                     self.decoded_bytes -= entry.decoded;

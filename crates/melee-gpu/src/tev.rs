@@ -716,12 +716,17 @@ struct SharedModule {
     primed: Mutex<bool>,
 }
 
+/// Shared lazy slot for a shader module so concurrent workers building pipelines for the same
+/// `(Uid, early_z, aniso)` compile the module once and share its DX12 compile gate.
+type ModuleSlot = Arc<std::sync::OnceLock<Arc<SharedModule>>>;
+
 /// Specialized shader modules cached only while other queued jobs still need the same
-/// `(Uid, early_z, aniso)`. Once the last pending job for a key takes its module, the entry is
-/// evicted so idle renderers retain zero cached modules.
+/// `(Uid, early_z, aniso)`. Once the last pending job for a key takes its slot, the entry is
+/// evicted so idle renderers retain zero cached modules while in-flight workers still share the
+/// same `ModuleSlot`.
 #[derive(Default)]
 struct ModuleCache {
-    cached: FxHashMap<ModuleKey, Arc<SharedModule>>,
+    cached: FxHashMap<ModuleKey, ModuleSlot>,
     uses: FxHashMap<ModuleKey, usize>,
     /// Per-uber-variant DX12 compile-dedup gates (`[standard, early_z]`), kept out of `cached` so
     /// idle renderers retain zero cached modules.
@@ -743,27 +748,9 @@ impl ModuleCache {
         }
     }
 
-    /// Takes a cached module if present, else returns `None` (caller builds it and passes it to
-    /// [`ModuleCache::finish`]). Decrements the pending use count and evicts once no more queued
-    /// jobs need `key`.
-    fn take_cached(&mut self, key: ModuleKey) -> Option<Arc<SharedModule>> {
-        let m = self.cached.get(&key)?.clone();
-        self.consume_use(key);
-        Some(m)
-    }
-
-    /// Records a freshly built module `m` for `key` only if another queued job still needs `key`,
-    /// returning the shared entry so concurrent builders on DX12 serialize on the same gate.
-    fn finish(&mut self, key: ModuleKey, m: Arc<SharedModule>) -> Arc<SharedModule> {
-        if self.consume_use(key) {
-            self.cached.entry(key).or_insert(m).clone()
-        } else {
-            m
-        }
-    }
-
-    /// Decrements `key`'s pending use count; returns whether more queued jobs still need `key`.
-    fn consume_use(&mut self, key: ModuleKey) -> bool {
+    /// Takes the shared module slot for `key`, decrementing its pending use count and evicting
+    /// the map entry once no more queued jobs need `key`.
+    fn take_slot(&mut self, key: ModuleKey) -> ModuleSlot {
         let left = match self.uses.get_mut(&key) {
             Some(n) => {
                 *n = n.saturating_sub(1);
@@ -773,10 +760,9 @@ impl ModuleCache {
         };
         if left == 0 {
             self.uses.remove(&key);
-            self.cached.remove(&key);
-            false
+            self.cached.remove(&key).unwrap_or_default()
         } else {
-            true
+            self.cached.entry(key).or_default().clone()
         }
     }
 
@@ -788,24 +774,6 @@ impl ModuleCache {
 
 /// Modules shared across the shader threads while queued jobs still need them.
 type Modules = Arc<Mutex<ModuleCache>>;
-
-/// Cancels a queued module use count if building the shader module unwinds before [`ModuleCache::finish`].
-struct QueuedUse<'a> {
-    modules: &'a Modules,
-    key: ModuleKey,
-    consumed: bool,
-}
-
-impl Drop for QueuedUse<'_> {
-    fn drop(&mut self) {
-        if !self.consumed {
-            self.modules
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .cancel_queued(self.key);
-        }
-    }
-}
 
 fn make_pipeline_dedup(
     maker: &Maker,
@@ -869,28 +837,16 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
         }
     } else {
         let mkey = (job.uid, job.key.early_z, job.aniso);
-        let entry = {
-            let found = modules
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take_cached(mkey);
-            found.unwrap_or_else(|| {
-                let mut queued = QueuedUse {
-                    modules,
-                    key: mkey,
-                    consumed: false,
-                };
-                let m = Arc::new(SharedModule {
-                    module: maker.module(&job.uid, job.key.early_z, job.aniso),
-                    primed: Mutex::new(false),
-                });
-                queued.consumed = true;
-                modules
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .finish(mkey, m)
+        let slot = modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_slot(mkey);
+        let entry = slot.get_or_init(|| {
+            Arc::new(SharedModule {
+                module: maker.module(&job.uid, job.key.early_z, job.aniso),
+                primed: Mutex::new(false),
             })
-        };
+        });
         make_pipeline_dedup(maker, job.key, &entry.module, &entry.primed)
     };
     Made {
@@ -928,6 +884,12 @@ pub(crate) struct Specializer {
     /// Set if any background shader job panicked so `pipeline::ready` re-verifies every draw
     /// instead of trusting `uber_pending == 0`.
     had_failures: bool,
+    /// Specialized `(PipelineKey, id)` pairs whose background compilation panicked, so later
+    /// draws fall back to uber instead of re-queueing doomed compiles every frame.
+    failed: rustc_hash::FxHashSet<(PipelineKey, u32)>,
+    /// Uber `PipelineKey`s whose background compilation panicked, so later draws do not re-queue
+    /// or re-attempt doomed synchronous compiles.
+    failed_uber: rustc_hash::FxHashSet<PipelineKey>,
     workers: Option<Workers>,
     modules: Modules,
     /// Pipelines other renderers on the device made, and this one's for them.
@@ -1083,6 +1045,8 @@ impl Specializer {
             uber_order: Vec::new(),
             uber_pending: 0,
             had_failures: false,
+            failed: Default::default(),
+            failed_uber: Default::default(),
             workers: None,
             modules: Arc::default(),
             shared: None,
@@ -1180,20 +1144,35 @@ impl Specializer {
         }
     }
 
-    /// Clears a pending pipeline entry whose background compilation panicked so `finish` and
-    /// `make_now` cannot deadlock waiting for a completion that will never arrive.
+    /// Clears a pending pipeline entry whose background compilation panicked and records it in the
+    /// negative cache so `finish`, `make_now`, and future draws neither deadlock nor endlessly
+    /// re-queue doomed compiles.
     fn note_failed(&mut self, key: PipelineKey, id: u32) {
         self.had_failures = true;
         if id == UBER {
+            self.failed_uber.insert(key);
             if self.uber.get(&key).is_some_and(|u| u.pipeline.is_none()) {
                 self.uber.remove(&key);
                 self.uber_pending = self.uber_pending.saturating_sub(1);
             }
             return;
         }
+        self.failed.insert((key, id));
         if matches!(self.pipelines.get(&(key, id)), Some(None)) {
             self.pipelines.remove(&(key, id));
         }
+    }
+
+    pub(crate) fn is_failed(&self, key: PipelineKey, id: u32) -> bool {
+        if id == UBER {
+            self.failed_uber.contains(&key)
+        } else {
+            self.failed.contains(&(key, id))
+        }
+    }
+
+    pub(crate) fn has_failed_uber(&self) -> bool {
+        !self.failed_uber.is_empty()
     }
 
     /// Keeps a pipeline made, here or on a thread; one made twice (on the spot while a thread
@@ -1246,6 +1225,9 @@ impl Specializer {
         }
         let aniso = aniso && uid.has_min_linear();
         let id = self.intern(uid, aniso);
+        if self.failed.contains(&(key, id)) {
+            return UBER;
+        }
         if self.pipelines.contains_key(&(key, id)) {
             if ask != Ask::Shipped && !self.unlisted.is_empty() && self.unlisted.remove(&(key, id))
             {
@@ -1307,6 +1289,9 @@ impl Specializer {
     }
 
     fn ask_uber_from(&mut self, key: PipelineKey, needed: bool, shipped: bool) {
+        if self.failed_uber.contains(&key) {
+            return;
+        }
         if let Some(u) = self.uber.get_mut(&key) {
             u.shipped &= shipped;
             if needed && !u.needed && u.pipeline.is_none() {
@@ -1377,7 +1362,9 @@ impl Specializer {
     /// Makes the uber pipeline for `key` here and now, if it isn't made: a draw that waits for
     /// it (`MELEE_TEV=0` or `sync`, or a draw only the uber shader draws).
     pub(crate) fn uber_now(&mut self, key: PipelineKey) {
-        if self.uber.get(&key).is_some_and(|u| u.pipeline.is_some()) {
+        if self.failed_uber.contains(&key)
+            || self.uber.get(&key).is_some_and(|u| u.pipeline.is_some())
+        {
             return;
         }
         if let std::collections::hash_map::Entry::Vacant(e) = self.uber.entry(key) {
@@ -2114,5 +2101,22 @@ mod tests {
         };
         drop(workers);
         assert!(queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).closed);
+    }
+
+    /// Concurrent workers taking slots for the same `ModuleKey` share one `OnceLock` slot even
+    /// before compilation finishes, and the map entry is evicted once the last queued job takes it.
+    #[test]
+    fn module_cache_shares_slot_across_concurrent_uses_and_evicts_on_last() {
+        let mut cache = ModuleCache::default();
+        let key = (clear_uid(), false, false);
+        cache.note_queued(key);
+        cache.note_queued(key);
+        assert_eq!(cache.cached_len(), 0);
+        let s1 = cache.take_slot(key);
+        assert_eq!(cache.cached_len(), 1);
+        let s2 = cache.take_slot(key);
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(cache.cached_len(), 0);
+        assert!(cache.uses.is_empty());
     }
 }

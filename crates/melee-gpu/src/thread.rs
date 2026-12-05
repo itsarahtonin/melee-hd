@@ -899,12 +899,14 @@ impl Threaded {
     /// Mirrors `Renderer::forget` for the game-thread `gpu_copies` and `on_cpu` tracking.
     fn forget_tracked_copies(&mut self, gone: copy::Gone) {
         let (start, end) = (gone.start, gone.end);
+        let flen = u64::from(end.saturating_sub(start));
         self.gpu_copies.retain(|_, c| {
             let (cs, ce) = c.footprint.span();
             !gone.takes(cs, ce, c.copy)
         });
-        self.on_cpu
-            .retain(|_, &mut (cs, ce)| !melee_gx::overlaps(cs, ce.saturating_sub(cs), start, end));
+        self.on_cpu.retain(|_, &mut (cs, ce)| {
+            !crate::phys_ranges_overlap(cs, u64::from(ce.saturating_sub(cs)), start, flen)
+        });
     }
 
     /// Sends the render thread the memory the draw's textures read, where it doesn't hold it.
