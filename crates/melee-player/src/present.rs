@@ -1211,6 +1211,12 @@ pub struct Shown {
     notice: Option<crate::ui::Painter>,
     /// The present modes the display has.
     modes: Vec<wgpu::PresentMode>,
+    /// The caller's requested present mode (preserved across surface loss/recreation).
+    requested_present: Present,
+    /// Set after `Suboptimal` so the swapchain reconfigures cleanly before the next acquire.
+    reconfigure_needed: bool,
+    /// Consecutive `Timeout` retries scheduled so paused windows recover without spinning.
+    timeout_retries: u8,
     /// The flicker scan can copy its images (else it draws the frame again).
     copyable: bool,
     /// When presented frames reached the screen, where the system says
@@ -1244,6 +1250,11 @@ pub fn window_attributes(fullscreen: bool) -> winit::window::WindowAttributes {
         .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)))
 }
 
+fn clamp_surface_size(gpu: &Gpu, width: u32, height: u32) -> (u32, u32) {
+    let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+    (width.clamp(1, max_dim), height.clamp(1, max_dim))
+}
+
 impl Shown {
     /// The window, borderless fullscreen on its monitor when `fullscreen`.
     pub fn new(gpu: &Gpu, event_loop: &ActiveEventLoop, fullscreen: bool) -> Shown {
@@ -1263,6 +1274,7 @@ impl Shown {
             .create_surface(window.clone())
             .expect("a surface");
         let size = window.inner_size();
+        let (width, height) = clamp_surface_size(gpu, size.width, size.height);
         let caps = surface.get_capabilities(&gpu.adapter);
         let format = caps
             .formats
@@ -1276,10 +1288,8 @@ impl Shown {
                     describe(&gpu.adapter)
                 )
             });
-        let present_mode = PRESENT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mode(&caps.present_modes);
+        let requested_present = *PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+        let present_mode = requested_present.mode(&caps.present_modes);
         let copyable =
             SCANNED.load(Ordering::Relaxed) && caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let config = wgpu::SurfaceConfiguration {
@@ -1290,8 +1300,8 @@ impl Shown {
                     wgpu::TextureUsages::empty()
                 },
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width,
+            height,
             present_mode,
             desired_maximum_frame_latency: 1,
             alpha_mode: caps
@@ -1321,6 +1331,9 @@ impl Shown {
             blit,
             notice: None,
             modes: caps.present_modes,
+            requested_present,
+            reconfigure_needed: false,
+            timeout_retries: 0,
             copyable,
             feedback,
             presents: 0,
@@ -1439,16 +1452,14 @@ impl Shown {
                 .find(|f| !f.is_srgb())
                 .unwrap_or(caps.formats[0])
         };
-        let present_mode = PRESENT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mode(&caps.present_modes);
+        let present_mode = self.requested_present.mode(&caps.present_modes);
         let copyable =
             SCANNED.load(Ordering::Relaxed) && caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let size = self.window.inner_size();
+        let (width, height) = clamp_surface_size(gpu, size.width, size.height);
         self.config.format = format;
-        self.config.width = size.width.max(1);
-        self.config.height = size.height.max(1);
+        self.config.width = width;
+        self.config.height = height;
         self.config.present_mode = present_mode;
         self.config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | if copyable {
@@ -1474,6 +1485,8 @@ impl Shown {
         self.feedback = crate::feedback::Feedback::new(&gpu.adapter, &surface, &self.window);
         self.displayed.clear();
         self.surface = Some(surface);
+        self.reconfigure_needed = false;
+        self.timeout_retries = 0;
         self.surface_retry_at = None;
         self.surface_backoff = Duration::from_millis(50);
         self.surface_failed_logged = false;
@@ -1481,35 +1494,70 @@ impl Shown {
     }
 
     /// Acquires the swap chain's next image under the GPU watchdog. Reconfigures when the
-    /// surface is outdated and recreates the surface when it is lost; `Timeout`, `Occluded`, and
-    /// `Validation` skip the frame without calling `surface.configure` (which invokes an
-    /// unbounded `vkDeviceWaitIdle` on Vulkan and would wedge immediately after a driver fault or
-    /// on a hidden Wayland window).
+    /// surface is outdated (or after a prior `Suboptimal`) using the current window size and
+    /// recreates the surface when it is lost; `Timeout`, `Occluded`, and `Validation` skip the
+    /// frame without calling `surface.configure` (which invokes an unbounded `vkDeviceWaitIdle` on
+    /// Vulkan and would wedge immediately after a driver fault or on a hidden Wayland window).
     fn acquire(&mut self, gpu: &Gpu) -> Option<wgpu::SurfaceTexture> {
-        let Some(surface) = &self.surface else {
+        if self.surface.is_none() {
             if self.surface_retry_at.is_none_or(|at| Instant::now() >= at) {
                 self.recreate_surface(gpu);
             }
             return None;
-        };
+        }
+        if self.reconfigure_needed {
+            let size = self.window.inner_size();
+            if size.width == 0 || size.height == 0 {
+                return None;
+            }
+            let (w, h) = clamp_surface_size(gpu, size.width, size.height);
+            self.config.width = w;
+            self.config.height = h;
+            self.reconfigure_needed = false;
+            self.configure(gpu);
+        }
+        let surface = self.surface.as_ref()?;
         let tex = {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceAcquire);
             surface.get_current_texture()
         };
         match tex {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
+            wgpu::CurrentSurfaceTexture::Success(t) => {
+                self.timeout_retries = 0;
+                Some(t)
+            }
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                self.timeout_retries = 0;
+                self.reconfigure_needed = true;
+                Some(t)
+            }
             wgpu::CurrentSurfaceTexture::Outdated => {
+                let size = self.window.inner_size();
+                if size.width == 0 || size.height == 0 {
+                    return None;
+                }
+                let (w, h) = clamp_surface_size(gpu, size.width, size.height);
+                self.config.width = w;
+                self.config.height = h;
+                self.reconfigure_needed = false;
                 self.configure(gpu);
+                // Request a fresh redraw so paused/idle windows never stay blank after dropping
+                // the outdated acquire.
+                self.window.request_redraw();
                 None
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 self.recreate_surface(gpu);
                 None
             }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => None,
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                if self.timeout_retries < 3 {
+                    self.timeout_retries += 1;
+                    self.window.request_redraw();
+                }
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation => None,
         }
     }
 
@@ -1530,6 +1578,7 @@ impl Shown {
 
     /// Presents as `present` asks from the next frame on.
     pub fn set_present(&mut self, gpu: &Gpu, present: Present) {
+        self.requested_present = present;
         let mode = present.mode(&self.modes);
         if mode != self.config.present_mode {
             eprintln!("present mode: {mode:?}");
@@ -1542,8 +1591,10 @@ impl Shown {
         if w == 0 || h == 0 {
             return;
         }
+        let (w, h) = clamp_surface_size(gpu, w, h);
         self.config.width = w;
         self.config.height = h;
+        self.reconfigure_needed = false;
         self.configure(gpu);
     }
 
@@ -1855,6 +1906,7 @@ pub struct Offscreen {
 
 impl Offscreen {
     pub fn new(gpu: &Gpu, width: u32, height: u32) -> Offscreen {
+        let (width, height) = clamp_surface_size(gpu, width, height);
         let format = wgpu::TextureFormat::Bgra8Unorm;
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen"),

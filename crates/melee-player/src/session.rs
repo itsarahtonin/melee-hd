@@ -640,7 +640,11 @@ impl Session {
         melee_data::archive::share_data();
         let replay = match &a.replay {
             Some(path) => {
-                let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+                let bytes = crate::recordings::read_regular_capped(
+                    std::path::Path::new(path),
+                    crate::recordings::MAX_REPLAY_BYTES,
+                )
+                .map_err(|e| format!("{path}: {e}"))?;
                 Some((
                     Replay::parse_playback(&bytes).map_err(|e| format!("{path}: {e}"))?,
                     path.clone(),

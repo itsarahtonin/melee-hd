@@ -36,15 +36,21 @@ pub fn used_limits() -> wgpu::Limits {
     }
 }
 
-/// The limits asked of `adapter`: wgpu's defaults, each lowered to the adapter's own where it
-/// has less. An adapter below [`used_limits`] in any of them can't run the renderers: the error
-/// names each such limit, what's used and what it has.
+/// The limits asked of `adapter`: wgpu's defaults (plus the adapter's `max_texture_dimension_2d`
+/// for wide multi-monitor surfaces), each lowered to the adapter's own where it has less. An
+/// adapter below [`used_limits`] in any of them can't run the renderers: the error names each
+/// such limit, what's used and what it has.
 pub fn limits(adapter: &wgpu::Adapter) -> Result<wgpu::Limits, String> {
     limits_of(&adapter.limits())
 }
 
 fn limits_of(has: &wgpu::Limits) -> Result<wgpu::Limits, String> {
-    let asked = wgpu::Limits::default().or_worse_values_from(has);
+    let mut asked = wgpu::Limits::default().or_worse_values_from(has);
+    // Allow multi-monitor surfaces wider than 8192 px (e.g. Surround/Eyefinity) when the adapter
+    // supports larger 2D textures.
+    asked.max_texture_dimension_2d = has
+        .max_texture_dimension_2d
+        .max(asked.max_texture_dimension_2d);
     let mut short = Vec::new();
     used_limits().check_limits_with_fail_fn(&asked, false, |name, used, has| {
         short.push(format!("{name} {has} (used: {used})"));
@@ -368,7 +374,13 @@ mod tests {
             max_storage_buffers_per_shader_stage: 64,
             ..wgpu::Limits::default()
         };
-        assert_eq!(limits_of(&roomy), Ok(wgpu::Limits::default()));
+        assert_eq!(
+            limits_of(&roomy),
+            Ok(wgpu::Limits {
+                max_texture_dimension_2d: 32768,
+                ..wgpu::Limits::default()
+            })
+        );
     }
 
     #[test]
@@ -507,5 +519,11 @@ mod tests {
             limits_of(&small),
             Err("too low: max_storage_buffers_per_shader_stage 4 (used: 8)".to_owned())
         );
+        // Adapters supporting >8192 px textures keep their larger 2D limit for wide displays.
+        let wide = wgpu::Limits {
+            max_texture_dimension_2d: 16384,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(limits_of(&wide).unwrap().max_texture_dimension_2d, 16384);
     }
 }

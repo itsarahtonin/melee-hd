@@ -185,6 +185,9 @@ struct Done {
     frames: Mutex<u64>,
     cond: Condvar,
     written: Mutex<Vec<(u64, CopyRows)>>,
+    /// Next copy sequence number after the latest copy processed by the render thread, so
+    /// `Threaded::before` drains even when copies write zero rows.
+    completed_copies: std::sync::atomic::AtomicU64,
 }
 
 /// A transform thread, and where its batches go.
@@ -245,6 +248,9 @@ pub struct Threaded {
     /// The memory under each copy the renderer encodes into memory, as the copy found it, by
     /// which copy it is: its first byte's physical address and the bytes to its last.
     before: VecDeque<(u64, u32, Vec<u8>)>,
+    /// Recycled backing buffers popped from `before` so steady-state EFB copies make zero
+    /// per-copy heap allocations.
+    spare_before: Vec<Vec<u8>>,
     /// Copy formats also written back to memory (`Renderer::copies_to_memory`).
     copies_to_memory: Vec<u32>,
     /// Current normalized EFB dimensions mirrored from the render thread so a no-op resize does
@@ -312,7 +318,10 @@ impl Threaded {
         });
         let (tx, rx) = mpsc::channel();
         let (spare_batches_tx, spare_batches) = mpsc::sync_channel(SPARE_BATCHES);
-        let done = Arc::new(Done::default());
+        let done = Arc::new(Done {
+            completed_copies: std::sync::atomic::AtomicU64::new(copies),
+            ..Done::default()
+        });
         let renderer_done = done.clone();
         let mut workers = Vec::new();
         let mut results = Vec::new();
@@ -367,6 +376,7 @@ impl Threaded {
             texture_scratch: Vec::new(),
             copies,
             before: VecDeque::new(),
+            spare_before: Vec::new(),
             copies_to_memory,
             efb_scale,
             efb_width,
@@ -621,11 +631,25 @@ impl Sink for Threaded {
     /// land, and what it wrote meanwhile stays (`Written::before`). A copy whose memory this
     /// thread didn't keep, one kept on the GPU, writes nothing.
     fn take_written(&mut self) -> Vec<melee_gx::Written> {
+        let recycle = |spare: &mut Vec<Vec<u8>>, mut buf: Vec<u8>| {
+            const MAX_SPARE_BEFORE: usize = 8;
+            const MAX_SPARE_BEFORE_BYTES: usize = 2 << 20;
+            if spare.len() < MAX_SPARE_BEFORE && buf.capacity() <= MAX_SPARE_BEFORE_BYTES {
+                buf.clear();
+                spare.push(buf);
+            }
+        };
         let done = std::mem::take(&mut *self.done.written.lock().unwrap());
+        let completed = self
+            .done
+            .completed_copies
+            .load(std::sync::atomic::Ordering::Acquire);
         let mut out = Vec::new();
         for (copy, rows) in done {
             while self.before.front().is_some_and(|b| b.0 < copy) {
-                self.before.pop_front();
+                if let Some((_, _, buf)) = self.before.pop_front() {
+                    recycle(&mut self.spare_before, buf);
+                }
             }
             let entry = self.before.pop_front_if(|b| b.0 == copy);
             for (at, bytes) in rows {
@@ -638,6 +662,16 @@ impl Sink for Threaded {
                     bytes,
                     before,
                 });
+            }
+            if let Some((_, _, buf)) = entry {
+                recycle(&mut self.spare_before, buf);
+            }
+        }
+        // Also drain any `before` snapshots for copies the render thread finished without writing
+        // rows (e.g. failed readback or unencoded format) so `before` never grows unboundedly.
+        while self.before.front().is_some_and(|b| b.0 < completed) {
+            if let Some((_, _, buf)) = self.before.pop_front() {
+                recycle(&mut self.spare_before, buf);
             }
         }
         out
@@ -660,7 +694,9 @@ impl Sink for Threaded {
             {
                 let (start, end) = f.span();
                 let start = start & crate::PHYS_MASK;
-                let mut bytes = vec![0; end.saturating_sub(f.address) as usize];
+                let len = end.saturating_sub(f.address) as usize;
+                let mut bytes = self.spare_before.pop().unwrap_or_default();
+                bytes.resize(len, 0);
                 mem.read(start, &mut bytes);
                 self.before.push_back((self.copies, start, bytes));
             }
@@ -1167,6 +1203,8 @@ fn run(
                             done.written.lock().unwrap().push((copies, rows));
                         }
                         copies += 1;
+                        done.completed_copies
+                            .store(copies, std::sync::atomic::Ordering::Release);
                     }
                 }
             }

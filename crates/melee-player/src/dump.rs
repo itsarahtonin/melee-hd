@@ -1345,8 +1345,8 @@ mod tests {
             c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
             c
         } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", "sleep 30"]);
+            let mut c = Command::new("sleep");
+            c.arg("30");
             c
         };
         let mut child = cmd

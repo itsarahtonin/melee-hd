@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,10 +41,11 @@ impl Key {
     }
 }
 
-/// The summaries kept, by path.
+/// The summaries kept, by path (`Arc<Path>` so saving snapshots does not clone up to 100k
+/// `PathBuf`s on the UI thread).
 #[derive(Default)]
 pub struct Index {
-    kept: HashMap<PathBuf, (Key, Arc<Summary>)>,
+    kept: HashMap<Arc<Path>, (Key, Arc<Summary>)>,
     /// Changed since it was read or last saved.
     pub dirty: bool,
 }
@@ -121,7 +122,7 @@ impl Index {
                 refused: Some(refused.to_owned()).filter(|r| !r.is_empty()),
             };
             index.kept.insert(
-                PathBuf::from(path),
+                Arc::from(Path::new(path)),
                 (Key { size, written }, Arc::new(summary)),
             );
         }
@@ -129,7 +130,7 @@ impl Index {
     }
 
     /// Formats `rows` (sorted by path) into the on-disk text representation.
-    pub fn format_rows(rows: &mut [(PathBuf, Key, Arc<Summary>)]) -> String {
+    pub fn format_rows(rows: &mut [(Arc<Path>, Key, Arc<Summary>)]) -> String {
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::with_capacity(64 + rows.len() * 140);
         out.push_str(&header());
@@ -164,10 +165,10 @@ impl Index {
     /// The index as its file keeps it.
     #[cfg(test)]
     pub fn text(&self) -> String {
-        let mut rows: Vec<(PathBuf, Key, Arc<Summary>)> = self
+        let mut rows: Vec<(Arc<Path>, Key, Arc<Summary>)> = self
             .kept
             .iter()
-            .map(|(p, (k, s))| (p.clone(), *k, Arc::clone(s)))
+            .map(|(p, (k, s))| (Arc::clone(p), *k, Arc::clone(s)))
             .collect();
         Self::format_rows(&mut rows)
     }
@@ -189,7 +190,7 @@ impl Index {
         listed: &Path,
         prune_listed: bool,
         found: impl Fn(&Path) -> bool,
-    ) -> Vec<(PathBuf, Key, Arc<Summary>)> {
+    ) -> Vec<(Arc<Path>, Key, Arc<Summary>)> {
         if prune_listed {
             self.kept.retain(|p, _| !p.starts_with(listed) || found(p));
         }
@@ -197,7 +198,7 @@ impl Index {
         self.dirty = false;
         self.kept
             .iter()
-            .map(|(p, (k, s))| (p.clone(), *k, Arc::clone(s)))
+            .map(|(p, (k, s))| (Arc::clone(p), *k, Arc::clone(s)))
             .collect()
     }
 
@@ -222,12 +223,12 @@ impl Index {
         // Evict purely in memory (never statting arbitrary historical folders on the UI thread,
         // which could block on offline network shares): keep active-folder entries first, then
         // newest mtime across other folders.
-        let mut order: Vec<(bool, u128, PathBuf)> = self
+        let mut order: Vec<(bool, u128, Arc<Path>)> = self
             .kept
             .iter()
             .map(|(p, (k, _))| {
                 let in_active = !keep_folder.as_os_str().is_empty() && p.starts_with(keep_folder);
-                (in_active, k.written, p.clone())
+                (in_active, k.written, Arc::clone(p))
             })
             .collect();
         order.sort_by_key(|a| (a.0, a.1));
@@ -270,7 +271,7 @@ impl Index {
     pub fn put(&mut self, path: &Path, key: Key, s: &Summary) {
         if self.get(path, key) != Some(s) {
             self.kept
-                .insert(path.to_owned(), (key, Arc::new(s.clone())));
+                .insert(Arc::from(path), (key, Arc::new(s.clone())));
             self.dirty = true;
         }
     }
@@ -282,7 +283,7 @@ impl Index {
             .get(path)
             .is_some_and(|(k, old)| *k == key && old.as_ref() == s.as_ref());
         if !same {
-            self.kept.insert(path.to_owned(), (key, Arc::clone(s)));
+            self.kept.insert(Arc::from(path), (key, Arc::clone(s)));
             self.dirty = true;
         }
     }

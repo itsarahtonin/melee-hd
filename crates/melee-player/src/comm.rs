@@ -691,7 +691,15 @@ enum LiveReadError {
 /// Reads a replay file and, when uncompressed `.slp`, returns an incremental [`LiveParser`] so
 /// subsequent live-growth polls read only newly appended bytes.
 fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveReadError> {
-    let bytes = std::fs::read(path).map_err(|_| LiveReadError::Io)?;
+    let bytes =
+        match crate::recordings::read_regular_capped(path, crate::recordings::MAX_REPLAY_BYTES) {
+            Ok(b) => b,
+            Err(crate::recordings::ReadCappedError::Io(_)) => return Err(LiveReadError::Io),
+            Err(
+                crate::recordings::ReadCappedError::NotRegular
+                | crate::recordings::ReadCappedError::TooLarge(_),
+            ) => return Err(LiveReadError::Failed),
+        };
     if melee_slippi::slpz::is_slpz(&bytes) {
         Replay::parse_playback(&bytes)
             .map(|r| (r, None))

@@ -232,6 +232,29 @@ fn strings_after(meta: &[u8], key: &[u8]) -> Vec<String> {
     out
 }
 
+/// Maximum on-disk byte size accepted when opening a Slippi replay (`.slp` or `.slpz`) for
+/// playback so a sparse or oversized file cannot exhaust memory before the parser's caps apply.
+pub(crate) const MAX_REPLAY_BYTES: u64 = 128 << 20;
+
+/// Why [`read_regular_capped`] failed.
+pub(crate) enum ReadCappedError {
+    Io(std::io::Error),
+    NotRegular,
+    TooLarge(u64),
+}
+
+impl std::fmt::Display for ReadCappedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadCappedError::Io(e) => e.fmt(f),
+            ReadCappedError::NotRegular => f.write_str("not a regular file"),
+            ReadCappedError::TooLarge(max) => {
+                write!(f, "file exceeds {} MiB limit", max >> 20)
+            }
+        }
+    }
+}
+
 /// Opens `path` only if it is a regular file (never blocking on a Unix FIFO / named pipe).
 fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
@@ -249,6 +272,34 @@ fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
         ));
     }
     Ok(file)
+}
+
+/// Reads a regular file up to `max_bytes` without blocking on FIFOs or unboundedly allocating on
+/// huge/sparse files.
+pub(crate) fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ReadCappedError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(ReadCappedError::Io)?;
+    let meta = file.metadata().map_err(ReadCappedError::Io)?;
+    if !meta.is_file() {
+        return Err(ReadCappedError::NotRegular);
+    }
+    if meta.len() > max_bytes {
+        return Err(ReadCappedError::TooLarge(max_bytes));
+    }
+    let mut out = Vec::with_capacity((meta.len() as usize).min(4 << 20));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(ReadCappedError::Io)?;
+    if out.len() as u64 > max_bytes {
+        return Err(ReadCappedError::TooLarge(max_bytes));
+    }
+    Ok(out)
 }
 
 /// Reads a replay's summary from its file: its first bytes and its end.
@@ -829,16 +880,31 @@ struct Lister {
 }
 
 impl Lister {
-    fn start(seq: u64, folder: PathBuf, index_file: Option<PathBuf>) -> Option<Lister> {
+    fn start(
+        seq: u64,
+        folder: PathBuf,
+        index_file: Option<PathBuf>,
+        busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Lister> {
         let (tx, done) = mpsc::channel();
         let target = folder.clone();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("recordings list".into())
             .spawn(move || {
+                struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for ClearOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _guard = ClearOnDrop(busy);
                 let loaded_index = index_file.as_deref().map(Index::load);
                 let _ = tx.send((list(&target), loaded_index));
             })
-            .ok()?;
+            .is_err()
+        {
+            return None;
+        }
         Some(Lister { seq, folder, done })
     }
 }
@@ -858,6 +924,11 @@ pub struct Recordings {
     chosen: Option<PathBuf>,
     reader: Option<Reader>,
     lister: Option<Lister>,
+    /// Bounds directory walking to at most one in-flight thread so slow shares never pile up
+    /// walkers across repeated Settings reopens.
+    lister_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Pending folder to re-list once the in-flight walker exits.
+    lister_pending: Option<PathBuf>,
     list_seq: u64,
     stale: bool,
     /// The search box's words.
@@ -889,6 +960,8 @@ impl Default for Recordings {
             chosen: None,
             reader: None,
             lister: None,
+            lister_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lister_pending: None,
             list_seq: 0,
             stale: false,
             search: String::new(),
@@ -906,7 +979,7 @@ impl Default for Recordings {
 
 /// Snapshot sent to [`IndexSaver`] so sorting, text formatting, and atomic file I/O all run off
 /// the UI thread.
-type IndexRows = Vec<(PathBuf, Key, std::sync::Arc<Summary>)>;
+type IndexRows = Vec<(std::sync::Arc<Path>, Key, std::sync::Arc<Summary>)>;
 
 /// Background worker that sorts, formats, and writes `recordings-index.txt` off the UI thread and
 /// joins cleanly on drop.
@@ -1140,12 +1213,30 @@ impl Recordings {
 
     fn list_if_needed(&mut self, folder: &Path) {
         self.take_listed();
-        if !self.stale && self.listed.as_deref() == Some(folder) {
+        let pending_matches = self.lister_pending.as_deref().is_some_and(|p| p == folder);
+        if !self.stale && !pending_matches && self.listed.as_deref() == Some(folder) {
             return;
         }
         if !self.stale && self.lister.as_ref().is_some_and(|l| l.folder == folder) {
             return;
         }
+        // Never pile up blocked directory-walker threads on slow shares: if a previous walker is
+        // still in flight, remember the latest requested folder and launch it once the active
+        // walker clears `lister_busy`.
+        if self
+            .lister_busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.lister_pending = Some(folder.to_owned());
+            return;
+        }
+        self.lister_pending = None;
         self.save_index();
         self.stale = false;
         if self.listed.as_deref() != Some(folder) {
@@ -1169,9 +1260,16 @@ impl Recordings {
         } else {
             None
         };
-        if let Some(lister) = Lister::start(self.list_seq, folder.to_owned(), load_index) {
+        if let Some(lister) = Lister::start(
+            self.list_seq,
+            folder.to_owned(),
+            load_index,
+            std::sync::Arc::clone(&self.lister_busy),
+        ) {
             self.lister = Some(lister);
         } else {
+            self.lister_busy
+                .store(false, std::sync::atomic::Ordering::Release);
             // Thread spawn failed: fall back synchronously rather than leaving the tab empty.
             self.lister = None;
             let res = list(folder);
@@ -1312,6 +1410,7 @@ impl Recordings {
     /// flight, or a throttled view rebuild pending for a non-empty, error-free listing).
     fn needs_repaint(&self) -> bool {
         self.lister.is_some()
+            || self.lister_pending.is_some()
             || self.reading()
             || (self.view_stale && self.error.is_none() && !self.entries.is_empty())
     }
@@ -2273,6 +2372,38 @@ mod tests {
         assert!(summarize(b"", b"").is_err());
         assert!(summarize(b"{U\x03raw[$U#l\x00\x00\x00\x10\x35", b"").is_err());
         assert!(summarize(b"hello, world, this is text", b"").is_err());
+    }
+
+    #[test]
+    fn read_regular_capped_rejects_oversized_and_lister_busy_prevents_pileup() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-read-capped-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.slp");
+        std::fs::write(&file, vec![0x42u8; 64]).unwrap();
+        assert_eq!(
+            read_regular_capped(&file, 64).ok().map(|b| b.len()),
+            Some(64)
+        );
+        assert!(matches!(
+            read_regular_capped(&file, 32),
+            Err(ReadCappedError::TooLarge(32))
+        ));
+        assert!(matches!(
+            read_regular_capped(&dir, 64),
+            Err(ReadCappedError::NotRegular | ReadCappedError::Io(_))
+        ));
+
+        let mut recs = Recordings::default();
+        recs.lister_busy
+            .store(true, std::sync::atomic::Ordering::Release);
+        recs.list_if_needed(&dir);
+        assert!(recs.lister.is_none());
+        assert_eq!(recs.lister_pending.as_deref(), Some(dir.as_path()));
+        assert!(recs.needs_repaint());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
