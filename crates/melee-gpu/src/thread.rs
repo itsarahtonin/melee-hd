@@ -292,10 +292,16 @@ impl Threaded {
         let copies_to_memory = renderer.copies_to_memory.clone();
         let on_cpu = renderer.on_cpu.clone();
         let footprints = std::mem::take(&mut renderer.footprints);
+        let frames = renderer.frame;
         let gpu_copies: FxHashMap<u32, TrackedGpuCopy> = renderer
             .gpu_copies
             .iter()
             .map(|(&addr, c)| {
+                let slot = c.scaled.map(|(s, _)| s).or(c.id);
+                let last_used = slot
+                    .and_then(|id| renderer.textures.get(id as usize))
+                    .and_then(Option::as_ref)
+                    .map_or(0, |e| e.last_used);
                 (
                     addr,
                     TrackedGpuCopy {
@@ -304,7 +310,7 @@ impl Threaded {
                         width: c.width,
                         height: c.height,
                         footprint: c.footprint,
-                        last_used: 0,
+                        last_used,
                     },
                 )
             })
@@ -386,7 +392,7 @@ impl Threaded {
             held: FxHashMap::default(),
             arrays: FxHashMap::default(),
             done,
-            frames: 0,
+            frames,
             footprints,
             gpu_copies,
             on_cpu,

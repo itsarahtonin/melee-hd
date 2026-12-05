@@ -405,7 +405,7 @@ pub struct Renderer {
     pub(crate) held_hashes: FxHashMap<(u32, u32), u64>,
     /// What copies from the EFB to textures wrote, by address, with each copy's number: memory
     /// as the GPU then reads it.
-    copies: Vec<(u32, Vec<u8>, u64)>,
+    copies: textures::CpuCopies,
     /// How many copies to textures there have been, which numbers them (copy::Footprints).
     pub(crate) copies_made: u64,
     /// What copies wrote since the host last took it (`Sink::take_written`).
@@ -714,7 +714,7 @@ impl Renderer {
             hashes: FxHashMap::default(),
             stable_hashes: FxHashMap::default(),
             held_hashes: FxHashMap::default(),
-            copies: Vec::new(),
+            copies: textures::CpuCopies::default(),
             copies_made: 0,
             written: Vec::new(),
             copier: None,
@@ -1148,12 +1148,25 @@ impl Renderer {
                             }
                         }
                     }
+                    let may_overlap = self.copies.may_overlap_range(
+                        u64::from(w_start & PHYS_MASK),
+                        u64::from(w_end & PHYS_MASK),
+                    );
+                    if may_overlap && w_contiguous {
+                        let s = w_start & PHYS_MASK;
+                        let e_span = u64::from(w_end & PHYS_MASK);
+                        self.copies.retain(|(a, b, _)| {
+                            !(*a >= s && u64::from(*a) + b.len() as u64 <= e_span)
+                        });
+                    }
                     for (i, row) in e.rows.into_iter().enumerate() {
                         let at = (e.address + i as u32 * e.stride) & PHYS_MASK;
-                        let end = at as u64 + row.len() as u64;
-                        self.copies.retain(|(a, b, _)| {
-                            !(*a as u64 >= at as u64 && *a as u64 + b.len() as u64 <= end)
-                        });
+                        if may_overlap && !w_contiguous {
+                            let end = u64::from(at) + row.len() as u64;
+                            self.copies.retain(|(a, b, _)| {
+                                !(*a >= at && u64::from(*a) + b.len() as u64 <= end)
+                            });
+                        }
                         self.written.push((at, row.clone()));
                         self.copies.push((at, row, self.copies_made));
                     }

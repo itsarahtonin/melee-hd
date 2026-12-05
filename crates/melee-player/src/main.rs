@@ -2611,7 +2611,9 @@ impl App {
             self.specialized = changed.specialized;
         }
         if changed.needs_renew {
-            self.renew_fresh(self.scale, self.msaa, self.aspect, self.fast);
+            // Switching between the menus' session and a live match changes the backing memory
+            // space, so never carry retained EFB copies across the session boundary.
+            self.renew_fresh(self.scale, self.msaa, self.aspect, self.fast, false);
         }
         self.paced.clear();
         if let Some(p) = self.pending.take() {
@@ -3179,7 +3181,7 @@ impl App {
         }
         let (scale, aspect) = (self.scale, self.aspect);
         if finish {
-            self.renew_fresh(scale, want.msaa, aspect, want.fast);
+            self.renew_fresh(scale, want.msaa, aspect, want.fast, true);
             (self.msaa, self.fast) = (want.msaa, want.fast);
             return;
         }
@@ -3205,7 +3207,14 @@ impl App {
     /// Builds and warms a fresh renderer synchronously in place of the current one, sharing
     /// transforms from the old renderer before warming so `xform`/`xfb`/`depth_copy` aren't
     /// recompiled from scratch.
-    fn renew_fresh(&mut self, scale: u32, msaa: u32, aspect: present::Aspect, fast: bool) {
+    fn renew_fresh(
+        &mut self,
+        scale: u32,
+        msaa: u32,
+        aspect: present::Aspect,
+        fast: bool,
+        share_copies: bool,
+    ) {
         let mut r = self.gpu.renderer(scale, msaa, aspect);
         let mut old_state = None;
         let said = self.renderer.take().and_then(|o| {
@@ -3213,7 +3222,9 @@ impl App {
             s.registers_from(&o.state);
             old_state = Some(s);
             let mut old_r = o.into_renderer();
-            r.share_efb_copies(&mut old_r);
+            if share_copies {
+                r.share_efb_copies(&mut old_r);
+            }
             if fast {
                 r.share_transforms(&mut old_r);
             }

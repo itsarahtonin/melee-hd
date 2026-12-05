@@ -435,4 +435,30 @@ fn retained_scaled_copy_survives_resize_efb_and_share_efb_copies() {
             .expect("readback after Threaded"),
         before_texels
     );
+
+    // Resizing from 2x (with paired native+scaled textures) down to 1x and rewriting the copy
+    // must invalidate the fast renderer's material cache so it samples the fresh 1x texture rather
+    // than keeping the stale 2x texture id/levels.
+    let Some(mut rm) = crate::testing::renderer() else {
+        return;
+    };
+    rm.resize_efb(2, EFB_WIDTH * 2);
+    rm.copies_to_memory = vec![4];
+    rm.material_records = true;
+    fill(&rm, &mut rng, 1);
+    rm.copy(&cs, cv, &NoMemory);
+    let (ids_2x, _) = rm.material_textures(&sample, 1, &NoMemory);
+    let resolved_2x = rm.materials.stats.textures_resolved;
+    rm.resize_efb(1, EFB_WIDTH);
+    fill(&rm, &mut rng, 1);
+    rm.copy(&cs, cv, &NoMemory);
+    let (ids_1x, _) = rm.material_textures(&sample, 1, &NoMemory);
+    assert_ne!(
+        ids_2x[0], ids_1x[0],
+        "rewriting a copy after 2x->1x resize must switch material_textures from the 2x slot to the 1x slot"
+    );
+    assert!(
+        rm.materials.stats.textures_resolved > resolved_2x,
+        "material cache must invalidate when active sampled texture switches from 2x to 1x"
+    );
 }

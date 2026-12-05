@@ -67,11 +67,21 @@ impl GpuCopies {
     pub(crate) fn insert(&mut self, addr: u32, copied: copy::Copied) -> Option<copy::Copied> {
         let (s, e) = copied.footprint.span();
         let prev = self.map.insert(addr, copied);
-        if prev.is_some() {
-            self.recompute_bounds();
-        } else if s < e {
-            self.min_start = self.min_start.min(s);
-            self.max_end = self.max_end.max(e);
+        match prev.as_ref().map(|p| p.footprint.span()) {
+            Some((ps, pe)) if (ps, pe) == (s, e) => {}
+            Some((ps, pe)) if ps > self.min_start && pe < self.max_end => {
+                if s < e {
+                    self.min_start = self.min_start.min(s);
+                    self.max_end = self.max_end.max(e);
+                }
+            }
+            Some(_) => self.recompute_bounds(),
+            None => {
+                if s < e {
+                    self.min_start = self.min_start.min(s);
+                    self.max_end = self.max_end.max(e);
+                }
+            }
         }
         prev
     }
@@ -104,6 +114,90 @@ impl GpuCopies {
         for c in self.map.values() {
             let (s, e) = c.footprint.span();
             if s < e {
+                min_s = min_s.min(s);
+                max_e = max_e.max(e);
+            }
+        }
+        self.min_start = min_s;
+        self.max_end = max_e;
+    }
+}
+
+/// CPU-encoded EFB copy rows with a maintained `[min_start, max_end)` byte envelope so
+/// non-overlapping texture reads and copy overwrites skip linear scans.
+pub(crate) struct CpuCopies {
+    rows: Vec<(u32, Vec<u8>, u64)>,
+    min_start: u64,
+    max_end: u64,
+}
+
+impl Default for CpuCopies {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            min_start: u64::MAX,
+            max_end: 0,
+        }
+    }
+}
+
+impl CpuCopies {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline]
+    pub(crate) fn may_overlap_range(&self, start: u64, end: u64) -> bool {
+        !self.rows.is_empty() && start < end && end > self.min_start && start < self.max_end
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, (u32, Vec<u8>, u64)> {
+        self.rows.iter()
+    }
+
+    pub(crate) fn push(&mut self, entry: (u32, Vec<u8>, u64)) {
+        if !entry.1.is_empty() {
+            let s = u64::from(entry.0);
+            let e = s + entry.1.len() as u64;
+            self.min_start = self.min_start.min(s);
+            self.max_end = self.max_end.max(e);
+        }
+        self.rows.push(entry);
+    }
+
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        if other.rows.is_empty() {
+            return;
+        }
+        self.min_start = self.min_start.min(other.min_start);
+        self.max_end = self.max_end.max(other.max_end);
+        self.rows.append(&mut other.rows);
+        other.min_start = u64::MAX;
+        other.max_end = 0;
+    }
+
+    pub(crate) fn retain(&mut self, f: impl FnMut(&(u32, Vec<u8>, u64)) -> bool) {
+        let before = self.rows.len();
+        self.rows.retain(f);
+        if self.rows.len() != before {
+            self.recompute_bounds();
+        }
+    }
+
+    fn recompute_bounds(&mut self) {
+        let mut min_s = u64::MAX;
+        let mut max_e = 0u64;
+        for (at, bytes, _) in &self.rows {
+            if !bytes.is_empty() {
+                let s = u64::from(*at);
+                let e = s + bytes.len() as u64;
                 min_s = min_s.min(s);
                 max_e = max_e.max(e);
             }
@@ -434,9 +528,12 @@ impl Renderer {
     fn read_memory(&self, mem: &dyn Memory, address: u32, len: u32) -> Vec<u8> {
         let mut buf = vec![0; len as usize];
         mem.read(address, &mut buf);
-        let (start, end) = (address as u64, address as u64 + len as u64);
-        for (at, bytes, _) in &self.copies {
-            let (cs, ce) = (*at as u64, *at as u64 + bytes.len() as u64);
+        let (start, end) = (u64::from(address), u64::from(address) + u64::from(len));
+        if !self.copies.may_overlap_range(start, end) {
+            return buf;
+        }
+        for (at, bytes, _) in self.copies.iter() {
+            let (cs, ce) = (u64::from(*at), u64::from(*at) + bytes.len() as u64);
             let (from, to) = (start.max(cs), end.min(ce));
             if from < to {
                 buf[(from - start) as usize..(to - start) as usize]
@@ -450,6 +547,9 @@ impl Renderer {
     /// range.
     fn copied_over(&self, address: u32, len: u32) -> bool {
         let (start, end) = (u64::from(address), u64::from(address) + u64::from(len));
+        if !self.copies.may_overlap_range(start, end) {
+            return false;
+        }
         self.copies.iter().any(|(at, bytes, _)| {
             let (cs, ce) = (u64::from(*at), u64::from(*at) + bytes.len() as u64);
             start.max(cs) < end.min(ce)
@@ -734,9 +834,13 @@ impl Renderer {
         let live = |id: u32| matches!(self.textures.get(id as usize), Some(Some(_)));
         let need_native = self.scale == 1 || self.copies_to_memory.contains(&r.format);
         let need_scaled = self.scale > 1;
-        let (old_id, old_scaled, same_meta) = self
-            .gpu_copies
-            .get(&address)
+        let prev = self.gpu_copies.get(&address);
+        let prev_sampled = prev.and_then(|c| {
+            c.scaled
+                .map(|(s, k)| (s, 1 | (k << 8)))
+                .or_else(|| c.id.map(|id| (id, 1)))
+        });
+        let (old_id, old_scaled, same_meta) = prev
             .filter(|c| (c.format, c.width, c.height) == (r.format, r.width, r.height))
             .map_or((None, None, false), |c| {
                 (
@@ -758,7 +862,10 @@ impl Renderer {
             } else {
                 None
             };
-        let same_reuse = same_meta && id == old_id && scaled == old_scaled.map(|(s, _)| s);
+        let new_sampled = scaled
+            .map(|s| (s, 1 | (self.scale << 8)))
+            .or_else(|| id.map(|id| (id, 1)));
+        let same_reuse = same_meta && prev_sampled.is_some() && prev_sampled == new_sampled;
         self.gpu_copies.insert(
             address,
             copy::Copied {
@@ -815,19 +922,30 @@ impl Renderer {
         }
         // What earlier copies read back left in memory there is gone.
         let f = r.footprint;
+        let (f_start, f_end) = f.span();
         let before = self.copies.len();
-        if !self.copies.is_empty() {
-            for row in 0..f.rows {
-                let at = (f.address + row * f.stride) & PHYS_MASK;
-                let end = u64::from(at) + u64::from(f.row_bytes);
+        if self
+            .copies
+            .may_overlap_range(u64::from(f_start & PHYS_MASK), u64::from(f_end & PHYS_MASK))
+        {
+            if f.is_contiguous() {
+                let s = f_start & PHYS_MASK;
+                let e = u64::from(f_end & PHYS_MASK);
                 self.copies
-                    .retain(|(a, b, _)| !(*a >= at && *a as u64 + b.len() as u64 <= end));
+                    .retain(|(a, b, _)| !(*a >= s && u64::from(*a) + b.len() as u64 <= e));
+            } else {
+                for row in 0..f.rows {
+                    let at = (f.address + row * f.stride) & PHYS_MASK;
+                    let end = u64::from(at) + u64::from(f.row_bytes);
+                    self.copies
+                        .retain(|(a, b, _)| !(*a >= at && u64::from(*a) + b.len() as u64 <= end));
+                }
             }
         }
         let removed = self.copies.len() != before;
         if !same_reuse || removed {
-            let (start, end) = f.span();
-            self.materials.forget(start & PHYS_MASK, end & PHYS_MASK);
+            self.materials
+                .forget(f_start & PHYS_MASK, f_end & PHYS_MASK);
         }
         if removed {
             self.hashes.clear();
@@ -896,10 +1014,21 @@ impl Renderer {
         let Some(texels) = self.read_copy_texels(&c) else {
             return;
         };
-        for (at, row) in copy::encode_texels(&c, &texels) {
-            let end = u64::from(at) + row.len() as u64;
+        let may_overlap = self
+            .copies
+            .may_overlap_range(u64::from(start & PHYS_MASK), u64::from(end & PHYS_MASK));
+        if may_overlap && c.footprint.is_contiguous() {
+            let s = start & PHYS_MASK;
+            let e = u64::from(end & PHYS_MASK);
             self.copies
-                .retain(|(a, b, _)| !(*a >= at && *a as u64 + b.len() as u64 <= end));
+                .retain(|(a, b, _)| !(*a >= s && u64::from(*a) + b.len() as u64 <= e));
+        }
+        for (at, row) in copy::encode_texels(&c, &texels) {
+            if may_overlap && !c.footprint.is_contiguous() {
+                let end = u64::from(at) + row.len() as u64;
+                self.copies
+                    .retain(|(a, b, _)| !(*a >= at && u64::from(*a) + b.len() as u64 <= end));
+            }
             self.copies.push((at, row, c.copy));
         }
         self.hashes.clear();
