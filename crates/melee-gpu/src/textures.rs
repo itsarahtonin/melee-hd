@@ -1112,18 +1112,12 @@ impl Renderer {
     /// Reads a copy kept on the GPU back and keeps its bytes as the encoder would have written
     /// them to memory, for a texture that samples it in another format or size.
     pub(crate) fn materialize(&mut self, address: u32) {
-        self.materialize_inner(address, true);
-    }
-
-    fn materialize_inner(&mut self, address: u32, pin_on_cpu: bool) {
         let Some(c) = self.gpu_copies.remove(&address) else {
             return;
         };
+        // Its later copies go to memory too, rather than back and forth.
         let (start, end) = c.footprint.span();
-        if pin_on_cpu {
-            // Its later copies go to memory too, rather than back and forth.
-            self.on_cpu.insert(address, (start, end));
-        }
+        self.on_cpu.insert(address, (start, end));
         self.materials.forget(start, end);
         let Some(texels) = self.read_copy_texels(&c) else {
             return;
@@ -1211,26 +1205,10 @@ impl Renderer {
                 .collect();
             // `evict()` runs after `self.frame += 1` at end of frame, so pass the just-finished
             // frame number to protect decoded textures drawn in the frame that just completed.
+            // Note: GPU copy textures have `decoded == 0`, so `to_evict` never evicts them for
+            // `TEXTURE_BUDGET` — only after `COPY_KEPT_FOR` unused frames, which `viewer::screens`
+            // explicitly models as dropping the copy (never materializing it into `self.copies`).
             let gone = to_evict(&entries, self.frame.saturating_sub(1), TEXTURE_BUDGET);
-            if !gone.is_empty() {
-                // Any live GPU-resident EFB copy whose texture slot is about to be evicted holds
-                // the only copy of those EFB pixels (never written to RAM). Materialize it to
-                // `self.copies` before dropping its GPU texture so later draws sampling that
-                // address still see its pixels, without pinning future copies to CPU readback.
-                let evicting: rustc_hash::FxHashSet<u32> = gone.iter().map(|&s| s as u32).collect();
-                let copy_addrs: Vec<u32> = self
-                    .gpu_copies
-                    .iter()
-                    .filter_map(|(&addr, c)| {
-                        (c.id.is_some_and(|id| evicting.contains(&id))
-                            || c.scaled.is_some_and(|(s, _)| evicting.contains(&s)))
-                        .then_some(addr)
-                    })
-                    .collect();
-                for addr in copy_addrs {
-                    self.materialize_inner(addr, false);
-                }
-            }
             for &slot in &gone {
                 if let Some(entry) = self.textures[slot].take() {
                     self.decoded_bytes -= entry.decoded;

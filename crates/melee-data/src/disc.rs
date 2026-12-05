@@ -11,9 +11,10 @@ use nod::disc::fst::{Fst, Node};
 use crate::nkit::NKitError;
 use nod::read::{DiscOptions, DiscReader, PartitionMeta, PartitionOptions, PartitionReader};
 
-/// Maximum single file size read from a disc into memory (256 MiB; retail Melee's largest file
-/// is under 40 MiB, leaving ample headroom for modded discs while blocking multi-GB OOMs).
-const MAX_DISC_FILE_BYTES: u32 = 256 * 1024 * 1024;
+/// Maximum single file size read from a disc into memory (1.5 GiB; covers retail Melee's
+/// 488,622,656-byte `MvOmake15.mth` and full GameCube mini-DVD capacity with modded headroom,
+/// while blocking corrupt multi-GB FST lengths).
+const MAX_DISC_FILE_BYTES: u32 = 1536 * 1024 * 1024;
 
 /// Validates CISO, GCZ, WIA, RVZ, WBFS, TGC, and NFS container headers before handing `path` to
 /// `nod`, catching zero/huge block sizes, shift overflows, non-monotonic offset tables, and
