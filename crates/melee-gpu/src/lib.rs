@@ -1162,7 +1162,7 @@ impl Renderer {
                         let at =
                             e.address.wrapping_add((i as u32).wrapping_mul(e.stride)) & PHYS_MASK;
                         self.written.push((at, row.clone()));
-                        self.copies.push((at, row, self.copies_made));
+                        self.copies.push_row(at, row, self.copies_made);
                     }
                     self.hashes.clear();
                 }

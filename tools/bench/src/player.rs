@@ -91,13 +91,51 @@ fn resolve_from(cwd: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Quotes one Windows command-line argument per `CommandLineToArgvW` rules so paths and forwarded
+/// `--` arguments containing spaces, tabs, quotes, or trailing backslashes survive intact.
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 /// The player's arguments for a match.
 fn match_args(m: &str, cwd: &Path) -> String {
     if m.ends_with(".slp") {
         let path = resolve_from(cwd, Path::new(m));
-        format!("--replay \"{}\"", path.display())
+        format!("--replay {}", quote_win_arg(&path.to_string_lossy()))
     } else {
-        format!("--p1 fox --p2 marth --seed {SEED} --stage {m}")
+        format!(
+            "--p1 fox --p2 marth --seed {SEED} --stage {}",
+            quote_win_arg(m)
+        )
     }
 }
 
@@ -199,14 +237,20 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                             .refresh
                             .as_ref()
                             .map_or(String::new(), |hz| format!(" --refresh {hz}"));
+                        let extra = o
+                            .extra
+                            .iter()
+                            .map(|arg| quote_win_arg(arg))
+                            .collect::<Vec<_>>()
+                            .join(" ");
                         let cmd = format!(
-                            "--disc \"{}\" {} --ticks {} --no-adapter --mute --widescreen {window} --scale {scale} --high-refresh {mode} --present {}{refresh} --perf-report \"{}\" {}",
-                            disc.display(),
+                            "--disc {} {} --ticks {} --no-adapter --mute --widescreen {window} --scale {scale} --high-refresh {mode} --present {}{refresh} --perf-report {} {}",
+                            quote_win_arg(&disc.to_string_lossy()),
                             match_args(m, &cwd),
                             o.ticks,
                             o.present,
-                            report.display(),
-                            o.extra.join(" ")
+                            quote_win_arg(&report.to_string_lossy()),
+                            extra
                         );
                         eprintln!("{name}: {exe} {cmd}");
                         let p = match Hidden::spawn(&exe, &cmd, &dir) {
@@ -292,13 +336,23 @@ mod tests {
         assert_eq!(
             match_args("data/bench/fox-fox-fd.slp", cwd),
             format!(
-                "--replay \"{}\"",
-                cwd.join("data/bench/fox-fox-fd.slp").display()
+                "--replay {}",
+                quote_win_arg(&cwd.join("data/bench/fox-fox-fd.slp").to_string_lossy())
             )
         );
         assert_eq!(
             match_args("fd", cwd),
             format!("--p1 fox --p2 marth --seed {SEED} --stage fd")
         );
+        // Paths/arguments with spaces, quotes, and trailing backslashes stay quoted as one arg.
+        assert_eq!(
+            quote_win_arg(r"C:\bench logs\run.csv"),
+            r#""C:\bench logs\run.csv""#
+        );
+        assert_eq!(
+            quote_win_arg(r"C:\bench logs\dir\"),
+            r#""C:\bench logs\dir\\""#
+        );
+        assert_eq!(quote_win_arg(r#"a "b" c"#), r#""a \"b\" c""#);
     }
 }

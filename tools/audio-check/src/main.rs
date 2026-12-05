@@ -134,16 +134,15 @@ fn write_wav(path: &str, s: &[Sample]) -> std::io::Result<()> {
 /// exactly if it can be, else by the best normalized cross-correlation of its left channel.
 fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     const N: usize = 1024;
-    // Expected boot-offset search window (2 s at 32 kHz); a high-confidence normalized match
-    // inside this window stops early before scanning the remainder of a long reference recording.
-    const BOOT_WINDOW: usize = 2 * RATE;
-    const EARLY_CORR: f64 = 0.99;
 
     let start = ours.iter().position(|s| s[0].unsigned_abs() > 64)?;
     let w = ours.get(start..start + N)?;
     let last = theirs.len().checked_sub(N)?;
-    if let Some(o) = (0..=last).find(|&o| theirs[o..o + N] == *w) {
-        return o.checked_sub(start).map(|o| (o, "exactly"));
+    if start > last {
+        return None;
+    }
+    if let Some(o) = (start..=last).find(|&o| theirs[o..o + N] == *w) {
+        return Some((o - start, "exactly"));
     }
 
     let mut w_l = [0i16; N];
@@ -152,41 +151,42 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
         *dst = s[0];
         w_energy += i64::from(s[0]) * i64::from(s[0]);
     }
-    let w_norm = (w_energy as f64).sqrt().max(1.0);
     let theirs_l: Vec<i16> = theirs.iter().map(|s| s[0]).collect();
 
     let mut energy = 0i64;
-    for &x in &theirs_l[..N] {
+    for &x in &theirs_l[start..start + N] {
         energy += i64::from(x) * i64::from(x);
     }
-    let boot_end = start.saturating_add(BOOT_WINDOW).min(last);
-    let mut best = (f64::MIN, 0usize);
-    for o in 0..=last {
-        if o > 0 {
+    let mut best = (f64::MIN, start);
+    for o in start..=last {
+        if o > start {
             let old = i64::from(theirs_l[o - 1]);
             let new = i64::from(theirs_l[o + N - 1]);
             energy += new * new - old * old;
         }
-        let score = if energy == 0 {
-            0.0
-        } else {
-            let t = &theirs_l[o..o + N];
-            let mut dot = 0i64;
-            for (&a, &b) in w_l.iter().zip(t) {
-                dot += i64::from(a) * i64::from(b);
+        if energy == 0 {
+            if 0.0 > best.0 {
+                best = (0.0, o);
             }
-            dot as f64 / (energy as f64).sqrt()
-        };
+            continue;
+        }
+        let t = &theirs_l[o..o + N];
+        let mut dot = 0i64;
+        for (&a, &b) in w_l.iter().zip(t) {
+            dot += i64::from(a) * i64::from(b);
+        }
+        let score = dot as f64 / (energy as f64).sqrt();
         if score > best.0 {
             best = (score, o);
-        }
-        if o == boot_end && best.0 >= EARLY_CORR * w_norm && best.1 >= start {
-            return Some((best.1 - start, "by cross-correlation"));
+            // Stop early only at the mathematical ceiling (exact positive collinearity = 1.0).
+            if dot > 0
+                && i128::from(dot) * i128::from(dot) == i128::from(w_energy) * i128::from(energy)
+            {
+                break;
+            }
         }
     }
-    best.1
-        .checked_sub(start)
-        .map(|o| (o, "by cross-correlation"))
+    Some((best.1 - start, "by cross-correlation"))
 }
 
 /// A stretch's comparison.
@@ -555,5 +555,33 @@ mod tests {
             s[0] = s[0].saturating_add(1);
         }
         assert_eq!(align(&ours, &noisy), Some((350, "by cross-correlation")));
+
+        // An exact copy of the search window occurring *before* `start` (negative offset) must be
+        // skipped rather than short-circuiting to `None` when a valid copy exists at `>= start`.
+        let mut with_early_decoy = vec![[0i16; 2]; 50];
+        with_early_decoy.extend_from_slice(&ours[200..1224]);
+        with_early_decoy.resize(1500, [0i16; 2]);
+        with_early_decoy.extend_from_slice(&ours);
+        assert_eq!(align(&ours, &with_early_decoy), Some((1500, "exactly")));
+
+        // A slightly noisy decoy early in the recording (>0.99 correlation) must NOT beat a
+        // later higher-correlation true match.
+        let mut two_peaks = vec![[0i16; 2]; 300];
+        let mut decoy_peak: Vec<Sample> = ours
+            .iter()
+            .enumerate()
+            .map(|(i, s)| [s[0].saturating_add(((i % 7) as i16 - 3) * 150), s[1]])
+            .collect();
+        two_peaks.append(&mut decoy_peak);
+        two_peaks.resize(2500, [0i16; 2]);
+        let mut true_peak: Vec<Sample> = ours
+            .iter()
+            .map(|s| [s[0].saturating_add(1), s[1]])
+            .collect();
+        two_peaks.append(&mut true_peak);
+        assert_eq!(
+            align(&ours, &two_peaks),
+            Some((2500, "by cross-correlation"))
+        );
     }
 }

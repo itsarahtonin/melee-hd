@@ -1298,7 +1298,7 @@ mod tests {
     /// `Threaded.frames` so the first frame-end wait does not deadlock.
     #[test]
     fn spawn_from_used_renderer_does_not_hang_on_frame_end() {
-        let Ok(mut renderer) = crate::Renderer::new() else {
+        let Some(mut renderer) = crate::testing::renderer() else {
             return;
         };
         let mem = crate::mesh_tests::Flat(vec![0u8; 0x0180_0000]);

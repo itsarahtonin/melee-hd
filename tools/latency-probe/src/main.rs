@@ -69,6 +69,12 @@ fn run(_: &[String]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn parse_warmup(raw: &str) -> Result<std::time::Duration, String> {
+    let secs: f64 = raw.parse().map_err(|_| "--warmup SECONDS")?;
+    std::time::Duration::try_from_secs_f64(secs).map_err(|_| "--warmup SECONDS".to_owned())
+}
+
+#[cfg(windows)]
 fn run(args: &[String]) -> Result<(), String> {
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
     let (ours, player) = (&args[..split], &args[split + 1..]);
@@ -88,11 +94,7 @@ fn run(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--out" => o.out = PathBuf::from(value()?),
             "--presses" => o.presses = value()?.parse().map_err(|_| "--presses N")?,
-            "--warmup" => {
-                o.warmup = std::time::Duration::from_secs_f64(
-                    value()?.parse().map_err(|_| "--warmup SECONDS")?,
-                );
-            }
+            "--warmup" => o.warmup = parse_warmup(&value()?)?,
             "--presentmon" => o.presentmon = Some(PathBuf::from(value()?)),
             _ => return Err(format!("{a}?\n{USAGE}")),
         }
@@ -103,4 +105,20 @@ fn run(args: &[String]) -> Result<(), String> {
     let report = run::run(&o)?;
     println!("{report}");
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::parse_warmup;
+
+    #[test]
+    fn parse_warmup_rejects_negative_and_non_finite_values() {
+        assert_eq!(
+            parse_warmup("2.5"),
+            Ok(std::time::Duration::from_millis(2500))
+        );
+        assert!(parse_warmup("-1").is_err());
+        assert!(parse_warmup("NaN").is_err());
+        assert!(parse_warmup("inf").is_err());
+    }
 }

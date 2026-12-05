@@ -173,6 +173,26 @@ impl CpuCopies {
         self.rows.push(entry);
     }
 
+    /// Stores a copy row starting at physical address `at`, splitting across `PHYS_SPACE` if a
+    /// single row wraps past `0x0400_0000` into `0x0000_0000` so reads and invalidations stay
+    /// exact at both ends.
+    pub(crate) fn push_row(&mut self, at: u32, mut row: Vec<u8>, copy: u64) {
+        let at = at & PHYS_MASK;
+        let len = row.len() as u64;
+        if u64::from(at) + len <= crate::PHYS_SPACE {
+            self.push((at, row, copy));
+            return;
+        }
+        let first_len = (crate::PHYS_SPACE - u64::from(at)) as usize;
+        let tail = row.split_off(first_len);
+        if !row.is_empty() {
+            self.push((at, row, copy));
+        }
+        if !tail.is_empty() {
+            self.push_row(0, tail, copy);
+        }
+    }
+
     pub(crate) fn append(&mut self, other: &mut Self) {
         if other.rows.is_empty() {
             return;
@@ -217,7 +237,18 @@ impl CpuCopies {
             for row in 0..f.rows {
                 let at = f.address.wrapping_add(row.wrapping_mul(f.stride)) & PHYS_MASK;
                 let end = u64::from(at) + u64::from(f.row_bytes);
-                self.retain(|(a, b, _)| !(*a >= at && u64::from(*a) + b.len() as u64 <= end));
+                if end <= crate::PHYS_SPACE {
+                    self.retain(|(a, b, _)| !(*a >= at && u64::from(*a) + b.len() as u64 <= end));
+                } else {
+                    let wrap_end = (end - crate::PHYS_SPACE).min(crate::PHYS_SPACE);
+                    self.retain(|(a, b, _)| {
+                        let rs = u64::from(*a);
+                        let re = rs + b.len() as u64;
+                        let covered_hi = rs >= u64::from(at) && re <= crate::PHYS_SPACE;
+                        let covered_lo = re <= wrap_end;
+                        !covered_hi && !covered_lo
+                    });
+                }
             }
         }
         self.rows.len() != before
@@ -1028,7 +1059,7 @@ impl Renderer {
         };
         self.copies.remove_covered(c.footprint);
         for (at, row) in copy::encode_texels(&c, &texels) {
-            self.copies.push((at, row, c.copy));
+            self.copies.push_row(at, row, c.copy);
         }
         self.hashes.clear();
     }
@@ -1182,5 +1213,24 @@ mod tests {
         assert!(copies.remove_covered(wrapping));
         assert_eq!(copies.len(), 1);
         assert_eq!(copies.iter().next().unwrap().0, 0x0001_0000);
+
+        // Single row wrapping past 0x0400_0000 (`0x03FF_FFE0`, 64 bytes -> 32 high + 32 at 0x0)
+        // must split into both physical segments on storage AND drop both on invalidation.
+        let mut split = CpuCopies::default();
+        let mut row = vec![0x11u8; 32];
+        row.extend(std::iter::repeat_n(0x22u8, 32));
+        split.push_row(0x03FF_FFE0, row, 3);
+        assert_eq!(split.len(), 2);
+        let segs: Vec<(u32, usize, u8)> =
+            split.iter().map(|(a, b, _)| (*a, b.len(), b[0])).collect();
+        assert_eq!(segs, vec![(0x03FF_FFE0, 32, 0x11), (0x0000_0000, 32, 0x22)]);
+        let single_wrap = copy::Footprint {
+            address: 0x03FF_FFE0,
+            stride: 64,
+            row_bytes: 64,
+            rows: 1,
+        };
+        assert!(split.remove_covered(single_wrap));
+        assert!(split.is_empty());
     }
 }

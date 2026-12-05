@@ -459,6 +459,46 @@ struct Pgo<'a> {
 /// profile flag and `-v`: then the player crate's `-C metadata` is read from cargo's output, and
 /// LLVM's warning for a function whose code differs from the profile's (a hash mismatch) fails
 /// the build.
+/// Extracts the `"executable"` path from a Cargo `--message-format=json*` `compiler-artifact`
+/// line, decoding standard JSON string escapes so paths with backslashes or Unicode work on all
+/// platforms. Returns `None` for non-artifact lines or `"executable":null`.
+fn parse_cargo_executable(line: &str) -> Option<String> {
+    if !line.contains("\"reason\":\"compiler-artifact\"") {
+        return None;
+    }
+    let key = "\"executable\":";
+    let start = line.find(key)? + key.len();
+    let rest = line[start..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return (!out.is_empty()).then_some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = [chars.next()?, chars.next()?, chars.next()?, chars.next()?]
+                        .into_iter()
+                        .collect();
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+                _ => return None,
+            },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
 fn build(
     a: &Args,
     commit: &str,
@@ -505,12 +545,24 @@ fn build(
         cmd.env("MACOSX_DEPLOYMENT_TARGET", app::MACOS_MIN);
     }
     if pgo.is_none() {
-        let status = cmd.status().map_err(|e| format!("{cargo}: {e}"))?;
-        return if status.success() {
-            Ok(None)
-        } else {
-            Err("the build failed".into())
-        };
+        cmd.arg("--message-format=json-render-diagnostics")
+            .stdout(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("{cargo}: {e}"))?;
+        let stdout = child.stdout.take().expect("piped");
+        let mut executable = None;
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.map_err(|e| format!("{cargo}: {e}"))?;
+            if let Some(exe) = parse_cargo_executable(&line) {
+                executable = Some(exe);
+            }
+        }
+        let status = child.wait().map_err(|e| format!("{cargo}: {e}"))?;
+        if !status.success() {
+            return Err("the build failed".into());
+        }
+        return executable
+            .map(Some)
+            .ok_or_else(|| "cargo didn't report the built melee-hd executable".into());
     }
     // cargo -v prints every rustc command line: kept for the metadata, not shown.
     let mut child = cmd
@@ -563,19 +615,17 @@ fn run(a: &Args) -> Result<(), String> {
     if a.universal {
         let mut parts = Vec::new();
         for t in app::UNIVERSAL {
-            build(a, &commit, &target, None, Some(t))?;
-            parts.push(target.join(t).join("dist").join("melee-hd"));
+            let built = build(a, &commit, &target, None, Some(t))?
+                .ok_or_else(|| "cargo didn't report the built melee-hd executable".to_owned())?;
+            parts.push(PathBuf::from(built));
         }
         let joined = target.join("dist").join("melee-hd-universal");
         app::lipo(&parts, &joined)?;
         return finish(a, &joined, &target);
     }
-    build(a, &commit, &target, None, None)?;
-    finish(
-        a,
-        &target.join("dist").join(format!("melee-hd{EXE}")),
-        &target,
-    )
+    let built = build(a, &commit, &target, None, None)?
+        .ok_or_else(|| "cargo didn't report the built melee-hd executable".to_owned())?;
+    finish(a, Path::new(&built), &target)
 }
 
 /// Copies the build to `--out`, with the shortcut if asked; or puts the app bundle there.
@@ -863,5 +913,19 @@ mod tests {
         assert!(!new.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_cargo_executable_extracts_target_binary_path() {
+        let win = r#"{"reason":"compiler-artifact","target":{"name":"melee-hd"},"executable":"C:\\Projects\\melee-hd\\target\\x86_64-pc-windows-msvc\\dist\\melee-hd.exe","fresh":true}"#;
+        assert_eq!(
+            parse_cargo_executable(win).as_deref(),
+            Some(r"C:\Projects\melee-hd\target\x86_64-pc-windows-msvc\dist\melee-hd.exe")
+        );
+        let lib =
+            r#"{"reason":"compiler-artifact","target":{"name":"melee-sim"},"executable":null}"#;
+        assert_eq!(parse_cargo_executable(lib), None);
+        let msg = r#"{"reason":"build-finished","success":true}"#;
+        assert_eq!(parse_cargo_executable(msg), None);
     }
 }

@@ -433,6 +433,9 @@ pub(crate) struct GpuMeshes {
     resident: FxHashMap<usize, Resident>,
     /// Words of the pools no mesh holds any more.
     dead: (u64, u64),
+    /// Frame on which a forced dead-mesh compaction still could not fit a non-resident mesh;
+    /// skips redundant mid-frame flush/retry thrashing for remaining draws in the same frame.
+    compact_exhausted_frame: Option<u64>,
     batch: Batch,
     records: Option<wgpu::Buffer>,
     xf: Option<wgpu::Buffer>,
@@ -463,10 +466,14 @@ fn ensure(
     if slot.as_ref().is_some_and(|b| b.size() >= size) {
         return false;
     }
-    let max_binding = device.limits().max_storage_buffer_binding_size;
-    let rounded = size.next_power_of_two();
-    let alloc = if size <= max_binding && rounded > max_binding {
-        max_binding
+    let limits = device.limits();
+    let max_binding = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size)
+        & !3;
+    let rounded = size.checked_next_power_of_two().unwrap_or(max_binding);
+    let alloc = if size <= max_binding {
+        rounded.min(max_binding)
     } else {
         rounded
     };
@@ -494,7 +501,43 @@ fn storage(read_only: bool, binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// Reason [`GpuMeshes::draw`] could not append a draw to the current batch without exceeding
+/// device storage buffer limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawReject {
+    /// Uploading a non-resident mesh would exceed the resident arena or index pool limit.
+    PoolLimit,
+    /// Appending this draw's transformed vertices or indices would exceed the per-flush output or
+    /// index buffer limit.
+    BatchLimit,
+}
+
 impl GpuMeshes {
+    /// Whether forced pool compaction already failed to make room during `frame`.
+    pub(crate) fn compact_exhausted(&self, frame: u64) -> bool {
+        self.compact_exhausted_frame == Some(frame)
+    }
+
+    /// Whether appending `cpu_words` and `cpu_indices` on the CPU side would keep the current
+    /// flush's combined vertex and index buffers within device storage buffer limits.
+    pub(crate) fn can_append_cpu(
+        &self,
+        device: &wgpu::Device,
+        cpu_words: usize,
+        cpu_indices: usize,
+    ) -> bool {
+        let max_bytes = Pool::max_bytes(device);
+        let words_at = self.batch.out_words.next_multiple_of(WORDS_LCM);
+        let out_ok = words_at
+            .checked_add(cpu_words as u64)
+            .and_then(|w| w.checked_mul(4))
+            .is_some_and(|b| b <= max_bytes);
+        let idx_ok = u64::from(self.batch.indices)
+            .checked_add(cpu_indices as u64)
+            .and_then(|i| i.checked_mul(4))
+            .is_some_and(|b| b <= max_bytes);
+        out_ok && idx_ok
+    }
     /// The transforms' pipelines, through the driver's pipeline cache where there is one (on the
     /// worker's NVIDIA driver they took 3 s with nothing cached).
     pub(crate) fn new(
@@ -562,6 +605,7 @@ impl GpuMeshes {
             index: Pool::new(device, "mesh indices", wgpu::BufferUsages::STORAGE),
             resident: FxHashMap::default(),
             dead: (0, 0),
+            compact_exhausted_frame: None,
             batch: Batch::default(),
             records: None,
             xf: None,
@@ -589,6 +633,7 @@ impl GpuMeshes {
             index: Pool::new(device, "mesh indices", wgpu::BufferUsages::STORAGE),
             resident: FxHashMap::default(),
             dead: (0, 0),
+            compact_exhausted_frame: None,
             batch: Batch::default(),
             records: None,
             xf: None,
@@ -645,8 +690,13 @@ impl GpuMeshes {
         if !self.arena.can_fit(device, words_len) || !self.index.can_fit(device, indices_len) {
             if self.batch.records.is_empty() && self.batch.copies.len() <= 1 {
                 self.compact_dead(device, queue, true);
-            }
-            if !self.arena.can_fit(device, words_len) || !self.index.can_fit(device, indices_len) {
+                if !self.arena.can_fit(device, words_len)
+                    || !self.index.can_fit(device, indices_len)
+                {
+                    self.compact_exhausted_frame = Some(frame);
+                    return None;
+                }
+            } else {
                 return None;
             }
         }
@@ -707,28 +757,52 @@ impl GpuMeshes {
         frame: u64,
         triangles: bool,
         per_primitive: bool,
+        cpu_words: usize,
+        cpu_indices: usize,
         runs: &mut Vec<(Kind, Range<u32>)>,
-    ) -> Option<u32> {
+    ) -> Result<u32, DrawReject> {
         let stride = u64::from(6 + 3 * texgens);
         let first = self.batch.out_words.div_ceil(stride);
-        self.try_resident(device, queue, mesh, frame)?;
+        if self.try_resident(device, queue, mesh, frame).is_none() {
+            return Err(DrawReject::PoolLimit);
+        }
         let res = &self.resident[&(Arc::as_ptr(mesh) as usize)];
-        let batch = &mut self.batch;
         let count = u64::from(res.tri + 4 * res.lp_count);
-        runs.clear();
         let src_runs = if per_primitive && !res.prim_runs.is_empty() {
             &res.prim_runs
         } else {
             &res.runs
         };
+        let added_indices: u64 = src_runs
+            .iter()
+            .filter(|(kind, _)| triangles || *kind != Kind::Triangles)
+            .map(|(_, r)| u64::from(r.end - r.start))
+            .sum();
+        let max_bytes = Pool::max_bytes(device);
+        let new_out_words = first.saturating_add(count).saturating_mul(stride);
+        let projected_out = new_out_words
+            .next_multiple_of(WORDS_LCM)
+            .checked_add(cpu_words as u64)
+            .and_then(|w| w.checked_mul(4));
+        let projected_idx = u64::from(self.batch.indices)
+            .checked_add(added_indices)
+            .and_then(|i| i.checked_add(cpu_indices as u64))
+            .and_then(|i| i.checked_mul(4));
+        if projected_out.is_none_or(|b| b > max_bytes)
+            || projected_idx.is_none_or(|b| b > max_bytes)
+        {
+            return Err(DrawReject::BatchLimit);
+        }
+        let batch = &mut self.batch;
+        runs.clear();
         for (kind, r) in src_runs {
             if triangles || *kind != Kind::Triangles {
                 runs.push((*kind, batch.copy(r.clone(), first as u32)));
             }
         }
         batch.record(state, res, normals, off, texgens, first as u32, false);
-        batch.out_words = (first + count) * stride;
-        Some(first as u32)
+        batch.out_words = new_out_words;
+        Ok(first as u32)
     }
 
     /// Runs the flush's transforms in `encoder`, before its draws: their records, XF state and
@@ -899,6 +973,7 @@ impl GpuMeshes {
     /// either pool is more than half gaps, surviving slices are compacted GPU-to-GPU into
     /// right-sized replacement buffers without CPU re-encoding or staging uploads.
     pub(crate) fn end_frame(&mut self, device: &wgpu::Device, queue: &Ordered, frame: u64) {
+        self.compact_exhausted_frame = None;
         if !self.batch.records.is_empty() || !frame.is_multiple_of(60) {
             return;
         }
@@ -1091,8 +1166,8 @@ impl GpuMeshes {
     ) -> Vec<u32> {
         let tg = crate::texgens(state) as u32;
         let mut runs = Vec::new();
-        let Some(first) = self.draw(
-            device, queue, state, mesh, normals, off, tg, 0, true, false, &mut runs,
+        let Ok(first) = self.draw(
+            device, queue, state, mesh, normals, off, tg, 0, true, false, 0, 0, &mut runs,
         ) else {
             return Vec::new();
         };
@@ -1174,7 +1249,7 @@ mod tests {
 
     #[test]
     fn pool_alloc_rejects_requests_past_device_limit() {
-        let Ok(renderer) = crate::Renderer::new() else {
+        let Some(renderer) = crate::testing::renderer() else {
             return;
         };
         let max_words = Pool::max_bytes(&renderer.device) / 4;

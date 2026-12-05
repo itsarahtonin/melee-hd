@@ -986,15 +986,22 @@ impl Renderer {
             frame,
             cull != 3,
             two_passes,
+            self.vertices.len(),
+            self.indices.len(),
             &mut runs,
         );
-        if drew.is_none() {
-            // Earlier draws in this flush prevent in-place dead-mesh compaction; flush them first
-            // so `meshes.draw` can reclaim dead slices and retry once.
-            self.mesh_runs = runs;
-            if !self.commands.is_empty() {
-                self.flush_unresolved();
+        let should_flush_retry = match drew {
+            Ok(_) => false,
+            Err(gpu_mesh::DrawReject::BatchLimit) => !self.commands.is_empty(),
+            Err(gpu_mesh::DrawReject::PoolLimit) => {
+                !self.commands.is_empty() && !meshes.compact_exhausted(frame)
             }
+        };
+        if should_flush_retry {
+            // Split the batch (on `BatchLimit`) or flush queued draws so `meshes.draw` can run a
+            // forced dead-mesh compaction (on `PoolLimit`), then retry once.
+            self.mesh_runs = runs;
+            self.flush_unresolved();
             runs = std::mem::take(&mut self.mesh_runs);
             let meshes = self.gpu_meshes.as_mut().expect("gpu_meshes initialized");
             drew = meshes.draw(
@@ -1008,12 +1015,15 @@ impl Renderer {
                 frame,
                 cull != 3,
                 two_passes,
+                self.vertices.len(),
+                self.indices.len(),
                 &mut runs,
             );
         }
-        if drew.is_none() {
-            // The live working set plus this mesh exceeds the device's storage buffer limit: fall
-            // back to CPU streaming for this draw instead of panicking in `create_buffer`.
+        if drew.is_err() {
+            // The live working set or a single draw still exceeds the device's storage buffer
+            // limit: fall back to CPU streaming for this draw instead of panicking on buffer
+            // creation. Undo pre-draw counters that `draw_mesh_on_cpu` records itself.
             self.mesh_runs = runs;
             self.draws_this_frame -= 1;
             if let Some((what, n)) = mesh.note(state)
@@ -1104,6 +1114,15 @@ impl Renderer {
         };
         let tg = d.texgens;
         let stride = 6 + 3 * tg;
+        if !self.commands.is_empty()
+            && let Some(meshes) = &self.gpu_meshes
+        {
+            let next_words = self.vertices.len().next_multiple_of(stride as usize) + d.words.len();
+            let next_indices = self.indices.len() + d.indices.len();
+            if !meshes.can_append_cpu(&self.device, next_words, next_indices) {
+                self.flush_unresolved();
+            }
+        }
         let at = self.vertices.len().next_multiple_of(stride as usize);
         self.vertices.resize(at, 0);
         self.vertices
