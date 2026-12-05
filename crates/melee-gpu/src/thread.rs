@@ -636,12 +636,14 @@ impl Sink for Threaded {
     /// Forgets what this thread kept of the range by address, so its bytes are hashed and
     /// sent again, and has the render thread forget what it kept.
     fn forget_memory(&mut self, start: u32, end: u32) {
-        let keep = |&(a, len): &(u32, u32)| !melee_gx::overlaps(a, len, start, end);
+        let flen = u64::from(end.saturating_sub(start));
+        let keep =
+            |&(a, len): &(u32, u32)| !crate::phys_ranges_overlap(a, u64::from(len), start, flen);
         self.stable.retain(|k, _| keep(k));
         self.hashes.retain(|k, _| keep(k));
         self.held.retain(|k, _| keep(k));
         self.arrays
-            .retain(|&a, len| !melee_gx::overlaps(a, *len, start, end));
+            .retain(|&a, len| !crate::phys_ranges_overlap(a, u64::from(*len), start, flen));
         self.footprints.forget(start, end);
         self.forget_tracked_copies(copy::Gone::all(start, end));
         self.batch.packets.push(Packet::ForgetMemory(start, end));
@@ -1034,9 +1036,10 @@ fn work(
                 }
                 Packet::ForgetMemory(start, end) => {
                     let (start, end) = (*start, *end);
-                    arrays
-                        .0
-                        .retain(|&a, bytes| !melee_gx::overlaps(a, bytes.len() as u32, start, end));
+                    let flen = u64::from(end.saturating_sub(start));
+                    arrays.0.retain(|&a, bytes| {
+                        !crate::phys_ranges_overlap(a, bytes.len() as u64, start, flen)
+                    });
                 }
                 Packet::Draw {
                     primitive,
@@ -1184,9 +1187,10 @@ fn run(
                 Packet::Forget(gone) => renderer.forget(*gone),
                 Packet::ForgetMemory(start, end) => {
                     let (start, end) = (*start, *end);
-                    memory
-                        .0
-                        .retain(|&(a, len), _| !melee_gx::overlaps(a, len, start, end));
+                    let flen = u64::from(end.saturating_sub(start));
+                    memory.0.retain(|&(a, len), _| {
+                        !crate::phys_ranges_overlap(a, u64::from(len), start, flen)
+                    });
                     renderer.forget_memory(start, end);
                 }
                 Packet::Resize {
@@ -1258,13 +1262,16 @@ mod tests {
         let worker = std::thread::spawn(move || work(0, &batch_rx, &built_tx, &spare_rx));
 
         let evict_bytes: Arc<[u8]> = vec![0xAA; 256].into();
+        let wrap_evict_bytes: Arc<[u8]> = vec![0xCC; 64].into();
         let keep_bytes: Arc<[u8]> = vec![0xBB; 256].into();
         let evict_weak = Arc::downgrade(&evict_bytes);
+        let wrap_evict_weak = Arc::downgrade(&wrap_evict_bytes);
         let keep_weak = Arc::downgrade(&keep_bytes);
 
         let batch1 = Arc::new(Packets {
             packets: vec![
                 Packet::Array(0x0180_0000, evict_bytes),
+                Packet::Array(0x0000_0000, wrap_evict_bytes),
                 Packet::Array(0x0190_0000, keep_bytes),
             ],
             ..Packets::default()
@@ -1272,12 +1279,17 @@ mod tests {
         batch_tx.send(batch1).unwrap();
         let _ = built_rx.recv().unwrap();
         assert!(
-            evict_weak.upgrade().is_some() && keep_weak.upgrade().is_some(),
-            "worker should hold both vertex arrays before forget_memory"
+            evict_weak.upgrade().is_some()
+                && wrap_evict_weak.upgrade().is_some()
+                && keep_weak.upgrade().is_some(),
+            "worker should hold all vertex arrays before forget_memory"
         );
 
         let batch2 = Arc::new(Packets {
-            packets: vec![Packet::ForgetMemory(0x0180_0080, 0x0180_1000)],
+            packets: vec![
+                Packet::ForgetMemory(0x0180_0080, 0x0180_1000),
+                Packet::ForgetMemory(0x03FF_FFF0, 0x0400_0020),
+            ],
             ..Packets::default()
         });
         batch_tx.send(batch2).unwrap();
@@ -1285,6 +1297,10 @@ mod tests {
         assert!(
             evict_weak.upgrade().is_none(),
             "worker leaked overlapping vertex array after ForgetMemory"
+        );
+        assert!(
+            wrap_evict_weak.upgrade().is_none(),
+            "worker leaked wrapped low-phys vertex array after ForgetMemory"
         );
         assert!(
             keep_weak.upgrade().is_some(),

@@ -766,6 +766,13 @@ impl ModuleCache {
         }
     }
 
+    /// Returns an already-initialized shared module for `key` without blocking or modifying use
+    /// counts (used by render-thread timeout retries so `THREAD_PATIENCE` can never stall behind
+    /// an initializing worker).
+    fn get_ready(&self, key: ModuleKey) -> Option<Arc<SharedModule>> {
+        self.cached.get(&key)?.get().cloned()
+    }
+
     #[cfg(test)]
     fn cached_len(&self) -> usize {
         self.cached.len()
@@ -809,7 +816,33 @@ fn make_pipeline_dedup(
     )
 }
 
-fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
+/// How [`make`] acquires a specialized shader module.
+#[derive(Clone, Copy)]
+enum SlotMode {
+    /// Worker / `Sync` path: claim a queued slot and block in `OnceLock::get_or_init` so
+    /// concurrent workers share one shader module and DX12 FXC gate.
+    Blocking,
+    /// Render-thread `make_now` popped a queued job: consume its use count and reuse the slot if
+    /// already initialized, else compile directly without blocking on a potentially slow worker.
+    NonBlockingConsume,
+    /// Render-thread `make_now` timeout retry (worker already consumed the queued use): reuse an
+    /// already-initialized module if present, else compile directly without touching `uses`.
+    NonBlockingPeek,
+}
+
+fn make_checked(maker: &Maker, modules: &Modules, job: &Job, mode: SlotMode) -> WorkResult {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        make(maker, modules, job, mode)
+    })) {
+        Ok(made) => WorkResult::Made(made),
+        Err(_) => WorkResult::Failed {
+            key: job.key,
+            id: job.id,
+        },
+    }
+}
+
+fn make(maker: &Maker, modules: &Modules, job: &Job, mode: SlotMode) -> Made {
     let start = Instant::now();
     let pipeline = if job.id == UBER {
         let early = maker.uber_early.is_some() && job.key.early_z;
@@ -837,16 +870,49 @@ fn make(maker: &Maker, modules: &Modules, job: &Job) -> Made {
         }
     } else {
         let mkey = (job.uid, job.key.early_z, job.aniso);
-        let slot = modules
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_slot(mkey);
-        let entry = slot.get_or_init(|| {
-            Arc::new(SharedModule {
-                module: maker.module(&job.uid, job.key.early_z, job.aniso),
-                primed: Mutex::new(false),
-            })
-        });
+        let entry: Arc<SharedModule> = match mode {
+            SlotMode::Blocking => {
+                let slot = modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_slot(mkey);
+                slot.get_or_init(|| {
+                    Arc::new(SharedModule {
+                        module: maker.module(&job.uid, job.key.early_z, job.aniso),
+                        primed: Mutex::new(false),
+                    })
+                })
+                .clone()
+            }
+            SlotMode::NonBlockingConsume => {
+                let slot = modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_slot(mkey);
+                if let Some(ready) = slot.get() {
+                    ready.clone()
+                } else {
+                    let built = Arc::new(SharedModule {
+                        module: maker.module(&job.uid, job.key.early_z, job.aniso),
+                        primed: Mutex::new(false),
+                    });
+                    let _ = slot.set(built.clone());
+                    built
+                }
+            }
+            SlotMode::NonBlockingPeek => {
+                let ready = modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_ready(mkey);
+                ready.unwrap_or_else(|| {
+                    Arc::new(SharedModule {
+                        module: maker.module(&job.uid, job.key.early_z, job.aniso),
+                        primed: Mutex::new(false),
+                    })
+                })
+            }
+        };
         make_pipeline_dedup(maker, job.key, &entry.module, &entry.primed)
     };
     Made {
@@ -881,6 +947,8 @@ pub(crate) struct Specializer {
     uber_order: Vec<PipelineKey>,
     /// How many of `uber` aren't made yet.
     uber_pending: usize,
+    /// How many specialized `pipelines` entries are still pending (`None`).
+    specialized_pending: usize,
     /// Set if any background shader job panicked so `pipeline::ready` re-verifies every draw
     /// instead of trusting `uber_pending == 0`.
     had_failures: bool,
@@ -1044,6 +1112,7 @@ impl Specializer {
             uber: FxHashMap::default(),
             uber_order: Vec::new(),
             uber_pending: 0,
+            specialized_pending: 0,
             had_failures: false,
             failed: Default::default(),
             failed_uber: Default::default(),
@@ -1104,16 +1173,7 @@ impl Specializer {
                             };
                             #[cfg(test)]
                             queue.hold(&job);
-                            let result =
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    make(&maker, &modules, &job)
-                                })) {
-                                    Ok(made) => WorkResult::Made(made),
-                                    Err(_) => WorkResult::Failed {
-                                        key: job.key,
-                                        id: job.id,
-                                    },
-                                };
+                            let result = make_checked(&maker, &modules, &job, SlotMode::Blocking);
                             let drained = active.finish();
                             if tx.send(result).is_err() {
                                 return;
@@ -1160,6 +1220,7 @@ impl Specializer {
         self.failed.insert((key, id));
         if matches!(self.pipelines.get(&(key, id)), Some(None)) {
             self.pipelines.remove(&(key, id));
+            self.specialized_pending = self.specialized_pending.saturating_sub(1);
         }
     }
 
@@ -1173,6 +1234,10 @@ impl Specializer {
 
     pub(crate) fn has_failed_uber(&self) -> bool {
         !self.failed_uber.is_empty()
+    }
+
+    pub(crate) fn specialized_pending(&self) -> bool {
+        self.specialized_pending > 0
     }
 
     /// Keeps a pipeline made, here or on a thread; one made twice (on the spot while a thread
@@ -1196,6 +1261,7 @@ impl Specializer {
         if matches!(self.pipelines.get(&(made.key, made.id)), Some(Some(_))) {
             return;
         }
+        let was_pending = matches!(self.pipelines.get(&(made.key, made.id)), Some(None));
         self.stats.made += 1;
         self.stats.compile += made.time;
         self.stats.longest = self.stats.longest.max(made.time);
@@ -1205,6 +1271,9 @@ impl Specializer {
         }
         self.pipelines
             .insert((made.key, made.id), Some(made.pipeline));
+        if was_pending {
+            self.specialized_pending = self.specialized_pending.saturating_sub(1);
+        }
     }
 
     /// The draw's specialized shader's id, its pipeline asked for if it hasn't been: made now
@@ -1250,6 +1319,7 @@ impl Specializer {
             return id;
         }
         self.pipelines.insert((key, id), None);
+        self.specialized_pending += 1;
         let job = Job {
             key,
             id,
@@ -1257,8 +1327,8 @@ impl Specializer {
             aniso,
         };
         if self.mode == TevMode::Sync {
-            let made = make(&self.maker, &self.modules, &job);
-            self.note(made);
+            let res = make_checked(&self.maker, &self.modules, &job, SlotMode::Blocking);
+            self.note_result(res);
             return id;
         }
         self.modules
@@ -1383,8 +1453,8 @@ impl Specializer {
             uid: Uid([0; UID_WORDS]),
             aniso: false,
         };
-        let made = make(&self.maker, &self.modules, &job);
-        self.note(made);
+        let res = make_checked(&self.maker, &self.modules, &job, SlotMode::Blocking);
+        self.note_result(res);
         self.stats.uber_waited += 1;
         crate::made::add(crate::made::What::Pipeline, start);
     }
@@ -1436,6 +1506,9 @@ impl Specializer {
         for (k, p) in taken {
             want.remove(&k);
             keys.insert(k);
+            if matches!(self.pipelines.get(&k), Some(None)) {
+                self.specialized_pending = self.specialized_pending.saturating_sub(1);
+            }
             self.pipelines.insert(k, Some(p));
         }
         keys
@@ -1537,7 +1610,12 @@ impl Specializer {
                 jobs.needed.remove(at)
             });
             let made = match job {
-                Some(j) => Some(WorkResult::Made(make(&self.maker, &self.modules, &j))),
+                Some(j) => Some(make_checked(
+                    &self.maker,
+                    &self.modules,
+                    &j,
+                    SlotMode::NonBlockingConsume,
+                )),
                 None => match (&self.workers, &mut patience) {
                     (Some(w), Some(until)) => {
                         let until = *until.get_or_insert_with(|| Instant::now() + THREAD_PATIENCE);
@@ -1573,8 +1651,13 @@ impl Specializer {
                             uid,
                             aniso,
                         };
-                        let m = make(&self.maker, &self.modules, &job);
-                        self.note(m);
+                        let res = make_checked(
+                            &self.maker,
+                            &self.modules,
+                            &job,
+                            SlotMode::NonBlockingPeek,
+                        );
+                        self.note_result(res);
                     }
                 }
             }
