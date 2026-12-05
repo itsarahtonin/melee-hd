@@ -35,6 +35,194 @@ use std::sync::Arc;
 /// bytes): following one stops, as the original would fault on the word.
 pub const UNKNOWN: u32 = 0xF000_0000;
 
+/// A `u32` strictly less than `u32::MAX`, stored bit-inverted inside [`std::num::NonZeroU32`] so
+/// `Option<Id>` gets Rust's 4-byte niche optimization while keeping exact `u32` values for
+/// `StateEq` hashing and diffing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct NonMaxU32(std::num::NonZeroU32);
+
+impl NonMaxU32 {
+    #[inline]
+    pub const fn new(v: u32) -> Self {
+        match std::num::NonZeroU32::new(!v) {
+            Some(nz) => Self(nz),
+            None => panic!("HSD pool slot overflow (u32::MAX reserved for Option niche)"),
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> u32 {
+        !self.0.get()
+    }
+}
+
+impl std::fmt::Debug for NonMaxU32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+impl StateEq for NonMaxU32 {
+    fn state_diff(&self, other: &Self) -> Option<Diff> {
+        self.get().state_diff(&other.get())
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
+        self.get().state_diffs(&other.get(), out);
+    }
+
+    fn state_hash(&self, h: &mut StateHasher) {
+        self.get().state_hash(h);
+    }
+}
+
+/// Compact 8-byte `Option<DataRef>` storing the presence bit in the trailing padding bytes of
+/// `DataRef` (`{ offset: u32, archive: u16 }`), avoiding any sentinel value so every `ArchiveId`
+/// (including `hsd::id::STACK = u16::MAX` and `ADDRESS = u16::MAX - 1`) round-trips intact.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OptDataRef {
+    offset: u32,
+    archive: u16,
+    present: bool,
+}
+
+impl OptDataRef {
+    pub const NONE: Self = Self {
+        offset: 0,
+        archive: 0,
+        present: false,
+    };
+
+    #[inline]
+    pub const fn some(d: melee_data::archive::DataRef) -> Self {
+        Self {
+            offset: d.offset,
+            archive: d.archive.0,
+            present: true,
+        }
+    }
+
+    #[inline]
+    pub const fn from_option(v: Option<melee_data::archive::DataRef>) -> Self {
+        match v {
+            Some(d) => Self::some(d),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> Option<melee_data::archive::DataRef> {
+        if self.present {
+            Some(melee_data::archive::DataRef {
+                archive: melee_data::archive::ArchiveId(self.archive),
+                offset: self.offset,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.present
+    }
+
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        !self.present
+    }
+}
+
+impl Default for OptDataRef {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl From<Option<melee_data::archive::DataRef>> for OptDataRef {
+    #[inline]
+    fn from(v: Option<melee_data::archive::DataRef>) -> Self {
+        Self::from_option(v)
+    }
+}
+
+impl From<OptDataRef> for Option<melee_data::archive::DataRef> {
+    #[inline]
+    fn from(v: OptDataRef) -> Self {
+        v.get()
+    }
+}
+
+impl std::fmt::Debug for OptDataRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+impl StateEq for OptDataRef {
+    fn state_diff(&self, other: &Self) -> Option<Diff> {
+        self.get().state_diff(&other.get())
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
+        self.get().state_diffs(&other.get(), out);
+    }
+
+    fn state_hash(&self, h: &mut StateHasher) {
+        self.get().state_hash(h);
+    }
+}
+
+/// Pops the smallest recycled `Vec` with capacity `>= needed`, falling back to the largest
+/// recycled `Vec` (or an empty `Vec` if `spares` is empty), so rollback replay never reallocates
+/// when buffers are harvested and replayed in different size orders.
+pub(crate) fn take_spare_vec<T>(spares: &mut Vec<Vec<T>>, needed: usize) -> Vec<T> {
+    let best = (0..spares.len())
+        .filter(|&i| spares[i].capacity() >= needed)
+        .min_by_key(|&i| spares[i].capacity())
+        .or_else(|| (0..spares.len()).max_by_key(|&i| spares[i].capacity()));
+    match best {
+        Some(i) => {
+            let mut v = spares.swap_remove(i);
+            v.clear();
+            v
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Defines a 4-byte HSD pool handle backed by [`NonMaxU32`] so `Option<Id>` occupies 4 bytes via
+/// Rust's niche optimization while preserving identical `Debug` output and `StateEq` hashes/diffs.
+#[macro_export]
+macro_rules! hsd_id {
+    ($(#[$meta:meta])* $vis:vis struct $name:ident;) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, melee_derive::StateEq)]
+        #[repr(transparent)]
+        $vis struct $name($crate::hsd::pool::NonMaxU32);
+
+        impl $name {
+            #[inline]
+            pub const fn new(slot: u32) -> Self {
+                Self($crate::hsd::pool::NonMaxU32::new(slot))
+            }
+
+            #[inline]
+            pub const fn raw(self) -> u32 {
+                self.0.get()
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_tuple(stringify!($name)).field(&self.raw()).finish()
+            }
+        }
+    };
+}
+
 /// A pool's slots. A slot stays in place when freed and holds its last contents until reused.
 #[derive(Debug)]
 pub struct Pool<T, const K: u8 = 0> {
@@ -218,6 +406,7 @@ impl<T, const K: u8> Pool<T, K> {
     /// A new slot for `value`, on no list.
     fn push(&mut self, value: T) -> u32 {
         let slot = self.len();
+        assert!(slot < UNKNOWN, "pool slot overflow into reserved range");
         self.meta.push(Meta {
             addr: 0,
             free_at: NOT_FREE,
@@ -1208,5 +1397,73 @@ mod tests {
             vec![".slots[0].flags", ".slots[0].pos_x", ".slots[1].pos_x"],
             "{paths:?}"
         );
+    }
+
+    #[test]
+    fn hsd_niche_ids_and_opt_data_ref_sizes_and_state_eq_parity() {
+        use super::{OptDataRef, UNKNOWN};
+        use crate::hsd::{
+            aobj::AObjId,
+            dobj::DObjId,
+            fobj::FObjId,
+            id,
+            jobj::JObjId,
+            mobj::MObjId,
+            pobj::PObjId,
+            robj::{RObjId, RvalueId},
+            tobj::TObjId,
+        };
+        use crate::state_eq::{StateEq, StateHasher};
+        use melee_data::archive::{ArchiveId, DataRef};
+
+        fn hash<S: StateEq>(s: &S) -> u64 {
+            let mut h = StateHasher::new();
+            s.state_hash(&mut h);
+            h.finish()
+        }
+
+        assert_eq!(std::mem::size_of::<Option<JObjId>>(), 4);
+        assert_eq!(std::mem::size_of::<Option<DObjId>>(), 4);
+        assert_eq!(std::mem::size_of::<Option<AObjId>>(), 4);
+        assert_eq!(std::mem::size_of::<Option<FObjId>>(), 4);
+        assert_eq!(std::mem::size_of::<Option<PObjId>>(), 4);
+        assert_eq!(std::mem::size_of::<Option<MObjId>>(), 4);
+        assert_eq!(std::mem::size_of::<Option<TObjId>>(), 4);
+        assert_eq!(std::mem::size_of::<Option<RObjId>>(), 4);
+        assert_eq!(std::mem::size_of::<Option<RvalueId>>(), 4);
+        assert_eq!(std::mem::size_of::<OptDataRef>(), 8);
+
+        // Live, retired, DANGLING address, and UNKNOWN synthetic IDs all round-trip cleanly.
+        for v in [0u32, 42, 0x8000_1234, UNKNOWN, UNKNOWN + 999] {
+            let id = JObjId::new(v);
+            assert_eq!(id.raw(), v);
+            assert_eq!(format!("{id:?}"), format!("JObjId({v})"));
+            #[derive(melee_derive::StateEq)]
+            struct PlainJObjId(u32);
+            assert_eq!(hash(&id), hash(&PlainJObjId(v)));
+            assert_eq!(hash(&Some(id)), hash(&Some(PlainJObjId(v))));
+        }
+
+        // OptDataRef round-trips STACK (u16::MAX), ADDRESS (u16::MAX - 1), regular refs, and None
+        // with identical StateEq hashes and diff paths as Option<DataRef>.
+        let cases = [
+            None,
+            Some(DataRef {
+                archive: ArchiveId(0),
+                offset: 0,
+            }),
+            Some(id::stack_key(0x8001_2340)),
+            Some(id::address_key(0x8040_0000)),
+        ];
+        for c in cases {
+            let compact = OptDataRef::from_option(c);
+            assert_eq!(compact.get(), c);
+            assert_eq!(hash(&compact), hash(&c));
+        }
+        let d_compact = OptDataRef::from_option(cases[2])
+            .state_diff(&OptDataRef::from_option(cases[3]))
+            .unwrap();
+        let d_plain = cases[2].state_diff(&cases[3]).unwrap();
+        assert_eq!(d_compact.path(), d_plain.path());
     }
 }

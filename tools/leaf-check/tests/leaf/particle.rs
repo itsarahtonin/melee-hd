@@ -321,7 +321,7 @@ impl Sides<'_> {
         let Some(j) = j else { return 0 };
         match self.joints.iter().position(|&(_, o)| o == j) {
             Some(i) => i as u32 + 1,
-            None => 0x2000 + j.0,
+            None => 0x2000 + j.raw(),
         }
     }
 

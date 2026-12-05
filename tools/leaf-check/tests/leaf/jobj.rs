@@ -189,7 +189,7 @@ impl Sides<'_> {
     }
 
     fn fobj_ours(&self, id: FObjId) -> String {
-        let o = &self.objs.fobjs[id.0];
+        let o = &self.objs.fobjs[id.raw()];
         format!(
             "ad {:#x} head {:#x} len {} flags {:#x} op {} intrp {} type {} fv {} fs {} pack {} start {} fterm {} time {:#x} p0 {:#x} p1 {:#x} d0 {:#x} d1 {:#x}",
             o.ad,
@@ -257,7 +257,7 @@ impl Sides<'_> {
             assert_ne!(tf, 0, "{what}: FObj chains' lengths");
             assert_eq!(self.fobj_ours(f), self.fobj_theirs(tf), "{what}: FObj {i}");
             tf = ctx.read_u32(tf);
-            of = self.objs.fobjs[f.0].next;
+            of = self.objs.fobjs[f.raw()].next;
             i += 1;
         }
         assert_eq!(tf, 0, "{what}: FObj chains' lengths");

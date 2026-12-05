@@ -1383,7 +1383,7 @@ fn flyer_stale_pos(game: &Game) -> Vec3 {
         }
     }
     let (walked, called) = last.expect("grbigblue.c: map 32's joints four levels down");
-    let (x, y) = match (jobjs.pool.addr(walked.0), jobjs.pool.addr(called.0)) {
+    let (x, y) = match (jobjs.pool.addr(walked.raw()), jobjs.pool.addr(called.raw())) {
         (0, _) | (_, 0) => (0x80EF_6860, 0x80EF_6900),
         words => words,
     };

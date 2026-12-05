@@ -573,7 +573,7 @@ impl<'a> Comparer<'a> {
         .enumerate()
         {
             let t = r.u32(pause + 4 * i as u32);
-            self.compare_handle(&format!("pause {name}"), "JObjId", j.map(|j| j.0), t);
+            self.compare_handle(&format!("pause {name}"), "JObjId", j.map(|j| j.raw()), t);
         }
         self.check("pause", "slot", p.slot, r.u32(pause + 0x14) as i32);
         let pg = r.u32(sym("lbl_804D6704"));

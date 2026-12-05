@@ -21,13 +21,15 @@ use crate::math::sqrt_reg;
 use crate::mtx::Mtx34;
 use crate::vec::Vec3;
 
-/// An RObj's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
-pub struct RObjId(pub u32);
+crate::hsd_id! {
+    /// An RObj's slot.
+    pub struct RObjId;
+}
 
-/// An Rvalue's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
-pub struct RvalueId(pub u32);
+crate::hsd_id! {
+    /// An Rvalue's slot.
+    pub struct RvalueId;
+}
 
 /// The reference type, in the flags' bits 28 to 30.
 pub const TYPE_MASK: u32 = 0x7000_0000;
@@ -143,26 +145,26 @@ pub struct Rvalues {
 impl Index<RObjId> for RObjs {
     type Output = RObj;
     fn index(&self, r: RObjId) -> &RObj {
-        &self.pool[r.0]
+        &self.pool[r.raw()]
     }
 }
 
 impl IndexMut<RObjId> for RObjs {
     fn index_mut(&mut self, r: RObjId) -> &mut RObj {
-        &mut self.pool[r.0]
+        &mut self.pool[r.raw()]
     }
 }
 
 impl Index<RvalueId> for Rvalues {
     type Output = Rvalue;
     fn index(&self, r: RvalueId) -> &Rvalue {
-        &self.pool[r.0]
+        &self.pool[r.raw()]
     }
 }
 
 impl IndexMut<RvalueId> for Rvalues {
     fn index_mut(&mut self, r: RvalueId) -> &mut Rvalue {
-        &mut self.pool[r.0]
+        &mut self.pool[r.raw()]
     }
 }
 
@@ -769,7 +771,7 @@ fn load_rvalues(rvalues: &mut Rvalues, data: &Archives, list: Option<DataRef>) -
     let mut first = None;
     let mut last: Option<RvalueId> = None;
     while data.ptr(entry.at(4)).is_some() {
-        let v = RvalueId(rvalues.pool.alloc(Rvalue {
+        let v = RvalueId::new(rvalues.pool.alloc(Rvalue {
             flags: data.u32(entry),
             ..Rvalue::default()
         }));
@@ -814,21 +816,21 @@ fn remove_rvalues(objs: &mut Objects, first: Option<RvalueId>) {
     while let Some(v) = cur {
         cur = objs.rvalues[v].next;
         jobj::unref_this(objs, objs.rvalues[v].jobj);
-        objs.rvalues.pool.free(v.0);
+        objs.rvalues.pool.free(v.raw());
     }
 }
 
 /// A cleared RObj, `HSD_RObjAlloc`.
 #[doc(alias = "HSD_RObjAlloc")]
 pub fn alloc(robjs: &mut RObjs) -> RObjId {
-    RObjId(robjs.pool.alloc(RObj::default()))
+    RObjId::new(robjs.pool.alloc(RObj::default()))
 }
 
 /// `HSD_RObjFree`.
 #[doc(alias = "HSD_RObjFree")]
 pub fn free(robjs: &mut RObjs, r: Option<RObjId>) {
     if let Some(r) = r {
-        robjs.pool.free(r.0);
+        robjs.pool.free(r.raw());
     }
 }
 

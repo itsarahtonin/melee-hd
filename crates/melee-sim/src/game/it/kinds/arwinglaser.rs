@@ -155,7 +155,10 @@ impl Mirror for ArwingLaserVars {
         let i = |a: u32| Var::new(m.u32(a) as i32);
         ArwingLaserVars {
             parent: Var::new(cx.import_handle("GObjId", m.u32(at + 0x20)).map(GObjId)),
-            gun: Var::new(cx.import_handle("JObjId", m.u32(at + 0x24)).map(JObjId)),
+            gun: Var::new(
+                cx.import_handle("JObjId", m.u32(at + 0x24))
+                    .map(JObjId::new),
+            ),
             stage_scale: f(at + 0x28),
             offset_x: f(at + 0x2C),
             offset_y: f(at + 0x30),
@@ -186,7 +189,7 @@ impl Mirror for ArwingLaserVars {
             }
         }
         if self.gun.live(&p("xDF8"), cx) {
-            let ours = self.gun.peek().map(|j| j.0);
+            let ours = self.gun.peek().map(|j| j.raw());
             cx.compare_handle(&p("xDF8"), "JObjId", ours, m.u32(at + 0x24));
         }
         let floats: [(&str, &Var<f32>, u32); 5] = [

@@ -92,7 +92,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("{path} jobjs[{i}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }
@@ -144,7 +144,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("{path} x10[{i}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }

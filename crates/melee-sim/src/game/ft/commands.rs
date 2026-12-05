@@ -285,7 +285,7 @@ impl Running<'_> {
         // A part whose joint was freed: Samus's beam tip entry (part 139, which her grabs'
         // and the swing's boxes name) keeps a beam's tip after the beam goes, and the
         // original's block may hold another object by now (docs/engine.md).
-        if j.is_some_and(|j| self.game.objs.jobjs.pool.is_free(j.0)) {
+        if j.is_some_and(|j| self.game.objs.jobjs.pool.is_free(j.raw())) {
             self.game.objs.stale_reads += 1;
         }
         self.game.fighters[f.0].hitboxes[id].jobj.set(j);

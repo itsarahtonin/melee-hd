@@ -628,7 +628,7 @@ impl Comparer<'_> {
 
     fn handle_jobj(&mut self, path: &str, ours: Option<JObjId>, theirs: u32) {
         use melee_sim::game::mirror::Cx;
-        self.compare_handle(path, "JObjId", ours.map(|j| j.0), theirs);
+        self.compare_handle(path, "JObjId", ours.map(|j| j.raw()), theirs);
     }
 
     /// An effect: its fields, the parts of `params` its update reads, and the effects its

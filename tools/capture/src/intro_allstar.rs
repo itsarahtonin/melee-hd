@@ -23,7 +23,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("lbl_804736B0.x{:X}", 8 + 4 * k),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }

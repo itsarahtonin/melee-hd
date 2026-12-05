@@ -669,7 +669,7 @@ fn rebuilt_slot(r: &Running, l: ItemLinkId, frame: &'static str) -> SwingSlot {
                 && r.game.objs.jobjs[j].flags & jobj::JOINT_MASK == 0
                 && r.game.objs.jobjs[j].robj.is_none() =>
         {
-            match r.game.objs.jobjs.pool.addr(j.0) {
+            match r.game.objs.jobjs.pool.addr(j.raw()) {
                 0 => SwingSlot::Unmodeled(frame),
                 a => SwingSlot::SavedR31(a),
             }

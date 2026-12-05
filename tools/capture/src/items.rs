@@ -540,7 +540,12 @@ impl Comparer<'_> {
         let table = &game.it.bone_tables[o.0];
         for (i, j) in table.bones.iter().take(table.len as usize).enumerate() {
             let theirs = self.u32(t + 4 * i as u32);
-            self.compare_handle(&format!("{path}[{i}]"), "JObjId", j.map(|j| j.0), theirs);
+            self.compare_handle(
+                &format!("{path}[{i}]"),
+                "JObjId",
+                j.map(|j| j.raw()),
+                theirs,
+            );
         }
     }
 

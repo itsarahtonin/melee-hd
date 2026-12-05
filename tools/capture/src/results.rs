@@ -95,7 +95,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("lbl_8046DBE8.{name}"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }
@@ -111,7 +111,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("lbl_8046DBE8.x34[{i}]"),
                 "JObjId",
-                d.row_anchors[i].map(|j| j.0),
+                d.row_anchors[i].map(|j| j.raw()),
                 theirs,
             );
             let v = d.row_positions[i];
@@ -186,7 +186,7 @@ impl Comparer<'_> {
                 self.compare_handle(
                     &format!("{path}.jobjs[{k}]"),
                     "JObjId",
-                    j.map(|j| j.0),
+                    j.map(|j| j.raw()),
                     theirs,
                 );
             }
@@ -244,7 +244,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("lbl_8046E39C[{i}]"),
                 "JObjId",
-                f.jobjs[i].map(|j| j.0),
+                f.jobjs[i].map(|j| j.raw()),
                 theirs,
             );
         }

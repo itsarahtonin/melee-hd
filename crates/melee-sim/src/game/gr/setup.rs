@@ -1436,7 +1436,7 @@ pub fn destroy(r: &mut Running, gobj: Option<GObjId>) {
             let unbind = super::anime::root_of(objs, j) == root;
             if unbind {
                 freed.retain(|&(k, _)| k != id);
-                freed.push((id, objs.jobjs.pool.addr(j.0)));
+                freed.push((id, objs.jobjs.pool.addr(j.raw())));
             }
             unbind
         });

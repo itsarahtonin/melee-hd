@@ -140,7 +140,7 @@ fn paced_frames_hold_through_a_tick_that_draws_nothing() {
                     let joints: std::collections::BTreeSet<u32> = drawn
                         .iter()
                         .filter_map(|d| match d {
-                            Draw::Shape { jobj, .. } => Some(jobj.0),
+                            Draw::Shape { jobj, .. } => Some(jobj.raw()),
                             _ => None,
                         })
                         .collect();
@@ -348,7 +348,7 @@ fn css_stick_release_uses_interpolate_with_zero_hand_snapback() {
                 .draws
                 .iter()
                 .filter_map(|d| match d {
-                    Draw::Shape { jobj, .. } => Some(jobj.0),
+                    Draw::Shape { jobj, .. } => Some(jobj.raw()),
                     _ => None,
                 })
                 .collect();
@@ -373,13 +373,13 @@ fn css_stick_release_uses_interpolate_with_zero_hand_snapback() {
                 for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
                     if let Some((s, _, b)) = effective_paced.frame(effective, t) {
                         for &j in &drawn_joints {
-                            let x = b.joint(&s.game().objs, JObjId(j)).m[0][3];
+                            let x = b.joint(&s.game().objs, JObjId::new(j)).m[0][3];
                             eff_trace.entry(j).or_default().push(x);
                         }
                     }
                     if let Some((s, _, b)) = raw_extrapolate.frame(Mode::Extrapolate, t) {
                         for &j in &drawn_joints {
-                            let x = b.joint(&s.game().objs, JObjId(j)).m[0][3];
+                            let x = b.joint(&s.game().objs, JObjId::new(j)).m[0][3];
                             raw_trace.entry(j).or_default().push(x);
                         }
                     }

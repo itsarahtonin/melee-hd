@@ -12,9 +12,10 @@ use super::mobj::{self, MObjId};
 use super::pobj::{self, PObjId};
 use super::pool::Pool;
 
-/// A DObj's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
-pub struct DObjId(pub u32);
+crate::hsd_id! {
+    /// A DObj's slot.
+    pub struct DObjId;
+}
 
 /// The display-object animation flag of `HSD_*ByFlags` (`DOBJ_ANIM`).
 pub const DOBJ_ANIM: u32 = 0x2;
@@ -43,13 +44,13 @@ pub struct DObjs {
 impl Index<DObjId> for DObjs {
     type Output = DObj;
     fn index(&self, d: DObjId) -> &DObj {
-        &self.pool[d.0]
+        &self.pool[d.raw()]
     }
 }
 
 impl IndexMut<DObjId> for DObjs {
     fn index_mut(&mut self, d: DObjId) -> &mut DObj {
-        &mut self.pool[d.0]
+        &mut self.pool[d.raw()]
     }
 }
 
@@ -170,7 +171,7 @@ pub fn anim_all(objs: &mut Objects, data: &Archives, d: Option<DObjId>) {
 #[doc(alias = "HSD_DObjAlloc")]
 pub fn alloc(dobjs: &mut DObjs) -> DObjId {
     let addr = super::heap::class_alloc(super::heap::Class::DObj);
-    DObjId(dobjs.pool.alloc_at(addr, DObj::default()))
+    DObjId::new(dobjs.pool.alloc_at(addr, DObj::default()))
 }
 
 /// Builds a DObj list, its materials and its shapes from their descriptors, each DObj before
@@ -221,8 +222,8 @@ pub fn remove_all(objs: &mut Objects, d: Option<DObjId>) {
         cur = objs.dobjs[d].next;
         release(objs, d);
         super::export::with_image(|img| super::export::dobj(objs, img, d));
-        super::heap::class_free(super::heap::Class::DObj, objs.dobjs.pool.addr(d.0));
-        objs.dobjs.pool.free(d.0);
+        super::heap::class_free(super::heap::Class::DObj, objs.dobjs.pool.addr(d.raw()));
+        objs.dobjs.pool.free(d.raw());
     }
 }
 

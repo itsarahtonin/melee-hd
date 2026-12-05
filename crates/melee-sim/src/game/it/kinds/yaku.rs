@@ -122,7 +122,7 @@ impl Mirror for YakuVars {
     fn import(m: &Mem, at: u32, cx: &mut dyn Cx) -> Self {
         let code = |a: u32| (m.u32(a) != 0).then(|| CodeRef(m.u32(a)));
         let anchor = match m.u16(at + 2) {
-            1 => Anchor::Joint(cx.import_handle("JObjId", m.u32(at + 4)).map(JObjId)),
+            1 => Anchor::Joint(cx.import_handle("JObjId", m.u32(at + 4)).map(JObjId::new)),
             2 => Anchor::Point(Vec3::new(
                 f32::from_bits(m.u32(at + 4)),
                 f32::from_bits(m.u32(at + 8)),
@@ -153,7 +153,7 @@ impl Mirror for YakuVars {
             let kind = m.u16(at + 2);
             match *self.anchor.peek() {
                 Anchor::Joint(j) if kind == 1 => {
-                    cx.compare_handle(&p("x4_u.x4"), "JObjId", j.map(|j| j.0), m.u32(at + 4));
+                    cx.compare_handle(&p("x4_u.x4"), "JObjId", j.map(|j| j.raw()), m.u32(at + 4));
                 }
                 Anchor::Point(v) if kind == 2 => v.compare(m, at + 4, &p("x4_u.x4_vec"), cx),
                 Anchor::None if kind != 1 && kind != 2 => {}

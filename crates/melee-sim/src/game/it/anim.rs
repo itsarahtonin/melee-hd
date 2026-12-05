@@ -73,7 +73,7 @@ pub fn create_hitbox(r: &mut Running, gobj: GObjId) {
         jobj_of(r.game, gobj)
     };
     // The joint's address too: the word the item's block keeps for the next item there.
-    let at = j.map_or(0, |j| r.game.objs.jobjs.pool.addr(j.0));
+    let at = j.map_or(0, |j| r.game.objs.jobjs.pool.addr(j.raw()));
     item_mut(r.game, gobj).hitboxes[idx].hit.jobj.set_at(j, at);
     let ip = item(r.game, gobj);
     let dmg = fp::fmuls(

@@ -121,7 +121,7 @@ fn gobj(game: &Game, img: &mut Image, g: GObjId) {
     let objs = &game.objs;
     let obj = match o.obj {
         None => Some(0),
-        Some(Obj::JObj(j)) => Some(objs.jobjs.pool.addr(j.0)),
+        Some(Obj::JObj(j)) => Some(objs.jobjs.pool.addr(j.raw())),
         Some(Obj::CObj(c)) => Some(objs.cobjs.pool.addr(c.0)),
         Some(Obj::LObj(x)) => Some(objs.lobjs.pool.addr(x.0)),
         Some(Obj::Fog(f)) => Some(objs.fogs.fogs.addr(f.0)),
@@ -220,7 +220,7 @@ pub fn start_hook(game: &Game, img: &mut Image, h: super::handles::StartHookId) 
 pub fn menu_block(game: &Game, data: &Archives, img: &mut Image, ud: &UserData) {
     let sel = &game.stagesel;
     let jobj =
-        |j: Option<crate::hsd::jobj::JObjId>| j.map_or(0, |j| game.objs.jobjs.pool.addr(j.0));
+        |j: Option<crate::hsd::jobj::JObjId>| j.map_or(0, |j| game.objs.jobjs.pool.addr(j.raw()));
     let text = |l: &mut Lay, at: u32, t: TextWord| {
         let w = match t {
             TextWord::Made(t) => (game.sis.arena_block != 0).then(|| game.sis.arena_block + t.0),
@@ -1371,7 +1371,7 @@ pub fn bone_table(game: &Game, img: &mut Image, t: super::handles::BoneTableId) 
     {
         let cx = Addrs { game, img };
         for (i, j) in o.bones.iter().enumerate().take(usize::from(o.len)) {
-            l.put_word(at + 4 * i as u32, cx.handle("JObjId", j.map(|j| j.0)));
+            l.put_word(at + 4 * i as u32, cx.handle("JObjId", j.map(|j| j.raw())));
         }
     }
     // The entries past the joints keep what the block held: an image layout over its claim
@@ -1585,7 +1585,10 @@ pub fn effect(game: &Game, img: &mut Image, e: super::ef::EffectId) {
         l.put_word(at, cx.handle("EffectId", o.next.map(|n| n.0)));
         l.put_word(at + 4, cx.handle("GObjId", o.gobj.map(|g| g.0)));
         l.put_word(at + 8, cx.handle("GObjId", o.parent.map(|g| g.0)));
-        l.put_word(at + 0xC, cx.handle("JObjId", o.attach_jobj.map(|j| j.0)));
+        l.put_word(
+            at + 0xC,
+            cx.handle("JObjId", o.attach_jobj.map(|j| j.raw())),
+        );
         let ud = match o.left.user_data {
             Held::Written => cx.handle("FighterId", o.user_data.map(|f| f.0)),
             Held::Word(w) => Some(w),
@@ -1641,7 +1644,7 @@ pub fn queued(game: &Game, img: &mut Image, q: super::ef::QueuedId) {
     {
         let cx = Addrs { game, img };
         l.put_word(at, cx.handle("QueuedId", o.next.map(|n| n.0)));
-        l.put_word(at + 0xC, cx.handle("JObjId", o.jobj.map(|j| j.0)));
+        l.put_word(at + 0xC, cx.handle("JObjId", o.jobj.map(|j| j.raw())));
     }
     l.u8(4, o.kind);
     l.u32(8, o.gfx_id as u32);
@@ -1752,7 +1755,7 @@ pub fn fighter_parts(game: &Game, data: &Archives, img: &mut Image, f: FighterId
             let len = crate::hsd::heap::Kind::FighterDObjList.init().0;
             let mut l = Lay::leftover(img, data, at, len);
             for (i, o) in list.iter().take(n).enumerate() {
-                l.put_word(at + 4 * i as u32, cx.handle("DObjId", o.map(|o| o.0)));
+                l.put_word(at + 4 * i as u32, cx.handle("DObjId", o.map(|o| o.raw())));
             }
             l.keep_pixels_under(img);
             lays.push(l);
@@ -1810,7 +1813,7 @@ pub fn export_dobj_list(
         .take(0x20)
     {
         if let Some(o) = o {
-            l.put_word(at + 4 * i as u32, cx.handle("DObjId", Some(o.0)));
+            l.put_word(at + 4 * i as u32, cx.handle("DObjId", Some(o.raw())));
         }
     }
     l.keep_pixels_under(img);
@@ -1865,7 +1868,7 @@ pub fn coll_joints(game: &Game, data: &Archives, img: &mut Image) {
         {
             l.put_u32(a + 0x10 + 4 * i as u32, v.to_bits());
         }
-        l.put_word(a + 0x20, cx.handle("JObjId", o.jobj.map(|j| j.0)));
+        l.put_word(a + 0x20, cx.handle("JObjId", o.jobj.map(|j| j.raw())));
         l.put_u32(a + 0x24, o.ledge_callback.map_or(0, |c| c.0));
         l.put_word(a + 0x28, user(o.ledge_user_data));
         l.put_u32(a + 0x2C, o.callback.map_or(0, |c| c.0));

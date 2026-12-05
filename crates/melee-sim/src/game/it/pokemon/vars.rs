@@ -310,7 +310,9 @@ impl PokemonVars {
             let addr = m.u32(at + off as u32);
             let h = match ty {
                 "GObjId" => cx.import_handle(ty, addr).map(|h| Handle::GObj(GObjId(h))),
-                "JObjId" => cx.import_handle(ty, addr).map(|h| Handle::JObj(JObjId(h))),
+                "JObjId" => cx
+                    .import_handle(ty, addr)
+                    .map(|h| Handle::JObj(JObjId::new(h))),
                 _ => (addr != 0)
                     .then(|| cx.import_data(addr))
                     .flatten()
@@ -361,9 +363,9 @@ impl crate::game::mirror::LayOut for PokemonVars {
             let a = at + u32::from(o);
             let w = match h {
                 Handle::GObj(g) => cx.handle("GObjId", Some(g.0)),
-                Handle::JObj(j) => cx.handle("JObjId", Some(j.0)),
+                Handle::JObj(j) => cx.handle("JObjId", Some(j.raw())),
                 Handle::DObjList(d) => cx.handle("DObjListId", Some(d.0)),
-                Handle::TObj(t) => cx.handle("TObjId", Some(t.0)),
+                Handle::TObj(t) => cx.handle("TObjId", Some(t.raw())),
                 Handle::Data(d) => cx.data(Some(d)),
             };
             l.put_word(a, w);
@@ -435,9 +437,9 @@ impl Mirror for PokemonVars {
             let theirs = m.u32(at + o as u32);
             let (ty, v) = match h {
                 Handle::GObj(g) => ("GObjId", g.0),
-                Handle::JObj(j) => ("JObjId", j.0),
+                Handle::JObj(j) => ("JObjId", j.raw()),
                 Handle::DObjList(l) => ("DObjListId", l.0),
-                Handle::TObj(t) => ("TObjId", t.0),
+                Handle::TObj(t) => ("TObjId", t.raw()),
                 Handle::Data(d) => {
                     cx.compare_data(&p, Some(d), theirs);
                     continue;

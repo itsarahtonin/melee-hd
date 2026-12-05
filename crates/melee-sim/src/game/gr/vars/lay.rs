@@ -45,7 +45,7 @@ fn gobj(l: &mut Lay, cx: &dyn LayCx, at: u32, g: Option<GObjId>) {
 }
 
 fn jobj(l: &mut Lay, cx: &dyn LayCx, at: u32, j: Option<crate::hsd::jobj::JObjId>) {
-    l.put_word(at, cx.handle("JObjId", j.map(|j| j.0)));
+    l.put_word(at, cx.handle("JObjId", j.map(|j| j.raw())));
 }
 
 fn data(l: &mut Lay, cx: &dyn LayCx, at: u32, d: Option<melee_data::archive::DataRef>) {
@@ -105,8 +105,8 @@ impl GroundVars {
             }
             GroundVars::StadiumDisplay(v) => {
                 bits(l, a, v.bits);
-                l.put_word(a + 4, cx.handle("TObjId", v.tobj.map(|t| t.0)));
-                l.put_word(a + 8, cx.handle("MObjId", v.mobj.map(|t| t.0)));
+                l.put_word(a + 4, cx.handle("TObjId", v.tobj.map(|t| t.raw())));
+                l.put_word(a + 8, cx.handle("MObjId", v.mobj.map(|t| t.raw())));
                 data(l, cx, a + 0xC, v.image);
                 gobj(l, cx, a + 0x10, v.text);
                 gobj(l, cx, a + 0x14, v.feed);
@@ -158,7 +158,7 @@ impl GroundVars {
                 jobj(l, cx, a + 0x10, v.turning);
             }
             GroundVars::Izumi(v) => {
-                l.put_word(a, cx.handle("TObjId", v.water_tobj.map(|o| o.0)));
+                l.put_word(a, cx.handle("TObjId", v.water_tobj.map(|o| o.raw())));
                 gobj(l, cx, a + 4, v.reflection_camera);
                 gobj(l, cx, a + 8, v.reflections);
                 jobj(l, cx, a + 0xC, v.platform_jobj);

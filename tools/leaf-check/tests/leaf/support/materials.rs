@@ -143,7 +143,7 @@ impl View<'_> {
     }
 
     pub fn fobj_ours(&self, id: FObjId) -> String {
-        let o = &self.objs.fobjs[id.0];
+        let o = &self.objs.fobjs[id.raw()];
         format!(
             "ad {:#x} head {:#x} len {} flags {:#x} op {} intrp {} type {} fv {} fs {} pack {} start {} fterm {} time {:#x} p0 {:#x} p1 {:#x} d0 {:#x} d1 {:#x}",
             o.ad,
@@ -167,7 +167,7 @@ impl View<'_> {
     }
 
     pub fn cmp_aobj(&self, ids: &mut Ids, t: u32, o: Option<AObjId>, what: &str) {
-        ids.check(K_AOBJ, t, o.map(|a| a.0), what);
+        ids.check(K_AOBJ, t, o.map(|a| a.raw()), what);
         let Some(a) = o else { return };
         let c = self.ctx;
         let x = &self.objs.aobjs[a];
@@ -186,11 +186,11 @@ impl View<'_> {
         );
         let (mut tf, mut of) = (r(0x14), x.fobj);
         loop {
-            ids.check(K_FOBJ, tf, of.map(|f| f.0), what);
+            ids.check(K_FOBJ, tf, of.map(|f| f.raw()), what);
             let Some(f) = of else { break };
             assert_eq!(self.fobj_ours(f), self.fobj_theirs(tf), "{what}: FObj");
             tf = c.read_u32(tf);
-            of = self.objs.fobjs[f.0].next;
+            of = self.objs.fobjs[f.raw()].next;
         }
     }
 
@@ -300,7 +300,7 @@ impl View<'_> {
     pub fn cmp_tobjs(&self, ids: &mut Ids, mut t: u32, mut o: Option<TObjId>, what: &str) {
         let mut n = 0;
         loop {
-            ids.check(K_TOBJ, t, o.map(|x| x.0), what);
+            ids.check(K_TOBJ, t, o.map(|x| x.raw()), what);
             let Some(x) = o else { break };
             assert_eq!(
                 self.ctx.read_u32(t),
@@ -341,7 +341,7 @@ impl View<'_> {
     }
 
     pub fn cmp_mobj(&self, ids: &mut Ids, t: u32, o: Option<MObjId>, what: &str) {
-        ids.check(K_MOBJ, t, o.map(|x| x.0), what);
+        ids.check(K_MOBJ, t, o.map(|x| x.raw()), what);
         let Some(x) = o else { return };
         let c = self.ctx;
         let m = &self.objs.mobjs[x];

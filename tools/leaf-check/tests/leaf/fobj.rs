@@ -90,7 +90,7 @@ fn theirs(ctx: &Ctx, a: u32, data: u32) -> String {
 }
 
 fn ours(fobjs: &FObjs, id: FObjId) -> String {
-    let o = &fobjs[id.0];
+    let o = &fobjs[id.raw()];
     format!(
         "ad {:#x} head {:#x} len {} flags {:#x} op {} intrp {} type {} fv {} fs {} pack {} start {} fterm {} time {:#x} p0 {:#x} p1 {:#x} d0 {:#x} d1 {:#x}",
         o.ad,
@@ -229,7 +229,7 @@ fn fobjs_match() {
                         "{name} chain {chain:#x} frame {frame} rate {rate} in {mode:?}"
                     );
                     ta = ctx.read_u32(ta);
-                    oa = objs.fobjs[o.0].next;
+                    oa = objs.fobjs[o.raw()].next;
                 }
                 stale += ours_log.iter().filter(|(_, v)| v.is_none()).count() as u64;
                 frames_checked += 1;
@@ -259,9 +259,9 @@ fn fobjs_match() {
             let pairs = |t: u32, o: Option<FObjId>, fobjs: &FObjs| {
                 let (mut t, mut o, mut v) = (t, o, Vec::new());
                 while let Some(x) = o {
-                    v.push((t, x.0));
+                    v.push((t, x.raw()));
                     t = ctx.read_u32(t);
-                    o = fobjs[x.0].next;
+                    o = fobjs[x.raw()].next;
                 }
                 v
             };

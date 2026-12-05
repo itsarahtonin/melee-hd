@@ -247,7 +247,7 @@ impl Mirror for HitJObj {
 
     fn import(m: &Mem, at: u32, cx: &mut dyn Cx) -> Self {
         HitJObj {
-            jobj: cx.import_handle("JObjId", m.u32(at)).map(JObjId),
+            jobj: cx.import_handle("JObjId", m.u32(at)).map(JObjId::new),
             written: true,
             left_at: 0,
         }
@@ -263,7 +263,7 @@ impl Mirror for HitJObj {
                 );
             }
             Some(_) => {}
-            None => cx.compare_handle(path, "JObjId", self.jobj.map(|h| h.0), m.u32(at)),
+            None => cx.compare_handle(path, "JObjId", self.jobj.map(|h| h.raw()), m.u32(at)),
         }
     }
 }
@@ -693,7 +693,7 @@ impl crate::game::mirror::LayOut for HitJObj {
     fn lay(&self, l: &mut crate::hsd::export::Lay, at: u32, cx: &dyn crate::game::mirror::LayCx) {
         match self.left() {
             Some(a) => l.put_u32(at, a),
-            None => l.put_word(at, cx.handle("JObjId", self.jobj.map(|h| h.0))),
+            None => l.put_word(at, cx.handle("JObjId", self.jobj.map(|h| h.raw()))),
         }
     }
 }

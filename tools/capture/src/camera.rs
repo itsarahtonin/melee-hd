@@ -71,13 +71,13 @@ impl Comparer<'_> {
         self.compare_handle(
             &format!("{p}.x4"),
             "JObjId",
-            ui.info.map(|j| j.0),
+            ui.info.map(|j| j.raw()),
             self.u32(a + 4),
         );
         self.compare_handle(
             &format!("{p}.x8"),
             "JObjId",
-            ui.model.map(|j| j.0),
+            ui.model.map(|j| j.raw()),
             self.u32(a + 8),
         );
         self.check(

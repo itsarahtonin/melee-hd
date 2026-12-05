@@ -42,7 +42,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("{path} list tree[{i}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }

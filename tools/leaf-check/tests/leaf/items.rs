@@ -407,7 +407,7 @@ fn check_calls(source: &str, func: &str, prep: &Prep<'_>, ours: &Ours) {
                 }
                 Ret::JObj(j) => {
                     use melee_sim::game::mirror::Cx;
-                    cmp.compare_handle("r3", "JObjId", j.map(|j| j.0), r3);
+                    cmp.compare_handle("r3", "JObjId", j.map(|j| j.raw()), r3);
                 }
                 Ret::Float(v) => {
                     if v.to_bits() != f1.to_bits() {

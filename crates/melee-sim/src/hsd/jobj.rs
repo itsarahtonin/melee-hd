@@ -24,9 +24,10 @@ use crate::mtx::Mtx34;
 use crate::quat::Quat;
 use crate::vec::Vec3;
 
-/// A JObj's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
-pub struct JObjId(pub u32);
+crate::hsd_id! {
+    /// A JObj's slot.
+    pub struct JObjId;
+}
 
 pub const SKELETON: u32 = 1 << 0;
 pub const SKELETON_ROOT: u32 = 1 << 1;
@@ -104,10 +105,10 @@ pub const DANGLING: u32 = 0x8000_0000;
 
 /// The address an ID table value names: a live joint's, or a freed one's ([`DANGLING`]).
 pub fn id_value_addr(jobjs: &JObjs, j: JObjId) -> u32 {
-    if (DANGLING..super::pool::UNKNOWN).contains(&j.0) {
-        j.0
+    if (DANGLING..super::pool::UNKNOWN).contains(&j.raw()) {
+        j.raw()
     } else {
-        jobjs.pool.addr(j.0)
+        jobjs.pool.addr(j.raw())
     }
 }
 
@@ -424,7 +425,7 @@ impl JObjs {
             self.envelopemtxs[idx as usize].addr = self.envelopemtx_free_head;
             self.envelopemtx_free_head = idx;
         }
-        JObjId(slot)
+        JObjId::new(slot)
     }
 
     /// Retires the pool and clears its side-table envelope matrices.
@@ -436,7 +437,7 @@ impl JObjs {
 
     /// Sets joint `j`'s envelope bind-pose inverse matrix and its allocator address.
     pub fn set_envelopemtx(&mut self, j: JObjId, mtx: Mtx34, addr: u32) {
-        let slot = self.pool[j.0].envelopemtx_slot;
+        let slot = self.pool[j.raw()].envelopemtx_slot;
         if slot != EnvelopeSlot::NONE {
             self.envelopemtxs[slot.0 as usize] = EnvelopeEntry { mtx, addr };
         } else {
@@ -452,7 +453,7 @@ impl JObjs {
                 self.envelopemtxs.push(EnvelopeEntry { mtx, addr });
                 idx
             };
-            self.pool[j.0].envelopemtx_slot = EnvelopeSlot(idx);
+            self.pool[j.raw()].envelopemtx_slot = EnvelopeSlot(idx);
         }
     }
 
@@ -467,13 +468,13 @@ impl JObjs {
     /// Joint `j`'s envelope bind-pose inverse matrix, if it has one.
     #[inline]
     pub fn envelopemtx(&self, j: JObjId) -> Option<Mtx34> {
-        self.envelopemtx_entry(&self.pool[j.0]).map(|(m, _)| m)
+        self.envelopemtx_entry(&self.pool[j.raw()]).map(|(m, _)| m)
     }
 
     /// Joint `j`'s envelope bind-pose inverse matrix and allocator address, if it has one.
     #[inline]
     pub fn envelopemtx_with_addr(&self, j: JObjId) -> Option<(Mtx34, u32)> {
-        self.envelopemtx_entry(&self.pool[j.0])
+        self.envelopemtx_entry(&self.pool[j.raw()])
     }
 }
 
@@ -511,13 +512,13 @@ impl crate::state_eq::StateEq for JObjs {
 impl Index<JObjId> for JObjs {
     type Output = JObj;
     fn index(&self, j: JObjId) -> &JObj {
-        &self.pool[j.0]
+        &self.pool[j.raw()]
     }
 }
 
 impl IndexMut<JObjId> for JObjs {
     fn index_mut(&mut self, j: JObjId) -> &mut JObj {
-        &mut self.pool[j.0]
+        &mut self.pool[j.raw()]
     }
 }
 
@@ -657,7 +658,13 @@ pub fn make_matrix(objs: &mut Objects, data: &Archives, j: JObjId) {
     let parent = objs.jobjs[j].parent;
     setup_matrix(objs, data, parent);
     let jobjs = &mut objs.jobjs;
-    let parent_scl = parent.and_then(|p| jobjs[p].scl);
+    let (parent_scl, parent_mtx) = match parent {
+        Some(p) => {
+            let po = &jobjs[p];
+            (po.scl, Some(po.mtx))
+        }
+        None => (None, None),
+    };
     let o = &mut jobjs[j];
     // The original keeps `scl` in a block of its own, made when first needed and freed when
     // a classically scaled joint's parent has none.
@@ -681,10 +688,8 @@ pub fn make_matrix(objs: &mut Objects, data: &Archives, j: JObjId) {
             None => o.scale,
         });
     }
-    let parent_mtx = parent.map(|p| jobjs[p].mtx);
-    let o = &jobjs[j];
     let m = made_matrix(
-        j.0,
+        j.raw(),
         o.flags,
         o.scale,
         o.rotate,
@@ -692,8 +697,8 @@ pub fn make_matrix(objs: &mut Objects, data: &Archives, j: JObjId) {
         parent_scl,
         parent_mtx,
     );
-    jobjs[j].mtx = m;
-    let bound = jobjs[j].aobj.and_then(|a| objs.aobjs[a].hsd_obj);
+    o.mtx = m;
+    let bound = o.aobj.and_then(|a| objs.aobjs[a].hsd_obj);
     if let Some(b) = bound {
         setup_matrix(objs, data, Some(b));
         let v = objs.jobjs[b].mtx.transform(objs.jobjs[j].translate);
@@ -948,18 +953,18 @@ pub fn sort_anim(objs: &mut Objects, a: Option<AObjId>) {
     let mut prev: Option<fobj::FObjId> = None;
     let mut cur = Some(first);
     while let Some(f) = cur {
-        if fobjs[f.0].obj_type == channel::BRANCH {
-            let next = fobjs[f.0].next;
+        if fobjs[f.raw()].obj_type == channel::BRANCH {
+            let next = fobjs[f.raw()].next;
             match prev {
-                Some(p) => fobjs[p.0].next = next,
+                Some(p) => fobjs[p.raw()].next = next,
                 None => objs.aobjs[a].fobj = next,
             }
-            fobjs[f.0].next = objs.aobjs[a].fobj;
+            fobjs[f.raw()].next = objs.aobjs[a].fobj;
             objs.aobjs[a].fobj = Some(f);
             return;
         }
         prev = cur;
-        cur = fobjs[f.0].next;
+        cur = fobjs[f.raw()].next;
     }
 }
 
@@ -1536,7 +1541,7 @@ fn delete(objs: &mut Objects, j: JObjId) {
         objs.ids.remove(id);
     }
     if objs.jobjs[j].named {
-        let addr = objs.jobjs.pool.addr(j.0);
+        let addr = objs.jobjs.pool.addr(j.raw());
         let keys: Vec<DataRef> = objs
             .ids
             .entries()
@@ -1544,7 +1549,7 @@ fn delete(objs: &mut Objects, j: JObjId) {
             .map(|e| e.0)
             .collect();
         for k in keys {
-            objs.ids.insert(k, JObjId(DANGLING | addr));
+            objs.ids.insert(k, JObjId::new(DANGLING | addr));
         }
     }
     // What the joint's block holds as it goes, for a session's leftovers.
@@ -1556,8 +1561,8 @@ fn delete(objs: &mut Objects, j: JObjId) {
     if let Some((_, env_addr)) = objs.jobjs.envelopemtx_with_addr(j) {
         heap::obj_free(heap::Kind::Mtx, env_addr);
     }
-    heap::class_free(o.class, objs.jobjs.pool.addr(j.0));
-    objs.jobjs.pool.free(j.0);
+    heap::class_free(o.class, objs.jobjs.pool.addr(j.raw()));
+    objs.jobjs.pool.free(j.raw());
 }
 
 /// Unlinks a joint, making its only child take its place, and drops it, `HSD_JObjRemove`.
@@ -2100,11 +2105,13 @@ pub fn setup_matrix_sub(objs: &mut Objects, data: &Archives, j: JObjId) {
         "HSD_JObjSetupMatrixSub: a quaternion joint's w is the stack word lb_8001044C left"
     );
     make_mtx(objs, data, j);
-    objs.jobjs[j].flags &= !MTX_DIRTY;
-    if objs.jobjs[j].flags & USER_DEF_MTX != 0 {
+    let o = &mut objs.jobjs[j];
+    o.flags &= !MTX_DIRTY;
+    let flags = o.flags;
+    if flags & USER_DEF_MTX != 0 {
         return;
     }
-    match objs.jobjs[j].flags & JOINT_MASK {
+    match flags & JOINT_MASK {
         JOINT1 => resolve_ik_joint1(objs, data, j),
         JOINT2 => resolve_ik_joint2(objs, j),
         EFFECTOR => {
@@ -2126,13 +2133,13 @@ pub fn setup_matrix_sub(objs: &mut Objects, data: &Archives, j: JObjId) {
             }
         }
         _ => {
-            let r = objs.jobjs[j].robj;
-            if r.is_some() {
-                robj::update_all(objs, data, r, j);
-                if objs.jobjs[j].mtx_is_dirty() {
-                    make_mtx(objs, data, j);
-                    objs.jobjs[j].flags &= !MTX_DIRTY;
-                }
+            let Some(r) = o.robj else {
+                return;
+            };
+            robj::update_all(objs, data, Some(r), j);
+            if objs.jobjs[j].mtx_is_dirty() {
+                make_mtx(objs, data, j);
+                objs.jobjs[j].flags &= !MTX_DIRTY;
             }
         }
     }
@@ -2337,11 +2344,11 @@ mod tests {
                 envelopemtx_addr: 0x8000_2000,
             },
         );
-        assert_eq!(a.0, ia);
+        assert_eq!(a.raw(), ia);
         assert_eq!(hash_of(&ours), hash_of(&inline));
 
         // Freeing leaves the freed slot's envelope matrix intact until the slot itself is reused.
-        ours.pool.free(a.0);
+        ours.pool.free(a.raw());
         inline.pool.free(ia);
         assert_eq!(ours.envelopemtx_with_addr(a), Some((env1, 0x8000_2000)));
         assert_eq!(hash_of(&ours), hash_of(&inline));
@@ -2378,7 +2385,7 @@ mod tests {
                 envelopemtx_addr: 0x8000_4000,
             },
         );
-        assert_eq!(b.0, ib);
+        assert_eq!(b.raw(), ib);
         assert_eq!(hash_of(&ours), hash_of(&inline));
 
         // Diff path matches inline layout (`.pool.slots[0].envelopemtx...`).

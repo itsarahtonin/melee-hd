@@ -48,8 +48,8 @@ pub fn load(w: &mut World, a: &Archive, id: ArchiveId, base: u32) -> Option<Tree
         };
         if tree.joints.len() >= 7 {
             for &(a, j) in &tree.joints {
-                w.handles.jobjs.insert(a, j.0);
-                w.handles.jobjs_back.insert(j.0, a);
+                w.handles.jobjs.insert(a, j.raw());
+                w.handles.jobjs_back.insert(j.raw(), a);
             }
             return Some(tree);
         }

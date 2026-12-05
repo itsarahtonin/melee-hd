@@ -127,7 +127,7 @@ impl Comparer<'_> {
         for (n, name) in g.nodes.iter().zip(names) {
             let at = sym(name);
             let theirs = self.u32(at);
-            self.compare_handle(name, "JObjId", n.jobj.map(|j| j.0), theirs);
+            self.compare_handle(name, "JObjId", n.jobj.map(|j| j.raw()), theirs);
             // The trophy's and the stand's frames nothing writes.
             let theirs = self.u32(at + 4) as i32;
             self.check(name, "frame", n.frame, theirs);
@@ -135,7 +135,12 @@ impl Comparer<'_> {
         let theirs = self.u32(sym("lbl_804D66F0"));
         self.check("lbl_804D66F0", "archive", g.soon_block, theirs);
         let theirs = self.u32(sym("lbl_804D66F4"));
-        self.compare_handle("lbl_804D66F4", "JObjId", g.soon_jobj.map(|j| j.0), theirs);
+        self.compare_handle(
+            "lbl_804D66F4",
+            "JObjId",
+            g.soon_jobj.map(|j| j.raw()),
+            theirs,
+        );
         let theirs = self.u32(sym("lbl_804D66F8"));
         self.check("lbl_804D66F8", "frame", g.soon_frame, theirs);
         let at = sym("lbl_80479A98");
@@ -177,7 +182,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("lbl_80479A98.coins[{k}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }
@@ -186,7 +191,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("lbl_80479A98.reels[{k}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }
@@ -456,7 +461,7 @@ impl Comparer<'_> {
                 let theirs = self.u32(at) as i32;
                 self.check(&path, "index", e.index, theirs);
                 let theirs = self.u32(at + 4);
-                self.compare_handle(&path, "JObjId", e.jobj.map(|j| j.0), theirs);
+                self.compare_handle(&path, "JObjId", e.jobj.map(|j| j.raw()), theirs);
                 let ours = e.mtx.m.map(|r| r.map(f32::to_bits));
                 let theirs: [[u32; 4]; 3] = std::array::from_fn(|r| {
                     std::array::from_fn(|c| self.u32(at + 8 + 16 * r as u32 + 4 * c as u32))
@@ -511,7 +516,7 @@ impl Comparer<'_> {
             self.compare_handle(&path, "TextId", t.map(|t| t.0), theirs);
         }
         let theirs = self.u32(0x804D_682C);
-        self.compare_handle("gm_804D682C", "JObjId", bg.map(|j| j.0), theirs);
+        self.compare_handle("gm_804D682C", "JObjId", bg.map(|j| j.raw()), theirs);
         for (c, a) in cams.iter().zip([0x804D_6830, 0x804D_6834]) {
             let theirs = self.u32(a);
             self.compare_handle(&format!("{a:#x}"), "CObjId", c.map(|c| c.0), theirs);

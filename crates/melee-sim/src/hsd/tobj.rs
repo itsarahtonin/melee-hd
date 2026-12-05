@@ -22,9 +22,10 @@ use crate::mtx::Mtx34;
 use crate::quat::Quat;
 use crate::vec::Vec3;
 
-/// A TObj's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
-pub struct TObjId(pub u32);
+crate::hsd_id! {
+    /// A TObj's slot.
+    pub struct TObjId;
+}
 
 /// The texture-animation flag of `HSD_*ReqAnimByFlags` (`TOBJ_ANIM`).
 pub const TOBJ_ANIM: u32 = 0x10;
@@ -577,7 +578,7 @@ impl Clone for TObjs {
             dst.next_free = src.next_free;
         }
         for src in &source.tlut_tables[shared..] {
-            let mut addrs = self.spare_tluts.pop().unwrap_or_default();
+            let mut addrs = super::pool::take_spare_vec(&mut self.spare_tluts, src.addrs.len());
             addrs.clone_from(&src.addrs);
             self.tlut_tables.push(TlutTableEntry {
                 addrs,
@@ -592,13 +593,13 @@ impl Clone for TObjs {
 impl Index<TObjId> for TObjs {
     type Output = TObj;
     fn index(&self, t: TObjId) -> &TObj {
-        &self.pool[t.0]
+        &self.pool[t.raw()]
     }
 }
 
 impl IndexMut<TObjId> for TObjs {
     fn index_mut(&mut self, t: TObjId) -> &mut TObj {
-        &mut self.pool[t.0]
+        &mut self.pool[t.raw()]
     }
 }
 
@@ -617,13 +618,21 @@ impl TObjs {
         {
             self.reclaim_tlut_table(idx);
         }
-        TObjId(slot)
+        TObjId::new(slot)
     }
 
-    /// Retires the pool and clears its side-table palette address lists.
+    /// Retires the pool and harvests side-table palette address buffers for reuse before clearing.
     pub fn retire(&mut self) {
         self.pool.retire();
-        self.tlut_tables.clear();
+        for mut entry in self.tlut_tables.drain(..) {
+            if entry.addrs.capacity() > 0 && self.spare_tluts.len() < TLUT_SPARES {
+                if self.spare_tluts.capacity() == 0 {
+                    self.spare_tluts.reserve_exact(TLUT_SPARES);
+                }
+                entry.addrs.clear();
+                self.spare_tluts.push(entry.addrs);
+            }
+        }
         self.tlut_free_head = TlutAddrs::NO_FREE;
     }
 
@@ -644,38 +653,50 @@ impl TObjs {
     /// The `k`th palette copy's allocator address for `t`, if in range.
     #[inline]
     pub fn tluttbl_tlut(&self, t: TObjId, k: usize) -> Option<u32> {
-        self.tlut_slice(&self.pool[t.0]).get(k)
+        self.tlut_slice(&self.pool[t.raw()]).get(k)
     }
 
     /// Length of `t`'s palette-copy address list.
     #[inline]
     pub fn tluttbl_tluts_len(&self, t: TObjId) -> usize {
-        self.tlut_slice(&self.pool[t.0]).len()
+        self.tlut_slice(&self.pool[t.raw()]).len()
     }
 
-    /// Mutable access to `t`'s side-table palette-copy address list (reusing an existing or
-    /// reclaimed `Vec<u32>` so modelled runs don't allocate a temporary buffer in `add_anim`).
-    pub fn tluttbl_buf_mut(&mut self, t: TObjId) -> &mut Vec<u32> {
-        let idx = if let Some(existing) = self.pool[t.0].tluttbl_tluts.table_index() {
+    /// Mutable access to `t`'s side-table palette-copy address list (reusing an existing,
+    /// reclaimed, or best-fit spare `Vec<u32>` holding at least `needed` entries so rollback
+    /// replay allocates zero buffers regardless of size order).
+    pub fn tluttbl_buf_mut(&mut self, t: TObjId, needed: usize) -> &mut Vec<u32> {
+        let idx = if let Some(existing) = self.pool[t.raw()].tluttbl_tluts.table_index() {
             existing
         } else if self.tlut_free_head != TlutAddrs::NO_FREE {
             let free = self.tlut_free_head as usize;
             self.tlut_free_head = self.tlut_tables[free].next_free;
+            if self.tlut_tables[free].addrs.capacity() < needed && !self.spare_tluts.is_empty() {
+                let mut replacement = super::pool::take_spare_vec(&mut self.spare_tluts, needed);
+                if replacement.capacity() > self.tlut_tables[free].addrs.capacity() {
+                    std::mem::swap(&mut self.tlut_tables[free].addrs, &mut replacement);
+                }
+                if replacement.capacity() > 0
+                    && self.spare_tluts.len() < self.spare_tluts.capacity()
+                {
+                    replacement.clear();
+                    self.spare_tluts.push(replacement);
+                }
+            }
             free
         } else {
             if self.spare_tluts.capacity() == 0 {
                 self.spare_tluts.reserve_exact(TLUT_SPARES);
             }
             let idx = self.tlut_tables.len();
-            let mut addrs = self.spare_tluts.pop().unwrap_or_default();
-            addrs.clear();
+            let addrs = super::pool::take_spare_vec(&mut self.spare_tluts, needed);
             self.tlut_tables.push(TlutTableEntry {
                 addrs,
                 next_free: TlutAddrs::NO_FREE,
             });
             idx
         };
-        self.pool[t.0].tluttbl_tluts = TlutAddrs::table(idx as u32);
+        self.pool[t.raw()].tluttbl_tluts = TlutAddrs::table(idx as u32);
         &mut self.tlut_tables[idx].addrs
     }
 
@@ -685,17 +706,17 @@ impl TObjs {
             self.set_tluttbl_zeros(t, addrs.len());
             return;
         }
-        let dst = self.tluttbl_buf_mut(t);
+        let dst = self.tluttbl_buf_mut(t, addrs.len());
         dst.clear();
         dst.extend_from_slice(addrs);
     }
 
     /// Sets `t`'s palette-copy address list to `len` zero addresses without touching the heap.
     pub fn set_tluttbl_zeros(&mut self, t: TObjId, len: usize) {
-        if let Some(idx) = self.pool[t.0].tluttbl_tluts.table_index() {
+        if let Some(idx) = self.pool[t.raw()].tluttbl_tluts.table_index() {
             self.reclaim_tlut_table(idx);
         }
-        self.pool[t.0].tluttbl_tluts = TlutAddrs::zeros(len);
+        self.pool[t.raw()].tluttbl_tluts = TlutAddrs::zeros(len);
     }
 }
 
@@ -745,8 +766,8 @@ pub fn alloc(tobjs: &mut TObjs) -> TObjId {
 #[doc(alias = "HSD_TObjFree")]
 pub fn free(tobjs: &mut TObjs, t: Option<TObjId>) {
     if let Some(t) = t {
-        super::heap::class_free(super::heap::Class::TObj, tobjs.pool.addr(t.0));
-        tobjs.pool.free(t.0);
+        super::heap::class_free(super::heap::Class::TObj, tobjs.pool.addr(t.raw()));
+        tobjs.pool.free(t.raw());
     }
 }
 
@@ -794,8 +815,8 @@ pub fn remove_all(objs: &mut Objects, t: Option<TObjId>) {
         });
         release(objs, t);
         super::export::with_image(|img| super::export::tobj(objs, img, t));
-        super::heap::class_free(super::heap::Class::TObj, objs.tobjs.pool.addr(t.0));
-        objs.tobjs.pool.free(t.0);
+        super::heap::class_free(super::heap::Class::TObj, objs.tobjs.pool.addr(t.raw()));
+        objs.tobjs.pool.free(t.raw());
     }
 }
 
@@ -927,7 +948,7 @@ pub fn add_anim(objs: &mut Objects, data: &Archives, t: Option<TObjId>, texanim:
         if !super::heap::modelled() {
             objs.tobjs.set_tluttbl_zeros(t, usize::from(len));
         } else {
-            let tluts = objs.tobjs.tluttbl_buf_mut(t);
+            let tluts = objs.tobjs.tluttbl_buf_mut(t, usize::from(len));
             tluts.clear();
             for i in 0..len {
                 let p = super::heap::piece_alloc(TLUT_SIZE);
@@ -1004,7 +1025,7 @@ pub(crate) fn color_channel(v: f32) -> u8 {
 pub fn update(objs: &mut Objects, data: &Archives, t: TObjId, ty: u8, value: Value) {
     let v = value.or_address();
     let stale = u32::from(value == Value::Stale);
-    let o = &mut objs.tobjs.pool[t.0];
+    let o = &mut objs.tobjs.pool[t.raw()];
     match ty {
         A_TIMG => {
             let tbl = o
@@ -1444,7 +1465,7 @@ mod tests {
         ours.set_tluttbl_zeros(t0, 5);
         assert!(ours.tlut_tables.is_empty());
         let it0 = inline.pool.alloc_at(0, inline_default(vec![0; 5]));
-        assert_eq!(t0.0, it0);
+        assert_eq!(t0.raw(), it0);
         assert_eq!(hash_of(&ours), hash_of(&inline));
 
         // Nonzero modeled addresses go to the side table and reclaim on slot reuse.
@@ -1453,10 +1474,10 @@ mod tests {
         let it1 = inline
             .pool
             .alloc_at(0x8000_1000, inline_default(vec![0x8001_0000, 0x8001_0010]));
-        assert_eq!(t1.0, it1);
+        assert_eq!(t1.raw(), it1);
         assert_eq!(hash_of(&ours), hash_of(&inline));
 
-        ours.pool.free(t1.0);
+        ours.pool.free(t1.raw());
         inline.pool.free(it1);
         assert_eq!(hash_of(&ours), hash_of(&inline));
 
@@ -1467,7 +1488,7 @@ mod tests {
         let it2 = inline
             .pool
             .alloc_at(0x8000_2000, inline_default(vec![0x8002_0000]));
-        assert_eq!(t2.0, it2);
+        assert_eq!(t2.raw(), it2);
         assert_eq!(hash_of(&ours), hash_of(&inline));
 
         let mut other = ours.clone();
@@ -1506,5 +1527,32 @@ mod tests {
         assert_eq!(live.tlut_tables[1].addrs.as_ptr(), old_ptr);
         assert_eq!(live.tlut_tables[1].addrs.capacity(), old_cap);
         assert!(live.spare_tluts.is_empty());
+
+        // Two-buffer rollback in BOTH size orders (large-then-small and small-then-large) must
+        // reuse existing capacity without reallocating either buffer.
+        for (first, second) in [
+            (vec![0x8003_0000u32; 16], vec![0x8004_0000u32; 2]),
+            (vec![0x8004_0000u32; 2], vec![0x8003_0000u32; 16]),
+        ] {
+            let snap2 = live.clone();
+            let a = live.alloc_at(0x8000_2000, TObj::default());
+            live.set_tluttbl_tluts(a, &first);
+            let b = live.alloc_at(0x8000_3000, TObj::default());
+            live.set_tluttbl_tluts(b, &second);
+            let ptr_a = live.tlut_tables[2].addrs.as_ptr();
+            let ptr_b = live.tlut_tables[3].addrs.as_ptr();
+
+            live.clone_from(&snap2);
+            assert_eq!(live.tlut_tables.len(), 2);
+
+            let a2 = live.alloc_at(0x8000_2000, TObj::default());
+            live.set_tluttbl_tluts(a2, &first);
+            let b2 = live.alloc_at(0x8000_3000, TObj::default());
+            live.set_tluttbl_tluts(b2, &second);
+            assert_eq!(live.tlut_tables[2].addrs.as_ptr(), ptr_a);
+            assert_eq!(live.tlut_tables[3].addrs.as_ptr(), ptr_b);
+            live.clone_from(&snap2);
+            live.spare_tluts.clear();
+        }
     }
 }

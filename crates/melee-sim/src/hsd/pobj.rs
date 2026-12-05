@@ -15,9 +15,10 @@ use crate::fpu::copy;
 use crate::inline_vec::InlineVec;
 use crate::state_eq::{Diff, StateEq, StateHasher, nest};
 
-/// A PObj's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
-pub struct PObjId(pub u32);
+crate::hsd_id! {
+    /// A PObj's slot.
+    pub struct PObjId;
+}
 
 /// The shape type, in the flags' bits 12 and 13 (`pobj_type`).
 pub const TYPE_MASK: u16 = 0x3000;
@@ -595,7 +596,8 @@ impl Clone for PObjs {
             dst.clone_from(src);
         }
         for src in &source.shape_sets[shared..] {
-            let mut blend = self.spare_shape_blends.pop().unwrap_or_default();
+            let mut blend =
+                super::pool::take_spare_vec(&mut self.spare_shape_blends, src.set.blend.len());
             blend.clone_from(&src.set.blend);
             let mut set = ShapeSet {
                 blend,
@@ -636,27 +638,53 @@ impl PObjs {
         {
             self.reclaim_shape_set(s);
         }
-        PObjId(slot)
+        PObjId::new(slot)
     }
 
-    /// Retires the pool and clears its out-of-line [`ShapeSet`] table.
+    /// Retires the pool and harvests out-of-line [`ShapeSet`] blend buffers before clearing.
     pub fn retire(&mut self) {
         self.pool.retire();
-        self.shape_sets.clear();
+        for mut entry in self.shape_sets.drain(..) {
+            if entry.set.blend.capacity() > 0 && self.spare_shape_blends.len() < SHAPE_BLEND_SPARES
+            {
+                if self.spare_shape_blends.capacity() == 0 {
+                    self.spare_shape_blends.reserve_exact(SHAPE_BLEND_SPARES);
+                }
+                entry.set.blend.clear();
+                self.spare_shape_blends.push(entry.set.blend);
+            }
+        }
         self.shape_sets_free_head = NO_FREE_SHAPESET;
     }
 
-    /// Inserts a [`ShapeSet`] into the out-of-line table, reusing a freed slot or recycled blend
-    /// buffer when available.
-    pub fn insert_shape_set(&mut self, mut set: ShapeSet) -> ShapeSetSlot {
+    /// Takes a cleared blend buffer holding at least `needed` weights, preferring the head
+    /// reclaimed side-table slot (when its capacity fits) or the smallest fitting spare buffer.
+    fn take_shape_blend(&mut self, needed: usize) -> Vec<f32> {
+        if self.shape_sets_free_head != NO_FREE_SHAPESET {
+            let idx = self.shape_sets_free_head as usize;
+            if self.shape_sets[idx].set.blend.capacity() >= needed {
+                let mut v = std::mem::take(&mut self.shape_sets[idx].set.blend);
+                v.clear();
+                return v;
+            }
+        }
+        super::pool::take_spare_vec(&mut self.spare_shape_blends, needed)
+    }
+
+    /// Inserts a [`ShapeSet`] into the out-of-line table, reusing a freed slot and returning any
+    /// leftover reclaimed blend buffer to the spare pool instead of dropping it.
+    pub fn insert_shape_set(&mut self, set: ShapeSet) -> ShapeSetSlot {
         if self.shape_sets_free_head != NO_FREE_SHAPESET {
             let idx = self.shape_sets_free_head as usize;
             let next = self.shape_sets[idx].next_free;
             self.shape_sets_free_head = next;
-            if set.blend.is_empty() && self.shape_sets[idx].set.blend.capacity() > 0 {
-                let mut reused = std::mem::take(&mut self.shape_sets[idx].set.blend);
-                reused.clear();
-                set.blend = reused;
+            let mut old_blend = std::mem::take(&mut self.shape_sets[idx].set.blend);
+            if old_blend.capacity() > 0 && self.spare_shape_blends.len() < SHAPE_BLEND_SPARES {
+                if self.spare_shape_blends.capacity() == 0 {
+                    self.spare_shape_blends.reserve_exact(SHAPE_BLEND_SPARES);
+                }
+                old_blend.clear();
+                self.spare_shape_blends.push(old_blend);
             }
             self.shape_sets[idx] = ShapeSetEntry {
                 set,
@@ -707,6 +735,9 @@ impl PObjs {
     /// An emptied envelope list for `n` joints in all: the smallest spare that holds them,
     /// else the largest (grown), else a new one.
     fn take_list(&mut self, n: usize) -> EnvelopeList {
+        if self.spare_lists.capacity() == 0 {
+            self.spare_lists.reserve_exact(SPARES);
+        }
         let spares = &self.spare_lists;
         let fits = (0..spares.len())
             .filter(|&i| spares[i].capacity() >= n)
@@ -951,13 +982,13 @@ pub fn set_default_class(pobjs: &mut PObjs, class: PObjClass) {
 impl Index<PObjId> for PObjs {
     type Output = PObj;
     fn index(&self, p: PObjId) -> &PObj {
-        &self.pool[p.0]
+        &self.pool[p.raw()]
     }
 }
 
 impl IndexMut<PObjId> for PObjs {
     fn index_mut(&mut self, p: PObjId) -> &mut PObj {
-        &mut self.pool[p.0]
+        &mut self.pool[p.raw()]
     }
 }
 
@@ -1125,8 +1156,7 @@ fn load_shape_set(pobjs: &mut PObjs, data: &Archives, d: DataRef) -> ShapeSet {
     } else {
         1
     };
-    let mut blend = pobjs.spare_shape_blends.pop().unwrap_or_default();
-    blend.clear();
+    let mut blend = pobjs.take_shape_blend(blend_len);
     blend.resize(blend_len, 0.0);
     ShapeSet {
         flags,
@@ -1221,8 +1251,8 @@ pub fn remove(objs: &mut Objects, p: Option<PObjId>) {
         Binding::Skin(j) => jobj::unref_this(objs, j),
     }
     let class = objs.pobjs[p].class;
-    super::heap::class_free(class, objs.pobjs.pool.addr(p.0));
-    objs.pobjs.pool.free(p.0);
+    super::heap::class_free(class, objs.pobjs.pool.addr(p.raw()));
+    objs.pobjs.pool.free(p.raw());
 }
 
 /// `HSD_PObjRemoveAll`.
@@ -1443,7 +1473,7 @@ mod tests {
 
     fn env(j: u32, w: f32) -> Envelope {
         Envelope {
-            jobj: (j != 0).then_some(JObjId(j)),
+            jobj: (j != 0).then_some(JObjId::new(j)),
             weight: w,
             addr: 0x8040_0000 + j,
             node: 0x8050_0000 + j,
@@ -1593,7 +1623,7 @@ mod tests {
                 flags: SKIN,
                 n_display: 1,
                 display: None,
-                u: Binding::Skin(Some(JObjId(5))),
+                u: Binding::Skin(Some(JObjId::new(5))),
                 class: heap::Class::PObj,
             },
         );
@@ -1637,7 +1667,7 @@ mod tests {
                 flags: SKIN,
                 n_display: 1,
                 display: None,
-                u: RefBinding::Skin(Some(JObjId(5))),
+                u: RefBinding::Skin(Some(JObjId::new(5))),
                 class: heap::Class::PObj,
             },
         );
@@ -1655,5 +1685,62 @@ mod tests {
         let empty = PObjs::default();
         fresh.clone_from(&empty);
         assert_eq!(fresh.spare_lists.capacity(), 0);
+
+        // Two-buffer ShapeSet blend rollback in BOTH size orders (large-then-small and
+        // small-then-large) must pick fitting spares so neither buffer reallocates on replay.
+        let mut live = PObjs::default();
+        let warm = live.insert_shape_set(ShapeSet {
+            blend: vec![0.0; 2],
+            ..Default::default()
+        });
+        let _ = live.alloc_at(
+            0x8050_0000,
+            PObj {
+                next: None,
+                verts: None,
+                flags: SHAPEANIM,
+                n_display: 0,
+                display: None,
+                u: Binding::ShapeSet(warm),
+                class: heap::Class::PObj,
+            },
+        );
+        for (len_a, len_b) in [(16usize, 2usize), (2usize, 16usize)] {
+            let snap = live.clone();
+            let mut ba = live.take_shape_blend(len_a);
+            ba.resize(len_a, 1.0);
+            let sa = live.insert_shape_set(ShapeSet {
+                blend: ba,
+                ..Default::default()
+            });
+            let mut bb = live.take_shape_blend(len_b);
+            bb.resize(len_b, 2.0);
+            let sb = live.insert_shape_set(ShapeSet {
+                blend: bb,
+                ..Default::default()
+            });
+            let ptr_a = live.shape_set_of(sa).blend.as_ptr();
+            let ptr_b = live.shape_set_of(sb).blend.as_ptr();
+
+            live.clone_from(&snap);
+            assert_eq!(live.shape_sets.len(), 1);
+
+            let mut ba2 = live.take_shape_blend(len_a);
+            ba2.resize(len_a, 1.0);
+            let sa2 = live.insert_shape_set(ShapeSet {
+                blend: ba2,
+                ..Default::default()
+            });
+            let mut bb2 = live.take_shape_blend(len_b);
+            bb2.resize(len_b, 2.0);
+            let sb2 = live.insert_shape_set(ShapeSet {
+                blend: bb2,
+                ..Default::default()
+            });
+            assert_eq!(live.shape_set_of(sa2).blend.as_ptr(), ptr_a);
+            assert_eq!(live.shape_set_of(sb2).blend.as_ptr(), ptr_b);
+            live.clone_from(&snap);
+            live.spare_shape_blends.clear();
+        }
     }
 }

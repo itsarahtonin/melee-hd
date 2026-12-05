@@ -214,7 +214,7 @@ pub struct CnstReg {
 impl Default for CnstReg {
     fn default() -> Self {
         CnstReg {
-            val: Cnst::MatAlpha(MObjId(0)),
+            val: Cnst::MatAlpha(MObjId::new(0)),
             comp: 0,
             reg: 0,
             idx: 0,
@@ -1064,12 +1064,12 @@ mod flat_tests {
                         color: 3 * i,
                         ..HsdTevDesc::default()
                     },
-                    tobj: (i % 2 == 1).then_some(TObjId(i)),
+                    tobj: (i % 2 == 1).then_some(TObjId::new(i)),
                 })
                 .collect();
             let cnsts: Vec<CnstReg> = (0..n)
                 .map(|i| CnstReg {
-                    val: Cnst::TObjKonst(TObjId(i)),
+                    val: Cnst::TObjKonst(TObjId::new(i)),
                     comp: 1,
                     reg: i as u8,
                     idx: 2,

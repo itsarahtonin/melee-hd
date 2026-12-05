@@ -528,7 +528,7 @@ mod tests {
         let mut jobj = crate::hsd::jobj::JObj::default();
         jobj.scale = crate::vec::Vec3::new(1.0, 1.0, 1.0);
         jobj.mtx = crate::mtx::Mtx34::srt(jobj.scale, Default::default(), Default::default(), None);
-        let j = crate::hsd::jobj::JObjId(game.objs.jobjs.pool.alloc(jobj));
+        let j = crate::hsd::jobj::JObjId::new(game.objs.jobjs.pool.alloc(jobj));
         let lines = super::super::corneria::lines(super::super::corneria::BACK_LINES);
         let height = (lines[0].y + lines[1].y) * 0.5;
         let seed_before = game.objs.rng.seed;

@@ -143,37 +143,37 @@ impl<'a> Comparer<'a> {
         };
         add(
             "jobj",
-            maps.jobjs.iter().map(|(&t, j)| (t, j.0)).collect(),
+            maps.jobjs.iter().map(|(&t, j)| (t, j.raw())).collect(),
             &|i| o.jobjs.pool.was_freed(i),
         );
         add(
             "dobj",
-            maps.dobjs.iter().map(|(&t, d)| (t, d.0)).collect(),
+            maps.dobjs.iter().map(|(&t, d)| (t, d.raw())).collect(),
             &|i| o.dobjs.pool.was_freed(i),
         );
         add(
             "pobj",
-            maps.pobjs.iter().map(|(&t, d)| (t, d.0)).collect(),
+            maps.pobjs.iter().map(|(&t, d)| (t, d.raw())).collect(),
             &|i| o.pobjs.pool.was_freed(i),
         );
         add(
             "mobj",
-            maps.mobjs.iter().map(|(&t, d)| (t, d.0)).collect(),
+            maps.mobjs.iter().map(|(&t, d)| (t, d.raw())).collect(),
             &|i| o.mobjs.pool.was_freed(i),
         );
         add(
             "tobj",
-            maps.tobjs.iter().map(|(&t, d)| (t, d.0)).collect(),
+            maps.tobjs.iter().map(|(&t, d)| (t, d.raw())).collect(),
             &|i| o.tobjs.pool.was_freed(i),
         );
         add(
             "aobj",
-            maps.aobjs.iter().map(|(&t, d)| (t, d.0)).collect(),
+            maps.aobjs.iter().map(|(&t, d)| (t, d.raw())).collect(),
             &|i| o.aobjs.pool.was_freed(i),
         );
         add(
             "robj",
-            maps.robjs.iter().map(|(&t, d)| (t, d.0)).collect(),
+            maps.robjs.iter().map(|(&t, d)| (t, d.raw())).collect(),
             &|i| o.robjs.pool.was_freed(i),
         );
         // A stage object destroyed and another made in one call (Corneria's load hook remakes
@@ -1018,7 +1018,7 @@ impl<'a> Comparer<'a> {
         }
         self.check(path, "objects", sh.objects.len(), theirs.len());
         for (i, (&o, &tj)) in sh.objects.iter().zip(&theirs).enumerate() {
-            self.compare_handle(&format!("{path}.objects[{i}]"), "JObjId", Some(o.0), tj);
+            self.compare_handle(&format!("{path}.objects[{i}]"), "JObjId", Some(o.raw()), tj);
         }
         if let Some(c) = sh.camera {
             self.cobj(&format!("{path}.camera"), c, self.u32(t + 4));
@@ -1026,7 +1026,7 @@ impl<'a> Comparer<'a> {
         self.compare_handle(
             &format!("{path}.texture"),
             "TObjId",
-            sh.texture.map(|x| x.0),
+            sh.texture.map(|x| x.raw()),
             self.u32(t + 8),
         );
         let f = |c: &Self, o: u32| c.u32(t + o);
@@ -1192,7 +1192,7 @@ impl<'a> Comparer<'a> {
                 break;
             };
             self.maps.fobjs.entry(tf).or_insert(of);
-            let x = &self.game.objs.fobjs[of.0];
+            let x = &self.game.objs.fobjs[of.raw()];
             let at = |offset| {
                 Some(DataRef {
                     archive: x.archive,
@@ -1958,7 +1958,7 @@ impl Cx for Comparer<'_> {
             }
         }
         let known = match kind {
-            "JObjId" => self.maps.jobjs.get(&theirs).map(|j| j.0),
+            "JObjId" => self.maps.jobjs.get(&theirs).map(|j| j.raw()),
             "GObjId" => self.maps.gobjs.get(&theirs).map(|g| g.0),
             "FighterId" | "VictimFighter" => self.maps.fighters.get(&theirs).map(|f| f.0),
             "PartsId" => self.maps.fighter_parts.get(&theirs).map(|p| p.0),
@@ -1982,14 +1982,14 @@ impl Cx for Comparer<'_> {
             }
             "LObjId" => self.maps.lobjs.get(&theirs).map(|l| l.0),
             "ShadowId" => self.maps.shadows.get(&theirs).map(|s| s.0),
-            "DObjId" => self.maps.dobjs.get(&theirs).map(|d| d.0),
+            "DObjId" => self.maps.dobjs.get(&theirs).map(|d| d.raw()),
             "CObjId" => self.maps.cobjs.get(&theirs).map(|c| c.0),
             "GroundId" => self.maps.grounds.get(&theirs).map(|g| g.0),
             "StartHookId" => self.maps.start_hooks.get(&theirs).map(|h| h.0),
             // A stale item's pointer may be into nothing: it pairs with nothing.
             "CameraBoxId" if theirs != 0 => try_box_index(self.u32(sym("cm_804D645C")), theirs),
-            "TObjId" => self.maps.tobjs.get(&theirs).map(|t| t.0),
-            "MObjId" => self.maps.mobjs.get(&theirs).map(|m| m.0),
+            "TObjId" => self.maps.tobjs.get(&theirs).map(|t| t.raw()),
+            "MObjId" => self.maps.mobjs.get(&theirs).map(|m| m.raw()),
             "QueuedId" => self.maps.queued.get(&theirs).map(|q| q.0),
             "GeneratorId" => self.maps.generators.get(&theirs).map(|g| g.0),
             "EffectId" => self.maps.effects.get(&theirs).map(|e| e.0),

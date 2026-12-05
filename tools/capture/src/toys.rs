@@ -21,7 +21,7 @@ impl Comparer<'_> {
 
     fn toy_jobj(&mut self, path: &str, ours: Option<melee_sim::hsd::jobj::JObjId>, at: u32) {
         let theirs = self.u32(at);
-        self.compare_handle(path, "JObjId", ours.map(|j| j.0), theirs);
+        self.compare_handle(path, "JObjId", ours.map(|j| j.raw()), theirs);
     }
 
     fn toy_text(&mut self, path: &str, ours: Option<melee_sim::hsd::sis::TextId>, at: u32) {

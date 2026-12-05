@@ -19,7 +19,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("lbl_804735A8.x4[{k}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }

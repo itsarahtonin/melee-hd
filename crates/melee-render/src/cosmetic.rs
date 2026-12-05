@@ -547,10 +547,10 @@ pub fn name_shifts(
         let (Some(UserData::NameTagSlot(slot)), Some(Obj::JObj(j))) = (w.user_data, w.obj) else {
             continue;
         };
-        let Some(root) = game.objs.jobjs.pool.get(j.0) else {
+        let Some(root) = game.objs.jobjs.pool.get(j.raw()) else {
             continue;
         };
-        let child = root.child.and_then(|c| game.objs.jobjs.pool.get(c.0));
+        let child = root.child.and_then(|c| game.objs.jobjs.pool.get(c.raw()));
         if child.is_none_or(|c| c.flags & melee_sim::game::hud::HIDDEN != 0) {
             continue;
         }
@@ -614,7 +614,7 @@ pub fn pal_stock_row(game: &Game, g: GObjId) -> Option<Mtx34> {
     let Some(Obj::JObj(root)) = o.obj else {
         return None;
     };
-    let j = game.objs.jobjs.pool.get(root.0)?;
+    let j = game.objs.jobjs.pool.get(root.raw())?;
     if j.parent.is_some() || j.scale.x == 0.0 || j.scale.y == 0.0 {
         return None;
     }
@@ -814,7 +814,7 @@ mod tests {
     fn pal_stock_icons_scale_and_lower_the_row() {
         use melee_sim::hsd::jobj::{JObj, JObjId};
         let mut game = Game::default();
-        let root = JObjId(game.objs.jobjs.pool.alloc(JObj {
+        let root = JObjId::new(game.objs.jobjs.pool.alloc(JObj {
             translate: Vec3::new(-120.0, -18.5, 5.0),
             scale: Vec3::new(1.0, 1.0, 1.0),
             mtx: Mtx34::translation(-120.0, -18.5, 5.0),

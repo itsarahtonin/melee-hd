@@ -421,7 +421,7 @@ class Gen:
             if kind == "raw":
                 return f"RawPtr(m.u32({at}))"
             handle = ty[len("Option<"):-1]
-            return f'cx.import_handle("{handle}", m.u32({at})).map({handle})'
+            return f'cx.import_handle("{handle}", m.u32({at})).map({handle_ctor(handle)})'
         if k == "arr":
             es = self.size(t["of"])
             i = f"i{depth}"
@@ -454,7 +454,7 @@ class Gen:
             if kind == "raw":
                 return [f"if {ours}.0 != m.u32({at}) {{ cx.mismatch(&{path}, format!(\"{{:#x}}\", {ours}.0), format!(\"{{:#x}}\", m.u32({at}))); }}"]
             handle = ty[len("Option<"):-1]
-            return [f'cx.compare_handle(&{path}, "{handle}", {ours}.map(|h| h.0), m.u32({at}));']
+            return [f'cx.compare_handle(&{path}, "{handle}", {ours}.map({handle_raw(handle)}), m.u32({at}));']
         if k == "arr":
             es = self.size(t["of"])
             i = f"i{depth}"
@@ -510,9 +510,9 @@ class Gen:
             if self.handle_array(rid, f):
                 h = config.FIELD_HANDLE_ARRAYS[f"{rec_name(rid)}.{f['name']}"]
                 n = f["type"]["n"]
-                imp.append(f'            {fname}: core::array::from_fn(|i| cx.import_handle("{h}", m.u32({at} + 4 * i as u32)).map({h})),')
+                imp.append(f'            {fname}: core::array::from_fn(|i| cx.import_handle("{h}", m.u32({at} + 4 * i as u32)).map({handle_ctor(h)})),')
                 cmp.append(f"        for i in 0..{n} {{")
-                cmp.append(f'            cx.compare_handle(&format!("{{path}}.{label(rid, f["name"])}[{{i}}]"), "{h}", self.{fname}[i].map(|h| h.0), m.u32({at} + 4 * i as u32));')
+                cmp.append(f'            cx.compare_handle(&format!("{{path}}.{label(rid, f["name"])}[{{i}}]"), "{h}", self.{fname}[i].map({handle_raw(h)}), m.u32({at} + 4 * i as u32));')
                 cmp.append("        }")
                 continue
             over = self.field_override(rid, f)
@@ -523,8 +523,8 @@ class Gen:
                     cmp.append(f"        cx.compare_data(&{path}, self.{fname}, m.u32({at}));")
                     continue
                 handle = over[len("Option<"):-1]
-                imp.append(f'            {fname}: cx.import_handle("{handle}", m.u32({at})).map({handle}),')
-                cmp.append(f'        cx.compare_handle(&{path}, "{handle}", self.{fname}.map(|h| h.0), m.u32({at}));')
+                imp.append(f'            {fname}: cx.import_handle("{handle}", m.u32({at})).map({handle_ctor(handle)}),')
+                cmp.append(f'        cx.compare_handle(&{path}, "{handle}", self.{fname}.map({handle_raw(handle)}), m.u32({at}));')
                 continue
             imp.append(f"            {fname}: {self.import_expr(f['type'], at)},")
             for s in self.compare_stmts(f["type"], f"self.{fname}", at, path):
@@ -642,7 +642,7 @@ class Gen:
             if kind == "raw":
                 return [f"l.put_u32({at}, {ours}.0);"]
             handle = ty[len("Option<"):-1]
-            return [f'l.put_word({at}, cx.handle("{handle}", {ours}.map(|h| h.0)));']
+            return [f'l.put_word({at}, cx.handle("{handle}", {ours}.map({handle_raw(handle)})));']
         if k == "arr":
             es = self.size(t["of"])
             i = f"i{depth}"
@@ -699,10 +699,10 @@ class Gen:
                 stmts = [f"for i in 0..{n} {{"]
                 if tracked:
                     stmts.append(f"    if {ours}[i].is_live() {{")
-                    stmts.append(f'        l.put_word({at} + 4 * i as u32, cx.handle("{h}", {v}.map(|h| h.0)));')
+                    stmts.append(f'        l.put_word({at} + 4 * i as u32, cx.handle("{h}", {v}.map({handle_raw(h)})));')
                     stmts.append("    }")
                 else:
-                    stmts.append(f'    l.put_word({at} + 4 * i as u32, cx.handle("{h}", {v}.map(|h| h.0)));')
+                    stmts.append(f'    l.put_word({at} + 4 * i as u32, cx.handle("{h}", {v}.map({handle_raw(h)})));')
                 stmts.append("}")
             elif self.field_override(rid, f):
                 over = self.field_override(rid, f)
@@ -711,7 +711,7 @@ class Gen:
                     st = f"l.put_word({at}, cx.data({v}));"
                 else:
                     handle = over[len("Option<"):-1]
-                    st = f'l.put_word({at}, cx.handle("{handle}", ({v}).map(|h| h.0)));'
+                    st = f'l.put_word({at}, cx.handle("{handle}", ({v}).map({handle_raw(handle)})));'
                 stmts = [f"if {ours}.is_live() {{", "    " + st, "}"] if tracked else [st]
             elif tracked:
                 stmts = self.wrap_lay(f["type"], ours, at)
@@ -741,11 +741,11 @@ class Gen:
         if self.handle_array(rid, f):
             h = config.FIELD_HANDLE_ARRAYS[f"{rec_name(rid)}.{f['name']}"]
             n = f["type"]["n"]
-            imp.append(f'            {fname}: core::array::from_fn(|i| Var::new(cx.import_handle("{h}", m.u32({at} + 4 * i as u32)).map({h}))),')
+            imp.append(f'            {fname}: core::array::from_fn(|i| Var::new(cx.import_handle("{h}", m.u32({at} + 4 * i as u32)).map({handle_ctor(h)}))),')
             cmp.append(f"        for i in 0..{n} {{")
             cmp.append(f'            let p = format!("{{path}}.{label(rid, f["name"])}[{{i}}]");')
             cmp.append(f"            if self.{fname}[i].live(&p, cx) {{")
-            cmp.append(f'                cx.compare_handle(&p, "{h}", self.{fname}[i].peek().map(|h| h.0), m.u32({at} + 4 * i as u32));')
+            cmp.append(f'                cx.compare_handle(&p, "{h}", self.{fname}[i].peek().map({handle_raw(h)}), m.u32({at} + 4 * i as u32));')
             cmp.append("            }")
             cmp.append("        }")
             return
@@ -757,12 +757,33 @@ class Gen:
                 guarded([f"cx.compare_data(&{path}, *self.{fname}.peek(), m.u32({at}));"])
                 return
             handle = over[len("Option<"):-1]
-            imp.append(f'            {fname}: Var::new(cx.import_handle("{handle}", m.u32({at})).map({handle})),')
-            guarded([f'cx.compare_handle(&{path}, "{handle}", self.{fname}.peek().map(|h| h.0), m.u32({at}));'])
+            imp.append(f'            {fname}: Var::new(cx.import_handle("{handle}", m.u32({at})).map({handle_ctor(handle)})),')
+            guarded([f'cx.compare_handle(&{path}, "{handle}", self.{fname}.peek().map({handle_raw(handle)}), m.u32({at}));'])
             return
         imp.append(f"            {fname}: {self.wrap_import(f['type'], at)},")
         for st in self.wrap_compare(f["type"], f"self.{fname}", at, path):
             cmp.append("        " + st)
+
+
+NICHE_HANDLES = {
+    "JObjId",
+    "DObjId",
+    "TObjId",
+    "AObjId",
+    "FObjId",
+    "PObjId",
+    "MObjId",
+    "RObjId",
+    "RvalueId",
+}
+
+
+def handle_ctor(handle):
+    return f"{handle}::new" if handle in NICHE_HANDLES else handle
+
+
+def handle_raw(handle):
+    return "|h| h.raw()" if handle in NICHE_HANDLES else "|h| h.0"
 
 
 def main():

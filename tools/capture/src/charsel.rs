@@ -367,7 +367,7 @@ impl<'a> Comparer<'a> {
             ("mnCharSel_804D6CCC", c.debug_camera),
         ] {
             let theirs = self.u32(sym(name));
-            self.compare_handle(name, "JObjId", j.map(|j| j.0), theirs);
+            self.compare_handle(name, "JObjId", j.map(|j| j.raw()), theirs);
         }
         for (name, a) in [
             ("mnCharSel_804D6CD0", c.archives[0]),
@@ -561,7 +561,7 @@ impl<'a> Comparer<'a> {
             self.compare_handle(
                 &format!("mnStageSel_803F06D0[{i}] joint"),
                 "JObjId",
-                st.jobj.map(|j| j.0),
+                st.jobj.map(|j| j.raw()),
                 theirs,
             );
             self.check(

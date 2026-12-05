@@ -151,7 +151,7 @@ impl Mirror for HeihoVars {
             )
         };
         HeihoVars {
-            jobj: Var::new(cx.import_handle("JObjId", m.u32(at)).map(JObjId)),
+            jobj: Var::new(cx.import_handle("JObjId", m.u32(at)).map(JObjId::new)),
             idx: Var::new(m.u32(at + 4) as i32),
             normal: Var::new(v3(at + 8)),
             words: std::array::from_fn(|i| Var::new(m.u32(at + 0x14 + 4 * i as u32) as i32)),
@@ -168,7 +168,7 @@ impl Mirror for HeihoVars {
     fn compare(&self, m: &Mem, at: u32, path: &str, cx: &mut dyn Cx) {
         let p = |n: &str| format!("{path}.{n}");
         if self.jobj.live(&p("jobj"), cx) {
-            let ours = self.jobj.peek().map(|j| j.0);
+            let ours = self.jobj.peek().map(|j| j.raw());
             cx.compare_handle(&p("jobj"), "JObjId", ours, m.u32(at));
         }
         let ints: [(&str, &Var<i32>, u32); 6] = [

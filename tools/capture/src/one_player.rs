@@ -299,7 +299,7 @@ impl Comparer<'_> {
         for (k, j) in c.joints.iter().enumerate() {
             let theirs = self.u32(a + 4 + 4 * k as u32);
             let path = format!("{name}.joints[{k}]");
-            self.compare_handle(&path, "JObjId", j.map(|j| j.0), theirs);
+            self.compare_handle(&path, "JObjId", j.map(|j| j.raw()), theirs);
         }
         let theirs = self.u32(a + 0x2C);
         self.compare_handle(
@@ -508,7 +508,7 @@ impl Comparer<'_> {
                 self.compare_handle(
                     &format!("gm_80473814.jobjs[{i}]"),
                     "JObjId",
-                    j.map(|j| j.0),
+                    j.map(|j| j.raw()),
                     theirs,
                 );
             }

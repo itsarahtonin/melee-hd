@@ -74,7 +74,7 @@ fn gobj(l: &mut Lay, cx: &dyn LayCx, at: u32, v: &Var<Option<GObjId>>) {
 
 fn jobj(l: &mut Lay, cx: &dyn LayCx, at: u32, v: &Var<Option<JObjId>>) {
     if v.is_live() {
-        l.put_word(at, cx.handle("JObjId", v.peek().map(|j| j.0)));
+        l.put_word(at, cx.handle("JObjId", v.peek().map(|j| j.raw())));
     }
 }
 
@@ -267,7 +267,7 @@ impl LayOut for YakuVars {
             match *self.anchor.peek() {
                 Anchor::Joint(j) => {
                     l.put_u16(at + 2, 1);
-                    l.put_word(at + 4, cx.handle("JObjId", j.map(|j| j.0)));
+                    l.put_word(at + 4, cx.handle("JObjId", j.map(|j| j.raw())));
                 }
                 Anchor::Point(v) => {
                     l.put_u16(at + 2, 2);

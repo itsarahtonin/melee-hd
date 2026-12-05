@@ -331,9 +331,9 @@ impl Capture {
                         camera,
                         camera_key,
                         gens: [
-                            objs.jobjs.pool.alloc_gen(jobj.0),
-                            objs.dobjs.pool.alloc_gen(dobj.0),
-                            objs.pobjs.pool.alloc_gen(pobj.0),
+                            objs.jobjs.pool.alloc_gen(jobj.raw()),
+                            objs.dobjs.pool.alloc_gen(dobj.raw()),
+                            objs.pobjs.pool.alloc_gen(pobj.raw()),
                         ],
                     };
                     self.shapes.insert((key, *n), view);
@@ -342,8 +342,8 @@ impl Capture {
                         continue;
                     }
                     self.joint(objs, *jobj);
-                    if let Some(m) = objs.dobjs.pool.get(dobj.0).and_then(|d| d.mobj)
-                        && let Some(mo) = objs.mobjs.pool.get(m.0)
+                    if let Some(m) = objs.dobjs.pool.get(dobj.raw()).and_then(|d| d.mobj)
+                        && let Some(mo) = objs.mobjs.pool.get(m.raw())
                     {
                         for t in objs.tobjs.chain(mo.tobj) {
                             self.tobj(objs, t);
@@ -418,7 +418,7 @@ impl Capture {
                             self.shadow_tobjs.push((
                                 t,
                                 o.imagedesc,
-                                objs.tobjs.pool.alloc_gen(t.0),
+                                objs.tobjs.pool.alloc_gen(t.raw()),
                                 o.mtx,
                             ));
                         }
@@ -509,7 +509,7 @@ impl Capture {
     }
 
     fn joint(&mut self, objs: &Objects, j: JObjId) {
-        let Some(slot) = j.0.checked_sub(self.jobj_base).map(|i| i as usize) else {
+        let Some(slot) = j.raw().checked_sub(self.jobj_base).map(|i| i as usize) else {
             return;
         };
         if self.joints.len() <= slot {
@@ -521,7 +521,7 @@ impl Capture {
         let o = &objs.jobjs[j];
         self.joints[slot] = Joint {
             stamp: self.stamp,
-            alloc_gen: objs.jobjs.pool.alloc_gen(j.0),
+            alloc_gen: objs.jobjs.pool.alloc_gen(j.raw()),
             id: o.id,
             mtx: o.mtx,
             rotate_z: o.rotate.z,
@@ -529,7 +529,7 @@ impl Capture {
     }
 
     fn joint_of(&self, j: JObjId) -> Option<&Joint> {
-        let slot = j.0.checked_sub(self.jobj_base)? as usize;
+        let slot = j.raw().checked_sub(self.jobj_base)? as usize;
         self.joints.get(slot).filter(|x| x.stamp == self.stamp)
     }
 
@@ -539,7 +539,7 @@ impl Capture {
         if coord == tobj::COORD_TOON || coord == tobj::COORD_SHADOW {
             return;
         }
-        let Some(slot) = t.0.checked_sub(self.tobj_base).map(|i| i as usize) else {
+        let Some(slot) = t.raw().checked_sub(self.tobj_base).map(|i| i as usize) else {
             return;
         };
         if self.tobjs.len() <= slot {
@@ -550,7 +550,7 @@ impl Capture {
         }
         self.tobjs[slot] = TexObj {
             stamp: self.stamp,
-            alloc_gen: objs.tobjs.pool.alloc_gen(t.0),
+            alloc_gen: objs.tobjs.pool.alloc_gen(t.raw()),
             imagedesc: o.imagedesc,
             imagetbl: o.imagetbl,
             wrap_s: o.wrap_s,
@@ -560,7 +560,7 @@ impl Capture {
     }
 
     fn tobj_of(&self, t: TObjId) -> Option<&TexObj> {
-        let slot = t.0.checked_sub(self.tobj_base)? as usize;
+        let slot = t.raw().checked_sub(self.tobj_base)? as usize;
         self.tobjs.get(slot).filter(|x| x.stamp == self.stamp)
     }
 
@@ -583,9 +583,9 @@ impl<'a> Blend<'a> {
     /// allocated `(jobj, dobj, pobj)` instance that many times too.
     pub fn has_shape(&self, objs: &Objects, key: ShapeKey, n: u16) -> bool {
         let gens = [
-            objs.jobjs.pool.alloc_gen(key.0.0),
-            objs.dobjs.pool.alloc_gen(key.1.0),
-            objs.pobjs.pool.alloc_gen(key.2.0),
+            objs.jobjs.pool.alloc_gen(key.0.raw()),
+            objs.dobjs.pool.alloc_gen(key.1.raw()),
+            objs.pobjs.pool.alloc_gen(key.2.raw()),
         ];
         self.from
             .shapes
@@ -597,7 +597,7 @@ impl<'a> Blend<'a> {
     /// it's still the same allocated joint loaded from the same descriptor.
     pub fn has_joint(&self, objs: &Objects, j: JObjId) -> bool {
         self.from.joint_of(j).is_some_and(|a| {
-            a.alloc_gen == objs.jobjs.pool.alloc_gen(j.0) && a.id == objs.jobjs[j].id
+            a.alloc_gen == objs.jobjs.pool.alloc_gen(j.raw()) && a.id == objs.jobjs[j].id
         })
     }
 
@@ -611,7 +611,7 @@ impl<'a> Blend<'a> {
         let b = &objs.jobjs[j];
         match self.from.joint_of(j) {
             Some(a)
-                if a.alloc_gen == objs.jobjs.pool.alloc_gen(j.0)
+                if a.alloc_gen == objs.jobjs.pool.alloc_gen(j.raw())
                     && a.id == b.id
                     && distance(translation(&a.mtx), translation(&b.mtx)) <= JUMP =>
             {
@@ -634,7 +634,7 @@ impl<'a> Blend<'a> {
         cache: &mut JointDecompCache,
     ) -> (Mtx34, f32) {
         let b = &objs.jobjs[j];
-        let b_gen = objs.jobjs.pool.alloc_gen(j.0);
+        let b_gen = objs.jobjs.pool.alloc_gen(j.raw());
         match self.from.joint_of(j) {
             Some(a)
                 if a.alloc_gen == b_gen
@@ -826,7 +826,7 @@ impl<'a> Blend<'a> {
     /// the shadow's TObj slot was reallocated or its image changed.
     pub fn shadow_tobj(&self, objs: &Objects, t: TObjId, b: &Mtx34) -> Mtx34 {
         let cur_img = objs.tobjs[t].imagedesc;
-        let cur_gen = objs.tobjs.pool.alloc_gen(t.0);
+        let cur_gen = objs.tobjs.pool.alloc_gen(t.raw());
         match self
             .from
             .shadow_tobjs
@@ -849,7 +849,7 @@ impl<'a> Blend<'a> {
         let Some(a) = self.from.tobj_of(t) else {
             return b.mtx;
         };
-        if a.alloc_gen != objs.tobjs.pool.alloc_gen(t.0) {
+        if a.alloc_gen != objs.tobjs.pool.alloc_gen(t.raw()) {
             return b.mtx;
         }
         let same_tex =
@@ -1263,7 +1263,7 @@ impl JointDecompCache {
             self.entries.clear();
             self.base = base;
         }
-        let Some(slot) = j.0.checked_sub(base).map(|i| i as usize) else {
+        let Some(slot) = j.raw().checked_sub(base).map(|i| i as usize) else {
             return (Decomposed::of(a), Decomposed::of(b));
         };
         let a_bits = mtx_bits(a);
@@ -1682,13 +1682,13 @@ mod tests {
             })
         };
         let joint = |objs: &mut Objects, x: f32, id| {
-            JObjId(objs.jobjs.pool.alloc(JObj {
+            JObjId::new(objs.jobjs.pool.alloc(JObj {
                 mtx: trs(x, 0.0, [1.0; 3]),
                 id: desc(id),
                 ..JObj::default()
             }))
         };
-        let pobj = PObjId(objs.pobjs.pool.alloc(PObj {
+        let pobj = PObjId::new(objs.pobjs.pool.alloc(PObj {
             next: None,
             verts: None,
             flags: 0,
@@ -1704,7 +1704,7 @@ mod tests {
         );
         let shape = |jobj| Draw::Shape {
             jobj,
-            dobj: DObjId(0),
+            dobj: DObjId::new(0),
             pobj,
             trsp: 1,
             rendermode: 0,
@@ -1726,7 +1726,7 @@ mod tests {
             t: 0.5,
         };
         let objs = &game.objs;
-        let key = |j| (j, DObjId(0), pobj);
+        let key = |j| (j, DObjId::new(0), pobj);
         assert!(blend.has_shape(objs, key(moving), 0));
         assert!(blend.has_shape(objs, key(jumping), 0));
         assert!(!blend.has_shape(objs, key(moving), 1));
@@ -1970,23 +1970,23 @@ mod tests {
             archive: ArchiveId(0),
             offset: 0x200,
         }));
-        let tobj = TObjId(game.objs.tobjs.pool.alloc(TObj {
+        let tobj = TObjId::new(game.objs.tobjs.pool.alloc(TObj {
             imagedesc: img1,
             wrap_s: GX_REPEAT,
             wrap_t: GX_REPEAT,
             mtx: uv_mtx(0.0, 0.10),
             ..TObj::default()
         }));
-        let mobj = melee_sim::hsd::mobj::MObjId(game.objs.mobjs.pool.alloc(MObj {
+        let mobj = melee_sim::hsd::mobj::MObjId::new(game.objs.mobjs.pool.alloc(MObj {
             tobj: Some(tobj),
             ..MObj::default()
         }));
-        let dobj = DObjId(game.objs.dobjs.pool.alloc(DObj {
+        let dobj = DObjId::new(game.objs.dobjs.pool.alloc(DObj {
             mobj: Some(mobj),
             ..DObj::default()
         }));
-        let jobj = JObjId(game.objs.jobjs.pool.alloc(JObj::default()));
-        let pobj = PObjId(game.objs.pobjs.pool.alloc(PObj {
+        let jobj = JObjId::new(game.objs.jobjs.pool.alloc(JObj::default()));
+        let pobj = PObjId::new(game.objs.pobjs.pool.alloc(PObj {
             next: None,
             verts: None,
             flags: 0,
@@ -2414,14 +2414,14 @@ mod tests {
                     })
                 };
                 let joint = |objs: &mut Objects, x: f32, id| {
-                    JObjId(objs.jobjs.pool.alloc(JObj {
+                    JObjId::new(objs.jobjs.pool.alloc(JObj {
                         mtx: trs(x, 0.0, [1.0; 3]),
                         id: desc(id),
                         ..JObj::default()
                     }))
                 };
                 let new_pobj = |objs: &mut Objects| {
-                    PObjId(objs.pobjs.pool.alloc(PObj {
+                    PObjId::new(objs.pobjs.pool.alloc(PObj {
                         next: None,
                         verts: None,
                         flags: 0,
@@ -2437,7 +2437,7 @@ mod tests {
                 for _ in 0..5 {
                     let objs = &mut game.objs;
                     let j = joint(objs, 0.0, 0x10);
-                    let dobj = DObjId(objs.dobjs.pool.alloc(Default::default()));
+                    let dobj = DObjId::new(objs.dobjs.pool.alloc(Default::default()));
                     let pobj = new_pobj(objs);
                     let draws = [Draw::Shape {
                         jobj: j,
@@ -2465,7 +2465,7 @@ mod tests {
                 // model's pose.
                 let objs = &mut game.objs;
                 let j = joint(objs, 0.0, 0x10);
-                let dobj = DObjId(objs.dobjs.pool.alloc(Default::default()));
+                let dobj = DObjId::new(objs.dobjs.pool.alloc(Default::default()));
                 let pobj = new_pobj(objs);
                 let draws = [Draw::Shape {
                     jobj: j,
@@ -2484,8 +2484,8 @@ mod tests {
                 assert!(blend.has_shape(&game.objs, (j, dobj, pobj), 0));
 
                 // Free and reallocate the exact same JObj slot with the same descriptor `d0`.
-                game.objs.jobjs.pool.free(j.0);
-                let j2 = JObjId(game.objs.jobjs.pool.alloc(JObj {
+                game.objs.jobjs.pool.free(j.raw());
+                let j2 = JObjId::new(game.objs.jobjs.pool.alloc(JObj {
                     id: d0,
                     mtx: trs(1.0, 0.0, [1.0; 3]),
                     ..Default::default()
@@ -2620,9 +2620,9 @@ mod tests {
                 let mut game = Game::default();
                 let c = CObjId(game.objs.cobjs.pool.alloc(cobj::CObj::default()));
                 let gen0 = game.objs.cobjs.pool.alloc_gen(c.0);
-                let j = JObjId(game.objs.jobjs.pool.alloc(jobj::JObj::default()));
-                let d = DObjId(game.objs.dobjs.pool.alloc(Default::default()));
-                let p = PObjId(game.objs.pobjs.pool.alloc(melee_sim::hsd::pobj::PObj {
+                let j = JObjId::new(game.objs.jobjs.pool.alloc(jobj::JObj::default()));
+                let d = DObjId::new(game.objs.dobjs.pool.alloc(Default::default()));
+                let p = PObjId::new(game.objs.pobjs.pool.alloc(melee_sim::hsd::pobj::PObj {
                     next: None,
                     verts: None,
                     flags: 0,
@@ -2720,7 +2720,7 @@ mod tests {
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
                 let mut game = Game::default();
-                let j = JObjId(game.objs.jobjs.pool.alloc(jobj::JObj::default()));
+                let j = JObjId::new(game.objs.jobjs.pool.alloc(jobj::JObj::default()));
                 game.objs.jobjs[j].mtx = trs(1.0, 0.25, [1.0, 1.2, 0.9]);
                 game.objs.jobjs[j].rotate.z = 0.2;
                 let mut cap = Capture::default();

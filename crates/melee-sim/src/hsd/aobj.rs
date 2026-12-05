@@ -17,9 +17,10 @@ use crate::hsd::heap::Kind;
 use crate::hsd::pool::kind as pool_kind;
 use crate::math;
 
-/// An AObj's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
-pub struct AObjId(pub u32);
+crate::hsd_id! {
+    /// An AObj's slot.
+    pub struct AObjId;
+}
 
 /// The last frame looped back to the rewind frame (or held at the end frame).
 pub const REWINDED: u32 = 1 << 26;
@@ -63,20 +64,20 @@ pub struct AObjs {
 impl Index<AObjId> for AObjs {
     type Output = AObj;
     fn index(&self, a: AObjId) -> &AObj {
-        &self.pool[a.0]
+        &self.pool[a.raw()]
     }
 }
 
 impl IndexMut<AObjId> for AObjs {
     fn index_mut(&mut self, a: AObjId) -> &mut AObj {
-        &mut self.pool[a.0]
+        &mut self.pool[a.raw()]
     }
 }
 
 /// A new AObj, stopped, at rate 1, `HSD_AObjAlloc`.
 #[doc(alias = "HSD_AObjAlloc")]
 pub fn alloc(aobjs: &mut AObjs) -> AObjId {
-    AObjId(aobjs.pool.alloc(AObj {
+    AObjId::new(aobjs.pool.alloc(AObj {
         flags: NO_ANIM,
         framerate: 1.0,
         ..AObj::default()
@@ -87,7 +88,7 @@ pub fn alloc(aobjs: &mut AObjs) -> AObjId {
 #[doc(alias = "HSD_AObjFree")]
 pub fn free(aobjs: &mut AObjs, a: Option<AObjId>) {
     if let Some(a) = a {
-        aobjs.pool.free(a.0);
+        aobjs.pool.free(a.raw());
     }
 }
 

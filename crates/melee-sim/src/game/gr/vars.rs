@@ -467,7 +467,7 @@ impl AcidState {
     fn import(m: &Mem, at: u32, cx: &mut dyn Cx) -> Self {
         let jobj = |cx: &mut dyn Cx, a: u32| {
             cx.import_handle("JObjId", m.u32(a))
-                .map(crate::hsd::jobj::JObjId)
+                .map(crate::hsd::jobj::JObjId::new)
         };
         let f = |a: u32| f32::from_bits(m.u32(a));
         AcidState {
@@ -527,7 +527,7 @@ impl AcidState {
             ("x18", self.jobj2, at + 0x18),
         ] {
             let p = format!("{path}.{name}");
-            cx.compare_handle(&p, "JObjId", j.map(|j| j.0), m.u32(a));
+            cx.compare_handle(&p, "JObjId", j.map(|j| j.raw()), m.u32(a));
         }
         let p = format!("{path}.x1C");
         cx.compare_handle(&p, "GObjId", self.item.map(|g| g.0), m.u32(at + 0x1C));
@@ -761,7 +761,7 @@ fn import_greens_blocks(m: &Mem, at: u32, cx: &mut dyn Cx) -> Vec<GreensBlock> {
                 item: gobj(cx, b + 0x10),
                 jobj: cx
                     .import_handle("JObjId", m.u32(b + 0x14))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
                 coll_joint: m.u32(b + 0x18) as i32,
                 breaker: gobj(cx, b + 0x1C),
             }
@@ -1613,7 +1613,7 @@ fn inishie1_block(m: &Mem, b: u32, cx: &mut dyn Cx) -> Inishie1Block {
         bump_speed: f(b + 0x10),
         jobj2: cx
             .import_handle("JObjId", m.u32(b + 0x14))
-            .map(crate::hsd::jobj::JObjId),
+            .map(crate::hsd::jobj::JObjId::new),
         hatena_gobj: cx.import_handle("GObjId", m.u32(b + 0x18)).map(GObjId),
         item_gobj: cx.import_handle("GObjId", m.u32(b + 0x1C)).map(GObjId),
         back_wait: h(b + 0x20),
@@ -2580,7 +2580,7 @@ fn rcruise_plank(m: &Mem, b: u32, cx: &mut dyn Cx) -> RCruisePlank {
         fall_speed: f32::from_bits(m.u32(b + 0x10)),
         jobj: cx
             .import_handle("JObjId", m.u32(b + 0x14))
-            .map(crate::hsd::jobj::JObjId),
+            .map(crate::hsd::jobj::JObjId::new),
     }
 }
 
@@ -3377,12 +3377,17 @@ macro_rules! leftover {
 
 leftover!(
     GObjId,
-    crate::hsd::jobj::JObjId,
     crate::hsd::lobj::LObjId,
     crate::hsd::generator::GeneratorId,
     crate::game::handles::CameraBoxId,
     crate::game::handles::DynamicsId
 );
+
+impl Leftover for crate::hsd::jobj::JObjId {
+    fn leftover(handle: u32) -> Self {
+        Self::new(handle)
+    }
+}
 
 /// A data pointer can't stand for a leftover word: one a typed member takes over stops.
 impl Leftover for melee_data::archive::DataRef {
@@ -3746,10 +3751,10 @@ impl GroundVars {
                     bits: StadiumBits::from_byte(m.u8(at)),
                     tobj: cx
                         .import_handle("TObjId", m.u32(at + 4))
-                        .map(crate::hsd::tobj::TObjId),
+                        .map(crate::hsd::tobj::TObjId::new),
                     mobj: cx
                         .import_handle("MObjId", m.u32(at + 8))
-                        .map(crate::hsd::mobj::MObjId),
+                        .map(crate::hsd::mobj::MObjId::new),
                     image: cx.import_data(m.u32(at + 0xC)),
                     text: gobj(cx, at + 0x10),
                     feed: gobj(cx, at + 0x14),
@@ -3793,12 +3798,12 @@ impl GroundVars {
             VarsKind::Izumi => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::Izumi(IzumiVars {
                     water_tobj: cx
                         .import_handle("TObjId", m.u32(at))
-                        .map(crate::hsd::tobj::TObjId),
+                        .map(crate::hsd::tobj::TObjId::new),
                     reflection_camera: gobj(cx, at + 4),
                     reflections: gobj(cx, at + 8),
                     platform_jobj: jobj(cx, at + 0xC),
@@ -3808,7 +3813,7 @@ impl GroundVars {
             VarsKind::Izumi2 => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::Izumi2(Izumi2Vars {
                     reflection: jobj(cx, at),
@@ -3824,7 +3829,7 @@ impl GroundVars {
                     unwritten: h(6),
                     column: cx
                         .import_handle("JObjId", m.u32(at + 8))
-                        .map(crate::hsd::jobj::JObjId),
+                        .map(crate::hsd::jobj::JObjId::new),
                     height: f(at + 0xC),
                     target_height: f(at + 0x10),
                     column_height: f(at + 0x14),
@@ -3847,7 +3852,7 @@ impl GroundVars {
                         bits: m.u32(c),
                         jobj: cx
                             .import_handle("JObjId", m.u32(c + 4))
-                            .map(crate::hsd::jobj::JObjId),
+                            .map(crate::hsd::jobj::JObjId::new),
                         rest_y: f(c + 8),
                         sunk: f(c + 0xC),
                         sink_speed: f(c + 0x10),
@@ -3900,7 +3905,7 @@ impl GroundVars {
                 flags: m.u8(at),
                 stored_jobj: cx
                     .import_handle("JObjId", m.u32(at + 4))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
                 next_anim: m.u16(at + 8) as i16,
                 wait: m.u16(at + 0xA) as i16,
             }),
@@ -3946,7 +3951,7 @@ impl GroundVars {
             VarsKind::Onett => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 let h = |a: u32| m.u16(a) as i16;
                 GroundVars::Onett(OnettVars {
@@ -3983,7 +3988,7 @@ impl GroundVars {
             VarsKind::OnettCar => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::OnettCar(OnettCarVars {
                     flags: m.u32(at),
@@ -4018,7 +4023,7 @@ impl GroundVars {
             VarsKind::Kraid2 => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::Kraid2(Kraid2Vars {
                     state: m.u8(at) as i8,
@@ -4067,7 +4072,7 @@ impl GroundVars {
             VarsKind::Fourside => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::Fourside(FoursideVars {
                     skyline: jobj(cx, at),
@@ -4126,7 +4131,7 @@ impl GroundVars {
                 sink: f(at + 0x1C),
                 jobj: cx
                     .import_handle("JObjId", m.u32(at + 0x20))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
             }),
             VarsKind::GreatBay4 => GroundVars::GreatBay4(GreatBay4Vars {
                 state: m.u32(at) as i32,
@@ -4174,7 +4179,7 @@ impl GroundVars {
             VarsKind::Kongo => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::Kongo(KongoVars {
                     left_angle: f(at),
@@ -4238,12 +4243,12 @@ impl GroundVars {
                 pad: [m.u8(at + 2), m.u8(at + 3)],
                 stage_jobj: cx
                     .import_handle("JObjId", m.u32(at + 4))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
             }),
             VarsKind::PuraStage => GroundVars::PuraStage(PuraStageVars {
                 jobjs: std::array::from_fn(|i| {
                     cx.import_handle("JObjId", m.u32(at + 4 * i as u32))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 }),
                 subjects: std::array::from_fn(|i| {
                     cx.import_handle("CameraBoxId", m.u32(at + 0x64 + 4 * i as u32))
@@ -4272,7 +4277,7 @@ impl GroundVars {
                                 unwritten: m.u16(b + 2) as i16,
                                 jobj: cx
                                     .import_handle("JObjId", m.u32(b + 4))
-                                    .map(crate::hsd::jobj::JObjId),
+                                    .map(crate::hsd::jobj::JObjId::new),
                             }
                         })
                         .collect()
@@ -4310,14 +4315,14 @@ impl GroundVars {
                         touches: m.u32(b + 8) as i32,
                         jobj: cx
                             .import_handle("JObjId", m.u32(b + 0xC))
-                            .map(crate::hsd::jobj::JObjId),
+                            .map(crate::hsd::jobj::JObjId::new),
                     }
                 }),
             }),
             VarsKind::Corneria => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::Corneria(CorneriaVars {
                     flags: m.u8(at),
@@ -4406,7 +4411,7 @@ impl GroundVars {
             VarsKind::SmashTaunt => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 let h = |a: u32| m.u16(a) as i16;
                 GroundVars::SmashTaunt(SmashTauntVars {
@@ -4429,7 +4434,7 @@ impl GroundVars {
             VarsKind::VenomPlatform => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::VenomPlatform(VenomPlatformVars {
                     target: gobj(cx, at),
@@ -4441,7 +4446,7 @@ impl GroundVars {
             VarsKind::VenomShip => {
                 let jobj = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::VenomShip(VenomShipVars {
                     jobjs: std::array::from_fn(|i| jobj(cx, at + 4 * i as u32)),
@@ -4469,7 +4474,7 @@ impl GroundVars {
                 let h = |a: u32| m.u16(at + a) as i16;
                 let j = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(at + a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 let blocks_addr = m.u32(at + 0x18);
                 let blocks = if blocks_addr == 0 {
@@ -4509,7 +4514,7 @@ impl GroundVars {
             VarsKind::Inishie1Hatena => GroundVars::Inishie1Hatena(Inishie1HatenaVars {
                 brick_jobj: cx
                     .import_handle("JObjId", m.u32(at))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
                 blink: m.u32(at + 4) as i32,
                 hidden: m.u32(at + 8) as i32,
             }),
@@ -4586,7 +4591,7 @@ impl GroundVars {
                 for (k, p) in v.parts.iter_mut().enumerate() {
                     *p = cx
                         .import_handle("JObjId", m.u32(at + 4 + 4 * k as u32))
-                        .map(crate::hsd::jobj::JObjId);
+                        .map(crate::hsd::jobj::JObjId::new);
                 }
                 for (k, it) in v.items.iter_mut().take(n).enumerate() {
                     *it = gobj(cx, at + 0x34 + 4 * k as u32);
@@ -4601,7 +4606,7 @@ impl GroundVars {
                 let v3 = |a: u32| crate::vec::Vec3::new(f(a), f(a + 4), f(a + 8));
                 let j = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::Scroll(ScrollVars {
                     flags: m.u8(at),
@@ -4620,7 +4625,7 @@ impl GroundVars {
                 let v3 = |a: u32| crate::vec::Vec3::new(f(a), f(a + 4), f(a + 8));
                 let j = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::MuteCity(MuteCityVars {
                     script_cursor: m.u16(at) as i16,
@@ -4646,7 +4651,7 @@ impl GroundVars {
                 flags: m.u8(at),
                 sway_jobj: cx
                     .import_handle("JObjId", m.u32(at + 4))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
                 sway_target: f(at + 8),
                 sway_scale: f(at + 0xC),
                 saved_colors: std::array::from_fn(|i| {
@@ -4659,7 +4664,7 @@ impl GroundVars {
             VarsKind::BigBlueManager => {
                 let j = |cx: &mut dyn Cx, a: u32| {
                     cx.import_handle("JObjId", m.u32(a))
-                        .map(crate::hsd::jobj::JObjId)
+                        .map(crate::hsd::jobj::JObjId::new)
                 };
                 GroundVars::BigBlueManager(BigBlueManagerVars {
                     flags: m.u32(at),
@@ -4684,7 +4689,7 @@ impl GroundVars {
                     (0..30u32)
                         .map(|i| {
                             cx.import_handle("JObjId", m.u32(ja + 4 * i))
-                                .map(crate::hsd::jobj::JObjId)
+                                .map(crate::hsd::jobj::JObjId::new)
                         })
                         .collect()
                 };
@@ -4730,7 +4735,7 @@ impl GroundVars {
                         pos: crate::vec::Vec3::new(f(e), f(e + 4), f(e + 8)),
                         jobj: cx
                             .import_handle("JObjId", m.u32(e + 0xC))
-                            .map(crate::hsd::jobj::JObjId),
+                            .map(crate::hsd::jobj::JObjId::new),
                     }
                 }),
             }),
@@ -4764,7 +4769,7 @@ impl GroundVars {
                         .map(crate::hsd::sis::TextId),
                     jobj: cx
                         .import_handle("JObjId", m.u32(at + 0xC))
-                        .map(crate::hsd::jobj::JObjId),
+                        .map(crate::hsd::jobj::JObjId::new),
                     text_gobj: gobj(cx, at + 0x10),
                     bg: std::array::from_fn(|i| gobj(cx, at + 0x14 + 4 * i as u32)),
                     landed: m.u8(at + 0x24) & 0x80 != 0,
@@ -4784,7 +4789,7 @@ impl GroundVars {
                     .map(crate::hsd::sis::TextId),
                 jobj: cx
                     .import_handle("JObjId", m.u32(at + 8))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
                 x: f(at + 0xC),
             }),
             VarsKind::BigBlueRoute => GroundVars::BigBlueRoute(BigBlueRouteVars {
@@ -4798,7 +4803,7 @@ impl GroundVars {
                         offset: crate::vec::Vec3::new(f(e), f(e + 4), f(e + 8)),
                         jobj: cx
                             .import_handle("JObjId", m.u32(e + 0xC))
-                            .map(crate::hsd::jobj::JObjId),
+                            .map(crate::hsd::jobj::JObjId::new),
                     }
                 }),
             }),
@@ -4846,7 +4851,7 @@ impl GroundVars {
                     p.offset = crate::vec::Vec3::new(f(e), f(e + 4), f(e + 8));
                     p.jobj = cx
                         .import_handle("JObjId", m.u32(e + 0xC))
-                        .map(crate::hsd::jobj::JObjId);
+                        .map(crate::hsd::jobj::JObjId::new);
                 }
                 for (i, s) in v.symbols.iter_mut().enumerate() {
                     *s = cx
@@ -4858,7 +4863,7 @@ impl GroundVars {
             VarsKind::ShrineRoute3 => GroundVars::ShrineRoute3(ShrineRoute3Vars {
                 spin: cx
                     .import_handle("JObjId", m.u32(at))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
                 sway_x: f(at + 4),
                 sway_y: f(at + 8),
                 push_x: f(at + 0xC),
@@ -4929,7 +4934,7 @@ impl GroundVars {
                         part: m.u32(b + 0x14) as i32,
                         jobj: cx
                             .import_handle("JObjId", m.u32(b + 0x18))
-                            .map(crate::hsd::jobj::JObjId),
+                            .map(crate::hsd::jobj::JObjId::new),
                         item: gobj(cx, b + 0x1C),
                     }
                 }),
@@ -4945,7 +4950,7 @@ impl GroundVars {
                 pad: [m.u8(at + 2), m.u8(at + 3)],
                 jobj: cx
                     .import_handle("JObjId", m.u32(at + 4))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
             }),
             VarsKind::StadiumBits => GroundVars::StadiumBits(StadiumBits::from_byte(m.u8(at))),
             VarsKind::StadiumPiece => GroundVars::StadiumPiece(StadiumPieceVars {
@@ -4956,7 +4961,7 @@ impl GroundVars {
                 blades: [gobj(cx, at + 8), gobj(cx, at + 0xC)],
                 turning: cx
                     .import_handle("JObjId", m.u32(at + 0x10))
-                    .map(crate::hsd::jobj::JObjId),
+                    .map(crate::hsd::jobj::JObjId::new),
             }),
         }
     }
@@ -7049,7 +7054,7 @@ fn compare_greens_block(cx: &mut dyn Cx, m: &Mem, a: u32, path: &str, i: usize, 
         cx.compare_handle(&path, "GObjId", g.map(|h| h.0), m.u32(a + off));
     }
     let path = format!("{p}.x14");
-    cx.compare_handle(&path, "JObjId", b.jobj.map(|j| j.0), m.u32(a + 0x14));
+    cx.compare_handle(&path, "JObjId", b.jobj.map(|j| j.raw()), m.u32(a + 0x14));
 }
 
 fn floats(cx: &mut dyn Cx, m: &Mem, path: &str, fields: &[(&str, u32, f32)]) {
@@ -7164,13 +7169,13 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{path}.xC8"),
                     "TObjId",
-                    v.tobj.map(|t| t.0),
+                    v.tobj.map(|t| t.raw()),
                     m.u32(at + 4),
                 );
                 cx.compare_handle(
                     &format!("{path}.xCC"),
                     "MObjId",
-                    v.mobj.map(|t| t.0),
+                    v.mobj.map(|t| t.raw()),
                     m.u32(at + 8),
                 );
                 cx.compare_data(&format!("{path}.xD0"), v.image, m.u32(at + 0xC));
@@ -7288,7 +7293,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{path}.xD4"),
                     "JObjId",
-                    v.turning.map(|j| j.0),
+                    v.turning.map(|j| j.raw()),
                     m.u32(at + 0x10),
                 );
             }
@@ -7297,7 +7302,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{path}.xC4"),
                     "TObjId",
-                    v.water_tobj.map(|t| t.0),
+                    v.water_tobj.map(|t| t.raw()),
                     m.u32(at),
                 );
                 for (name, g, a) in [("xC8", v.reflection_camera, 4), ("xCC", v.reflections, 8)] {
@@ -7309,14 +7314,14 @@ impl Mirror for GroundVars {
                     ("xD4", v.platform_jobj2, 0x10),
                 ] {
                     let p = format!("{path}.{name}");
-                    cx.compare_handle(&p, "JObjId", j.map(|h| h.0), m.u32(at + a));
+                    cx.compare_handle(&p, "JObjId", j.map(|h| h.raw()), m.u32(at + a));
                 }
             }
             GroundVars::Izumi2(v) => {
                 let path = format!("{path}.izumi2");
                 for (name, j, a) in [("xC4", v.reflection, 0), ("xC8", v.reflection2, 4)] {
                     let p = format!("{path}.{name}");
-                    cx.compare_handle(&p, "JObjId", j.map(|h| h.0), m.u32(at + a));
+                    cx.compare_handle(&p, "JObjId", j.map(|h| h.raw()), m.u32(at + a));
                 }
             }
             GroundVars::Izumi3(v) => {
@@ -7344,7 +7349,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{path}.xCC"),
                     "JObjId",
-                    v.column.map(|j| j.0),
+                    v.column.map(|j| j.raw()),
                     m.u32(at + 8),
                 );
             }
@@ -7384,7 +7389,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.xC8"),
                         "JObjId",
-                        c.jobj.map(|j| j.0),
+                        c.jobj.map(|j| j.raw()),
                         m.u32(a + 4),
                     );
                 }
@@ -7503,7 +7508,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.kongo.{name}"),
                         "JObjId",
-                        j.map(|j| j.0),
+                        j.map(|j| j.raw()),
                         m.u32(at + a),
                     );
                 }
@@ -7611,7 +7616,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{path}.pura2.xC8"),
                     "JObjId",
-                    v.stage_jobj.map(|j| j.0),
+                    v.stage_jobj.map(|j| j.raw()),
                     m.u32(at + 4),
                 );
             }
@@ -7620,7 +7625,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.pura3.xC4[{i}]"),
                         "JObjId",
-                        v.jobjs[i].map(|j| j.0),
+                        v.jobjs[i].map(|j| j.raw()),
                         m.u32(at + 4 * i as u32),
                     );
                     cx.compare_handle(
@@ -7729,7 +7734,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.rcruise.entries[{i}].x14"),
                         "JObjId",
-                        e.jobj.map(|j| j.0),
+                        e.jobj.map(|j| j.raw()),
                         m.u32(b + 0x14),
                     );
                 }
@@ -7747,7 +7752,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.rcruise.vanish[{i}].jobj"),
                         "JObjId",
-                        e.jobj.map(|j| j.0),
+                        e.jobj.map(|j| j.raw()),
                         m.u32(b + 4),
                     );
                 }
@@ -7773,7 +7778,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.rcruise.x3C[{i}].xC"),
                         "JObjId",
-                        e.jobj.map(|j| j.0),
+                        e.jobj.map(|j| j.raw()),
                         m.u32(b + 0xC),
                     );
                 }
@@ -7842,7 +7847,7 @@ impl Mirror for GroundVars {
                     );
                 }
                 let q = format!("{p}.x12C");
-                cx.compare_handle(&q, "JObjId", v.deck.map(|j| j.0), m.u32(at + 0x68));
+                cx.compare_handle(&q, "JObjId", v.deck.map(|j| j.raw()), m.u32(at + 0x68));
             }
             GroundVars::CorneriaCity(v) => {
                 let ours = (v.waiting, v.made_next, v.still);
@@ -7985,7 +7990,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{p}.{name}"),
                         "JObjId",
-                        j.map(|j| j.0),
+                        j.map(|j| j.raw()),
                         m.u32(at + o),
                     );
                 }
@@ -8014,13 +8019,13 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{p}.upper"),
                     "JObjId",
-                    v.upper.map(|j| j.0),
+                    v.upper.map(|j| j.raw()),
                     m.u32(at + 8),
                 );
                 cx.compare_handle(
                     &format!("{p}.lower"),
                     "JObjId",
-                    v.lower.map(|j| j.0),
+                    v.lower.map(|j| j.raw()),
                     m.u32(at + 0xC),
                 );
             }
@@ -8033,7 +8038,7 @@ impl Mirror for GroundVars {
                 }
                 for (k, j) in v.jobjs.iter().enumerate() {
                     let q = format!("{p}.jobjs[{k}]");
-                    cx.compare_handle(&q, "JObjId", j.map(|j| j.0), m.u32(at + 4 * k as u32));
+                    cx.compare_handle(&q, "JObjId", j.map(|j| j.raw()), m.u32(at + 4 * k as u32));
                 }
             }
             v @ (GroundVars::Castle(_)
@@ -8110,7 +8115,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.inishie1.{name}"),
                         "JObjId",
-                        j.map(|j| j.0),
+                        j.map(|j| j.raw()),
                         m.u32(at + off),
                     );
                 }
@@ -8158,7 +8163,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.jobj2"),
                         "JObjId",
-                        e.jobj2.map(|j| j.0),
+                        e.jobj2.map(|j| j.raw()),
                         m.u32(b + 0x14),
                     );
                     cx.compare_handle(
@@ -8188,7 +8193,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{path}.inishie13.xC4"),
                     "JObjId",
-                    v.brick_jobj.map(|j| j.0),
+                    v.brick_jobj.map(|j| j.raw()),
                     m.u32(at),
                 );
             }
@@ -8345,7 +8350,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.icemt1.parts[{k}]"),
                         "JObjId",
-                        j.map(|j| j.0),
+                        j.map(|j| j.raw()),
                         m.u32(at + 4 + 4 * k as u32),
                     );
                 }
@@ -8398,7 +8403,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.scroll.{name}"),
                         "JObjId",
-                        j.map(|j| j.0),
+                        j.map(|j| j.raw()),
                         m.u32(at + off),
                     );
                 }
@@ -8437,7 +8442,7 @@ impl Mirror for GroundVars {
                 }
                 for (name, j, off) in joints {
                     let p = format!("{path}.mutecity.{name}+{off:#x}");
-                    cx.compare_handle(&p, "JObjId", j.map(|j| j.0), m.u32(at + off));
+                    cx.compare_handle(&p, "JObjId", j.map(|j| j.raw()), m.u32(at + off));
                 }
                 let p = format!("{path}.mutecity.x110");
                 cx.compare_handle(&p, "LObjId", v.light.map(|l| l.0), m.u32(at + 0x4C));
@@ -8461,7 +8466,7 @@ impl Mirror for GroundVars {
                     );
                 }
                 let p = format!("{path}.mutecity2.xC8");
-                cx.compare_handle(&p, "JObjId", v.sway_jobj.map(|j| j.0), m.u32(at + 4));
+                cx.compare_handle(&p, "JObjId", v.sway_jobj.map(|j| j.raw()), m.u32(at + 4));
             }
             GroundVars::MuteCityCars(v) => {
                 let theirs = m.u16(at) as i16;
@@ -8488,7 +8493,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &p,
                         "JObjId",
-                        j.map(|j| j.0),
+                        j.map(|j| j.raw()),
                         m.u32(at + 0x10 + 4 * k as u32),
                     );
                 }
@@ -8497,7 +8502,7 @@ impl Mirror for GroundVars {
                 let p = format!("{path}.bigblue.manager.event_extra");
                 match v.event_extra {
                     EventExtra::Joint(j) => {
-                        cx.compare_handle(&p, "JObjId", Some(j.0), m.u32(at + 0x1C));
+                        cx.compare_handle(&p, "JObjId", Some(j.raw()), m.u32(at + 0x1C));
                     }
                     EventExtra::Left(w) if w != m.u32(at + 0x1C) => {
                         cx.mismatch(
@@ -8611,7 +8616,7 @@ impl Mirror for GroundVars {
                 }
                 for (k, j) in v.collision_jobjs.iter().enumerate() {
                     let p = format!("{path}.bigblue.car.collision_jobjs[{k}]");
-                    cx.compare_handle(&p, "JObjId", j.map(|j| j.0), m.u32(ja + 4 * k as u32));
+                    cx.compare_handle(&p, "JObjId", j.map(|j| j.raw()), m.u32(ja + 4 * k as u32));
                 }
                 let theirs: Vec<u8> = (0..v.ranks.len() as u32).map(|k| m.u8(ra + k)).collect();
                 if v.ranks != theirs {
@@ -8640,7 +8645,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{p}.jobj"),
                     "JObjId",
-                    v.jobj.map(|j| j.0),
+                    v.jobj.map(|j| j.raw()),
                     m.u32(at + 0xC),
                 );
                 cx.compare_handle(
@@ -8712,7 +8717,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{path}.homerun2.jobj"),
                     "JObjId",
-                    v.jobj.map(|j| j.0),
+                    v.jobj.map(|j| j.raw()),
                     m.u32(at + 8),
                 );
             }
@@ -8779,7 +8784,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.kinokoroute.entries[{i}].jobj"),
                         "JObjId",
-                        e.jobj.map(|j| j.0),
+                        e.jobj.map(|j| j.raw()),
                         m.u32(b + 0xC),
                     );
                 }
@@ -8848,7 +8853,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{p}.platforms[{i}].jobj"),
                         "JObjId",
-                        q.jobj.map(|j| j.0),
+                        q.jobj.map(|j| j.raw()),
                         m.u32(e + 0xC),
                     );
                 }
@@ -8866,7 +8871,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{p}.xC4"),
                     "JObjId",
-                    v.spin.map(|j| j.0),
+                    v.spin.map(|j| j.raw()),
                     m.u32(at),
                 );
                 let mut ours = vec![v.sway_x, v.sway_y, v.push_x, v.push_y];
@@ -8914,7 +8919,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.tracks[{i}].jobj"),
                         "JObjId",
-                        t.jobj.map(|j| j.0),
+                        t.jobj.map(|j| j.raw()),
                         m.u32(b + 0xC),
                     );
                 }
@@ -9125,7 +9130,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.x18"),
                         "JObjId",
-                        e.jobj.map(|j| j.0),
+                        e.jobj.map(|j| j.raw()),
                         m.u32(b + 0x18),
                     );
                     cx.compare_handle(
@@ -9165,7 +9170,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{path}.randall.jobj"),
                     "JObjId",
-                    v.jobj.map(|j| j.0),
+                    v.jobj.map(|j| j.raw()),
                     m.u32(at + 4),
                 );
             }
@@ -9233,7 +9238,7 @@ impl Mirror for GroundVars {
                     );
                 }
                 let p = format!("{path}.zebes.stored_jobj");
-                cx.compare_handle(&p, "JObjId", v.stored_jobj.map(|j| j.0), m.u32(at + 4));
+                cx.compare_handle(&p, "JObjId", v.stored_jobj.map(|j| j.raw()), m.u32(at + 4));
             }
             GroundVars::ZebesBack(v) => {
                 if v.state != m.u16(at) as i16 {
@@ -9348,7 +9353,7 @@ impl Mirror for GroundVars {
                         );
                     }
                     let p = format!("{path}.onett.awnings[{i}].jobj");
-                    cx.compare_handle(&p, "JObjId", a.jobj.map(|j| j.0), m.u32(b));
+                    cx.compare_handle(&p, "JObjId", a.jobj.map(|j| j.raw()), m.u32(b));
                 }
                 if v.timer != m.u32(at + 0x38) as i32 {
                     cx.mismatch(
@@ -9407,12 +9412,17 @@ impl Mirror for GroundVars {
                 }
                 for (k, j) in v.car_jobjs.iter().enumerate() {
                     let p = format!("{path}.onettcar.car_jobjs[{k}]");
-                    cx.compare_handle(&p, "JObjId", j.map(|j| j.0), m.u32(at + 4 + 4 * k as u32));
+                    cx.compare_handle(
+                        &p,
+                        "JObjId",
+                        j.map(|j| j.raw()),
+                        m.u32(at + 4 + 4 * k as u32),
+                    );
                 }
                 for (k, j) in v.car_jobjs2.iter().enumerate() {
                     let p = format!("{path}.onettcar.car_jobjs2[{k}]");
                     let a = at + 0x2C + 4 * k as u32;
-                    cx.compare_handle(&p, "JObjId", j.map(|j| j.0), m.u32(a));
+                    cx.compare_handle(&p, "JObjId", j.map(|j| j.raw()), m.u32(a));
                 }
                 for (k, g) in v.car_items.iter().enumerate() {
                     let p = format!("{path}.onettcar.car_items[{k}]");
@@ -9470,7 +9480,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.kraid2.{name}"),
                         "JObjId",
-                        j.map(|j| j.0),
+                        j.map(|j| j.raw()),
                         m.u32(a),
                     );
                 }
@@ -9569,7 +9579,7 @@ impl Mirror for GroundVars {
                     cx.compare_handle(
                         &format!("{path}.fourside.{name}"),
                         "JObjId",
-                        j.map(|j| j.0),
+                        j.map(|j| j.raw()),
                         m.u32(a),
                     );
                 }
@@ -9696,7 +9706,7 @@ impl Mirror for GroundVars {
                 cx.compare_handle(
                     &format!("{path}.greatbay3.jobj"),
                     "JObjId",
-                    v.jobj.map(|j| j.0),
+                    v.jobj.map(|j| j.raw()),
                     m.u32(at + 0x20),
                 );
             }
@@ -9890,7 +9900,7 @@ fn import_castle(kind: VarsKind, m: &Mem, at: u32, cx: &mut dyn Cx) -> GroundVar
     let gobj = |cx: &mut dyn Cx, a: u32| cx.import_handle("GObjId", m.u32(a)).map(GObjId);
     let jobj = |cx: &mut dyn Cx, a: u32| {
         cx.import_handle("JObjId", m.u32(a))
-            .map(crate::hsd::jobj::JObjId)
+            .map(crate::hsd::jobj::JObjId::new)
     };
     let subject = |cx: &mut dyn Cx, a: u32| {
         cx.import_handle("CameraBoxId", m.u32(a))
@@ -10169,7 +10179,13 @@ fn compare_castle(v: &GroundVars, m: &Mem, at: u32, path: &str, cx: &mut dyn Cx)
                 let ours = (l.state, l.timer, [l.pos, l.wind].map(f32::to_bits));
                 let theirs = (h(a + 8), h(a + 0xA), [m.u32(a + 4), m.u32(a + 0xC)]);
                 check(cx, p.clone(), format!("{ours:x?}"), format!("{theirs:x?}"));
-                handle(cx, format!("{p}.jobj"), "JObjId", l.jobj.map(|j| j.0), a);
+                handle(
+                    cx,
+                    format!("{p}.jobj"),
+                    "JObjId",
+                    l.jobj.map(|j| j.raw()),
+                    a,
+                );
             }
         }
         GroundVars::CastleBlaster(v) => {
@@ -10234,7 +10250,7 @@ fn compare_castle(v: &GroundVars, m: &Mem, at: u32, path: &str, cx: &mut dyn Cx)
             check(cx, p.clone(), format!("{ours:x?}"), format!("{theirs:x?}"));
             for i in 0..5 {
                 let o = 4 * i as u32;
-                let j = |x: Option<crate::hsd::jobj::JObjId>| x.map(|j| j.0);
+                let j = |x: Option<crate::hsd::jobj::JObjId>| x.map(|j| j.raw());
                 handle(
                     cx,
                     format!("{p}.jobjs[{i}]"),
@@ -10261,7 +10277,7 @@ fn compare_castle(v: &GroundVars, m: &Mem, at: u32, path: &str, cx: &mut dyn Cx)
                 v.blocks.map(|g| g.0),
                 at + 0xC,
             );
-            let a = v.anchor.map(|j| j.0);
+            let a = v.anchor.map(|j| j.raw());
             handle(cx, format!("{p}.xD4"), "JObjId", a, at + 0x10);
             handle(
                 cx,

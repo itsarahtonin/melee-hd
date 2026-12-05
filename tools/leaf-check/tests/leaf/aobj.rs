@@ -269,7 +269,7 @@ impl Sides<'_> {
     }
 
     fn fobj_fields_ours(&self, id: FObjId) -> String {
-        let o = &self.objs.fobjs[id.0];
+        let o = &self.objs.fobjs[id.raw()];
         format!(
             "ad {:#x} head {:#x} len {} flags {:#x} op {} intrp {} type {} fv {} fs {} pack {} start {} fterm {} time {:#x} p0 {:#x} p1 {:#x} d0 {:#x} d1 {:#x}",
             o.ad,
@@ -295,7 +295,7 @@ impl Sides<'_> {
     /// Compares an AObj, its whole FObj chain, and the end-callback counts.
     fn compare(&mut self, theirs: u32, ours: Option<AObjId>, what: &str) {
         let ctx = self.ctx;
-        self.aobj_ids.check(theirs, ours.map(|a| a.0), what);
+        self.aobj_ids.check(theirs, ours.map(|a| a.raw()), what);
         assert_eq!(
             (
                 ctx.read_u32(sym("HSD_AObj_804D762C")) as i32,
@@ -321,7 +321,7 @@ impl Sides<'_> {
         );
         let (mut tf, mut of) = (r(0x14), o.fobj);
         loop {
-            self.fobj_ids.check(tf, of.map(|f| f.0), what);
+            self.fobj_ids.check(tf, of.map(|f| f.raw()), what);
             let Some(f) = of else { break };
             assert_eq!(
                 self.fobj_fields_ours(f),
@@ -329,7 +329,7 @@ impl Sides<'_> {
                 "{what}: FObj"
             );
             tf = ctx.read_u32(tf);
-            of = self.objs.fobjs[f.0].next;
+            of = self.objs.fobjs[f.raw()].next;
         }
     }
 
@@ -675,11 +675,11 @@ fn aobjs_match() {
                 counts.steps += 1;
                 let mut f = oa.and_then(|a| s.objs.aobjs[a].fobj);
                 while let Some(id) = f {
-                    if s.objs.fobjs[id.0].op_intrp == 6 {
+                    if s.objs.fobjs[id.raw()].op_intrp == 6 {
                         counts.keyed += 1;
                         break;
                     }
-                    f = s.objs.fobjs[id.0].next;
+                    f = s.objs.fobjs[id.raw()].next;
                 }
             }
             fns::HSD_AObjRemove(ctx, handle(ctx, ta));

@@ -108,7 +108,7 @@ impl Mirror for GreatFoxLaserVars {
         let i = |a: u32| Var::new(m.u32(a) as i32);
         let h = |a: u32| Var::new(m.u16(a) as i16);
         GreatFoxLaserVars {
-            jobj: Var::new(cx.import_handle("JObjId", m.u32(at)).map(JObjId)),
+            jobj: Var::new(cx.import_handle("JObjId", m.u32(at)).map(JObjId::new)),
             idx: i(at + 4),
             normal: Var::new(Vec3::new(f(at + 8), f(at + 0xC), f(at + 0x10))),
             words: std::array::from_fn(|k| i(at + 0x14 + 4 * k as u32)),
@@ -123,7 +123,7 @@ impl Mirror for GreatFoxLaserVars {
     fn compare(&self, m: &Mem, at: u32, path: &str, cx: &mut dyn Cx) {
         let p = |n: &str| format!("{path}.{n}");
         if self.jobj.live(&p("jobj"), cx) {
-            let ours = self.jobj.peek().map(|j| j.0);
+            let ours = self.jobj.peek().map(|j| j.raw());
             cx.compare_handle(&p("jobj"), "JObjId", ours, m.u32(at));
         }
         let ints: [(&str, &Var<i32>, u32); 4] = [

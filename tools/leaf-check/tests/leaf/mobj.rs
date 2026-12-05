@@ -197,7 +197,7 @@ impl Sides<'_> {
             && let Some(t) = self.objs.mobjs.toon
         {
             // Its own fields only: its `next` is whichever chain it was last put before.
-            ids.check(K_TOBJ, toon, Some(t.0), what);
+            ids.check(K_TOBJ, toon, Some(t.raw()), what);
             assert_eq!(
                 self.view().tobj_ours(t),
                 self.view().tobj_theirs(toon),
@@ -206,11 +206,11 @@ impl Sides<'_> {
             ids.check(
                 K_TOBJ,
                 c.read_u32(toon + 8),
-                self.objs.tobjs[t].next.map(|n| n.0),
+                self.objs.tobjs[t].next.map(|n| n.raw()),
                 what,
             );
         } else {
-            ids.check(K_TOBJ, toon, self.objs.mobjs.toon.map(|t| t.0), what);
+            ids.check(K_TOBJ, toon, self.objs.mobjs.toon.map(|t| t.raw()), what);
         }
         let shadows = fns::tobj_shadows(c).get().addr();
         self.view().cmp_tobjs(
@@ -222,13 +222,13 @@ impl Sides<'_> {
         ids.check(
             K_TOBJ,
             fns::tobj_head(c).get().addr(),
-            self.objs.tobjs.head.map(|t| t.0),
+            self.objs.tobjs.head.map(|t| t.raw()),
             &format!("{what}: tobj_head"),
         );
         ids.check(
             K_MOBJ,
             mobj_tu::current_mobj(c).get().addr(),
-            self.objs.mobjs.current.map(|m| m.0),
+            self.objs.mobjs.current.map(|m| m.raw()),
             &format!("{what}: current_mobj"),
         );
         let exist = |info: u32| c.read_u32(info + 0x20);
@@ -733,7 +733,7 @@ fn play(
                 Ids::default().check(
                     K_TOBJ,
                     tn,
-                    on.map(|x| x.0),
+                    on.map(|x| x.raw()),
                     &format!("{what} step {n}: next"),
                 );
                 let tt = fns::HSD_MObjGetTObj(ctx, handle(ctx, tm)).addr();
@@ -741,7 +741,7 @@ fn play(
                 Ids::default().check(
                     K_TOBJ,
                     tt,
-                    ot.map(|x| x.0),
+                    ot.map(|x| x.raw()),
                     &format!("{what} step {n}: tobj"),
                 );
                 assert!(

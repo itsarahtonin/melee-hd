@@ -20,9 +20,10 @@ use super::texp::{CNSTS_INLINE, CnstReg, InlineVec, STAGES_INLINE, TevDesc, TevS
 use super::tobj::{self, Color, ImageRef, TOBJ_ANIM, TObjId, TObjs};
 use crate::fpu::{copy, mem, reg};
 
-/// An MObj's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
-pub struct MObjId(pub u32);
+crate::hsd_id! {
+    /// An MObj's slot.
+    pub struct MObjId;
+}
 
 /// The material-animation flag of `HSD_*ReqAnimByFlags` (`MOBJ_ANIM`).
 pub const MOBJ_ANIM: u32 = 0x4;
@@ -335,7 +336,7 @@ impl MObjs {
             self.heaps[idx as usize].mat = self.heap_free_head;
             self.heap_free_head = idx;
         }
-        MObjId(slot)
+        MObjId::new(slot)
     }
 
     /// Retires the pool and clears its side-table allocator records.
@@ -357,13 +358,13 @@ impl MObjs {
     /// Material `m`'s allocator-model addresses (`MObjHeap::default()` when none were recorded).
     #[inline]
     pub fn heap(&self, m: MObjId) -> MObjHeap {
-        self.heap_of(&self.pool[m.0])
+        self.heap_of(&self.pool[m.raw()])
     }
 
     /// Mutable access to material `m`'s allocator-model addresses, allocating a side-table entry
     /// on first mutation.
     pub fn heap_mut(&mut self, m: MObjId) -> &mut MObjHeap {
-        let slot = self.pool[m.0].heap_slot;
+        let slot = self.pool[m.raw()].heap_slot;
         let idx = if slot != MObjHeapSlot::NONE {
             slot.0
         } else {
@@ -378,7 +379,7 @@ impl MObjs {
                 self.heaps.push(MObjHeap::default());
                 idx
             };
-            self.pool[m.0].heap_slot = MObjHeapSlot(idx);
+            self.pool[m.raw()].heap_slot = MObjHeapSlot(idx);
             idx
         };
         &mut self.heaps[idx as usize]
@@ -387,7 +388,7 @@ impl MObjs {
     /// Sets material `m`'s allocator-model addresses, keeping `heaps` empty if `heap` is default
     /// and `m` has no existing side-table entry.
     pub fn set_heap(&mut self, m: MObjId, heap: MObjHeap) {
-        if heap == MObjHeap::default() && self.pool[m.0].heap_slot == MObjHeapSlot::NONE {
+        if heap == MObjHeap::default() && self.pool[m.raw()].heap_slot == MObjHeapSlot::NONE {
             return;
         }
         *self.heap_mut(m) = heap;
@@ -539,13 +540,13 @@ impl Clone for MObjs {
 impl Index<MObjId> for MObjs {
     type Output = MObj;
     fn index(&self, m: MObjId) -> &MObj {
-        &self.pool[m.0]
+        &self.pool[m.raw()]
     }
 }
 
 impl IndexMut<MObjId> for MObjs {
     fn index_mut(&mut self, m: MObjId) -> &mut MObj {
-        &mut self.pool[m.0]
+        &mut self.pool[m.raw()]
     }
 }
 
@@ -779,7 +780,7 @@ pub fn compile_tev(objs: &mut Objects, m: Option<MObjId>) {
     let (mobjs, tobjs) = (&objs.mobjs, &mut objs.tobjs);
     let (first, tail) = borrow_chain(mobjs, tobjs, m, mobjs[m].rendermode);
     tobj::assign_resources(tobjs, first);
-    let mut chain = [TObjId(0); 32];
+    let mut chain = [TObjId::new(0); 32];
     let mut n = 0;
     for t in objs.tobjs.chain(first) {
         chain[n] = t;
@@ -914,8 +915,8 @@ pub fn remove(objs: &mut Objects, m: Option<MObjId>) {
         super::heap::piece_free(h.pe, PE_SIZE);
     }
     let class = objs.mobjs[m].class.heap();
-    super::heap::class_free(class, objs.mobjs.pool.addr(m.0));
-    objs.mobjs.pool.free(m.0);
+    super::heap::class_free(class, objs.mobjs.pool.addr(m.raw()));
+    objs.mobjs.pool.free(m.raw());
 }
 
 /// Puts a texture at the front of the shadow textures unless it's there already,
@@ -1045,7 +1046,7 @@ mod tests {
                 heap: MObjHeap::default(),
             },
         );
-        assert_eq!(m0.0, im0);
+        assert_eq!(m0.raw(), im0);
         assert_eq!(hash_of(&ours), hash_of(&inline));
 
         // Modelled material stores heap out-of-line, retains it on free, and reclaims on reuse.
@@ -1064,10 +1065,10 @@ mod tests {
                 heap: h1,
             },
         );
-        assert_eq!(m1.0, im1);
+        assert_eq!(m1.raw(), im1);
         assert_eq!(hash_of(&ours), hash_of(&inline));
 
-        ours.pool.free(m1.0);
+        ours.pool.free(m1.raw());
         inline.pool.free(im1);
         assert_eq!(ours.heap(m1), h1);
         assert_eq!(hash_of(&ours), hash_of(&inline));
@@ -1090,7 +1091,7 @@ mod tests {
                 heap: h2,
             },
         );
-        assert_eq!(m2.0, im2);
+        assert_eq!(m2.raw(), im2);
         assert_eq!(hash_of(&ours), hash_of(&inline));
 
         let mut other = ours.clone();

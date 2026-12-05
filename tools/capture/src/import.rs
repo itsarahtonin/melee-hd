@@ -1291,10 +1291,10 @@ impl Importer<'_> {
         // dangles, compared by address, so the original handing its block to a new joint
         // pairs that joint afresh.
         if !Self::is_jobj(self, a) {
-            return JObjId(self.dangling("JObjId", a));
+            return JObjId::new(self.dangling("JObjId", a));
         }
         let id = jobj::alloc(&mut self.game.objs);
-        self.game.objs.jobjs.pool.set_addr(id.0, a);
+        self.game.objs.jobjs.pool.set_addr(id.raw(), a);
         self.maps.jobjs.insert(a, id);
         let flags = self.u32(a + 0x14);
         let link = |s: &mut Self, at: u32| {
@@ -1367,7 +1367,7 @@ impl Importer<'_> {
         if let Some(&x) = self.maps.aobjs.get(&a) {
             return x;
         }
-        let id = AObjId(self.game.objs.aobjs.pool.alloc(AObj::default()));
+        let id = AObjId::new(self.game.objs.aobjs.pool.alloc(AObj::default()));
         self.maps.aobjs.insert(a, id);
         let f = self.u32(a + 0x14);
         let fobj = (f != 0).then(|| self.fobj(f));
@@ -1389,7 +1389,7 @@ impl Importer<'_> {
         if let Some(&x) = self.maps.fobjs.get(&a) {
             return x;
         }
-        let id = FObjId(self.game.objs.fobjs.alloc(FObj::default()));
+        let id = FObjId::new(self.game.objs.fobjs.alloc(FObj::default()));
         self.maps.fobjs.insert(a, id);
         let n = self.u32(a);
         let next = (n != 0).then(|| self.fobj(n));
@@ -1427,7 +1427,7 @@ impl Importer<'_> {
             // An imported state keeps no heap image.
             data_at: 0,
         };
-        self.game.objs.fobjs[id.0] = o;
+        self.game.objs.fobjs[id.raw()] = o;
         id
     }
 
@@ -1480,7 +1480,7 @@ impl Importer<'_> {
         if let Some(&x) = self.maps.rvalues.get(&a) {
             return x;
         }
-        let id = RvalueId(self.game.objs.rvalues.pool.alloc(Rvalue::default()));
+        let id = RvalueId::new(self.game.objs.rvalues.pool.alloc(Rvalue::default()));
         self.maps.rvalues.insert(a, id);
         let n = self.u32(a);
         let next = (n != 0).then(|| self.rvalue(n));
@@ -1498,7 +1498,7 @@ impl Importer<'_> {
         if let Some(&x) = self.maps.dobjs.get(&a) {
             return x;
         }
-        let id = DObjId(self.game.objs.dobjs.pool.alloc(DObj::default()));
+        let id = DObjId::new(self.game.objs.dobjs.pool.alloc(DObj::default()));
         self.maps.dobjs.insert(a, id);
         let n = self.u32(a + 4);
         let next = (n != 0).then(|| self.dobj(n));
@@ -1649,7 +1649,7 @@ impl Importer<'_> {
         if let Some(&x) = self.maps.mobjs.get(&a) {
             return x;
         }
-        let id = MObjId(self.game.objs.mobjs.pool.alloc(MObj::default()));
+        let id = MObjId::new(self.game.objs.mobjs.pool.alloc(MObj::default()));
         self.maps.mobjs.insert(a, id);
         let t = self.u32(a + 8);
         let tobj = (t != 0).then(|| self.tobj(t));
@@ -1714,7 +1714,7 @@ impl Importer<'_> {
                 ..Default::default()
             },
         );
-        self.game.objs.mobjs.pool.set_addr(id.0, a);
+        self.game.objs.mobjs.pool.set_addr(id.raw(), a);
         let cap = self.cap;
         let u32 = |x: u32| cap.u32(x);
         let u8 = |x: u32| cap.call.mem1[(x - MEM1) as usize];
@@ -1739,7 +1739,7 @@ impl Importer<'_> {
         if let Some(&x) = self.maps.tobjs.get(&a) {
             return x;
         }
-        let id = TObjId(self.game.objs.tobjs.pool.alloc(TObj::default()));
+        let id = TObjId::new(self.game.objs.tobjs.pool.alloc(TObj::default()));
         self.maps.tobjs.insert(a, id);
         let n = self.u32(a + 8);
         let next = (n != 0).then(|| self.tobj(n));
@@ -1839,7 +1839,7 @@ impl Importer<'_> {
         };
         self.game.objs.tobjs[id] = o;
         self.game.objs.tobjs.set_tluttbl_tluts(id, &tluttbl_tluts);
-        self.game.objs.tobjs.pool.set_addr(id.0, a);
+        self.game.objs.tobjs.pool.set_addr(id.raw(), a);
         id
     }
 
@@ -1848,7 +1848,7 @@ impl Importer<'_> {
             return x;
         }
         let class = crate::heap::class_of(self.u32(a), melee_sim::hsd::heap::Class::PObj);
-        let id = PObjId(self.game.objs.pobjs.pool.alloc(PObj {
+        let id = PObjId::new(self.game.objs.pobjs.pool.alloc(PObj {
             next: None,
             verts: None,
             flags: 0,
@@ -1857,7 +1857,7 @@ impl Importer<'_> {
             u: Binding::Skin(None),
             class,
         }));
-        self.game.objs.pobjs.pool.set_addr(id.0, a);
+        self.game.objs.pobjs.pool.set_addr(id.raw(), a);
         self.maps.pobjs.insert(a, id);
         let n = self.u32(a + 4);
         let next = (n != 0).then(|| self.pobj(n));
@@ -2036,7 +2036,7 @@ impl Importer<'_> {
                 id
             }
             _ => {
-                let id = jobj::alloc(&mut self.game.objs).0;
+                let id = jobj::alloc(&mut self.game.objs).raw();
                 self.maps.dangling_jobjs.insert(id, addr);
                 id
             }
@@ -2113,7 +2113,7 @@ impl Cx for Importer<'_> {
             return match kind {
                 "JObjId" | "GObjId" => {
                     let known = match kind {
-                        "JObjId" => self.maps.jobjs.get(&addr).map(|j| j.0),
+                        "JObjId" => self.maps.jobjs.get(&addr).map(|j| j.raw()),
                         _ => self.maps.gobjs.get(&addr).map(|g| g.0),
                     };
                     Some(known.unwrap_or_else(|| self.dangling(kind, addr)))
@@ -2160,11 +2160,11 @@ impl Cx for Importer<'_> {
         Some(match kind {
             // A live joint a stale word points to (an item's variables hold another GObj's
             // joint, as the yo-yo holds its tip link's) is that joint, met first here.
-            "JObjId" if !self.stale || self.is_jobj(addr) => self.jobj(addr).0,
-            "DObjId" => self.dobj(addr).0,
+            "JObjId" if !self.stale || self.is_jobj(addr) => self.jobj(addr).raw(),
+            "DObjId" => self.dobj(addr).raw(),
             "CObjId" => self.cobj(addr).0,
-            "TObjId" => self.tobj(addr).0,
-            "MObjId" => self.mobj(addr).0,
+            "TObjId" => self.tobj(addr).raw(),
+            "MObjId" => self.mobj(addr).raw(),
             "FighterId" if self.live_fighters.contains(&addr) => self.fighter(addr).0,
             "FighterId" => self.dangling(kind, addr),
             "ItemId" if self.live_items.contains(&addr) || self.maps.items.contains_key(&addr) => {
@@ -2220,7 +2220,7 @@ impl Cx for Importer<'_> {
                 None => self.dangling("GObjId", addr),
             },
             "JObjId" => match self.maps.jobjs.get(&addr) {
-                Some(j) => j.0,
+                Some(j) => j.raw(),
                 None => self.dangling("JObjId", addr),
             },
             other => {

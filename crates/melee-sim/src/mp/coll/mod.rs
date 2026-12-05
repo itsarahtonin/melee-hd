@@ -256,7 +256,7 @@ impl Mirror for EcbSource {
         let f = |o: u32| f32::from_bits(m.u32(at + o));
         let kind = m.u32(at) as i32;
         let shape = if kind == ECB_SOURCE_JOBJ {
-            let mut j = |o: u32| cx.import_handle("JObjId", m.u32(at + o)).map(JObjId);
+            let mut j = |o: u32| cx.import_handle("JObjId", m.u32(at + o)).map(JObjId::new);
             EcbShape::Joints {
                 root: j(4),
                 bones: std::array::from_fn(|i| j(8 + 4 * i as u32)),
@@ -315,7 +315,7 @@ impl Mirror for EcbSource {
                     cx.compare_handle(
                         &format!("{path}.x4.x0[{i}]"),
                         "JObjId",
-                        j.map(|h| h.0),
+                        j.map(|h| h.raw()),
                         m.u32(at + 4 + 4 * i as u32),
                     );
                 }
@@ -376,7 +376,10 @@ impl crate::game::mirror::LayOut for EcbSource {
             EcbShape::Joints { root, bones } => {
                 let joints = std::iter::once(root).chain(bones.iter());
                 for (i, j) in joints.enumerate() {
-                    l.put_word(at + 4 + 4 * i as u32, cx.handle("JObjId", j.map(|h| h.0)));
+                    l.put_word(
+                        at + 4 + 4 * i as u32,
+                        cx.handle("JObjId", j.map(|h| h.raw())),
+                    );
                 }
             }
         }
@@ -673,7 +676,7 @@ fn coll_bits(cd: &CollData) -> Vec<u32> {
     match &src.shape {
         EcbShape::Joints { root, bones } => {
             for j in std::iter::once(root).chain(bones) {
-                v.push(j.map_or(u32::MAX, |j| j.0));
+                v.push(j.map_or(u32::MAX, |j| j.raw()));
             }
         }
         EcbShape::Box {

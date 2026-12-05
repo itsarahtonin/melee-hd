@@ -557,7 +557,9 @@ impl Mirror for HurtCapsule {
             a_offset: Vec3::import(m, at + 0x4, cx),
             b_offset: Vec3::import(m, at + 0x10, cx),
             scale: f32::from_bits(m.u32(at + 0x1c)),
-            bone: cx.import_handle("JObjId", m.u32(at + 0x20)).map(JObjId),
+            bone: cx
+                .import_handle("JObjId", m.u32(at + 0x20))
+                .map(JObjId::new),
             skip_update_pos: m.bits(at, 288, 1) != 0,
             unused_24_b1: m.bits(at, 289, 1) != 0,
             unused_24_b2: m.bits(at, 290, 1) != 0,
@@ -590,7 +592,7 @@ impl Mirror for HurtCapsule {
         cx.compare_handle(
             &format!("{path}.bone"),
             "JObjId",
-            self.bone.map(|h| h.0),
+            self.bone.map(|h| h.raw()),
             m.u32(at + 0x20),
         );
         if (self.skip_update_pos as u32) != m.bits(at, 288, 1) {
@@ -1168,8 +1170,8 @@ impl Mirror for FighterBone {
     fn import(m: &Mem, at: u32, cx: &mut dyn Cx) -> Self {
         let _ = (&m, at, &cx);
         FighterBone {
-            joint: cx.import_handle("JObjId", m.u32(at + 0x0)).map(JObjId),
-            interp_joint: cx.import_handle("JObjId", m.u32(at + 0x4)).map(JObjId),
+            joint: cx.import_handle("JObjId", m.u32(at + 0x0)).map(JObjId::new),
+            interp_joint: cx.import_handle("JObjId", m.u32(at + 0x4)).map(JObjId::new),
             flags: m.bytes(at + 0x8),
             tree: m.bytes(at + 0xc),
         }
@@ -1180,13 +1182,13 @@ impl Mirror for FighterBone {
         cx.compare_handle(
             &format!("{path}.joint"),
             "JObjId",
-            self.joint.map(|h| h.0),
+            self.joint.map(|h| h.raw()),
             m.u32(at + 0x0),
         );
         cx.compare_handle(
             &format!("{path}.interp_joint (x4_jobj2)"),
             "JObjId",
-            self.interp_joint.map(|h| h.0),
+            self.interp_joint.map(|h| h.raw()),
             m.u32(at + 0x4),
         );
         if self.flags != m.bytes::<2>(at + 0x8) {
@@ -1310,7 +1312,7 @@ impl Mirror for SwingLink {
     fn import(m: &Mem, at: u32, cx: &mut dyn Cx) -> Self {
         let _ = (&m, at, &cx);
         SwingLink {
-            jobj: cx.import_handle("JObjId", m.u32(at + 0x0)).map(JObjId),
+            jobj: cx.import_handle("JObjId", m.u32(at + 0x0)).map(JObjId::new),
             rotate: Quat::import(m, at + 0x4, cx),
             translate: Vec3::import(m, at + 0x14, cx),
             scale: Vec3::import(m, at + 0x20, cx),
@@ -1336,7 +1338,7 @@ impl Mirror for SwingLink {
         cx.compare_handle(
             &format!("{path}.jobj"),
             "JObjId",
-            self.jobj.map(|h| h.0),
+            self.jobj.map(|h| h.raw()),
             m.u32(at + 0x0),
         );
         self.rotate
@@ -2073,7 +2075,7 @@ impl Mirror for itFoxIllusion_ItemVars {
         itFoxIllusion_ItemVars {
             ghost_joint: Var::new(cx.import_data(m.u32(at + 0x0))),
             unused_dd8: Var::new(f32::from_bits(m.u32(at + 0x4))),
-            ghost: Var::new(cx.import_handle("JObjId", m.u32(at + 0x8)).map(JObjId)),
+            ghost: Var::new(cx.import_handle("JObjId", m.u32(at + 0x8)).map(JObjId::new)),
         }
     }
 
@@ -2105,7 +2107,7 @@ impl Mirror for itFoxIllusion_ItemVars {
             cx.compare_handle(
                 &format!("{path}.ghost (xDDC)"),
                 "JObjId",
-                (*self.ghost.peek()).map(|h| h.0),
+                (*self.ghost.peek()).map(|h| h.raw()),
                 m.u32(at + 0x8),
             );
         }
@@ -2273,7 +2275,9 @@ impl Mirror for ItemLink {
             coll_data: CollData::import(m, at + 0x30, cx),
             wall_line: m.u32(at + 0x1cc) as i32,
             gobj: cx.import_handle("GObjId", m.u32(at + 0x1d0)).map(GObjId),
-            jobj: cx.import_handle("JObjId", m.u32(at + 0x1d4)).map(JObjId),
+            jobj: cx
+                .import_handle("JObjId", m.u32(at + 0x1d4))
+                .map(JObjId::new),
         }
     }
 
@@ -2379,7 +2383,7 @@ impl Mirror for ItemLink {
         cx.compare_handle(
             &format!("{path}.jobj"),
             "JObjId",
-            self.jobj.map(|h| h.0),
+            self.jobj.map(|h| h.raw()),
             m.u32(at + 0x1d4),
         );
     }
@@ -3002,7 +3006,10 @@ impl Mirror for itNessYoyo_ItemVars {
             ),
             ness: Var::new(cx.import_handle("GObjId", m.u32(at + 0x10)).map(GObjId)),
             pad_14: core::array::from_fn(|i0| Var::new(m.u8(at + 0x14 + i0 as u32 * 0x1) as i8)),
-            model: Var::new(cx.import_handle("JObjId", m.u32(at + 0x18)).map(JObjId)),
+            model: Var::new(
+                cx.import_handle("JObjId", m.u32(at + 0x18))
+                    .map(JObjId::new),
+            ),
         }
     }
 
@@ -3065,7 +3072,7 @@ impl Mirror for itNessYoyo_ItemVars {
             cx.compare_handle(
                 &format!("{path}.model (x18)"),
                 "JObjId",
-                (*self.model.peek()).map(|h| h.0),
+                (*self.model.peek()).map(|h| h.raw()),
                 m.u32(at + 0x18),
             );
         }
@@ -3406,7 +3413,7 @@ impl Mirror for itSamusGrapple_ItemVars {
                     .map(ItemLinkId),
             ),
             fighter: Var::new(cx.import_handle("GObjId", m.u32(at + 0x8)).map(GObjId)),
-            tip_model: Var::new(cx.import_handle("JObjId", m.u32(at + 0xc)).map(JObjId)),
+            tip_model: Var::new(cx.import_handle("JObjId", m.u32(at + 0xc)).map(JObjId::new)),
             frame: Var::new(code(m.u32(at + 0x10))),
             done: Var::new(m.u8(at + 0x14)),
             links_made: Var::new(m.u8(at + 0x15)),
@@ -3444,7 +3451,7 @@ impl Mirror for itSamusGrapple_ItemVars {
             cx.compare_handle(
                 &format!("{path}.tip_model (xC)"),
                 "JObjId",
-                (*self.tip_model.peek()).map(|h| h.0),
+                (*self.tip_model.peek()).map(|h| h.raw()),
                 m.u32(at + 0xc),
             );
         }
@@ -3885,7 +3892,10 @@ impl Mirror for itClimbersString_ItemVars {
             ),
             popo: Var::new(cx.import_handle("GObjId", m.u32(at + 0xc)).map(GObjId)),
             pad_10: core::array::from_fn(|i0| Var::new(m.u8(at + 0x10 + i0 as u32 * 0x1))),
-            hand_joint: Var::new(cx.import_handle("JObjId", m.u32(at + 0x14)).map(JObjId)),
+            hand_joint: Var::new(
+                cx.import_handle("JObjId", m.u32(at + 0x14))
+                    .map(JObjId::new),
+            ),
         }
     }
 
@@ -3942,7 +3952,7 @@ impl Mirror for itClimbersString_ItemVars {
             cx.compare_handle(
                 &format!("{path}.hand_joint (x14)"),
                 "JObjId",
-                (*self.hand_joint.peek()).map(|h| h.0),
+                (*self.hand_joint.peek()).map(|h| h.raw()),
                 m.u32(at + 0x14),
             );
         }
@@ -3958,7 +3968,7 @@ impl Mirror for itMasterHandLaser_ItemVars {
             ended: Var::new(m.u32(at + 0x0) as i32),
             part: Var::new(m.u32(at + 0x4) as i32),
             reach_frames: Var::new(m.u32(at + 0x8) as i32),
-            joint: Var::new(cx.import_handle("JObjId", m.u32(at + 0xc)).map(JObjId)),
+            joint: Var::new(cx.import_handle("JObjId", m.u32(at + 0xc)).map(JObjId::new)),
         }
     }
 
@@ -3998,7 +4008,7 @@ impl Mirror for itMasterHandLaser_ItemVars {
             cx.compare_handle(
                 &format!("{path}.joint (x10)"),
                 "JObjId",
-                (*self.joint.peek()).map(|h| h.0),
+                (*self.joint.peek()).map(|h| h.raw()),
                 m.u32(at + 0xc),
             );
         }
@@ -4224,7 +4234,7 @@ impl Mirror for itLinkBoomerang_ItemVars {
             trails: core::array::from_fn(|i0| {
                 Var::new(
                     cx.import_handle("JObjId", m.u32(at + 0x1bc + i0 as u32 * 0x4))
-                        .map(JObjId),
+                        .map(JObjId::new),
                 )
             }),
             owner: Var::new(cx.import_handle("GObjId", m.u32(at + 0x1c4)).map(GObjId)),
@@ -4412,7 +4422,7 @@ impl Mirror for itLinkBoomerang_ItemVars {
                 cx.compare_handle(
                     &format!("{}[{}]", format!("{path}.trails (xF90)"), i0),
                     "JObjId",
-                    (*self.trails[i0].peek()).map(|h| h.0),
+                    (*self.trails[i0].peek()).map(|h| h.raw()),
                     m.u32(at + 0x1bc + i0 as u32 * 0x4),
                 );
             }
@@ -4443,7 +4453,7 @@ impl Mirror for itLinkHookshot_ItemVars {
                     .map(ItemLinkId),
             ),
             fighter: Var::new(cx.import_handle("GObjId", m.u32(at + 0x8)).map(GObjId)),
-            tip_model: Var::new(cx.import_handle("JObjId", m.u32(at + 0xc)).map(JObjId)),
+            tip_model: Var::new(cx.import_handle("JObjId", m.u32(at + 0xc)).map(JObjId::new)),
             frame: Var::new(code(m.u32(at + 0x10))),
             done: Var::new(m.u8(at + 0x14)),
             unused_18: Var::new(f32::from_bits(m.u32(at + 0x18))),
@@ -4498,7 +4508,7 @@ impl Mirror for itLinkHookshot_ItemVars {
             cx.compare_handle(
                 &format!("{path}.tip_model (xC)"),
                 "JObjId",
-                (*self.tip_model.peek()).map(|h| h.0),
+                (*self.tip_model.peek()).map(|h| h.raw()),
                 m.u32(at + 0xc),
             );
         }
@@ -4726,7 +4736,7 @@ impl Mirror for itLinkArrow_ItemVars {
             trails: core::array::from_fn(|i0| {
                 Var::new(
                     cx.import_handle("JObjId", m.u32(at + 0xb4 + i0 as u32 * 0x4))
-                        .map(JObjId),
+                        .map(JObjId::new),
                 )
             }),
             scale: Var::new(f32::from_bits(m.u32(at + 0xc0))),
@@ -4941,7 +4951,7 @@ impl Mirror for itLinkArrow_ItemVars {
                 cx.compare_handle(
                     &format!("{}[{}]", format!("{path}.trails (xB4)"), i0),
                     "JObjId",
-                    (*self.trails[i0].peek()).map(|h| h.0),
+                    (*self.trails[i0].peek()).map(|h| h.raw()),
                     m.u32(at + 0xb4 + i0 as u32 * 0x4),
                 );
             }
@@ -5837,7 +5847,7 @@ impl Mirror for Item_DynamicBones {
         let _ = (&m, at, &cx);
         Item_DynamicBones {
             flags: m.u32(at + 0x0) as i32,
-            skeleton: cx.import_handle("JObjId", m.u32(at + 0x4)).map(JObjId),
+            skeleton: cx.import_handle("JObjId", m.u32(at + 0x4)).map(JObjId::new),
             dyn_desc: DynamicsDesc::import(m, at + 0x8, cx),
         }
     }
@@ -5854,7 +5864,7 @@ impl Mirror for Item_DynamicBones {
         cx.compare_handle(
             &format!("{path}.skeleton"),
             "JObjId",
-            self.skeleton.map(|h| h.0),
+            self.skeleton.map(|h| h.raw()),
             m.u32(at + 0x4),
         );
         self.dyn_desc
@@ -8270,7 +8280,10 @@ impl Mirror for itFlipper_ItemVars {
             spin_angle: Var::new(f32::from_bits(m.u32(at + 0xc))),
             spin_vel: Var::new(f32::from_bits(m.u32(at + 0x10))),
             stage_fixed: Var::new(m.u32(at + 0x14) as i32),
-            stage_anchor: Var::new(cx.import_handle("JObjId", m.u32(at + 0x18)).map(JObjId)),
+            stage_anchor: Var::new(
+                cx.import_handle("JObjId", m.u32(at + 0x18))
+                    .map(JObjId::new),
+            ),
         }
     }
 
@@ -8355,7 +8368,7 @@ impl Mirror for itFlipper_ItemVars {
             cx.compare_handle(
                 &format!("{path}.stage_anchor (xDEC_stageAnchor)"),
                 "JObjId",
-                (*self.stage_anchor.peek()).map(|h| h.0),
+                (*self.stage_anchor.peek()).map(|h| h.raw()),
                 m.u32(at + 0x18),
             );
         }
@@ -8435,7 +8448,7 @@ impl Mirror for it_2E5A_SubVars {
         let _ = (&m, at, &cx);
         it_2E5A_SubVars {
             radius: Var::new(f32::from_bits(m.u32(at + 0x0))),
-            bone: Var::new(cx.import_handle("JObjId", m.u32(at + 0x4)).map(JObjId)),
+            bone: Var::new(cx.import_handle("JObjId", m.u32(at + 0x4)).map(JObjId::new)),
             pos: Var::new(Vec3::import(m, at + 0x8, cx)),
             prev_pos: Var::new(Vec3::import(m, at + 0x14, cx)),
         }
@@ -8456,7 +8469,7 @@ impl Mirror for it_2E5A_SubVars {
             cx.compare_handle(
                 &format!("{path}.bone (x4)"),
                 "JObjId",
-                (*self.bone.peek()).map(|h| h.0),
+                (*self.bone.peek()).map(|h| h.raw()),
                 m.u32(at + 0x4),
             );
         }
@@ -9141,7 +9154,7 @@ impl LayOut for HurtCapsule {
         self.a_offset.lay(l, at + 0x4, cx);
         self.b_offset.lay(l, at + 0x10, cx);
         l.put_u32(at + 0x1c, self.scale.to_bits());
-        l.put_word(at + 0x20, cx.handle("JObjId", self.bone.map(|h| h.0)));
+        l.put_word(at + 0x20, cx.handle("JObjId", self.bone.map(|h| h.raw())));
         l.put_bits(at, 288, 1, (self.skip_update_pos) as u32);
         l.put_bits(at, 289, 1, (self.unused_24_b1) as u32);
         l.put_bits(at, 290, 1, (self.unused_24_b2) as u32);
@@ -9216,10 +9229,10 @@ impl LayOut for _itECB {
 impl LayOut for FighterBone {
     fn lay(&self, l: &mut Lay, at: u32, cx: &dyn LayCx) {
         let _ = (&l, at, &cx);
-        l.put_word(at + 0x0, cx.handle("JObjId", self.joint.map(|h| h.0)));
+        l.put_word(at + 0x0, cx.handle("JObjId", self.joint.map(|h| h.raw())));
         l.put_word(
             at + 0x4,
-            cx.handle("JObjId", self.interp_joint.map(|h| h.0)),
+            cx.handle("JObjId", self.interp_joint.map(|h| h.raw())),
         );
         l.put_bytes(at + 0x8, &self.flags);
         l.put_bytes(at + 0xc, &self.tree);
@@ -9238,7 +9251,7 @@ impl LayOut for DynamicsData {
 impl LayOut for SwingLink {
     fn lay(&self, l: &mut Lay, at: u32, cx: &dyn LayCx) {
         let _ = (&l, at, &cx);
-        l.put_word(at + 0x0, cx.handle("JObjId", self.jobj.map(|h| h.0)));
+        l.put_word(at + 0x0, cx.handle("JObjId", self.jobj.map(|h| h.raw())));
         self.rotate.lay(l, at + 0x4, cx);
         self.translate.lay(l, at + 0x14, cx);
         self.scale.lay(l, at + 0x20, cx);
@@ -9344,7 +9357,7 @@ impl LayOut for itFoxIllusion_ItemVars {
         if self.ghost.is_live() {
             l.put_word(
                 at + 0x8,
-                cx.handle("JObjId", (*self.ghost.peek()).map(|h| h.0)),
+                cx.handle("JObjId", (*self.ghost.peek()).map(|h| h.raw())),
             );
         }
     }
@@ -9422,7 +9435,7 @@ impl LayOut for ItemLink {
         self.coll_data.lay(l, at + 0x30, cx);
         l.put_u32(at + 0x1cc, self.wall_line as u32);
         l.put_word(at + 0x1d0, cx.handle("GObjId", self.gobj.map(|h| h.0)));
-        l.put_word(at + 0x1d4, cx.handle("JObjId", self.jobj.map(|h| h.0)));
+        l.put_word(at + 0x1d4, cx.handle("JObjId", self.jobj.map(|h| h.raw())));
     }
 }
 
@@ -9689,7 +9702,7 @@ impl LayOut for itNessYoyo_ItemVars {
         if self.model.is_live() {
             l.put_word(
                 at + 0x18,
-                cx.handle("JObjId", (*self.model.peek()).map(|h| h.0)),
+                cx.handle("JObjId", (*self.model.peek()).map(|h| h.raw())),
             );
         }
     }
@@ -9834,7 +9847,7 @@ impl LayOut for itSamusGrapple_ItemVars {
         if self.tip_model.is_live() {
             l.put_word(
                 at + 0xc,
-                cx.handle("JObjId", (*self.tip_model.peek()).map(|h| h.0)),
+                cx.handle("JObjId", (*self.tip_model.peek()).map(|h| h.raw())),
             );
         }
         if self.frame.is_live() {
@@ -10033,7 +10046,7 @@ impl LayOut for itClimbersString_ItemVars {
         if self.hand_joint.is_live() {
             l.put_word(
                 at + 0x14,
-                cx.handle("JObjId", (*self.hand_joint.peek()).map(|h| h.0)),
+                cx.handle("JObjId", (*self.hand_joint.peek()).map(|h| h.raw())),
             );
         }
     }
@@ -10054,7 +10067,7 @@ impl LayOut for itMasterHandLaser_ItemVars {
         if self.joint.is_live() {
             l.put_word(
                 at + 0xc,
-                cx.handle("JObjId", (*self.joint.peek()).map(|h| h.0)),
+                cx.handle("JObjId", (*self.joint.peek()).map(|h| h.raw())),
             );
         }
     }
@@ -10189,7 +10202,7 @@ impl LayOut for itLinkBoomerang_ItemVars {
             if self.trails[i0].is_live() {
                 l.put_word(
                     at + 0x1bc + i0 as u32 * 0x4,
-                    cx.handle("JObjId", (*self.trails[i0].peek()).map(|h| h.0)),
+                    cx.handle("JObjId", (*self.trails[i0].peek()).map(|h| h.raw())),
                 );
             }
         }
@@ -10226,7 +10239,7 @@ impl LayOut for itLinkHookshot_ItemVars {
         if self.tip_model.is_live() {
             l.put_word(
                 at + 0xc,
-                cx.handle("JObjId", (*self.tip_model.peek()).map(|h| h.0)),
+                cx.handle("JObjId", (*self.tip_model.peek()).map(|h| h.raw())),
             );
         }
         if self.frame.is_live() {
@@ -10361,7 +10374,7 @@ impl LayOut for itLinkArrow_ItemVars {
             if self.trails[i0].is_live() {
                 l.put_word(
                     at + 0xb4 + i0 as u32 * 0x4,
-                    cx.handle("JObjId", (*self.trails[i0].peek()).map(|h| h.0)),
+                    cx.handle("JObjId", (*self.trails[i0].peek()).map(|h| h.raw())),
                 );
             }
         }
@@ -10648,7 +10661,10 @@ impl LayOut for Item_DynamicBones {
     fn lay(&self, l: &mut Lay, at: u32, cx: &dyn LayCx) {
         let _ = (&l, at, &cx);
         l.put_u32(at + 0x0, self.flags as u32);
-        l.put_word(at + 0x4, cx.handle("JObjId", self.skeleton.map(|h| h.0)));
+        l.put_word(
+            at + 0x4,
+            cx.handle("JObjId", self.skeleton.map(|h| h.raw())),
+        );
         self.dyn_desc.lay(l, at + 0x8, cx);
     }
 }
@@ -11358,7 +11374,7 @@ impl LayOut for itFlipper_ItemVars {
         if self.stage_anchor.is_live() {
             l.put_word(
                 at + 0x18,
-                cx.handle("JObjId", (*self.stage_anchor.peek()).map(|h| h.0)),
+                cx.handle("JObjId", (*self.stage_anchor.peek()).map(|h| h.raw())),
             );
         }
     }
@@ -11394,7 +11410,7 @@ impl LayOut for it_2E5A_SubVars {
         if self.bone.is_live() {
             l.put_word(
                 at + 0x4,
-                cx.handle("JObjId", (*self.bone.peek()).map(|h| h.0)),
+                cx.handle("JObjId", (*self.bone.peek()).map(|h| h.raw())),
             );
         }
         self.pos.lay(l, at + 0x8, cx);

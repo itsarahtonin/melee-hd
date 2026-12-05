@@ -142,7 +142,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("{path} jobjs[{i}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }
@@ -180,7 +180,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("{path} jobjs[{i}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }
@@ -235,7 +235,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("{path} jobjs[{i}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }
@@ -295,7 +295,7 @@ impl Comparer<'_> {
             self.compare_handle(
                 &format!("{path} jobjs[{i}]"),
                 "JObjId",
-                j.map(|j| j.0),
+                j.map(|j| j.raw()),
                 theirs,
             );
         }
@@ -402,7 +402,7 @@ impl Comparer<'_> {
         self.compare_handle(
             &format!("{path} part"),
             "JObjId",
-            p.part.map(|j| j.0),
+            p.part.map(|j| j.raw()),
             theirs,
         );
         for (name, g, off) in [
@@ -437,7 +437,7 @@ impl Comparer<'_> {
 
     fn data_jobj(&mut self, name: &str, j: Option<melee_sim::hsd::jobj::JObjId>, at: u32) {
         let theirs = self.u32(at);
-        self.compare_handle(name, "JObjId", j.map(|j| j.0), theirs);
+        self.compare_handle(name, "JObjId", j.map(|j| j.raw()), theirs);
     }
 
     /// The album's statics (`mnSnap_804A0A10`), the image descriptors it wrote in the menus'

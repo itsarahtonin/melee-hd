@@ -383,11 +383,11 @@ fn addr_of<T: Copy>(slot: Option<T>, addr: impl Fn(T) -> u32) -> u32 {
 /// `HSD_JObj` (0x88), with its accumulated scale and envelope matrix where it has them.
 pub fn jobj(objs: &Objects, img: &mut Image, j: JObjId) {
     let o = &objs.jobjs[j];
-    let at = objs.jobjs.pool.addr(j.0);
+    let at = objs.jobjs.pool.addr(j.raw());
     if at == 0 {
         return;
     }
-    let ja = |x: JObjId| objs.jobjs.pool.addr(x.0);
+    let ja = |x: JObjId| objs.jobjs.pool.addr(x.raw());
     let mut l = Lay::new(at, 0x88);
     l.u32(0, o.class.info_addr());
     l.u16(4, o.ref_count);
@@ -397,7 +397,7 @@ pub fn jobj(objs: &Objects, img: &mut Image, j: JObjId) {
     l.u32(0x10, addr_of(o.child, ja));
     l.u32(0x14, o.flags);
     let u = match o.u {
-        Contents::DObjs(d) => Some(addr_of(d, |d| objs.dobjs.pool.addr(d.0))),
+        Contents::DObjs(d) => Some(addr_of(d, |d| objs.dobjs.pool.addr(d.raw()))),
         Contents::Particles(d) | Contents::Spline(d) => data_addr(img, d),
     };
     l.word(0x18, u);
@@ -411,8 +411,8 @@ pub fn jobj(objs: &Objects, img: &mut Image, j: JObjId) {
     let env = objs.jobjs.envelopemtx_with_addr(j);
     l.u32(0x74, if o.scl.is_some() { o.scl_addr } else { 0 });
     l.u32(0x78, env.map_or(0, |(_, addr)| addr));
-    l.u32(0x7C, addr_of(o.aobj, |a| objs.aobjs.pool.addr(a.0)));
-    l.u32(0x80, addr_of(o.robj, |r| objs.robjs.pool.addr(r.0)));
+    l.u32(0x7C, addr_of(o.aobj, |a| objs.aobjs.pool.addr(a.raw())));
+    l.u32(0x80, addr_of(o.robj, |r| objs.robjs.pool.addr(r.raw())));
     let id = match o.id {
         Some(k) if k.archive == super::id::STACK || k.archive == super::id::ADDRESS => {
             Some(k.offset)
@@ -441,16 +441,16 @@ pub fn scl(img: &mut Image, at: u32, s: Option<crate::vec::Vec3>) {
 /// `HSD_DObj` (0x18).
 pub fn dobj(objs: &Objects, img: &mut Image, d: DObjId) {
     let o = &objs.dobjs[d];
-    let at = objs.dobjs.pool.addr(d.0);
+    let at = objs.dobjs.pool.addr(d.raw());
     if at == 0 {
         return;
     }
     let mut l = Lay::new(at, 0x18);
     l.u32(0, Class::DObj.info_addr());
-    l.u32(4, addr_of(o.next, |x| objs.dobjs.pool.addr(x.0)));
-    l.u32(8, addr_of(o.mobj, |x| objs.mobjs.pool.addr(x.0)));
-    l.u32(0xC, addr_of(o.pobj, |x| objs.pobjs.pool.addr(x.0)));
-    l.u32(0x10, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.0)));
+    l.u32(4, addr_of(o.next, |x| objs.dobjs.pool.addr(x.raw())));
+    l.u32(8, addr_of(o.mobj, |x| objs.mobjs.pool.addr(x.raw())));
+    l.u32(0xC, addr_of(o.pobj, |x| objs.pobjs.pool.addr(x.raw())));
+    l.u32(0x10, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.raw())));
     l.u32(0x14, o.flags);
     l.put(img);
 }
@@ -458,18 +458,18 @@ pub fn dobj(objs: &Objects, img: &mut Image, d: DObjId) {
 /// `HSD_MObj` (0x20), with its material and pixel engine blocks.
 pub fn mobj(objs: &Objects, img: &mut Image, m: MObjId) {
     let o = &objs.mobjs[m];
-    let at = objs.mobjs.pool.addr(m.0);
+    let at = objs.mobjs.pool.addr(m.raw());
     if at == 0 {
         return;
     }
     let mut l = Lay::new(at, 0x20);
     l.u32(0, o.class.heap().info_addr());
     l.u32(4, o.rendermode);
-    l.u32(8, addr_of(o.tobj, |x| objs.tobjs.pool.addr(x.0)));
+    l.u32(8, addr_of(o.tobj, |x| objs.tobjs.pool.addr(x.raw())));
     let h = objs.mobjs.heap(m);
     l.u32(0xC, if o.mat.is_some() { h.mat } else { 0 });
     l.u32(0x10, if o.pe.is_some() { h.pe } else { 0 });
-    l.u32(0x14, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.0)));
+    l.u32(0x14, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.raw())));
     if o.tev.is_none() {
         l.u32(0x18, 0);
         l.u32(0x1C, 0);
@@ -566,7 +566,7 @@ pub fn mobj_tev(objs: &Objects, img: &mut Image, m: MObjId) {
         }
         l.u8(0x34, c.clr_clamp);
         l.u8(0x58, c.alpha_clamp);
-        l.u32(0x74, addr_of(s.tobj, |t| objs.tobjs.pool.addr(t.0)));
+        l.u32(0x74, addr_of(s.tobj, |t| objs.tobjs.pool.addr(t.raw())));
         l.put(img);
     }
     let n = usize::from(h.n_cnsts).min(tev.cnsts.len());
@@ -594,7 +594,7 @@ fn cnst_val(objs: &Objects, m: MObjId, c: super::texp::Cnst) -> u32 {
         0
     };
     let tev_of = |t: super::tobj::TObjId| objs.tobjs[t].tev_addr;
-    let ta = |t: super::tobj::TObjId| objs.tobjs.pool.addr(t.0);
+    let ta = |t: super::tobj::TObjId| objs.tobjs.pool.addr(t.raw());
     match c {
         Cnst::MatDiffuse(_) => mat + 4,
         Cnst::MatSpecular(_) => mat + 8,
@@ -698,7 +698,7 @@ pub fn freed_texps(
                     l.bytes(o, &[a.ty, a.sel, a.arg, a.pad]);
                     l.u32(o + 4, exp(a.exp));
                 }
-                l.u32(0x64, addr_of(t.tex, |x| objs.tobjs.pool.addr(x.0)));
+                l.u32(0x64, addr_of(t.tex, |x| objs.tobjs.pool.addr(x.raw())));
                 l.u8(0x68, t.chan);
                 l.put(img);
             }
@@ -718,14 +718,14 @@ pub fn freed_texps(
 /// `HSD_PObj` (0x18), with its envelopes and their list's nodes.
 pub fn pobj(objs: &Objects, img: &mut Image, p: PObjId) {
     let o = &objs.pobjs[p];
-    let at = objs.pobjs.pool.addr(p.0);
+    let at = objs.pobjs.pool.addr(p.raw());
     if at == 0 {
         return;
     }
-    let ja = |x: JObjId| objs.jobjs.pool.addr(x.0);
+    let ja = |x: JObjId| objs.jobjs.pool.addr(x.raw());
     let mut l = Lay::new(at, 0x18);
     l.u32(0, o.class.info_addr());
-    l.u32(4, addr_of(o.next, |x| objs.pobjs.pool.addr(x.0)));
+    l.u32(4, addr_of(o.next, |x| objs.pobjs.pool.addr(x.raw())));
     l.word(8, data_addr(img, o.verts));
     l.u16(0xC, o.flags);
     l.u16(0xE, o.n_display);
@@ -756,7 +756,7 @@ pub fn pobj(objs: &Objects, img: &mut Image, p: PObjId) {
         } else {
             l.f32(0x1C, set.blend[0]);
         }
-        l.u32(0x20, addr_of(set.aobj, |x| objs.aobjs.pool.addr(x.0)));
+        l.u32(0x20, addr_of(set.aobj, |x| objs.aobjs.pool.addr(x.raw())));
         l.put(img);
         if additive && set.blend_addr != 0 {
             let mut l = Lay::new(set.blend_addr, 4 * set.blend.len() as u32);
@@ -801,14 +801,14 @@ const REFRACT_LODDESC1: u32 = 0x803B_B194;
 pub fn tobj(objs: &Objects, img: &mut Image, t: super::tobj::TObjId) {
     use super::tobj::ImageRef;
     let o = &objs.tobjs[t];
-    let at = objs.tobjs.pool.addr(t.0);
+    let at = objs.tobjs.pool.addr(t.raw());
     if at == 0 {
         return;
     }
     let mut l = Lay::new(at, 0xAC);
     l.u32(0, Class::TObj.info_addr());
     l.u32(4, 0);
-    l.u32(8, addr_of(o.next, |x| objs.tobjs.pool.addr(x.0)));
+    l.u32(8, addr_of(o.next, |x| objs.tobjs.pool.addr(x.raw())));
     l.u32(0xC, o.id);
     l.u32(0x10, o.src);
     l.u32(0x14, o.mtxid);
@@ -840,7 +840,7 @@ pub fn tobj(objs: &Objects, img: &mut Image, t: super::tobj::TObjId) {
         _ => data_addr(img, o.lod),
     };
     l.word(0x60, lod);
-    l.u32(0x64, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.0)));
+    l.u32(0x64, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.raw())));
     l.word(0x68, data_addr(img, o.imagetbl));
     l.u32(
         0x6C,
@@ -969,14 +969,14 @@ pub fn tobj_tev(objs: &Objects, img: &mut Image, t: super::tobj::TObjId) {
 pub fn robj(objs: &Objects, img: &mut Image, r: super::robj::RObjId) {
     use super::robj::Ref;
     let o = &objs.robjs[r];
-    let at = objs.robjs.pool.addr(r.0);
+    let at = objs.robjs.pool.addr(r.raw());
     if at == 0 {
         return;
     }
-    let ja = |j: JObjId| objs.jobjs.pool.addr(j.0);
+    let ja = |j: JObjId| objs.jobjs.pool.addr(j.raw());
     let mut l = Lay::new(at, 0x1C);
     l.bytes(0, &[0; 0x1C]);
-    l.u32(0, addr_of(o.next, |x| objs.robjs.pool.addr(x.0)));
+    l.u32(0, addr_of(o.next, |x| objs.robjs.pool.addr(x.raw())));
     l.u32(4, o.flags);
     match o.u {
         Ref::None => {}
@@ -997,14 +997,14 @@ pub fn robj(objs: &Objects, img: &mut Image, r: super::robj::RObjId) {
                 l.word(8, None);
                 l.known[8..0xC].fill(false);
             }
-            l.u32(0xC, addr_of(e.rvalue, |v| objs.rvalues.pool.addr(v.0)));
+            l.u32(0xC, addr_of(e.rvalue, |v| objs.rvalues.pool.addr(v.raw())));
             l.u32(0x10, e.nb_args);
             l.u8(0x14, u8::from(e.is_bytecode));
             let mut v = e.rvalue;
             while let Some(x) = v {
                 let rv = &objs.rvalues[x];
-                let mut m = Lay::new(objs.rvalues.pool.addr(x.0), 0xC);
-                m.u32(0, addr_of(rv.next, |y| objs.rvalues.pool.addr(y.0)));
+                let mut m = Lay::new(objs.rvalues.pool.addr(x.raw()), 0xC);
+                m.u32(0, addr_of(rv.next, |y| objs.rvalues.pool.addr(y.raw())));
                 m.u32(4, rv.flags);
                 m.u32(8, addr_of(rv.jobj, ja));
                 m.put(img);
@@ -1012,7 +1012,7 @@ pub fn robj(objs: &Objects, img: &mut Image, r: super::robj::RObjId) {
             }
         }
     }
-    l.u32(0x18, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.0)));
+    l.u32(0x18, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.raw())));
     l.put(img);
 }
 
@@ -1044,7 +1044,7 @@ pub fn cobj(objs: &Objects, img: &mut Image, c: super::cobj::CObjId) {
     l.f32s(0x40, &o.projection);
     l.u8(0x50, o.projection_type);
     l.f32s(0x54, o.view_mtx.m.as_flattened());
-    l.u32(0x84, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.0)));
+    l.u32(0x84, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.raw())));
     l.u32(
         0x88,
         if o.inv_view_mtx.is_some() {
@@ -1078,8 +1078,8 @@ pub fn wobj(objs: &Objects, img: &mut Image, w: super::wobj::WObjId) {
     l.u16(4, o.ref_count.0);
     l.u32(8, o.flags);
     l.f32s(0xC, &[o.pos.x, o.pos.y, o.pos.z]);
-    l.u32(0x18, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.0)));
-    l.u32(0x1C, addr_of(o.robj, |x| objs.robjs.pool.addr(x.0)));
+    l.u32(0x18, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.raw())));
+    l.u32(0x1C, addr_of(o.robj, |x| objs.robjs.pool.addr(x.raw())));
     l.put(img);
 }
 
@@ -1107,7 +1107,7 @@ pub fn lobj(objs: &Objects, img: &mut Image, l: super::lobj::LObjId) {
         lay.u32(0x20 + 4 * i as u32, w);
     }
     lay.f32s(0x38, &[o.shininess, o.lvec.x, o.lvec.y, o.lvec.z]);
-    lay.u32(0x48, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.0)));
+    lay.u32(0x48, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.raw())));
     lay.u32(0x4C, o.id);
     lay.u32(0x90, o.spec_id);
     for (off, g) in [(0x50, &o.light), (0x94, &o.spec)] {
@@ -1145,29 +1145,29 @@ pub fn fog(objs: &Objects, img: &mut Image, f: super::fog::FogId) {
     if o.stale_alpha {
         l.forget(at + 0x1B, 1);
     }
-    l.u32(0x1C, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.0)));
+    l.u32(0x1C, addr_of(o.aobj, |x| objs.aobjs.pool.addr(x.raw())));
     l.put(img);
 }
 
 /// `HSD_AObj` (0x1C); `jobj_addr` gives the bound joint's address.
 pub fn aobj(aobjs: &AObjs, fobjs: &FObjs, jobj_addr: u32, img: &mut Image, a: AObjId) {
     let o = &aobjs[a];
-    let at = aobjs.pool.addr(a.0);
+    let at = aobjs.pool.addr(a.raw());
     if at == 0 {
         return;
     }
     let mut l = Lay::new(at, 0x1C);
     l.u32(0, o.flags);
     l.f32s(4, &[o.curr_frame, o.rewind_frame, o.end_frame, o.framerate]);
-    l.u32(0x14, addr_of(o.fobj, |f| fobjs.addr(f.0)));
+    l.u32(0x14, addr_of(o.fobj, |f| fobjs.addr(f.raw())));
     l.u32(0x18, jobj_addr);
     l.put(img);
 }
 
 /// `HSD_FObj` (0x30).
 pub fn fobj(fobjs: &FObjs, img: &mut Image, f: FObjId) {
-    let o = &fobjs[f.0];
-    let at = fobjs.addr(f.0);
+    let o = &fobjs[f.raw()];
+    let at = fobjs.addr(f.raw());
     if at == 0 {
         return;
     }
@@ -1182,7 +1182,7 @@ pub fn fobj(fobjs: &FObjs, img: &mut Image, f: FObjId) {
         })
     };
     let mut l = Lay::new(at, 0x30);
-    l.u32(0, addr_of(o.next, |x| fobjs.addr(x.0)));
+    l.u32(0, addr_of(o.next, |x| fobjs.addr(x.raw())));
     // A cursor no request has set is null.
     l.word(4, if o.ad == 0 { Some(0) } else { data(o.ad) });
     l.word(8, data(o.ad_head));
@@ -1210,7 +1210,7 @@ pub fn fobj_chain(fobjs: &FObjs, img: &mut Image, first: Option<FObjId>) {
     let mut cur = first;
     while let Some(f) = cur {
         fobj(fobjs, img, f);
-        cur = fobjs[f.0].next;
+        cur = fobjs[f.raw()].next;
     }
 }
 
@@ -1337,27 +1337,27 @@ pub fn live_objects(objs: &Objects, data: &melee_data::archive::Archives, img: &
             k if k == std::any::type_name::<super::jobj::JObj>()
                 && !objs.jobjs.pool.is_free(slot) =>
             {
-                jobj(objs, img, JObjId(slot));
+                jobj(objs, img, JObjId::new(slot));
             }
             k if k == std::any::type_name::<super::dobj::DObj>()
                 && !objs.dobjs.pool.is_free(slot) =>
             {
-                dobj(objs, img, DObjId(slot));
+                dobj(objs, img, DObjId::new(slot));
             }
             k if k == std::any::type_name::<super::mobj::MObj>()
                 && !objs.mobjs.pool.is_free(slot) =>
             {
-                mobj(objs, img, MObjId(slot));
+                mobj(objs, img, MObjId::new(slot));
             }
             k if k == std::any::type_name::<super::pobj::PObj>()
                 && !objs.pobjs.pool.is_free(slot) =>
             {
-                pobj(objs, img, PObjId(slot));
+                pobj(objs, img, PObjId::new(slot));
             }
             k if k == std::any::type_name::<super::tobj::TObj>()
                 && !objs.tobjs.pool.is_free(slot) =>
             {
-                let t = super::tobj::TObjId(slot);
+                let t = super::tobj::TObjId::new(slot);
                 tobj_tev(objs, img, t);
                 tobj_tlut(objs, img, t);
                 tobj(objs, img, t);
@@ -1387,17 +1387,17 @@ pub fn live_objects(objs: &Objects, data: &melee_data::archive::Archives, img: &
             k if k == std::any::type_name::<super::robj::RObj>()
                 && !objs.robjs.pool.is_free(slot) =>
             {
-                robj(objs, img, super::robj::RObjId(slot));
+                robj(objs, img, super::robj::RObjId::new(slot));
             }
             k if k == std::any::type_name::<super::aobj::AObj>()
                 && !objs.aobjs.pool.is_free(slot) =>
             {
-                let a = AObjId(slot);
-                let j = addr_of(objs.aobjs[a].hsd_obj, |j| objs.jobjs.pool.addr(j.0));
+                let a = AObjId::new(slot);
+                let j = addr_of(objs.aobjs[a].hsd_obj, |j| objs.jobjs.pool.addr(j.raw()));
                 aobj(&objs.aobjs, &objs.fobjs, j, img, a);
             }
             k if k == std::any::type_name::<super::fobj::FObj>() && !objs.fobjs.is_free(slot) => {
-                fobj(&objs.fobjs, img, FObjId(slot));
+                fobj(&objs.fobjs, img, FObjId::new(slot));
             }
             k if k == std::any::type_name::<super::particle::Particle>()
                 && !objs.particles.pool.is_free(slot) =>
@@ -1534,7 +1534,11 @@ pub fn generator(
     w(&mut l, 4, o.kind);
     w(&mut l, 8, o.random.to_bits());
     w(&mut l, 0xC, o.count.to_bits());
-    w(&mut l, 0x10, addr_of(o.jobj, |j| objs.jobjs.pool.addr(j.0)));
+    w(
+        &mut l,
+        0x10,
+        addr_of(o.jobj, |j| objs.jobjs.pool.addr(j.raw())),
+    );
     l.put_u16(at + 0x14, o.gen_life);
     l.put_u16(at + 0x16, o.ty);
     l.put_bytes(at + 0x18, &[o.bank, o.link_no, o.tex_group]);
@@ -1594,7 +1598,7 @@ pub fn shadow_node(objs: &Objects, img: &mut Image, s: super::shadow::ShadowId, 
         return;
     }
     let next = o.object_nodes.get(i + 1).copied().unwrap_or(0);
-    slist_node(img, at, next, objs.jobjs.pool.addr(j.0));
+    slist_node(img, at, next, objs.jobjs.pool.addr(j.raw()));
 }
 
 /// `HSD_Shadow` (0x28), cleared whole as it's made (`HSD_ShadowAlloc`): its first list node,
@@ -1608,7 +1612,7 @@ pub fn shadow(objs: &Objects, img: &mut Image, s: super::shadow::ShadowId) {
     let mut l = Lay::new(at, 0x28);
     l.u32(0, o.object_nodes.first().copied().unwrap_or(0));
     l.u32(4, addr_of(o.camera, |c| objs.cobjs.pool.addr(c.0)));
-    l.u32(8, addr_of(o.texture, |t| objs.tobjs.pool.addr(t.0)));
+    l.u32(8, addr_of(o.texture, |t| objs.tobjs.pool.addr(t.raw())));
     l.f32s(0xC, &[o.scale_s, o.scale_t, o.trans_s, o.trans_t]);
     l.u32(0x1C, u32::from(o.active));
     l.bytes(0x20, &[o.intensity, 0, 0, 0]);

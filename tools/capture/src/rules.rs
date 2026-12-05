@@ -30,7 +30,7 @@ impl Comparer<'_> {
         self.compare_handle(
             &format!("{path} {what}"),
             "JObjId",
-            ours.map(|j| j.0),
+            ours.map(|j| j.raw()),
             theirs,
         );
     }

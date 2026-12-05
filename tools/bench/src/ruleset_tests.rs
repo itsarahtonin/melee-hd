@@ -345,7 +345,7 @@ fn slippi_opponents_side_ignores_the_display_pass() {
                     let Some(Obj::JObj(root)) = g.world.gobj(dead).obj else {
                         panic!("a fighter without its root joint");
                     };
-                    let mut at = g.objs.jobjs.pool[root.0].translate;
+                    let mut at = g.objs.jobjs.pool[root.raw()].translate;
                     at.x = x;
                     melee_sim::hsd::jobj::set_translate(&mut g.objs.jobjs, root, at);
                     let dir = opponents_dir(&mut g, &m.data, Vec3::new(0.0, 0.0, 0.0), None);
@@ -587,7 +587,7 @@ fn a_live_match_with_samus_reads_her_swing_from_the_model() {
                     .links
                     .iter()
                     .filter_map(|(_, l)| l.jobj)
-                    .map(|j| ours.game.objs.jobjs.pool.addr(j.0))
+                    .map(|j| ours.game.objs.jobjs.pool.addr(j.raw()))
                     .next()
                     .expect("the beam's links");
                 assert_ne!(addr, 0, "the ThrowN joint without an address");

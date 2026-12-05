@@ -70,9 +70,10 @@ pub(crate) fn again<'r>(update: &'r mut Update<'_>) -> Update<'r> {
     }
 }
 
-/// An FObj's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
-pub struct FObjId(pub u32);
+crate::hsd_id! {
+    /// An FObj's slot.
+    pub struct FObjId;
+}
 
 /// Interpolation opcodes (`HSD_A_OP_*`).
 const OP_CON: u8 = 1;
@@ -132,7 +133,7 @@ impl FObj {
 #[doc(alias = "HSD_FObjSetState")]
 pub fn set_state(fobjs: &mut FObjs, f: Option<FObjId>, state: u32) -> u32 {
     if let Some(f) = f {
-        fobjs[f.0].set_state(state);
+        fobjs[f.raw()].set_state(state);
     }
     state
 }
@@ -140,7 +141,7 @@ pub fn set_state(fobjs: &mut FObjs, f: Option<FObjId>, state: u32) -> u32 {
 /// `HSD_FObjGetState`.
 #[doc(alias = "HSD_FObjGetState")]
 pub fn state(fobjs: &FObjs, f: Option<FObjId>) -> u32 {
-    f.map_or(0, |f| fobjs[f.0].state())
+    f.map_or(0, |f| fobjs[f.raw()].state())
 }
 
 /// Builds an FObj chain from a chain of descriptors, `HSD_FObjLoadDesc`. Each FObj is
@@ -149,10 +150,10 @@ pub fn state(fobjs: &FObjs, f: Option<FObjId>) -> u32 {
 #[doc(alias = "HSD_FObjAlloc")]
 pub fn load_desc(fobjs: &mut FObjs, data: &Archives, desc: Option<DataRef>) -> Option<FObjId> {
     let desc = desc?;
-    let f = FObjId(fobjs.alloc(FObj::default()));
+    let f = FObjId::new(fobjs.alloc(FObj::default()));
     let next = load_desc(fobjs, data, data.ptr(desc));
     let ad_head = data.ptr(desc.at(0x10)).map_or(0, |r| r.offset);
-    fobjs[f.0] = FObj {
+    fobjs[f.raw()] = FObj {
         next,
         archive: desc.archive,
         ad: 0,
@@ -175,8 +176,8 @@ pub fn load_desc(fobjs: &mut FObjs, data: &Archives, desc: Option<DataRef>) -> O
 pub fn remove_all(fobjs: &mut FObjs, f: Option<FObjId>) {
     let Some(f) = f else { return };
     super::export::with_image(|img| super::export::fobj(fobjs, img, f));
-    remove_all(fobjs, fobjs[f.0].next);
-    fobjs.free(f.0);
+    remove_all(fobjs, fobjs[f.raw()].next);
+    fobjs.free(f.raw());
 }
 
 /// Restarts every FObj of a chain at `startframe`, `HSD_FObjReqAnimAll`.
@@ -184,7 +185,7 @@ pub fn remove_all(fobjs: &mut FObjs, f: Option<FObjId>) {
 pub fn req_anim_all(fobjs: &mut FObjs, first: Option<FObjId>, startframe: f32) {
     let mut cur = first;
     while let Some(f) = cur {
-        let o = &mut fobjs[f.0];
+        let o = &mut fobjs[f.raw()];
         o.ad = o.ad_head;
         o.time = mem(fp::fadds(
             fp::frsp(f64::from(o.startframe)),
@@ -374,7 +375,7 @@ fn load_data(data: &Archives, o: &mut FObj) -> u32 {
 /// changes and the value with its channel type, or none.
 #[doc(alias = "FObjUpdateAnim")]
 fn anim_value(objs: &mut Objects, f: FObjId) -> Option<(u8, Value)> {
-    let o = &mut objs.fobjs[f.0];
+    let o = &mut objs.fobjs[f.raw()];
     let ty = o.obj_type;
     let fterm = || f64::from(o.fterm);
     let value = match o.op_intrp {
@@ -523,22 +524,22 @@ pub fn interpret(
     update: Update,
 ) {
     let Some(f) = f else { return };
-    if objs.fobjs[f.0].state() != 1 {
+    if objs.fobjs[f.raw()].state() != 1 {
         interpret_with(objs, data, f, rate, update, None);
         return;
     }
     thread_local! {
         static SEEKS: RefCell<Memo<[u32; 16], Seek, 12>> = const { RefCell::new(Memo::new()) };
     }
-    let key = seek_key(&objs.fobjs[f.0], data, rate, update.is_some());
+    let key = seek_key(&objs.fobjs[f.raw()], data, rate, update.is_some());
     let hash = memo::hash(&key);
     if let Some(seek) = Memo::lookup(&SEEKS, &key, hash) {
-        seek.cursor.put(&mut objs.fobjs[f.0]);
+        seek.cursor.put(&mut objs.fobjs[f.raw()]);
         if let (Some((ty, value)), Some(update)) = (seek.call, update) {
             update(objs, ty, value);
         }
         if seek.then_wait {
-            objs.fobjs[f.0].set_state(5);
+            objs.fobjs[f.raw()].set_state(5);
         }
         return;
     }
@@ -547,7 +548,7 @@ pub fn interpret(
     if record.more {
         return;
     }
-    let end = Cursor::of(&objs.fobjs[f.0]);
+    let end = Cursor::of(&objs.fobjs[f.raw()]);
     let seek = match record.last {
         Some((cursor, ty, value)) => Seek {
             cursor,
@@ -610,7 +611,7 @@ fn interpret_with(
     mut update: Update,
     mut record: Option<&mut Record>,
 ) {
-    let o = &mut objs.fobjs[f.0];
+    let o = &mut objs.fobjs[f.raw()];
     let mut state = o.state();
     if state == 0 {
         return;
@@ -630,12 +631,12 @@ fn interpret_with(
         };
         if let Some(r) = record.as_deref_mut() {
             r.more |= r.last.is_some();
-            r.last = Some((Cursor::of(&objs.fobjs[f.0]), ty, value));
+            r.last = Some((Cursor::of(&objs.fobjs[f.raw()]), ty, value));
         }
         update(objs, ty, value);
     };
     loop {
-        let o = &mut objs.fobjs[f.0];
+        let o = &mut objs.fobjs[f.raw()];
         match state {
             6 => {
                 o.time = mem(fp::fadds(reg(o.time), fterm));
@@ -648,7 +649,7 @@ fn interpret_with(
                 if o.flags & 0x80 != 0 {
                     hand(objs, &mut record);
                 }
-                state = load_wait(data, &mut objs.fobjs[f.0]);
+                state = load_wait(data, &mut objs.fobjs[f.raw()]);
             }
             4 => {
                 let term = fp::frsp(f64::from(o.fterm));
@@ -659,7 +660,7 @@ fn interpret_with(
                     o.set_state(state);
                 } else {
                     hand(objs, &mut record);
-                    objs.fobjs[f.0].set_state(5);
+                    objs.fobjs[f.raw()].set_state(5);
                     if let Some(r) = record.as_deref_mut() {
                         r.then_wait = true;
                     }
@@ -687,7 +688,7 @@ pub fn interpret_all(
     let mut cur = first;
     while let Some(f) = cur {
         interpret(objs, data, Some(f), rate, again(&mut update));
-        cur = objs.fobjs[f.0].next;
+        cur = objs.fobjs[f.raw()].next;
     }
 }
 
@@ -701,10 +702,10 @@ pub fn stop_anim(
     update: Update,
 ) {
     let Some(id) = f else { return };
-    if objs.fobjs[id.0].op_intrp == OP_KEY {
+    if objs.fobjs[id.raw()].op_intrp == OP_KEY {
         interpret(objs, data, f, rate, update);
     }
-    objs.fobjs[id.0].set_state(0);
+    objs.fobjs[id.raw()].set_state(0);
 }
 
 /// `HSD_FObjStopAnimAll`.
@@ -719,7 +720,7 @@ pub fn stop_anim_all(
     let mut cur = first;
     while let Some(f) = cur {
         stop_anim(objs, data, Some(f), rate, again(&mut update));
-        cur = objs.fobjs[f.0].next;
+        cur = objs.fobjs[f.raw()].next;
     }
 }
 
@@ -758,7 +759,11 @@ mod tests {
         let mut fobjs = FObjs::default();
         let id = fobjs.alloc(FObj::default());
         fobjs[id] = std::mem::take(&mut o);
-        req_anim_all(&mut fobjs, Some(FObjId(id)), (rng.next() % 60) as f32 * 0.5);
+        req_anim_all(
+            &mut fobjs,
+            Some(FObjId::new(id)),
+            (rng.next() % 60) as f32 * 0.5,
+        );
         std::mem::take(&mut fobjs[id])
     }
 
@@ -782,9 +787,9 @@ mod tests {
     /// it's handed (or none): the calls and the FObj left.
     fn run(o: &FObj, data: &Archives, rate: f32, with_update: bool, cached: bool) -> (Calls, FObj) {
         let mut objs = Objects::default();
-        let id = FObjId(objs.fobjs.alloc(FObj::default()));
-        Cursor::of(o).put(&mut objs.fobjs[id.0]);
-        let f = &mut objs.fobjs[id.0];
+        let id = FObjId::new(objs.fobjs.alloc(FObj::default()));
+        Cursor::of(o).put(&mut objs.fobjs[id.raw()]);
+        let f = &mut objs.fobjs[id.raw()];
         (f.archive, f.ad_head, f.length, f.obj_type) = (o.archive, o.ad_head, o.length, o.obj_type);
         (f.frac_value, f.frac_slope, f.startframe) = (o.frac_value, o.frac_slope, o.startframe);
         let mut calls = Vec::new();
@@ -800,7 +805,7 @@ mod tests {
         } else {
             interpret_uncached(&mut objs, data, id, rate, update);
         }
-        let o = std::mem::take(&mut objs.fobjs[id.0]);
+        let o = std::mem::take(&mut objs.fobjs[id.raw()]);
         (calls, o)
     }
 

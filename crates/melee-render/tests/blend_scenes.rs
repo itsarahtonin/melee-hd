@@ -1040,9 +1040,9 @@ fn main_menu_tobj_uv_scroll_blends_and_unwraps_loops() {
                                     .objs
                                     .dobjs
                                     .pool
-                                    .get(dobj.0)
+                                    .get(dobj.raw())
                                     .and_then(|x| x.mobj)
-                                    .and_then(|mid| m.game.objs.mobjs.pool.get(mid.0))
+                                    .and_then(|mid| m.game.objs.mobjs.pool.get(mid.raw()))
                                 else {
                                     continue;
                                 };
@@ -1127,9 +1127,9 @@ fn main_menu_tobj_uv_scroll_blends_and_unwraps_loops() {
                             .objs
                             .dobjs
                             .pool
-                            .get(dobj.0)
+                            .get(dobj.raw())
                             .and_then(|x| x.mobj)
-                            .and_then(|mid| m.game.objs.mobjs.pool.get(mid.0))
+                            .and_then(|mid| m.game.objs.mobjs.pool.get(mid.raw()))
                     {
                         for t in m.game.objs.tobjs.chain(mo.tobj) {
                             prev_mtx.insert(t, m.game.objs.tobjs[t].mtx.m);

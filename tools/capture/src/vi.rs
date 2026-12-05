@@ -53,7 +53,7 @@ impl Comparer<'_> {
         }
         self.vi_archive("un_804D6F54", a.waits);
         let theirs = self.u32(sym("un_804D6F58"));
-        self.compare_handle("un_804D6F58", "JObjId", a.spot.map(|j| j.0), theirs);
+        self.compare_handle("un_804D6F58", "JObjId", a.spot.map(|j| j.raw()), theirs);
         self.vi_color("erase_colors_vi0401", a.erase);
         // `vi0402.c`.
         self.compare_data("un_804D6F68", v.v0402.scene, self.u32(sym("un_804D6F68")));
@@ -109,7 +109,7 @@ impl Comparer<'_> {
     /// A JObj handle a cutscene keeps.
     fn vi_jobj(&mut self, name: &str, j: Option<melee_sim::hsd::jobj::JObjId>) {
         let theirs = self.u32(sym(name));
-        self.compare_handle(name, "JObjId", j.map(|j| j.0), theirs);
+        self.compare_handle(name, "JObjId", j.map(|j| j.raw()), theirs);
     }
 
     /// The statics of the metal cutscene and Bowser's three (`vi1101.c` to `vi1202.c`).

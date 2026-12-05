@@ -15,7 +15,7 @@ pub const TRACK_SIZE: u32 = 0xC;
 /// An FObj playing a track.
 fn track_fobj(objs: &mut Objects, data: &Archives, track: DataRef) -> FObjId {
     let ad_head = data.ptr(track.at(8)).map_or(0, |r| r.offset);
-    FObjId(
+    FObjId::new(
         objs.fobjs.alloc(FObj {
             archive: track.archive,
             startframe: data.u16(track.at(2)) as i16,
@@ -49,7 +49,7 @@ fn init_frames(objs: &mut Objects, data: &Archives, track: DataRef, frames: i8) 
     for i in 0..frames as u32 {
         let f = track_fobj(objs, data, track.at(i * TRACK_SIZE));
         match prev {
-            Some(p) => objs.fobjs[p.0].next = Some(f),
+            Some(p) => objs.fobjs[p.raw()].next = Some(f),
             None => first = Some(f),
         }
         prev = Some(f);
@@ -77,7 +77,7 @@ fn init_frames_no_translation(
         if ty != 5 && ty.wrapping_sub(6) > 1 {
             let f = track_fobj(objs, data, track);
             match prev {
-                Some(p) => objs.fobjs[p.0].next = Some(f),
+                Some(p) => objs.fobjs[p.raw()].next = Some(f),
                 None => first = Some(f),
             }
             prev = Some(f);

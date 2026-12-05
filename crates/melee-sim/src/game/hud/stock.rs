@@ -52,7 +52,7 @@ impl super::super::mirror::Mirror for StockJObj {
         at: u32,
         cx: &mut dyn super::super::mirror::Cx,
     ) -> Self {
-        StockJObj(cx.import_handle("JObjId", m.u32(at)).map(JObjId))
+        StockJObj(cx.import_handle("JObjId", m.u32(at)).map(JObjId::new))
     }
 
     fn compare(
@@ -62,7 +62,7 @@ impl super::super::mirror::Mirror for StockJObj {
         path: &str,
         cx: &mut dyn super::super::mirror::Cx,
     ) {
-        cx.compare_handle(path, "JObjId", self.0.map(|h| h.0), m.u32(at));
+        cx.compare_handle(path, "JObjId", self.0.map(|h| h.raw()), m.u32(at));
     }
 }
 

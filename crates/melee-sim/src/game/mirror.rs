@@ -304,7 +304,6 @@ use crate::hsd::sis::TextId;
 
 handles!(
     GObjId,
-    JObjId,
     StartHookId,
     AnimBufId,
     AttrsId,
@@ -324,6 +323,16 @@ handles!(
     ShadowId,
     TextId,
 );
+
+impl Handle for JObjId {
+    const KIND: &'static str = "JObjId";
+    fn from_id(id: u32) -> Self {
+        Self::new(id)
+    }
+    fn id(self) -> u32 {
+        self.raw()
+    }
+}
 
 /// A pointer no port has mapped yet: its address, compared and laid out as the word it is.
 impl Mirror for RawPtr {

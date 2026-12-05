@@ -25,10 +25,10 @@ pub fn world_position(
     let is_zero = |v: &Vec3| reg(v.x) == 0.0 && reg(v.y) == 0.0 && reg(v.z) == 0.0;
     if objs.jobjs[j].parent.is_some() {
         jobj::setup_matrix(objs, data, Some(j));
-        let m = &objs.jobjs[j].mtx.m;
+        let mtx = &objs.jobjs[j].mtx;
         return match offset {
-            Some(o) if !is_zero(&o) => objs.jobjs[j].mtx.transform(o),
-            _ => Vec3::new(m[0][3], m[1][3], m[2][3]),
+            Some(o) if !is_zero(&o) => mtx.transform(o),
+            _ => Vec3::new(mtx.m[0][3], mtx.m[1][3], mtx.m[2][3]),
         };
     }
     let Some(o) = offset.filter(|o| !is_zero(o)) else {

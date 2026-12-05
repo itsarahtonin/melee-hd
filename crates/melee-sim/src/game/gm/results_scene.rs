@@ -536,8 +536,8 @@ impl Running<'_> {
         });
         let g = &mut *self.game;
         let dobj = g.objs.jobjs[e].dobj();
-        let mobj = dobj.and_then(|d| g.objs.dobjs.pool[d.0].mobj);
-        let aobj = mobj.and_then(|m| g.objs.mobjs.pool[m.0].aobj);
+        let mobj = dobj.and_then(|d| g.objs.dobjs.pool[d.raw()].mobj);
+        let aobj = mobj.and_then(|m| g.objs.mobjs.pool[m.raw()].aobj);
         let color = super::vs::player_color(
             team_best,
             g.player_team(i32::from(team_best)) as u8,

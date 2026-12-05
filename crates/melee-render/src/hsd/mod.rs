@@ -281,7 +281,7 @@ impl Motion {
             self.joint_memo.clear();
             self.joint_memo_base = base;
         }
-        let Some(slot) = j.0.checked_sub(base).map(|i| i as usize) else {
+        let Some(slot) = j.raw().checked_sub(base).map(|i| i as usize) else {
             return b.joint_and_turn(objs, j);
         };
         if let Some(&(g, m, rz)) = self.joint_memo.get(slot)
@@ -311,7 +311,7 @@ impl Motion {
             self.env_node_base = base;
             return None;
         }
-        let slot = j.0.checked_sub(base)? as usize;
+        let slot = j.raw().checked_sub(base)? as usize;
         self.env_node_memo
             .get(slot)
             .filter(|&&(g, b, _)| g == self.env_node_gen && b == blended)
@@ -332,7 +332,7 @@ impl Motion {
             self.env_node_memo.clear();
             self.env_node_base = base;
         }
-        let Some(slot) = j.0.checked_sub(base).map(|i| i as usize) else {
+        let Some(slot) = j.raw().checked_sub(base).map(|i| i as usize) else {
             return;
         };
         if self.env_node_memo.len() <= slot {

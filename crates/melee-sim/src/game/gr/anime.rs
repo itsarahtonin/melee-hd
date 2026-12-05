@@ -298,18 +298,18 @@ pub fn type_12_first(objs: &mut Objects, a: Option<AObjId>) {
     let mut prev: Option<crate::hsd::fobj::FObjId> = None;
     let mut cur = Some(head);
     while let Some(f) = cur {
-        if objs.fobjs[f.0].obj_type == 0xC {
-            let next = objs.fobjs[f.0].next;
+        if objs.fobjs[f.raw()].obj_type == 0xC {
+            let next = objs.fobjs[f.raw()].next;
             match prev {
                 None => objs.aobjs[a].fobj = next,
-                Some(p) => objs.fobjs[p.0].next = next,
+                Some(p) => objs.fobjs[p.raw()].next = next,
             }
-            objs.fobjs[f.0].next = objs.aobjs[a].fobj;
+            objs.fobjs[f.raw()].next = objs.aobjs[a].fobj;
             objs.aobjs[a].fobj = Some(f);
             return;
         }
         prev = Some(f);
-        cur = objs.fobjs[f.0].next;
+        cur = objs.fobjs[f.raw()].next;
     }
 }
 
@@ -505,7 +505,7 @@ pub fn add_tree_anims(
 pub fn register_splines(objs: &mut Objects, j: Option<JObjId>) {
     let Some(j) = j else { return };
     if objs.jobjs[j].flags & jobj::SPLINE != 0 {
-        let key = crate::hsd::id::address_key(objs.jobjs.pool.addr(j.0));
+        let key = crate::hsd::id::address_key(objs.jobjs.pool.addr(j.raw()));
         objs.ids.insert(key, j);
     }
     if objs.jobjs[j].flags & jobj::INSTANCE == 0 {

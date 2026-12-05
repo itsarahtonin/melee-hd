@@ -46,7 +46,7 @@ fn main() {
     // Round trip: compared with the memory it came from, nothing differs.
     let Importer { mut game, maps, .. } = imp;
     if std::env::var_os("PERTURB").is_some() {
-        let j = melee_sim::hsd::jobj::JObjId(5);
+        let j = melee_sim::hsd::jobj::JObjId::new(5);
         game.objs.jobjs[j].mtx.m[1][3] += 1.0;
         game.fighters[0].dmg.percent += 1.0;
     }

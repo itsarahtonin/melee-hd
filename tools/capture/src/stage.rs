@@ -630,7 +630,7 @@ impl Importer<'_> {
     fn import_handle_jobj(&mut self, a: u32) -> Option<melee_sim::hsd::jobj::JObjId> {
         use melee_sim::game::mirror::Cx;
         self.import_handle("JObjId", a)
-            .map(melee_sim::hsd::jobj::JObjId)
+            .map(melee_sim::hsd::jobj::JObjId::new)
     }
 
     pub(crate) fn data_or_unhandled(&mut self, a: u32) -> Option<DataRef> {
@@ -1674,10 +1674,10 @@ impl Comparer<'_> {
                     // (`jobj::DANGLING`), as the original's keeps the freed pointer.
                     if let Some(o) = ours
                         && (melee_sim::hsd::jobj::DANGLING..melee_sim::hsd::pool::UNKNOWN)
-                            .contains(&o.0)
+                            .contains(&o.raw())
                     {
-                        if o.0 != value {
-                            self.diff(&format!("ID table {k:?}"), "freed joint", o.0, value);
+                        if o.raw() != value {
+                            self.diff(&format!("ID table {k:?}"), "freed joint", o.raw(), value);
                         }
                         e = self.u32(e);
                         continue;
@@ -1687,8 +1687,9 @@ impl Comparer<'_> {
                     // parts, which the table names after they're taken down).
                     let pool = &self.game.objs.jobjs.pool;
                     let dangling = ours.and_then(|o| {
-                        self.maps.dangling_jobjs.get(&o.0).copied().or_else(|| {
-                            (pool.is_free(o.0) && pool.addr(o.0) != 0).then(|| pool.addr(o.0))
+                        self.maps.dangling_jobjs.get(&o.raw()).copied().or_else(|| {
+                            (pool.is_free(o.raw()) && pool.addr(o.raw()) != 0)
+                                .then(|| pool.addr(o.raw()))
                         })
                     });
                     if let Some(addr) = dangling {
@@ -1908,7 +1909,7 @@ impl Comparer<'_> {
                 self.compare_handle(
                     &format!("{path} joint"),
                     "JObjId",
-                    joint.jobj.map(|j| j.0),
+                    joint.jobj.map(|j| j.raw()),
                     jo,
                 );
             }
@@ -2391,7 +2392,7 @@ impl Comparer<'_> {
                 self.compare_handle(
                     &format!("grZe_8049F170[{i}] pop (left)"),
                     "JObjId",
-                    e.pop.map(|j| j.0),
+                    e.pop.map(|j| j.raw()),
                     jo,
                 );
             }

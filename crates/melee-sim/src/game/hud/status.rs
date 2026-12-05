@@ -752,10 +752,10 @@ pub fn stop_anim_type(
     jobj::foreach_anim(objs, root, mask, &mut |objs, a| {
         let mut f = objs.aobjs[a].fobj;
         while let Some(id) = f {
-            if objs.fobjs[id.0].obj_type == ty || ty == 0xFF {
+            if objs.fobjs[id.raw()].obj_type == ty || ty == 0xFF {
                 crate::hsd::fobj::stop_anim(objs, data, Some(id), 0.0, None);
             }
-            f = objs.fobjs[id.0].next;
+            f = objs.fobjs[id.raw()].next;
         }
     });
 }

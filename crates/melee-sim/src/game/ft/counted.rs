@@ -48,7 +48,7 @@ impl CostumeTObjList {
         Left::laid(|l| {
             self.left.lay(l, 0);
             for i in 0..Self::used(self.n_costume_tobjs) {
-                let h = self.costume_tobjs[i].map(|h| h.0);
+                let h = self.costume_tobjs[i].map(|h| h.raw());
                 l.put_word(4 * i as u32, cx.handle("TObjId", h));
             }
         })
@@ -67,7 +67,7 @@ impl Mirror for CostumeTObjList {
             costume_tobjs: core::array::from_fn(|i| {
                 if i < used {
                     cx.import_handle("TObjId", m.u32(at + 8 + 4 * i as u32))
-                        .map(TObjId)
+                        .map(TObjId::new)
                 } else {
                     None
                 }
@@ -91,7 +91,7 @@ impl Mirror for CostumeTObjList {
             cx.compare_handle(
                 &format!("{path}.costume_tobjs[{i}]"),
                 "TObjId",
-                self.costume_tobjs[i].map(|h| h.0),
+                self.costume_tobjs[i].map(|h| h.raw()),
                 m.u32(at + 8 + 4 * i as u32),
             );
         }
@@ -108,7 +108,7 @@ impl LayOut for CostumeTObjList {
         l.put_u32(at, self.n_costume_tobjs);
         l.put_word(at + 4, cx.data(self.tobj_indices));
         for i in 0..Self::used(self.n_costume_tobjs) {
-            let h = self.costume_tobjs[i].map(|h| h.0);
+            let h = self.costume_tobjs[i].map(|h| h.raw());
             l.put_word(at + 8 + 4 * i as u32, cx.handle("TObjId", h));
         }
     }

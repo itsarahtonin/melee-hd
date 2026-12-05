@@ -404,9 +404,9 @@ impl<const N: usize> Mirror for Vars<N> {
             let theirs = m.u32(at + o as u32);
             let (ty, v) = match h {
                 Handle::GObj(g) => ("GObjId", g.0),
-                Handle::JObj(j) => ("JObjId", j.0),
+                Handle::JObj(j) => ("JObjId", j.raw()),
                 Handle::DObjList(l) => ("DObjListId", l.0),
-                Handle::TObj(t) => ("TObjId", t.0),
+                Handle::TObj(t) => ("TObjId", t.raw()),
                 Handle::Data(d) => {
                     cx.compare_data(&path, Some(d), theirs);
                     continue;
@@ -431,9 +431,9 @@ impl<const N: usize> crate::game::mirror::LayOut for Vars<N> {
         for &(o, h) in &self.handles {
             let a = match h {
                 Handle::GObj(g) => cx.handle("GObjId", Some(g.0)),
-                Handle::JObj(j) => cx.handle("JObjId", Some(j.0)),
+                Handle::JObj(j) => cx.handle("JObjId", Some(j.raw())),
                 Handle::DObjList(d) => cx.handle("DObjListId", Some(d.0)),
-                Handle::TObj(t) => cx.handle("TObjId", Some(t.0)),
+                Handle::TObj(t) => cx.handle("TObjId", Some(t.raw())),
                 Handle::Data(d) => cx.data(Some(d)),
             };
             // An unknown address leaves the word unknown, not the bytes under the handle.
@@ -477,7 +477,7 @@ impl<const N: usize> Vars<N> {
     pub fn import_tobj(&mut self, off: usize, m: &Mem, at: u32, cx: &mut dyn Cx) {
         let addr = m.u32(at + off as u32);
         if let Some(h) = cx.import_handle("TObjId", addr) {
-            self.set_tobj_at(off, Some(TObjId(h)));
+            self.set_tobj_at(off, Some(TObjId::new(h)));
         }
     }
 
@@ -485,7 +485,7 @@ impl<const N: usize> Vars<N> {
     pub fn import_jobj(&mut self, off: usize, m: &Mem, at: u32, cx: &mut dyn Cx) {
         let addr = m.u32(at + off as u32);
         if let Some(h) = cx.import_handle("JObjId", addr) {
-            self.set_jobj_at(off, Some(JObjId(h)));
+            self.set_jobj_at(off, Some(JObjId::new(h)));
         }
     }
 }
@@ -506,7 +506,7 @@ mod tests {
         v[0x18..0x1C].copy_from_slice(&2.0f32.to_be_bytes());
         assert_eq!(v.f32_through(0x18, less_one), 1.0);
         // A whole handle: any address in main memory.
-        v.set_jobj_at(0x18, Some(JObjId(7)));
+        v.set_jobj_at(0x18, Some(JObjId::new(7)));
         assert_eq!(v.f32_through(0x18, less_one), -1.0);
         // A byte written into it (the damage states' `x1A`), the rest the address's.
         v[0x1A] = 0x7F;
@@ -521,7 +521,7 @@ mod tests {
     #[should_panic(expected = "give")]
     fn a_result_that_depends_on_the_address_stops() {
         let mut v = MotionVars::default();
-        v.set_jobj_at(0x18, Some(JObjId(7)));
+        v.set_jobj_at(0x18, Some(JObjId::new(7)));
         let _ = v.f32_through(0x18, f64::from);
     }
 
@@ -529,7 +529,7 @@ mod tests {
     #[should_panic(expected = "span")]
     fn bytes_that_may_make_a_nan_stop() {
         let mut v = MotionVars::default();
-        v.set_jobj_at(0x18, Some(JObjId(7)));
+        v.set_jobj_at(0x18, Some(JObjId::new(7)));
         v[0x18] = 0x7F;
         let _ = v.f32_through(0x18, less_one);
     }

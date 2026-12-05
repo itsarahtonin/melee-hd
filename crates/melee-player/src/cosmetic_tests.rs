@@ -90,12 +90,12 @@ fn hat_joints(game: &Game) -> HashSet<u32> {
         .iter()
         .map(|(i, _)| i)
         .filter(|&i| {
-            let mut j = Some(JObjId(i));
+            let mut j = Some(JObjId::new(i));
             while let Some(at) = j {
                 if roots.contains(&at) {
                     return true;
                 }
-                j = jobjs[at.0].parent;
+                j = jobjs[at.raw()].parent;
             }
             false
         })
@@ -146,9 +146,9 @@ fn display_only(game: &Game, hats: &HashSet<u32>, field: &str, d: &Diff) -> bool
     if field.starts_with(".objs.jobjs") {
         hats.contains(&i)
     } else {
-        game.fighter_dynamics
-            .iter()
-            .any(|(slot, link)| slot == i && link.desc.jobj.is_some_and(|j| hats.contains(&j.0)))
+        game.fighter_dynamics.iter().any(|(slot, link)| {
+            slot == i && link.desc.jobj.is_some_and(|j| hats.contains(&j.raw()))
+        })
     }
 }
 

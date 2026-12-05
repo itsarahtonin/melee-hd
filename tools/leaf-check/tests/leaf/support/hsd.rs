@@ -137,7 +137,7 @@ impl Hsd {
         ours: Option<AObjId>,
         what: &str,
     ) {
-        self.aobj_ids.check(theirs, ours.map(|a| a.0), what);
+        self.aobj_ids.check(theirs, ours.map(|a| a.raw()), what);
         let Some(a) = ours else { return };
         let o = &self.objs.aobjs[a];
         assert_eq!(
@@ -179,7 +179,7 @@ impl Hsd {
         }
         let (mut tf, mut of) = (ctx.read_u32(theirs + 0x14), o.fobj);
         loop {
-            self.fobj_ids.check(tf, of.map(|f| f.0), what);
+            self.fobj_ids.check(tf, of.map(|f| f.raw()), what);
             let Some(f) = of else { break };
             assert_eq!(
                 self.fobj_ours(f),
@@ -187,12 +187,12 @@ impl Hsd {
                 "{what}: FObj"
             );
             tf = ctx.read_u32(tf);
-            of = self.objs.fobjs[f.0].next;
+            of = self.objs.fobjs[f.raw()].next;
         }
     }
 
     fn fobj_ours(&self, id: FObjId) -> String {
-        let o = &self.objs.fobjs[id.0];
+        let o = &self.objs.fobjs[id.raw()];
         format!(
             "ad {:#x} head {:#x} len {} flags {:#x} op {} intrp {} type {} fv {} fs {} pack {} start {} fterm {} time {:#x} p0 {:#x} p1 {:#x} d0 {:#x} d1 {:#x}",
             o.ad,
