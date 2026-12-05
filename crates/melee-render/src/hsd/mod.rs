@@ -61,6 +61,9 @@ pub struct Hsd {
     /// `prev_vtxdesclist_array`, `setupVtxDesc`'s `prev_vtxdesc`).
     pub prev_array: Option<DataRef>,
     pub prev_vtxdesc: Option<DataRef>,
+    /// Bounded cache of decoded immutable `HSD_VtxDescList` records keyed by
+    /// `(archive.serial(), offset)`.
+    pub(crate) vtx_descs: VtxDescCache,
     /// The shapes' matrix marks (`mtx_mark[2]`), which `HSD_PObjSetMtxMark` never stores
     /// for the slots HAL passes, so they stay as `HSD_PObjClearMtxMark` left them: no
     /// joint's, with the mark it was given.
@@ -161,6 +164,96 @@ pub struct Hsd {
     /// The host's times for the performance monitor, which the player sets before each frame
     /// in place of the timeline's (`PerfHost`); none in checks.
     pub perf_host: Option<PerfHost>,
+}
+
+/// Decoded attribute entry from an immutable DAT `HSD_VtxDescList`.
+#[derive(Clone, Copy)]
+pub(crate) struct VtxAttr {
+    pub attr: u32,
+    pub desc_type: u32,
+    pub comp_cnt: u32,
+    pub comp_type: u32,
+    pub frac: u8,
+    pub stride: u8,
+    /// Offset within the descriptor's archive of `data.ptr(d.at(0x14))` when
+    /// `desc_type != GX_DIRECT`.
+    pub array_offset: Option<u32>,
+}
+
+/// Maximum cached `HSD_VtxDescList` descriptors retained in [`VtxDescCache`].
+const MAX_VTX_DESCS: usize = 4096;
+
+/// Bounded cache of decoded immutable `HSD_VtxDescList` records keyed by
+/// `(archive.serial(), offset)`, with a 1-slot front cache for back-to-back
+/// `setup_array_desc` / `setup_vtx_desc` calls on the same shape.
+#[derive(Default)]
+pub(crate) struct VtxDescCache {
+    map: rustc_hash::FxHashMap<(u64, u32), (u32, u16)>,
+    attrs: Vec<VtxAttr>,
+    last: Option<((u64, u32), (u32, u16))>,
+}
+
+impl VtxDescCache {
+    #[inline]
+    pub(crate) fn get_or_decode(
+        &mut self,
+        data: &melee_data::archive::Archives,
+        verts: DataRef,
+    ) -> (usize, usize) {
+        let key = (data.get(verts.archive).serial(), verts.offset);
+        if let Some((k, (start, len))) = self.last
+            && k == key
+        {
+            return (start as usize, len as usize);
+        }
+        if let Some(&(start, len)) = self.map.get(&key) {
+            self.last = Some((key, (start, len)));
+            return (start as usize, len as usize);
+        }
+        if self.map.len() >= MAX_VTX_DESCS {
+            self.map.clear();
+            self.attrs.clear();
+            self.last = None;
+        }
+        let start = self.attrs.len();
+        let mut d = verts;
+        loop {
+            let attr = data.u32(d);
+            if attr == crate::gx::enums::GX_VA_NULL {
+                break;
+            }
+            let desc_type = data.u32(d.at(4));
+            let array_offset = if desc_type != crate::gx::enums::GX_DIRECT {
+                data.ptr(d.at(0x14)).map(|p| {
+                    debug_assert_eq!(p.archive, verts.archive);
+                    p.offset
+                })
+            } else {
+                None
+            };
+            self.attrs.push(VtxAttr {
+                attr,
+                desc_type,
+                comp_cnt: data.u32(d.at(8)),
+                comp_type: data.u32(d.at(0xC)),
+                frac: data.u8(d.at(0x10)),
+                stride: data.u16(d.at(0x12)) as u8,
+                array_offset,
+            });
+            d = d.at(0x18);
+        }
+        let len = self.attrs.len() - start;
+        if let (Ok(s), Ok(l)) = (u32::try_from(start), u16::try_from(len)) {
+            self.map.insert(key, (s, l));
+            self.last = Some((key, (s, l)));
+        }
+        (start, len)
+    }
+
+    #[inline]
+    pub(crate) fn slice(&self, (start, len): (usize, usize)) -> &[VtxAttr] {
+        &self.attrs[start..start + len]
+    }
 }
 
 /// The performance monitor's times as the host measures them, in 60ths of a second, and its
@@ -560,5 +653,82 @@ impl Assigned {
         }
         self.0 = res;
         texcoord_no
+    }
+}
+
+#[cfg(test)]
+mod vtx_desc_cache_tests {
+    use super::*;
+    use melee_data::archive::{Archive, ArchiveId, Archives};
+
+    fn make_vtx_archive(stride: u16, array_off: u32) -> Archive {
+        // Two 0x18-byte HSD_VtxDescList entries: GX_VA_POS (9) + terminator GX_VA_NULL (0xFF).
+        let mut data = vec![0u8; 0x60];
+        data[0..4].copy_from_slice(&9u32.to_be_bytes()); // attr = GX_VA_POS
+        data[4..8].copy_from_slice(&2u32.to_be_bytes()); // type = GX_INDEX8 (non-direct)
+        data[8..12].copy_from_slice(&1u32.to_be_bytes()); // comp_cnt
+        data[12..16].copy_from_slice(&4u32.to_be_bytes()); // comp_type = GX_F32
+        data[16] = 0; // frac
+        data[18..20].copy_from_slice(&stride.to_be_bytes());
+        data[20..24].copy_from_slice(&array_off.to_be_bytes());
+        data[0x18..0x1C].copy_from_slice(&crate::gx::enums::GX_VA_NULL.to_be_bytes());
+        let mut file = vec![0u8; 0x20];
+        file.extend_from_slice(&data);
+        file.extend_from_slice(&20u32.to_be_bytes()); // reloc at offset 0x14
+        let len = file.len() as u32;
+        file[..4].copy_from_slice(&len.to_be_bytes());
+        file[4..8].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        file[8..12].copy_from_slice(&1u32.to_be_bytes());
+        Archive::parse(&file).expect("valid DAT")
+    }
+
+    #[test]
+    fn vtx_desc_cache_distinguishes_archives_by_serial_and_stays_bounded() {
+        let mut cache = VtxDescCache::default();
+        let mut a1 = Archives::default();
+        let id1 = a1.add(make_vtx_archive(12, 0x30));
+        let mut a2 = Archives::default();
+        let id2 = a2.add(make_vtx_archive(24, 0x40));
+        assert_eq!(id1, ArchiveId(0));
+        assert_eq!(id2, ArchiveId(0));
+
+        let s1 = cache.get_or_decode(
+            &a1,
+            DataRef {
+                archive: id1,
+                offset: 0,
+            },
+        );
+        assert_eq!(cache.slice(s1).len(), 1);
+        assert_eq!(cache.slice(s1)[0].stride, 12);
+        assert_eq!(cache.slice(s1)[0].array_offset, Some(0x30));
+
+        // Same (ArchiveId(0), offset 0) in a different Archive instance must miss via serial.
+        let s2 = cache.get_or_decode(
+            &a2,
+            DataRef {
+                archive: id2,
+                offset: 0,
+            },
+        );
+        assert_eq!(cache.slice(s2).len(), 1);
+        assert_eq!(cache.slice(s2)[0].stride, 24);
+        assert_eq!(cache.slice(s2)[0].array_offset, Some(0x40));
+
+        // Filling past MAX_VTX_DESCS clears on the next miss and stays bounded.
+        for i in 0..MAX_VTX_DESCS {
+            cache.map.insert((u64::MAX, i as u32), (0, 0));
+        }
+        let mut a3 = Archives::default();
+        let id3 = a3.add(make_vtx_archive(16, 0x38));
+        let s3 = cache.get_or_decode(
+            &a3,
+            DataRef {
+                archive: id3,
+                offset: 0,
+            },
+        );
+        assert_eq!(cache.slice(s3)[0].stride, 16);
+        assert_eq!(cache.map.len(), 1);
     }
 }

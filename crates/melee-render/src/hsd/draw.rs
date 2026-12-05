@@ -746,9 +746,12 @@ impl<'a> Ctx<'a> {
             self.shape_anim_disp(p, verts, display, n_display);
             return;
         }
-        self.setup_array_desc(verts);
+        let verts_base = self.setup_array_desc(verts);
         self.setup_vtx_desc(verts);
-        let addr = self.space.addr(self.data, display);
+        let addr = match verts_base {
+            Some(base) if display.archive == verts.archive => base + display.offset,
+            _ => self.space.addr(self.data, display),
+        };
         if self.hsd.debug_dl {
             let mut b = vec![0u8; (usize::from(n_display) << 5).min(4096)];
             self.space.read(self.data, addr, &mut b);
@@ -784,43 +787,48 @@ impl<'a> Ctx<'a> {
     #[doc(alias = "interpretShapeAnimDisplayList")]
     fn shape_anim_disp(&mut self, p: PObjId, verts: DataRef, display: DataRef, n_display: u16) {
         let data = self.data;
-        let mut d = verts;
-        loop {
-            let attr = data.u32(d);
-            if attr == GX_VA_NULL {
-                break;
+        let span = self.hsd.vtx_descs.get_or_decode(data, verts);
+        let mut archive_base = None;
+        for &a in self.hsd.vtx_descs.slice(span) {
+            if a.desc_type != GX_DIRECT && !matches!(a.attr, GX_VA_POS | GX_VA_NRM | GX_VA_NBT) {
+                let base = match a.array_offset {
+                    Some(off) => {
+                        let ab = *archive_base.get_or_insert_with(|| {
+                            self.space.addr(
+                                data,
+                                DataRef {
+                                    archive: verts.archive,
+                                    offset: 0,
+                                },
+                            )
+                        });
+                        ab + off
+                    }
+                    None => 0,
+                };
+                self.gx.set_array(a.attr, base, a.stride);
             }
-            if data.u32(d.at(4)) != GX_DIRECT && !matches!(attr, GX_VA_POS | GX_VA_NRM | GX_VA_NBT)
-            {
-                let base = data.ptr(d.at(0x14)).map_or(0, |p| self.space.addr(data, p));
-                self.gx.set_array(attr, base, data.u16(d.at(0x12)) as u8);
-            }
-            d = d.at(0x18);
         }
         self.hsd.prev_array = None;
         self.gx.clear_vtx_desc();
         self.hsd.shape_descs.clear();
-        let mut d = verts;
-        loop {
-            let attr = data.u32(d);
-            if attr == GX_VA_NULL {
-                break;
-            }
-            let (ty, cnt, comp) = (data.u32(d.at(4)), data.u32(d.at(8)), data.u32(d.at(0xC)));
-            match attr {
+        for &a in self.hsd.vtx_descs.slice(span) {
+            match a.attr {
                 GX_VA_NRM | GX_VA_POS | GX_VA_NBT => {
-                    self.gx.set_vtx_desc(attr, GX_DIRECT);
-                    self.gx.set_vtx_attr_fmt(GX_VTXFMT0, attr, cnt, GX_F32, 0);
-                }
-                GX_VA_PNMTXIDX..=GX_VA_TEX7MTXIDX => self.gx.set_vtx_desc(attr, ty),
-                _ => {
-                    self.gx.set_vtx_desc(attr, ty);
+                    self.gx.set_vtx_desc(a.attr, GX_DIRECT);
                     self.gx
-                        .set_vtx_attr_fmt(GX_VTXFMT0, attr, cnt, comp, data.u8(d.at(0x10)));
+                        .set_vtx_attr_fmt(GX_VTXFMT0, a.attr, a.comp_cnt, GX_F32, 0);
+                }
+                GX_VA_PNMTXIDX..=GX_VA_TEX7MTXIDX => self.gx.set_vtx_desc(a.attr, a.desc_type),
+                _ => {
+                    self.gx.set_vtx_desc(a.attr, a.desc_type);
+                    self.gx
+                        .set_vtx_attr_fmt(GX_VTXFMT0, a.attr, a.comp_cnt, a.comp_type, a.frac);
                 }
             }
-            self.hsd.shape_descs.push((attr, ty, comp));
-            d = d.at(0x18);
+            self.hsd
+                .shape_descs
+                .push((a.attr, a.desc_type, a.comp_type));
         }
         self.hsd.prev_vtxdesc = None;
         let Some(set) = self.game.objs.pobjs.shape_set_ref(p) else {
@@ -1188,26 +1196,39 @@ impl<'a> Ctx<'a> {
     }
 
     /// `setupArrayDesc`: the arrays of a vertex description, unless it was the last one set.
+    /// Returns the mapped base address of `verts.archive` when at least one array attribute was
+    /// resolved so [`Self::shape`] can reuse it for a display list in the same archive.
     #[doc(alias = "setupArrayDesc")]
-    fn setup_array_desc(&mut self, verts: DataRef) {
+    fn setup_array_desc(&mut self, verts: DataRef) -> Option<u32> {
         if self.hsd.prev_array == Some(verts) {
-            return;
+            return None;
         }
         let data = self.data;
-        let mut d = verts;
-        loop {
-            let attr = data.u32(d);
-            if attr == GX_VA_NULL {
-                break;
+        let span = self.hsd.vtx_descs.get_or_decode(data, verts);
+        let mut archive_base = None;
+        for &a in self.hsd.vtx_descs.slice(span) {
+            if a.desc_type != GX_DIRECT {
+                let base = match a.array_offset {
+                    Some(off) => {
+                        let ab = *archive_base.get_or_insert_with(|| {
+                            self.space.addr(
+                                data,
+                                DataRef {
+                                    archive: verts.archive,
+                                    offset: 0,
+                                },
+                            )
+                        });
+                        ab + off
+                    }
+                    None => 0,
+                };
+                self.gx.set_array(a.attr, base, a.stride);
             }
-            if data.u32(d.at(4)) != GX_DIRECT {
-                let base = data.ptr(d.at(0x14)).map_or(0, |p| self.space.addr(data, p));
-                self.gx.set_array(attr, base, data.u16(d.at(0x12)) as u8);
-            }
-            d = d.at(0x18);
         }
         self.gx.arrays_of = Some(verts);
         self.hsd.prev_array = Some(verts);
+        archive_base
     }
 
     /// `setupVtxDesc`.
@@ -1218,23 +1239,13 @@ impl<'a> Ctx<'a> {
         }
         let data = self.data;
         self.gx.clear_vtx_desc();
-        let mut d = verts;
-        loop {
-            let attr = data.u32(d);
-            if attr == GX_VA_NULL {
-                break;
+        let span = self.hsd.vtx_descs.get_or_decode(data, verts);
+        for &a in self.hsd.vtx_descs.slice(span) {
+            self.gx.set_vtx_desc(a.attr, a.desc_type);
+            if !(GX_VA_PNMTXIDX..=GX_VA_TEX7MTXIDX).contains(&a.attr) {
+                self.gx
+                    .set_vtx_attr_fmt(GX_VTXFMT0, a.attr, a.comp_cnt, a.comp_type, a.frac);
             }
-            self.gx.set_vtx_desc(attr, data.u32(d.at(4)));
-            if !(GX_VA_PNMTXIDX..=GX_VA_TEX7MTXIDX).contains(&attr) {
-                self.gx.set_vtx_attr_fmt(
-                    GX_VTXFMT0,
-                    attr,
-                    data.u32(d.at(8)),
-                    data.u32(d.at(0xC)),
-                    data.u8(d.at(0x10)),
-                );
-            }
-            d = d.at(0x18);
         }
         self.hsd.prev_vtxdesc = Some(verts);
     }
