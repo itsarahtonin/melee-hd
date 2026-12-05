@@ -206,8 +206,13 @@ pub struct PhobPanel {
     /// Actual disk filename for each profile (normally `file_name(name)`, but preserves hand-named
     /// stems like `My.Profile.txt` so edits and deletions never split or resurrect files).
     disk_files: BTreeMap<String, String>,
-    /// The processor's revision each port's profile was last saved at.
+    /// The processor's revision each port's profile was last applied to in memory and last saved
+    /// to disk; keeping them separate lets failed calibration writes retry with backoff until the
+    /// profile file becomes writable again.
+    applied: [u64; 4],
     saved: [u64; 4],
+    save_retry_at: [Option<std::time::Instant>; 4],
+    save_error: Option<Text>,
     renaming: Option<RenameState>,
     deleting: Option<DeleteConfirm>,
     diag: [DiagViewState; 4],
@@ -325,7 +330,10 @@ impl PhobPanel {
             ports,
             profiles,
             disk_files,
+            applied: [0; 4],
             saved: [0; 4],
+            save_retry_at: [None; 4],
+            save_error: None,
             renaming: None,
             deleting: None,
             diag: Default::default(),
@@ -593,7 +601,10 @@ impl PhobPanel {
                     && let Some(prof) = self.profiles.get(&fallback)
                 {
                     a.set_phob(i, Some(prof.clone()));
-                    self.saved[i] = a.phob(i, |proc| proc.revision()).unwrap_or(0);
+                    let rev = a.phob(i, |proc| proc.revision()).unwrap_or(0);
+                    self.applied[i] = rev;
+                    self.saved[i] = rev;
+                    self.save_retry_at[i] = None;
                 }
             }
         }
@@ -611,10 +622,14 @@ impl PhobPanel {
         self.diag[port].last_capture = None;
         if let Some(a) = adapter {
             a.set_phob(port, self.profile_on(port).cloned());
-            self.saved[port] = a.phob(port, |p| p.revision()).unwrap_or(0);
+            let rev = a.phob(port, |p| p.revision()).unwrap_or(0);
+            self.applied[port] = rev;
+            self.saved[port] = rev;
         } else {
+            self.applied[port] = 0;
             self.saved[port] = 0;
         }
+        self.save_retry_at[port] = None;
     }
 
     /// After a profile changed: every port on with it gets it (the processor's own included).
@@ -633,9 +648,11 @@ impl PhobPanel {
         }
     }
 
-    /// Picks up a calibration the processor finished: the profile is saved and the other ports
-    /// using it get it.
+    /// Picks up a calibration the processor finished: updates the in-memory profile and sibling
+    /// ports once, then persists it to disk, retrying on a bounded backoff and surfacing any
+    /// failure in the workspace instead of silently acknowledging an unsaved revision.
     fn take_calibration(&mut self, port: usize, adapter: Option<&Adapter>) {
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
         let Some(adapter) = adapter else { return };
         let Some((rev, profile)) = adapter.phob(port, |p| (p.revision(), p.profile().clone()))
         else {
@@ -644,19 +661,43 @@ impl PhobPanel {
         if rev == self.saved[port] {
             return;
         }
-        self.saved[port] = rev;
         let name = self.ports[port].profile.clone();
-        if let Some(stored) = self.profiles.get_mut(&name) {
-            stored.a = profile.a;
-            stored.c = profile.c;
-            let stored = stored.clone();
-            self.save_profile(&name);
-            for (i, p) in self.ports.iter().enumerate() {
-                if i != port && p.on && p.profile == name {
-                    adapter.set_phob(i, Some(stored.clone()));
-                    self.saved[i] = adapter.phob(i, |proc| proc.revision()).unwrap_or(0);
+        if rev != self.applied[port] {
+            self.applied[port] = rev;
+            self.save_retry_at[port] = None;
+            if let Some(stored) = self.profiles.get_mut(&name) {
+                stored.a = profile.a;
+                stored.c = profile.c;
+                let stored = stored.clone();
+                for (i, p) in self.ports.iter().enumerate() {
+                    if i != port && p.on && p.profile == name {
+                        adapter.set_phob(i, Some(stored.clone()));
+                        let sib_rev = adapter.phob(i, |proc| proc.revision()).unwrap_or(0);
+                        self.applied[i] = sib_rev;
+                        self.saved[i] = sib_rev;
+                        self.save_retry_at[i] = None;
+                    }
                 }
             }
+        }
+        let now = std::time::Instant::now();
+        if self.save_retry_at[port].is_some_and(|at| now < at) {
+            return;
+        }
+        if !self.profiles.contains_key(&name) {
+            self.saved[port] = rev;
+            self.save_retry_at[port] = None;
+            return;
+        }
+        if self.save_profile(&name) {
+            self.saved[port] = rev;
+            self.save_retry_at[port] = None;
+            if self.save_retry_at.iter().all(Option::is_none) {
+                self.save_error = None;
+            }
+        } else {
+            self.save_retry_at[port] = Some(now + RETRY_DELAY);
+            self.save_error = Some(Text::PhobSaveFailed);
         }
     }
 
@@ -1040,6 +1081,9 @@ impl PhobPanel {
                     }
                 }
             }
+        }
+        if let Some(err) = self.save_error {
+            ui.colored_label(ui.visuals().error_fg_color, err.get());
         }
 
         // Delete confirmation bar.

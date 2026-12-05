@@ -1317,8 +1317,7 @@ impl App {
         let neutral = self.panel_open();
         let neutral_pads = self.neutral_pads();
         let mut inputs = (!neutral).then(|| self.inputs.lend());
-        let delay_frames = self.delay.frames();
-        let mut delay = std::mem::replace(&mut self.delay, melee_input::Delay::new(delay_frames));
+        let mut delay = std::mem::take(&mut self.delay);
         let sim_delay = self.sim_delay;
         let presampled = if neutral {
             self.pending_sample = None;
@@ -1844,22 +1843,29 @@ impl App {
     /// two ticks, or the latest and the next predicted, at the fraction its display time gives
     /// ([`pacing`]). Aligned to the refreshes, each frame starts its lead before the refresh
     /// it's meant for. After a tick that drew nothing its refreshes keep the image shown.
-    /// Returns when the next frame is due.
-    fn draw_due(&mut self) -> Option<Instant> {
+    /// Charges any beside-frame tick to `turn_ticks` and skips launching another tick when
+    /// `allow_tick` is false (budget already spent). Returns `(next_due, ticked)`.
+    fn draw_due(&mut self, allow_tick: bool, turn_ticks: &mut u32) -> (Option<Instant>, bool) {
         let now = Instant::now();
-        let due = self.frame_due(now)?;
+        let Some(due) = self.frame_due(now) else {
+            return (None, false);
+        };
         if now < due {
-            return Some(due);
+            return (Some(due), false);
         }
         // The next tick would start while this frame is drawing: it runs on its own thread
         // beside the frame rather than wait for it to end ([`App::tick_beside`]).
-        match self.tick_within(now) {
+        let mut ticked = false;
+        match allow_tick.then(|| self.tick_within(now)).flatten() {
             Some(plan) => {
-                self.tick_beside(plan, Some(now));
+                if self.tick_beside(plan, Some(now)) {
+                    *turn_ticks += 1;
+                    ticked = true;
+                }
             }
             None => self.draw_now(now),
         }
-        Some(self.pacer.as_ref()?.due())
+        (self.pacer.as_ref().map(pacing::Pacer::due), ticked)
     }
 
     /// When the next paced frame is due, its alignment to the refreshes brought up to date; none
@@ -4990,8 +4996,10 @@ impl ApplicationHandler for App {
             // way. The fixed timer only sleeps.
             let turn_start = Instant::now();
             let mut turn_ticks = 0u32;
+            const MAX_TICKS_PER_TURN: u32 = 4;
+            const MAX_TURN_BUDGET: Duration = Duration::from_millis(50);
             for _ in 0..32 {
-                let (next_tick, yielded) = self.run_due(&mut turn_ticks, turn_start);
+                let (next_tick, mut yielded) = self.run_due(&mut turn_ticks, turn_start);
                 if self.ended()
                     || self.panel_asked()
                     || !self.pending_panel_actions.is_empty()
@@ -5000,7 +5008,16 @@ impl ApplicationHandler for App {
                 {
                     break;
                 }
-                let next = self.draw_due().map_or(next_tick, |f| f.min(next_tick));
+                let allow_tick = !yielded
+                    && turn_ticks < MAX_TICKS_PER_TURN
+                    && turn_start.elapsed() < MAX_TURN_BUDGET;
+                let (next_frame, ticked) = self.draw_due(allow_tick, &mut turn_ticks);
+                if ticked
+                    && (turn_ticks >= MAX_TICKS_PER_TURN || turn_start.elapsed() >= MAX_TURN_BUDGET)
+                {
+                    yielded = true;
+                }
+                let next = next_frame.map_or(next_tick, |f| f.min(next_tick));
                 if yielded
                     || !self.pending_panel_actions.is_empty()
                     || self.panel_settings_dirty

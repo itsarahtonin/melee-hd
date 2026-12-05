@@ -621,14 +621,18 @@ fn walk(
             continue;
         }
         // Admit only regular files (or symlinks pointing to regular files), skipping FIFOs,
-        // sockets, and device nodes that could stall the reader thread on Unix.
-        let regular = kind.is_file()
-            || (kind.is_symlink() && std::fs::metadata(&path).is_ok_and(|m| m.is_file()));
+        // sockets, and device nodes that could stall the reader thread on Unix. Reuse the target
+        // metadata for symlinks so replacing the target invalidates its cached summary key.
+        let target_meta = kind
+            .is_symlink()
+            .then(|| std::fs::metadata(&path).ok())
+            .flatten();
+        let regular = kind.is_file() || target_meta.as_ref().is_some_and(|m| m.is_file());
         if !regular || !is_replay(&path) {
             continue;
         }
-        // On Windows the listing's own record: the file isn't opened.
-        let meta = e.metadata().ok();
+        // On Windows the listing's own record: the file isn't opened (except symlinks above).
+        let meta = target_meta.or_else(|| e.metadata().ok());
         let written = meta.as_ref().and_then(|m| m.modified().ok());
         let name = e.file_name().to_string_lossy().into_owned();
         let date = date_of_name(&name)
@@ -817,21 +821,22 @@ impl Reader {
 const VIEW_THROTTLE: Duration = Duration::from_millis(250);
 
 /// Background directory walker so opening the Recordings tab never freezes the UI thread on
-/// cold HDDs, OneDrive folders, or network shares.
+/// cold HDDs, OneDrive folders, network shares, or initial index loading.
 struct Lister {
     seq: u64,
     folder: PathBuf,
-    done: mpsc::Receiver<std::io::Result<Listed>>,
+    done: mpsc::Receiver<(std::io::Result<Listed>, Option<Index>)>,
 }
 
 impl Lister {
-    fn start(seq: u64, folder: PathBuf) -> Option<Lister> {
+    fn start(seq: u64, folder: PathBuf, index_file: Option<PathBuf>) -> Option<Lister> {
         let (tx, done) = mpsc::channel();
         let target = folder.clone();
         std::thread::Builder::new()
             .name("recordings list".into())
             .spawn(move || {
-                let _ = tx.send(list(&target));
+                let loaded_index = index_file.as_deref().map(Index::load);
+                let _ = tx.send((list(&target), loaded_index));
             })
             .ok()?;
         Some(Lister { seq, folder, done })
@@ -899,22 +904,27 @@ impl Default for Recordings {
     }
 }
 
-/// Background worker that writes `recordings-index.txt` off the UI thread and joins cleanly on
-/// drop.
+/// Snapshot sent to [`IndexSaver`] so sorting, text formatting, and atomic file I/O all run off
+/// the UI thread.
+type IndexRows = Vec<(PathBuf, Key, std::sync::Arc<Summary>)>;
+
+/// Background worker that sorts, formats, and writes `recordings-index.txt` off the UI thread and
+/// joins cleanly on drop.
 #[derive(Default)]
 struct IndexSaver {
-    tx: Option<mpsc::Sender<(PathBuf, String)>>,
+    tx: Option<mpsc::Sender<(PathBuf, IndexRows)>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl IndexSaver {
-    fn write(&mut self, file: PathBuf, text: String) {
+    fn write(&mut self, file: PathBuf, mut rows: IndexRows) {
         if self.tx.is_none() {
-            let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
+            let (tx, rx) = mpsc::channel::<(PathBuf, IndexRows)>();
             match std::thread::Builder::new()
                 .name("recordings index".into())
                 .spawn(move || {
-                    while let Ok((file, text)) = rx.recv() {
+                    while let Ok((file, mut rows)) = rx.recv() {
+                        let text = Index::format_rows(&mut rows);
                         Index::write_file(&file, &text);
                     }
                 }) {
@@ -923,14 +933,16 @@ impl IndexSaver {
                     self.thread = Some(handle);
                 }
                 Err(_) => {
+                    let text = Index::format_rows(&mut rows);
                     Index::write_file(&file, &text);
                     return;
                 }
             }
         }
         if let Some(tx) = &self.tx
-            && let Err(mpsc::SendError((file, text))) = tx.send((file, text))
+            && let Err(mpsc::SendError((file, mut rows))) = tx.send((file, rows))
         {
+            let text = Index::format_rows(&mut rows);
             Index::write_file(&file, &text);
         }
     }
@@ -975,8 +987,8 @@ impl Drop for Store {
         if let (Some(index), Some(Some(file))) = (&mut self.index, &self.file)
             && index.dirty
         {
-            let text = index.prepare_save(Path::new(""), false, |_| true);
-            self.saver.write(file.clone(), text);
+            let rows = index.snapshot_for_save(Path::new(""), false, |_| true);
+            self.saver.write(file.clone(), rows);
         }
         self.saver.finish();
     }
@@ -991,9 +1003,16 @@ impl Recordings {
         self.stale = true;
     }
 
-    /// The replay chosen to play: none while the chosen one is refused (`Recordings::refusal`).
+    /// The replay chosen to play: none if not in the current listing or while refused
+    /// (`Recordings::refusal`).
     pub fn chosen(&self) -> Option<&Path> {
-        self.chosen.as_deref().filter(|_| self.refusal().is_none())
+        let chosen = self.chosen.as_deref()?;
+        let entry = self.entries.iter().find(|e| e.path == chosen)?;
+        entry
+            .summary()
+            .and_then(|s| s.refused.as_deref())
+            .is_none()
+            .then_some(chosen)
     }
 
     /// Why the chosen replay can't be played, once its row is read.
@@ -1015,7 +1034,8 @@ impl Recordings {
         !self.search.trim().is_empty() || self.sort != Sort::Date
     }
 
-    /// The index, read from the cache folder the first time.
+    /// The index, read from the cache folder the first time (fallback when background loading did
+    /// not populate it first).
     fn index(&mut self) -> &mut Index {
         let store = &mut self.store;
         let file = store
@@ -1037,12 +1057,22 @@ impl Recordings {
         if index.dirty {
             let prune = !self.truncated && !self.incomplete;
             let found: HashSet<&Path> = self.entries.iter().map(|e| e.path.as_path()).collect();
-            let text = index.prepare_save(listed, prune, |p| found.contains(p));
-            self.store.saver.write(file.clone(), text);
+            let rows = index.snapshot_for_save(listed, prune, |p| found.contains(p));
+            self.store.saver.write(file.clone(), rows);
         }
     }
 
-    fn apply_listed(&mut self, folder: PathBuf, res: std::io::Result<Listed>) {
+    fn apply_listed(
+        &mut self,
+        folder: PathBuf,
+        res: std::io::Result<Listed>,
+        loaded_index: Option<Index>,
+    ) {
+        if self.store.index.is_none()
+            && let Some(idx) = loaded_index
+        {
+            self.store.index = Some(idx);
+        }
         self.listed = Some(folder);
         self.reader = None;
         self.queued = None;
@@ -1062,9 +1092,15 @@ impl Recordings {
                 self.truncated = listed.truncated;
                 self.incomplete = listed.incomplete;
                 self.error = None;
+                if let Some(chosen) = &self.chosen
+                    && !self.entries.iter().any(|e| &e.path == chosen)
+                {
+                    self.chosen = None;
+                }
             }
             Err(e) => {
                 self.entries.clear();
+                self.chosen = None;
                 self.total = 0;
                 self.truncated = false;
                 self.incomplete = true;
@@ -1095,9 +1131,9 @@ impl Recordings {
         if let Some(res) = got {
             let lister = self.lister.take().expect("lister");
             if lister.seq == self.list_seq
-                && let Some(res) = res
+                && let Some((res, loaded_index)) = res
             {
-                self.apply_listed(lister.folder, res);
+                self.apply_listed(lister.folder, res, loaded_index);
             }
         }
     }
@@ -1114,6 +1150,7 @@ impl Recordings {
         self.stale = false;
         if self.listed.as_deref() != Some(folder) {
             self.listed = None;
+            self.chosen = None;
             self.entries.clear();
             self.total = 0;
             self.truncated = false;
@@ -1124,13 +1161,21 @@ impl Recordings {
             self.view.clear();
         }
         self.list_seq = self.list_seq.wrapping_add(1);
-        if let Some(lister) = Lister::start(self.list_seq, folder.to_owned()) {
+        let load_index = if self.store.index.is_none() {
+            self.store
+                .file
+                .get_or_insert_with(|| crate::pipelines::dir().map(|d| d.join(index::FILE)))
+                .clone()
+        } else {
+            None
+        };
+        if let Some(lister) = Lister::start(self.list_seq, folder.to_owned(), load_index) {
             self.lister = Some(lister);
         } else {
             // Thread spawn failed: fall back synchronously rather than leaving the tab empty.
             self.lister = None;
             let res = list(folder);
-            self.apply_listed(folder.to_owned(), res);
+            self.apply_listed(folder.to_owned(), res, None);
         }
     }
 
@@ -1138,11 +1183,11 @@ impl Recordings {
     fn list_sync(&mut self, folder: &Path) {
         self.list_if_needed(folder);
         if let Some(lister) = self.lister.take() {
-            let res = lister
+            let (res, loaded_index) = lister
                 .done
                 .recv_timeout(Duration::from_secs(60))
                 .expect("lister finished");
-            self.apply_listed(lister.folder, res);
+            self.apply_listed(lister.folder, res, loaded_index);
         }
     }
 

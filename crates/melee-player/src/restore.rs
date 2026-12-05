@@ -85,14 +85,18 @@ fn verified_cache() -> &'static Mutex<HashSet<VerifiedKey>> {
     CACHE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+fn write_stamp_for(rvz: &Path, (len, secs, nanos): (u64, u64, u32), crc32: u32) {
+    let stamp = format!("{len} {secs} {nanos} {crc32:08X}\n");
+    let _ = crate::pipelines::write_cache_atomic(&stamp_for(rvz), stamp.as_bytes());
+    verified_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((rvz.to_path_buf(), len, secs, nanos, crc32));
+}
+
 fn write_stamp(rvz: &Path, crc32: u32) {
-    if let Some((len, secs, nanos)) = file_identity(rvz) {
-        let stamp = format!("{len} {secs} {nanos} {crc32:08X}\n");
-        let _ = crate::pipelines::write_cache_atomic(&stamp_for(rvz), stamp.as_bytes());
-        verified_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((rvz.to_path_buf(), len, secs, nanos, crc32));
+    if let Some(id) = file_identity(rvz) {
+        write_stamp_for(rvz, id, crc32);
     }
 }
 
@@ -143,6 +147,17 @@ fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     if !rvz.is_file() {
         return None;
     }
+    if stamp_matches(&rvz, header.crc32) && melee_data::disc::Disc::open(&rvz).is_ok() {
+        return Some(rvz);
+    }
+    // Hold the same per-output lock as `write_rvz` before verifying, stamping, or invalidating
+    // so a concurrent restore's replacement is never unlinked or mis-stamped.
+    let Ok(_lock) = melee_data::nkit::try_lock_output(&rvz) else {
+        return None;
+    };
+    if !rvz.is_file() {
+        return None;
+    }
     let before = file_identity(&rvz);
     if let Err(e) = melee_data::disc::Disc::open(&rvz) {
         if !e.is_io() && file_identity(&rvz) == before {
@@ -155,8 +170,10 @@ fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     }
     match melee_data::nkit::verify_file(&rvz, header.crc32) {
         Ok(()) => {
-            if file_identity(&rvz) == before {
-                write_stamp(&rvz, header.crc32);
+            if let Some(id) = before
+                && file_identity(&rvz) == Some(id)
+            {
+                write_stamp_for(&rvz, id, header.crc32);
             }
             Some(rvz)
         }

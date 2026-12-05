@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::Summary;
@@ -43,7 +44,7 @@ impl Key {
 /// The summaries kept, by path.
 #[derive(Default)]
 pub struct Index {
-    kept: HashMap<PathBuf, (Key, Summary)>,
+    kept: HashMap<PathBuf, (Key, Arc<Summary>)>,
     /// Changed since it was read or last saved.
     pub dirty: bool,
 }
@@ -119,21 +120,21 @@ impl Index {
                     .collect(),
                 refused: Some(refused.to_owned()).filter(|r| !r.is_empty()),
             };
-            index
-                .kept
-                .insert(PathBuf::from(path), (Key { size, written }, summary));
+            index.kept.insert(
+                PathBuf::from(path),
+                (Key { size, written }, Arc::new(summary)),
+            );
         }
         index
     }
 
-    /// The index as its file keeps it.
-    pub fn text(&self) -> String {
-        let mut rows: Vec<(&PathBuf, &(Key, Summary))> = self.kept.iter().collect();
-        rows.sort_by_key(|(p, _)| *p);
+    /// Formats `rows` (sorted by path) into the on-disk text representation.
+    pub fn format_rows(rows: &mut [(PathBuf, Key, Arc<Summary>)]) -> String {
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::with_capacity(64 + rows.len() * 140);
         out.push_str(&header());
         out.push('\n');
-        for (path, (key, s)) in rows {
+        for (path, key, s) in rows.iter() {
             // A path that isn't Unicode can't be kept as text: it's read each time.
             let Some(path) = path.to_str().filter(|p| !p.contains(['\t', '\n', '\r'])) else {
                 continue;
@@ -160,6 +161,17 @@ impl Index {
         out
     }
 
+    /// The index as its file keeps it.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        let mut rows: Vec<(PathBuf, Key, Arc<Summary>)> = self
+            .kept
+            .iter()
+            .map(|(p, (k, s))| (p.clone(), *k, Arc::clone(s)))
+            .collect();
+        Self::format_rows(&mut rows)
+    }
+
     /// Reads the index from `file`: empty when there's none or it can't be read.
     pub fn load(file: &Path) -> Index {
         std::fs::read_to_string(file).map_or_else(|_| Index::default(), |t| Index::parse(&t))
@@ -170,20 +182,37 @@ impl Index {
     const MAX_ENTRIES: usize = 100_000;
 
     /// Prunes entries under `listed` missing from `found` (when `prune_listed` is true), enforces
+    /// the cross-folder cap, marks the index clean, and returns a lightweight Arc-shared snapshot
+    /// for sorting, serialization, and disk I/O off the UI thread.
+    pub fn snapshot_for_save(
+        &mut self,
+        listed: &Path,
+        prune_listed: bool,
+        found: impl Fn(&Path) -> bool,
+    ) -> Vec<(PathBuf, Key, Arc<Summary>)> {
+        if prune_listed {
+            self.kept.retain(|p, _| !p.starts_with(listed) || found(p));
+        }
+        self.enforce_cap(listed, Self::MAX_ENTRIES);
+        self.dirty = false;
+        self.kept
+            .iter()
+            .map(|(p, (k, s))| (p.clone(), *k, Arc::clone(s)))
+            .collect()
+    }
+
+    /// Prunes entries under `listed` missing from `found` (when `prune_listed` is true), enforces
     /// the cross-folder cap, marks the index clean, and serializes its text ready to write
     /// asynchronously.
+    #[cfg(test)]
     pub fn prepare_save(
         &mut self,
         listed: &Path,
         prune_listed: bool,
         found: impl Fn(&Path) -> bool,
     ) -> String {
-        if prune_listed {
-            self.kept.retain(|p, _| !p.starts_with(listed) || found(p));
-        }
-        self.enforce_cap(listed, Self::MAX_ENTRIES);
-        self.dirty = false;
-        self.text()
+        let mut rows = self.snapshot_for_save(listed, prune_listed, found);
+        Self::format_rows(&mut rows)
     }
 
     fn enforce_cap(&mut self, keep_folder: &Path, cap: usize) {
@@ -224,13 +253,14 @@ impl Index {
         self.kept
             .get(path)
             .filter(|(k, _)| *k == key)
-            .map(|(_, s)| s)
+            .map(|(_, s)| s.as_ref())
     }
 
     /// Keeps `path`'s summary.
     pub fn put(&mut self, path: &Path, key: Key, s: &Summary) {
         if self.get(path, key) != Some(s) {
-            self.kept.insert(path.to_owned(), (key, s.clone()));
+            self.kept
+                .insert(path.to_owned(), (key, Arc::new(s.clone())));
             self.dirty = true;
         }
     }

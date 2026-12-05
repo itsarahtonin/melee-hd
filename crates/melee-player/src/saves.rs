@@ -444,10 +444,6 @@ fn verdict_words(v: &Verdict) -> &'static str {
 /// untouched.
 pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     let previous = read_dir(dir);
-    let previous_lower: BTreeMap<String, String> = previous
-        .keys()
-        .map(|k| (k.to_ascii_lowercase(), k.clone()))
-        .collect();
     let import_lower: std::collections::BTreeSet<String> = import
         .files
         .keys()
@@ -471,9 +467,6 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
             melee_save::card::write_atomic(&tmp_bak, old_bytes)?;
             staged_baks.push((tmp_bak, final_bak));
         }
-        if active_save_damaged {
-            let _ = quarantine_damaged(dir, SAVE_FILE);
-        }
         // Remove omitted old files (matching case-insensitively so case-only replacements on
         // Windows/macOS never delete the newly written file afterward).
         for name in previous.keys() {
@@ -490,7 +483,7 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
         }
         for (name, bytes) in &import.files {
             write_without_backup(dir, name, bytes)?;
-            if !previous_lower.contains_key(&name.to_ascii_lowercase()) {
+            if !previous.contains_key(name) {
                 written_new.push(name.clone());
             }
         }
@@ -580,6 +573,27 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
     }
     for (prev_bak, _) in displaced_baks {
         let _ = std::fs::remove_file(prev_bak);
+    }
+    // Quarantine the damaged previous save only after the new primaries and backups commit, so a
+    // failed import rollback never leaves duplicate `.damaged-*` copies in `backups/`.
+    if active_save_damaged
+        && let Some(damaged_bytes) = previous.get(SAVE_FILE)
+        && std::fs::create_dir_all(&backup_dir).is_ok()
+    {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for seq in 0u32..1000 {
+            let dest = if seq == 0 {
+                backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}"))
+            } else {
+                backup_dir.join(format!("{SAVE_FILE}.damaged-{stamp}-{seq}"))
+            };
+            if !dest.exists() {
+                let _ = melee_save::card::write_atomic(&dest, damaged_bytes);
+                break;
+            }
+        }
     }
     Ok(())
 }

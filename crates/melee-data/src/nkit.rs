@@ -845,6 +845,54 @@ fn verify_file_with(
     check(crc.finalize(), recorded)
 }
 
+/// Exclusive per-output cache lock shared between NKit restores and cached-RVZ validation so
+/// concurrent processes never race verification/invalidation against a fresh RVZ publication.
+pub struct OutputLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl Drop for OutputLock {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            // On Unix, unlink while still holding the exclusive lock so no sibling process can
+            // lock the unlinked inode and pass the acquire-side inode check.
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&self.path);
+                let _ = f.unlock();
+                drop(f);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = f.unlock();
+                drop(f);
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Acquires the exclusive per-output lock for `out`, returning `Ok(None)` when the filesystem
+/// does not support locking, or `Err(NKitError::Io(WouldBlock))` when another process holds it.
+pub fn try_lock_output(out: &Path) -> Result<Option<OutputLock>, NKitError> {
+    let file_name = out
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let dir = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut lock_name = OsString::from(".");
+    lock_name.push(file_name);
+    lock_name.push(".lock");
+    let lock_path = dir.join(lock_name);
+    Ok(acquire_restore_lock(&lock_path)?.map(|file| OutputLock {
+        file: Some(file),
+        path: lock_path,
+    }))
+}
+
 impl Restored {
     /// Writes the restored disc as an RVZ at `out`, checked: the RVZ as written, read back whole,
     /// against the CRC32 NKit recorded, which checks the restoring and the writing at once.
@@ -887,39 +935,7 @@ impl Restored {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-
-        struct RestoreLock {
-            file: Option<std::fs::File>,
-            path: PathBuf,
-        }
-        impl Drop for RestoreLock {
-            fn drop(&mut self) {
-                if let Some(f) = self.file.take() {
-                    // On Unix, unlink while still holding the exclusive lock so no sibling
-                    // process can lock the unlinked inode and pass the acquire-side inode check.
-                    #[cfg(unix)]
-                    {
-                        let _ = std::fs::remove_file(&self.path);
-                        let _ = f.unlock();
-                        drop(f);
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = f.unlock();
-                        drop(f);
-                        let _ = std::fs::remove_file(&self.path);
-                    }
-                }
-            }
-        }
-        let mut lock_name = OsString::from(".");
-        lock_name.push(file_name);
-        lock_name.push(".lock");
-        let lock_path = dir.join(lock_name);
-        let _restore_lock = acquire_restore_lock(&lock_path)?.map(|file| RestoreLock {
-            file: Some(file),
-            path: lock_path,
-        });
+        let _restore_lock = try_lock_output(out)?;
 
         let recorded = self.header().crc32;
         let disc = self.into_disc()?;
