@@ -213,6 +213,9 @@ struct PrefetchState {
 /// so bulk submenu and trophy loads never block the simulation tick or starve the audio ring.
 pub struct Prefetch {
     queued: std::collections::HashSet<String>,
+    /// Entries queued before an in-progress scene transition; cleared when consumed or
+    /// re-requested by the incoming scene, and swept at [`Prefetch::end_scene_transition`].
+    stale: std::collections::HashSet<String>,
     state: std::sync::Arc<std::sync::Mutex<PrefetchState>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: Option<std::sync::mpsc::Sender<String>>,
@@ -229,6 +232,7 @@ impl Prefetch {
     pub fn new() -> Self {
         Self {
             queued: std::collections::HashSet::new(),
+            stale: std::collections::HashSet::new(),
             state: std::sync::Arc::new(std::sync::Mutex::new(PrefetchState::default())),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tx: None,
@@ -304,9 +308,11 @@ impl Prefetch {
         }
     }
 
-    /// Queues `path` for background reading if not already queued.
+    /// Queues `path` for background reading if not already queued, clearing any stale scene
+    /// transition mark so a file re-requested for the incoming scene stays alive.
     pub fn request(&mut self, disc: &Disc, path: &str) {
         let path = path.trim_start_matches('/');
+        self.stale.remove(path);
         if self.queued.contains(path) {
             return;
         }
@@ -326,19 +332,32 @@ impl Prefetch {
     /// read took over), so late worker completions never stay resident in memory.
     pub fn cancel(&mut self, path: &str) {
         let path = path.trim_start_matches('/');
+        self.stale.remove(path);
         self.queued.remove(path);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.wanted.remove(path);
         st.ready.remove(path);
     }
 
-    /// Releases all unconsumed prefetched files and cancels pending requests (e.g. on scene
-    /// transition so leaving Trophy Lottery/Gallery or Sound Test frees unused buffers).
-    pub fn clear(&mut self) {
-        self.queued.clear();
+    /// Marks every currently queued prefetch stale at the start of a scene transition so files
+    /// prefetched for the incoming scene (e.g. the opening movie) survive its load barrier.
+    pub fn begin_scene_transition(&mut self) {
+        self.stale.extend(self.queued.iter().cloned());
+    }
+
+    /// Releases every prefetch still marked stale after the incoming scene has finished entering
+    /// (neither consumed nor re-requested during the transition).
+    pub fn end_scene_transition(&mut self) {
+        if self.stale.is_empty() {
+            return;
+        }
+        let stale = std::mem::take(&mut self.stale);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.wanted.clear();
-        st.ready.clear();
+        for path in stale {
+            self.queued.remove(&path);
+            st.wanted.remove(&path);
+            st.ready.remove(&path);
+        }
     }
 
     /// Non-blocking check whether `path`'s bytes or pre-parsed archive are ready in memory (tests).
@@ -364,6 +383,7 @@ impl Prefetch {
         st.ready.remove(path);
         st.wanted.remove(path);
         self.queued.remove(path);
+        self.stale.remove(path);
         Some((entrynum, bytes_len, archive))
     }
 
@@ -381,6 +401,7 @@ impl Prefetch {
         }
         st.wanted.remove(path);
         self.queued.remove(path);
+        self.stale.remove(path);
         Some(DiscFile { entrynum, bytes })
     }
 
@@ -393,6 +414,7 @@ impl Prefetch {
         if entry.bytes.is_none() {
             st.ready.remove(path);
         }
+        self.stale.remove(path);
         Some(tail)
     }
 }
@@ -504,9 +526,15 @@ impl session::Console for Live<'_> {
         }
     }
 
-    fn cancel_prefetches(&mut self) {
+    fn begin_scene_transition(&mut self) {
         if let Some(p) = self.prefetch.as_deref_mut() {
-            p.clear();
+            p.begin_scene_transition();
+        }
+    }
+
+    fn end_scene_transition(&mut self) {
+        if let Some(p) = self.prefetch.as_deref_mut() {
+            p.end_scene_transition();
         }
     }
 
@@ -925,14 +953,33 @@ mod tests {
         assert_eq!(ssm.bytes, disc.read_file(&raw_file).unwrap());
         assert!(!prefetch.is_ready(&raw_file));
 
-        // `clear()` drops any ready or queued prefetch entries on scene transition.
+        // Scene transition mark-and-sweep: files consumed or re-requested during the transition
+        // (e.g. MemCard -> ProgressiveScan -> OpeningMovie) survive, while unconsumed prefetches
+        // (e.g. abandoned Trophy Lottery models) are freed at `end_scene_transition()`.
         prefetch.request(&disc, &raw_file);
+        prefetch.request(&disc, "SdRst.usd");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !prefetch.is_ready(&raw_file) {
+        while !(prefetch.is_ready(&raw_file) && prefetch.is_ready("SdRst.usd")) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        prefetch.clear();
+        prefetch.begin_scene_transition();
+        // Incoming scene consumes `SdRst.usd` and re-requests `raw_file` across an intermediate
+        // scene, while a third file goes unconsumed.
+        let keep_archive = prefetch.take_archive("SdRst.usd");
+        assert!(
+            keep_archive.is_some(),
+            "next-scene archive must survive begin_scene_transition"
+        );
+        prefetch.request(&disc, &raw_file);
+        prefetch.end_scene_transition();
+        assert!(
+            prefetch.is_ready(&raw_file),
+            "re-requested prefetch must survive end_scene_transition"
+        );
+        // On a subsequent transition that neither consumes nor re-requests `raw_file`, it is swept.
+        prefetch.begin_scene_transition();
+        prefetch.end_scene_transition();
         assert!(!prefetch.is_ready(&raw_file) && prefetch.take_file(&raw_file).is_none());
 
         // Queue many files then drop immediately; `stop` flag must prevent hanging until queue drains.

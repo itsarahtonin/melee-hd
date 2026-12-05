@@ -210,6 +210,73 @@ pub(crate) fn swap_fitting_spare<T>(buf: &mut Vec<T>, spares: &mut Vec<Vec<T>>, 
     }
 }
 
+/// Rearranges backing `Vec<E>` buffers across `dst[..shared]` (and `spares`) before `clone_from`
+/// so arbitrary k-way capacity permutations (e.g. `[16, 8, 4]` -> `[8, 4, 16]`) reuse existing
+/// allocations with zero heap allocations. Fast-paths in O(shared) when every slot already fits.
+pub(crate) fn match_slot_capacities<T, E>(
+    dst: &mut [T],
+    src: &[T],
+    spares: &mut Vec<Vec<E>>,
+    mut vec_mut: impl FnMut(&mut T) -> &mut Vec<E>,
+    mut src_len: impl FnMut(&T) -> usize,
+) {
+    let shared = dst.len().min(src.len());
+    if (0..shared).all(|i| vec_mut(&mut dst[i]).capacity() >= src_len(&src[i])) {
+        return;
+    }
+    // Greedy largest-need-first matching with largest available capacity (Hall's optimal 1D
+    // matching): fixes up to 64 slots in-place without allocating a scratch vector.
+    let tracked = shared.min(64);
+    let mut fixed = 0u64;
+    for _ in 0..tracked {
+        let mut target = None;
+        let mut max_need = 0usize;
+        for (i, s) in src.iter().enumerate().take(tracked) {
+            if fixed & (1u64 << i) != 0 {
+                continue;
+            }
+            let need = src_len(s);
+            if target.is_none() || need > max_need {
+                target = Some(i);
+                max_need = need;
+            }
+        }
+        let Some(i) = target else { break };
+        fixed |= 1u64 << i;
+        let cur_cap = vec_mut(&mut dst[i]).capacity();
+        // Find the largest available capacity among `i` and all remaining unfixed slots.
+        let mut best_idx = i;
+        let mut best_cap = cur_cap;
+        for (j, slot) in dst.iter_mut().enumerate().take(tracked) {
+            if j == i || fixed & (1u64 << j) != 0 {
+                continue;
+            }
+            let cap = vec_mut(slot).capacity();
+            if cap > best_cap {
+                best_cap = cap;
+                best_idx = j;
+            }
+        }
+        if best_cap >= max_need {
+            if best_idx != i {
+                let (lo, hi) = if i < best_idx {
+                    (i, best_idx)
+                } else {
+                    (best_idx, i)
+                };
+                let (left, right) = dst.split_at_mut(hi);
+                std::mem::swap(vec_mut(&mut left[lo]), vec_mut(&mut right[0]));
+            }
+        } else {
+            swap_fitting_spare(vec_mut(&mut dst[i]), spares, max_need);
+        }
+    }
+    for i in tracked..shared {
+        let needed = src_len(&src[i]);
+        swap_fitting_spare(vec_mut(&mut dst[i]), spares, needed);
+    }
+}
+
 /// Defines a 4-byte HSD pool handle backed by [`NonMaxU32`] so `Option<Id>` occupies 4 bytes via
 /// Rust's niche optimization while preserving identical `Debug` output and `StateEq` hashes/diffs.
 #[macro_export]

@@ -202,9 +202,14 @@ pub trait Console {
     /// console to read and pre-parse it on a background thread before a deterministic barrier
     /// tick ingests it.
     fn prefetch(&mut self, _path: &str) {}
-    /// Releases any unconsumed background prefetches on scene transition so leaving a menu
-    /// without hitting its barrier does not retain unused files for the rest of the session.
-    fn cancel_prefetches(&mut self) {}
+    /// Marks existing background prefetches stale at the start of a scene transition so files
+    /// prefetched for the incoming scene (such as the opening movie) survive its load barrier
+    /// while unconsumed prefetches from abandoned submenus are swept at
+    /// [`Console::end_scene_transition`].
+    fn begin_scene_transition(&mut self) {}
+    /// Releases any background prefetches still marked stale after the next scene has entered
+    /// (neither consumed nor re-requested during the transition).
+    fn end_scene_transition(&mut self) {}
     /// Returns an off-thread pre-parsed `.dat`/`.usd` archive `(entrynum, byte_len, archive)` if
     /// already cached by the host prefetcher, avoiding synchronous disc read and parse work at
     /// deterministic load barriers without changing `ArchiveId` assignment order or `StateEq`.
@@ -872,7 +877,7 @@ impl Session {
         self.preload_image_digest = None;
         self.trophy_models_all_present = None;
         self.trophy_models_prefetched = None;
-        console.cancel_prefetches();
+        console.begin_scene_transition();
         // 1. End the current scene in three steps: run the scene's `on_exit` first (e.g.
         //    `charsel_on_exit`, which queues background character `.ssm` banks), load wanted banks
         //    before the mode state's `on_exit` runs (1P CSS exits call `load_announcer_bank` ->
@@ -973,6 +978,7 @@ impl Session {
             .is_none()
         {
             self.hand_off(console);
+            console.end_scene_transition();
             return;
         }
 
@@ -1036,6 +1042,7 @@ impl Session {
         //    entry, before `begin_scene_loop` advances the audio timeline.
         self.load_wanted_banks(console);
         self.read_song(console);
+        console.end_scene_transition();
         let lent = self.game.lend_model();
         let mut r = Running {
             game: &mut self.game,

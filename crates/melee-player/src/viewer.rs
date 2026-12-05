@@ -280,6 +280,12 @@ impl Ahead {
     pub fn start(s: &Session, every: u64, end: u64, lowest: bool) -> Option<Ahead> {
         use std::sync::atomic::{AtomicBool, AtomicU64};
         let replay = s.replay.clone()?;
+        // Never build ahead on a live/growing comm replay: its snapshot can contain unfinalized
+        // rolled-back frames that the foreground waits to finalize, and foreground playback does
+        // not overwrite already-inserted keyframes.
+        if s.cli.is_some() && !replay.game_ended && replay.raw_live {
+            return None;
+        }
         let Run::Match(_) = &s.run else { return None };
         let mut run = s.run.clone();
         run.game_mut().audio.mix = s.game().audio.mix.clone();
@@ -562,13 +568,24 @@ pub struct Position {
     pub last: i32,
 }
 
+/// Last frame index the viewer exposes for seeking: the replay's highest stored frame, capped at
+/// the finalized edge ([`crate::comm::playable_latest`]) when mirroring a live Slippi comm stream.
+fn viewer_last(r: &melee_slippi::Replay, is_cli: bool) -> Option<i32> {
+    let last_frame = *r.frames.keys().next_back()?;
+    if is_cli {
+        Some(last_frame.min(crate::comm::playable_latest(r)))
+    } else {
+        Some(last_frame)
+    }
+}
+
 impl Viewer {
     /// A viewer for the replay `s` plays, before its first tick: its start kept as the first
     /// keyframe.
     pub fn new(s: &Session) -> Option<Viewer> {
         let r = s.replay.as_ref()?;
         let first = *r.frames.keys().next()?;
-        let last = *r.frames.keys().next_back()?;
+        let last = viewer_last(r, s.cli.is_some())?.max(first);
         let mut v = Viewer {
             keyframes: Keyframes::new(KEYFRAME_TICKS, MAX_KEYFRAMES),
             ahead: None,
@@ -663,13 +680,10 @@ impl Viewer {
         (i64::from(self.last) + 1 + self.offset).max(1) as u64
     }
 
-    /// Syncs the replay's latest frame when mirroring a live Slippi comm stream.
+    /// Syncs the replay's latest finalized frame when mirroring a live Slippi comm stream.
     fn sync_last(&mut self, s: &Session) {
         if s.cli.is_some()
-            && let Some(last) = s
-                .replay
-                .as_ref()
-                .and_then(|r| r.frames.keys().next_back().copied())
+            && let Some(last) = s.replay.as_ref().and_then(|r| viewer_last(r, true))
         {
             self.last = self.last.max(last);
         }
@@ -1257,6 +1271,8 @@ const PAD_REPEAT: Duration = Duration::from_millis(100);
 #[derive(Default)]
 pub struct Pads {
     held: [u16; 4],
+    /// Bitmask of controller ports (`0..4`) that initiated rewind via a fresh Left press.
+    rewinding: u8,
     /// The repeating button held, and when it repeats.
     repeat: [Option<(u16, Instant)>; 4],
 }
@@ -1279,6 +1295,13 @@ impl Pads {
             self.held[i] = b;
             self.repeat[i] = None;
         }
+        self.rewinding = 0;
+    }
+
+    /// Clears tracked active rewind ports when rewind is cancelled externally (focus loss or
+    /// settings panel open).
+    pub fn clear_rewind(&mut self) {
+        self.rewinding = 0;
     }
 
     /// The controls from the controllers as read at `now`.
@@ -1294,14 +1317,24 @@ impl Pads {
                 (BUTTON_UP, Control::Faster),
                 (BUTTON_DOWN, Control::Slower),
                 (BUTTON_START, Control::Settings),
-                (BUTTON_LEFT, Control::Rewind(true)),
             ] {
                 if pressed & bit != 0 {
                     out.push(c);
                 }
             }
-            if released & BUTTON_LEFT != 0 {
-                out.push(Control::Rewind(false));
+            let port_bit = 1u8 << i;
+            if pressed & BUTTON_LEFT != 0 {
+                let was_empty = self.rewinding == 0;
+                self.rewinding |= port_bit;
+                if was_empty {
+                    out.push(Control::Rewind(true));
+                }
+            }
+            if released & BUTTON_LEFT != 0 && self.rewinding & port_bit != 0 {
+                self.rewinding &= !port_bit;
+                if self.rewinding == 0 {
+                    out.push(Control::Rewind(false));
+                }
             }
             for (bit, c) in [
                 (BUTTON_RIGHT, Control::Step),
@@ -1591,6 +1624,46 @@ mod tests {
         let mut gone = pad(BUTTON_A);
         gone[1].err = ERR_NO_CONTROLLER;
         assert_eq!(p.read(&gone, ms(1850)), vec![]);
+
+        // Multi-port rewind tracking: a port that already held Left on reset releasing Left must
+        // not emit Rewind(false) or cancel another port's active rewind, and releasing one of two
+        // actively rewinding ports keeps rewinding until the last port releases.
+        let pads_of = |p0: u16, p1: u16| -> [PadStatus; 4] {
+            let mut ps = [PadStatus {
+                err: ERR_NO_CONTROLLER,
+                ..PadStatus::default()
+            }; 4];
+            ps[0] = PadStatus {
+                button: p0,
+                ..PadStatus::default()
+            };
+            ps[1] = PadStatus {
+                button: p1,
+                ..PadStatus::default()
+            };
+            ps
+        };
+        let mut mp = Pads::default();
+        mp.reset(&pads_of(BUTTON_LEFT, 0));
+        // Port 0 already held Left at reset; port 1 starts rewinding.
+        assert_eq!(
+            mp.read(&pads_of(BUTTON_LEFT, BUTTON_LEFT), ms(1900)),
+            vec![Control::Rewind(true)]
+        );
+        // Port 0 releases its pre-held Left: port 1's rewind must NOT stop.
+        assert_eq!(mp.read(&pads_of(0, BUTTON_LEFT), ms(1910)), vec![]);
+        // Port 0 freshly presses Left while port 1 still holds Left: no duplicate Rewind(true).
+        assert_eq!(
+            mp.read(&pads_of(BUTTON_LEFT, BUTTON_LEFT), ms(1920)),
+            vec![]
+        );
+        // Port 1 releases Left while port 0 still holds Left: still rewinding.
+        assert_eq!(mp.read(&pads_of(BUTTON_LEFT, 0), ms(1930)), vec![]);
+        // Port 0 (the last active rewind source) releases Left: now Rewind(false) fires.
+        assert_eq!(
+            mp.read(&pads_of(0, 0), ms(1940)),
+            vec![Control::Rewind(false)]
+        );
     }
 
     #[test]
@@ -1741,6 +1814,26 @@ mod tests {
         assert_eq!(v.last, full_last);
         assert_eq!(v.end(), target);
         assert_eq!(v.seek.map(|seek| seek.target), Some(target));
+
+        // On a live `raw_live` comm replay with bookend finalization, `Ahead::start` stays off so
+        // seeks never capture rolled-back inputs, and `Viewer::new` clamps `last` to finalized.
+        let mut live = bench_replay("fox-fox-fd.slp");
+        live.frames.retain(|&f, _| f <= 20);
+        live.game_ended = false;
+        live.raw_live = true;
+        live.version = [3, 14, 0, 0];
+        live.has_bookend_finalization = true;
+        live.latest_index = 20;
+        live.latest_finalized_frame = Some(12);
+        let cli2 = Box::new(crate::comm::Player::new(
+            "comm.json",
+            false,
+            Box::new(std::io::sink()),
+        ));
+        let s_live = dummy_session(live, Some(cli2));
+        let v_live = Viewer::new(&s_live).expect("live viewer");
+        assert_eq!(v_live.last, 12);
+        assert!(Ahead::start(&s_live, KEYFRAME_TICKS, 100, false).is_none());
     }
 
     /// A Pokémon Stadium replay starts with `stadium == true` at tick 0 so an immediate seek

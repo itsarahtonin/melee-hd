@@ -341,6 +341,13 @@ impl Drop for Session {
         if let Some(p) = &mut self.console {
             p.replay_saver.finish();
         }
+        if let (Some(p), power::Run::Console(s)) = (&mut self.console, &self.run)
+            && let (Some(k), Some(card)) = (&mut p.kept, s.card.as_ref().and_then(|c| c.card()))
+        {
+            for name in k.flush_on_exit(card) {
+                eprintln!("saved {name}");
+            }
+        }
         if let (Some(p), power::Run::Console(s)) = (&self.console, &self.run)
             && let Some(path) = &p.card_after
             && let Some(card) = s.card.as_ref().and_then(|c| c.card())

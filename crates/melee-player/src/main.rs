@@ -4177,6 +4177,7 @@ impl App {
     /// Ends an active replay-viewer rewind (for focus loss or opening the settings panel, where
     /// the key or button release will not reach the viewer).
     fn cancel_rewind(&mut self) {
+        self.viewer_pads.clear_rewind();
         if self.viewer.as_ref().is_some_and(|v| v.rewinding.is_some()) {
             self.viewer_control(viewer::Control::Rewind(false));
         }

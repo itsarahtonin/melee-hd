@@ -242,6 +242,60 @@ impl Kept {
         written
     }
 
+    /// Bounded final flush called on clean session shutdown: bypasses per-tick retry backoff,
+    /// retries briefly if an external import holds the folder lock (`WouldBlock`), and writes
+    /// sibling `.unsaved-*` recovery files if the canonical save still cannot be updated.
+    pub fn flush_on_exit(&mut self, card: &Card) -> Vec<String> {
+        self.flush_on_exit_with_budget(card, Duration::from_millis(500))
+    }
+
+    fn flush_on_exit_with_budget(&mut self, card: &Card, budget: Duration) -> Vec<String> {
+        let write_gen = card.write_gen();
+        if self.last_write_gen == Some(write_gen) && self.retry_after.is_none() {
+            return Vec::new();
+        }
+        self.retry_after = None;
+        let deadline = Instant::now() + budget;
+        let mut all_written = Vec::new();
+        loop {
+            let (written, all_ok) = self.update_inner(card.image());
+            all_written.extend(written);
+            if all_ok {
+                self.last_write_gen = Some(write_gen);
+                return all_written;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25).min(deadline - now));
+        }
+        // Canonical save still could not be written (e.g. lock stayed held or I/O error): write a
+        // sibling recovery copy for each unpersisted changed file so clean shutdown never drops it.
+        let now = files_of(card.image());
+        for (name, bytes) in &now {
+            if self.files.get(name) == Some(bytes) {
+                continue;
+            }
+            let pending_hash = fnv1a_64(bytes);
+            if self.saved_recovery.get(name) != Some(&pending_hash) {
+                match write_pending_recovery(&self.dir, name, bytes) {
+                    Ok(()) => {
+                        self.saved_recovery.insert(name.clone(), pending_hash);
+                        eprintln!(
+                            "couldn't update save {name} on exit; wrote recovery copy in {}",
+                            self.dir.display()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("couldn't write exit recovery copy for {name}: {e}");
+                    }
+                }
+            }
+        }
+        all_written
+    }
+
     /// Writes what the card changed since the last call: each changed file whole, the old one
     /// kept in the backups, and a file the card no longer holds moved there. Returns the names
     /// written. Any file that fails to write or move stays unacknowledged so a subsequent call
@@ -1563,5 +1617,39 @@ mod tests {
             .collect();
         assert_eq!(recoveries.len(), 1);
         let _ = std::fs::remove_dir_all(&dir3);
+
+        // Case 4: `flush_on_exit` bypasses tick retry backoff once a transient import lock clears,
+        // and falls back to a `.unsaved-*` recovery file if the lock remains held past budget.
+        let dir4 =
+            std::env::temp_dir().join(format!("melee-hd-kept-exit-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir4);
+        std::fs::create_dir_all(&dir4).unwrap();
+        let (img4, mut kept4) = Kept::open(&dir4);
+        let mut card4 = Card::from_image(img4).unwrap();
+        insert_gci(&mut card4);
+        let lock = try_acquire_import_lock(&dir4).expect("acquire import lock");
+        // Tick update hits `WouldBlock` and arms `RETRY_BACKOFF`.
+        assert!(kept4.update_card(&card4).is_empty());
+        assert!(kept4.retry_after.is_some());
+        // While lock stays held past exit budget, `flush_on_exit` writes a `.unsaved-*` recovery.
+        assert!(
+            kept4
+                .flush_on_exit_with_budget(&card4, Duration::from_millis(40))
+                .is_empty()
+        );
+        let recoveries4: Vec<_> = std::fs::read_dir(&dir4)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".unsaved-"))
+            .collect();
+        assert_eq!(recoveries4.len(), 1);
+        // Once the lock releases, `flush_on_exit` immediately persists the canonical file despite
+        // tick backoff.
+        drop(lock);
+        kept4.retry_after = Some(Instant::now() + RETRY_BACKOFF);
+        let flushed = kept4.flush_on_exit_with_budget(&card4, Duration::from_millis(100));
+        assert_eq!(flushed, vec![SAVE_FILE.to_owned()]);
+        assert!(dir4.join(SAVE_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&dir4);
     }
 }

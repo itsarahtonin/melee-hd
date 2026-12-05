@@ -592,38 +592,13 @@ impl Clone for PObjs {
             }
         }
         let shared = self.shape_sets.len().min(src_sets);
-        // Pre-match backing capacities across all shared slots before copying so crossed-capacity
-        // rollbacks work in BOTH directions (`[2, 16] -> [16, 2]` and `[16, 2] -> [2, 16]`) with
-        // zero reallocations.
-        for i in 0..shared {
-            let needed = source.shape_sets[i].set.blend.len();
-            if self.shape_sets[i].set.blend.capacity() >= needed {
-                continue;
-            }
-            super::pool::swap_fitting_spare(
-                &mut self.shape_sets[i].set.blend,
-                &mut self.spare_shape_blends,
-                needed,
-            );
-            if self.shape_sets[i].set.blend.capacity() < needed {
-                let cur_cap = self.shape_sets[i].set.blend.capacity();
-                let donor = (0..shared)
-                    .filter(|&j| j != i && self.shape_sets[j].set.blend.capacity() >= needed)
-                    .filter(|&j| j > i || cur_cap >= source.shape_sets[j].set.blend.len())
-                    .min_by_key(|&j| {
-                        let src_j = source.shape_sets[j].set.blend.len();
-                        (
-                            usize::from(cur_cap < src_j),
-                            self.shape_sets[j].set.blend.capacity(),
-                        )
-                    });
-                if let Some(j) = donor {
-                    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-                    let (left, right) = self.shape_sets.split_at_mut(hi);
-                    std::mem::swap(&mut left[lo].set.blend, &mut right[0].set.blend);
-                }
-            }
-        }
+        super::pool::match_slot_capacities(
+            &mut self.shape_sets[..shared],
+            &source.shape_sets[..shared],
+            &mut self.spare_shape_blends,
+            |entry| &mut entry.set.blend,
+            |entry| entry.set.blend.len(),
+        );
         for i in 0..shared {
             self.shape_sets[i].clone_from(&source.shape_sets[i]);
         }
@@ -1818,6 +1793,43 @@ mod tests {
             assert_eq!(dst.shape_sets[1].set.blend.as_ptr(), ptr0);
             assert_eq!(dst.shape_sets[0].set.blend.as_slice(), &vec![3.0; src_a]);
             assert_eq!(dst.shape_sets[1].set.blend.as_slice(), &vec![4.0; src_b]);
+        }
+
+        // Three-way capacity rotation (`[16, 8, 4]` <-> `[8, 4, 16]`) must also reuse all three
+        // backing blend Vecs without reallocating when spares are empty.
+        for (dst_lens, src_lens) in [([16usize, 8, 4], [8usize, 4, 16]), ([8, 4, 16], [16, 8, 4])] {
+            let mut dst = PObjs::default();
+            for (k, &len) in dst_lens.iter().enumerate() {
+                let _ = dst.insert_shape_set(ShapeSet {
+                    blend: vec![(k + 1) as f32; len],
+                    ..Default::default()
+                });
+            }
+            dst.spare_shape_blends.clear();
+            let orig_ptrs: [usize; 3] =
+                std::array::from_fn(|k| dst.shape_sets[k].set.blend.as_ptr() as usize);
+
+            let mut src = PObjs::default();
+            for (k, &len) in src_lens.iter().enumerate() {
+                let _ = src.insert_shape_set(ShapeSet {
+                    blend: vec![(k + 10) as f32; len],
+                    ..Default::default()
+                });
+            }
+
+            dst.clone_from(&src);
+            let mut after_ptrs: [usize; 3] =
+                std::array::from_fn(|k| dst.shape_sets[k].set.blend.as_ptr() as usize);
+            let mut expected_ptrs = orig_ptrs;
+            after_ptrs.sort_unstable();
+            expected_ptrs.sort_unstable();
+            assert_eq!(after_ptrs, expected_ptrs, "3-way rotation reallocated");
+            for (k, &len) in src_lens.iter().enumerate() {
+                assert_eq!(
+                    dst.shape_sets[k].set.blend.as_slice(),
+                    &vec![(k + 10) as f32; len]
+                );
+            }
         }
     }
 }

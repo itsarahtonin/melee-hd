@@ -873,6 +873,18 @@ impl Player {
         index > self.comm.current.end_frame || self.comm.is_new_replay()
     }
 
+    /// Whether the active replay file can still receive newly appended frames and therefore merits
+    /// waiting at EOF. Closed recordings (`!raw_live`, e.g. `.slp` with finalized non-zero `raw`
+    /// length or `.slpz`), non-mirror modes (`normal`/`queue`), finished games (`game_ended`), and
+    /// streams latched after replacement or exceeding `MAX_REPLAY_BYTES` cannot grow further.
+    pub fn can_grow(&self, replay: &Replay) -> bool {
+        self.comm.settings.mirror()
+            && !replay.game_ended
+            && replay.raw_live
+            && !self.live_replaced
+            && self.live_too_large_len.is_none()
+    }
+
     /// The game read frame `index` (`prepareFrameData`), the replay holding frames up to
     /// `latest`: its line printed, and whether the frame is fast-forwarded (run, not drawn nor
     /// heard).
@@ -1013,7 +1025,7 @@ impl Player {
     /// without monotonic frame progress), and `false` while still waiting so the event loop stays
     /// responsive.
     pub fn poll_wait(&mut self, replay: &mut Arc<Replay>, index: i32, now: Instant) -> bool {
-        if holds(replay, index) || self.ends_at(index) {
+        if holds(replay, index) || self.ends_at(index) || !self.can_grow(replay) {
             self.live_wait = None;
             self.ready_for = Some(index);
             return true;
@@ -1060,7 +1072,7 @@ impl Player {
                 wait.last_attempted_stat = None;
                 wait.retry_after = None;
             }
-            if holds(replay, index) || self.ends_at(index) {
+            if holds(replay, index) || self.ends_at(index) || !self.can_grow(replay) {
                 self.live_wait = None;
                 self.ready_for = Some(index);
                 return true;
@@ -1096,7 +1108,7 @@ impl Player {
         let mut last_stat = None;
         let mut last_attempted_stat = None;
         let mut retry_after: Option<Instant> = None;
-        while !holds(replay, index) && !self.ends_at(index) {
+        while !holds(replay, index) && !self.ends_at(index) && self.can_grow(replay) {
             let stat = std::fs::metadata(&path)
                 .map(|m| (m.len(), m.modified().ok()))
                 .ok();
@@ -1145,7 +1157,7 @@ pub fn step(
 ) -> (melee_sim::game::vs_match::Frame, Option<(i32, bool)>) {
     use melee_sim::game::playback::Playback;
     let next = Playback::next_index(&m.game);
-    if !holds(replay, next) && !player.ends_at(next) {
+    if !holds(replay, next) && !player.ends_at(next) && player.can_grow(replay) {
         let mut since = Instant::now();
         let mut last_latest = latest_index(replay);
         let mut last_finalized = replay.latest_finalized_frame;
@@ -1660,7 +1672,12 @@ mod tests {
             playback_note: None,
         };
         let live_path = f.dir.join("live.slp");
-        std::fs::write(&live_path, melee_slippi::write::slp(&raw, &meta)).unwrap();
+        let closed_bytes = melee_slippi::write::slp(&raw, &meta);
+        // Zero out the UBJSON `raw` byte-length field (bytes 11..15) so the file models a live
+        // in-progress Slippi recording (`raw_live == true`) rather than a closed file.
+        let mut live_bytes = closed_bytes.clone();
+        live_bytes[11..15].copy_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&live_path, &live_bytes).unwrap();
         let live = json_str(&live_path.display().to_string());
 
         // (a) Reaching `endFrame` on an incomplete replay bails out immediately without waiting.
@@ -1670,6 +1687,7 @@ mod tests {
         let mut p = Player::new(f.comm(), false, Box::new(Lines::default()));
         let mut replay = Arc::new(p.poll().expect("incomplete replay loads").replay);
         assert!(!replay.game_ended);
+        assert!(replay.raw_live);
         assert!(!holds(&replay, 6));
         let start = std::time::Instant::now();
         let mut polls = 0usize;
@@ -1687,6 +1705,7 @@ mod tests {
         let mut replay = Arc::new(p.poll().expect("mirror replay loads").replay);
         assert!(!holds(&replay, 10));
         assert!(!p.ends_at(10));
+        assert!(p.can_grow(&replay));
         let next = json_str(&f.replay("next.slp"));
         let start = std::time::Instant::now();
         let mut polls = 0usize;
@@ -1705,6 +1724,37 @@ mod tests {
         );
         assert!(p.ends_at(10));
         assert!(start.elapsed() < std::time::Duration::from_millis(200));
+
+        // (c) Closed recordings without GAME_END (finalized non-zero `raw` length, or non-mirror
+        // `normal` mode) must return ready immediately at EOF without waiting `PATIENCE`.
+        let closed_path = f.dir.join("closed.slp");
+        std::fs::write(&closed_path, &closed_bytes).unwrap();
+        let closed = json_str(&closed_path.display().to_string());
+        for (mode, path_json, cmd_id) in [
+            ("mirror", closed.as_str(), "d"),
+            ("normal", live.as_str(), "e"),
+        ] {
+            f.write(&format!(
+                r#"{{"mode":"{mode}","replay":"{path_json}","commandId":"{cmd_id}"}}"#
+            ));
+            let mut replay = Arc::new(p.poll().expect("closed replay loads").replay);
+            assert!(!replay.game_ended);
+            assert!(!holds(&replay, 10));
+            assert!(!p.can_grow(&replay));
+            assert!(
+                p.poll_wait(&mut replay, 10, Instant::now()),
+                "{mode} closed recording without GAME_END must not stall in poll_wait"
+            );
+            let mut polls = 0usize;
+            p.wait_for(&mut replay, 10, |_| {
+                polls += 1;
+                true
+            });
+            assert_eq!(
+                polls, 0,
+                "{mode} closed recording must not wait in wait_for"
+            );
+        }
     }
 
     #[test]
