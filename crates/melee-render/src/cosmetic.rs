@@ -372,6 +372,9 @@ pub struct PassCamera {
     /// The pass: the scene's screen passes counted after it (`SceneLoop::frames_drawn`).
     pub pass: u32,
     pub cobj: CObjId,
+    /// Allocation generation of `cobj` when this pass drew, so a reallocated camera slot never
+    /// reuses presentation adjustments from a prior camera.
+    pub alloc_gen: u16,
     /// The view the pass recorded, shaken.
     pub view: CameraView,
     /// Its view shift ([`Unshake::of`] and/or [`RollbackCamera::apply`]).
@@ -405,9 +408,11 @@ impl PassCameras {
             return;
         }
         let pass = game.scene.frames_drawn;
+        let alloc_gen = game.objs.cobjs.pool.alloc_gen(c.0);
         let kept = Some(PassCamera {
             pass,
             cobj: c,
+            alloc_gen,
             view: *view,
             unshake,
             drawn_fov,
@@ -435,15 +440,17 @@ impl PassCameras {
     pub fn before(&self, game: &Game) -> Option<&PassCamera> {
         let pass = game.scene.frames_drawn.checked_sub(1)?;
         let c = crate::blend::game_camera(game)?;
-        self.for_pass(pass, c)
+        let alloc_gen = game.objs.cobjs.pool.alloc_gen(c.0);
+        self.for_pass(pass, c, alloc_gen)
     }
 
-    /// The kept game camera record for display pass `pass` and camera `c`, if present.
-    pub fn for_pass(&self, pass: u32, c: CObjId) -> Option<&PassCamera> {
+    /// The kept game camera record for display pass `pass`, camera `c`, and allocation generation
+    /// `alloc_gen`, if present.
+    pub fn for_pass(&self, pass: u32, c: CObjId, alloc_gen: u16) -> Option<&PassCamera> {
         self.kept
             .iter()
             .flatten()
-            .find(|k| k.pass == pass && k.cobj == c)
+            .find(|k| k.pass == pass && k.cobj == c && k.alloc_gen == alloc_gen)
     }
 }
 

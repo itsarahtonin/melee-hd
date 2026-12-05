@@ -224,7 +224,7 @@ pub struct Capture {
     drawn: FxHashMap<ShapeKey, u16>,
     /// Each camera's views in the order the pass drew them, with the shake no screen shake
     /// leaves out of them (`crate::cosmetic`), kept whether or not it's on.
-    cameras: Vec<(CObjId, CameraView, Option<Unshake>)>,
+    cameras: Vec<(CObjId, u16, CameraView, Option<Unshake>)>,
     /// Each app-SRT view named, keyed by `(AppSrtId, occurrence)`, for O(1) lookup on blended
     /// frames.
     app_srts: FxHashMap<(AppSrtId, u16), CapturedAppSrt>,
@@ -289,8 +289,12 @@ impl Capture {
                     let v = objs.display.cameras[usize::from(*i)];
                     current = v.view_mtx;
                     camera = u16::try_from(self.cameras.len()).unwrap_or(NO_CAMERA);
-                    self.cameras
-                        .push((*c, v, Unshake::of(game, *c, &v.view_mtx)));
+                    self.cameras.push((
+                        *c,
+                        objs.cobjs.pool.alloc_gen(c.0),
+                        v,
+                        Unshake::of(game, *c, &v.view_mtx),
+                    ));
                 }
                 Draw::Shape {
                     jobj,
@@ -478,7 +482,7 @@ impl Capture {
 
     /// Whether any camera captured from A had screen shake ([`Unshake`]).
     pub fn any_unshake(&self) -> bool {
-        self.cameras.iter().any(|(_, _, u)| u.is_some())
+        self.cameras.iter().any(|(_, _, _, u)| u.is_some())
     }
 
     fn joint(&mut self, objs: &Objects, j: JObjId) {
@@ -590,7 +594,7 @@ impl<'a> Blend<'a> {
             {
                 (
                     blend_mtx(&a.mtx, &b.mtx, self.t),
-                    lerp(a.rotate_z, b.rotate.z, self.t),
+                    lerp_angle(a.rotate_z, b.rotate.z, self.t),
                 )
             }
             _ => (b.mtx, b.rotate.z),
@@ -629,11 +633,12 @@ impl<'a> Blend<'a> {
     fn a_camera_adjust(
         &self,
         c: CObjId,
+        alloc_gen: u16,
         shake: Option<Unshake>,
         no_screen_shake: bool,
         passes: Option<&PassCameras>,
     ) -> (Option<Unshake>, Option<f32>) {
-        if let Some(kept) = passes.and_then(|p| p.for_pass(self.from.pass, c)) {
+        if let Some(kept) = passes.and_then(|p| p.for_pass(self.from.pass, c, alloc_gen)) {
             return (kept.unshake, kept.drawn_fov);
         }
         (no_screen_shake.then_some(shake).flatten(), None)
@@ -649,11 +654,13 @@ impl<'a> Blend<'a> {
         unshake: bool,
         passes: Option<&PassCameras>,
     ) -> Mtx34 {
-        let shift = self
-            .from
-            .cameras
-            .get(usize::from(camera))
-            .and_then(|&(c, _, shake)| self.a_camera_adjust(c, shake, unshake, passes).0);
+        let shift =
+            self.from
+                .cameras
+                .get(usize::from(camera))
+                .and_then(|&(c, alloc_gen, _, shake)| {
+                    self.a_camera_adjust(c, alloc_gen, shake, unshake, passes).0
+                });
         match shift {
             Some(u) => u.derived(&view),
             None => view,
@@ -661,24 +668,26 @@ impl<'a> Blend<'a> {
     }
 
     /// The `n`th view camera `c` draws in this frame (from 0), at t, from `b` as B draws it
-    /// (with its presentation shift and FOV applied, as A's then is): none on a cut or where A
-    /// drew the camera fewer times.
+    /// (with its presentation shift and FOV applied, as A's then is): none on a cut, if `c`'s
+    /// pool slot was reallocated between ticks, or where A drew the camera fewer times.
     pub fn camera(
         &self,
+        objs: &Objects,
         c: CObjId,
         n: u16,
         b: &CameraView,
         unshake: bool,
         passes: Option<&PassCameras>,
     ) -> Option<CameraView> {
-        let (_, a, shake) = self
+        let cur_gen = objs.cobjs.pool.alloc_gen(c.0);
+        let (_, alloc_gen, a, shake) = self
             .from
             .cameras
             .iter()
-            .filter(|(x, ..)| *x == c)
+            .filter(|(x, alloc_gen, ..)| *x == c && *alloc_gen == cur_gen)
             .nth(usize::from(n))?;
         let mut a = *a;
-        let (shift, drawn_fov) = self.a_camera_adjust(c, *shake, unshake, passes);
+        let (shift, drawn_fov) = self.a_camera_adjust(c, *alloc_gen, *shake, unshake, passes);
         if let Some(u) = shift {
             a.view_mtx = u.camera(&a.view_mtx);
         }
@@ -740,7 +749,7 @@ impl<'a> Blend<'a> {
                     pos: lerp_vec(a.pos, b.pos, t),
                     vel: lerp_vec(a.vel, b.vel, t),
                     size: lerp(a.size, b.size, t),
-                    rotate: lerp(a.rotate, b.rotate, t),
+                    rotate: lerp_angle(a.rotate, b.rotate, t),
                 }
             }
             _ => b,
@@ -989,6 +998,27 @@ fn shortest_angle(a: f32, b: f32) -> f32 {
     }
 }
 
+fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || t >= 1.0 {
+        return b;
+    }
+    if t <= 0.0 {
+        return a;
+    }
+    a + shortest_angle(a, b) * t
+}
+
+fn mtx_finite(m: &Mtx34) -> bool {
+    m.m.iter().flatten().all(|v| v.is_finite())
+}
+
+fn camera_finite(c: &CameraView) -> bool {
+    mtx_finite(&c.view_mtx)
+        && c.projection.iter().all(|v| v.is_finite())
+        && c.near.is_finite()
+        && c.far.is_finite()
+}
+
 fn glyph_codes_hash(glyphs: &[Glyph]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (glyphs.len() as u64);
     for g in glyphs {
@@ -1092,11 +1122,14 @@ pub fn moving_mtx(a: &Mtx34, b: &Mtx34, t: f32) -> Mtx34 {
 /// translation lerped (see the module's notes); component by component where either is too
 /// degenerate to decompose; B's where the handedness differs.
 pub fn blend_mtx(a: &Mtx34, b: &Mtx34, t: f32) -> Mtx34 {
-    if t <= 0.0 {
-        return *a;
-    }
     if t >= 1.0 {
         return *b;
+    }
+    if !mtx_finite(a) && mtx_finite(b) {
+        return *b;
+    }
+    if t <= 0.0 {
+        return *a;
     }
     let (Some(da), Some(db)) = (Decomposed::of(a), Decomposed::of(b)) else {
         return lerp_mtx(a, b, t);
@@ -1117,6 +1150,9 @@ pub fn blend_camera(a: &CameraView, b: &CameraView, t: f32) -> Option<CameraView
     }
     if t >= 1.0 {
         return Some(*b);
+    }
+    if !camera_finite(a) || !camera_finite(b) {
+        return None;
     }
     let (da, db) = (Decomposed::of(&a.view_mtx), Decomposed::of(&b.view_mtx));
     let mut v = *b;
@@ -1703,9 +1739,13 @@ mod tests {
                     view_mtx: still,
                     ..shaken
                 };
-                let v = at_a.camera(c, 0, &b, true, None).expect("no cut");
+                let v = at_a
+                    .camera(&game.objs, c, 0, &b, true, None)
+                    .expect("no cut");
                 assert!(close(&v.view_mtx, &still, 1e-4), "{v:?}");
-                let kept = at_a.camera(c, 0, &b, false, None).expect("no cut");
+                let kept = at_a
+                    .camera(&game.objs, c, 0, &b, false, None)
+                    .expect("no cut");
                 assert_eq!(kept.view_mtx, shaken.view_mtx);
                 let model = Mtx34::translation(1.0, 2.0, 3.0);
                 let derived = at_a.unshaken(shaken.view_mtx.concat(&model), 0, true, None);
@@ -2164,7 +2204,7 @@ mod tests {
                     from: &cap11,
                     t: 0.25,
                 }
-                .camera(c, 0, &drawn12, false, Some(&passes))
+                .camera(&game.objs, c, 0, &drawn12, false, Some(&passes))
                 .expect("continuous blend");
                 let eye_x = |m: &Mtx34| {
                     -(m.m[0][0] * m.m[0][3] + m.m[1][0] * m.m[1][3] + m.m[2][0] * m.m[2][3])
@@ -2333,6 +2373,90 @@ mod tests {
         assert!(
             blend_camera(&a, &b, 0.5).is_some(),
             "same handedness should still blend cleanly"
+        );
+    }
+
+    #[test]
+    fn non_finite_a_falls_back_to_b_without_poisoning() {
+        let mut a_mtx = trs(0.0, 0.0, [1.0, 1.0, 1.0]);
+        a_mtx.m[0][0] = f32::NAN;
+        let b_mtx = trs(2.0, 0.25, [1.0, 1.0, 1.0]);
+        assert_eq!(blend_mtx(&a_mtx, &b_mtx, 0.5), b_mtx);
+        assert_eq!(blend_mtx(&a_mtx, &b_mtx, 0.0), b_mtx);
+
+        let b_cam = CameraView {
+            view_mtx: trs(1.0, 0.0, [1.0, 1.0, 1.0]),
+            projection: [45.0, 1.33, 1.0, 100.0],
+            projection_type: 0,
+            near: 1.0,
+            far: 100.0,
+            viewport: [0.0, 0.0, 640.0, 480.0],
+            scissor: [0, 0, 640, 480],
+        };
+        let mut a_cam = b_cam;
+        a_cam.view_mtx.m[1][2] = f32::NAN;
+        assert!(blend_camera(&a_cam, &b_cam, 0.5).is_none());
+
+        let mut a_proj = b_cam;
+        a_proj.projection[0] = f32::INFINITY;
+        assert!(blend_camera(&a_proj, &b_cam, 0.5).is_none());
+    }
+
+    #[test]
+    fn reallocated_cobj_slot_is_not_blended_with_prior_camera() {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut game = Game::default();
+                let c = CObjId(game.objs.cobjs.pool.alloc(cobj::CObj::default()));
+                let view_a = CameraView {
+                    view_mtx: trs(0.0, 0.0, [1.0, 1.0, 1.0]),
+                    projection: [45.0, 1.33, 1.0, 100.0],
+                    projection_type: 0,
+                    near: 1.0,
+                    far: 100.0,
+                    viewport: [0.0, 0.0, 640.0, 480.0],
+                    scissor: [0, 0, 640, 480],
+                };
+                game.objs.display.cameras.push(view_a);
+                let mut cap = Capture::default();
+                cap.fill(&game, &[Draw::Camera(c, 0)]);
+
+                let view_b = CameraView {
+                    view_mtx: trs(1.0, 0.0, [1.0, 1.0, 1.0]),
+                    ..view_a
+                };
+                assert!(
+                    Blend { from: &cap, t: 0.5 }
+                        .camera(&game.objs, c, 0, &view_b, false, None)
+                        .is_some()
+                );
+
+                // Free and reallocate the same CObj slot (bumping alloc_gen).
+                game.objs.cobjs.pool.free(c.0);
+                let c2 = CObjId(game.objs.cobjs.pool.alloc(cobj::CObj::default()));
+                assert_eq!(c2, c, "pool reuses freed CObj slot");
+                assert!(
+                    Blend { from: &cap, t: 0.5 }
+                        .camera(&game.objs, c2, 0, &view_b, false, None)
+                        .is_none(),
+                    "reallocated CObj slot must not blend with prior camera"
+                );
+            })
+            .expect("the test's thread")
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn billboard_and_particle_rotations_unwrap_across_pi_seam() {
+        let a = std::f32::consts::PI - 0.1;
+        let b = -std::f32::consts::PI + 0.1;
+        let mid = lerp_angle(a, b, 0.5);
+        // Midpoint across +pi / -pi is pi (distance 0.1 from each), not 0.0.
+        assert!(
+            shortest_angle(mid, std::f32::consts::PI).abs() < 1e-4,
+            "expected wrap across pi seam, got mid={mid}"
         );
     }
 }

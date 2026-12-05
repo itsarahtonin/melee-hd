@@ -797,7 +797,7 @@ impl Scheduler {
             phase: next_frame,
             period: frame_period,
         };
-        let frame = frames.at_or_after(due + lead);
+        let frame = frames.at_or_after(due + lead).max(next_frame);
         let start = frame.checked_sub(lead).unwrap_or(due).max(due);
         if start >= next_due {
             return at_due;
@@ -2021,5 +2021,28 @@ mod tests {
         let before = s.last_slot.expect("last_slot set after aligned tick");
         s.shown_late(Duration::from_secs(10), true);
         assert_eq!(s.last_slot, Some(before + TICK * 4));
+    }
+
+    #[test]
+    fn plan_before_frames_never_targets_refresh_before_next_frame() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(TICK, DEFAULT_MARGIN, t0);
+        for _ in 0..WARM_UP {
+            s.lead.add(ms(1.0));
+        }
+        // Presentation feedback advanced `next_frame` two refreshes past `due + lead` (e.g.
+        // 144 Hz refresh = 6.94 ms; `due + lead` = 2 ms, `next_frame` = 16 ms).
+        let frame = ms(1000.0 / 144.0);
+        let next_frame = t0 + frame * 2;
+        let p = s.plan_before_frames(t0, Policy::Cadence, next_frame, frame);
+        assert!(
+            p.target.is_none_or(|target| target >= next_frame),
+            "planned target {:?} precedes next_frame {:?}",
+            p.target,
+            next_frame
+        );
+        // When `next_frame` is still within the tick window (`start < next_due`), it targets
+        // `next_frame` itself rather than an already-skipped refresh before `next_frame`.
+        assert_eq!(p.target, Some(next_frame));
     }
 }

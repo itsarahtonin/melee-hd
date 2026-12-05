@@ -656,6 +656,7 @@ impl Ctx<'_> {
                         && !tags_shaking;
                     if m.camera_blends
                         && let Some(x) = b.camera(
+                            &self.game.objs,
                             *c,
                             n,
                             &v,

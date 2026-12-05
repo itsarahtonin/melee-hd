@@ -298,6 +298,106 @@ impl Ring {
     }
 }
 
+/// 4-stage cascaded first-order (all-real-pole) anti-aliasing low-pass filter run on 32 kHz
+/// source samples before linear interpolation whenever `device_rate < RATE`. Because every pole
+/// is real, its impulse response is strictly non-negative and unit-sum, guaranteeing zero step
+/// overshoot / zero clipping while providing ~24 dB/octave attenuation above the device Nyquist.
+/// Processes each source sample index strictly once across callback boundaries without needing
+/// extra ring lookahead.
+struct DownsampleLp {
+    alpha: f64,
+    stages: [[f64; 2]; 4],
+    cur: [f32; 2],
+    next: [f32; 2],
+    primed: bool,
+    have_cur: bool,
+    have_next: bool,
+}
+
+impl DownsampleLp {
+    fn new(device_rate: u32) -> Self {
+        let fs = f64::from(RATE);
+        let fc = (0.32 * f64::from(device_rate)).clamp(100.0, 0.45 * fs);
+        let alpha = 1.0 - (-std::f64::consts::TAU * fc / fs).exp();
+        Self {
+            alpha,
+            stages: [[0.0; 2]; 4],
+            cur: [0.0; 2],
+            next: [0.0; 2],
+            primed: false,
+            have_cur: false,
+            have_next: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stages = [[0.0; 2]; 4];
+        self.cur = [0.0; 2];
+        self.next = [0.0; 2];
+        self.primed = false;
+        self.have_cur = false;
+        self.have_next = false;
+    }
+
+    #[inline]
+    fn filter(&mut self, s: [f32; 2]) -> [f32; 2] {
+        let a = self.alpha;
+        let mut v = [f64::from(s[0]), f64::from(s[1])];
+        for stage in &mut self.stages {
+            stage[0] += a * (v[0] - stage[0]);
+            stage[1] += a * (v[1] - stage[1]);
+            v = *stage;
+        }
+        [v[0] as f32, v[1] as f32]
+    }
+
+    /// Returns the filtered pair `(y[r], y[r + 1])`, seeding the filter on first sample after a
+    /// reset or filling any missing endpoint when the prior callback drained to `r == w` or
+    /// `r + 1 == w`.
+    #[inline]
+    fn pair(&mut self, ring: &Ring, r: usize) -> ([f32; 2], [f32; 2]) {
+        if !self.primed {
+            self.stages = [[0.0; 2]; 4];
+            self.cur = self.filter(ring.get(r));
+            self.next = self.filter(ring.get(r + 1));
+            self.primed = true;
+            self.have_cur = true;
+            self.have_next = true;
+        } else {
+            if !self.have_cur {
+                self.cur = self.filter(ring.get(r));
+                self.have_cur = true;
+            }
+            if !self.have_next {
+                self.next = self.filter(ring.get(r + 1));
+                self.have_next = true;
+            }
+        }
+        (self.cur, self.next)
+    }
+
+    /// Advances the filtered window by one source sample (`r` just incremented), filtering the
+    /// newly exposed sample(s) if available in the ring.
+    #[inline]
+    fn advance(&mut self, ring: &Ring, r: usize, w: usize) {
+        if self.have_next {
+            self.cur = self.next;
+            self.have_cur = true;
+            self.have_next = false;
+        } else {
+            self.have_cur = false;
+        }
+        if !self.have_cur && r < w {
+            self.cur = self.filter(ring.get(r));
+            self.have_cur = true;
+        }
+        if self.have_cur && r + 1 < w {
+            self.next = self.filter(ring.get(r + 1));
+            self.have_next = true;
+        }
+    }
+}
+
 /// The callback's resampler, and the control that keeps the ring short.
 struct Resampler {
     ring: Arc<Ring>,
@@ -305,6 +405,8 @@ struct Resampler {
     step: f64,
     /// Where between the next two source samples the next output falls.
     frac: f64,
+    /// Anti-aliasing low-pass filter active only when `device_rate < RATE`.
+    down_lp: Option<DownsampleLp>,
     /// Whether the ring has filled enough to play since it last ran dry.
     primed: bool,
     /// The slack to keep at the ring's lowest, in source samples, and the device samples since
@@ -357,6 +459,7 @@ impl Resampler {
             ring,
             step: f64::from(RATE) / f64::from(device_rate),
             frac: 0.0,
+            down_lp: (device_rate < RATE).then(|| DownsampleLp::new(device_rate)),
             primed: false,
             margin: MARGIN,
             calm: 0,
@@ -383,6 +486,39 @@ impl Resampler {
         Resampler::try_new(ring, device_rate).expect("device_rate must be non-zero")
     }
 
+    fn reset_filter(&mut self) {
+        if let Some(lp) = &mut self.down_lp {
+            lp.reset();
+        }
+    }
+
+    fn try_prime(&mut self, w: usize, r: usize, start: usize, held: bool, meters: &Meters) -> bool {
+        if self.primed || self.fade_out_rem > 0 || w - r < start {
+            return false;
+        }
+        // Two ticks' worth of device samples (a window is a quarter second), or a long tick's
+        // samples that came late because its load took the host that long: a stall, not a margin
+        // too small.
+        if self
+            .dry
+            .take()
+            .is_some_and(|d| held || d > self.window * 4 * 2 / 60)
+        {
+            self.margin = (self.margin - MARGIN_STEP).max(MARGIN);
+        }
+        self.primed = true;
+        self.fade_out_rem = 0;
+        if self.need_fade_in {
+            self.fade_in_rem = self.fade_len;
+            self.need_fade_in = false;
+        }
+        self.silent = 0.0;
+        meters.silent.store(0, Ordering::Relaxed);
+        self.low = usize::MAX;
+        self.window_left = self.window;
+        true
+    }
+
     /// Makes `frames` device samples, handing each to `put`.
     fn fill(&mut self, frames: usize, mut put: impl FnMut([f32; 2])) {
         let ring = Arc::clone(&self.ring);
@@ -392,6 +528,7 @@ impl Resampler {
                 self.fade_out_rem = self.fade_len;
             }
             self.frac = 0.0;
+            self.reset_filter();
             self.primed = false;
             self.skip_rem = 0;
             self.dry = None;
@@ -412,6 +549,7 @@ impl Resampler {
             }
             r = cutoff;
             self.frac = 0.0;
+            self.reset_filter();
             self.primed = false;
             self.skip_rem = 0;
             self.dry = None;
@@ -440,34 +578,14 @@ impl Resampler {
             meters.dropped.fetch_add(w - start - r, Ordering::Relaxed);
             r = w - start;
             self.frac = 0.0;
+            self.reset_filter();
             if self.primed {
                 self.skip_from = self.last_out;
                 self.skip_rem = self.fade_len;
             }
             meters.skips.fetch_add(1, Ordering::Relaxed);
         }
-        if !self.primed && self.fade_out_rem == 0 && w - r >= start {
-            // Two ticks' worth of device samples (a window is a quarter second), or a long
-            // tick's samples that came late because its load took the host that long: a stall,
-            // not a margin too small.
-            if self
-                .dry
-                .take()
-                .is_some_and(|d| held || d > self.window * 4 * 2 / 60)
-            {
-                self.margin = (self.margin - MARGIN_STEP).max(MARGIN);
-            }
-            self.primed = true;
-            self.fade_out_rem = 0;
-            if self.need_fade_in {
-                self.fade_in_rem = self.fade_len;
-                self.need_fade_in = false;
-            }
-            self.silent = 0.0;
-            meters.silent.store(0, Ordering::Relaxed);
-            self.low = usize::MAX;
-            self.window_left = self.window;
-        }
+        self.try_prime(w, r, start, held, meters);
         if let (false, Some(d)) = (self.primed, &mut self.dry) {
             *d += frames;
             let prev = self.silent as u32;
@@ -478,7 +596,7 @@ impl Resampler {
                 .silent_total
                 .fetch_add(now.saturating_sub(prev) as usize, Ordering::Relaxed);
         }
-        let playing = self.primed;
+        let mut playing = self.primed;
         // How much more than this callback takes the ring holds: the next callback runs dry
         // unless that's at least what it takes, or a tick's samples come first.
         let slack = (w - r).saturating_sub(need);
@@ -493,19 +611,31 @@ impl Resampler {
                     self.gain += self.gain_step * d.signum();
                 }
             }
+            // If a cutoff/restart fade-out just reached silence mid-callback and enough new audio
+            // is already queued, re-prime immediately instead of idling the rest of the callback.
+            if !self.primed && self.fade_out_rem == 0 && self.try_prime(w, r, start, held, meters) {
+                playing = true;
+            }
             let was_primed = self.primed;
             self.primed &= w - r >= 2;
             let s = if self.primed {
-                let (a, b) = (ring.get(r), ring.get(r + 1));
+                let (a, b) = match &mut self.down_lp {
+                    Some(lp) => lp.pair(&ring, r),
+                    None => (ring.get(r), ring.get(r + 1)),
+                };
                 let t = self.frac as f32;
                 self.frac += step;
                 while self.frac >= 1.0 && r < w {
                     self.frac -= 1.0;
                     r += 1;
+                    if let Some(lp) = &mut self.down_lp {
+                        lp.advance(&ring, r, w);
+                    }
                 }
                 if self.frac >= 1.0 {
                     self.primed = false;
                     self.frac = 0.0;
+                    self.reset_filter();
                 }
                 let mut g = self.gain;
                 if self.fade_in_rem > 0 {
@@ -529,6 +659,7 @@ impl Resampler {
                 out
             } else {
                 self.frac = 0.0;
+                self.reset_filter();
                 self.skip_rem = 0;
                 if playing {
                     silent_in_loop += 1;
@@ -1874,36 +2005,94 @@ mod tests {
         ring.discard_queued();
         ring.push(&vec![[-16_384i16, -16_384i16]; 2000], false);
 
-        // First callback after cutoff finishes the short fade-out from +0.5 down to 0 so there is
-        // no hard waveform step, without leaking abandoned old +0.5 samples from the ring.
-        let mut fade_out = Vec::new();
-        r.fill(128, |s| fade_out.push(s));
-        assert!(!r.primed, "must finish fade-out before re-priming");
+        // Within the same callback, playback fades smoothly from +0.5 down to 0 over `fade_len`,
+        // immediately re-primes on the new timeline (-0.5) without idling the rest of the callback,
+        // and ramps cleanly from 0 down to -0.5 without leaking abandoned old +0.5 samples.
+        let mut transition = Vec::new();
+        r.fill(128, |s| transition.push(s));
         assert!(
-            (fade_out[0][0] - 0.5).abs() < 0.05 && fade_out.last().unwrap()[0].abs() < 1e-4,
-            "expected smooth fade-out from +0.5 to 0, got first={:?} last={:?}",
-            fade_out[0],
-            fade_out.last().unwrap()
+            r.primed,
+            "should re-prime inside the same callback once fade-out reaches silence"
         );
+        let fade_len = r.fade_len;
+        assert!(
+            (transition[0][0] - 0.5).abs() < 0.05 && transition[fade_len - 1][0].abs() < 1e-4,
+            "expected smooth fade-out from +0.5 to 0 over {fade_len} frames, got first={:?} end={:?}",
+            transition[0],
+            transition[fade_len - 1]
+        );
+        assert!(
+            transition[fade_len][0].abs() < 1e-4,
+            "expected fade-in start near 0 right after fade-out, got {:?}",
+            transition[fade_len]
+        );
+        assert!(
+            transition[fade_len..].iter().all(|s| s[0] <= 1e-4),
+            "old timeline leaked past discard_queued: {:?}",
+            &transition[fade_len..fade_len + 8]
+        );
+        let mut max_step = (transition[0][0] - pre.last().unwrap()[0]).abs();
+        for w in transition.windows(2) {
+            max_step = max_step.max((w[1][0] - w[0][0]).abs());
+        }
+        assert!(
+            max_step < 0.05,
+            "cutoff transition caused hard step {max_step}"
+        );
+        assert!(
+            (transition.last().unwrap()[0] - (-0.5)).abs() < 1e-3,
+            "expected settled new timeline -0.5 inside the same callback, got {:?}",
+            transition.last()
+        );
+    }
 
-        // Next callback re-primes on the NEW timeline (-0.5) with a fade-in from 0.
-        let mut post = Vec::new();
-        r.fill(128, |s| post.push(s));
-        assert!(r.primed);
+    /// Downsampling (`device_rate < RATE`) low-pass filters above the device Nyquist so high
+    /// frequencies don't alias into the audible band, while passing low frequencies cleanly across
+    /// callback boundaries.
+    #[test]
+    fn downsampling_attenuates_above_nyquist_and_preserves_passband() {
+        let rms_of = |freq_hz: f64| -> f64 {
+            let ring = Arc::new(Ring::new());
+            let mut r = Resampler::new(ring.clone(), 16_000);
+            let make = |from: usize, n: usize| -> Vec<[i16; 2]> {
+                (from..from + n)
+                    .map(|i| {
+                        let s = (20_000.0
+                            * (std::f64::consts::TAU * freq_hz * i as f64 / f64::from(RATE)).sin())
+                            as i16;
+                        [s, -s]
+                    })
+                    .collect()
+            };
+            // Prime with 1600 source samples, then feed 320 source samples per 160-frame (10 ms)
+            // callback at 16 kHz to exercise continuous streaming across callback boundaries.
+            let mut cursor = 1600;
+            ring.push(&make(0, cursor), false);
+            let mut out = Vec::new();
+            for _ in 0..8 {
+                r.fill(160, |s| out.push(s));
+                ring.push(&make(cursor, 320), false);
+                cursor += 320;
+            }
+            assert!(r.primed);
+            // Measure steady-state RMS after initial transient.
+            let steady = &out[256..];
+            let sum_sq: f64 = steady
+                .iter()
+                .map(|s| f64::from(s[0]) * f64::from(s[0]))
+                .sum();
+            (sum_sq / steady.len() as f64).sqrt()
+        };
+        let passband = rms_of(1_000.0);
+        let stopband = rms_of(13_000.0);
+        let attenuation_db = 20.0 * (passband / stopband.max(1e-9)).log10();
         assert!(
-            post.iter().all(|s| s[0] <= 1e-4),
-            "old timeline leaked past discard_queued: first={:?}",
-            &post[..8]
+            passband > 0.35,
+            "1 kHz passband tone overly attenuated: rms={passband}"
         );
         assert!(
-            post[0][0].abs() < 1e-4,
-            "expected fade-in start near 0, got {:?}",
-            post[0]
-        );
-        assert!(
-            (post.last().unwrap()[0] - (-0.5)).abs() < 1e-3,
-            "expected settled new timeline -0.5, got {:?}",
-            post.last()
+            attenuation_db > 18.0,
+            "13 kHz tone above 8 kHz Nyquist aliased too strongly: pass={passband}, stop={stopband}, atten={attenuation_db:.1} dB"
         );
     }
 
