@@ -238,8 +238,8 @@ pub struct Threaded {
     footprints: copy::Footprints,
     /// Conservative game-thread mirror of `Renderer::gpu_copies`.
     gpu_copies: FxHashMap<u32, TrackedGpuCopy>,
-    /// Conservative game-thread mirror of `Renderer::on_cpu` (`address -> (start, end)`).
-    on_cpu: FxHashMap<u32, (u32, u32)>,
+    /// Conservative game-thread mirror of `Renderer::on_cpu` (`address -> (start, end, copy)`).
+    on_cpu: FxHashMap<u32, (u32, u32, u64)>,
     /// Scratch buffer reused across mutable texture reads in `send_textures`.
     texture_scratch: Vec<u8>,
     /// Copies to textures sent.
@@ -728,7 +728,7 @@ impl Sink for Threaded {
                 let address = r.footprint.address;
                 let (new_start, new_end) = r.footprint.span();
                 let new_contiguous = r.footprint.is_contiguous();
-                let overlaps: Vec<(u32, bool, (u32, u32))> = self
+                let overlaps: Vec<(u32, bool, (u32, u32, u64))> = self
                     .gpu_copies
                     .iter()
                     .filter(|&(&a, c)| {
@@ -741,7 +741,8 @@ impl Sink for Threaded {
                     .map(|(&a, c)| {
                         let covered =
                             new_contiguous && c.footprint.covered_by_range(new_start, new_end);
-                        (a, covered, c.footprint.span())
+                        let (cs, ce) = c.footprint.span();
+                        (a, covered, (cs, ce, c.copy))
                     })
                     .collect();
                 for (other, covered, span) in overlaps {
@@ -764,13 +765,14 @@ impl Sink for Threaded {
             } else {
                 let (w_start, w_end) = f.span();
                 let w_contiguous = f.is_contiguous();
-                let overlaps: Vec<(u32, bool, (u32, u32))> = self
+                let overlaps: Vec<(u32, bool, (u32, u32, u64))> = self
                     .gpu_copies
                     .iter()
                     .filter(|(_, c)| c.footprint.overlaps(&f))
                     .map(|(&a, c)| {
                         let covered = w_contiguous && c.footprint.covered_by_range(w_start, w_end);
-                        (a, covered, c.footprint.span())
+                        let (cs, ce) = c.footprint.span();
+                        (a, covered, (cs, ce, c.copy))
                     })
                     .collect();
                 for (other, covered, span) in overlaps {
@@ -900,15 +902,12 @@ impl Threaded {
 
     /// Mirrors `Renderer::forget` for the game-thread `gpu_copies` and `on_cpu` tracking.
     fn forget_tracked_copies(&mut self, gone: copy::Gone) {
-        let (start, end) = (gone.start, gone.end);
-        let flen = u64::from(end.saturating_sub(start));
         self.gpu_copies.retain(|_, c| {
             let (cs, ce) = c.footprint.span();
             !gone.takes(cs, ce, c.copy)
         });
-        self.on_cpu.retain(|_, &mut (cs, ce)| {
-            !crate::phys_ranges_overlap(cs, u64::from(ce.saturating_sub(cs)), start, flen)
-        });
+        self.on_cpu
+            .retain(|_, &mut (cs, ce, copy)| !gone.takes(cs, ce, copy));
     }
 
     /// Sends the render thread the memory the draw's textures read, where it doesn't hold it.
@@ -930,7 +929,7 @@ impl Threaded {
             // A live packed GPU-resident EFB copy sampled in its own format and size is served
             // directly from `Renderer::gpu_copies`, so skip reading and hashing backing memory.
             if let Some(c) = self.gpu_copies.get_mut(&image.address) {
-                if c.last_used + crate::COPY_KEPT_FOR > self.frames {
+                if !crate::textures::copy_expired(c.last_used, self.frames) {
                     if c.footprint.is_packed()
                         && (c.format, c.width, c.height, image.levels)
                             == (image.format, image.width, image.height, 1)
@@ -940,9 +939,10 @@ impl Threaded {
                     }
                     // Mismatched sample or padded stride will trigger `Renderer::materialize` and
                     // move future copies at this address onto the CPU path.
-                    let span = c.footprint.span();
+                    let (cs, ce) = c.footprint.span();
+                    let copy = c.copy;
                     self.gpu_copies.remove(&image.address);
-                    self.on_cpu.insert(image.address, span);
+                    self.on_cpu.insert(image.address, (cs, ce, copy));
                 } else {
                     self.gpu_copies.remove(&image.address);
                 }

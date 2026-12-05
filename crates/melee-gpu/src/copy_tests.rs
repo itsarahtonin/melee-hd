@@ -708,7 +708,18 @@ fn mid_copy_span_overlap_invalidates_gpu_copy_and_on_cpu() {
         },
     );
     let cpu_addr = 0x0003_0000;
-    r.on_cpu.insert(cpu_addr, (cpu_addr, cpu_addr + 0x800));
+    r.on_cpu.insert(cpu_addr, (cpu_addr, cpu_addr + 0x800, 1));
+    // Also verify a newer overlapping `on_cpu` marker survives an older wraparound `Gone`.
+    r.on_cpu.insert(0x0000_0000, (0x0000_0000, 0x20, 2));
+    r.forget(copy::Gone {
+        start: 0x03FF_FFE0,
+        end: 0x0400_0020,
+        copy: 1,
+    });
+    assert!(
+        r.on_cpu.contains_key(&0x0000_0000),
+        "newer overlapping on_cpu entry must survive older copy's Gone"
+    );
 
     // Mid-span invalidation at +0x400..+0x600 does not contain the start address of either entry.
     r.forget(copy::Gone {

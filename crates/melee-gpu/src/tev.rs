@@ -419,12 +419,12 @@ struct Jobs {
     /// Jobs currently being made on the shader threads (used to trim transient compiler heaps
     /// once a batch drains).
     active: usize,
-    /// The lists' jobs wait ([`ListsHeld`]): the renderer's own setup pipelines are being made,
-    /// which the driver makes slowly beside them.
-    held: usize,
-    /// The lists' specialized pipelines taken while they're held all the same, first first
-    /// ([`ListsHeld::after`]): a power-on's first frames', made during its boot.
-    through: usize,
+    /// Active [`ListsHeld`] guards `(id, remaining_through_allowance)`: while non-empty, the
+    /// lists' jobs wait except up to `max_through()` specialized warming jobs let through by
+    /// [`ListsHeld::after`]. Removing a guard drops its allowance so an early drop never leaks
+    /// into a later full hold.
+    holds: Vec<(u64, usize)>,
+    next_hold_id: u64,
     closed: bool,
     /// The threads take no job (tests: what a draw makes itself).
     paused: bool,
@@ -466,23 +466,33 @@ impl Hold {
 pub(crate) const HELD_AT_MOST: Duration = Duration::from_secs(300);
 
 impl Jobs {
+    fn is_held(&self) -> bool {
+        !self.holds.is_empty()
+    }
+
+    fn max_through(&self) -> usize {
+        self.holds.iter().map(|&(_, n)| n).max().unwrap_or(0)
+    }
+
     fn next(&mut self) -> Option<Job> {
         if let Some(j) = self.needed.pop_front() {
             return Some(j);
         }
         if self.making_uber < uber_threads()
             && let Some(j) = (self.uber.pop_front())
-                .or_else(|| (self.held == 0).then(|| self.later.pop_front()).flatten())
+                .or_else(|| (!self.is_held()).then(|| self.later.pop_front()).flatten())
         {
             self.making_uber += 1;
             return Some(j);
         }
-        if self.held > 0 {
-            if self.through == 0 {
+        if self.is_held() {
+            if self.max_through() == 0 {
                 return None;
             }
             let j = self.warming.pop_front()?;
-            self.through -= 1;
+            for (_, n) in &mut self.holds {
+                *n = n.saturating_sub(1);
+            }
             return Some(j);
         }
         self.warming.pop_front()
@@ -493,7 +503,7 @@ impl Jobs {
         self.active == 0
             && self.needed.is_empty()
             && self.uber.is_empty()
-            && ((self.held > 0 && (self.through == 0 || self.warming.is_empty()))
+            && ((self.is_held() && (self.max_through() == 0 || self.warming.is_empty()))
                 || (self.warming.is_empty() && self.later.is_empty()))
     }
 }
@@ -560,33 +570,42 @@ impl Drop for ActiveJob<'_> {
 /// first frames from power-on, past the boot's 7.4 s, waited 3 s for them; and a replay drawn
 /// ahead while it plays made its pipelines no sooner than the replay got to them, beside them.
 /// Any number may be held at once: the lists go on when the last goes.
-pub struct ListsHeld(Arc<Queue>);
+pub struct ListsHeld {
+    queue: Arc<Queue>,
+    id: u64,
+}
 
 impl ListsHeld {
     fn new(queue: Arc<Queue>) -> ListsHeld {
-        queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).held += 1;
-        ListsHeld(queue)
+        Self::after(queue, 0)
     }
 
     /// A hold that lets the lists' first `n` specialized pipelines through, whatever holds them
     /// meanwhile (the transforms' too).
     fn after(queue: Arc<Queue>, n: usize) -> ListsHeld {
-        {
+        let id = {
             let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            jobs.through = jobs.through.max(n);
-            jobs.held += 1;
-        }
+            let id = jobs.next_hold_id;
+            jobs.next_hold_id = jobs.next_hold_id.wrapping_add(1);
+            jobs.holds.push((id, n));
+            id
+        };
         if n > 0 {
             queue.cond.notify_all();
         }
-        ListsHeld(queue)
+        ListsHeld { queue, id }
     }
 }
 
 impl Drop for ListsHeld {
     fn drop(&mut self) {
-        self.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).held -= 1;
-        self.0.cond.notify_all();
+        self.queue
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .holds
+            .retain(|&(id, _)| id != self.id);
+        self.queue.cond.notify_all();
     }
 }
 
@@ -792,7 +811,11 @@ fn make_pipeline_dedup(
     if maker.dedup_shader_compile {
         let guard = match mode {
             SlotMode::Blocking => Some(primed.lock().unwrap_or_else(|e| e.into_inner())),
-            SlotMode::NonBlockingConsume | SlotMode::NonBlockingPeek => primed.try_lock().ok(),
+            SlotMode::NonBlockingConsume | SlotMode::NonBlockingPeek => match primed.try_lock() {
+                Ok(g) => Some(g),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            },
         };
         if let Some(mut done) = guard {
             if !*done {
@@ -1459,7 +1482,9 @@ impl Specializer {
             uid: Uid([0; UID_WORDS]),
             aniso: false,
         };
-        let res = make_checked(&self.maker, &self.modules, &job, SlotMode::NonBlockingPeek);
+        // Wait on the uber compile gate when a worker is already compiling the same uber variant
+        // so DX12 reuses the warmed cache instead of launching a redundant cold FXC compile.
+        let res = make_checked(&self.maker, &self.modules, &job, SlotMode::Blocking);
         self.note_result(res);
         self.stats.uber_waited += 1;
         crate::made::add(crate::made::What::Pipeline, start);
@@ -1709,8 +1734,13 @@ impl Specializer {
 
     /// Whether the lists' pipelines are held back.
     pub(crate) fn lists_held(&self) -> bool {
-        (self.workers.as_ref())
-            .is_some_and(|w| w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).held > 0)
+        (self.workers.as_ref()).is_some_and(|w| {
+            w.queue
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_held()
+        })
     }
 
     /// The jobs waiting: specialized pipelines, and uber ones (tests).
@@ -2022,7 +2052,7 @@ mod tests {
     #[test]
     fn held_lists_wait_and_the_draws_pipelines_go_on() {
         let mut jobs = Jobs {
-            held: 1,
+            holds: vec![(0, 0)],
             ..Jobs::default()
         };
         jobs.warming.push_back(job(1, 1));
@@ -2035,12 +2065,27 @@ mod tests {
             jobs.making_uber = 0;
         }
         assert_eq!(taken, [4, 3], "a list's taken while held");
-        jobs.held = 0;
+        jobs.holds.clear();
         while let Some(j) = jobs.next() {
             taken.push(j.key.depth_compare.unwrap());
             jobs.making_uber = 0;
         }
         assert_eq!(taken, [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn dropped_after_hold_does_not_leak_through_later_full_hold() {
+        let queue = Arc::new(Queue::default());
+        let early = ListsHeld::after(queue.clone(), 2);
+        drop(early);
+        let full = ListsHeld::new(queue.clone());
+        queue.jobs.lock().unwrap().warming.push_back(job(1, 1));
+        assert!(
+            queue.jobs.lock().unwrap().next().is_none(),
+            "leftover allowance from dropped ListsHeld::after must not leak into a later full hold"
+        );
+        drop(full);
+        assert!(queue.jobs.lock().unwrap().next().is_some());
     }
 
     /// Specialized fragment WGSL omits the vertex entry points and compiles cleanly to SPIR-V
@@ -2181,7 +2226,13 @@ mod tests {
         .join();
         assert!(queue.jobs.is_poisoned());
         drop(hold);
-        assert_eq!(queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).held, 0);
+        assert!(
+            !queue
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_held()
+        );
         let (_tx, rx) = mpsc::channel();
         let workers = Workers {
             queue: queue.clone(),

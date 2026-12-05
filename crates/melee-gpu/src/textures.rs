@@ -376,6 +376,13 @@ const BIND_GROUP_KEPT_FOR: u64 = 600;
 /// Cap above which bind groups unused in the last frame are pruned immediately.
 pub(crate) const BIND_GROUP_CAP: usize = 2048;
 
+/// Whether an EFB copy last used on `last_used` has expired before frame `frame` begins:
+/// matches [`to_evict`], `Threaded::send_textures`, and `viewer::screens::Screens::alive`
+/// (`frame - last_used > COPY_KEPT_FOR`).
+pub(crate) fn copy_expired(last_used: u64, frame: u64) -> bool {
+    last_used.saturating_add(COPY_KEPT_FOR) < frame
+}
+
 /// The textures to drop at frame `frame`, of `entries` (each its slot, the frame it was last
 /// used and its decoded bytes, 0 for a copy's): copies unused for [`COPY_KEPT_FOR`] frames, and
 /// while the decoded ones hold more than `budget` bytes, those not used this frame, least
@@ -383,7 +390,7 @@ pub(crate) const BIND_GROUP_CAP: usize = 2048;
 pub(crate) fn to_evict(entries: &[(usize, u64, u64)], frame: u64, budget: u64) -> Vec<usize> {
     let mut gone: Vec<usize> = entries
         .iter()
-        .filter(|&&(_, used, decoded)| decoded == 0 && used + COPY_KEPT_FOR < frame)
+        .filter(|&&(_, used, decoded)| decoded == 0 && copy_expired(used, frame))
         .map(|e| e.0)
         .collect();
     let mut held: u64 = entries.iter().map(|e| e.2).sum();
@@ -1117,7 +1124,7 @@ impl Renderer {
         };
         // Its later copies go to memory too, rather than back and forth.
         let (start, end) = c.footprint.span();
-        self.on_cpu.insert(address, (start, end));
+        self.on_cpu.insert(address, (start, end, c.copy));
         self.materials.forget(start, end);
         let Some(texels) = self.read_copy_texels(&c) else {
             return;
@@ -1146,15 +1153,13 @@ impl Renderer {
     /// footprint shows it.
     pub(crate) fn forget(&mut self, gone: copy::Gone) {
         let (start, end) = (gone.start, gone.end);
-        let flen = u64::from(end.saturating_sub(start));
         self.materials.forget(start, end);
         self.gpu_copies.retain(|_, c| {
             let (cs, ce) = c.footprint.span();
             !gone.takes(cs, ce, c.copy)
         });
-        self.on_cpu.retain(|_, &mut (cs, ce)| {
-            !crate::phys_ranges_overlap(cs, u64::from(ce.saturating_sub(cs)), start, flen)
-        });
+        self.on_cpu
+            .retain(|_, &mut (cs, ce, copy)| !gone.takes(cs, ce, copy));
         if start < end {
             let (s, e) = crate::phys_span(start, end);
             let s = u64::from(s);
@@ -1179,11 +1184,12 @@ impl Renderer {
 
     /// Drops textures unused for a while ([`to_evict`]).
     pub(crate) fn evict(&mut self) {
-        let over_budget = self.decoded_bytes > TEXTURE_BUDGET
-            && (self.decoded_bytes != self.evict_stalled_bytes || self.frame.is_multiple_of(8));
-        if over_budget || self.frame.is_multiple_of(60) {
-            // Keep paired native/scaled copy slots' `last_used` in lockstep (e.g. when the fast
-            // material cache touches only `c.scaled`) so a live copy is never evicted.
+        // Keep paired native/scaled copy slots' `last_used` in lockstep (e.g. when the fast
+        // material cache touches only `c.scaled`) and expire GPU copies before the first dead
+        // frame begins so straight playback, threaded tracking, and `viewer::screens` agree
+        // exactly on `COPY_KEPT_FOR`. Copies drop without materializing into `self.copies`.
+        if !self.gpu_copies.map.is_empty() {
+            let mut expired_copy = false;
             for c in self.gpu_copies.values() {
                 if let (Some(id), Some((s, _))) = (c.id, c.scaled)
                     && let (Some(a), Some(b)) = (
@@ -1195,7 +1201,51 @@ impl Renderer {
                     self.textures[id as usize].as_mut().unwrap().last_used = used;
                     self.textures[s as usize].as_mut().unwrap().last_used = used;
                 }
+                let used =
+                    c.id.and_then(|id| self.textures.get(id as usize).and_then(Option::as_ref))
+                        .or_else(|| {
+                            c.scaled.and_then(|(s, _)| {
+                                self.textures.get(s as usize).and_then(Option::as_ref)
+                            })
+                        })
+                        .map(|e| e.last_used);
+                if used.is_some_and(|u| copy_expired(u, self.frame)) {
+                    expired_copy = true;
+                }
             }
+            if expired_copy {
+                let frame = self.frame;
+                let textures = &mut self.textures;
+                self.gpu_copies.retain(|_, c| {
+                    let used =
+                        c.id.and_then(|id| textures.get(id as usize).and_then(Option::as_ref))
+                            .or_else(|| {
+                                c.scaled.and_then(|(s, _)| {
+                                    textures.get(s as usize).and_then(Option::as_ref)
+                                })
+                            })
+                            .map(|e| e.last_used);
+                    if used.is_some_and(|u| copy_expired(u, frame)) {
+                        if let Some(id) = c.id {
+                            textures[id as usize].take();
+                        }
+                        if let Some((s, _)) = c.scaled {
+                            textures[s as usize].take();
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let textures = &self.textures;
+                self.bind_groups
+                    .retain(|ids, _| ids.iter().all(|&id| textures[id as usize].is_some()));
+                self.materials_forget_dropped();
+            }
+        }
+        let over_budget = self.decoded_bytes > TEXTURE_BUDGET
+            && (self.decoded_bytes != self.evict_stalled_bytes || self.frame.is_multiple_of(8));
+        if over_budget || self.frame.is_multiple_of(60) {
             let entries: Vec<(usize, u64, u64)> = self
                 .textures
                 .iter()
