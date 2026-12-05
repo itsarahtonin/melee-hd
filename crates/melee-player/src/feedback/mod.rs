@@ -140,17 +140,21 @@ impl Feedback {
         }
     }
 
-    /// Rebinds presentation feedback after recreating the swap-chain surface, preserving any
-    /// window-level feedback that stayed alive across [`Feedback::end_surface`].
+    /// Rebinds swap-chain-bound presentation feedback (DXGI) after recreating the surface,
+    /// keeping the window-level Wayland/macOS probe result (including unavailable `None`) for
+    /// the life of the window so repeated recoveries never leak Wayland registries/queues.
     pub fn rebind_surface(
         &mut self,
         adapter: &wgpu::Adapter,
         surface: &wgpu::Surface<'static>,
         window: &winit::window::Window,
     ) {
+        #[cfg(windows)]
         if self.os.is_none() {
             *self = Feedback::new(adapter, surface, window);
         }
+        #[cfg(not(windows))]
+        let _ = (adapter, surface, window);
     }
 
     /// Leaks the source, if it's still open, without touching it: once the display connection

@@ -236,10 +236,10 @@ impl Writer {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
-        drop(tmp_file);
         if let Some(card) = &setup.card
             && let Err(e) = melee_save::card::write_atomic(&card_path, card)
         {
+            drop(tmp_file);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
@@ -261,18 +261,14 @@ impl Writer {
             }
         };
         if let Err(e) = std::fs::rename(&tmp_path, path) {
+            drop(tmp_file);
             let _ = std::fs::remove_file(&tmp_path);
             restore_card();
             return Err(e);
         }
-        let file = match std::fs::OpenOptions::new().append(true).open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                restore_card();
-                return Err(e);
-            }
-        };
-        let out = BufWriter::new(file);
+        // Keep the staged handle open across `rename` instead of reopening `path` so a post-rename
+        // open error (e.g. FD exhaustion) can never leave an existing recording destroyed.
+        let out = BufWriter::new(tmp_file);
         Ok(Writer {
             out: Some(Arc::new(Mutex::new(Some(out)))),
             last: None,

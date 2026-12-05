@@ -90,6 +90,106 @@ pub fn mix_with(
 /// 30 ms > 1.5 ticks, so the tick is guaranteed long).
 const STREAM_THRESHOLD: usize = 6;
 
+/// Post-handoff/seek audio waiting for the audio callback to publish a pending ring discard so
+/// the first new-timeline samples are not dropped against a full ring.
+const MAX_HANDOFF_PENDING: usize = melee_audio::output::RATE as usize / 2;
+
+#[derive(Default)]
+struct HandoffQueue {
+    samples: Vec<[i16; 2]>,
+    /// Run-length encoding of `(len, is_long)` covering `samples`, coalescing adjacent runs.
+    runs: Vec<(usize, bool)>,
+}
+
+impl HandoffQueue {
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.runs.clear();
+    }
+
+    fn append(&mut self, chunk: &[[i16; 2]], long: bool) {
+        let room = MAX_HANDOFF_PENDING.saturating_sub(self.samples.len());
+        let take = chunk.len().min(room);
+        if take == 0 {
+            return;
+        }
+        self.samples.extend_from_slice(&chunk[..take]);
+        if let Some(last) = self.runs.last_mut()
+            && last.1 == long
+        {
+            last.0 += take;
+        } else {
+            self.runs.push((take, long));
+        }
+    }
+
+    fn drain_front(&mut self, sent: usize) {
+        if sent == 0 {
+            return;
+        }
+        self.samples.drain(..sent);
+        let mut rem = sent;
+        while rem > 0 && !self.runs.is_empty() {
+            if self.runs[0].0 <= rem {
+                rem -= self.runs[0].0;
+                self.runs.remove(0);
+            } else {
+                self.runs[0].0 -= rem;
+                rem = 0;
+            }
+        }
+    }
+
+    fn push_with(
+        &mut self,
+        played: &[[i16; 2]],
+        long: bool,
+        mut push_chunk: impl FnMut(&[[i16; 2]], bool) -> usize,
+        mut has_pending_discard: impl FnMut() -> bool,
+    ) {
+        let try_push = |chunk: &[[i16; 2]],
+                        is_long: bool,
+                        push_chunk: &mut dyn FnMut(&[[i16; 2]], bool) -> usize,
+                        has_pending_discard: &mut dyn FnMut() -> bool|
+         -> (usize, bool) {
+            let mut sent = push_chunk(chunk, is_long);
+            if sent == chunk.len() {
+                return (sent, false);
+            }
+            // Observe `has_pending_discard` once per short write so a callback publishing the
+            // discard between two checks triggers a retry instead of dropping unsent PCM.
+            let pending = has_pending_discard();
+            if !pending {
+                sent += push_chunk(&chunk[sent..], is_long);
+            }
+            (sent, pending)
+        };
+
+        while let Some(&(end, is_long)) = self.runs.first() {
+            let (sent, pending) = try_push(
+                &self.samples[..end],
+                is_long,
+                &mut push_chunk,
+                &mut has_pending_discard,
+            );
+            self.drain_front(sent);
+            if sent < end {
+                if pending {
+                    self.append(played, long);
+                    return;
+                }
+                self.clear();
+                break;
+            }
+        }
+
+        let (sent, pending) = try_push(played, long, &mut push_chunk, &mut has_pending_discard);
+        if sent < played.len() && pending {
+            self.append(&played[sent..], long);
+        }
+    }
+}
+
 /// Mixes each tick's audio frames and plays them.
 pub struct Sound {
     mixer: Mixer,
@@ -118,9 +218,7 @@ pub struct Sound {
     tick_early: bool,
     /// Post-handoff/seek samples waiting for the audio callback to finish discarding abandoned
     /// pre-cutoff samples from a full ring so the first new-timeline chunk is not dropped.
-    pending_handoff: Vec<[i16; 2]>,
-    /// Start index within `pending_handoff` from which samples belong to a long tick (`push_long`).
-    pending_handoff_long_from: Option<usize>,
+    pending_handoff: HandoffQueue,
 }
 
 impl Sound {
@@ -140,8 +238,7 @@ impl Sound {
             tick_dry: Duration::ZERO,
             tick_music: music_gain(),
             tick_early: EARLY.load(Ordering::Relaxed),
-            pending_handoff: Vec::new(),
-            pending_handoff_long_from: None,
+            pending_handoff: HandoffQueue::default(),
         }
     }
 
@@ -244,60 +341,18 @@ impl Sound {
         let Some(out) = &self.output else {
             return;
         };
-        const MAX_HANDOFF_PENDING: usize = melee_audio::output::RATE as usize / 2;
-        let push_chunk = |out: &Output, chunk: &[[i16; 2]], is_long: bool| -> usize {
-            if is_long {
-                out.push_long(chunk)
-            } else {
-                out.push(chunk)
-            }
-        };
-        while !self.pending_handoff.is_empty() {
-            let (end, is_long) = match self.pending_handoff_long_from {
-                Some(0) => (self.pending_handoff.len(), true),
-                Some(at) => (at, false),
-                None => (self.pending_handoff.len(), false),
-            };
-            let mut sent = push_chunk(out, &self.pending_handoff[..end], is_long);
-            if sent < end && !out.has_pending_discard() {
-                // Callback may have finished publishing the discard between `push` and
-                // `has_pending_discard()`; retry once before concluding the ring is genuinely full.
-                sent += push_chunk(out, &self.pending_handoff[sent..end], is_long);
-            }
-            if sent > 0 {
-                self.pending_handoff.drain(..sent);
-                self.pending_handoff_long_from = self
-                    .pending_handoff_long_from
-                    .map(|at| at.saturating_sub(sent))
-                    .filter(|_| !self.pending_handoff.is_empty());
-            }
-            if sent < end {
-                if out.has_pending_discard() {
-                    let room = MAX_HANDOFF_PENDING.saturating_sub(self.pending_handoff.len());
-                    let take = played.len().min(room);
-                    if take > 0 {
-                        if long && self.pending_handoff_long_from.is_none() {
-                            self.pending_handoff_long_from = Some(self.pending_handoff.len());
-                        }
-                        self.pending_handoff.extend_from_slice(&played[..take]);
-                    }
-                    return;
+        self.pending_handoff.push_with(
+            played,
+            long,
+            |chunk, is_long| {
+                if is_long {
+                    out.push_long(chunk)
+                } else {
+                    out.push(chunk)
                 }
-                self.pending_handoff.clear();
-                self.pending_handoff_long_from = None;
-                break;
-            }
-        }
-        let mut sent = push_chunk(out, played, long);
-        if sent < played.len() && !out.has_pending_discard() {
-            sent += push_chunk(out, &played[sent..], long);
-        }
-        if sent < played.len() && out.has_pending_discard() {
-            let rem = &played[sent..];
-            let take = rem.len().min(MAX_HANDOFF_PENDING);
-            self.pending_handoff.extend_from_slice(&rem[..take]);
-            self.pending_handoff_long_from = long.then_some(0);
-        }
+            },
+            || out.has_pending_discard(),
+        );
     }
 
     /// Whether the last tick streamed chunks mid-tick.
@@ -316,7 +371,6 @@ impl Sound {
     pub fn restore(&mut self, kept: &Mixer) {
         self.mixer.restore(kept);
         self.pending_handoff.clear();
-        self.pending_handoff_long_from = None;
         if let Some(out) = &self.output {
             out.discard_queued();
         }
@@ -333,7 +387,6 @@ impl Sound {
         self.quiet = quiet;
         if quiet {
             self.pending_handoff.clear();
-            self.pending_handoff_long_from = None;
             if let Some(out) = &self.output {
                 out.discard_queued();
             }
@@ -406,9 +459,7 @@ pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
         && let Some(out) = from.output.take()
     {
         from.pending_handoff.clear();
-        from.pending_handoff_long_from = None;
         to.pending_handoff.clear();
-        to.pending_handoff_long_from = None;
         out.discard_queued();
         to.output = Some(out);
         to.fade_in();
@@ -660,5 +711,59 @@ mod tests {
             assert_eq!(rb_mixer.stats.rollbacks, 1);
             assert_eq!(rb_mixer.stats.drift, 0);
         });
+    }
+
+    #[test]
+    fn handoff_queue_preserves_normal_long_normal_runs_and_single_discard_observation() {
+        let mut q = HandoffQueue::default();
+        let mut emitted: Vec<(Vec<[i16; 2]>, bool)> = Vec::new();
+
+        // While discard is pending and the ring accepts 0 samples, queue normal -> long -> normal.
+        let n1 = [[1, 1], [2, 2]];
+        let l1 = [[3, 3], [4, 4], [5, 5]];
+        let n2 = [[6, 6]];
+        q.push_with(&n1, false, |_, _| 0, || true);
+        q.push_with(&l1, true, |_, _| 0, || true);
+        q.push_with(&n2, false, |_, _| 0, || true);
+        assert_eq!(q.runs, vec![(2, false), (3, true), (1, false)]);
+
+        // Once discard clears, each run is pushed with its original `long` classification.
+        let n3 = [[7, 7]];
+        q.push_with(
+            &n3,
+            false,
+            |chunk, is_long| {
+                emitted.push((chunk.to_vec(), is_long));
+                chunk.len()
+            },
+            || false,
+        );
+        assert!(q.samples.is_empty());
+        assert!(q.runs.is_empty());
+        assert_eq!(
+            emitted,
+            vec![
+                (n1.to_vec(), false),
+                (l1.to_vec(), true),
+                (n2.to_vec(), false),
+                (n3.to_vec(), false),
+            ]
+        );
+
+        // Single discard observation: if `has_pending_discard()` returns true once and would flip
+        // to false on a second call, samples must still be retained rather than dropped.
+        let mut checks = 0usize;
+        q.push_with(
+            &n1,
+            false,
+            |_, _| 0,
+            || {
+                checks += 1;
+                checks == 1
+            },
+        );
+        assert_eq!(checks, 1);
+        assert_eq!(q.samples, n1);
+        assert_eq!(q.runs, vec![(2, false)]);
     }
 }
