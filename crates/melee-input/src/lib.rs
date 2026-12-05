@@ -270,6 +270,11 @@ impl Inputs {
                 self.connect(&g);
             }
             let ev = match self.how_for(e.id) {
+                How::Box(boxes::Report::HayBoxXInput) => {
+                    // On Linux, `xpad` exposes Xbox 360 D-pad presses as ABS_HAT0X/Y axes while
+                    // `XInput::of` reads DPad buttons; convert D-pad axes only, preserving raw sticks.
+                    Some(e).filter_ev(&axis_dpad_to_button, &mut g)
+                }
                 How::Box(_) => Some(e),
                 How::Pad { exact: true } => Some(e).filter_ev(&axis_dpad_to_button, &mut g),
                 How::Pad { exact: false } => Some(e)

@@ -230,9 +230,12 @@ impl Ring {
     /// next tick's samples, and no dry spell carries over. The consumer's to call, between
     /// devices.
     fn restart(&self) {
-        let w = self.head.load(Ordering::Acquire);
+        // Bump `restarts` with SeqCst before loading `head` so a concurrent producer publishing
+        // handoff samples either becomes visible to `tail = w` here or observes the new restart
+        // generation after its SeqCst fence and marks those samples discarded.
+        self.restarts.fetch_add(1, Ordering::SeqCst);
+        let w = self.head.load(Ordering::SeqCst);
         self.tail.store(w, Ordering::Release);
-        self.restarts.fetch_add(1, Ordering::Release);
         self.meters.silent.store(0, Ordering::Relaxed);
     }
 

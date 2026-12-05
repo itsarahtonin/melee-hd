@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use cpal::Sample as _;
 use cpal::traits::{DeviceTrait, HostTrait};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_SHAREMODE_EXCLUSIVE,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE, EDataFlow, ERole,
@@ -980,6 +980,8 @@ impl Device {
                     .ok()
                     .map(MmcssGuard);
                 let mut last_fallback_poll = std::time::Instant::now();
+                let mut missed_events = 0u32;
+                const MAX_MISSED_EVENTS: u32 = 10;
                 loop {
                     if control.stopping() {
                         break LoopExit::Stop;
@@ -1008,13 +1010,26 @@ impl Device {
                     if control.lost.swap(false, Ordering::Relaxed) {
                         break LoopExit::Lost;
                     }
-                    if WaitForSingleObject(self.event.0, 200) != WAIT_OBJECT_0 {
-                        // No period for 200 ms: the device may be gone, which only its calls say
-                        // (AUDCLNT_E_DEVICE_INVALIDATED); it sends no more events.
-                        if let Err(e) = self.client.GetCurrentPadding() {
-                            break LoopExit::Error("the device's queue", e);
+                    match WaitForSingleObject(self.event.0, 200) {
+                        WAIT_OBJECT_0 => {
+                            missed_events = 0;
                         }
-                        continue;
+                        WAIT_TIMEOUT => {
+                            // No period for 200 ms: the device may be gone, which only its calls
+                            // say (AUDCLNT_E_DEVICE_INVALIDATED), or the driver stopped signaling
+                            // render events without invalidating the client.
+                            if let Err(e) = self.client.GetCurrentPadding() {
+                                break LoopExit::Error("the device's queue", e);
+                            }
+                            missed_events += 1;
+                            if missed_events >= MAX_MISSED_EVENTS {
+                                break LoopExit::Lost;
+                            }
+                            continue;
+                        }
+                        _ => {
+                            break LoopExit::Lost;
+                        }
                     }
                     let frames = if self.exclusive {
                         self.buffer

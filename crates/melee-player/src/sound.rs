@@ -150,11 +150,13 @@ impl HandoffQueue {
         &mut self,
         played: &[[i16; 2]],
         long: bool,
-        restarts: u64,
+        mut restarts: impl FnMut() -> u64,
         mut push_chunk: impl FnMut(&[[i16; 2]], bool) -> usize,
         mut has_pending_discard: impl FnMut() -> bool,
+        mut discard_queued: impl FnMut(),
     ) {
-        if !self.runs.is_empty() && restarts != self.restart_gen {
+        let cur_restarts = restarts();
+        if !self.runs.is_empty() && cur_restarts != self.restart_gen {
             self.clear();
         }
         let try_push = |chunk: &[[i16; 2]],
@@ -182,10 +184,20 @@ impl HandoffQueue {
                 &mut push_chunk,
                 &mut has_pending_discard,
             );
+            if sent > 0 {
+                // Pair with `Ring::restart`'s SeqCst bump-then-load: if a restart ran concurrently
+                // while we published stale handoff samples, mark them discarded before pushing live PCM.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if restarts() != self.restart_gen {
+                    discard_queued();
+                    self.clear();
+                    break;
+                }
+            }
             self.drain_front(sent);
             if sent < end {
                 if pending {
-                    self.append(played, long, restarts);
+                    self.append(played, long, cur_restarts);
                     return;
                 }
                 self.clear();
@@ -193,9 +205,10 @@ impl HandoffQueue {
             }
         }
 
+        let live_restarts = restarts();
         let (sent, pending) = try_push(played, long, &mut push_chunk, &mut has_pending_discard);
         if sent < played.len() && pending {
-            self.append(&played[sent..], long, restarts);
+            self.append(&played[sent..], long, live_restarts);
         }
     }
 }
@@ -354,7 +367,7 @@ impl Sound {
         self.pending_handoff.push_with(
             played,
             long,
-            out.restarts(),
+            || out.restarts(),
             |chunk, is_long| {
                 if is_long {
                     out.push_long(chunk)
@@ -363,6 +376,7 @@ impl Sound {
                 }
             },
             || out.has_pending_discard(),
+            || out.discard_queued(),
         );
     }
 
@@ -733,9 +747,9 @@ mod tests {
         let n1 = [[1, 1], [2, 2]];
         let l1 = [[3, 3], [4, 4], [5, 5]];
         let n2 = [[6, 6]];
-        q.push_with(&n1, false, 0, |_, _| 0, || true);
-        q.push_with(&l1, true, 0, |_, _| 0, || true);
-        q.push_with(&n2, false, 0, |_, _| 0, || true);
+        q.push_with(&n1, false, || 0, |_, _| 0, || true, || {});
+        q.push_with(&l1, true, || 0, |_, _| 0, || true, || {});
+        q.push_with(&n2, false, || 0, |_, _| 0, || true, || {});
         assert_eq!(q.runs, vec![(2, false), (3, true), (1, false)]);
 
         // Once discard clears (with same restart generation), each run keeps its `long` flag.
@@ -743,12 +757,13 @@ mod tests {
         q.push_with(
             &n3,
             false,
-            0,
+            || 0,
             |chunk, is_long| {
                 emitted.push((chunk.to_vec(), is_long));
                 chunk.len()
             },
             || false,
+            || {},
         );
         assert!(q.samples.is_empty());
         assert!(q.runs.is_empty());
@@ -768,12 +783,13 @@ mod tests {
         q.push_with(
             &n1,
             false,
-            0,
+            || 0,
             |_, _| 0,
             || {
                 checks += 1;
                 checks == 1
             },
+            || {},
         );
         assert_eq!(checks, 1);
         assert_eq!(q.samples, n1);
@@ -785,14 +801,34 @@ mod tests {
         q.push_with(
             &n3,
             false,
-            1,
+            || 1,
             |chunk, is_long| {
                 emitted.push((chunk.to_vec(), is_long));
                 chunk.len()
             },
             || false,
+            || {},
         );
         assert!(q.samples.is_empty());
         assert_eq!(emitted, vec![(n3.to_vec(), false)]);
+
+        // Mid-push race: restart occurs concurrently while a handoff chunk is being published;
+        // `discard_queued` must be called immediately to invalidate the just-pushed stale PCM.
+        q.push_with(&n1, false, || 1, |_, _| 0, || true, || {});
+        let mut gen_calls = 0usize;
+        let mut discarded = 0usize;
+        q.push_with(
+            &n3,
+            false,
+            || {
+                gen_calls += 1;
+                if gen_calls == 1 { 1 } else { 2 }
+            },
+            |chunk, _| chunk.len(),
+            || false,
+            || discarded += 1,
+        );
+        assert_eq!(discarded, 1);
+        assert!(q.samples.is_empty());
     }
 }
