@@ -148,6 +148,7 @@ impl Reader {
     }
 }
 
+#[derive(Debug)]
 enum ReadError {
     TruncatedMidTick,
     Corrupt(String),
@@ -228,6 +229,29 @@ fn read_tick(r: &mut impl Read) -> Result<Option<Tick>, ReadError> {
                 "region length {len} exceeds MEM1"
             )));
         }
+        match kind {
+            Kind::Page => {
+                let Some(off) = address.checked_sub(MEM1) else {
+                    return Err(ReadError::Corrupt(format!(
+                        "page address {address:#x} is below MEM1 ({MEM1:#x})"
+                    )));
+                };
+                if (off as usize)
+                    .checked_add(len as usize)
+                    .is_none_or(|end| end > MEM1_SIZE)
+                {
+                    return Err(ReadError::Corrupt(format!(
+                        "page region {address:#x}..+{len} exceeds MEM1"
+                    )));
+                }
+            }
+            Kind::Time if len < 8 => {
+                return Err(ReadError::Corrupt(format!(
+                    "time region length {len} is shorter than 8 bytes"
+                )));
+            }
+            _ => {}
+        }
         let mut bytes = vec![0; len as usize];
         if !bytes.is_empty() && !read_exact_or_eof(r, &mut bytes)? {
             return Err(ReadError::TruncatedMidTick);
@@ -301,5 +325,71 @@ impl Image {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_tick(number: u32, regions: &[(u8, u32, u32, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&number.to_le_bytes());
+        out.extend_from_slice(&(regions.len() as u32).to_le_bytes());
+        for &(kind, addr, gobj, bytes) in regions {
+            out.push(kind);
+            out.extend_from_slice(&addr.to_le_bytes());
+            out.extend_from_slice(&gobj.to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn read_tick_rejects_out_of_bounds_pages_and_short_time_regions() {
+        // Page address below MEM1 must return Corrupt instead of underflowing in Image::apply.
+        let low = encode_tick(1, &[(Kind::Page as u8, MEM1 - 4, 0, &[1, 2, 3, 4])]);
+        assert!(matches!(
+            read_tick(&mut low.as_slice()),
+            Err(ReadError::Corrupt(_))
+        ));
+
+        // Page region running past MEM1 + MEM1_SIZE must return Corrupt.
+        let high = encode_tick(
+            2,
+            &[(
+                Kind::Page as u8,
+                MEM1 + MEM1_SIZE as u32 - 2,
+                0,
+                &[1, 2, 3, 4],
+            )],
+        );
+        assert!(matches!(
+            read_tick(&mut high.as_slice()),
+            Err(ReadError::Corrupt(_))
+        ));
+
+        // Time region shorter than 8 bytes must return Corrupt.
+        let short_time = encode_tick(3, &[(Kind::Time as u8, 0, 0, &[1, 2, 3, 4])]);
+        assert!(matches!(
+            read_tick(&mut short_time.as_slice()),
+            Err(ReadError::Corrupt(_))
+        ));
+
+        // Valid page + time regions parse and apply cleanly.
+        let tb = 0x0102_0304_0506_0708u64.to_be_bytes();
+        let valid = encode_tick(
+            4,
+            &[
+                (Kind::Page as u8, MEM1 + 0x100, 0, &[0xAA, 0xBB, 0xCC, 0xDD]),
+                (Kind::Time as u8, 0, 0, &tb),
+            ],
+        );
+        let tick = read_tick(&mut valid.as_slice()).unwrap().unwrap();
+        let mut img = Image::default();
+        img.apply(&tick);
+        assert_eq!(img.u32(MEM1 + 0x100), 0xAABB_CCDD);
+        assert_eq!(img.tb, Some(0x0102_0304_0506_0708));
     }
 }

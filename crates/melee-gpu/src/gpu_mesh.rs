@@ -59,6 +59,13 @@ const POST: Range<usize> = 0x500..0x610;
 const LIGHTS: Range<usize> = 0x600..0x680;
 const REGS: Range<usize> = 0x1000..0x1058;
 
+/// Worst-case XF words appended by a single `Batch::record` call across all 4 XF sections.
+const MAX_XF_WORDS: usize = (MATRICES[0].end - MATRICES[0].start)
+    + (MATRICES[1].end - MATRICES[1].start)
+    + (POST.end - POST.start)
+    + (LIGHTS.end - LIGHTS.start)
+    + (REGS.end - REGS.start);
+
 /// Words in one GPU buffer, each region kept at its place while the buffer grows.
 pub(crate) struct Pool {
     pub(crate) buffer: wgpu::Buffer,
@@ -177,6 +184,31 @@ struct Resident {
 }
 
 impl Resident {
+    /// Exact arena word count and index word count [`Resident::encode`] produces for `mesh`,
+    /// computed in O(runs) without allocating so pool-limit checks reject early.
+    fn encoded_lens(mesh: &Mesh) -> (u64, u64) {
+        let (nc, tc) = (mesh.normal_count, mesh.tex_count);
+        let carries = !mesh.matrices.is_empty();
+        let stride = 5 + 3 * nc + 2 * tc + if carries { 3 } else { 0 };
+        let mut lp_count = 0u64;
+        let mut indices_len = 0u64;
+        for (kind, run) in mesh.runs_for(true) {
+            let els = (run.end - run.start) as u64;
+            match kind {
+                Kind::Triangles => indices_len += els,
+                Kind::Lines | Kind::Points => {
+                    let count = els / kind.per() as u64;
+                    lp_count += count;
+                    indices_len += count * 6;
+                }
+            }
+        }
+        let words_len = (mesh.len() as u64)
+            .saturating_mul(stride as u64)
+            .saturating_add(lp_count.saturating_mul(2));
+        (words_len, indices_len)
+    }
+
     /// Its vertices' words and its indices.
     #[allow(clippy::type_complexity)]
     fn encode(
@@ -525,6 +557,7 @@ impl GpuMeshes {
         device: &wgpu::Device,
         cpu_words: usize,
         cpu_indices: usize,
+        added_copy_indices: usize,
     ) -> bool {
         let max_bytes = Pool::max_bytes(device);
         let words_at = self.batch.out_words.next_multiple_of(WORDS_LCM);
@@ -533,10 +566,16 @@ impl GpuMeshes {
             .and_then(|w| w.checked_mul(4))
             .is_some_and(|b| b <= max_bytes);
         let idx_ok = u64::from(self.batch.indices)
-            .checked_add(cpu_indices as u64)
+            .checked_add(added_copy_indices as u64)
+            .and_then(|i| i.checked_add(cpu_indices as u64))
             .and_then(|i| i.checked_mul(4))
             .is_some_and(|b| b <= max_bytes);
-        out_ok && idx_ok
+        let added_copy_groups = added_copy_indices.div_ceil(GROUP as usize) as u64;
+        let copies_ok = (self.batch.copies.len() as u64)
+            .checked_add(added_copy_groups)
+            .and_then(|c| c.checked_mul(16))
+            .is_some_and(|b| b <= max_bytes);
+        out_ok && idx_ok && copies_ok
     }
     /// The transforms' pipelines, through the driver's pipeline cache where there is one (on the
     /// worker's NVIDIA driver they took 3 s with nothing cached).
@@ -682,12 +721,11 @@ impl GpuMeshes {
             res.used = frame;
             return Some(res);
         }
-        let made = std::time::Instant::now();
-        let (stride, tri, lp_count, words, indices, mut runs, mut prim_runs) =
-            Resident::encode(mesh);
-        let words_len = words.len() as u64;
-        let indices_len = indices.len() as u64;
+        let (words_len, indices_len) = Resident::encoded_lens(mesh);
         if !self.arena.can_fit(device, words_len) || !self.index.can_fit(device, indices_len) {
+            if self.compact_exhausted_frame == Some(frame) {
+                return None;
+            }
             if self.batch.records.is_empty() && self.batch.copies.len() <= 1 {
                 self.compact_dead(device, queue, true);
                 if !self.arena.can_fit(device, words_len)
@@ -700,6 +738,11 @@ impl GpuMeshes {
                 return None;
             }
         }
+        let made = std::time::Instant::now();
+        let (stride, tri, lp_count, words, indices, mut runs, mut prim_runs) =
+            Resident::encode(mesh);
+        debug_assert_eq!(words.len() as u64, words_len);
+        debug_assert_eq!(indices.len() as u64, indices_len);
         let data = self.arena.alloc(device, queue, words_len)?;
         if !words.is_empty() {
             queue.write_buffer(&self.arena.buffer, data * 4, bytemuck::cast_slice(&words));
@@ -773,11 +816,15 @@ impl GpuMeshes {
         } else {
             &res.runs
         };
-        let added_indices: u64 = src_runs
-            .iter()
-            .filter(|(kind, _)| triangles || *kind != Kind::Triangles)
-            .map(|(_, r)| u64::from(r.end - r.start))
-            .sum();
+        let mut added_indices = 0u64;
+        let mut added_copy_groups = 0u64;
+        for (kind, r) in src_runs {
+            if triangles || *kind != Kind::Triangles {
+                let n = u64::from(r.end - r.start);
+                added_indices = added_indices.saturating_add(n);
+                added_copy_groups = added_copy_groups.saturating_add(n.div_ceil(u64::from(GROUP)));
+            }
+        }
         let max_bytes = Pool::max_bytes(device);
         let new_out_words = first.saturating_add(count).saturating_mul(stride);
         let projected_out = new_out_words
@@ -788,8 +835,25 @@ impl GpuMeshes {
             .checked_add(added_indices)
             .and_then(|i| i.checked_add(cpu_indices as u64))
             .and_then(|i| i.checked_mul(4));
+        let projected_records = (self.batch.records.len() as u64)
+            .checked_add(REC as u64)
+            .and_then(|w| w.checked_mul(4));
+        let projected_xf = (self.batch.xf.len() as u64)
+            .checked_add(MAX_XF_WORDS as u64)
+            .and_then(|w| w.checked_mul(4));
+        let added_work = u64::from(res.tri.saturating_add(res.lp_count)).div_ceil(u64::from(GROUP));
+        let projected_work = (self.batch.work.len() as u64)
+            .checked_add(added_work)
+            .and_then(|w| w.checked_mul(8));
+        let projected_copies = (self.batch.copies.len() as u64)
+            .checked_add(added_copy_groups)
+            .and_then(|c| c.checked_mul(16));
         if projected_out.is_none_or(|b| b > max_bytes)
             || projected_idx.is_none_or(|b| b > max_bytes)
+            || projected_records.is_none_or(|b| b > max_bytes)
+            || projected_xf.is_none_or(|b| b > max_bytes)
+            || projected_work.is_none_or(|b| b > max_bytes)
+            || projected_copies.is_none_or(|b| b > max_bytes)
         {
             return Err(DrawReject::BatchLimit);
         }

@@ -137,7 +137,14 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
 
     let start = ours.iter().position(|s| s[0].unsigned_abs() > 64)?;
     let w = ours.get(start..start + N)?;
-    let last = theirs.len().checked_sub(N)?;
+    // `compare` requires at least 90% of `ours` to overlap `theirs[offset..]`; restrict candidate
+    // offsets to that valid window so a matching snippet near the tail cannot mask a valid match.
+    let min_overlap = (ours.len() * 9).div_ceil(10).max(1);
+    let max_offset = theirs.len().checked_sub(min_overlap)?;
+    let last = theirs
+        .len()
+        .checked_sub(N)?
+        .min(start.saturating_add(max_offset));
     if start > last {
         return None;
     }
@@ -157,7 +164,7 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     for &x in &theirs_l[start..start + N] {
         energy += i64::from(x) * i64::from(x);
     }
-    let mut best = (f64::MIN, start);
+    let mut best: Option<(f64, usize)> = None;
     for o in start..=last {
         if o > start {
             let old = i64::from(theirs_l[o - 1]);
@@ -165,9 +172,6 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
             energy += new * new - old * old;
         }
         if energy == 0 {
-            if 0.0 > best.0 {
-                best = (0.0, o);
-            }
             continue;
         }
         let t = &theirs_l[o..o + N];
@@ -175,18 +179,19 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
         for (&a, &b) in w_l.iter().zip(t) {
             dot += i64::from(a) * i64::from(b);
         }
+        if dot <= 0 {
+            continue;
+        }
         let score = dot as f64 / (energy as f64).sqrt();
-        if score > best.0 {
-            best = (score, o);
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, o));
             // Stop early only at the mathematical ceiling (exact positive collinearity = 1.0).
-            if dot > 0
-                && i128::from(dot) * i128::from(dot) == i128::from(w_energy) * i128::from(energy)
-            {
+            if i128::from(dot) * i128::from(dot) == i128::from(w_energy) * i128::from(energy) {
                 break;
             }
         }
     }
-    Some((best.1 - start, "by cross-correlation"))
+    best.map(|(_, o)| (o - start, "by cross-correlation"))
 }
 
 /// A stretch's comparison.
@@ -582,6 +587,23 @@ mod tests {
         assert_eq!(
             align(&ours, &two_peaks),
             Some((2500, "by cross-correlation"))
+        );
+
+        // Silent or strictly anti-correlated reference recordings have no positive correlation and
+        // must return `None` rather than falsely aligning at offset 0.
+        let silent = vec![[0i16; 2]; ours.len() + 500];
+        assert_eq!(align(&ours, &silent), None);
+        let positive = vec![[1000i16, 1000]; 1400];
+        let negative = vec![[-1000i16, -1000]; 1600];
+        assert_eq!(align(&positive, &negative), None);
+
+        // A tail decoy with <90% remaining overlap must not beat an earlier valid match.
+        let mut with_tail_decoy = vec![[0i16; 2]; 100];
+        with_tail_decoy.extend(ours.iter().map(|s| [s[0].saturating_add(1), s[1]]));
+        with_tail_decoy.extend_from_slice(&ours[200..1224]);
+        assert_eq!(
+            align(&ours, &with_tail_decoy),
+            Some((100, "by cross-correlation"))
         );
     }
 }

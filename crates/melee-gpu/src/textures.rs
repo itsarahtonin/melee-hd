@@ -159,6 +159,7 @@ impl CpuCopies {
     }
 
     #[inline]
+    #[cfg(test)]
     pub(crate) fn iter(&self) -> std::slice::Iter<'_, (u32, Vec<u8>, u64)> {
         self.rows.iter()
     }
@@ -252,6 +253,61 @@ impl CpuCopies {
             }
         }
         self.rows.len() != before
+    }
+
+    /// Overlays stored CPU copy rows onto `buf`, wrapping across `PHYS_SPACE` (`0x0400_0000`)
+    /// so reads spanning the top of physical memory see both segments stored by [`push_row`].
+    pub(crate) fn overlay(&self, address: u32, buf: &mut [u8]) {
+        if buf.is_empty() || self.rows.is_empty() {
+            return;
+        }
+        let mut pos = u64::from(address & PHYS_MASK);
+        let mut dst_off = 0usize;
+        let mut rem = buf.len() as u64;
+        while rem > 0 {
+            let chunk = rem.min(crate::PHYS_SPACE - pos);
+            let (start, end) = (pos, pos + chunk);
+            if self.may_overlap_range(start, end) {
+                for (at, bytes, _) in &self.rows {
+                    let (cs, ce) = (u64::from(*at), u64::from(*at) + bytes.len() as u64);
+                    let (from, to) = (start.max(cs), end.min(ce));
+                    if from < to {
+                        let lo = dst_off + (from - start) as usize;
+                        let hi = dst_off + (to - start) as usize;
+                        buf[lo..hi]
+                            .copy_from_slice(&bytes[(from - cs) as usize..(to - cs) as usize]);
+                    }
+                }
+            }
+            dst_off += chunk as usize;
+            rem -= chunk;
+            pos = 0;
+        }
+    }
+
+    /// Whether any stored CPU copy row overlaps `[address, address + len)` in physical memory
+    /// (wrapping modulo `PHYS_SPACE`).
+    pub(crate) fn overlaps(&self, address: u32, len: u32) -> bool {
+        if len == 0 || self.rows.is_empty() {
+            return false;
+        }
+        let mut pos = u64::from(address & PHYS_MASK);
+        let mut rem = u64::from(len);
+        while rem > 0 {
+            let chunk = rem.min(crate::PHYS_SPACE - pos);
+            let (start, end) = (pos, pos + chunk);
+            if self.may_overlap_range(start, end)
+                && self.rows.iter().any(|(at, bytes, _)| {
+                    let (cs, ce) = (u64::from(*at), u64::from(*at) + bytes.len() as u64);
+                    start.max(cs) < end.min(ce)
+                })
+            {
+                return true;
+            }
+            rem -= chunk;
+            pos = 0;
+        }
+        false
     }
 
     fn recompute_bounds(&mut self) {
@@ -591,32 +647,14 @@ impl Renderer {
     fn read_memory(&self, mem: &dyn Memory, address: u32, len: u32) -> Vec<u8> {
         let mut buf = vec![0; len as usize];
         mem.read(address, &mut buf);
-        let (start, end) = (u64::from(address), u64::from(address) + u64::from(len));
-        if !self.copies.may_overlap_range(start, end) {
-            return buf;
-        }
-        for (at, bytes, _) in self.copies.iter() {
-            let (cs, ce) = (u64::from(*at), u64::from(*at) + bytes.len() as u64);
-            let (from, to) = (start.max(cs), end.min(ce));
-            if from < to {
-                buf[(from - start) as usize..(to - start) as usize]
-                    .copy_from_slice(&bytes[(from - cs) as usize..(to - cs) as usize]);
-            }
-        }
+        self.copies.overlay(address, &mut buf);
         buf
     }
 
     /// Whether a copy from the EFB this renderer encoded into memory lies over any of the
     /// range.
     fn copied_over(&self, address: u32, len: u32) -> bool {
-        let (start, end) = (u64::from(address), u64::from(address) + u64::from(len));
-        if !self.copies.may_overlap_range(start, end) {
-            return false;
-        }
-        self.copies.iter().any(|(at, bytes, _)| {
-            let (cs, ce) = (u64::from(*at), u64::from(*at) + bytes.len() as u64);
-            start.max(cs) < end.min(ce)
-        })
+        self.copies.overlaps(address, len)
     }
 
     fn hash_memory(&mut self, mem: &dyn Memory, address: u32, len: u32) -> (u64, Option<Vec<u8>>) {
@@ -1219,11 +1257,24 @@ mod tests {
         let mut split = CpuCopies::default();
         let mut row = vec![0x11u8; 32];
         row.extend(std::iter::repeat_n(0x22u8, 32));
-        split.push_row(0x03FF_FFE0, row, 3);
+        split.push_row(0x03FF_FFE0, row.clone(), 3);
         assert_eq!(split.len(), 2);
         let segs: Vec<(u32, usize, u8)> =
             split.iter().map(|(a, b, _)| (*a, b.len(), b[0])).collect();
         assert_eq!(segs, vec![(0x03FF_FFE0, 32, 0x11), (0x0000_0000, 32, 0x22)]);
+        // Wrapped reads across `0x0400_0000` must see BOTH the high and low segments, and
+        // `overlaps` must detect hits in the low wrapped half even when the read starts above it.
+        assert!(split.overlaps(0x03FF_FFE0, 64));
+        assert!(split.overlaps(0x83FF_FFE0, 64));
+        let mut out = vec![0u8; 64];
+        split.overlay(0x03FF_FFE0, &mut out);
+        assert_eq!(out, row);
+        let mut only_low = CpuCopies::default();
+        only_low.push_row(0x0000_0008, vec![0x5Au8; 16], 4);
+        assert!(only_low.overlaps(0x03FF_FFE0, 64));
+        let mut out_low = vec![0u8; 64];
+        only_low.overlay(0x03FF_FFE0, &mut out_low);
+        assert_eq!(&out_low[40..56], &[0x5Au8; 16]);
         let single_wrap = copy::Footprint {
             address: 0x03FF_FFE0,
             stride: 64,

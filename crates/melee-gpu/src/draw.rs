@@ -1119,7 +1119,7 @@ impl Renderer {
         {
             let next_words = self.vertices.len().next_multiple_of(stride as usize) + d.words.len();
             let next_indices = self.indices.len() + d.indices.len();
-            if !meshes.can_append_cpu(&self.device, next_words, next_indices) {
+            if !meshes.can_append_cpu(&self.device, next_words, next_indices, 0) {
                 self.flush_unresolved();
             }
         }
@@ -1194,7 +1194,6 @@ impl Renderer {
         if self.flush_at.is_some_and(|n| self.commands.len() >= n) {
             self.flush_unresolved();
         }
-        let first = self.indices.len() as u32;
         let count = d.indices.len() as u32;
         if self.trace
             && self.frame == 0
@@ -1211,6 +1210,24 @@ impl Renderer {
             // not, are drawn as one, the GPU culling triangles as for the meshes. In a frame
             // whose transforms aren't made, the flush's own run ([`Renderer::cpu_frame`]).
             let stride = 6 + 3 * tg as u32;
+            let cpu_frame = self.cpu_frame();
+            if !self.commands.is_empty()
+                && let Some(meshes) = &self.gpu_meshes
+            {
+                let next_words =
+                    self.vertices.len().next_multiple_of(stride as usize) + d.words.len();
+                let next_indices = self.indices.len() + d.indices.len();
+                let added_copy_indices = if cpu_frame { 0 } else { d.indices.len() };
+                if !meshes.can_append_cpu(
+                    &self.device,
+                    next_words,
+                    next_indices,
+                    added_copy_indices,
+                ) {
+                    self.flush_unresolved();
+                }
+            }
+            let first = self.indices.len() as u32;
             let at = self.vertices.len().next_multiple_of(stride as usize);
             self.vertices.resize(at, 0);
             self.vertices
@@ -1221,7 +1238,7 @@ impl Renderer {
                     .iter()
                     .map(|&i| (base + i) / stride),
             );
-            let run = if self.cpu_frame() {
+            let run = if cpu_frame {
                 first..first + count
             } else {
                 self.gpu_meshes().draw_cpu(first..first + count, stride)
@@ -1234,6 +1251,7 @@ impl Renderer {
                 vertices: Vertices::cpu_mesh(),
             }
         } else {
+            let first = self.indices.len() as u32;
             let base = self.vertices.len() as u32;
             self.vertices
                 .extend_from_slice(&built.words[d.words.clone()]);

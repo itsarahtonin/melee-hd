@@ -453,17 +453,13 @@ struct Pgo<'a> {
     flag: String,
 }
 
-/// Builds the player (`dist` profile) with the channel and `commit` stamped and the paths
-/// remapped, into `target` (for `triple` if one is named, in its folder there); for an app
-/// bundle, for its oldest macOS ([`app::MACOS_MIN`]); or for a PGO build into its own folder, for its `--target`, with its
-/// profile flag and `-v`: then the player crate's `-C metadata` is read from cargo's output, and
-/// LLVM's warning for a function whose code differs from the profile's (a hash mismatch) fails
-/// the build.
 /// Extracts the `"executable"` path from a Cargo `--message-format=json*` `compiler-artifact`
-/// line, decoding standard JSON string escapes so paths with backslashes or Unicode work on all
-/// platforms. Returns `None` for non-artifact lines or `"executable":null`.
+/// line for the `melee-hd` binary, decoding standard JSON string escapes so paths with backslashes
+/// or Unicode work on all platforms. Returns `None` for non-artifact lines, other targets, or
+/// `"executable":null`.
 fn parse_cargo_executable(line: &str) -> Option<String> {
-    if !line.contains("\"reason\":\"compiler-artifact\"") {
+    if !line.contains("\"reason\":\"compiler-artifact\"") || !line.contains("\"name\":\"melee-hd\"")
+    {
         return None;
     }
     let key = "\"executable\":";
@@ -499,6 +495,12 @@ fn parse_cargo_executable(line: &str) -> Option<String> {
     None
 }
 
+/// Builds the player (`dist` profile) with the channel and `commit` stamped and the paths
+/// remapped, into `target` (for `triple` if one is named, in its folder there); for an app
+/// bundle, for its oldest macOS ([`app::MACOS_MIN`]); or for a PGO build into its own folder, for its `--target`, with its
+/// profile flag and `-v`: then the player crate's `-C metadata` is read from cargo's output, and
+/// LLVM's warning for a function whose code differs from the profile's (a hash mismatch) fails
+/// the build.
 fn build(
     a: &Args,
     commit: &str,
@@ -925,6 +927,8 @@ mod tests {
         let lib =
             r#"{"reason":"compiler-artifact","target":{"name":"melee-sim"},"executable":null}"#;
         assert_eq!(parse_cargo_executable(lib), None);
+        let other_bin = r#"{"reason":"compiler-artifact","target":{"name":"other-bin"},"executable":"/tmp/other-bin"}"#;
+        assert_eq!(parse_cargo_executable(other_bin), None);
         let msg = r#"{"reason":"build-finished","success":true}"#;
         assert_eq!(parse_cargo_executable(msg), None);
     }
