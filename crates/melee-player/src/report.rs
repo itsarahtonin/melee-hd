@@ -74,11 +74,33 @@ pub struct Report<'a> {
 pub fn gather(r: &Report) -> Result<(PathBuf, u64), String> {
     let folder = crate::settings::folder();
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let [y, mo, d, h, mi, s] = r.now;
-    let name = format!("melee-hd-bug-{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}.zip");
-    let path = folder.join(&name);
+    let path = unique_report_path(&folder, r.now);
     let size = write(r, &folder, &path)?;
     Ok((path, size))
+}
+
+/// Picks a unique bug-report zip path in `folder` for timestamp `now`, appending `-1`, `-2`, ...
+/// so two reports created within the same second do not overwrite each other.
+fn unique_report_path(folder: &Path, now: [u32; 6]) -> PathBuf {
+    let [y, mo, d, h, mi, s] = now;
+    let base = format!("melee-hd-bug-{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}");
+    for n in 0u32.. {
+        let name = if n == 0 {
+            format!("{base}.zip")
+        } else {
+            format!("{base}-{n}.zip")
+        };
+        let candidate = folder.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    folder.join(format!("{base}.zip"))
+}
+
+/// Whether `path` is a real directory and NOT a symlink or Windows reparse point/junction.
+fn is_safe_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !is_link(&m) && m.is_dir())
 }
 
 /// Per-file and total archive caps so bug report bundling cannot exhaust memory or overflow ZIP32
@@ -127,28 +149,35 @@ fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
 /// excluding `exclude` (such as this run's already-tried active log path).
 fn fallback_logs(folder: &Path, exclude: Option<&Path>) -> Vec<PathBuf> {
     let logs_dir = folder.join("logs");
-    let mut found: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&logs_dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().into_string().ok()?;
-                    if !name.starts_with("melee-hd") || !name.ends_with(".log") {
-                        return None;
-                    }
-                    let path = e.path();
-                    if exclude.is_some_and(|ex| ex == path) {
-                        return None;
-                    }
-                    let sm = std::fs::symlink_metadata(&path).ok()?;
-                    if is_link(&sm) || !sm.is_file() {
-                        return None;
-                    }
-                    let mtime = sm.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                    Some((mtime, path))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut found: Vec<(SystemTime, PathBuf)> = if is_safe_dir(&logs_dir) {
+        std::fs::read_dir(&logs_dir)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "logs dir is not a real directory",
+        ))
+    }
+    .map(|rd| {
+        rd.flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                if !name.starts_with("melee-hd") || !name.ends_with(".log") {
+                    return None;
+                }
+                let path = e.path();
+                if exclude.is_some_and(|ex| ex == path) {
+                    return None;
+                }
+                let sm = std::fs::symlink_metadata(&path).ok()?;
+                if is_link(&sm) || !sm.is_file() {
+                    return None;
+                }
+                let mtime = sm.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                Some((mtime, path))
+            })
+            .collect()
+    })
+    .unwrap_or_default();
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let mut out: Vec<PathBuf> = found.into_iter().map(|(_, p)| p).collect();
     let legacy = folder.join("melee-hd.log");
@@ -488,9 +517,31 @@ fn summary(r: &Report, notes: &[String]) -> String {
     t
 }
 
+/// Sort key for `Session_YYYYMMDDTHHMMSS[-N].inputs` so collision suffixes (`-1`, `-2`, ...)
+/// order AFTER their base timestamp instead of before (since `'-'` < `'.'` in ASCII).
+fn session_sort_key(path: &Path) -> (String, u32) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if let Some((base, suffix)) = stem.rsplit_once('-')
+        && let Ok(n) = suffix.parse::<u32>()
+    {
+        return (base.to_owned(), n);
+    }
+    (stem.to_owned(), 0)
+}
+
 /// The sessions to send: `current` and the newest two others in `dir`, oldest first (without
 /// one, the newest three).
 fn sessions(dir: &Path, current: Option<&Path>) -> Vec<PathBuf> {
+    if !is_safe_dir(dir) {
+        return current
+            .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !is_link(&m) && m.is_file()))
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
+    }
     let mut all: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|r| {
             r.flatten()
@@ -501,11 +552,15 @@ fn sessions(dir: &Path, current: Option<&Path>) -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default();
-    // Named by their start's local time, so by name is by age.
-    all.sort();
+    // Named by their start's local time (plus optional `-N` collision suffix).
+    all.sort_by_key(|p| session_sort_key(p));
     let others = if current.is_some() { 2 } else { 3 };
     let mut keep: Vec<PathBuf> = all.split_off(all.len().saturating_sub(others));
-    keep.extend(current.filter(|p| p.exists()).map(Path::to_path_buf));
+    keep.extend(
+        current
+            .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !is_link(&m) && m.is_file()))
+            .map(Path::to_path_buf),
+    );
     keep
 }
 
@@ -528,6 +583,9 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
 
 /// The capture folders in `base` made since `since`, at most the newest three.
 fn captures(base: &Path, since: SystemTime) -> Vec<PathBuf> {
+    if !is_safe_dir(base) {
+        return Vec::new();
+    }
     let mut found: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(base)
         .map(|r| {
             r.flatten()
@@ -1069,5 +1127,33 @@ mod tests {
     fn sizes_read_plainly() {
         assert_eq!(size_text(83_400), "84 KB");
         assert_eq!(size_text(1_234_567), "1.2 MB");
+    }
+
+    #[test]
+    fn report_paths_and_session_sorting_handle_collision_suffixes() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-report-collisions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = [2026, 12, 5, 12, 0, 0];
+        let p0 = unique_report_path(&dir, now);
+        assert!(p0.ends_with("melee-hd-bug-20261205T120000.zip"));
+        std::fs::write(&p0, b"z0").unwrap();
+        let p1 = unique_report_path(&dir, now);
+        assert!(p1.ends_with("melee-hd-bug-20261205T120000-1.zip"));
+
+        // `Session_...T120000-1.inputs` must sort NEWER than `Session_...T120000.inputs`.
+        let s_old = dir.join("Session_20261205T110000.inputs");
+        let s_base = dir.join("Session_20261205T120000.inputs");
+        let s_col1 = dir.join("Session_20261205T120000-1.inputs");
+        let s_col2 = dir.join("Session_20261205T120000-2.inputs");
+        for p in [&s_old, &s_base, &s_col1, &s_col2] {
+            std::fs::write(p, b"in").unwrap();
+        }
+        let picked = sessions(&dir, None);
+        assert_eq!(picked, vec![s_base, s_col1, s_col2]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

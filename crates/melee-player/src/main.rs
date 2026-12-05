@@ -932,7 +932,7 @@ impl App {
                 && self.args.refresh.is_none()
                 && self
                     .last_refresh_probe
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
             {
                 self.last_refresh_probe = Some(Instant::now());
                 self.update_refresh();
@@ -2974,6 +2974,7 @@ impl App {
         s.keep();
         self.pending_panel_actions.clear();
         self.panel_settings_dirty = false;
+        let prev_ports = self.inputs.config().ports.clone();
         let was_paused = std::mem::take(&mut self.panel_was_paused);
         if was_paused {
             self.apply(&s);
@@ -3005,10 +3006,16 @@ impl App {
         // The next tick draws as the settings are.
         self.redraw = false;
         // A controller that worked the panel hands the game nothing it still holds (read on
-        // the ports the settings just applied give it).
+        // the ports the settings just applied give it). If controller port assignments changed
+        // while the panel was open, suppress held inputs on all ports until neutral so a
+        // controller moved between ports cannot leak held menu input into Melee.
+        let mut drove = self.pad_nav.drove;
+        if s.controllers.ports != prev_ports {
+            drove = [true; 4];
+        }
         let pads = self.inputs.read();
         if let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) {
-            p.hooks.after_panel(&pads, self.pad_nav.drove);
+            p.hooks.after_panel(&pads, drove);
             self.pending_panel_sync = None;
         } else if self.loading.is_some() || self.booting.is_some() {
             let sync = self
@@ -3020,7 +3027,7 @@ impl App {
             if let Some(replays) = deferred_replays {
                 sync.replays = Some(replays);
             }
-            sync.after_panel.push((pads, self.pad_nav.drove));
+            sync.after_panel.push((pads, drove));
         }
         self.viewer_pads.reset(&pads);
         self.inputs.rumble(self.motors);

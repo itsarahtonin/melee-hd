@@ -226,6 +226,11 @@ impl Inputs {
         }
     }
 
+    /// The player's current controller config (ports and bindings).
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     /// The player's ports and bindings, from the next read.
     pub fn set_config(&mut self, config: Config) {
         // A box layout or its options changed starts its Melee mode afresh.

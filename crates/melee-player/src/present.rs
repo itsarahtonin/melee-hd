@@ -2465,6 +2465,8 @@ mod tests {
             ruleset: Ruleset::Vanilla,
         };
         let mut writer = crate::session_rec::Writer::create(&session_path, &setup).unwrap();
+        let header_len = std::fs::metadata(&session_path).unwrap().len();
+        assert!(header_len > 0, "session header should be flushed on create");
         let saver = EmergencySaver::default();
         saver.register_session(writer.flusher().expect("flusher"));
         let pad = [PadStatus {
@@ -2474,11 +2476,11 @@ mod tests {
         for _ in 0..40 {
             writer.read(&pad, None);
         }
-        // Fewer than 120 reads: still buffered in memory, not yet flushed to disk.
+        // Fewer than 120 reads: reads are still buffered in memory, not yet flushed past the header.
         assert_eq!(
             std::fs::metadata(&session_path).unwrap().len(),
-            0,
-            "writer unexpectedly flushed before 120 reads"
+            header_len,
+            "writer unexpectedly flushed reads before 120 reads"
         );
 
         // Mirror an in-progress Slippi replay in two incremental syncs (simulating live ticks).

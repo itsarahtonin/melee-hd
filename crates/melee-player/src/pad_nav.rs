@@ -36,9 +36,13 @@ pub enum Nav {
     Close,
 }
 
+/// Extra axis lead required before a held analog stick direction switches to the perpendicular
+/// axis, preventing 125 Hz focus jitter when a stick rests near a diagonal notch.
+const STICK_HYSTERESIS: i32 = 16;
+
 /// The direction a controller holds: the D-pad's first, else (when `use_stick` is true) the
-/// stick's along its larger axis.
-fn direction(p: &PadStatus, use_stick: bool) -> Option<Nav> {
+/// stick's along its larger axis (with [`STICK_HYSTERESIS`] once a stick axis is held).
+fn direction(p: &PadStatus, use_stick: bool, held: Option<Nav>) -> Option<Nav> {
     let b = p.button;
     if b & BUTTON_UP != 0 {
         return Some(Nav::Up);
@@ -56,12 +60,19 @@ fn direction(p: &PadStatus, use_stick: bool) -> Option<Nav> {
         return None;
     }
     let (x, y) = (i32::from(p.stick_x), i32::from(p.stick_y));
-    if x.abs().max(y.abs()) < STICK {
-        None
-    } else if y.abs() >= x.abs() {
-        Some(if y > 0 { Nav::Up } else { Nav::Down })
-    } else {
-        Some(if x > 0 { Nav::Right } else { Nav::Left })
+    let (ax, ay) = (x.abs(), y.abs());
+    if ax.max(ay) < STICK {
+        return None;
+    }
+    match held {
+        Some(Nav::Up | Nav::Down) if ay >= STICK && ax < ay + STICK_HYSTERESIS => {
+            Some(if y > 0 { Nav::Up } else { Nav::Down })
+        }
+        Some(Nav::Left | Nav::Right) if ax >= STICK && ay < ax + STICK_HYSTERESIS => {
+            Some(if x > 0 { Nav::Right } else { Nav::Left })
+        }
+        _ if ay >= ax => Some(if y > 0 { Nav::Up } else { Nav::Down }),
+        _ => Some(if x > 0 { Nav::Right } else { Nav::Left }),
     }
 }
 
@@ -106,7 +117,7 @@ impl PadNav {
         for (i, (port, p)) in self.ports.iter_mut().zip(pads).enumerate() {
             let p = present(p);
             port.buttons = p.button;
-            port.held = direction(&p, true).map(|d| (d, None));
+            port.held = direction(&p, true, None).map(|d| (d, None));
             if p.button != 0 || port.held.is_some() {
                 self.drove[i] = true;
             }
@@ -164,7 +175,11 @@ impl PadNav {
             if !stick_tilted {
                 port.need_neutral = false;
             }
-            let dir = direction(&p, !ignore_stick && !port.need_neutral);
+            let dir = direction(
+                &p,
+                !ignore_stick && !port.need_neutral,
+                port.held.map(|(d, _)| d),
+            );
             match (dir, port.held) {
                 (None, _) => port.held = None,
                 (Some(d), Some((h, next))) if d == h => {
@@ -338,5 +353,20 @@ mod tests {
         gone[2].err = ERR_NO_CONTROLLER;
         assert_eq!(n.read(&gone, t0), []);
         assert_eq!(n.drove, [true, false, false, false]);
+    }
+
+    #[test]
+    fn diagonal_stick_noise_does_not_jitter_focus() {
+        let t0 = Instant::now();
+        let ms = |m| t0 + Duration::from_millis(m);
+        let mut n = PadNav::default();
+        // Diagonal (60, 60) picks Up; +-2 count noise around the diagonal must stay on Up
+        // rather than oscillating Up/Right on every 8 ms poll.
+        assert_eq!(n.read(&pads(0, 0, (60, 60)), ms(0)), [Nav::Up]);
+        assert_eq!(n.read(&pads(0, 0, (62, 59)), ms(8)), []);
+        assert_eq!(n.read(&pads(0, 0, (59, 62)), ms(16)), []);
+        assert_eq!(n.read(&pads(0, 0, (70, 58)), ms(24)), []);
+        // Deliberately rolling past the hysteresis margin switches cleanly to Right.
+        assert_eq!(n.read(&pads(0, 0, (80, 60)), ms(32)), [Nav::Right]);
     }
 }

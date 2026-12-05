@@ -125,8 +125,10 @@ impl Drop for TempGuard {
     }
 }
 
-/// Writes `bytes` to `path` crash-safely like [`write_atomic`], but never overwrites an existing
-/// file: returns [`io::ErrorKind::AlreadyExists`] if another writer already created `path`.
+/// Writes `bytes` to `path` without overwriting an existing file: returns
+/// [`io::ErrorKind::AlreadyExists`] if another writer already created `path`. Uses an atomic
+/// `hard_link` from a synced temp file where supported, falling back to `create_new` + `sync_all`
+/// (removing the partial file on error) on filesystems without hard links (e.g. FAT32/exFAT).
 pub fn write_atomic_new(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
     write_atomic_inner(path.as_ref(), bytes, false)
 }
@@ -186,10 +188,14 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()
                 // Leave guard active so the temp link is removed cleanly on drop.
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-            Err(_) => {
-                // Filesystems or mounts without hard links (e.g. FAT32/exFAT/SMB/FUSE may return
-                // Unsupported, PermissionDenied/EPERM, or OS-specific errors): `create_new`
-                // atomically prevents overwrites; temp guard cleans up the staged file on return.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                // Filesystems or mounts without hard links (e.g. FAT32/exFAT/SMB/FUSE):
+                // `create_new` prevents overwrites; temp guard cleans up the staged file.
                 let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
                 if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
                     drop(f);
@@ -197,6 +203,7 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()
                     return Err(err);
                 }
             }
+            Err(e) => return Err(e),
         }
     }
     #[cfg(unix)]

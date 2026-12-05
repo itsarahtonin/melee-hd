@@ -184,6 +184,17 @@ impl Writer {
             std::fs::create_dir_all(dir)?;
         }
         let path_existed = path.exists();
+        if setup.card.is_some() && card_path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("sidecar card path {} is a directory", card_path.display()),
+            ));
+        }
+        let old_card = if path_existed && setup.card.is_some() {
+            std::fs::read(&card_path).ok()
+        } else {
+            None
+        };
         // Open without truncating first so an unwritable `path` fails before touching `card_path`,
         // and a failed `.card` write leaves an existing recording at `path` intact.
         let mut file = std::fs::OpenOptions::new()
@@ -200,18 +211,30 @@ impl Writer {
             }
             return Err(e);
         }
+        let restore_card = || {
+            if !path_existed {
+                let _ = std::fs::remove_file(path);
+                if setup.card.is_some() {
+                    let _ = std::fs::remove_file(&card_path);
+                }
+            } else if setup.card.is_some() {
+                match &old_card {
+                    Some(prev) => {
+                        let _ = melee_save::card::write_atomic(&card_path, prev);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&card_path);
+                    }
+                }
+            }
+        };
         if let Err(e) = file.set_len(0).and_then(|()| {
             use std::io::Seek;
             file.seek(std::io::SeekFrom::Start(0))?;
             Ok(())
         }) {
             drop(file);
-            if !path_existed {
-                let _ = std::fs::remove_file(path);
-                if setup.card.is_some() {
-                    let _ = std::fs::remove_file(&card_path);
-                }
-            }
+            restore_card();
             return Err(e);
         }
         let mut out = BufWriter::new(file);
@@ -220,12 +243,7 @@ impl Writer {
             .and_then(|()| out.flush())
         {
             drop(out);
-            if !path_existed {
-                let _ = std::fs::remove_file(path);
-                if setup.card.is_some() {
-                    let _ = std::fs::remove_file(&card_path);
-                }
-            }
+            restore_card();
             return Err(e);
         }
         Ok(Writer {

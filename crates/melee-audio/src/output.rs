@@ -252,9 +252,15 @@ impl Ring {
             });
     }
 
-    /// Appends what fits; the rest is dropped. A long tick's samples (`whole`) are kept from
-    /// the stall rule's drop.
-    fn push(&self, samples: &[[i16; 2]], whole: bool) {
+    /// Whether `discard_queued` marked queued samples that the audio callback has not yet
+    /// discarded from the ring.
+    fn has_pending_discard(&self) -> bool {
+        self.tail.load(Ordering::Acquire) < self.cutoff.load(Ordering::Acquire)
+    }
+
+    /// Appends what fits and returns how many samples were accepted; the rest is dropped. A long
+    /// tick's samples (`whole`) are kept from the stall rule's drop.
+    fn push(&self, samples: &[[i16; 2]], whole: bool) -> usize {
         let w = self.head.load(Ordering::Relaxed);
         let r = self.tail.load(Ordering::Acquire);
         let m = &self.meters;
@@ -272,6 +278,7 @@ impl Ring {
             self.keep.store(w + n, Ordering::Release);
         }
         self.head.store(w + n, Ordering::Release);
+        n
     }
 
     fn stats(&self) -> OutputStats {
@@ -1064,15 +1071,21 @@ impl Output {
     }
 
     /// Queues 32 kHz stereo samples; never waits (what doesn't fit is dropped).
-    pub fn push(&self, samples: &[[i16; 2]]) {
-        self.ring.push(samples, false);
+    pub fn push(&self, samples: &[[i16; 2]]) -> usize {
+        self.ring.push(samples, false)
     }
 
     /// Queues a long tick's samples (a scene's load: more than a tick of Melee's time), which
     /// play whole however long they last, never dropped as a stall's catch-up: the player waits
-    /// their length before its next tick.
-    pub fn push_long(&self, samples: &[[i16; 2]]) {
-        self.ring.push(samples, true);
+    /// their length before its next tick. Returns how many samples fit in the ring.
+    pub fn push_long(&self, samples: &[[i16; 2]]) -> usize {
+        self.ring.push(samples, true)
+    }
+
+    /// Whether [`Output::discard_queued`] is still waiting for the audio callback to free
+    /// abandoned pre-cutoff ring slots.
+    pub fn has_pending_discard(&self) -> bool {
+        self.ring.has_pending_discard()
     }
 
     /// What the output has measured.

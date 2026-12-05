@@ -116,6 +116,10 @@ pub struct Sound {
     /// during long async-load ticks take effect cleanly on the next tick boundary.
     tick_music: f32,
     tick_early: bool,
+    /// Post-handoff/seek samples waiting for the audio callback to finish discarding abandoned
+    /// pre-cutoff samples from a full ring so the first new-timeline chunk is not dropped.
+    pending_handoff: Vec<[i16; 2]>,
+    pending_handoff_long: bool,
 }
 
 impl Sound {
@@ -135,6 +139,8 @@ impl Sound {
             tick_dry: Duration::ZERO,
             tick_music: music_gain(),
             tick_early: EARLY.load(Ordering::Relaxed),
+            pending_handoff: Vec::new(),
+            pending_handoff_long: false,
         }
     }
 
@@ -234,10 +240,39 @@ impl Sound {
             }
             None => slice,
         };
-        match &self.output {
-            Some(out) if long => out.push_long(played),
-            Some(out) => out.push(played),
-            None => {}
+        let Some(out) = &self.output else {
+            return;
+        };
+        const MAX_HANDOFF_PENDING: usize = melee_audio::output::RATE as usize / 2;
+        if !self.pending_handoff.is_empty() {
+            let sent = if self.pending_handoff_long {
+                out.push_long(&self.pending_handoff)
+            } else {
+                out.push(&self.pending_handoff)
+            };
+            self.pending_handoff.drain(..sent);
+            if !self.pending_handoff.is_empty() {
+                if out.has_pending_discard() {
+                    let room = MAX_HANDOFF_PENDING.saturating_sub(self.pending_handoff.len());
+                    let take = played.len().min(room);
+                    self.pending_handoff.extend_from_slice(&played[..take]);
+                    self.pending_handoff_long |= long;
+                    return;
+                }
+                self.pending_handoff.clear();
+                self.pending_handoff_long = false;
+            }
+        }
+        let sent = if long {
+            out.push_long(played)
+        } else {
+            out.push(played)
+        };
+        if sent < played.len() && out.has_pending_discard() {
+            let rem = &played[sent..];
+            let take = rem.len().min(MAX_HANDOFF_PENDING);
+            self.pending_handoff.extend_from_slice(&rem[..take]);
+            self.pending_handoff_long = long;
         }
     }
 
@@ -256,6 +291,8 @@ impl Sound {
     /// it was kept. Discards abandoned pre-seek PCM in the ring and fades in the new timeline.
     pub fn restore(&mut self, kept: &Mixer) {
         self.mixer.restore(kept);
+        self.pending_handoff.clear();
+        self.pending_handoff_long = false;
         if let Some(out) = &self.output {
             out.discard_queued();
         }
@@ -271,6 +308,8 @@ impl Sound {
         }
         self.quiet = quiet;
         if quiet {
+            self.pending_handoff.clear();
+            self.pending_handoff_long = false;
             if let Some(out) = &self.output {
                 out.discard_queued();
             }
@@ -342,6 +381,10 @@ pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
     if let (Some(from), Some(to)) = (from, to)
         && let Some(out) = from.output.take()
     {
+        from.pending_handoff.clear();
+        from.pending_handoff_long = false;
+        to.pending_handoff.clear();
+        to.pending_handoff_long = false;
         out.discard_queued();
         to.output = Some(out);
         to.fade_in();
