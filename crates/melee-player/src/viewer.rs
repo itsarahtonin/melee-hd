@@ -923,8 +923,8 @@ impl Viewer {
                     }
                 }
                 let next = seek.at + 1;
-                if next == lo && self.plan.modeled {
-                    self.forget |= self.screens.dead(lo);
+                if next >= lo && self.plan.modeled {
+                    self.forget |= self.screens.dead(next);
                 }
                 next >= lo
             }

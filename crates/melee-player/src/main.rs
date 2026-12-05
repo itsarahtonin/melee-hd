@@ -5903,7 +5903,20 @@ fn run(
         app.first = Some(First { ahead, session });
     }
     let watchdog = present::start_watchdog(&app.gpu, present::saver().clone());
-    let r = event_loop.run_app(&mut app);
+    // Catch unwinds escaping winit's `run_app` (which consumes and drops the event loop/display
+    // connection on unwind) so Wayland presentation feedback is leaked via `forget_feedback()`
+    // instead of segfaulting in `Drop` against the freed display before our panic report runs.
+    let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        event_loop.run_app(&mut app)
+    })) {
+        Ok(r) => r,
+        Err(payload) => {
+            if let Some(s) = &mut app.shown {
+                s.forget_feedback();
+            }
+            std::panic::resume_unwind(payload);
+        }
+    };
     // Drain any in-flight scene load even if `run_app` returned without calling `exiting()`, so
     // the live `Session` is moved back into `app.session` and dropped cleanly below.
     app.drain_loading();

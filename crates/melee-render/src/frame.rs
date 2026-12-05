@@ -493,6 +493,9 @@ impl Stream for Pipe<'_> {
             .send(Piece::Records(piece, more))
             .expect("the stream's thread stopped");
     }
+    fn wants_marks(&self) -> bool {
+        self.need_marks
+    }
 }
 
 /// The frame's stream after [`Frames::build`]'s set-up: its draws, handed to `to` in pieces
@@ -525,6 +528,7 @@ fn build_rest(
     ctx.gx.invalidate_tex_all();
     ctx.start_render(false);
     marks.clear();
+    let want_marks = to.as_deref().is_none_or(|t| t.wants_marks());
     // Bytes (or ops) handed on so far: the marks count from the frame's start.
     let mut sent = 0u32;
     let least = if ctx.gx.records.is_some() {
@@ -550,11 +554,15 @@ fn build_rest(
                 }
             }
         }
-        marks.push((sent + ctx.gx.written() as u32, i as u32));
+        if want_marks {
+            marks.push((sent + ctx.gx.written() as u32, i as u32));
+        }
         i += ctx.draw(draws, i);
     }
     // What the frame sends after its draws (the copy to the XFB) is the list's end.
-    marks.push((sent + ctx.gx.written() as u32, draws.len() as u32));
+    if want_marks {
+        marks.push((sent + ctx.gx.written() as u32, draws.len() as u32));
+    }
     if let Some(n) = ctx.hsd.lights_after_render_mode.take() {
         ctx.load_lights(n);
     }

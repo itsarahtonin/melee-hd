@@ -136,7 +136,10 @@ impl Screens {
     /// with no gap longer than [`melee_gpu::COPY_KEPT_FOR`] drawn frames between consecutive
     /// copies/showings from that copy through tick `a`.
     fn alive(&self, x: u8, a: u64) -> bool {
-        let mut frames = u64::from(self.at(a) & DREW != 0);
+        // Count the previous copy/sample's own drawn frame as 1 even if tick `a` itself is
+        // undrawn: after COPY_KEPT_FOR drawn frames following that copy/sample, `Renderer::evict`
+        // has already dropped it before tick `a` begins.
+        let mut frames = 1u64;
         for t in (1..a).rev() {
             if frames > melee_gpu::COPY_KEPT_FOR {
                 return false;
@@ -333,6 +336,19 @@ mod tests {
             s.dead(155) & 0b010,
             0b010,
             "showing an evicted screen must not resurrect it"
+        );
+
+        // Undrawn stretch boundary: copied at tick 10, drawn ticks 11..=130 (120 frames), undrawn
+        // tick 131 -> copy is already dead at tick 131 even though 131 itself did not draw.
+        let mut u = vec![b(1, Some(0)); 150];
+        u[9] = b(0b011, Some(1));
+        u[130] = KNOWN; // tick 131 undrawn
+        let s2 = screens(&u);
+        assert_eq!(s2.dead(130) & 0b010, 0, "still alive at drawn tick 130");
+        assert_eq!(
+            s2.dead(131) & 0b010,
+            0b010,
+            "must be dead at undrawn tick 131 after COPY_KEPT_FOR drawn frames"
         );
     }
 }
