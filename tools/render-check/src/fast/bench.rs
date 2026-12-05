@@ -192,6 +192,12 @@ pub fn cli(args: &[String]) -> ExitCode {
         );
     }
     let n = times.len();
+    if n == 0 {
+        eprintln!(
+            "{replay}: no rendered frames measured in requested range {from}..={to} (match ended before frame {from})"
+        );
+        return ExitCode::FAILURE;
+    }
     let (build, submit, cpu, gpu, total) = (
         stats(times.iter().map(|t| t.build).collect()),
         stats(times.iter().map(|t| t.submit).collect()),

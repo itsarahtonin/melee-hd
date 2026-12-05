@@ -597,7 +597,7 @@ impl<'a> Importer<'a> {
         let last = cap.u32(sym("HSD_GObj_ProcList"));
         for i in 0..w.proc_last.len() {
             let a = cap.u32(last + 4 * i as u32);
-            w.proc_last[i] = (a != 0).then(|| self.maps.procs[&a]);
+            w.proc_last[i] = ((a != 0).then(|| self.maps.procs[&a])).into();
         }
         w.phase = cap.u32(sym("HSD_GObj_804D783C")) as u8;
         let cur = cap.u32(sym("HSD_GObj_CurrentInvokedProc"));

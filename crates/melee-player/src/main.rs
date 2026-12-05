@@ -1041,7 +1041,7 @@ impl App {
         let pending = worker.spawn(plan, state, move |st| {
             let _fp = ResetFpMode;
             let start = Instant::now();
-            st.snap.give();
+            st.snap.give(&mut st.session);
             let f =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.session.tick(pads)))
                     .map_err(|p| (panic_text(&p), report::take_last()));
@@ -1272,8 +1272,8 @@ impl App {
         if let Some(h) = &self.args.holds {
             pads = h.at(self.ticks);
         }
-        self.snap.give();
         let session = self.session.as_mut().expect("a match");
+        self.snap.give(session);
         let f = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.tick(pads)))
             .map_err(|p| (panic_text(&p), report::take_last()));
         let simulated = start.elapsed();
@@ -1371,7 +1371,7 @@ impl App {
                 if let Some(h) = holds {
                     pads = h;
                 }
-                snap.give();
+                snap.give(&mut session);
                 let f =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.tick(pads)))
                         .map_err(|p| (panic_text(&p), report::take_last()));

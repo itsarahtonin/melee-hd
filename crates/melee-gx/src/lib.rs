@@ -267,6 +267,14 @@ impl SetHash {
     }
 }
 
+/// Maximum display-list nesting depth (`0x40` CALL_DL). GameCube hardware forbids nesting
+/// altogether; 16 is generous for synthetic streams while preventing stack overflow on cycles.
+const MAX_DISPLAY_LIST_DEPTH: u32 = 16;
+/// Maximum size of a single display list (`16 MiB`), preventing OOM on corrupt lengths.
+const MAX_DISPLAY_LIST_SIZE: u32 = 16 << 20;
+/// Maximum cumulative display-list bytes executed within a single top-level `State::run`.
+const MAX_DISPLAY_LIST_BYTES_PER_RUN: usize = 64 << 20;
+
 /// The GPU's state.
 pub struct State {
     pub bp: [u32; 256],
@@ -290,8 +298,12 @@ pub struct State {
     buf: Vec<u8>,
     /// Display lists being run.
     depth: u32,
+    /// Cumulative display-list bytes executed in the current top-level `run`.
+    list_bytes: usize,
     tracking: std::cell::RefCell<Tracking>,
     fetched: Vec<u8>,
+    /// Reusable scratch buffer for `textures_digest` when `Memory::view` returns `None`.
+    tex_scratch: Vec<u8>,
     layouts: vertex::LayoutCache,
 }
 
@@ -352,8 +364,10 @@ impl State {
             hashing: false,
             buf: Vec::new(),
             depth: 0,
+            list_bytes: 0,
             tracking: Default::default(),
             fetched: Vec::new(),
+            tex_scratch: Vec::new(),
             layouts: vertex::LayoutCache::default(),
         }
     }
@@ -623,6 +637,9 @@ impl State {
         out: &mut Vec<Produced>,
         digests: bool,
     ) -> usize {
+        if self.depth == 0 {
+            self.list_bytes = 0;
+        }
         if digests && !self.hashing {
             self.start_hashing();
         }
@@ -764,6 +781,20 @@ impl State {
         out: &mut Vec<Produced>,
         digests: bool,
     ) {
+        assert!(
+            self.depth < MAX_DISPLAY_LIST_DEPTH,
+            "display list nesting at {addr:#010X} exceeded limit ({MAX_DISPLAY_LIST_DEPTH})"
+        );
+        assert!(
+            size <= MAX_DISPLAY_LIST_SIZE,
+            "display list at {addr:#010X} size {size} exceeded limit ({MAX_DISPLAY_LIST_SIZE})"
+        );
+        self.list_bytes = self.list_bytes.saturating_add(size as usize);
+        assert!(
+            self.list_bytes <= MAX_DISPLAY_LIST_BYTES_PER_RUN,
+            "cumulative display list bytes ({}) exceeded limit ({MAX_DISPLAY_LIST_BYTES_PER_RUN})",
+            self.list_bytes
+        );
         // The list where the host holds it, else read out.
         let read;
         let list = match mem.view(addr, size as usize) {
@@ -840,13 +871,18 @@ impl State {
         h
     }
 
-    fn textures_digest(&self, mem: &dyn Memory) -> u64 {
+    fn textures_digest(&mut self, mem: &dyn Memory) -> u64 {
         let mut h = FNV_OFFSET;
         for map in self.textures_used() {
             let image = Image::of(&self.bp, map);
-            let mut data = vec![0; image.size() as usize];
-            mem.read(image.address, &mut data);
-            h = fnv(h, &data);
+            let len = image.size() as usize;
+            if let Some(view) = mem.view(image.address, len) {
+                h = fnv(h, view);
+            } else {
+                self.tex_scratch.resize(len, 0);
+                mem.read(image.address, &mut self.tex_scratch);
+                h = fnv(h, &self.tex_scratch);
+            }
             if let Some(entries) = texture::palette_entries(image.format) {
                 let tlut = self.bp[texture::reg(texture::SETTLUT, map)];
                 let at = ((tlut & 0x3FF) << 9) as usize;
@@ -859,7 +895,7 @@ impl State {
         h
     }
 
-    fn draw_digest(&self, op: u8, vertices: &[u8], mem: &dyn Memory) -> Digest {
+    fn draw_digest(&mut self, op: u8, vertices: &[u8], mem: &dyn Memory) -> Digest {
         Digest {
             bp: self.bp_hash.0,
             cp: self.cp_hash.0,
@@ -1118,5 +1154,87 @@ mod tests {
         assert_eq!(whole.bp[0x00], split.bp[0x00]);
         assert_eq!(whole.bp[0x27], split.bp[0x27]);
         assert_eq!(whole.bp[0x40], split.bp[0x40]);
+    }
+
+    #[test]
+    #[should_panic(expected = "display list nesting")]
+    fn cyclic_display_list_hits_depth_limit() {
+        struct SelfLoop([u8; 9]);
+        impl Memory for SelfLoop {
+            fn read(&self, _addr: u32, dst: &mut [u8]) {
+                dst.copy_from_slice(&self.0[..dst.len()]);
+            }
+            fn view(&self, _addr: u32, len: usize) -> Option<&[u8]> {
+                (len <= self.0.len()).then(|| &self.0[..len])
+            }
+        }
+        // CALL_DL at 0x0000_0100, size 9 -> calls itself recursively.
+        let mut call = [0u8; 9];
+        call[0] = 0x40;
+        call[1..5].copy_from_slice(&0x0000_0100u32.to_be_bytes());
+        call[5..9].copy_from_slice(&9u32.to_be_bytes());
+        let mem = SelfLoop(call);
+        let mut s = State::new();
+        let mut out = Vec::new();
+        s.feed(&mem, &call, &mut out, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeded limit")]
+    fn oversized_display_list_is_rejected_before_allocation() {
+        let mut call = [0u8; 9];
+        call[0] = 0x40;
+        call[1..5].copy_from_slice(&0x0000_0100u32.to_be_bytes());
+        call[5..9].copy_from_slice(&(MAX_DISPLAY_LIST_SIZE + 32).to_be_bytes());
+        let mut s = State::new();
+        let mut out = Vec::new();
+        s.feed(&NoMemory, &call, &mut out, false);
+    }
+
+    #[test]
+    fn textures_digest_matches_between_view_and_read_fallback() {
+        struct Mem {
+            data: Vec<u8>,
+            allow_view: bool,
+        }
+        impl Memory for Mem {
+            fn read(&self, addr: u32, dst: &mut [u8]) {
+                let start = addr as usize;
+                dst.copy_from_slice(&self.data[start..start + dst.len()]);
+            }
+            fn view(&self, addr: u32, len: usize) -> Option<&[u8]> {
+                self.allow_view
+                    .then(|| &self.data[addr as usize..addr as usize + len])
+            }
+        }
+        let mut data = vec![0u8; 4096];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        let make_state = || {
+            let mut s = State::new();
+            s.bp[GENMODE] = 0; // 1 TEV stage
+            s.bp[TREF] = 1 << 6; // stage 0 enabled, map 0
+            // 8x8 RGBA8 (format 6 -> 256 bytes) at address 0x20 (>>5 = 1).
+            s.bp[texture::reg(texture::SETIMAGE0, 0)] = (6 << 20) | (7 << 10) | 7;
+            s.bp[texture::reg(texture::SETIMAGE3, 0)] = 1;
+            s
+        };
+        let mut s_view = make_state();
+        let mut s_read = make_state();
+        let d_view = s_view.textures_digest(&Mem {
+            data: data.clone(),
+            allow_view: true,
+        });
+        let d_read = s_read.textures_digest(&Mem {
+            data,
+            allow_view: false,
+        });
+        assert_eq!(d_view, d_read);
+        assert!(
+            s_view.tex_scratch.is_empty(),
+            "view path must avoid scratch allocation"
+        );
+        assert!(!s_read.tex_scratch.is_empty());
     }
 }

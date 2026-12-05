@@ -515,6 +515,19 @@ pub struct Game {
 }
 
 impl Game {
+    /// Declares that the frontend supplies rendered Camera Mode snapshot frames, without triggering
+    /// a copy-on-write clone of `snap_write` when already enabled.
+    pub fn will_give_snapshot_frames(&mut self) {
+        if !self.snap_write.is_giving_frames() {
+            self.snap_write.will_give_frames();
+        }
+    }
+
+    /// Supplies the rendered Camera Mode snapshot frame for the copy the display pass requested.
+    pub fn give_snapshot_frame(&mut self, pixels: Vec<u8>) {
+        self.snap_write.give_frame(pixels);
+    }
+
     /// A GObj's address, where the allocator model gives one.
     pub fn gobj_addr(&self, g: GObjId) -> Option<u32> {
         Some(self.world.gobjs.addr(g.0)).filter(|&a| a != 0)

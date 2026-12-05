@@ -36,6 +36,9 @@ pub struct Drawn {
     pub notes: Vec<(String, u32)>,
 }
 
+/// Per-session Camera Mode snapshot feedback channel: `(will_give_frames, pending_pixels)`.
+pub(crate) type SnapshotSink = std::cell::RefCell<(bool, Option<Vec<u8>>)>;
+
 /// A rendered frame of the match, as [`drive`] hands it on.
 #[derive(Clone, Copy)]
 pub struct Tick<'a> {
@@ -54,6 +57,9 @@ pub struct Tick<'a> {
     /// High refresh), set by the harness ([`crate::fast`]'s `--interpolate` and
     /// `--extrapolate`); every renderer that draws the tick draws it so.
     pub blend: Option<melee_render::blend::Blend<'a>>,
+    /// Per-session Camera Mode snapshot feedback channel (present for recorded console sessions
+    /// so `Drawer::frame` hands rendered snapshot frames back into `s.game.snap_write`).
+    pub(crate) snapshot: Option<&'a SnapshotSink>,
 }
 
 /// The console a recorded session plays on: the recording's reads in order (the last one
@@ -139,6 +145,7 @@ fn drive_session(
     let dol = disc.dol().unwrap_or_else(|e| panic!("main.dol: {e}"));
     let mut s = Session::new(setup);
     s.boot(&mut console);
+    let snap_sink = std::cell::RefCell::new((false, None::<Vec<u8>>));
     let (mut n, mut ticks) = (0u32, 0i32);
     loop {
         let (_, render) = s.step_tick(&mut console);
@@ -154,8 +161,19 @@ fn drive_session(
                 dol: &dol,
                 predicted: None,
                 blend: None,
+                snapshot: Some(&snap_sink),
             };
-            if !each(&tick) {
+            let keep_going = each(&tick);
+            {
+                let mut sink = snap_sink.borrow_mut();
+                if sink.0 {
+                    s.game.will_give_snapshot_frames();
+                }
+                if let Some(pixels) = sink.1.take() {
+                    s.game.give_snapshot_frame(pixels);
+                }
+            }
+            if !keep_going {
                 return;
             }
             n += 1;
@@ -254,6 +272,7 @@ pub(crate) fn drive_predicting(
                 dol: &dol,
                 predicted: predicted.then(|| predictor.capture()),
                 blend: None,
+                snapshot: None,
             };
             if !each(&tick) {
                 return;
@@ -348,8 +367,10 @@ impl Drawer {
         if !self.loaded {
             self.frames.space.load_dol(t.dol);
             self.loaded = true;
-            if self.snapshots {
-                melee_sim::lb::snap_write::will_give_frames();
+            if self.snapshots
+                && let Some(sink) = t.snapshot
+            {
+                sink.borrow_mut().0 = true;
             }
         }
         let fifo = self.frames.frame(t.game, t.data, t.draws);
@@ -360,13 +381,16 @@ impl Drawer {
                 && t.draws
                     .iter()
                     .any(|d| matches!(d, melee_sim::hsd::display::Draw::SnapCopy))
+                && let Some(sink) = t.snapshot
             {
-                use melee_sim::lb::snap_write::{IMAGE_SIZE, give_frame};
+                use melee_sim::lb::snap_write::IMAGE_SIZE;
                 let space = &self.frames.space;
                 let at = space.dynamic(melee_render::mem::Dynamic::Snapshot, IMAGE_SIZE);
                 let mut pixels = vec![0; IMAGE_SIZE as usize];
                 space.read(t.data, at, &mut pixels);
-                give_frame(pixels);
+                let mut s = sink.borrow_mut();
+                s.0 = true;
+                s.1 = Some(pixels);
             }
             images
         } else {

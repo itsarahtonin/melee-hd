@@ -4,12 +4,13 @@
 //! (`lbSnap_8001D4A4`) and its save to a card (`lbSnap_8001DF6C`, `lb_8001BB48`).
 //!
 //! The frame's copy (`cmsnap.c`'s `lb_800122C8`) is the console's: its pixels are the
-//! renderer's, an input the frontend hands the simulation ([`give_frame`]) after each copy,
-//! having said from the start that it will ([`will_give_frames`]). A console without a
-//! renderer (ssbm-rs, whose traces the oracle compares with) copies nothing, so the buffer
-//! keeps what it held; that is what a session without a frame takes ([`Running::cm_snap_copy`]).
+//! renderer's, an input the frontend hands the simulation ([`SnapWrite::give_frame`]) after each
+//! copy, having said from the start that it will ([`SnapWrite::will_give_frames`]). A console
+//! without a renderer (ssbm-rs, whose traces the oracle compares with) copies nothing, so the
+//! buffer keeps what it held; that is what a session without a frame takes
+//! ([`Running::cm_snap_copy`]).
 
-use std::cell::RefCell;
+use std::sync::Arc;
 
 use melee_data::archive::DataRef;
 
@@ -18,6 +19,7 @@ use crate::game::ft::FighterKind;
 use crate::game::state::Running;
 use crate::hsd::heap;
 use crate::hsd::image::Src;
+use crate::state_eq::{Diff, StateEq, StateHasher};
 
 /// The snapshot's image: 640 by 480 RGB565 (GX's 4 by 4 tiles).
 pub const WIDTH: u16 = 640;
@@ -123,9 +125,10 @@ impl SnapRequest {
 
 /// `lbsnap.c`'s writing side's state: the snapshot as `lbSnap_8001DC0C` made it (its header,
 /// the compressed image, the card file's comment, `filename`), the card banner it drew into
-/// `LbMcSnap`'s icon data, the encoder's quality (`hsd_3B34.c`'s `lbl_804D6398`), and a save
-/// under way.
-#[derive(Clone, Debug, PartialEq, Eq, melee_derive::StateEq)]
+/// `LbMcSnap`'s icon data, the encoder's quality (`hsd_3B34.c`'s `lbl_804D6398`), a save
+/// under way, and the frame pixels copied for the current snapshot (kept in rollback state behind
+/// an `Arc` so restores are O(1) and isolated across timelines and threads).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapWrite {
     pub header: Option<SnapHeader>,
     pub image: Vec<u8>,
@@ -135,6 +138,12 @@ pub struct SnapWrite {
     pub save: Option<SnapSave>,
     /// What the encoder left in its statics, once it ran.
     pub jpeg: Option<crate::hsd::jpeg::Work>,
+    /// Whether the frontend renders and hands in each snapshot's frame ([`Self::will_give_frames`]).
+    renders: bool,
+    /// The console's last frame copied for a snapshot (from the renderer or headless heap buffer).
+    frame: Option<Arc<[u8]>>,
+    /// Buffer address `frame` was captured from when running without a renderer (`renders == false`).
+    frame_at: u32,
 }
 
 impl Default for SnapWrite {
@@ -147,63 +156,160 @@ impl Default for SnapWrite {
             quality: 3,
             save: None,
             jpeg: None,
+            renders: false,
+            frame: None,
+            frame_at: 0,
         }
     }
 }
 
-thread_local! {
-    /// The console's last frame copied for a snapshot ([`give_frame`]), and whether the
-    /// frontend renders (it gives the frames) or not (the copy writes nothing, so the frame
-    /// is what the image's buffer held before its first copy: kept with the buffer's address).
-    static FRAME: RefCell<(bool, Option<Vec<u8>>, u32)> = const { RefCell::new((false, None, 0)) };
-}
-
-/// The frontend renders and gives each snapshot's frame: `pixels`, 640 by 480 RGB565 in GX's
-/// tiles as the EFB copy writes them, for the copy the display pass asked for.
-pub fn give_frame(pixels: Vec<u8>) {
-    assert_eq!(
-        pixels.len(),
-        IMAGE_SIZE as usize,
-        "a snapshot's frame's size"
-    );
-    FRAME.with(|f| *f.borrow_mut() = (true, Some(pixels), 0));
-}
-
-/// The frontend renders and gives each snapshot's frame ([`give_frame`]) from now on, so a copy
-/// never takes what the buffer held, not even the first, which comes before any frame given.
-pub fn will_give_frames() {
-    FRAME.with(|f| f.borrow_mut().0 = true);
-}
-
-/// A new console: no frame copied, and none the frontend gives until it says so
-/// ([`will_give_frames`], [`give_frame`]).
-pub fn forget_frame() {
-    FRAME.with(|f| *f.borrow_mut() = (false, None, 0));
-}
-
-/// The copy into the snapshot's image at `at`: with a renderer, the frame is the one the
-/// frontend gives after this copy (none until then, so an earlier copy's is never taken);
-/// without, what the buffer held (`held`, read only before the buffer's first copy, whose bytes
-/// are the GPU's after it). The first byte `held` doesn't know, if any.
-fn frame_copied(at: u32, held: impl FnOnce() -> (Vec<u8>, Vec<bool>)) -> Option<usize> {
-    let (renders, kept) = FRAME.with(|f| {
-        let f = f.borrow();
-        (f.0, f.1.is_some() && f.2 == at)
-    });
-    if renders {
-        FRAME.with(|f| f.borrow_mut().1 = None);
-    } else if !kept {
-        // Without a renderer, a buffer copied into before still holds what it held then.
-        let (bytes, known) = held();
-        FRAME.with(|f| *f.borrow_mut() = (false, Some(bytes), at));
-        return known.iter().position(|k| !k);
+impl StateEq for SnapWrite {
+    fn state_diff(&self, other: &Self) -> Option<Diff> {
+        if let Some(d) = self.header.state_diff(&other.header) {
+            return Some(d.field("header"));
+        }
+        if let Some(d) = self.image.state_diff(&other.image) {
+            return Some(d.field("image"));
+        }
+        if let Some(d) = self.filename.state_diff(&other.filename) {
+            return Some(d.field("filename"));
+        }
+        if let Some(d) = self.banner.state_diff(&other.banner) {
+            return Some(d.field("banner"));
+        }
+        if let Some(d) = self.quality.state_diff(&other.quality) {
+            return Some(d.field("quality"));
+        }
+        if let Some(d) = self.save.state_diff(&other.save) {
+            return Some(d.field("save"));
+        }
+        if let Some(d) = self.jpeg.state_diff(&other.jpeg) {
+            return Some(d.field("jpeg"));
+        }
+        if let Some(d) = self.renders.state_diff(&other.renders) {
+            return Some(d.field("renders"));
+        }
+        if let Some(d) = self.frame_at.state_diff(&other.frame_at) {
+            return Some(d.field("frame_at"));
+        }
+        let a = self.frame.as_deref();
+        let b = other.frame.as_deref();
+        match (a, b) {
+            (None, None) => None,
+            (Some(a), Some(b)) => a.state_diff(b).map(|d| d.field("frame")),
+            (Some(_), None) => Some(Diff::new("Some(..) != None".into()).field("frame")),
+            (None, Some(_)) => Some(Diff::new("None != Some(..)".into()).field("frame")),
+        }
     }
-    None
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
+        let mut sub = Vec::new();
+        self.header.state_diffs(&other.header, &mut sub);
+        out.extend(sub.drain(..).map(|d| d.field("header")));
+        self.image.state_diffs(&other.image, &mut sub);
+        out.extend(sub.drain(..).map(|d| d.field("image")));
+        self.filename.state_diffs(&other.filename, &mut sub);
+        out.extend(sub.drain(..).map(|d| d.field("filename")));
+        self.banner.state_diffs(&other.banner, &mut sub);
+        out.extend(sub.drain(..).map(|d| d.field("banner")));
+        self.quality.state_diffs(&other.quality, &mut sub);
+        out.extend(sub.drain(..).map(|d| d.field("quality")));
+        self.save.state_diffs(&other.save, &mut sub);
+        out.extend(sub.drain(..).map(|d| d.field("save")));
+        self.jpeg.state_diffs(&other.jpeg, &mut sub);
+        out.extend(sub.drain(..).map(|d| d.field("jpeg")));
+        self.renders.state_diffs(&other.renders, &mut sub);
+        out.extend(sub.drain(..).map(|d| d.field("renders")));
+        self.frame_at.state_diffs(&other.frame_at, &mut sub);
+        out.extend(sub.drain(..).map(|d| d.field("frame_at")));
+        match (self.frame.as_deref(), other.frame.as_deref()) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                a.state_diffs(b, &mut sub);
+                out.extend(sub.drain(..).map(|d| d.field("frame")));
+            }
+            (Some(_), None) => out.push(Diff::new("Some(..) != None".into()).field("frame")),
+            (None, Some(_)) => out.push(Diff::new("None != Some(..)".into()).field("frame")),
+        }
+    }
+
+    fn state_hash(&self, h: &mut StateHasher) {
+        self.header.state_hash(h);
+        self.image.state_hash(h);
+        self.filename.state_hash(h);
+        self.banner.state_hash(h);
+        self.quality.state_hash(h);
+        self.save.state_hash(h);
+        self.jpeg.state_hash(h);
+        // Only mix in snapshot-frame state when non-default so non-Camera-Mode match hashes
+        // remain unchanged while any state carrying snapshot frame data hashes distinctly.
+        if self.renders || self.frame.is_some() || self.frame_at != 0 {
+            h.word(0x534E_4150_4652_414D);
+            self.renders.state_hash(h);
+            self.frame_at.state_hash(h);
+            match self.frame.as_deref() {
+                None => h.word(0),
+                Some(b) => {
+                    h.word(1);
+                    h.bytes(b);
+                }
+            }
+        }
+    }
 }
 
-/// The frame the copy left in the snapshot's image.
-fn take_frame() -> Option<Vec<u8>> {
-    FRAME.with(|f| f.borrow().1.clone())
+impl SnapWrite {
+    /// Whether the frontend has declared it supplies rendered snapshot frames.
+    pub fn is_giving_frames(&self) -> bool {
+        self.renders
+    }
+
+    /// The frontend renders and gives each snapshot's frame: `pixels`, 640 by 480 RGB565 in GX's
+    /// tiles as the EFB copy writes them, for the copy the display pass asked for.
+    pub fn give_frame(&mut self, pixels: Vec<u8>) {
+        assert_eq!(
+            pixels.len(),
+            IMAGE_SIZE as usize,
+            "a snapshot's frame's size"
+        );
+        self.renders = true;
+        self.frame = Some(Arc::from(pixels));
+        self.frame_at = 0;
+    }
+
+    /// The frontend renders and gives each snapshot's frame ([`Self::give_frame`]) from now on,
+    /// so a copy never takes what the buffer held, not even the first, which comes before any
+    /// frame given.
+    pub fn will_give_frames(&mut self) {
+        self.renders = true;
+    }
+
+    /// The copy into the snapshot's image at `at`: with a renderer, the frame is the one the
+    /// frontend gives after this copy (none until then, so an earlier copy's is never taken);
+    /// without, what the buffer held (`held`, read only before the buffer's first copy, whose
+    /// bytes are the GPU's after it). The first byte `held` doesn't know, if any.
+    fn frame_copied(
+        &mut self,
+        at: u32,
+        held: impl FnOnce() -> (Vec<u8>, Vec<bool>),
+    ) -> Option<usize> {
+        let kept = self.frame.is_some() && self.frame_at == at;
+        if self.renders {
+            self.frame = None;
+        } else if !kept {
+            // Without a renderer, a buffer copied into before still holds what it held then.
+            let (bytes, known) = held();
+            self.frame = Some(Arc::from(bytes));
+            self.frame_at = at;
+            return known.iter().position(|k| !k);
+        }
+        None
+    }
+
+    /// The frame the copy left in the snapshot's image.
+    fn take_frame(&self) -> Option<Arc<[u8]>> {
+        self.frame.clone()
+    }
 }
 
 impl Running<'_> {
@@ -218,7 +324,7 @@ impl Running<'_> {
             .display
             .push(crate::hsd::display::Draw::SnapCopy);
         let data = self.data;
-        let unknown = frame_copied(at, || {
+        let unknown = self.game.snap_write.frame_copied(at, || {
             heap::with(|h| h.image.bytes(data, at, IMAGE_SIZE)).expect("the heap's image")
         });
         if let Some(i) = unknown {
@@ -245,7 +351,9 @@ impl Running<'_> {
         let fighters = self.fighter_kinds();
         let w = &mut self.game.snap_write;
         w.quality = crate::hsd::jpeg::quality(3);
-        let frame = take_frame().expect("the snapshot's frame (the copy made none)");
+        let frame = w
+            .take_frame()
+            .expect("the snapshot's frame (the copy made none)");
         let (size, bytes, work) = crate::hsd::jpeg::encode_work(
             &frame,
             i32::from(WIDTH),
@@ -633,44 +741,74 @@ mod tests {
 
     #[test]
     fn a_rendering_frontend_s_copies_never_take_the_buffer() {
-        forget_frame();
-        will_give_frames();
+        let mut w = SnapWrite::default();
+        w.will_give_frames();
         // Not even the first copy, before any frame given, reads what the buffer held.
-        let unknown = frame_copied(0x8100_0000, || panic!("the buffer read"));
+        let unknown = w.frame_copied(0x8100_0000, || panic!("the buffer read"));
         assert_eq!(unknown, None);
-        assert_eq!(take_frame(), None);
-        give_frame(frame(1));
-        assert_eq!(take_frame(), Some(frame(1)));
+        assert_eq!(w.take_frame().as_deref(), None);
+        w.give_frame(frame(1));
+        assert_eq!(w.take_frame().as_deref(), Some(frame(1).as_slice()));
         // The next copy waits for its own frame: the last one given isn't taken again.
         assert_eq!(
-            frame_copied(0x8100_0000, || panic!("the buffer read")),
+            w.frame_copied(0x8100_0000, || panic!("the buffer read")),
             None
         );
-        assert_eq!(take_frame(), None);
-        give_frame(frame(2));
-        assert_eq!(take_frame(), Some(frame(2)));
+        assert_eq!(w.take_frame().as_deref(), None);
+        w.give_frame(frame(2));
+        assert_eq!(w.take_frame().as_deref(), Some(frame(2).as_slice()));
     }
 
     #[test]
     fn a_console_without_a_renderer_compresses_what_the_buffer_held() {
-        forget_frame();
+        let mut w = SnapWrite::default();
         let mut known = vec![true; IMAGE_SIZE as usize];
         known[5] = false;
-        let unknown = frame_copied(0x8100_0000, || (frame(3), known.clone()));
+        let unknown = w.frame_copied(0x8100_0000, || (frame(3), known.clone()));
         assert_eq!(unknown, Some(5));
-        assert_eq!(take_frame(), Some(frame(3)));
+        assert_eq!(w.take_frame().as_deref(), Some(frame(3).as_slice()));
         // Copied into again, the buffer still holds what it did (its image then the GPU's).
         assert_eq!(
-            frame_copied(0x8100_0000, || panic!("the buffer read")),
+            w.frame_copied(0x8100_0000, || panic!("the buffer read")),
             None
         );
-        assert_eq!(take_frame(), Some(frame(3)));
+        assert_eq!(w.take_frame().as_deref(), Some(frame(3).as_slice()));
         // Another buffer's bytes are its own.
         assert_eq!(
-            frame_copied(0x8200_0000, || (frame(4), vec![true; IMAGE_SIZE as usize])),
+            w.frame_copied(0x8200_0000, || (frame(4), vec![true; IMAGE_SIZE as usize])),
             None
         );
-        assert_eq!(take_frame(), Some(frame(4)));
+        assert_eq!(w.take_frame().as_deref(), Some(frame(4).as_slice()));
+    }
+
+    #[test]
+    fn snapshot_frames_stay_isolated_across_rollbacks_and_threads() {
+        let mut a = SnapWrite::default();
+        a.will_give_frames();
+        a.give_frame(frame(11));
+
+        // Snapshot before a speculative branch overwrites the pending frame.
+        let saved = a.clone();
+        assert_eq!(a.state_diff(&saved), None);
+
+        a.frame_copied(0x8100_0000, || {
+            panic!("renderer frame should not read heap")
+        });
+        a.give_frame(frame(22));
+        assert!(a.state_diff(&saved).is_some());
+
+        // A worker thread holding its own clone must never clobber or observe `saved`.
+        let other_thread = std::thread::spawn(move || {
+            assert_eq!(a.take_frame().as_deref(), Some(frame(22).as_slice()));
+            a.give_frame(frame(33));
+            a.take_frame().unwrap()[0]
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other_thread, 33);
+
+        // Restoring `saved` yields the exact original frame bytes.
+        assert_eq!(saved.take_frame().as_deref(), Some(frame(11).as_slice()));
     }
 
     /// The snapshot's buffer: the first block of Camera Mode's game cache, at the same place in

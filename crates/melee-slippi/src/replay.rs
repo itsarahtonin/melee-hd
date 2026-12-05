@@ -32,6 +32,11 @@ const GAME_SHEIK_INTERNAL: u8 = 0x07;
 /// Maximum distinct frame entries retained from one replay (~4.6 hours at 60 Hz), preventing
 /// memory blowup from sparse/corrupt frame indices even within the `.slpz` byte cap.
 const MAX_FRAMES: usize = 1_000_000;
+/// Bounded read chunk size for [`LiveParser::extend_file`] (strictly larger than the maximum
+/// single Slippi event, 1 + u16::MAX = 65,536 bytes, so every complete event fits in one chunk).
+const LIVE_CHUNK_BYTES: usize = 1 << 20;
+/// Maximum trailing UBJSON metadata suffix accepted by [`LiveParser::extend_file`].
+const MAX_LIVE_METADATA_BYTES: u64 = 16 << 20;
 /// Minimum mandatory `GAME_START` payload bytes (4-byte version + 78 u32 game info header words).
 const MIN_GAME_START_BYTES: usize = 4 + GAME_INFO_HEADER_WORDS * 4;
 /// Minimum mandatory `PRE_FRAME` payload bytes (frame, port, follower, seed, anim, pos/facing,
@@ -281,6 +286,7 @@ pub struct LiveParser {
     tail_offset: u64,
     tail_check: Vec<u8>,
     metadata_parsed: bool,
+    stopped: bool,
     buf: Vec<u8>,
 }
 
@@ -333,6 +339,7 @@ impl LiveParser {
             tail_offset: 0,
             tail_check: Vec::new(),
             metadata_parsed: false,
+            stopped: false,
             buf: Vec::new(),
         };
         let mut replay = Replay {
@@ -341,9 +348,12 @@ impl LiveParser {
             raw_live: raw_offset == 15 && raw_end.is_none(),
             ..Replay::default()
         };
-        let valid_len = parser.validate_raw(raw, &replay.frames)?;
+        let (valid_len, hit_unknown) = parser.validate_raw(raw, &replay.frames)?;
         parser.consume_raw(&mut replay, &raw[..valid_len])?;
         parser.update_tail_checkpoint(&raw[..valid_len]);
+        if hit_unknown {
+            parser.stopped = true;
+        }
         if !parser.has_game_start {
             return Err(ReplayError::Truncated);
         }
@@ -420,10 +430,13 @@ impl LiveParser {
 
         let mut progressed = false;
         let limit = self.raw_end.map_or(file_len, |e| (e as u64).min(file_len));
-        if limit > offset {
-            let to_read = usize::try_from(limit - offset).map_err(|_| LiveError::Reset)?;
+        while !self.stopped && limit > self.file_offset() {
+            let cur_offset = self.file_offset();
+            let remaining = limit - cur_offset;
+            let to_read = usize::try_from(remaining.min(LIVE_CHUNK_BYTES as u64))
+                .expect("LIVE_CHUNK_BYTES fits in usize");
             self.buf.resize(to_read, 0);
-            file.seek(SeekFrom::Start(offset))?;
+            file.seek(SeekFrom::Start(cur_offset))?;
             let mut filled = 0;
             while filled < to_read {
                 let n = file.read(&mut self.buf[filled..])?;
@@ -432,18 +445,26 @@ impl LiveParser {
                 }
                 filled += n;
             }
-            if filled > 0 {
-                let before = self.raw_at;
-                let data = std::mem::take(&mut self.buf);
-                let valid = self.validate_raw(&data[..filled], &replay.frames);
-                let res = valid.and_then(|valid_len| {
-                    self.consume_raw(replay, &data[..valid_len])?;
-                    self.update_tail_checkpoint(&data[..valid_len]);
-                    Ok(())
-                });
-                self.buf = data;
-                res?;
-                progressed |= self.raw_at > before;
+            if filled == 0 {
+                break;
+            }
+            let before = self.raw_at;
+            let data = std::mem::take(&mut self.buf);
+            let valid = self.validate_raw(&data[..filled], &replay.frames);
+            let res = valid.and_then(|(valid_len, hit_unknown)| {
+                self.consume_raw(replay, &data[..valid_len])?;
+                self.update_tail_checkpoint(&data[..valid_len]);
+                Ok((valid_len, hit_unknown))
+            });
+            self.buf = data;
+            let (valid_len, hit_unknown) = res?;
+            progressed |= self.raw_at > before;
+            if hit_unknown {
+                self.stopped = true;
+                break;
+            }
+            if valid_len == 0 {
+                break;
             }
         }
 
@@ -455,8 +476,11 @@ impl LiveParser {
                 progressed = true;
             }
             if !self.metadata_parsed && file_len > raw_end as u64 {
-                let tail_len =
-                    usize::try_from(file_len - raw_end as u64).map_err(|_| LiveError::Reset)?;
+                let tail_u64 = file_len - raw_end as u64;
+                if tail_u64 > MAX_LIVE_METADATA_BYTES {
+                    return Err(LiveError::Replay(ReplayError::TooLarge));
+                }
+                let tail_len = usize::try_from(tail_u64).map_err(|_| LiveError::Reset)?;
                 let mut meta_buf = Vec::with_capacity(tail_len.saturating_add(1));
                 meta_buf.push(b'{');
                 meta_buf.resize(tail_len + 1, 0);
@@ -512,13 +536,14 @@ impl LiveParser {
     /// Dry-runs complete events in `chunk` before mutating `replay` so malformed split messages,
     /// truncated `GAME_START` payloads, or distinct frame-key overflows (including split-message
     /// frame events) fail atomically without leaving partial mutations on `replay`. Returns the
-    /// byte length of valid complete events.
+    /// byte length of valid complete events and whether parsing stopped on an unknown command.
     fn validate_raw(
         &self,
         chunk: &[u8],
         existing_frames: &BTreeMap<i32, Frame>,
-    ) -> Result<usize, ReplayError> {
+    ) -> Result<(usize, bool), ReplayError> {
         let mut at = 0;
+        let mut hit_unknown = false;
         let mut split_buf = self.split.clone();
         let mut new_keys: std::collections::HashSet<i32> = std::collections::HashSet::new();
         let mut check_event = |cmd: u8, payload: &[u8]| -> Result<(), ReplayError> {
@@ -546,6 +571,7 @@ impl LiveParser {
         while at < chunk.len() {
             let command = chunk[at];
             let Some(size) = self.sizes[usize::from(command)] else {
+                hit_unknown = true;
                 break;
             };
             let Some(payload) = chunk.get(at + 1..at + 1 + size) else {
@@ -573,7 +599,7 @@ impl LiveParser {
             }
             check_event(command, payload)?;
         }
-        Ok(at)
+        Ok((at, hit_unknown))
     }
 
     fn consume_raw(&mut self, replay: &mut Replay, chunk: &[u8]) -> Result<(), ReplayError> {
@@ -1373,5 +1399,83 @@ mod tests {
             !f5.complete,
             "rollback FRAME_START must clear stale complete flag until replacement POST_FRAME"
         );
+    }
+
+    #[test]
+    fn live_parser_latches_unknown_command_and_bounds_metadata_and_chunk_reads() {
+        let gs_len = MIN_GAME_START_BYTES as u16;
+        let mut raw = vec![
+            event::PAYLOAD_SIZES,
+            7,
+            event::GAME_START,
+            (gs_len >> 8) as u8,
+            (gs_len & 0xFF) as u8,
+            event::FRAME_START,
+            0,
+            8,
+        ];
+        let mut gs = vec![0u8; MIN_GAME_START_BYTES];
+        gs[0] = 3;
+        gs[1] = 14;
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&gs);
+
+        let mut slp = b"{U\x03raw[$U#l".to_vec();
+        slp.extend_from_slice(&0u32.to_be_bytes());
+        slp.extend_from_slice(&raw);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "melee-slippi-live-bounds-{}.slp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &slp).unwrap();
+
+        let (mut replay, mut parser) = LiveParser::start(&slp).unwrap();
+        assert!(!parser.stopped);
+
+        // Append more than one LIVE_CHUNK_BYTES of valid FRAME_START events (distinct frames),
+        // then an unknown command byte (0xEE) followed by trailing garbage.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&tmp).unwrap();
+            let count = (LIVE_CHUNK_BYTES / 9) + 32;
+            let mut batch = Vec::with_capacity(count * 9 + 64);
+            for i in 0..count {
+                batch.push(event::FRAME_START);
+                batch.extend_from_slice(&(i as i32).to_be_bytes());
+                batch.extend_from_slice(&(i as u32).to_be_bytes());
+            }
+            batch.push(0xEE); // unknown command
+            batch.extend_from_slice(&[0xAA; 63]);
+            f.write_all(&batch).unwrap();
+        }
+
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        assert!(parser.extend_file(&mut replay, &mut f).unwrap());
+        assert!(parser.stopped, "unknown command should latch stop state");
+        assert!(
+            parser.buf.len() <= LIVE_CHUNK_BYTES,
+            "live buffer exceeded chunk cap: {}",
+            parser.buf.len()
+        );
+        // Subsequent poll must not re-read the stopped tail or report progress.
+        let before_pos = parser.file_offset();
+        assert!(!parser.extend_file(&mut replay, &mut f).unwrap());
+        assert_eq!(parser.file_offset(), before_pos);
+
+        // Finalize with an oversized trailing metadata suffix (> MAX_LIVE_METADATA_BYTES) and
+        // verify it rejects cleanly with TooLarge instead of allocating the huge suffix.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+            f.seek(SeekFrom::Start(11)).unwrap();
+            f.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
+            f.set_len(15 + raw.len() as u64 + MAX_LIVE_METADATA_BYTES + 16)
+                .unwrap();
+        }
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        let err = parser.extend_file(&mut replay, &mut f).unwrap_err();
+        assert!(matches!(err, LiveError::Replay(ReplayError::TooLarge)));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

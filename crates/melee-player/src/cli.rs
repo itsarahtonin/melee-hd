@@ -823,6 +823,9 @@ pub(crate) fn bench(args: &Args, ticks: u32) -> ExitCode {
     // the frame before, to say what the frame after it took.
     let mut previous = Duration::ZERO;
     let mut after_resize: Option<u32> = None;
+    if session.console.is_some() {
+        session.run.game_mut().will_give_snapshot_frames();
+    }
     for tick in 0..ticks {
         // A resize: the display's new size at once, the renderer's at the frame after, as the
         // window's.
@@ -871,7 +874,9 @@ pub(crate) fn bench(args: &Args, ticks: u32) -> ExitCode {
         {
             prepare_match(g, &frames, &session);
         }
-        give_snapshot(&mut console_view, &gpu, &session, &f.draws);
+        if let Some(pixels) = give_snapshot(&mut console_view, &gpu, &session, &f.draws) {
+            session.run.game_mut().give_snapshot_frame(pixels);
+        }
         round += t1 - t0;
         if !f.draws.is_empty()
             && let Some(g) = renderer.as_mut()

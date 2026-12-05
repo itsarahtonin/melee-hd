@@ -47,6 +47,56 @@ pub struct GObjId(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, melee_derive::StateEq)]
 pub struct ProcId(pub u32);
 
+/// Compact 4-byte `Option<ProcId>` for dense scheduler tables (`World::proc_last`), halving its
+/// footprint (6.4 KiB saved per `World` and per snapshot/restore) while preserving identical
+/// `StateEq` diffs and hashes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OptProcId(u32);
+
+impl OptProcId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn some(p: ProcId) -> Self {
+        assert!(p.0 != u32::MAX, "ProcId slot overflow");
+        Self(p.0)
+    }
+
+    #[inline]
+    pub const fn get(self) -> Option<ProcId> {
+        if self.0 == u32::MAX {
+            None
+        } else {
+            Some(ProcId(self.0))
+        }
+    }
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+}
+
+impl From<Option<ProcId>> for OptProcId {
+    #[inline]
+    fn from(v: Option<ProcId>) -> Self {
+        match v {
+            Some(p) => Self::some(p),
+            None => Self::NONE,
+        }
+    }
+}
+
+impl crate::state_eq::StateEq for OptProcId {
+    fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
+        self.get().state_diff(&other.get())
+    }
+
+    fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {
+        self.get().state_hash(h);
+    }
+}
+
 /// The game's types for what GObjs carry: plain tokens, never closures.
 pub trait Kinds: Clone + Debug + 'static {
     /// A process's function (`HSD_GObjEvent`).
@@ -171,7 +221,7 @@ pub struct World<K: Kinds> {
     pub proc_head: [Option<ProcId>; PROC_PRIORITIES],
     /// Per priority and process link, the last queued process of that link
     /// (`HSD_GObj_ProcList`).
-    pub proc_last: [Option<ProcId>; PROC_PRIORITIES * P_LINKS],
+    pub proc_last: [OptProcId; PROC_PRIORITIES * P_LINKS],
     /// `HSD_GObj_804D783C`: 0, 1, 2, advancing every `run_procs`.
     pub phase: u8,
     pub current_proc: Option<ProcId>,
@@ -232,7 +282,7 @@ impl<K: Kinds> World<K> {
             gx_head: [None; GX_LINKS + 1],
             gx_tail: [None; GX_LINKS + 1],
             proc_head: [None; PROC_PRIORITIES],
-            proc_last: [None; PROC_PRIORITIES * P_LINKS],
+            proc_last: [OptProcId::NONE; PROC_PRIORITIES * P_LINKS],
             phase: 0,
             current_proc: None,
             current_s_link: 0,
@@ -283,7 +333,7 @@ impl<K: Kinds> World<K> {
 
     /// The last queued process of a process link at a priority (`HSD_GObj_ProcList`).
     pub fn proc_last_for(&self, p_link: u8, s_link: u8) -> Option<ProcId> {
-        self.proc_last[Self::proc_index(p_link, s_link)]
+        self.proc_last[Self::proc_index(p_link, s_link)].get()
     }
 
     /// The GObj whose process is running (`HSD_GObj_CurrentInvokedProcGObj`).
@@ -417,8 +467,8 @@ impl<K: Kinds> World<K> {
                 let mut d = self.gobjs[c.0].proc;
                 while let Some(dp) = d {
                     if self.procs[dp.0].s_link == s_link {
-                        if self.proc_last[index] == Some(dp) {
-                            self.proc_last[index] = Some(p);
+                        if self.proc_last[index].get() == Some(dp) {
+                            self.proc_last[index] = OptProcId::some(p);
                         }
                         dst = Some(dp);
                         break 'gobjs;
@@ -428,12 +478,12 @@ impl<K: Kinds> World<K> {
                 cur = self.gobjs[c.0].prev;
             }
         } else {
-            self.proc_last[index] = Some(p);
+            self.proc_last[index] = OptProcId::some(p);
         }
         if dst.is_none() {
             while p_link != 0 {
                 p_link -= 1;
-                if let Some(dp) = self.proc_last[Self::proc_index(p_link, s_link)] {
+                if let Some(dp) = self.proc_last[Self::proc_index(p_link, s_link)].get() {
                     dst = Some(dp);
                     break;
                 }
@@ -478,10 +528,12 @@ impl<K: Kinds> World<K> {
             self.next_proc = next;
         }
         let index = Self::proc_index(p_link, s_link);
-        if self.proc_last[index] == Some(p) {
+        if self.proc_last[index].get() == Some(p) {
             self.proc_last[index] = match prev {
-                Some(pv) if self.gobjs[self.procs[pv.0].gobj.0].p_link == p_link => Some(pv),
-                _ => None,
+                Some(pv) if self.gobjs[self.procs[pv.0].gobj.0].p_link == p_link => {
+                    OptProcId::some(pv)
+                }
+                _ => OptProcId::NONE,
             };
         }
         match prev {

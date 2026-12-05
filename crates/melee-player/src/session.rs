@@ -1068,10 +1068,8 @@ pub(crate) fn give_snapshot(
     None
 }
 
-/// Camera Mode's frames for the game ([`give_snapshot`]), handed to it on the thread its next
-/// tick runs on, right before the tick: the simulation keeps what it's given per thread
-/// (`snap_write::give_frame`), and the paced ticks run on a thread of their own
-/// ([`paced::Ticker`]).
+/// Camera Mode's frames for the game ([`give_snapshot`]), handed to the session's rollback state
+/// right before its next tick runs.
 #[derive(Default)]
 pub(crate) struct Snap {
     /// The player renders every snapshot's frame (from the first tick after which it looked).
@@ -1081,16 +1079,15 @@ pub(crate) struct Snap {
 }
 
 impl Snap {
-    /// Hands the game what it's owed, on the thread its next tick runs on: every snapshot's
+    /// Hands the game what it's owed, directly into the session's rollback state: every snapshot's
     /// frame is the player's, the first too (no copy takes the buffer's bytes), and the last
     /// tick's.
-    pub(crate) fn give(&mut self) {
-        use melee_sim::lb::snap_write::{give_frame, will_give_frames};
+    pub(crate) fn give(&mut self, session: &mut Session) {
         if self.gives {
-            will_give_frames();
+            session.run.game_mut().will_give_snapshot_frames();
         }
         if let Some(pixels) = self.frame.take() {
-            give_frame(pixels);
+            session.run.game_mut().give_snapshot_frame(pixels);
             eprintln!("Camera Mode: the snapshot's frame handed to the game");
         }
     }
