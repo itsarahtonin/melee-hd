@@ -117,15 +117,18 @@ impl Records {
         self.ops.is_empty()
     }
 
-    /// Adds an XF write of `words` from `addr`.
-    pub fn xf(&mut self, addr: u16, words: &[u32]) {
-        let at = self.words.len() as u32;
-        self.words.extend_from_slice(words);
-        self.ops.push(Op::Xf {
-            addr,
-            len: words.len() as u16,
-            at,
-        });
+    /// Adds an XF write of `words` from `addr`, split into at most 16-word FIFO packets.
+    pub fn xf(&mut self, mut addr: u16, words: &[u32]) {
+        for chunk in words.chunks(16) {
+            let at = self.words.len() as u32;
+            self.words.extend_from_slice(chunk);
+            self.ops.push(Op::Xf {
+                addr,
+                len: chunk.len() as u16,
+                at,
+            });
+            addr = addr.wrapping_add(chunk.len() as u16);
+        }
     }
 
     /// Starts a primitive whose vertices follow ([`Records::vertex_bytes`]).
@@ -493,5 +496,31 @@ mod tests {
         let mut out = Vec::new();
         let mut counts = Counts::default();
         s.run_records(&PanicIfCalled, &r, &mut out, false, &mut counts);
+    }
+
+    #[test]
+    fn xf_chunks_long_writes_and_ignores_empty() {
+        struct ZeroMem;
+        impl Memory for ZeroMem {
+            fn read(&self, _addr: u32, out: &mut [u8]) {
+                out.fill(0);
+            }
+        }
+        let mut r = Records::default();
+        r.xf(0x0000, &[]);
+        assert!(r.is_empty());
+
+        let words: Vec<u32> = (1..=35).map(|i| 0x1000_0000 + i).collect();
+        r.xf(0x0010, &words);
+        assert_eq!(r.len(), 3); // 16 + 16 + 3
+
+        let (mut sa, mut sb) = (State::new(), State::new());
+        sa.feed(&ZeroMem, &r.encode(), &mut Vec::new(), false);
+        let mut counts = Counts::default();
+        sb.run_records(&ZeroMem, &r, &mut Vec::new(), false, &mut counts);
+        assert_eq!(sa.xf, sb.xf);
+        for (i, &w) in words.iter().enumerate() {
+            assert_eq!(sa.xf[0x0010 + i], w);
+        }
     }
 }

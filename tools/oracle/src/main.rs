@@ -508,17 +508,24 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
             // frame is placed from the first frame whose fighters move instead.
             _ => None,
         };
-        let Some(tick) = tick else {
-            if expected.is_some() {
-                unplaced += 1;
-                continue;
+        let mut anchored_here = false;
+        let tick = match tick {
+            Some(t) => t,
+            None => {
+                if expected.is_some() {
+                    unplaced += 1;
+                    continue;
+                }
+                // Place the first frame later, from one whose fighters stand in one tick only.
+                if candidates.len() == 1 {
+                    let t = candidates[0];
+                    first = Some((*frame, t));
+                    anchored_here = true;
+                    t
+                } else {
+                    continue;
+                }
             }
-            // Place the first frame later, from one whose fighters stand in one tick only.
-            if candidates.len() == 1 {
-                at = Some((candidates[0], *count));
-                first = Some((*frame, candidates[0]));
-            }
-            continue;
         };
         // Past where the two runs' items part (a draw of the random sequence another way,
         // as the inputs fall on other frames after the handoff's load), the camera frames
@@ -527,7 +534,7 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
             parted = Some((*frame, tick));
             break;
         }
-        if expected != Some(tick as i64) {
+        if !anchored_here && expected != Some(tick as i64) {
             shifted += 1;
         }
         at = Some((tick, *count));

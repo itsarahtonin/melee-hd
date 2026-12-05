@@ -379,7 +379,7 @@ pub fn ledge(
 pub fn dynamics_line(
     objs: &mut Objects,
     data: &Archives,
-    joints: &[Option<JObjId>],
+    joints: impl IntoIterator<Item = Option<JObjId>>,
     count: u32,
     color: [u8; 4],
     dark: i32,
@@ -388,27 +388,38 @@ pub fn dynamics_line(
     if pass != pass_of(color) {
         return false;
     }
-    let mut pts = Vec::with_capacity(joints.len());
-    for (i, &j) in joints.iter().enumerate() {
+    let drawing = objs.display.drawing();
+    let joints = joints.into_iter();
+    let mut pts = if drawing {
+        Vec::with_capacity(joints.size_hint().0)
+    } else {
+        Vec::new()
+    };
+    for (i, j) in joints.enumerate() {
         // `HSD_JObjSetMtxDirtyInline`, `HSD_JObjSetupMatrix`.
         jobj::set_mtx_dirty(&mut objs.jobjs, j);
         jobj::setup_matrix(objs, data, j);
-        let m = &objs.jobjs[j.expect("a dynamic bone without a joint")].mtx.m;
-        let at = Vec3::new(m[0][3], m[1][3], m[2][3]);
-        let c = if (i as i32) < dark {
-            [color[0] / 2, color[1] / 2, color[2] / 2, color[3]]
-        } else {
-            color
-        };
-        pts.push((at, c));
+        let j = j.expect("a dynamic bone without a joint");
+        if drawing {
+            let m = &objs.jobjs[j].mtx.m;
+            let at = Vec3::new(m[0][3], m[1][3], m[2][3]);
+            let c = if (i as i32) < dark {
+                [color[0] / 2, color[1] / 2, color[2] / 2, color[3]]
+            } else {
+                color
+            };
+            pts.push((at, c));
+        }
     }
-    push(
-        objs,
-        DebugDraw::Lines {
-            count: count as u16,
-            pts,
-        },
-    );
+    if drawing {
+        push(
+            objs,
+            DebugDraw::Lines {
+                count: count as u16,
+                pts,
+            },
+        );
+    }
     true
 }
 

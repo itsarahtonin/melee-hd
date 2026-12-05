@@ -32,9 +32,30 @@ impl DataRef {
 
 /// The archives loaded so far. Load order decides their ids, so a game's loads number them
 /// the same every time; archives are shared, never part of a snapshot.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Archives {
     list: Vec<Arc<Archive>>,
+}
+
+impl Clone for Archives {
+    fn clone(&self) -> Self {
+        Self {
+            list: self.list.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.list.truncate(source.list.len());
+        for (dst, src) in self.list.iter_mut().zip(&source.list) {
+            if !Arc::ptr_eq(dst, src) {
+                *dst = Arc::clone(src);
+            }
+        }
+        if source.list.len() > self.list.len() {
+            self.list
+                .extend(source.list[self.list.len()..].iter().cloned());
+        }
+    }
 }
 
 /// Whether archives holding the same data share one block of it ([`share_data`]).
@@ -669,5 +690,37 @@ mod tests {
         let parsed = Archive::parse(&padded).expect("padded archive without symbols");
         assert_eq!(parsed.data().len(), 4);
         assert_eq!(parsed.publics().count(), 0);
+    }
+
+    #[test]
+    fn archives_clone_from_reuses_vec_and_matching_arcs() {
+        let mut src = Archives::default();
+        let a = src.add(Archive::raw(&[1, 2, 3, 4]));
+        let b = src.add(Archive::raw(&[5, 6, 7, 8]));
+
+        let mut dst = src.clone();
+        let ptr_before = dst.list.as_ptr();
+        let cap_before = dst.list.capacity();
+        dst.clone_from(&src);
+        assert_eq!(dst.list.as_ptr(), ptr_before);
+        assert_eq!(dst.list.capacity(), cap_before);
+        assert!(Arc::ptr_eq(
+            &dst.list[a.0 as usize],
+            &src.list[a.0 as usize]
+        ));
+        assert!(Arc::ptr_eq(
+            &dst.list[b.0 as usize],
+            &src.list[b.0 as usize]
+        ));
+
+        // Shrink and re-grow reusing capacity.
+        let mut shorter = Archives::default();
+        shorter.list.push(Arc::clone(&src.list[a.0 as usize]));
+        dst.clone_from(&shorter);
+        assert_eq!(dst.list.len(), 1);
+        assert_eq!(dst.list.as_ptr(), ptr_before);
+        dst.clone_from(&src);
+        assert_eq!(dst.list.len(), 2);
+        assert_eq!(dst.list.as_ptr(), ptr_before);
     }
 }

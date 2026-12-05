@@ -322,12 +322,13 @@ impl Running<'_> {
             }
             for i in 0..fp.dynamics_num.max(0) as usize {
                 let set = &fp.dynamic_bone_sets[i];
-                let mut joints = Vec::new();
                 let mut link = set.dyn_desc.data;
-                while let Some(d) = link {
-                    joints.push(game.fighter_dynamics[d.0].desc.jobj);
-                    link = game.fighter_dynamics[d.0].next;
-                }
+                let joints = std::iter::from_fn(|| {
+                    let d = link?;
+                    let node = &game.fighter_dynamics[d.0];
+                    link = node.next;
+                    Some(node.desc.jobj)
+                });
                 // The chain's bone id slot, read as a count: a figatree's address is negative.
                 let dark = match set.bone_id {
                     super::dynamics::BoneSlot::Id(n) => n,
@@ -336,7 +337,7 @@ impl Running<'_> {
                 drew |= coll_draw::dynamics_line(
                     objs,
                     data,
-                    &joints,
+                    joints,
                     set.dyn_desc.count,
                     DYNAMICS_LINE,
                     dark,

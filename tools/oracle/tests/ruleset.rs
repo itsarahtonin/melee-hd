@@ -534,7 +534,7 @@ fn the_paused_live_matches_record_as_the_console_does() {
         (
             "pause-fd",
             "1757 ticks compared, no difference, through the live match that starts in tick 1018 to its handback before tick 1757",
-            "frame -118 is tick 1023; 427 frames checked to the recording's end (854 post-frame updates, 81 marked off screen), 0 differ, 0 past the trace or unplaced, 0 a tick from their scene frame count",
+            "frame -118 is tick 1023; 428 frames checked to the recording's end (856 post-frame updates, 81 marked off screen), 0 differ, 0 past the trace or unplaced, 0 a tick from their scene frame count",
             [
                 "252 diverge (0 known)",
                 "12 x post-frame state flags, first on frame 70",
@@ -545,7 +545,7 @@ fn the_paused_live_matches_record_as_the_console_does() {
         (
             "pause-far",
             "2353 ticks compared, no difference, through the live match that starts in tick 1018 to its handback before tick 2353",
-            "frame -118 is tick 1023; 882 frames checked to the recording's end (1764 post-frame updates, 199 marked off screen), 0 differ, 0 past the trace or unplaced, 0 a tick from their scene frame count",
+            "frame -118 is tick 1023; 883 frames checked to the recording's end (1766 post-frame updates, 199 marked off screen), 0 differ, 0 past the trace or unplaced, 0 a tick from their scene frame count",
             [
                 "461 diverge (0 known)",
                 "11 x post-frame state flags, first on frame 465",
@@ -617,7 +617,7 @@ fn the_paused_live_matches_record_as_the_console_does() {
     let played = ssbm_rs_local("lockstep/m6s-stall/traced/matches-a-1.slp");
     let out = oracle(&["live-check", &trace, &played]);
     assert!(
-        out.contains("frame -118 is tick 1019; 934 frames checked to the recording's end (1868 post-frame updates, 111 marked off screen), 0 differ, 0 past the trace or unplaced, 0 a tick from their scene frame count"),
+        out.contains("frame -118 is tick 1019; 935 frames checked to the recording's end (1870 post-frame updates, 111 marked off screen), 0 differ, 0 past the trace or unplaced, 0 a tick from their scene frame count"),
         "{out}"
     );
 }
@@ -761,7 +761,7 @@ fn the_players_own_session_compares_clean() {
     );
     let out = oracle(&["live-check", &trace, &saved]);
     assert!(
-        out.contains("frame -118 is tick 1032; 427 frames checked to the recording's end (854 post-frame updates, 81 marked off screen), 0 differ, 0 past the trace or unplaced, 0 a tick from their scene frame count"),
+        out.contains("frame -118 is tick 1032; 428 frames checked to the recording's end (856 post-frame updates, 81 marked off screen), 0 differ, 0 past the trace or unplaced, 0 a tick from their scene frame count"),
         "{out}"
     );
     let at = v6mem("m6s-player");
