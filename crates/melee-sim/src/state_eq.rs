@@ -76,9 +76,10 @@ pub trait StateEq {
     /// The first place `self` and `other` differ, or none when they are the same bit for bit.
     fn state_diff(&self, other: &Self) -> Option<Diff>;
 
-    /// Allocation-free bitwise inequality check matching `self.state_diff(other).is_some()`.
-    /// Used by `#[clone_from(if_changed)]` so rollback restores never allocate `Diff` strings on
-    /// mismatch.
+    /// Bitwise inequality check matching `self.state_diff(other).is_some()`.
+    /// Derived types and standard/hot-path implementations override this to avoid allocating
+    /// `Diff` strings on mismatch; manual implementations that rely on the default fall back to
+    /// `state_diff` and may allocate when unequal.
     #[inline]
     fn state_ne(&self, other: &Self) -> bool {
         self.state_diff(other).is_some()
@@ -583,6 +584,15 @@ impl<T: StateEq, E: StateEq> StateEq for Result<T, E> {
             } else {
                 "Err != Ok".into()
             })),
+        }
+    }
+
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Ok(a), Ok(b)) => a.state_ne(b),
+            (Err(a), Err(b)) => a.state_ne(b),
+            _ => true,
         }
     }
 
@@ -1153,5 +1163,14 @@ mod tests {
         let m3: HashMap<u32, f32> = [(2, 2.0), (1, -1.0)].into();
         assert!(!m1.state_ne(&m2));
         assert!(m1.state_ne(&m3));
+
+        let r1: Result<f32, u8> = Ok(0.0);
+        let r2: Result<f32, u8> = Ok(-0.0);
+        let r3: Result<f32, u8> = Err(0);
+        assert!(!r1.state_ne(&Ok(0.0)));
+        assert!(r1.state_ne(&r2));
+        assert!(r1.state_ne(&r3));
+        assert!(!r3.state_ne(&Err(0)));
+        assert!(r3.state_ne(&Err(1)));
     }
 }

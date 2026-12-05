@@ -68,6 +68,11 @@ impl StateEq for NonMaxU32 {
         self.get().state_diff(&other.get())
     }
 
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self.0 != other.0
+    }
+
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
         self.get().state_diffs(&other.get(), out);
     }
@@ -166,6 +171,11 @@ impl StateEq for OptDataRef {
         self.get().state_diff(&other.get())
     }
 
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self.get().state_ne(&other.get())
+    }
+
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
         self.get().state_diffs(&other.get(), out);
     }
@@ -248,32 +258,34 @@ pub(crate) fn match_slot_capacities<T, E>(
         return;
     }
     // Greedy largest-need-first matching with largest available capacity (Hall's optimal 1D
-    // matching): fixes up to 64 slots in-place without allocating a scratch vector.
-    let tracked = shared.min(64);
-    let mut fixed = 0u64;
-    for _ in 0..tracked {
-        let mut target = None;
-        let mut max_need = 0usize;
-        for (i, s) in src.iter().enumerate().take(tracked) {
-            if fixed & (1u64 << i) != 0 {
+    // matching) across all `shared` slots with zero heap allocations: `(src_len(&src[j]), j)`
+    // strictly orders every slot so `last` partitions fixed (`>= last`) from unfixed (`< last`)
+    // without a fixed-size bitset. Stops as soon as `max_need == 0`.
+    let mut last: Option<(usize, usize)> = None;
+    loop {
+        let mut target: Option<(usize, usize)> = None;
+        for (i, s) in src.iter().enumerate().take(shared) {
+            let key = (src_len(s), i);
+            if last.is_some_and(|l| key >= l) {
                 continue;
             }
-            let need = src_len(s);
-            if target.is_none() || need > max_need {
-                target = Some(i);
-                max_need = need;
+            if target.is_none_or(|t| key > t) {
+                target = Some(key);
             }
         }
-        let Some(i) = target else { break };
-        fixed |= 1u64 << i;
+        let Some((max_need, i)) = target else { break };
+        if max_need == 0 {
+            break;
+        }
+        let cur_key = (max_need, i);
         let cur_cap = vec_mut(&mut dst[i]).capacity();
         // Find the largest and smallest available capacities among `i` and remaining unfixed slots.
         let mut best_idx = i;
         let mut best_cap = cur_cap;
         let mut min_idx = i;
         let mut min_cap = cur_cap;
-        for (j, slot) in dst.iter_mut().enumerate().take(tracked) {
-            if j == i || fixed & (1u64 << j) != 0 {
+        for (j, slot) in dst.iter_mut().enumerate().take(shared) {
+            if j == i || (src_len(&src[j]), j) >= cur_key {
                 continue;
             }
             let cap = vec_mut(slot).capacity();
@@ -310,10 +322,7 @@ pub(crate) fn match_slot_capacities<T, E>(
             }
             swap_only_if_fits(vec_mut(&mut dst[i]), spares, max_need);
         }
-    }
-    for i in tracked..shared {
-        let needed = src_len(&src[i]);
-        swap_only_if_fits(vec_mut(&mut dst[i]), spares, needed);
+        last = Some(cur_key);
     }
 }
 
@@ -413,6 +422,11 @@ impl Default for NumLimit {
 impl crate::state_eq::StateEq for NumLimit {
     fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
         (self.num_limit, self.num_limit_flag).state_diff(&(other.num_limit, other.num_limit_flag))
+    }
+
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self != other
     }
 
     /// Nothing for a pool as its init leaves it, which every pool is but at the develop level,
@@ -1618,5 +1632,23 @@ mod tests {
         // the cap-18 spare intact for slot 1 (need 17), saving one heap allocation.
         assert_eq!(dst[1].as_ptr(), spare_ptr);
         assert!(dst[1].capacity() >= src[1].len());
+    }
+
+    #[test]
+    fn match_slot_capacities_reuses_buffers_past_64_slots() {
+        let mut dst: Vec<Vec<u32>> = (0..65).map(|_| Vec::new()).collect();
+        dst[0] = Vec::with_capacity(1);
+        dst[64] = Vec::with_capacity(2);
+        let ptr_1 = dst[0].as_ptr();
+        let ptr_2 = dst[64].as_ptr();
+        let mut src: Vec<Vec<u32>> = (0..65).map(|_| Vec::new()).collect();
+        src[0] = vec![10, 20];
+        src[64] = vec![30];
+        let mut spares: Vec<Vec<u32>> = Vec::new();
+        super::match_slot_capacities(&mut dst, &src, &mut spares, |v| v, Vec::len);
+        assert_eq!(dst[0].as_ptr(), ptr_2);
+        assert_eq!(dst[64].as_ptr(), ptr_1);
+        assert!(dst[0].capacity() >= src[0].len());
+        assert!(dst[64].capacity() >= src[64].len());
     }
 }

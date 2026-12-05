@@ -535,6 +535,11 @@ macro_rules! c_enum {
                 (self != other).then(|| $crate::state_eq::Diff::values(self, other))
             }
 
+            #[inline]
+            fn state_ne(&self, other: &Self) -> bool {
+                self != other
+            }
+
             fn state_hash(&self, h: &mut $crate::state_eq::StateHasher) {
                 $crate::state_eq::StateEq::state_hash(&self.raw(), h);
             }
@@ -673,6 +678,11 @@ impl<K, R: NarrowInt> Export for Narrow<K, R> {
 impl<K: CEnum<Raw = i32> + std::fmt::Debug + PartialEq, R: NarrowInt> StateEq for Narrow<K, R> {
     fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
         (self != other).then(|| crate::state_eq::Diff::values(self, other))
+    }
+
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self != other
     }
 
     fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {

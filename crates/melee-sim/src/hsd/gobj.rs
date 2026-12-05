@@ -82,6 +82,11 @@ impl crate::state_eq::StateEq for OptGObjId {
         self.get().state_diff(&other.get())
     }
 
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self.0 != other.0
+    }
+
     fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {
         self.get().state_hash(h);
     }
@@ -134,6 +139,11 @@ impl From<Option<ProcId>> for OptProcId {
 impl crate::state_eq::StateEq for OptProcId {
     fn state_diff(&self, other: &Self) -> Option<crate::state_eq::Diff> {
         self.get().state_diff(&other.get())
+    }
+
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self.0 != other.0
     }
 
     fn state_hash(&self, h: &mut crate::state_eq::StateHasher) {

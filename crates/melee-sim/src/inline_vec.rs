@@ -255,6 +255,11 @@ impl<T: Copy + Default + StateEq, const N: usize> StateEq for InlineVec<T, N> {
         self[..].state_diff(&other[..])
     }
 
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self[..].state_ne(&other[..])
+    }
+
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
         self[..].state_diffs(&other[..], out);
     }

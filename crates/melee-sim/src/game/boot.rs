@@ -130,7 +130,7 @@ pub(crate) fn boot_with(
         SoundBank {
             len: file.bytes.len() as u32,
             entrynum: file.entrynum,
-            archive: data.add(Archive::raw(&file.bytes)),
+            archive: data.add(Archive::raw_owned(file.bytes)),
         }
     };
     let audio = &mut game.audio;
@@ -152,7 +152,7 @@ pub(crate) fn boot_with(
         }
         let file = load(&path);
         if !audio.devcom.files.iter().any(|f| f.0 == file.entrynum) {
-            let id = data.add(Archive::raw(&file.bytes));
+            let id = data.add(Archive::raw_owned(file.bytes));
             audio.devcom.files.push((file.entrynum, id));
         }
     }

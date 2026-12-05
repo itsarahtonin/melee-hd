@@ -162,6 +162,16 @@ impl<K: Ord + Hash + fmt::Debug, V: StateEq> StateEq for FlatMap<K, V> {
         crate::state_eq::map(self.len(), other.len(), self.iter(), |k| other.get(k))
     }
 
+    #[inline]
+    fn state_ne(&self, other: &Self) -> bool {
+        self.len() != other.len()
+            || self
+                .entries
+                .iter()
+                .zip(&other.entries)
+                .any(|((ak, av), (bk, bv))| ak != bk || av.state_ne(bv))
+    }
+
     fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
         crate::state_eq::map_all(self.iter(), |k| other.get(k), out);
         crate::state_eq::map_missing(other.keys(), |k| self.contains_key(k), out);

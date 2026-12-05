@@ -142,7 +142,7 @@ impl Eased {
     /// Whether box `b` holds the same, bit for bit.
     fn same(&self, b: &CmSubject) -> bool {
         use crate::state_eq::StateEq;
-        self.ext.state_diff(&b.ext).is_none()
+        !self.ext.state_ne(&b.ext)
             && self.state_timer == b.state_timer
             && self.was_framed == b.was_framed
     }
@@ -223,10 +223,10 @@ impl Course {
     /// Whether camera `c` holds the same, bit for bit.
     fn same(&self, c: &Camera) -> bool {
         use crate::state_eq::StateEq;
-        self.transform.state_diff(&c.transform).is_none()
-            && self.transform_copy.state_diff(&c.transform_copy).is_none()
-            && self.translation.state_diff(&c.translation).is_none()
-            && self.quake_offset.state_diff(&c.quake_offset).is_none()
+        !self.transform.state_ne(&c.transform)
+            && !self.transform_copy.state_ne(&c.transform_copy)
+            && !self.translation.state_ne(&c.translation)
+            && !self.quake_offset.state_ne(&c.quake_offset)
             && self.zoom_step == c.zoom_step
             && self.zoom.to_bits() == c.zoom.to_bits()
             && self.zoom_distance.to_bits() == c.zoom_distance.to_bits()
