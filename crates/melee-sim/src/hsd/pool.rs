@@ -254,7 +254,21 @@ pub(crate) fn match_slot_capacities<T, E>(
     mut src_len: impl FnMut(&T) -> usize,
 ) {
     let shared = dst.len().min(src.len());
-    if (0..shared).all(|i| vec_mut(&mut dst[i]).capacity() >= src_len(&src[i])) {
+    // Fast path: check for deficient slots and satisfy them directly from spares when possible
+    // (the common case when a pool grows by one or a few slots), avoiding the quadratic global
+    // matching loop over already-fitting slots.
+    let mut still_short = false;
+    for i in 0..shared {
+        let need = src_len(&src[i]);
+        let buf = vec_mut(&mut dst[i]);
+        if buf.capacity() < need {
+            swap_only_if_fits(buf, spares, need);
+            if buf.capacity() < need {
+                still_short = true;
+            }
+        }
+    }
+    if !still_short {
         return;
     }
     // Greedy largest-need-first matching with largest available capacity (Hall's optimal 1D
