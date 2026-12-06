@@ -1201,15 +1201,16 @@ impl Output {
         }
     }
 
-    /// Queues 32 kHz stereo samples; never waits (what doesn't fit is dropped).
-    pub fn push(&self, samples: &[[i16; 2]]) -> usize {
+    /// Queues 32 kHz stereo samples; never waits (what doesn't fit is dropped). Takes `&mut self`
+    /// so the borrow checker enforces the SPSC ring's single-producer invariant.
+    pub fn push(&mut self, samples: &[[i16; 2]]) -> usize {
         self.ring.push(samples, false)
     }
 
     /// Queues a long tick's samples (a scene's load: more than a tick of Melee's time), which
     /// play whole however long they last, never dropped as a stall's catch-up: the player waits
     /// their length before its next tick. Returns how many samples fit in the ring.
-    pub fn push_long(&self, samples: &[[i16; 2]]) -> usize {
+    pub fn push_long(&mut self, samples: &[[i16; 2]]) -> usize {
         self.ring.push(samples, true)
     }
 
@@ -1217,7 +1218,7 @@ impl Output {
     /// `expected_restarts`; returns `None` without advancing `head` if a device restart raced
     /// with the write.
     pub fn push_for_restart(
-        &self,
+        &mut self,
         samples: &[[i16; 2]],
         whole: bool,
         expected_restarts: u64,
@@ -1250,7 +1251,7 @@ impl Output {
 
     /// Discards samples currently queued in the ring (e.g. on replay handoff or timeline seek)
     /// without dropping any new samples pushed after this call.
-    pub fn discard_queued(&self) {
+    pub fn discard_queued(&mut self) {
         self.ring.discard_queued();
     }
 
@@ -1516,10 +1517,10 @@ fn open_cpal(
     if control.stopping() {
         return Err("stopping".into());
     }
-    // Discard any stale PCM (including `keep`-marked long-tick backlog queued while the
-    // replacement stream was opening) right before playback starts.
+    // Request a consumer-side restart right before `play()` so stale PCM queued during a slow
+    // reopen is dropped even on cpal backends that auto-start callbacks inside `build_output_stream`.
     if reopen {
-        ring.restart();
+        ring.ask_restart();
     }
     stream
         .play()
@@ -1907,7 +1908,7 @@ mod tests {
     }
 
     /// Pushes silence as the game loop does for `ms` milliseconds.
-    fn play_silence(out: &Output, ms: u64) {
+    fn play_silence(out: &mut Output, ms: u64) {
         let silence = vec![[0i16; 2]; TICK];
         let start = Instant::now();
         for tick in 0..ms * 60 / 1000 {
@@ -1926,15 +1927,15 @@ mod tests {
     #[test]
     #[ignore = "needs an audio output device"]
     fn opens_a_device_again_when_it_goes() {
-        let out = Output::open().expect("an audio device");
+        let mut out = Output::open().expect("an audio device");
         eprintln!("{} Hz: {}", out.rate, out.describe);
-        play_silence(&out, 500);
+        play_silence(&mut out, 500);
         assert_eq!(out.opened(), 1);
         out.control.fail.store(true, Ordering::Relaxed);
-        play_silence(&out, 1000);
+        play_silence(&mut out, 1000);
         assert_eq!(out.opened(), 2, "a device opened again");
         let taken = out.ring.tail.load(Ordering::Relaxed);
-        play_silence(&out, 500);
+        play_silence(&mut out, 500);
         let played = out.ring.tail.load(Ordering::Relaxed) - taken;
         assert!(
             played > RATE as usize * 4 / 10,
@@ -1950,7 +1951,7 @@ mod tests {
                 device,
                 ..OutputOptions::default()
             });
-            play_silence(&out, 300);
+            play_silence(&mut out, 300);
             assert_eq!(out.opened(), 2, "opened again for the same device");
         }
     }
@@ -2022,7 +2023,7 @@ mod tests {
             let done = Arc::new(AtomicBool::new(false));
             let start = Instant::now();
             let backend = stuck_backend(released, Ok(info()), done.clone());
-            let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+            let mut out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
                 .expect("an output, waiting for its device");
             let took = start.elapsed();
             assert!(took >= OPEN_WAIT, "opening took {took:?}");
@@ -2095,7 +2096,7 @@ mod tests {
         let (release, released) = mpsc::channel();
         let done = Arc::new(AtomicBool::new(false));
         let backend = stuck_backend(released, Ok(info()), done.clone());
-        let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+        let mut out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
             .expect("an output, waiting for its device");
         assert!(out.waiting);
         for tick in 0..60 {
@@ -2544,7 +2545,7 @@ mod tests {
             })
         };
         let start = Instant::now();
-        let out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
+        let mut out = Output::open_by(OutputOptions::default(), Arc::new(Ring::new()), backend)
             .expect("final backend should stay alive retrying");
         assert!(
             start.elapsed() < OPEN_WAIT,

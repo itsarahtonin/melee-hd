@@ -148,9 +148,10 @@ pub struct Hsd {
     /// The movie frame the planes' images hold (its file, record offset, and the three planes'
     /// dynamic residency tokens), decoded once while resident.
     pub movie: Option<(melee_data::archive::ArchiveId, u32, [u64; 3])>,
-    /// Last Congratulations still file that failed to decode, cached so corrupt/modified files are
-    /// not copied and re-decoded on every frame.
-    pub still_failed: Option<melee_data::archive::ArchiveId>,
+    /// Last Congratulations still archive `(id, serial)` that failed to decode, cached so
+    /// corrupt/modified files are not copied and re-decoded on every frame while archive reload or
+    /// `Archives::clone_from` ID reuse invalidates automatically.
+    pub still_failed: Option<(melee_data::archive::ArchiveId, u64)>,
     /// Reusable decoded Y/U/V plane storage for [`Self::movie`].
     pub movie_planes: melee_sim::thp::Planes,
     /// The album's images' bytes the display holds, by image: `(addr, version, residency)`.

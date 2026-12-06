@@ -104,6 +104,43 @@ struct HandoffQueue {
     restart_gen: u64,
 }
 
+trait HandoffSink {
+    fn restarts(&self) -> u64;
+    fn push_chunk(
+        &mut self,
+        chunk: &[[i16; 2]],
+        is_long: bool,
+        expected_restarts: Option<u64>,
+    ) -> Option<usize>;
+    fn has_pending_discard(&self) -> bool;
+}
+
+impl HandoffSink for Output {
+    fn restarts(&self) -> u64 {
+        Output::restarts(self)
+    }
+
+    fn push_chunk(
+        &mut self,
+        chunk: &[[i16; 2]],
+        is_long: bool,
+        expected_restarts: Option<u64>,
+    ) -> Option<usize> {
+        match expected_restarts {
+            Some(restart_gen) => self.push_for_restart(chunk, is_long, restart_gen),
+            None => Some(if is_long {
+                self.push_long(chunk)
+            } else {
+                self.push(chunk)
+            }),
+        }
+    }
+
+    fn has_pending_discard(&self) -> bool {
+        Output::has_pending_discard(self)
+    }
+}
+
 impl HandoffQueue {
     fn clear(&mut self) {
         self.samples.clear();
@@ -146,49 +183,37 @@ impl HandoffQueue {
         }
     }
 
-    fn push_with(
-        &mut self,
-        played: &[[i16; 2]],
-        long: bool,
-        mut restarts: impl FnMut() -> u64,
-        mut push_chunk: impl FnMut(&[[i16; 2]], bool, Option<u64>) -> Option<usize>,
-        mut has_pending_discard: impl FnMut() -> bool,
-    ) {
-        let cur_restarts = restarts();
+    fn push_to(&mut self, played: &[[i16; 2]], long: bool, sink: &mut impl HandoffSink) {
+        let cur_restarts = sink.restarts();
         if !self.runs.is_empty() && cur_restarts != self.restart_gen {
             self.clear();
         }
-        type PushChunk<'a> = &'a mut dyn FnMut(&[[i16; 2]], bool, Option<u64>) -> Option<usize>;
-        let try_push = |chunk: &[[i16; 2]],
-                        is_long: bool,
-                        expected_restarts: Option<u64>,
-                        push_chunk: PushChunk<'_>,
-                        has_pending_discard: &mut dyn FnMut() -> bool|
-         -> Option<(usize, bool)> {
-            let mut sent = push_chunk(chunk, is_long, expected_restarts)?;
+        fn try_push(
+            sink: &mut impl HandoffSink,
+            chunk: &[[i16; 2]],
+            is_long: bool,
+            expected_restarts: Option<u64>,
+        ) -> Option<(usize, bool)> {
+            let mut sent = sink.push_chunk(chunk, is_long, expected_restarts)?;
             if sent == chunk.len() {
                 return Some((sent, false));
             }
             // Observe `has_pending_discard` once per short write so a callback publishing the
             // discard between two checks triggers a retry instead of dropping unsent PCM.
-            let pending = has_pending_discard();
+            let pending = sink.has_pending_discard();
             if !pending {
-                sent += push_chunk(&chunk[sent..], is_long, expected_restarts)?;
+                sent += sink.push_chunk(&chunk[sent..], is_long, expected_restarts)?;
             }
             Some((sent, pending))
-        };
+        }
 
         while let Some(&(end, is_long)) = self.runs.first() {
             // Publish buffered handoff chunks conditionally on `self.restart_gen` in the ring's
             // atomic `head_and_gen` CAS so a concurrent device restart never exposes stale PCM to
             // a callback.
-            let Some((sent, pending)) = try_push(
-                &self.samples[..end],
-                is_long,
-                Some(self.restart_gen),
-                &mut push_chunk,
-                &mut has_pending_discard,
-            ) else {
+            let Some((sent, pending)) =
+                try_push(sink, &self.samples[..end], is_long, Some(self.restart_gen))
+            else {
                 self.clear();
                 break;
             };
@@ -203,18 +228,55 @@ impl HandoffQueue {
             }
         }
 
-        let live_restarts = restarts();
-        let (sent, pending) = try_push(
-            played,
-            long,
-            None,
-            &mut push_chunk,
-            &mut has_pending_discard,
-        )
-        .expect("unconditional live push never fails restart check");
+        let live_restarts = sink.restarts();
+        let (sent, pending) = try_push(sink, played, long, None)
+            .expect("unconditional live push never fails restart check");
         if sent < played.len() && pending {
             self.append(&played[sent..], long, live_restarts);
         }
+    }
+
+    #[cfg(test)]
+    fn push_with(
+        &mut self,
+        played: &[[i16; 2]],
+        long: bool,
+        restarts: impl FnMut() -> u64,
+        push_chunk: impl FnMut(&[[i16; 2]], bool, Option<u64>) -> Option<usize>,
+        has_pending_discard: impl FnMut() -> bool,
+    ) {
+        struct ClosureSink<R, P, D> {
+            restarts: std::cell::RefCell<R>,
+            push_chunk: P,
+            has_pending_discard: std::cell::RefCell<D>,
+        }
+        impl<R, P, D> HandoffSink for ClosureSink<R, P, D>
+        where
+            R: FnMut() -> u64,
+            P: FnMut(&[[i16; 2]], bool, Option<u64>) -> Option<usize>,
+            D: FnMut() -> bool,
+        {
+            fn restarts(&self) -> u64 {
+                (self.restarts.borrow_mut())()
+            }
+            fn push_chunk(
+                &mut self,
+                chunk: &[[i16; 2]],
+                is_long: bool,
+                expected_restarts: Option<u64>,
+            ) -> Option<usize> {
+                (self.push_chunk)(chunk, is_long, expected_restarts)
+            }
+            fn has_pending_discard(&self) -> bool {
+                (self.has_pending_discard.borrow_mut())()
+            }
+        }
+        let mut sink = ClosureSink {
+            restarts: std::cell::RefCell::new(restarts),
+            push_chunk,
+            has_pending_discard: std::cell::RefCell::new(has_pending_discard),
+        };
+        self.push_to(played, long, &mut sink);
     }
 }
 
@@ -366,23 +428,10 @@ impl Sound {
             }
             None => slice,
         };
-        let Some(out) = &self.output else {
+        let Some(out) = &mut self.output else {
             return;
         };
-        self.pending_handoff.push_with(
-            played,
-            long,
-            || out.restarts(),
-            |chunk, is_long, expected_restarts| match expected_restarts {
-                Some(restart_gen) => out.push_for_restart(chunk, is_long, restart_gen),
-                None => Some(if is_long {
-                    out.push_long(chunk)
-                } else {
-                    out.push(chunk)
-                }),
-            },
-            || out.has_pending_discard(),
-        );
+        self.pending_handoff.push_to(played, long, out);
     }
 
     /// Whether the last tick streamed chunks mid-tick.
@@ -401,7 +450,7 @@ impl Sound {
     pub fn restore(&mut self, kept: &Mixer) {
         self.mixer.restore(kept);
         self.pending_handoff.clear();
-        if let Some(out) = &self.output {
+        if let Some(out) = &mut self.output {
             out.discard_queued();
         }
         self.fade_in();
@@ -417,7 +466,7 @@ impl Sound {
         self.quiet = quiet;
         if quiet {
             self.pending_handoff.clear();
-            if let Some(out) = &self.output {
+            if let Some(out) = &mut self.output {
                 out.discard_queued();
             }
         } else {
@@ -486,7 +535,7 @@ fn faded(s: [i16; 2], at: usize) -> [i16; 2] {
 /// Discards queued PCM from `from`'s timeline and fades in `to`.
 pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
     if let (Some(from), Some(to)) = (from, to)
-        && let Some(out) = from.output.take()
+        && let Some(mut out) = from.output.take()
     {
         from.pending_handoff.clear();
         to.pending_handoff.clear();

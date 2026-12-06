@@ -15,7 +15,7 @@ use melee_audio::{Output, OutputOptions};
 #[ignore = "needs an audio output device"]
 fn plays_ticks_without_running_dry() {
     let exclusive = std::env::var_os("MELEE_AUDIO_EXCLUSIVE").is_some();
-    let out = Output::open_with(OutputOptions {
+    let mut out = Output::open_with(OutputOptions {
         exclusive,
         ..OutputOptions::default()
     })

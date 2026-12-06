@@ -285,6 +285,7 @@ impl File {
         }
         let bp = words(u64_at(12)?, u32_at(20)?)?;
         let cp = words(u64_at(24)?, u32_at(32)?)?;
+        const XF_MEM_WORDS: usize = 0x1000;
         let xf_mem_at = u64_at(36)?;
         let xf_mem_n = usize::try_from(u32_at(44)?)
             .map_err(|_| format!("truncated block at {xf_mem_at:#x}"))?;
@@ -297,8 +298,7 @@ impl File {
         let xf_reg_len = xf_reg_n
             .checked_mul(4)
             .ok_or_else(|| format!("truncated block at {xf_reg_at:#x}"))?;
-        let xf_base = xf_mem_n.max(0x1000);
-        let xf_total = xf_base
+        let xf_total = XF_MEM_WORDS
             .checked_add(xf_reg_n)
             .ok_or_else(|| "decoded FIFO log exceeds size budget".to_owned())?;
         account(
@@ -309,14 +309,17 @@ impl File {
         let xf_mem_bytes = slice(xf_mem_at, xf_mem_len)?;
         let xf_reg_bytes = slice(xf_reg_at, xf_reg_len)?;
         let mut xf = Vec::with_capacity(xf_total);
+        // `State::load` reads XF registers starting at index `0x1000`, so always cap the XF memory
+        // section to `0x1000` words and zero-pad shorter blocks to `0x1000`.
+        let xf_mem_copy_bytes = xf_mem_n.min(XF_MEM_WORDS) * 4;
         xf.extend(
-            xf_mem_bytes
+            xf_mem_bytes[..xf_mem_copy_bytes]
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|b| u32::from_le_bytes(*b)),
         );
-        xf.resize(xf_base, 0);
+        xf.resize(XF_MEM_WORDS, 0);
         xf.extend(
             xf_reg_bytes
                 .as_chunks::<4>()
@@ -454,5 +457,31 @@ mod tests {
             panic!("overlapping update-table amplification must be rejected");
         };
         assert!(err.contains("size budget"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn oversized_xf_memory_does_not_shift_xf_registers() {
+        let xf_mem_words: u32 = 0x1001;
+        let xf_reg_words: u32 = 4;
+        let xf_mem_offset: u64 = 96;
+        let xf_reg_offset: u64 = xf_mem_offset + u64::from(xf_mem_words) * 4;
+        let total_len = (xf_reg_offset + u64::from(xf_reg_words) * 4) as usize;
+        let mut buf = vec![0u8; total_len];
+        buf[0..4].copy_from_slice(&FILE_ID.to_le_bytes());
+        buf[36..44].copy_from_slice(&xf_mem_offset.to_le_bytes());
+        buf[44..48].copy_from_slice(&xf_mem_words.to_le_bytes());
+        buf[48..56].copy_from_slice(&xf_reg_offset.to_le_bytes());
+        buf[56..60].copy_from_slice(&xf_reg_words.to_le_bytes());
+        // Sentinel in extra word 0x1000 of XF memory vs actual register 0..3.
+        let extra_at = xf_mem_offset as usize + 0x1000 * 4;
+        buf[extra_at..extra_at + 4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        for i in 0..xf_reg_words as usize {
+            let at = xf_reg_offset as usize + i * 4;
+            buf[at..at + 4].copy_from_slice(&(0x1111_0000u32 + i as u32).to_le_bytes());
+        }
+        let file = File::read(&buf).expect("valid DFF with oversized XF memory");
+        assert_eq!(file.xf.len(), 0x1000 + xf_reg_words as usize);
+        assert_eq!(file.xf[0x1000], 0x1111_0000);
+        assert_eq!(file.xf[0x1003], 0x1111_0003);
     }
 }

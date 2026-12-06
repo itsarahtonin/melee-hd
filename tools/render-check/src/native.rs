@@ -121,6 +121,9 @@ fn drive_session(
     let disc = Disc::open(disc_path).unwrap_or_else(|e| panic!("{disc_path}: {e}"));
     let rec = melee_sim::game::inputs::Recording::read(std::path::Path::new(inputs_path))
         .unwrap_or_else(|e| panic!("{e}"));
+    if rec.reads.is_empty() {
+        panic!("{inputs_path}: no reads");
+    }
     let card = rec.card.as_ref().map(|p| {
         std::fs::read(p).unwrap_or_else(|e| panic!("the memory card {}: {e}", p.display()))
     });
