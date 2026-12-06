@@ -527,8 +527,9 @@ impl Session {
         let play = args.bench.is_none()
             && !args.mute
             && setup.dsp == melee_sim::audio::dsp::DspModel::Samples;
+        let open_now = play && !args.defer_audio;
         let step = Instant::now();
-        let (s, sound) = sound::power_on(setup, play)?;
+        let (s, sound) = sound::power_on(setup, play, open_now)?;
         progress::took("power-on: the sound started", step);
         if feed.as_ref().is_some_and(|f| f.0.is_empty()) {
             return Err("the recording has no reads".into());
@@ -774,6 +775,7 @@ impl Session {
             &settings,
             replay,
             a.bench.is_none() && !a.mute,
+            a.bench.is_none() && !a.mute && !a.defer_audio,
             cancel,
         )?;
         s.set_aspect(a.aspect);
@@ -796,7 +798,7 @@ impl Session {
         replay: Option<Replay>,
         play: bool,
     ) -> Result<Session, String> {
-        Session::begin_inner(disc, settings, replay, play, None)
+        Session::begin_inner(disc, settings, replay, play, play, None)
     }
 
     fn begin_inner(
@@ -804,6 +806,7 @@ impl Session {
         settings: &Settings,
         replay: Option<Replay>,
         play: bool,
+        open_now: bool,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Session, String> {
         // Private marker unwound via `resume_unwind` so cancelling a boot never invokes the
@@ -830,7 +833,7 @@ impl Session {
             if cancelled() {
                 return Err("cancelled".to_owned());
             }
-            sound::start_cancellable(settings, play, cancel, &mut load)
+            sound::start_cancellable(settings, play, open_now, cancel, &mut load)
         }))
         .map_err(|p| {
             if p.is::<BootCancelled>() {

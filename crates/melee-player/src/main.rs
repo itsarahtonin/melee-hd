@@ -4112,15 +4112,15 @@ impl App {
         args.power_on = false;
         args.inputs = None;
         // Melee's output device plays the replay's sound (`sound::hand_over`) when Melee is set
-        // aside with an active output; if Melee had halted (no `self.aside` or no output), the
-        // replay opens its own output unless the player was launched muted.
+        // aside with an active output; defer opening a second output here while keeping `mute` as
+        // the user's preference so `hand_over` still opens a replacement if Melee's worker died.
         if self
             .aside
             .as_ref()
             .and_then(|a| a.session.sound.as_ref())
             .is_some_and(sound::Sound::has_output)
         {
-            args.mute = true;
+            args.defer_audio = true;
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_worker = std::sync::Arc::clone(&cancel);
@@ -4322,7 +4322,7 @@ impl App {
         };
         let mut args = self.args.clone();
         if s.sound.as_ref().is_some_and(sound::Sound::has_output) {
-            args.mute = true;
+            args.defer_audio = true;
         }
         eprintln!("playing the replay {}", loaded.watch.path);
         match dolphin::session_for(&args, loaded, *p) {

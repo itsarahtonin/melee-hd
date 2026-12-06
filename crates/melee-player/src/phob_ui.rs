@@ -278,35 +278,65 @@ fn refresh_diag_samples(adapter: &Adapter, port: usize, seq: &mut u64, dst: &mut
     adapter.diag_samples_into(port, seq, dst);
 }
 
+/// Exclusive lockfile guarding two-step profile renames against concurrent player instances.
+fn open_rename_lock(folder: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join(".rename.lock"))
+}
+
+fn parse_staged_rename(fname: &str, prefix: &str) -> Option<(String, String)> {
+    let rest = fname.strip_prefix(prefix)?.strip_suffix(".tmp")?;
+    let (tag, target) = rest.split_once("--")?;
+    let has_txt_ext = std::path::Path::new(target)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+    if tag.is_empty() || target.is_empty() || target.contains(['/', '\\']) || !has_txt_ext {
+        return None;
+    }
+    Some((tag.to_owned(), target.to_owned()))
+}
+
 /// Recovers any profile stranded by a crash during [`PhobPanel::write_rename`]'s two-step
 /// case-only fallback (between moving the original aside to `.rename-old-*` and installing
 /// `.rename-new-*`), and cleans up stale rename backups whose destination is already present.
 fn recover_interrupted_renames(folder: &std::path::Path) {
+    let has_staged = std::fs::read_dir(folder).ok().is_some_and(|dir| {
+        dir.flatten().any(|e| {
+            e.file_name().to_str().is_some_and(|name| {
+                parse_staged_rename(name, ".rename-old-").is_some()
+                    || parse_staged_rename(name, ".rename-new-").is_some()
+            })
+        })
+    });
+    if !has_staged {
+        return;
+    }
+    // Serialize with any live `write_rename` in another player instance: if the lock is held, a
+    // rename is actively in flight so leave its staged files untouched.
+    let lock_file = match open_rename_lock(folder) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    if lock_file.try_lock().is_err() {
+        return;
+    }
     let Ok(dir) = std::fs::read_dir(folder) else {
         return;
     };
     let mut old_baks: Vec<(String, PathBuf, String)> = Vec::new();
     let mut new_tmps: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
-    let parse_staged = |fname: &str, prefix: &str| -> Option<(String, String)> {
-        let rest = fname.strip_prefix(prefix)?.strip_suffix(".tmp")?;
-        let (tag, target) = rest.split_once("--")?;
-        if tag.is_empty()
-            || target.is_empty()
-            || target.contains(['/', '\\'])
-            || !target.ends_with(".txt")
-        {
-            return None;
-        }
-        Some((tag.to_owned(), target.to_owned()))
-    };
     for e in dir.flatten() {
         let path = e.path();
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Some((tag, target)) = parse_staged(fname, ".rename-old-") {
+        if let Some((tag, target)) = parse_staged_rename(fname, ".rename-old-") {
             old_baks.push((tag, path, target));
-        } else if let Some((tag, target)) = parse_staged(fname, ".rename-new-") {
+        } else if let Some((tag, target)) = parse_staged_rename(fname, ".rename-new-") {
             new_tmps.insert(tag, (path, target));
         }
     }
@@ -332,6 +362,11 @@ fn recover_interrupted_renames(folder: &std::path::Path) {
             let _ = std::fs::remove_file(&old_bak);
         }
     }
+    // Remove orphaned `.rename-new-*` temp files left behind by a crash before `old_path` moved.
+    for (_, (new_tmp, _)) in new_tmps {
+        let _ = std::fs::remove_file(&new_tmp);
+    }
+    drop(lock_file);
 }
 
 impl PhobPanel {
@@ -550,6 +585,10 @@ impl PhobPanel {
             );
             return false;
         }
+        let lock_file = match open_rename_lock(&self.folder) {
+            Ok(f) if f.lock().is_ok() => Some(f),
+            _ => None,
+        };
         let seq = RENAME_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let new_tmp = self
@@ -594,6 +633,7 @@ impl PhobPanel {
         if moved_old {
             let _ = std::fs::remove_file(&old_bak);
         }
+        drop(lock_file);
         true
     }
 
@@ -3196,15 +3236,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let profile_text = Profile::default().to_text();
-        std::fs::write(dir.join(".rename-old-42-0--Fox.txt.tmp"), &profile_text).unwrap();
+        std::fs::write(dir.join(".rename-old-42-0--Fox.TXT.tmp"), &profile_text).unwrap();
         std::fs::write(dir.join(".rename-new-42-0--fox.txt.tmp"), &profile_text).unwrap();
+        std::fs::write(dir.join(".rename-new-42-1--orphan.txt.tmp"), &profile_text).unwrap();
         std::fs::write(dir.join("ports.txt"), "adapter-port-1 = on Fox\n").unwrap();
 
         let panel = PhobPanel::load(dir.clone());
         assert!(panel.profiles.contains_key("fox"));
         assert!(dir.join("fox.txt").exists());
-        assert!(!dir.join(".rename-old-42-0--Fox.txt.tmp").exists());
+        assert!(!dir.join(".rename-old-42-0--Fox.TXT.tmp").exists());
         assert!(!dir.join(".rename-new-42-0--fox.txt.tmp").exists());
+        assert!(!dir.join(".rename-new-42-1--orphan.txt.tmp").exists());
         assert!(panel.ports[0].on);
         assert_eq!(panel.ports[0].profile, "fox");
 

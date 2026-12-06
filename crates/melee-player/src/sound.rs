@@ -6,7 +6,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use melee_audio::{Mixer, Output, OutputOptions, OutputStats};
 use melee_data::archive::Archives;
@@ -284,9 +284,14 @@ impl HandoffQueue {
 pub struct Sound {
     mixer: Mixer,
     output: Option<Output>,
-    /// Whether this sound instance wants live audio playback (allows [`Sound::configure`] to
-    /// open an output later if startup had no available audio device).
+    /// Whether this sound instance wants live audio playback (allows [`Sound::configure`],
+    /// [`hand_over`], and [`Sound::check_alive`] to open or recover an output device).
     play: bool,
+    /// Latched when an active output's worker thread exits unexpectedly or a hand-over fails to
+    /// open a replacement, so [`Sound::check_alive`] retries at [`RECOVER_BACKOFF`] without
+    /// polling on machines that legitimately had no audio device at startup.
+    recover_needed: bool,
+    last_recover: Option<Instant>,
     samples: Vec<[i16; 2]>,
     /// Mixing without playing: a replay viewer's seek, pause or speed other than normal
     /// ([`crate::viewer`]). The mix goes on as ever, so it's the exact one when playing again.
@@ -311,13 +316,20 @@ pub struct Sound {
     pending_handoff: HandoffQueue,
 }
 
+/// Minimum interval between automatic recovery attempts after an audio worker exits.
+const RECOVER_BACKOFF: Duration = Duration::from_secs(2);
+
 impl Sound {
-    /// Mixing with `mixer`, played on the output device when `play`.
-    fn new(mixer: Mixer, play: bool) -> Sound {
+    /// Mixing with `mixer`, played on the output device when `play`. When `open_now` is false,
+    /// opening the OS device is deferred until [`hand_over`] transfers an existing session's
+    /// output (while preserving `play` so a dead source worker is still replaced).
+    fn new(mixer: Mixer, play: bool, open_now: bool) -> Sound {
         Sound {
             mixer,
-            output: output(play),
+            output: output(play && open_now),
             play,
+            recover_needed: false,
+            last_recover: None,
             samples: Vec::new(),
             quiet: false,
             fade: None,
@@ -332,8 +344,38 @@ impl Sound {
         }
     }
 
+    /// Cheap per-tick check that recovers automatically if an active audio worker thread exited.
+    fn check_alive(&mut self) {
+        if !self.play {
+            return;
+        }
+        if let Some(out) = &self.output {
+            if out.alive() {
+                return;
+            }
+            self.output = None;
+            self.recover_needed = true;
+        }
+        if !self.recover_needed {
+            return;
+        }
+        if self
+            .last_recover
+            .is_some_and(|t| t.elapsed() < RECOVER_BACKOFF)
+        {
+            return;
+        }
+        self.last_recover = Some(Instant::now());
+        self.output = output(true);
+        if self.output.is_some() {
+            self.recover_needed = false;
+            self.fade_in();
+        }
+    }
+
     /// Prepares for a tick that may stream audio frames mid-tick via [`Sound::stream_ready`].
     pub fn begin_tick(&mut self) {
+        self.check_alive();
         self.samples.clear();
         self.streamed = false;
         self.pushed = 0;
@@ -512,13 +554,16 @@ impl Sound {
     pub fn configure(&mut self) {
         if self.output.as_ref().is_some_and(|out| !out.alive()) {
             self.output = None;
+            self.recover_needed = true;
         }
         if let Some(out) = &self.output {
             out.configure(&options());
             out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
         } else if self.play {
+            self.last_recover = Some(Instant::now());
             self.output = output(true);
             if self.output.is_some() {
+                self.recover_needed = false;
                 self.fade_in();
             }
         }
@@ -536,17 +581,31 @@ fn faded(s: [i16; 2], at: usize) -> [i16; 2] {
 
 /// Hands `from`'s output device to `to` (a replay played from the panel takes Melee's, and
 /// gives it back), so the player never holds two: an exclusive one can't be opened twice.
-/// Discards queued PCM from `from`'s timeline and fades in `to`.
+/// Discards queued PCM from `from`'s timeline and fades in `to`. If `from`'s worker died or was
+/// absent while `to` wants live audio, opens a fresh output so `to` is never stranded silent.
 pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
-    if let (Some(from), Some(to)) = (from, to)
-        && let Some(mut out) = from.output.take()
-    {
+    let Some(to) = to else { return };
+    to.pending_handoff.clear();
+    if let Some(from) = from {
         from.pending_handoff.clear();
-        to.pending_handoff.clear();
-        if out.alive() {
+        if let Some(mut out) = from.output.take()
+            && out.alive()
+        {
             out.discard_queued();
             to.output = Some(out);
+            to.recover_needed = false;
             to.fade_in();
+            return;
+        }
+    }
+    if to.play && to.output.is_none() {
+        to.last_recover = Some(Instant::now());
+        to.output = output(true);
+        if to.output.is_some() {
+            to.recover_needed = false;
+            to.fade_in();
+        } else {
+            to.recover_needed = true;
         }
     }
 }
@@ -579,12 +638,17 @@ fn output(play: bool) -> Option<Output> {
 }
 
 /// The console at power-on, its sound mixed from the boot's audio setup on and played on the
-/// output device when `play`: the boot is the caller's, the sound's first mix after it.
-pub fn power_on(setup: Setup, play: bool) -> Result<(Session, Option<Sound>), String> {
+/// output device when `play` (opened immediately when `open_now`, else deferred for [`hand_over`]):
+/// the boot is the caller's, the sound's first mix after it.
+pub fn power_on(
+    setup: Setup,
+    play: bool,
+    open_now: bool,
+) -> Result<(Session, Option<Sound>), String> {
     let mut s = Session::new(setup);
     let mut mixer = Mixer::new();
     mixer.start(&mut s.game.audio, None);
-    Ok((s, Some(Sound::new(mixer, play))))
+    Ok((s, Some(Sound::new(mixer, play, open_now))))
 }
 
 /// Starts the match, with its sound played on the output device when `play`.
@@ -594,14 +658,16 @@ pub fn start(
     play: bool,
     load: &mut dyn FnMut(&str) -> DiscFile,
 ) -> Result<(Match, Option<Sound>), String> {
-    start_cancellable(settings, play, None, load)
+    start_cancellable(settings, play, play, None, load)
 }
 
-/// Starts the match, with its sound played on the output device when `play`, aborting before
-/// opening host audio if `cancel` is signalled.
+/// Starts the match, with its sound played on the output device when `play` (opened immediately
+/// when `open_now`, else deferred for [`hand_over`]), aborting before opening host audio if
+/// `cancel` is signalled.
 pub fn start_cancellable(
     settings: &Settings,
     play: bool,
+    open_now: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     load: &mut dyn FnMut(&str) -> DiscFile,
 ) -> Result<(Match, Option<Sound>), String> {
@@ -619,7 +685,7 @@ pub fn start_cancellable(
         m.game.audio.mix = None;
         return Ok((m, None));
     }
-    Ok((m, Some(Sound::new(mixer, play))))
+    Ok((m, Some(Sound::new(mixer, play, open_now))))
 }
 
 #[cfg(test)]
@@ -654,7 +720,7 @@ mod tests {
     /// A muted `Sound` (created with `play = false`) reports `has_output() == false`.
     #[test]
     fn muted_sound_reports_no_output() {
-        let s = Sound::new(Mixer::new(), false);
+        let s = Sound::new(Mixer::new(), false, false);
         assert!(!s.has_output());
     }
 
@@ -903,5 +969,21 @@ mod tests {
         );
         assert!(q.samples.is_empty());
         assert_eq!(emitted, vec![(n3.to_vec(), false)]);
+    }
+
+    #[test]
+    fn deferred_sound_preserves_play_and_muted_hand_over_stays_silent() {
+        // Muted session never opens an output even on hand_over from a missing source.
+        let mut muted = Sound::new(Mixer::new(), false, false);
+        assert!(!muted.play);
+        assert!(!muted.has_output());
+        hand_over(None, Some(&mut muted));
+        assert!(!muted.has_output());
+        assert!(!muted.recover_needed);
+
+        // Deferred session preserves `play = true` without opening an output at construction.
+        let deferred = Sound::new(Mixer::new(), true, false);
+        assert!(deferred.play);
+        assert!(!deferred.has_output());
     }
 }

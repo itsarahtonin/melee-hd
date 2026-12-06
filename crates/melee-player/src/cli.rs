@@ -42,6 +42,9 @@ pub(crate) struct Args {
     pub(crate) audio_exclusive: bool,
     /// Mixes the sound but opens no audio device: nothing is heard.
     pub(crate) mute: bool,
+    /// Internal: defer opening a host audio output device until [`crate::sound::hand_over`]
+    /// transfers an existing session's output (preserves `mute` as the user's preference).
+    pub(crate) defer_audio: bool,
     /// Starts with the latency overlay shown (F3 toggles it).
     pub(crate) latency_overlay: bool,
     /// Draws the latency probe's square, white while F9 is held as the ticks read it
@@ -266,6 +269,7 @@ fn parse_args_from_inner(
         sim_delay: 0.0,
         audio_exclusive: false,
         mute: false,
+        defer_audio: false,
         latency_overlay: false,
         probe_flash: false,
         high_refresh: pacing::Mode::Off,
