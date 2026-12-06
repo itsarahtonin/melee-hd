@@ -412,7 +412,7 @@ pub(crate) fn to_evict(entries: &[(usize, u64, u64)], frame: u64, budget: u64) -
 }
 
 /// A texture by what it's decoded from: its size, format and levels, the palette's format (0
-/// without a palette) and the hash of its bytes and palette's, as [`TexKey`] has them.
+/// without a palette) and the hash of its bytes and palette's.
 pub(crate) type Content = (u32, u32, u32, u32, u32, u64);
 
 /// A texture to make before it's drawn ([`Renderer::prepare_textures`]): an image's bytes (its
@@ -458,14 +458,6 @@ impl TexturePrep {
         );
         Some((c, size))
     }
-}
-
-/// A texture as the cache keys it: its image, its palette, and a hash of their bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct TexKey {
-    image: (u32, u32, u32, u32, u32),
-    tlut_format: u32,
-    hash: u64,
 }
 
 /// The image texture map `map` samples, with no more levels than its size has.
@@ -669,8 +661,6 @@ impl Renderer {
         }
         if moved {
             let textures = &old.textures;
-            old.texture_ids
-                .retain(|_, id| textures[*id as usize].is_some());
             old.by_content
                 .retain(|_, id| textures[*id as usize].is_some());
             old.bind_groups
@@ -833,24 +823,8 @@ impl Renderer {
             let len = (entries as usize * 2).min(tlut.len());
             hash ^= hash_bytes(&tlut[..len]).rotate_left(17);
         }
-        let key = TexKey {
-            image: (
-                image.address,
-                image.width,
-                image.height,
-                image.format,
-                image.levels,
-            ),
-            tlut_format,
-            hash,
-        };
-        if let Some(&id) = self.texture_ids.get(&key)
-            && let Some(Some(entry)) = self.textures.get_mut(id as usize)
-        {
-            entry.last_used = self.frame;
-            return (id, entry.levels, per_frame);
-        }
-        // Made already from the same bytes: prepared, or at another address.
+        // Look up directly by decoded content (size, format, levels, palette format, and byte
+        // hash): address-dependent copies and hash caching were already resolved above.
         let content = (
             image.width,
             image.height,
@@ -863,9 +837,7 @@ impl Renderer {
             && let Some(Some(entry)) = self.textures.get_mut(id as usize)
         {
             entry.last_used = self.frame;
-            let levels = entry.levels;
-            self.texture_ids.insert(key, id);
-            return (id, levels, per_frame);
+            return (id, entry.levels, per_frame);
         }
         let made = std::time::Instant::now();
         let read;
@@ -896,7 +868,6 @@ impl Renderer {
             tlut_format,
         );
         let id = self.add_texture(image.width, image.height, &levels);
-        self.texture_ids.insert(key, id);
         self.by_content.insert(content, id);
         made::add(made::What::Texture, made);
         (id, image.levels, per_frame)
@@ -1277,8 +1248,6 @@ impl Renderer {
                     c.id.is_none_or(|id| textures[id as usize].is_some())
                         && c.scaled.is_none_or(|(s, _)| textures[s as usize].is_some())
                 });
-                self.texture_ids
-                    .retain(|_, id| textures[*id as usize].is_some());
                 self.by_content
                     .retain(|_, id| textures[*id as usize].is_some());
                 self.bind_groups

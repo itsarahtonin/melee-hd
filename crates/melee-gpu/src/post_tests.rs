@@ -356,6 +356,45 @@ fn release_unused_drops_inactive_intermediates_and_frame_groups() {
     );
 }
 
+#[test]
+fn frame_groups_cache_holds_six_and_evicts_lru() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (w, h) = (16, 16);
+    let rgba = vec![96u8; (w * h * 4) as usize];
+    let frames: Vec<_> = (0..7)
+        .map(|_| texture(&device, &queue, w, h, &rgba))
+        .collect();
+    let mut post = Post::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let sharpen = Filters {
+        supersampling: 1,
+        sharpening: Some(50),
+        screen: Screen::None,
+    };
+    for f in &frames[..6] {
+        let _ = post.image(&device, &queue, f, w, h, &sharpen);
+    }
+    assert_eq!(post.cached_state().2, 6);
+    // Touching frames[0] promotes it to MRU so frames[1] becomes the LRU victim when frames[6] arrives.
+    let _ = post.image(&device, &queue, &frames[0], w, h, &sharpen);
+    let _ = post.image(&device, &queue, &frames[6], w, h, &sharpen);
+    let cached = post.cached_frame_textures();
+    assert_eq!(cached.len(), 6);
+    assert!(
+        cached.contains(&frames[0]),
+        "recently used frame must stay cached"
+    );
+    assert!(
+        !cached.contains(&frames[1]),
+        "least recently used frame must be evicted"
+    );
+    assert!(
+        cached.contains(&frames[6]),
+        "newly drawn frame must be cached"
+    );
+}
+
 /// Serializes preset tests that observe process-wide `preset::ERROR_SCOPE` / `ACTIVE_LOADERS`.
 #[cfg(feature = "presets")]
 static PRESET_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());

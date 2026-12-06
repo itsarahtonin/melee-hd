@@ -83,7 +83,7 @@ pub(crate) use pipeline::{
 };
 #[cfg(test)]
 pub(crate) use textures::to_evict;
-pub(crate) use textures::{Content, TexEntry, TexKey, sampled_image};
+pub(crate) use textures::{Content, TexEntry, sampled_image};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -437,7 +437,6 @@ pub struct Renderer {
     efb_readback: Option<(u64, wgpu::Buffer)>,
     texture_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     textures: Vec<Option<TexEntry>>,
-    texture_ids: FxHashMap<TexKey, u32>,
     /// Each texture by what it's decoded from, wherever it is ([`Content`]): a texture prepared
     /// before it's drawn ([`Renderer::prepare_textures`]), or one at another address.
     by_content: FxHashMap<Content, u32>,
@@ -757,7 +756,6 @@ impl Renderer {
             efb_readback: None,
             texture_readback: std::cell::RefCell::new(None),
             textures: Vec::new(),
-            texture_ids: FxHashMap::default(),
             by_content: FxHashMap::default(),
             bind_groups: FxHashMap::default(),
             hashes: FxHashMap::default(),
@@ -1074,7 +1072,9 @@ impl Renderer {
                 self.footprints.new_frame();
             }
             let rect = [left, top, right, bottom];
-            let (frame, t2) = if self.xfb_on_gpu {
+            let (frame, t2) = if xfb::copy_is_empty(state, value, rect) {
+                (Frame::from_rgba(0, 0, Vec::new()), t1)
+            } else if self.xfb_on_gpu {
                 self.make_xfb();
                 let xfb_times = [
                     self.pass_time(gpu_time::Stage::Xfb),

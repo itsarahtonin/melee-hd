@@ -28,9 +28,23 @@ fn to_yuv(r: u8, g: u8, b: u8) -> Yuv {
     }
 }
 
+/// Whether an XFB copy of console-space `rect` produces zero output pixels (empty or outside the
+/// EFB, or scaled down to zero output rows by `BP 0x4E`). Shared by the CPU and GPU XFB paths so
+/// both return an empty `0×0` frame instead of dispatching a degenerate GPU copy.
+pub(crate) fn copy_is_empty(state: &State, value: u32, rect: [u32; 4]) -> bool {
+    let [left, top, right, bottom] = rect;
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    let out_height = ((height as f32) * y_scale_of(state.bp[0x4E], value)) as u32;
+    width == 0 || height == 0 || out_height == 0
+}
+
 /// Copies `rect` (left, top, right, bottom) of the EFB, read back as RGBA rows of 640, to the
 /// XFB as BP 0x52 value `value` asks, and shows it.
 pub(crate) fn copy(state: &State, value: u32, efb: &[u8], rect: [u32; 4]) -> Frame {
+    if copy_is_empty(state, value, rect) {
+        return Frame::from_rgba(0, 0, Vec::new());
+    }
     let [left, top, right, bottom] = rect;
     let format = bits(state.bp[0x43], 0, 3);
     let clamp_top = bits(value, 0, 1) != 0;
@@ -62,11 +76,7 @@ pub(crate) fn copy(state: &State, value: u32, efb: &[u8], rect: [u32; 4]) -> Fra
     let width = right.saturating_sub(left);
     let height = bottom.saturating_sub(top);
     let y_scale = y_scale_of(state.bp[0x4E], value);
-    let out_height = ((height as f32) * y_scale) as u32;
-    if width == 0 || height == 0 || out_height == 0 {
-        return Frame::from_rgba(0, 0, Vec::new());
-    }
-    let out_height = out_height.min(8192);
+    let out_height = (((height as f32) * y_scale) as u32).min(8192);
     // A row of YUYV pairs (Y, U or V) per pixel, from the EFB's rows about it.
     let encode = |y: u32, out: &mut [(u8, u8)], scanline: &mut [Yuv]| {
         let y_prev = (y as i32 - 1).max(if clamp_top { top as i32 } else { 0 }) as u32;
@@ -975,6 +985,64 @@ mod tests {
         assert_eq!(huge.width, 64);
         assert_eq!(huge.height, 8192);
         assert_eq!(huge.rgba.len(), (64 * 8192 * 4) as usize);
+    }
+
+    #[test]
+    fn cpu_and_gpu_xfb_agree_on_empty_and_sub_row_copies() {
+        use melee_gx::Sink as _;
+
+        let Some(mut r) = crate::testing::renderer() else {
+            return;
+        };
+        let mem = crate::mesh_tests::Flat(vec![0u8; 0x1000]);
+        let copy_val = (1 << 14) | (0x52 << 24);
+        let run_case = |r: &mut crate::Renderer, bp49: u32, bp4a: u32, bp4e: u32| {
+            let mut s = State::new();
+            s.bp[0x49] = bp49;
+            s.bp[0x4A] = bp4a;
+            s.bp[0x4E] = bp4e;
+            s.bp[0x53] = 21 << 12 | 22 << 18;
+            s.bp[0x54] = 21;
+            r.xfb_on_gpu = false;
+            r.copy(&s, copy_val, &mem);
+            let cpu = r.take_frames().pop().expect("cpu frame");
+            r.xfb_on_gpu = true;
+            r.xfb_readback = true;
+            r.copy(&s, copy_val, &mem);
+            let gpu = r.take_frames().pop().expect("gpu frame");
+            (cpu, gpu)
+        };
+
+        // 1-row copy with non-inverted BP 0x4E = 1 (y_scale = 1/256 -> out_height = 0).
+        let (cpu_sub, gpu_sub) = run_case(&mut r, 0, 15, 1);
+        assert_eq!(
+            (cpu_sub.width, cpu_sub.height, cpu_sub.rgba.len()),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (gpu_sub.width, gpu_sub.height, gpu_sub.rgba.len()),
+            (0, 0, 0)
+        );
+        assert!(gpu_sub.texture.is_none());
+
+        // Source rectangle fully outside the EFB (left = 640 -> right clamped to 640 -> width = 0).
+        let (cpu_oob, gpu_oob) = run_case(&mut r, crate::EFB_WIDTH, (15 << 10) | 15, 256);
+        assert_eq!(
+            (cpu_oob.width, cpu_oob.height, cpu_oob.rgba.len()),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (gpu_oob.width, gpu_oob.height, gpu_oob.rgba.len()),
+            (0, 0, 0)
+        );
+        assert!(gpu_oob.texture.is_none());
+
+        // Valid 1x16 crop still produces identical non-empty 1x16 frames on both paths.
+        let (cpu_ok, gpu_ok) = run_case(&mut r, (4 << 10) | 7, 15 << 10, 256);
+        assert_eq!((cpu_ok.width, cpu_ok.height), (1, 16));
+        assert_eq!((gpu_ok.width, gpu_ok.height), (1, 16));
+        assert!(gpu_ok.texture.is_some());
+        assert_eq!(gpu_ok.rgba, cpu_ok.rgba);
     }
 
     #[test]

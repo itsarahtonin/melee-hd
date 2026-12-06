@@ -712,7 +712,7 @@ impl Sink for Threaded {
             }
         };
         let (done, completed) = {
-            let mut guard = self.done.written.lock().unwrap();
+            let mut guard = self.done.written.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut guard.0), guard.1)
         };
         let mut out = Vec::new();
@@ -862,7 +862,7 @@ impl Sink for Threaded {
             self.hashes.clear();
             self.frames += 1;
             let t = std::time::Instant::now();
-            let mut done = self.done.frames.lock().unwrap();
+            let mut done = self.done.frames.lock().unwrap_or_else(|e| e.into_inner());
             while *done + self.ahead < self.frames {
                 // A render thread that stopped (it panicked) never finishes the frame.
                 assert!(
@@ -873,7 +873,7 @@ impl Sink for Threaded {
                     .done
                     .cond
                     .wait_timeout(done, std::time::Duration::from_millis(100))
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
             self.waited = t.elapsed();

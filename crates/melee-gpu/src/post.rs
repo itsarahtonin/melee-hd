@@ -401,6 +401,14 @@ impl Post {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn cached_frame_textures(&self) -> Vec<wgpu::Texture> {
+        self.frame_groups
+            .iter()
+            .map(|(t, _, _)| t.clone())
+            .collect()
+    }
+
     fn want(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, filters: &Filters) {
         if self.preset.matches_screen(&filters.screen) {
             return;
@@ -795,19 +803,26 @@ impl Post {
         queue.write_buffer(&self.params[i], 0, bytemuck::cast_slice(&params));
     }
 
-    /// Cached bind group for incoming `frame` with `self.params[slot]`.
+    /// Cached bind group for incoming `frame` with `self.params[slot]` (LRU up to 6 entries so
+    /// burst XFB `shown` rings of 4–5 textures do not thrash bind groups every frame).
     fn frame_bind_group(
         &mut self,
         device: &wgpu::Device,
         frame: &wgpu::Texture,
         slot: usize,
     ) -> wgpu::BindGroup {
-        if let Some((_, _, group)) = self
+        const FRAME_GROUPS_CAP: usize = 6;
+        if let Some(idx) = self
             .frame_groups
             .iter()
-            .find(|(t, s, _)| t == frame && *s == slot)
+            .position(|(t, s, _)| t == frame && *s == slot)
         {
-            return group.clone();
+            let last = self.frame_groups.len() - 1;
+            if idx != last {
+                let entry = self.frame_groups.remove(idx);
+                self.frame_groups.push(entry);
+            }
+            return self.frame_groups[last].2.clone();
         }
         if self
             .frame_groups
@@ -824,7 +839,7 @@ impl Post {
             &tview,
             &self.params[slot],
         );
-        if self.frame_groups.len() >= 4 {
+        if self.frame_groups.len() >= FRAME_GROUPS_CAP {
             self.frame_groups.remove(0);
         }
         self.frame_groups.push((frame.clone(), slot, group.clone()));
