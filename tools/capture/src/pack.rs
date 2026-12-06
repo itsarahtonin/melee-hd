@@ -118,6 +118,10 @@ impl Pack {
         if n_blocks > (index.len() - i) / 4 {
             return Err(bad("a pack's block count exceeds its index"));
         }
+        // Every compressed zstd block consumes at least one payload byte.
+        if n_blocks > data.len().saturating_sub(at) {
+            return Err(bad("a pack's block count exceeds its payload"));
+        }
         // Cap initial table reservations so a corrupt decompressed index cannot reserve hundreds of
         // megabytes before validating the first entry; valid large packs grow cleanly as entries
         // validate.
@@ -125,6 +129,9 @@ impl Pack {
         let mut blocks = Vec::with_capacity(n_blocks.min(INITIAL_TABLE_CAP));
         for _ in 0..n_blocks {
             let len = u32_at(&index, &mut i)? as usize;
+            if len == 0 {
+                return Err(bad("a pack's block is empty"));
+            }
             let end = at
                 .checked_add(len)
                 .ok_or_else(|| bad("a pack's block range overflows"))?;
@@ -677,6 +684,26 @@ mod tests {
         let p_fake = dir.join("fake-blocks.pack");
         std::fs::write(&p_fake, &fake_pack).unwrap();
         assert!(Pack::open(&p_fake).is_err());
+
+        // 5. Zero-length block entries must be rejected so a corrupt index cannot grow `blocks`
+        // and `decoded` without consuming payload bytes.
+        let mut zero_index = Vec::new();
+        zero_index.extend_from_slice(&2u32.to_le_bytes()); // n_blocks = 2
+        zero_index.extend_from_slice(&0u32.to_le_bytes()); // block 0 len = 0
+        zero_index.extend_from_slice(&4u32.to_le_bytes()); // block 1 len = 4
+        zero_index.extend_from_slice(&0u32.to_le_bytes()); // n_calls = 0
+        let c_zero = zstd::bulk::compress(&zero_index, 1).unwrap();
+        let mut zero_pack = Vec::new();
+        zero_pack.extend_from_slice(MAGIC);
+        zero_pack.extend_from_slice(&VERSION.to_le_bytes());
+        zero_pack.extend_from_slice(&(PAGE as u32).to_le_bytes());
+        zero_pack.extend_from_slice(&4u32.to_le_bytes());
+        zero_pack.extend_from_slice(&(c_zero.len() as u32).to_le_bytes());
+        zero_pack.extend_from_slice(&c_zero);
+        zero_pack.extend_from_slice(&[0u8; 4]);
+        let p_zero = dir.join("zero-block.pack");
+        std::fs::write(&p_zero, &zero_pack).unwrap();
+        assert!(Pack::open(&p_zero).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

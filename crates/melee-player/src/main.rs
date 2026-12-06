@@ -5987,7 +5987,9 @@ fn run(
         app.renderer = Some(gpu_for(r, app.one_thread, app.fast));
     } else if let Some(session) = app.session.take() {
         let r = pipelines::bare(&app.gpu, app.scale, app.msaa, app.aspect);
-        let other = app.gpu.renderer(1, app.msaa, app.aspect);
+        let mut other = app.gpu.renderer(1, app.msaa, app.aspect);
+        // Auxiliary draw-ahead frames are never presented; keep them out of the foreground GpuTimer FIFO.
+        other.set_timer(None);
         let how = (app.one_thread, app.fast);
         // A match's first frames (a replay's, or a match's from the command line), never a
         // console's: a second power-on would record a session of its own. For windowed `-i

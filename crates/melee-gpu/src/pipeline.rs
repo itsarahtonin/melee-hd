@@ -807,6 +807,8 @@ impl Renderer {
     /// thrown away.
     pub fn draw_ahead(&mut self) {
         self.tev.ahead = true;
+        // Draw-ahead frames are never presented; keep them out of any shared foreground GpuTimer.
+        self.timer = None;
     }
 
     /// Filters textures seen at an angle with `a` from the next draw on.

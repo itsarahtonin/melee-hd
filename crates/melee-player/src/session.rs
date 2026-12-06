@@ -1094,9 +1094,12 @@ pub(crate) fn give_snapshot(
     let view = view.get_or_insert_with(|| {
         let mut frames = Frames::new();
         frames.space.load_dol(&s.dol);
+        let mut r = pipelines::renderer(gpu, 1, 1, present::Aspect::STRETCHED);
+        // Camera Mode renders offscreen snapshots only; keep them out of the foreground GpuTimer FIFO.
+        r.set_timer(None);
         ConsoleView {
             frames,
-            gpu: Gpu::new(pipelines::renderer(gpu, 1, 1, present::Aspect::STRETCHED)),
+            gpu: Gpu::new(r),
         }
     });
     let snapshot =

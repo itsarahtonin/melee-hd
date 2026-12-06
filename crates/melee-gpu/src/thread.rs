@@ -1125,6 +1125,16 @@ impl Threaded {
             mem.read(range.0, &mut self.texture_scratch[..len]);
             let hash = hash_bytes(&self.texture_scratch[..len]);
             self.hashes.insert(range, hash);
+            // Check the resident hash before allocating an `Arc<[u8]>` so unchanged mutable
+            // textures pay zero allocations/memcpys after `self.hashes.clear()` each frame.
+            if let Some(entry) = self.held.get_mut(&range)
+                && entry.0 == hash
+            {
+                self.held_seq = self.held_seq.wrapping_add(1);
+                entry.1 = self.held_seq;
+                self.held_order.push_back((range, self.held_seq));
+                continue;
+            }
             let snapshot = Arc::from(&self.texture_scratch[..len]);
             self.record_held(range, hash, || snapshot);
         }
