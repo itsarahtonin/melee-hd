@@ -619,6 +619,15 @@ impl OnScreen {
             .any(|s| s.number < number && s.number > self.drained)
     }
 
+    /// Discards queued presents through `number` when an OS display notification cannot steer
+    /// pacing (for example, a coalesced DXGI display with `exact: false` or before a refresh grid
+    /// is known), so stale entries never make later GPU misses wait out `GPU_MISS_DISPLAY_WAIT`.
+    pub fn discard_through(&mut self, number: u64) {
+        while self.sent.front().is_some_and(|s| s.number <= number) {
+            self.sent.pop_front();
+        }
+    }
+
     /// Removes present `number` (and any older unshown presents) from the queue so display
     /// attribution can wait until a delayed GPU callback resolves whether the GPU missed instead
     /// of prematurely blaming the display. Captures `self.newest` at notification time so later
@@ -2640,5 +2649,14 @@ mod tests {
                 false
             )
         );
+
+        // Discarding a coalesced/non-exact display through present 70 clears stale entries so
+        // present 71's GPU miss does not wait on 70.
+        let mut on_screen = OnScreen::default();
+        on_screen.sent(70, t0, true);
+        on_screen.sent(71, t0 + period, true);
+        assert!(on_screen.has_older_unshown(71));
+        on_screen.discard_through(70);
+        assert!(!on_screen.has_older_unshown(71));
     }
 }

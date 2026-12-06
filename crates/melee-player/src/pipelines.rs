@@ -680,6 +680,12 @@ fn write_merged_lists(
 /// once at process exit. If the directory lock is contended, newly compiled keys are stashed
 /// in memory and persisted on the next uncontended save or at process exit.
 pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
+    save_lists_with_prune(r, true)
+}
+
+/// Like [`save_lists`], optionally skipping removal of failed keys (used when the GPU device was
+/// lost so transient device-lost compile panics do not prune healthy keys from disk).
+pub fn save_lists_with_prune(r: &melee_gpu::Renderer, prune_failed: bool) -> Option<String> {
     let stats = r.specialized_stats();
     if stats.made > 0 || stats.uber_made > 0 {
         DRIVER_CACHE_DIRTY.store(true, Ordering::Relaxed);
@@ -688,11 +694,16 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
     if let Some(s) = &summary {
         eprintln!("specialized shaders: {s}");
     }
+    let (failed_keys, failed_spec) = if prune_failed {
+        (r.failed_pipeline_keys(), r.failed_specialized_keys())
+    } else {
+        (Vec::new(), Vec::new())
+    };
     persist_lists(
         r.pipeline_keys(),
         r.specialized_keys(),
-        r.failed_pipeline_keys(),
-        r.failed_specialized_keys(),
+        failed_keys,
+        failed_spec,
         std::time::Duration::ZERO,
     );
     summary

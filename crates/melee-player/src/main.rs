@@ -2000,7 +2000,11 @@ impl App {
                         }
                         self.measured(v);
                     }
+                } else {
+                    self.on_screen.discard_through(d.number);
                 }
+            } else {
+                self.on_screen.discard_through(d.number);
             }
             if let Some(r) = self.rows.iter_mut().find(|r| r.number == Some(d.number))
                 && let Some(t) = &mut r.tick.frame
@@ -3602,7 +3606,7 @@ impl App {
             if fast {
                 r.share_transforms(&mut old_r);
             }
-            pipelines::save_lists(&old_r)
+            pipelines::save_lists_with_prune(&old_r, !self.gpu.lost.lost())
         });
         let r = pipelines::warmed(r);
         let mut g = gpu_for(r, self.one_thread, fast);
@@ -3765,7 +3769,7 @@ impl App {
                 .capturing()
                 .filter(|d| **d != melee_input::DeviceId::Keyboard)
             {
-                let held = inputs.active(&d.clone());
+                let held = inputs.active_with_config(&d.clone(), &f.panel.settings.controllers);
                 c.offer(held);
             }
         }

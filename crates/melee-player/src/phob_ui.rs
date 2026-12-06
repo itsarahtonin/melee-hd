@@ -164,6 +164,10 @@ struct DiagViewState {
     /// skip copying the 1,000-sample ring completely.
     sample_buf: Vec<Sample>,
     sample_seq: u64,
+    /// Last `(sample_seq, snapback_axis)` scanned by `update_snapback_capture`, plus reusable
+    /// timestamp scratch so idle redraws neither allocate nor rescan the ring.
+    last_snapback_scan: Option<(u64, SnapbackAxis)>,
+    snapback_times: Vec<f32>,
 }
 
 /// A port's choice: Software PhobGCC on or Pass-through, and its assigned profile.
@@ -320,9 +324,23 @@ impl PhobPanel {
                     Some(("off", p)) => (false, p),
                     _ => (false, ""),
                 };
-                ports[n - 1] = Port {
-                    on: on && profiles.contains_key(profile),
-                    profile: profile.to_owned(),
+                // Resolve case-only mismatches (for example if a case-only rename updated the
+                // profile file on disk right before `ports.txt` persisted) so an enabled port is
+                // not stranded off on load.
+                let resolved = if profiles.contains_key(profile) {
+                    Some(profile.to_owned())
+                } else if !profile.is_empty() {
+                    let lower = profile.to_lowercase();
+                    profiles.keys().find(|k| k.to_lowercase() == lower).cloned()
+                } else {
+                    None
+                };
+                ports[n - 1] = match resolved {
+                    Some(name) => Port { on, profile: name },
+                    None => Port {
+                        on: false,
+                        profile: profile.to_owned(),
+                    },
                 };
             }
         }
@@ -1703,15 +1721,27 @@ pub(crate) fn melee_clamp(x: i32, y: i32) -> (i32, i32) {
 
 /// Extracts the most recent 200 ms rim-to-neutral release capture from `samples` on `axis`,
 /// tagging the trigger sample with its exact monotonic sequence number derived from `seq`.
+#[cfg(test)]
 pub(crate) fn extract_snapback_capture(
     samples: &[Sample],
     axis: SnapbackAxis,
     seq: u64,
 ) -> Option<SnapbackCapture> {
+    let mut times = Vec::new();
+    extract_snapback_capture_into(samples, axis, seq, &mut times)
+}
+
+fn extract_snapback_capture_into(
+    samples: &[Sample],
+    axis: SnapbackAxis,
+    seq: u64,
+    times: &mut Vec<f32>,
+) -> Option<SnapbackCapture> {
     if samples.is_empty() {
         return None;
     }
-    let mut times = Vec::with_capacity(samples.len());
+    times.clear();
+    times.reserve(samples.len().saturating_sub(times.capacity()));
     let mut t = 0.0f32;
     for s in samples {
         t += s.step_ms.max(0.0);
@@ -1778,12 +1808,19 @@ fn update_snapback_capture(state: &mut DiagViewState, samples: &[Sample], seq: u
     if state.freeze {
         return;
     }
+    let key = (seq, state.snapback_axis);
+    if state.last_snapback_scan == Some(key) {
+        return;
+    }
+    state.last_snapback_scan = Some(key);
     if let Some(prev) = &state.last_capture
         && seq <= prev.trigger_seq
     {
         state.last_capture = None;
     }
-    let Some(cap) = extract_snapback_capture(samples, state.snapback_axis, seq) else {
+    let Some(cap) =
+        extract_snapback_capture_into(samples, state.snapback_axis, seq, &mut state.snapback_times)
+    else {
         return;
     };
     if !cap.has_full_pre {
@@ -2990,5 +3027,48 @@ mod tests {
         );
         assert_eq!(std::fs::read(&unrelated).unwrap(), [0xFF, 0xFE, 0x00, 0x42]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recovers_case_only_profile_rename_and_snapback_caches_unchanged_ring() {
+        let dir =
+            std::env::temp_dir().join(format!("melee_phob_case_recover_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulate an interrupted case-only rename: `fox.txt` is on disk while `ports.txt` still
+        // names `Fox`.
+        std::fs::write(dir.join("fox.txt"), Profile::default().to_text()).unwrap();
+        std::fs::write(dir.join("ports.txt"), "adapter-port-1 = on Fox\n").unwrap();
+
+        let panel = PhobPanel::load(dir.clone());
+        assert!(
+            panel.is_on(0),
+            "port 1 must stay enabled after case-only rename"
+        );
+        assert_eq!(panel.profile_name(0), "fox");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Snapback update caches by (seq, axis) and reuses its timestamp buffer without realloc.
+        let mut state = DiagViewState::default();
+        let samples = vec![Sample::passthrough(1.0, [0, 0], [0, 0], [0, 0], false, false); 64];
+        update_snapback_capture(&mut state, &samples, 64);
+        assert_eq!(
+            state.last_snapback_scan,
+            Some((64, SnapbackAxis::default()))
+        );
+        let cap_ptr = state.snapback_times.as_ptr();
+        let cap_len = state.snapback_times.capacity();
+        assert!(cap_len >= 64);
+        // Same (seq, axis): skips rescan completely.
+        update_snapback_capture(&mut state, &samples, 64);
+        assert_eq!(state.snapback_times.as_ptr(), cap_ptr);
+        // New seq: reuses existing scratch buffer without reallocating.
+        update_snapback_capture(&mut state, &samples, 65);
+        assert_eq!(
+            state.last_snapback_scan,
+            Some((65, SnapbackAxis::default()))
+        );
+        assert_eq!(state.snapback_times.as_ptr(), cap_ptr);
+        assert_eq!(state.snapback_times.capacity(), cap_len);
     }
 }
