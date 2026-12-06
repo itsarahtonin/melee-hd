@@ -144,8 +144,11 @@ pub fn summarize(head: &[u8], tail: &[u8]) -> Result<Summary, String> {
     let payload = raw
         .get(start + 1..start + 1 + size)
         .ok_or_else(|| "its game start is cut short".to_owned())?;
-    let info = &payload[INFO_AT..INFO_AT + INFO_SIZE];
-    let refused = vs_match::retail_kinds(&vs_match::Settings::from_game_info(info, 0).start)
+    let mut info = [0u8; INFO_SIZE];
+    info.copy_from_slice(&payload[INFO_AT..INFO_AT + INFO_SIZE]);
+    let nametags = melee_slippi::Replay::game_start_nametags(payload);
+    vs_match::normalize_replay_info(&mut info, &nametags);
+    let refused = vs_match::retail_kinds(&vs_match::Settings::from_game_info(&info, 0).start)
         .err()
         .map(|e| e.to_string());
     let players: Vec<String> = (0..4)
@@ -2787,6 +2790,43 @@ mod tests {
             straddle_sum.stage.contains("Final Destination"),
             "{}",
             straddle_sum.stage
+        );
+
+        // 8. Recordings summary must apply the same empty-nametag normalization as
+        // `Settings::from_replay`: an out-of-range nametag index with an empty nametag string is
+        // normalized to 0x78 (accepted), whereas with a non-empty nametag string it is refused.
+        let mut empty_tag_slp = raw.to_vec();
+        let gs_payload_at = orig_gs_at + 1;
+        let p0_at = gs_payload_at + INFO_AT + 0x60;
+        empty_tag_slp[p0_at + 1] = 0; // Human
+        empty_tag_slp[p0_at + 10] = 0x79; // out of range
+        // Zero port 0's 16-byte nametag string in GAME_START (offset: 4 + 0x138 + 4 + 32 = 352).
+        let tag0_at = gs_payload_at
+            + 4
+            + INFO_SIZE
+            + 4
+            + if empty_tag_slp[gs_payload_at] >= 1 {
+                32
+            } else {
+                0
+            };
+        empty_tag_slp[tag0_at..tag0_at + 16].fill(0);
+        let empty_sum = summarize(&empty_tag_slp, &[]).expect("summarizes");
+        assert!(
+            empty_sum.refused.is_none(),
+            "empty nametag string must normalize to 0x78 matching playback: {:?}",
+            empty_sum.refused
+        );
+        let mut nonempty_tag_slp = empty_tag_slp.clone();
+        nonempty_tag_slp[tag0_at..tag0_at + 2].copy_from_slice(&0x8260u16.to_be_bytes());
+        let nonempty_sum = summarize(&nonempty_tag_slp, &[]).expect("summarizes");
+        assert!(
+            nonempty_sum
+                .refused
+                .as_deref()
+                .is_some_and(|s| s.contains("invalid nametag")),
+            "non-empty out-of-range nametag must be refused: {:?}",
+            nonempty_sum.refused
         );
     }
 }

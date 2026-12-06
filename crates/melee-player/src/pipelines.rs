@@ -582,18 +582,27 @@ fn lock_list_dir_for(
     if wait_budget.is_zero() {
         return Err(last);
     }
+    #[cfg(unix)]
+    let mut all_nolocks = last == LockFail::NoLocks;
     let deadline = std::time::Instant::now() + wait_budget;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
         match lock_list_dir(dir) {
             Ok(f) => return Ok(f),
-            Err(e) => last = e,
+            Err(e) => {
+                #[cfg(unix)]
+                {
+                    all_nolocks &= e == LockFail::NoLocks;
+                }
+                last = e;
+            }
         }
     }
-    // Persistent `ENOLCK` across the exit retry budget (e.g. an NFS mount without `lockd`)
-    // falls back to an unlocked atomic tmp+rename write so pipeline lists are not lost every run.
+    // Persistent `ENOLCK` on every attempt across the exit retry budget (e.g. an NFS mount
+    // without `lockd`) falls back to an unlocked atomic tmp+rename write so pipeline lists are not
+    // lost every run, while a transient `ENOLCK` after `WouldBlock` never bypasses an active lock.
     #[cfg(unix)]
-    if last == LockFail::NoLocks {
+    if all_nolocks {
         return Ok(None);
     }
     Err(last)

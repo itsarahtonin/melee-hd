@@ -1472,6 +1472,27 @@ impl Replay {
         self.language = r.data.get(GAME_START_LANGUAGE_OFFSET).copied().unwrap_or(1);
     }
 
+    /// Extracts the four players' 8-halfword nametags from a raw `GAME_START` event payload,
+    /// matching [`Replay::game_start`]'s version-dependent UCF toggle offset and zero-padding
+    /// truncated tails.
+    pub fn game_start_nametags(payload: &[u8]) -> [[u16; NAMETAG_HALVES]; 4] {
+        let mut r = Reader {
+            data: payload,
+            at: 0,
+        };
+        let major = r.u8();
+        let skip =
+            3 + GAME_INFO_HEADER_WORDS * 4 + 4 + if major >= 1 { UCF_TOGGLE_WORDS * 4 } else { 0 };
+        r.at = r.at.saturating_add(skip).min(r.data.len());
+        let mut out = [[0u16; NAMETAG_HALVES]; 4];
+        for tag in &mut out {
+            for h in tag.iter_mut() {
+                *h = r.u16();
+            }
+        }
+        out
+    }
+
     pub fn player_exists(&self, port: usize) -> bool {
         port < 4
             && self
