@@ -171,15 +171,20 @@ impl Uid {
         crate::tev_gen::has_min_linear(&bp, self.0[N_REGS])
     }
 
+    #[cfg(test)]
+    pub(crate) fn source(&self, early_z: bool, aniso: bool) -> String {
+        self.source_for(early_z, aniso, false)
+    }
+
     /// The specialized shader's source: minimal fragment-only WGSL emitted for this
     /// configuration's active stages, texture maps, sampling modes, indirect stages, alpha test,
     /// z texture, fog and epilogue.
-    pub(crate) fn source(&self, early_z: bool, aniso: bool) -> String {
+    pub(crate) fn source_for(&self, early_z: bool, aniso: bool, keep_varyings: bool) -> String {
         let mut bp = [0; 256];
         for (&v, &r) in self.0.iter().zip(&REGS) {
             bp[r] = v;
         }
-        crate::tev_gen::generate(&bp, self.0[N_REGS], early_z, aniso)
+        crate::tev_gen::generate(&bp, self.0[N_REGS], early_z, aniso, keep_varyings)
     }
 }
 
@@ -331,11 +336,16 @@ pub(crate) struct Maker {
     /// unlocks before calling FXC, so concurrent builds sharing a module (such as uber pipelines
     /// or multiple keys sharing a uid) would otherwise each run FXC from scratch.
     pub dedup_shader_compile: bool,
+    /// Keep every `Varyings` channel live in specialized fragment shaders on Metal so the
+    /// vertex+fragment pipeline linker allocates the same stage-in interpolator layout as
+    /// `gx.wgsl`. Without this, Apple Silicon's Metal compiler dead-strips unused channels and
+    /// interpolates triangle-edge derivatives differently from the uber shader.
+    pub keep_varyings: bool,
 }
 
 impl Maker {
     fn module(&self, uid: &Uid, early_z: bool, aniso: bool) -> wgpu::ShaderModule {
-        let source = uid.source(early_z, aniso);
+        let source = uid.source_for(early_z, aniso, self.keep_varyings);
         #[cfg(not(target_vendor = "apple"))]
         if self.passthrough {
             match compile_fragment_spirv(&source, self.checks) {
@@ -2471,5 +2481,38 @@ mod tests {
         assert_eq!(r.tev.uber_pending, 0);
         assert_eq!(r.tev.uber_queued, 0);
         assert!(r.tev.uber_keys().any(|&k| k == key));
+    }
+
+    /// `keep_varyings` keeps all `Varyings` channels live on draw shaders (preserving Metal's
+    /// stage-in interpolator layout) without touching clear shaders where `st.mode.y` holds the
+    /// clear color.
+    #[test]
+    fn keep_varyings_applies_to_draws_only_and_validates() {
+        let mut bp = [0u32; 256];
+        bp[0x00] = 1; // 1 tex coord, 1 stage
+        bp[0x28] = 0x40;
+        let draw_uid = Uid::of(&bp, crate::MODE_DRAW);
+        let draw_src = draw_uid.source_for(false, false, true);
+        assert!(draw_src.contains("let keep_ ="));
+        assert!(draw_src.contains("in.t7"));
+        assert!(draw_src.contains("in.c1"));
+        assert!(
+            !draw_uid
+                .source_for(false, false, false)
+                .contains("let keep_ =")
+        );
+
+        let clear_src = clear_uid().source_for(false, false, true);
+        assert!(!clear_src.contains("let keep_ ="));
+
+        let module = wgpu::naga::front::wgsl::parse_str(&draw_src)
+            .unwrap_or_else(|e| panic!("WGSL parse failed: {}", e.emit_to_string(&draw_src)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::DUAL_SOURCE_BLENDING
+                | wgpu::naga::valid::Capabilities::EARLY_DEPTH_TEST,
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("WGSL validate failed: {}", e.emit_to_string(&draw_src)));
     }
 }

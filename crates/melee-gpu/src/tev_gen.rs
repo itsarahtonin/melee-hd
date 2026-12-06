@@ -562,9 +562,17 @@ pub(crate) fn has_min_linear(bp: &[u32; 256], mode: u32) -> bool {
     false
 }
 
-/// Generates specialized WGSL for the registers in `bp`, draw `mode`, `early_z`, and whether
-/// anisotropic filtering is enabled (`aniso`).
-pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -> String {
+/// Generates specialized WGSL for the registers in `bp`, draw `mode`, `early_z`, whether
+/// anisotropic filtering is enabled (`aniso`), and whether to keep every `Varyings` channel live
+/// (`keep_varyings`, used on Metal so specialized pipelines link with `gx.wgsl`'s stage-in
+/// interpolator layout).
+pub(crate) fn generate(
+    bp: &[u32; 256],
+    mode: u32,
+    early_z: bool,
+    aniso: bool,
+    keep_varyings: bool,
+) -> String {
     let mut s = String::with_capacity(8192);
     s.push_str(header());
 
@@ -1386,16 +1394,34 @@ pub(crate) fn generate(bp: &[u32; 256], mode: u32, early_z: bool, aniso: bool) -
         if rgba6 { "final_c.a" } else { "output.a" }
     };
 
-    let _ = writeln!(
-        s,
-        "    out.color = vec4<f32>(vec3<f32>({final_var}.rgb), f32({written_a})) / 255.0;"
-    );
-    s.push_str("    out.alpha = vec4<f32>(f32(output.a) / 255.0);\n");
     let early_depth = bits(pe, 6, 1) != 0;
-    if zop != 0 && early_depth {
-        s.push_str("    out.depth = efb_depth(raster_z);\n");
+    let depth_var = if zop != 0 && early_depth {
+        "raster_z"
     } else {
-        s.push_str("    out.depth = efb_depth(z);\n");
+        "z"
+    };
+    if keep_varyings {
+        // Keep every `Varyings` channel live on Metal so the vertex+fragment pipeline linker
+        // allocates the same stage-in interpolator layout as `gx.wgsl` (`st.mode.y` is 0 for
+        // every non-clear draw, matching `opaque`).
+        s.push_str(
+            "    let kt_ = in.t0 + in.t1 + in.t2 + in.t3 + in.t4 + in.t5 + in.t6 + in.t7;\n",
+        );
+        s.push_str("    let kc_ = in.c0 + in.c1;\n");
+        s.push_str("    let keep_ = i32(bitcast<u32>(kt_.x + kt_.y + kt_.z + kc_.x + kc_.y + kc_.z + kc_.w) & st.mode.y);\n");
+        let _ = writeln!(
+            s,
+            "    out.color = vec4<f32>(vec3<f32>({final_var}.rgb ^ vec3<i32>(keep_)), f32({written_a} ^ keep_)) / 255.0;"
+        );
+        s.push_str("    out.alpha = vec4<f32>(f32(output.a ^ keep_) / 255.0);\n");
+        let _ = writeln!(s, "    out.depth = efb_depth({depth_var} ^ keep_);");
+    } else {
+        let _ = writeln!(
+            s,
+            "    out.color = vec4<f32>(vec3<f32>({final_var}.rgb), f32({written_a})) / 255.0;"
+        );
+        s.push_str("    out.alpha = vec4<f32>(f32(output.a) / 255.0);\n");
+        let _ = writeln!(s, "    out.depth = efb_depth({depth_var});");
     }
     s.push_str("    return out;\n}\n");
     s

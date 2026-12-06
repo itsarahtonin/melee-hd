@@ -718,6 +718,7 @@ impl Renderer {
                 .contains(wgpu::Features::PASSTHROUGH_SHADERS)
             && std::env::var("MELEE_TEV_PASSTHROUGH").map_or(true, |v| v != "0" && v != "off");
         let dedup_shader_compile = device.adapter_info().backend == wgpu::Backend::Dx12;
+        let keep_varyings = device.adapter_info().backend == wgpu::Backend::Metal;
         let tev = tev::Specializer::new(
             tev::TevMode::for_device(&device),
             tev::Maker {
@@ -730,6 +731,7 @@ impl Renderer {
                 uber: module,
                 uber_early: early_module,
                 dedup_shader_compile,
+                keep_varyings,
             },
         );
         let limits = device.limits();
