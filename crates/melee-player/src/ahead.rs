@@ -349,7 +349,7 @@ pub fn start(
                 }
                 (drawer, held)
             }));
-            let (drawer, held) = match prep {
+            let (drawer, mut held) = match prep {
                 Ok(res) => {
                     if let Some(r) = own.take() {
                         let _ = give.send(r);
@@ -385,7 +385,17 @@ pub fn start(
                             d.step(false)
                         }
                         Step::Wait => {
+                            // Release the background warming hold while draw-ahead is sleeping so
+                            // queued list pipelines can compile during idle pauses.
+                            if let Some(h) = held.as_mut() {
+                                h.pause();
+                            }
                             paced.wait_while_far_ahead(d.tick, catching);
+                            if !p.cancelled()
+                                && let Some(h) = held.as_mut()
+                            {
+                                h.resume();
+                            }
                             true
                         }
                     };

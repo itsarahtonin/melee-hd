@@ -202,6 +202,17 @@ struct DeleteConfirm {
     profile: String,
 }
 
+/// Pending profile persistence state for one profile, tracking which orthogonal sections
+/// (`a` calibration, `c` calibration, `settings`) have unsaved local edits so retries merge
+/// without clobbering orthogonal updates made by another player instance.
+#[derive(Clone, Copy, Debug)]
+struct PendingSave {
+    retry_at: std::time::Instant,
+    a: bool,
+    c: bool,
+    settings: bool,
+}
+
 /// The PhobGCC workspace state: profiles, per-port assignments, and live diagnostic state.
 pub struct PhobPanel {
     folder: PathBuf,
@@ -215,9 +226,10 @@ pub struct PhobPanel {
     /// Per-stick `(a_rev, c_rev)` counters last absorbed from each port so two ports sharing one
     /// profile merge their calibrated sticks independently without overwriting each other.
     saved_sticks: [(u64, u64); 4],
-    /// Profiles with unsaved in-memory calibration edits waiting for retry (keyed by profile name
-    /// so switching/disabling a port never drops pending persistence), with next retry deadline.
-    pending_saves: BTreeMap<String, std::time::Instant>,
+    /// Profiles with unsaved in-memory edits waiting for retry (keyed by profile name so
+    /// switching/disabling a port never drops pending persistence), with next retry deadline and
+    /// dirty-section mask.
+    pending_saves: BTreeMap<String, PendingSave>,
     save_error: Option<Text>,
     renaming: Option<RenameState>,
     deleting: Option<DeleteConfirm>,
@@ -316,14 +328,18 @@ fn recover_interrupted_renames(folder: &std::path::Path) {
         return;
     }
     // Serialize with any live `write_rename` in another player instance: if the lock is held, a
-    // rename is actively in flight so leave its staged files untouched.
+    // rename is actively in flight so leave its staged files untouched. Proceed without a lock
+    // only if the filesystem reports advisory locking is unsupported.
     let lock_file = match open_rename_lock(folder) {
-        Ok(f) => f,
+        Ok(f) => match f.try_lock() {
+            Ok(()) => Some(f),
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                None
+            }
+            Err(_) => return,
+        },
         Err(_) => return,
     };
-    if lock_file.try_lock().is_err() {
-        return;
-    }
     let Ok(dir) = std::fs::read_dir(folder) else {
         return;
     };
@@ -514,7 +530,14 @@ impl PhobPanel {
             .unwrap_or_else(|| file_name(name))
     }
 
-    fn acquire_disk_lock(&self) -> Result<std::fs::File, Text> {
+    /// Acquires `.rename.lock` exclusively. When `nonblocking` is true (background event-loop
+    /// retries), fails fast on `WouldBlock` so gameplay never stalls on another instance's lock.
+    /// Interactive UI actions retry with a bounded 1 s deadline instead of blocking indefinitely.
+    /// Filesystems reporting `ErrorKind::Unsupported` fall back to unlocked writes (`Ok(None)`).
+    fn acquire_disk_lock(&self, nonblocking: bool) -> Result<Option<std::fs::File>, Text> {
+        const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+        const LOCK_STEP: std::time::Duration = std::time::Duration::from_millis(5);
+
         if let Err(e) = std::fs::create_dir_all(&self.folder) {
             eprintln!("phob: couldn't create {}: {e}", self.folder.display());
             return Err(Text::PhobSaveFailed);
@@ -526,17 +549,56 @@ impl PhobPanel {
             );
             Text::PhobSaveFailed
         })?;
-        if let Err(e) = lock.lock() {
-            eprintln!(
-                "phob: couldn't lock profiles in {}: {e}",
-                self.folder.display()
-            );
-            return Err(Text::PhobSaveFailed);
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(Some(lock)),
+                Err(std::fs::TryLockError::Error(e))
+                    if e.kind() == std::io::ErrorKind::Unsupported =>
+                {
+                    return Ok(None);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if nonblocking || std::time::Instant::now() >= deadline {
+                        if !nonblocking {
+                            eprintln!(
+                                "phob: timed out waiting for profile lock in {}",
+                                self.folder.display()
+                            );
+                        }
+                        return Err(Text::PhobSaveFailed);
+                    }
+                    std::thread::sleep(LOCK_STEP);
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    eprintln!(
+                        "phob: couldn't lock profiles in {}: {e}",
+                        self.folder.display()
+                    );
+                    return Err(Text::PhobSaveFailed);
+                }
+            }
         }
-        Ok(lock)
     }
 
-    fn save_ports_locked(&self, _lock: &std::fs::File, ports: &[Port; 4]) -> bool {
+    fn mark_pending(&mut self, name: &str, a: bool, c: bool, settings: bool) {
+        let now = std::time::Instant::now();
+        let entry = self
+            .pending_saves
+            .entry(name.to_owned())
+            .or_insert(PendingSave {
+                retry_at: now,
+                a: false,
+                c: false,
+                settings: false,
+            });
+        entry.retry_at = now;
+        entry.a |= a;
+        entry.c |= c;
+        entry.settings |= settings;
+    }
+
+    fn save_ports_locked(&self, _lock: &Option<std::fs::File>, ports: &[Port; 4]) -> bool {
         let mut text = String::from("# melee-hd: PhobGCC on the adapter's ports\n");
         for (i, p) in ports.iter().enumerate() {
             if !p.profile.is_empty() {
@@ -547,21 +609,106 @@ impl PhobPanel {
         self.write("ports.txt", &text)
     }
 
+    /// Persists only `port`'s entry into `ports.txt` under `.rename.lock`, preserving concurrent
+    /// edits made to other ports by another player instance.
+    fn save_port(&mut self, port: usize) -> bool {
+        let Ok(lock) = self.acquire_disk_lock(false) else {
+            return false;
+        };
+        let mut merged =
+            parse_ports_file(&self.folder.join("ports.txt")).unwrap_or_else(|| self.ports.clone());
+        merged[port] = self.ports[port].clone();
+        let ok = self.save_ports_locked(&lock, &merged);
+        if ok {
+            for (i, dp) in merged.into_iter().enumerate() {
+                if i == port || dp.profile.is_empty() || self.profiles.contains_key(&dp.profile) {
+                    self.ports[i] = dp;
+                }
+            }
+        }
+        ok
+    }
+
+    #[cfg(test)]
     fn save_ports(&self) -> bool {
-        let Ok(lock) = self.acquire_disk_lock() else {
+        let Ok(lock) = self.acquire_disk_lock(false) else {
             return false;
         };
         self.save_ports_locked(&lock, &self.ports)
     }
 
-    fn save_profile(&self, name: &str) -> bool {
-        let Some(p) = self.profiles.get(name) else {
+    /// Persists `name`'s locally dirty sections (`a`, `c`, `settings`, unioned with any pending
+    /// local edits for `name`) under `.rename.lock`. Merges against any fresher on-disk profile so
+    /// orthogonal updates from another instance are preserved, and refuses to resurrect a profile
+    /// whose on-disk file was externally renamed or deleted.
+    fn save_profile_merged(
+        &mut self,
+        name: &str,
+        dirty_a: bool,
+        dirty_c: bool,
+        dirty_settings: bool,
+        nonblocking: bool,
+    ) -> bool {
+        let Some(local) = self.profiles.get(name).cloned() else {
             return false;
         };
-        let Ok(_lock) = self.acquire_disk_lock() else {
+        let pend = self.pending_saves.get(name).copied();
+        let da = dirty_a || pend.is_some_and(|p| p.a);
+        let dc = dirty_c || pend.is_some_and(|p| p.c);
+        let ds = dirty_settings || pend.is_some_and(|p| p.settings);
+        let Ok(_lock) = self.acquire_disk_lock(nonblocking) else {
             return false;
         };
-        self.write(&self.disk_file_for(name), &p.to_text())
+        let disk_file = self.disk_file_for(name);
+        let disk_path = self.folder.join(&disk_file);
+        let merged = match std::fs::read_to_string(&disk_path) {
+            Ok(disk_text) => {
+                let mut p = Profile::from_text(&disk_text);
+                if da {
+                    p.a = local.a;
+                }
+                if dc {
+                    p.c = local.c;
+                }
+                if ds {
+                    p.settings = local.settings;
+                }
+                p
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.disk_files.contains_key(name) {
+                    eprintln!(
+                        "phob: profile {} disappeared on disk before save",
+                        disk_path.display()
+                    );
+                    return false;
+                }
+                local
+            }
+            Err(e) => {
+                eprintln!(
+                    "phob: couldn't read {} before save: {e}",
+                    disk_path.display()
+                );
+                return false;
+            }
+        };
+        if !self.write(&disk_file, &merged.to_text()) {
+            return false;
+        }
+        if let Some(stored) = self.profiles.get_mut(name) {
+            *stored = merged;
+        }
+        self.pending_saves.remove(name);
+        if self.pending_saves.is_empty() {
+            self.save_error = None;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn save_profile(&mut self, name: &str) -> bool {
+        self.save_profile_merged(name, true, true, true, false)
     }
 
     /// Atomically writes `file` inside `self.folder` via `melee_save::card::write_atomic`.
@@ -622,7 +769,7 @@ impl PhobPanel {
     /// Creates a new default profile using the canonicalized name.
     pub(crate) fn create(&mut self, raw_name: String) -> Result<String, Text> {
         let name = self.validate_profile_name(&raw_name, None)?;
-        let lock = self.acquire_disk_lock()?;
+        let lock = self.acquire_disk_lock(false)?;
         let profile = Profile::default();
         let fname = file_name(&name);
         self.write_new_exclusive(&lock, &fname, &profile.to_text())?;
@@ -643,7 +790,7 @@ impl PhobPanel {
     /// temp file to `new_path` (restoring the backup on failure), and removes the backup.
     fn write_rename(
         &self,
-        _lock: &std::fs::File,
+        _lock: &Option<std::fs::File>,
         old_file: &str,
         new_file: &str,
         text: &str,
@@ -700,7 +847,7 @@ impl PhobPanel {
     /// already exists), falling back to `create_new` on filesystems without hard links.
     fn write_new_exclusive(
         &self,
-        _lock: &std::fs::File,
+        _lock: &Option<std::fs::File>,
         new_file: &str,
         text: &str,
     ) -> Result<(), Text> {
@@ -774,20 +921,36 @@ impl PhobPanel {
         let Some(mut profile) = self.profiles.get(old).cloned() else {
             return Err(Text::PhobNameEmpty);
         };
-        let lock = self.acquire_disk_lock()?;
+        let lock = self.acquire_disk_lock(false)?;
         let old_file = self.disk_file_for(old);
         let new_file = file_name(&new);
         let old_path = self.folder.join(&old_file);
         let new_path = self.folder.join(&new_file);
         // Under the lock, re-read the source profile so a stale instance never overwrites a
-        // fresher calibration written by another player instance (or resurrects a profile that
-        // another instance already renamed or deleted).
+        // fresher calibration or settings edit written by another player instance (or resurrects
+        // a profile that another instance already renamed or deleted). Any unsaved local edits in
+        // `pending_saves` are merged field-by-field onto the on-disk profile.
+        let pend = self.pending_saves.get(old).copied();
         let profile_text = match std::fs::read_to_string(&old_path) {
-            Ok(disk_text) if !self.pending_saves.contains_key(old) => {
-                profile = Profile::from_text(&disk_text);
-                disk_text
+            Ok(disk_text) => {
+                if let Some(p) = pend {
+                    let mut merged = Profile::from_text(&disk_text);
+                    if p.a {
+                        merged.a = profile.a;
+                    }
+                    if p.c {
+                        merged.c = profile.c;
+                    }
+                    if p.settings {
+                        merged.settings = profile.settings;
+                    }
+                    profile = merged;
+                    profile.to_text()
+                } else {
+                    profile = Profile::from_text(&disk_text);
+                    disk_text
+                }
             }
-            Ok(_) => profile.to_text(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if self.disk_files.contains_key(old) {
                     eprintln!(
@@ -878,6 +1041,11 @@ impl PhobPanel {
         self.profiles.insert(new.clone(), profile);
         self.disk_files.remove(old);
         self.disk_files.insert(new.clone(), new_file);
+        for (mp, dp) in self.ports.iter_mut().zip(merged_ports) {
+            if dp.profile.is_empty() || self.profiles.contains_key(&dp.profile) {
+                *mp = dp;
+            }
+        }
         self.pending_saves.remove(old);
         self.pending_saves.remove(&new);
         if self.pending_saves.is_empty() {
@@ -886,23 +1054,77 @@ impl PhobPanel {
         Ok(new)
     }
 
-    /// Deletes `name` when at least one other profile remains, reassigning any ports using it.
-    /// Persists the updated port assignments under the profile lock and deletes the old profile
-    /// file before committing in-memory removal so I/O failures never leave disk and memory
-    /// diverged.
+    /// Deletes `name` when at least one other profile remains on disk, reassigning any ports
+    /// using it. Persists the updated port assignments under the profile lock and deletes the old
+    /// profile file before committing in-memory removal so I/O failures never leave disk and
+    /// memory diverged, and concurrent deletes in sibling instances cannot leave zero profiles.
     pub(crate) fn delete_profile(&mut self, name: &str, adapter: Option<&Adapter>) -> bool {
         if self.profiles.len() <= 1 || !self.profiles.contains_key(name) {
             return false;
         }
         self.take_all_calibrations(adapter);
-        let Some(fallback) = self.profiles.keys().find(|k| k.as_str() != name).cloned() else {
-            return false;
-        };
-        let Ok(lock) = self.acquire_disk_lock() else {
+        let Ok(lock) = self.acquire_disk_lock(false) else {
             self.save_error = Some(Text::PhobSaveFailed);
             return false;
         };
         let old_file = self.disk_file_for(name);
+        let old_path = self.folder.join(&old_file);
+        let old_canon = std::fs::canonicalize(&old_path).ok();
+        // Under the lock, verify that at least one other `.txt` profile still exists on disk so
+        // two concurrent deletes of the last two profiles cannot leave zero profiles behind.
+        let mut disk_others: Vec<(String, String, PathBuf)> = Vec::new();
+        if let Ok(dir) = std::fs::read_dir(&self.folder) {
+            for e in dir.flatten() {
+                let path = e.path();
+                let (Some(stem), Some(fname)) = (
+                    path.file_stem().and_then(|s| s.to_str()),
+                    path.file_name().and_then(|s| s.to_str()),
+                ) else {
+                    continue;
+                };
+                if stem.eq_ignore_ascii_case("ports")
+                    || path
+                        .extension()
+                        .is_none_or(|x| !x.eq_ignore_ascii_case("txt"))
+                {
+                    continue;
+                }
+                let is_old = fname.eq_ignore_ascii_case(&old_file)
+                    || old_canon
+                        .as_ref()
+                        .is_some_and(|oc| std::fs::canonicalize(&path).ok().as_ref() == Some(oc));
+                if !is_old {
+                    disk_others.push((stem.to_owned(), fname.to_owned(), path));
+                }
+            }
+        }
+        disk_others.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut loaded_fallback: Option<(String, String, Profile)> = None;
+        let fallback = if let Some(local) = self.profiles.keys().find(|k| {
+            k.as_str() != name && {
+                let f = self.disk_file_for(k);
+                disk_others
+                    .iter()
+                    .any(|(_, df, _)| df.eq_ignore_ascii_case(&f))
+            }
+        }) {
+            local.clone()
+        } else {
+            let mut found = None;
+            for (stem, fname, path) in disk_others {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    loaded_fallback = Some((stem.clone(), fname, Profile::from_text(&text)));
+                    found = Some(stem);
+                    break;
+                }
+            }
+            let Some(fb) = found else {
+                self.save_error = Some(Text::PhobSaveFailed);
+                return false;
+            };
+            fb
+        };
+
         let prev_ports = self.ports.clone();
         let prev_offline = self.offline_profile.clone();
         let prev_disk_ports = parse_ports_file(&self.folder.join("ports.txt"));
@@ -931,7 +1153,6 @@ impl PhobPanel {
             self.save_error = Some(Text::PhobSaveFailed);
             return false;
         }
-        let old_path = self.folder.join(&old_file);
         if let Err(e) = std::fs::remove_file(&old_path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -944,8 +1165,17 @@ impl PhobPanel {
             return false;
         }
         drop(lock);
+        if let Some((stem, fname, prof)) = loaded_fallback {
+            self.profiles.entry(stem.clone()).or_insert(prof);
+            self.disk_files.entry(stem).or_insert(fname);
+        }
         self.profiles.remove(name);
         self.disk_files.remove(name);
+        for (mp, dp) in self.ports.iter_mut().zip(merged_ports) {
+            if dp.profile.is_empty() || self.profiles.contains_key(&dp.profile) {
+                *mp = dp;
+            }
+        }
         self.pending_saves.remove(name);
         if self.pending_saves.is_empty() {
             self.save_error = None;
@@ -1011,8 +1241,7 @@ impl PhobPanel {
                     }
                 }
             }
-            self.pending_saves
-                .insert(old_name.to_owned(), std::time::Instant::now());
+            self.mark_pending(old_name, new_a.is_some(), new_c.is_some(), false);
             self.flush_pending_saves();
         }
     }
@@ -1041,17 +1270,19 @@ impl PhobPanel {
             return;
         }
         let now = std::time::Instant::now();
-        let due: Vec<String> = self
+        let due: Vec<(String, PendingSave)> = self
             .pending_saves
             .iter()
-            .filter(|&(_, &at)| force || now >= at)
-            .map(|(name, _)| name.clone())
+            .filter(|&(_, p)| force || now >= p.retry_at)
+            .map(|(name, &p)| (name.clone(), p))
             .collect();
-        for name in due {
-            if !self.profiles.contains_key(&name) || self.save_profile(&name) {
+        for (name, pend) in due {
+            if !self.profiles.contains_key(&name) {
                 self.pending_saves.remove(&name);
-            } else {
-                self.pending_saves.insert(name, now + RETRY_DELAY);
+            } else if !self.save_profile_merged(&name, pend.a, pend.c, pend.settings, !force) {
+                if let Some(entry) = self.pending_saves.get_mut(&name) {
+                    entry.retry_at = now + RETRY_DELAY;
+                }
                 self.save_error = Some(Text::PhobSaveFailed);
             }
         }
@@ -1081,13 +1312,15 @@ impl PhobPanel {
     /// Reads only the integer revision under the adapter lock on the common unchanged path.
     pub(crate) fn take_all_calibrations(&mut self, adapter: Option<&Adapter>) {
         if let Some(adapter) = adapter {
-            let mut changed_profiles = std::collections::BTreeSet::new();
+            let mut changed_profiles: BTreeMap<String, (bool, bool)> = BTreeMap::new();
             for port in 0..4 {
-                if let Some(name) = self.take_calibration(port, adapter) {
-                    changed_profiles.insert(name);
+                if let Some((name, dirty_a, dirty_c)) = self.take_calibration(port, adapter) {
+                    let entry = changed_profiles.entry(name).or_insert((false, false));
+                    entry.0 |= dirty_a;
+                    entry.1 |= dirty_c;
                 }
             }
-            for name in changed_profiles {
+            for (name, (dirty_a, dirty_c)) in changed_profiles {
                 if let Some(stored) = self.profiles.get(&name).cloned() {
                     for (i, p) in self.ports.iter().enumerate() {
                         if p.on && p.profile == name {
@@ -1099,7 +1332,7 @@ impl PhobPanel {
                             });
                         }
                     }
-                    self.pending_saves.insert(name, std::time::Instant::now());
+                    self.mark_pending(&name, dirty_a, dirty_c, false);
                 }
             }
         }
@@ -1107,8 +1340,8 @@ impl PhobPanel {
     }
 
     /// Picks up a calibration `port`'s processor finished, merging only the newly calibrated
-    /// stick(s) into the in-memory profile. Returns the updated profile name if anything changed.
-    fn take_calibration(&mut self, port: usize, adapter: &Adapter) -> Option<String> {
+    /// stick(s) into the in-memory profile. Returns `(name, dirty_a, dirty_c)` if anything changed.
+    fn take_calibration(&mut self, port: usize, adapter: &Adapter) -> Option<(String, bool, bool)> {
         let prev_rev = self.saved[port];
         let (prev_a, prev_c) = self.saved_sticks[port];
         // Fast path: check revision under lock without cloning the 650-byte Profile.
@@ -1133,7 +1366,7 @@ impl PhobPanel {
             if let Some(c) = new_c {
                 stored.c = c;
             }
-            return Some(name);
+            return Some((name, new_a.is_some(), new_c.is_some()));
         }
         None
     }
@@ -1167,7 +1400,7 @@ impl PhobPanel {
             return;
         }
         self.ports[port].on = on;
-        if !self.save_ports() {
+        if !self.save_port(port) {
             self.ports[port] = prev;
             self.save_error = Some(Text::PhobSaveFailed);
             return;
@@ -1459,7 +1692,7 @@ impl PhobPanel {
             self.take_all_calibrations(adapter);
             let prev = self.ports[port].profile.clone();
             self.ports[port].profile = chosen;
-            if !self.save_ports() {
+            if !self.save_port(port) {
                 self.ports[port].profile = prev;
                 self.save_error = Some(Text::PhobSaveFailed);
             } else {
@@ -1858,9 +2091,8 @@ impl PhobPanel {
         }
 
         if profile.settings != before {
-            if !self.save_profile(name) {
-                self.pending_saves
-                    .insert(name.to_owned(), std::time::Instant::now());
+            if !self.save_profile_merged(name, false, false, true, false) {
+                self.mark_pending(name, false, false, true);
                 self.save_error = Some(Text::PhobSaveFailed);
             }
             self.push(name, adapter, true);
@@ -3543,6 +3775,123 @@ mod tests {
         // resurrecting a stale deleted copy.
         assert_eq!(b.rename_profile("Beta", "Beta2"), Err(Text::PhobSaveFailed));
         assert!(!dir.join("Beta2.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_save_preserves_fresher_on_disk_calibration_and_refuses_resurrection() {
+        let dir = folder("settings-merge-and-no-resurrect");
+        let mut a = PhobPanel::load(dir.clone());
+        a.create("Alpha".into()).unwrap();
+        let mut b = PhobPanel::load(dir.clone());
+
+        // Instance A saves a fresher stick-A calibration on Alpha.
+        let mut cal = melee_phob::StickCal::default();
+        cal.points_x[0] = 0.125;
+        a.profiles.get_mut("Alpha").unwrap().a = Some(cal);
+        assert!(a.save_profile_merged("Alpha", true, false, false, false));
+
+        // Instance B edits only settings (still holding stale stick-A = None).
+        b.profiles.get_mut("Alpha").unwrap().settings.x_snapback = 6;
+        assert!(b.save_profile_merged("Alpha", false, false, true, false));
+        assert_eq!(
+            b.profiles.get("Alpha").unwrap().a,
+            Some(cal),
+            "settings save must adopt fresher on-disk calibration into memory"
+        );
+        let reloaded = PhobPanel::load(dir.clone());
+        let alpha = reloaded.profiles.get("Alpha").unwrap();
+        assert_eq!(alpha.settings.x_snapback, 6);
+        assert_eq!(alpha.a, Some(cal));
+
+        // If instance A renames Alpha away, instance B's save must refuse to resurrect Alpha.txt.
+        assert_eq!(
+            a.rename_profile("Alpha", "AlphaRenamed").unwrap(),
+            "AlphaRenamed"
+        );
+        b.profiles.get_mut("Alpha").unwrap().settings.x_snapback = 2;
+        assert!(!b.save_profile_merged("Alpha", false, false, true, false));
+        assert!(!dir.join("Alpha.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_port_preserves_other_ports_and_concurrent_delete_keeps_last_profile() {
+        let dir = folder("save-port-and-concurrent-delete");
+        let mut a = PhobPanel::load(dir.clone());
+        a.create("Alpha".into()).unwrap();
+        a.create("Beta".into()).unwrap();
+        a.ports[0] = Port {
+            on: true,
+            profile: "Alpha".into(),
+        };
+        a.ports[1] = Port {
+            on: true,
+            profile: "Beta".into(),
+        };
+        assert!(a.save_ports());
+
+        let mut b = PhobPanel::load(dir.clone());
+
+        // Instance A renames Beta -> Gamma (updating ports.txt port 1 to Gamma).
+        assert_eq!(a.rename_profile("Beta", "Gamma").unwrap(), "Gamma");
+
+        // Instance B toggles port 0 off via `set_port_mode` (`save_port(0)`): port 1 must stay Gamma.
+        b.set_port_mode(0, false, None);
+        let after_toggle = PhobPanel::load(dir.clone());
+        assert!(!after_toggle.ports[0].on);
+        assert_eq!(after_toggle.ports[0].profile, "Alpha");
+        assert!(after_toggle.ports[1].on);
+        assert_eq!(
+            after_toggle.ports[1].profile, "Gamma",
+            "saving port 0 must not overwrite port 1's rename by another instance"
+        );
+
+        // Concurrent delete race: reload two instances seeing both Alpha and Gamma, delete Gamma
+        // in A, then B tries to delete Alpha (the last remaining profile on disk) and must fail.
+        let mut c = PhobPanel::load(dir.clone());
+        let mut d = PhobPanel::load(dir.clone());
+        assert!(c.delete_profile("Gamma", None));
+        assert!(
+            !d.delete_profile("Alpha", None),
+            "deleting the last on-disk profile must fail even when another instance deleted the peer"
+        );
+        assert!(dir.join("Alpha.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonblocking_flush_skips_when_disk_lock_is_held() {
+        let dir = folder("nonblocking-flush-lock");
+        let mut panel = PhobPanel::load(dir.clone());
+        panel.create("Alpha".into()).unwrap();
+        panel.profiles.get_mut("Alpha").unwrap().settings.x_snapback = 5;
+        panel.mark_pending("Alpha", false, false, true);
+
+        let held_lock = open_rename_lock(&dir).unwrap();
+        held_lock.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        panel.flush_pending_saves();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(250),
+            "nonblocking flush must fail fast on WouldBlock without blocking gameplay"
+        );
+        assert!(
+            panel.pending_saves.contains_key("Alpha"),
+            "pending save must stay queued for later retry when lock is contended"
+        );
+        drop(held_lock);
+
+        panel.flush_pending_saves_now();
+        assert!(panel.pending_saves.is_empty());
+        let reloaded = PhobPanel::load(dir.clone());
+        assert_eq!(
+            reloaded.profiles.get("Alpha").unwrap().settings.x_snapback,
+            5
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

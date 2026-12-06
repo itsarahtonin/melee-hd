@@ -326,6 +326,9 @@ struct InFlight {
     paced: bool,
     /// The window's number for its present, which the presentation feedback names it by.
     number: u64,
+    /// Display generation when submitted, so GPU completions that finish after a monitor or
+    /// refresh-rate change still attribute latency log rows without steering the new display.
+    display_gen: u64,
     /// Completion timestamp once the GPU callback arrives, buffered so out-of-order wakeups still
     /// drive pacing updates in submission order.
     done_at: Option<Instant>,
@@ -534,6 +537,9 @@ struct App {
     /// The window's current monitor identity so moving between equal-rate monitors still resets
     /// VRR/refresh phase state.
     monitor_id: Option<MonitorId>,
+    /// Bumped whenever the monitor or refresh rate changes so pre-switch `InFlight` GPU
+    /// completions attribute their latency rows without steering the new display's pacing.
+    display_gen: u64,
     /// Whether the window is on the primary monitor (or the primary monitor is unknown), gating
     /// Windows DWM's primary-display vblank timing.
     on_primary_monitor: bool,
@@ -1768,6 +1774,7 @@ impl App {
             target,
             paced,
             number: shown.number,
+            display_gen: self.display_gen,
             done_at: None,
         });
         id
@@ -1783,6 +1790,22 @@ impl App {
     fn finish_inflight(&mut self, f: InFlight, in_order: bool) -> bool {
         let id = f.id;
         let at = f.done_at.expect("completed");
+        let same_display = f.display_gen == self.display_gen;
+        if !same_display {
+            if let Some(r) = self.rows.iter_mut().find(|r| r.id == Some(id)) {
+                let from = r.tick.at.unwrap_or(f.start);
+                if let Some(t) = &mut r.tick.frame {
+                    t.ready = Some(at.saturating_duration_since(from));
+                    if !t.measured {
+                        t.shown = Some(at.saturating_duration_since(from));
+                    }
+                    t.missed = None;
+                }
+                r.done = true;
+                r.queued = Instant::now();
+            }
+            return false;
+        }
         let shown = match (self.waits, self.grid, f.target) {
             (true, Some(g), Some(t)) => jit::shown_at(g, t, at),
             (true, Some(g), None) => g.at_or_after(at + jit::LATCH),
@@ -1890,7 +1913,7 @@ impl App {
             r.done = true;
             r.queued = Instant::now();
         }
-        if keep_for_late {
+        if keep_for_late && f.display_gen == self.display_gen {
             let evicted = if self.late_inflight.len() >= 8 {
                 self.late_inflight.pop_front()
             } else {
@@ -1927,9 +1950,12 @@ impl App {
             matched_late.sort_by_key(|e| e.frame.number);
             for e in matched_late {
                 let number = e.frame.number;
+                let same_display = e.frame.display_gen == self.display_gen;
                 let gpu_missed = self.finish_inflight(e.frame, false);
-                self.pending_displays
-                    .mark_gpu(number, jit::DeferredGpu::from_missed(gpu_missed));
+                if same_display {
+                    self.pending_displays
+                        .mark_gpu(number, jit::DeferredGpu::from_missed(gpu_missed));
+                }
             }
             self.drain_pending_displays(Instant::now());
         }
@@ -2359,6 +2385,7 @@ impl App {
         let prev_id = self.monitor_id.clone();
         let (refresh, fifo) = self.display_refresh();
         if self.monitor_hz != prev_hz || self.monitor_id != prev_id {
+            self.display_gen = self.display_gen.wrapping_add(1);
             self.grid = None;
             if let Some(s) = &mut self.shown {
                 s.reset_feedback_grid();
@@ -6170,6 +6197,7 @@ fn run(
         grid: None,
         monitor_hz: None,
         monitor_id: None,
+        display_gen: 0,
         on_primary_monitor: true,
         guard: timing::Guard::default(),
         vrr: feedback::Vrr::default(),
