@@ -72,6 +72,7 @@ struct SharedBucket {
 struct SharedBlocks {
     map: HashMap<(usize, u64), SharedBucket>,
     sweep_at: usize,
+    next_gen: u64,
 }
 
 impl SharedBlocks {
@@ -81,7 +82,16 @@ impl SharedBlocks {
         Self {
             map: HashMap::new(),
             sweep_at: Self::INITIAL_SWEEP_AT,
+            next_gen: 0,
         }
+    }
+
+    fn bump_gen(&mut self) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        if self.next_gen == 0 {
+            self.next_gen = 1;
+        }
+        self.next_gen
     }
 
     fn maybe_sweep(&mut self) {
@@ -163,30 +173,39 @@ fn share_or_insert<T: AsRef<[u8]>>(
     loop {
         let newcomers: Vec<Arc<Vec<u8>>> = {
             let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
-            let bucket = shared.map.entry(key).or_default();
-            if bucket.generation == seen_gen {
-                // Common uncontended path: no other writer touched this bucket while unlocked.
-                bucket.generation = bucket.generation.wrapping_add(1);
+            let current_gen = shared.map.get(&key).map_or(0, |b| b.generation);
+            if current_gen == seen_gen {
+                // Common uncontended path: no other writer touched or recreated this bucket while
+                // unlocked (generations come from a table-wide monotonic sequence).
+                let next_gen = shared.bump_gen();
+                let bucket = shared.map.entry(key).or_default();
+                bucket.generation = next_gen;
                 bucket.entries.push(Arc::downgrade(&candidate));
                 return candidate;
             }
-            bucket.entries.retain(|w| w.strong_count() > 0);
-            if checked_ptrs.is_empty() {
-                checked_ptrs.extend(checked.iter().map(|a| Arc::as_ptr(a) as usize));
-            }
-            let mut unseen = Vec::new();
-            for arc in bucket.entries.iter().filter_map(Weak::upgrade) {
-                if !checked_ptrs.contains(&(Arc::as_ptr(&arc) as usize)) {
-                    unseen.push(arc);
+            let next_gen_if_empty = {
+                let bucket = shared.map.entry(key).or_default();
+                bucket.entries.retain(|w| w.strong_count() > 0);
+                if checked_ptrs.is_empty() {
+                    checked_ptrs.extend(checked.iter().map(|a| Arc::as_ptr(a) as usize));
                 }
-            }
-            seen_gen = bucket.generation;
-            if unseen.is_empty() {
-                bucket.generation = bucket.generation.wrapping_add(1);
+                let mut unseen = Vec::new();
+                for arc in bucket.entries.iter().filter_map(Weak::upgrade) {
+                    if !checked_ptrs.contains(&(Arc::as_ptr(&arc) as usize)) {
+                        unseen.push(arc);
+                    }
+                }
+                seen_gen = bucket.generation;
+                unseen
+            };
+            if next_gen_if_empty.is_empty() {
+                let next_gen = shared.bump_gen();
+                let bucket = shared.map.entry(key).or_default();
+                bucket.generation = next_gen;
                 bucket.entries.push(Arc::downgrade(&candidate));
                 return candidate;
             }
-            unseen
+            next_gen_if_empty
         };
         if let Some(found) = newcomers
             .iter()
