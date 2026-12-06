@@ -263,13 +263,7 @@ impl Settings {
     /// ([`CodeError::ModdedCharacter`], [`CodeError::ModdedStage`]) before anything reads them.
     pub fn from_replay(r: &ReplayStart) -> Result<Settings, CodeError> {
         let mut info = r.info.clone();
-        info[0x40..0x5C].fill(0);
-        for (i, tag) in r.nametags.iter().enumerate() {
-            let p = 0x60 + 0x24 * i;
-            if info[p + 1] == 0 && info[p + 10] != 0x78 && tag[0] >> 8 == 0 {
-                info[p + 10] = 0x78;
-            }
-        }
+        normalize_replay_info(&mut info, &r.nametags);
         let codes = slippi::parse_codes(&r.codes);
         let mut s = Settings::from_game_info(&info, r.seed);
         retail_kinds(&s.start)?;
@@ -399,6 +393,20 @@ impl Settings {
     }
 }
 
+/// Applies Slippi playback's `RestoreGameInfo` preprocessing (`fn_8016E730+0x18`): zeroes the
+/// callback table (`0x40..0x5C`) and resets any human slot whose replay nametag string is empty
+/// (`tag[0] >> 8 == 0`) to `0x78` (`NO_NAMETAG`). Shared by [`Settings::from_replay`] and the
+/// Recordings browser so both validate replays identically.
+pub fn normalize_replay_info(info: &mut [u8], nametags: &[[u16; 8]; 4]) {
+    info[0x40..0x5C].fill(0);
+    for (i, tag) in nametags.iter().enumerate() {
+        let p = 0x60 + 0x24 * i;
+        if info[p + 1] == 0 && info[p + 10] != 0x78 && tag[0] >> 8 == 0 {
+            info[p + 10] = 0x78;
+        }
+    }
+}
+
 /// A replay's character and stage kinds, refused when they are past the retail game's: a
 /// replay recorded on a modified build (an extended roster or stages), which Slippi Dolphin
 /// plays only on that build. Playback's start reads them unchecked (the playback scene's
@@ -455,8 +463,8 @@ pub fn retail_kinds(start: &StartMeleeData) -> Result<(), CodeError> {
             kind: (stage).raw(),
         });
     }
-    let grkind = crate::lb::audio::ground_kind(i32::from(stage.raw()));
-    if super::gr::registry::try_stage(GrKind::from_raw(grkind as i32)).is_none() {
+    let grkind = GrKind::from_raw(crate::lb::audio::ground_kind(i32::from(stage.raw())) as i32);
+    if grkind == GrKind::Dummy || super::gr::registry::try_stage(grkind).is_none() {
         return Err(CodeError::UnsupportedStage {
             kind: (stage).raw(),
         });
@@ -2045,8 +2053,10 @@ mod tests {
         ok_team.info[0x08] = 1;
         ok_team.info[ckind(0) + 0x09] = 2;
         assert_eq!(Settings::from_replay(&ok_team).err(), None);
-        // Unported retail stage kind 21 (`Gr_Kind_Unk26`) must be rejected cleanly instead of
-        // panicking inside `gr::registry::stage`.
+        // Unported retail stage kind 21 (`Gr_Kind_Unk26`) and the dummy stage (`StKind 0` /
+        // `GrKind::Dummy`, which has no spawn points) must be rejected cleanly instead of
+        // panicking during match setup.
+        assert_eq!(stage(0), Some(CodeError::UnsupportedStage { kind: 0 }));
         assert_eq!(stage(21), Some(CodeError::UnsupportedStage { kind: 21 }));
         // Invalid spawn points (< -1 or > 4) and out-of-range human nametag indices (> 0x78) must
         // be refused before match setup indexes fixed tables.

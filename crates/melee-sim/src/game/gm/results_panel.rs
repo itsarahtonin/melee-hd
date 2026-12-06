@@ -785,13 +785,10 @@ impl Running<'_> {
         }
     }
 
-    /// The opponent's name a KO's row shows (`fn_8017BB94` to `fn_8017BDC8`): its name tag's
-    /// or its port's label, none where the row's count is none.
-    #[doc(alias = "fn_8017BB94")]
-    #[doc(alias = "fn_8017BC50")]
-    #[doc(alias = "fn_8017BD0C")]
-    #[doc(alias = "fn_8017BDC8")]
-    fn stats_label(&self, getter: u32, slot: usize) -> Option<Vec<u8>> {
+    /// Target player slot for a KO row label getter, or `None` when the row is hidden
+    /// (zero-allocation eligibility check shared by [`Self::stats_label`] and
+    /// [`Self::stats_entry_shows`]).
+    fn stats_label_target(&self, getter: u32, slot: usize) -> Option<usize> {
         let target = match getter {
             0x8017_BB94 => 0,
             0x8017_BC50 => 1,
@@ -808,10 +805,18 @@ impl Running<'_> {
                 999_999,
             )
         };
-        if v == -1 {
-            return None;
-        }
-        let tag = me.player_standings[target].nametag;
+        (v != -1).then_some(target)
+    }
+
+    /// The opponent's name a KO's row shows (`fn_8017BB94` to `fn_8017BDC8`): its name tag's
+    /// or its port's label, none where the row's count is none.
+    #[doc(alias = "fn_8017BB94")]
+    #[doc(alias = "fn_8017BC50")]
+    #[doc(alias = "fn_8017BD0C")]
+    #[doc(alias = "fn_8017BDC8")]
+    fn stats_label(&self, getter: u32, slot: usize) -> Option<Vec<u8>> {
+        let target = self.stats_label_target(getter, slot)?;
+        let tag = self.results_end().player_standings[target].nametag;
         if tag == 0x78 {
             let l = if self.saved_us() {
                 PLAYER_LABELS_US[target]
@@ -856,7 +861,7 @@ impl Running<'_> {
             return false;
         }
         if e.get != 0 {
-            if self.stats_label(e.get, slot).is_none() {
+            if self.stats_label_target(e.get, slot).is_none() {
                 return false;
             }
         } else {

@@ -194,7 +194,7 @@ impl Game {
             p.coins = (v as f32).clamp(0.0, 65535.0) as u16;
             let ratio = self.hit_ratio(s);
             p.hit_percent = fp::fctiwz(fp::fmuls(100.0, ratio)) as i8 as u8;
-            let st = self.player(s).stale_moves.actions.clone();
+            let st = &self.player(s).stale_moves.actions;
             p.attacks_hit = u32::from_be_bytes(st.landed[0..4].try_into().unwrap());
             p.attacks_total = st.attacks.total;
             let t = &self.player(s).stale_moves;
