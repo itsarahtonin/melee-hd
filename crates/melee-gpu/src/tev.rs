@@ -1439,10 +1439,18 @@ impl Specializer {
             if needed && !u.needed && u.pipeline.is_none() {
                 u.needed = true;
                 if let Some(w) = &self.workers {
-                    let mut jobs = w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(at) = jobs.later.iter().position(|j| j.key == key) {
-                        let job = jobs.later.remove(at).expect("the job");
-                        jobs.uber.push_back(job);
+                    let promoted = {
+                        let mut jobs = w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(at) = jobs.later.iter().position(|j| j.key == key) {
+                            let job = jobs.later.remove(at).expect("the job");
+                            jobs.uber.push_back(job);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if promoted {
+                        w.queue.cond.notify_one();
                     }
                 }
             }

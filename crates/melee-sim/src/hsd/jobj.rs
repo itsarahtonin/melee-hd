@@ -1441,11 +1441,18 @@ fn load_as(
         o.u = Contents::Spline(u.into());
     } else if o.flags & PTCL != 0 {
         o.u = Contents::Particles(u.into());
+        // Reject cyclic particle descriptor chains at load time (Floyd's tortoise-and-hare, zero
+        // allocation) so `HSD_JObjDisp` cannot loop forever walking `data.ptr(e)`.
+        let mut slow = u;
+        let mut fast = u.and_then(|e| data.ptr(e));
+        while let (Some(s), Some(f)) = (slow, fast) {
+            assert_ne!(s, f, "cyclic particle list on joint {joint:?}");
+            slow = data.ptr(s);
+            fast = data.ptr(f).and_then(|n| data.ptr(n));
+        }
         let mut entry = u;
         while let Some(e) = entry {
-            if !objs.jobj.pending_ptcl.insert(e) {
-                break;
-            }
+            objs.jobj.pending_ptcl.insert(e);
             entry = data.ptr(e);
         }
     } else {
@@ -1507,46 +1514,48 @@ pub fn load_joint(objs: &mut Objects, data: &Archives, joint: Option<DataRef>) -
 }
 
 /// Rejects an `INSTANCE` link `from -> target` that would create a cycle in the display graph
-/// (`HSD_JObjDispAll`), without rejecting shared acyclic subtrees and without heap allocation.
+/// (`HSD_JObjDispAll`), without rejecting wide acyclic trees or shared DAG subtrees and without
+/// heap allocation. Plain `child`/`next` links already form an acyclic tree (`load_sub`), so only
+/// `INSTANCE` joints need deduplication across shared branches while recursion tracks depth only.
 fn assert_no_instance_cycle(objs: &Objects, from: JObjId, target: JObjId) {
-    let mut stack = [target; MAX_JOBJ_LOAD_DEPTH];
-    let mut sp = 1usize;
-    let mut visited = [target; MAX_JOBJ_LOAD_DEPTH];
-    let mut vlen = 1usize;
-    while sp > 0 {
-        sp -= 1;
-        let cur = stack[sp];
+    fn walk(
+        objs: &Objects,
+        cur: JObjId,
+        from: JObjId,
+        visited_inst: &mut [JObjId; MAX_JOBJ_LOAD_DEPTH],
+        vlen: &mut usize,
+        depth: usize,
+    ) {
         assert_ne!(cur, from, "cyclic instance joint reference at {from:?}");
+        assert!(
+            depth < MAX_JOBJ_LOAD_DEPTH,
+            "instance joint depth exceeds {MAX_JOBJ_LOAD_DEPTH} at {from:?}"
+        );
         if objs.jobjs[cur].flags & INSTANCE != 0 {
-            if let Some(next) = objs.jobjs[cur].child
-                && !visited[..vlen].contains(&next)
-            {
-                assert!(
-                    vlen < MAX_JOBJ_LOAD_DEPTH && sp < MAX_JOBJ_LOAD_DEPTH,
-                    "instance joint graph exceeds {MAX_JOBJ_LOAD_DEPTH} joints at {from:?}"
-                );
-                visited[vlen] = next;
-                vlen += 1;
-                stack[sp] = next;
-                sp += 1;
+            if visited_inst[..*vlen].contains(&cur) {
+                return;
+            }
+            assert!(
+                *vlen < MAX_JOBJ_LOAD_DEPTH,
+                "instance joint graph visits more than {MAX_JOBJ_LOAD_DEPTH} instance nodes at {from:?}"
+            );
+            visited_inst[*vlen] = cur;
+            *vlen += 1;
+            if let Some(child) = objs.jobjs[cur].child {
+                walk(objs, child, from, visited_inst, vlen, depth + 1);
             }
         } else {
             let mut c = objs.jobjs[cur].child;
             while let Some(x) = c {
-                if !visited[..vlen].contains(&x) {
-                    assert!(
-                        vlen < MAX_JOBJ_LOAD_DEPTH && sp < MAX_JOBJ_LOAD_DEPTH,
-                        "instance joint graph exceeds {MAX_JOBJ_LOAD_DEPTH} joints at {from:?}"
-                    );
-                    visited[vlen] = x;
-                    vlen += 1;
-                    stack[sp] = x;
-                    sp += 1;
-                }
+                walk(objs, x, from, visited_inst, vlen, depth + 1);
                 c = objs.jobjs[x].next;
             }
         }
     }
+
+    let mut visited_inst = [target; MAX_JOBJ_LOAD_DEPTH];
+    let mut vlen = 0usize;
+    walk(objs, target, from, &mut visited_inst, &mut vlen, 0);
 }
 
 /// Points the joint's references and instance at the joints their descriptors name,
@@ -2541,6 +2550,27 @@ mod tests {
         objs.jobjs[a].child = Some(shared);
         assert_no_instance_cycle(&objs, b, shared);
         objs.jobjs[b].child = Some(shared);
+
+        // Wide acyclic tree exceeding MAX_JOBJ_LOAD_DEPTH total nodes (20 branches * 30 leaves =
+        // 621 joints at depth 2) must pass cleanly without hitting a node-count cap.
+        let wide_root = alloc(&mut objs);
+        let mut prev_branch = None;
+        for _ in 0..20 {
+            let branch = alloc(&mut objs);
+            objs.jobjs[branch].next = prev_branch;
+            prev_branch = Some(branch);
+            let mut prev_leaf = None;
+            for _ in 0..30 {
+                let leaf = alloc(&mut objs);
+                objs.jobjs[leaf].next = prev_leaf;
+                prev_leaf = Some(leaf);
+            }
+            objs.jobjs[branch].child = prev_leaf;
+        }
+        objs.jobjs[wide_root].child = prev_branch;
+        let inst_wide = alloc(&mut objs);
+        objs.jobjs[inst_wide].flags |= INSTANCE;
+        assert_no_instance_cycle(&objs, inst_wide, wide_root);
 
         // Self-cycle `a -> a` must panic.
         let self_cycle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -1298,13 +1298,15 @@ impl Simulated {
         }
     }
 
-    /// As [`Output::push`].
-    pub fn push(&self, samples: &[[i16; 2]]) {
+    /// As [`Output::push`]. Requires `&mut self` to preserve the SPSC ring's single-producer
+    /// invariant.
+    pub fn push(&mut self, samples: &[[i16; 2]]) {
         self.ring.push(samples, false);
     }
 
-    /// As [`Output::push_long`].
-    pub fn push_long(&self, samples: &[[i16; 2]]) {
+    /// As [`Output::push_long`]. Requires `&mut self` to preserve the SPSC ring's single-producer
+    /// invariant.
+    pub fn push_long(&mut self, samples: &[[i16; 2]]) {
         self.ring.push(samples, true);
     }
 

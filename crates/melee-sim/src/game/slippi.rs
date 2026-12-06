@@ -401,6 +401,16 @@ fn matches(k: &Known, c: &Code) -> bool {
     k.addr == c.addr && k.kind == c.kind && k.first == c.first && code_hash(c) == k.hash
 }
 
+/// A code's words excluding a `C2` code's final branch-back word, which the Gecko code handler
+/// rewrites and [`code_hash`] zeroes.
+fn code_body(c: &Code) -> &[u32] {
+    if c.kind == 0xC2 && !c.words.is_empty() {
+        &c.words[..c.words.len() - 1]
+    } else {
+        &c.words
+    }
+}
+
 /// The FNV-1a hash of a code's words, with the data it keeps and a `C2` code's final branch
 /// (where the code handler put it) zeroed.
 pub(crate) fn code_hash(c: &Code) -> u64 {
@@ -568,8 +578,9 @@ impl Rules {
                 .enumerate()
                 .find(|(_, k)| matches(k, c))
                 .ok_or(CodeError::Changed { addr: c.addr })?;
+            let body = code_body(c);
             if let Some(prev) = seen_words[idx] {
-                if prev != c.words.as_slice() {
+                if prev != body {
                     return Err(CodeError::Changed { addr: c.addr });
                 }
                 continue;
@@ -579,7 +590,7 @@ impl Rules {
                 return Err(CodeError::Mixed);
             }
             seen[idx] = true;
-            seen_words[idx] = Some(c.words.as_slice());
+            seen_words[idx] = Some(body);
         }
         let player = player.finish()?;
         // The first version the codes fit, whole: a list of only the codes all share plays as
@@ -967,7 +978,7 @@ mod tests {
         assert_eq!(rules.ucf(), Ucf::V0_84);
 
         // Byte-identical duplicate known codes are harmless under Dolphin's last-write-wins Gecko
-        // handler, whereas conflicting duplicates whose data/branch words differ must be rejected.
+        // handler, whereas conflicting duplicates whose data words differ must be rejected.
         let freeze = Code {
             kind: 0x04,
             addr: 0x8012_39A8,
@@ -976,31 +987,43 @@ mod tests {
         };
         assert!(Rules::from_codes(&[freeze.clone(), freeze]).is_ok());
 
-        // Construct a matching C2 code whose final branch word differs between two copies.
-        let c2 = KNOWN
+        // Exercise Rules::from_codes directly on a real KNOWN C2 code with data words (UCF pad
+        // buffer): differing only in the handler-rewritten final branch word must not trigger
+        // `Changed`, whereas differing in a data word must return `Err(CodeError::Changed)`.
+        let ruleset_bytes: Vec<u8> = include_str!("slippi-ruleset-3.19.1.txt")
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let mut parts = line.split_whitespace();
+                let a = u32::from_str_radix(parts.next()?, 16).ok()?;
+                let b = u32::from_str_radix(parts.next()?, 16).ok()?;
+                Some([a, b])
+            })
+            .flatten()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let all_codes = parse_codes(&ruleset_bytes);
+        let ucf_buf = all_codes
             .iter()
-            .find(|k| k.kind == 0xC2 && k.first >= 1 && k.sets & CodeSet::V3_19.bit() != 0)
-            .expect("a C2 code in KNOWN");
-        // Verify conflicting duplicate detection with a synthetic pair matching via code_hash:
-        // zeroed final branch word hashes identically while differing in raw `words`.
-        let a_words = vec![0u32; (c2.first as usize) * 2];
-        let mut b_words = a_words.clone();
-        if let Some(last) = b_words.last_mut() {
-            *last = 0x4800_0004;
-        }
-        let a = Code {
-            kind: c2.kind,
-            addr: c2.addr,
-            first: c2.first,
-            words: a_words,
-        };
-        let b = Code {
-            kind: c2.kind,
-            addr: c2.addr,
-            first: c2.first,
-            words: b_words,
-        };
-        assert_eq!(code_hash(&a), code_hash(&b));
-        assert_ne!(a.words, b.words);
+            .find(|c| c.addr == UCF_PAD_BUFFER)
+            .expect("UCF_PAD_BUFFER in 3.19.1 ruleset");
+        let mut branch_copy = ucf_buf.clone();
+        *branch_copy.words.last_mut().unwrap() ^= 0x0000_0004;
+        assert_eq!(code_body(ucf_buf), code_body(&branch_copy));
+        // Duplicate with only the final branch word changed must not return `Changed` (only
+        // `Partial` because the rest of UCF's codes aren't included).
+        assert_eq!(
+            Rules::from_codes(&[ucf_buf.clone(), branch_copy]),
+            Err(CodeError::Partial { rule: "UCF 0.84" })
+        );
+        // Duplicate with a differing data word must be rejected as `Changed`.
+        let mut data_conflict = ucf_buf.clone();
+        data_conflict.words[1] ^= 0x0102_0304;
+        assert_eq!(
+            Rules::from_codes(&[ucf_buf.clone(), data_conflict]),
+            Err(CodeError::Changed {
+                addr: UCF_PAD_BUFFER
+            })
+        );
     }
 }

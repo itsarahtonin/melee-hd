@@ -237,7 +237,6 @@ impl Renderer {
         if w == 0 || h == 0 {
             return;
         }
-        let first = self.indices.len() as u32;
         // At the depth the shader writes for it, the clear's own. On NVIDIA (Vulkan and D3D12)
         // with the GPU frames behind, the clear sometimes landed at its rasterized depth instead
         // of the one its shader wrote; at 0.5 that left the depth buffer nearer than the whole
@@ -259,6 +258,7 @@ impl Renderer {
             corner(x, y + h),
         );
         self.ensure_batch_fits(6 * 6, 6, 1);
+        let first = self.indices.len() as u32;
         self.push_in_order(&[a, b, c, a, c, d], 0);
         let u = Self::uniforms_of(state, [1; 8], mode);
         let uniform = self.push_uniforms(&u);

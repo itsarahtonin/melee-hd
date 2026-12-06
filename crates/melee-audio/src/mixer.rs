@@ -2415,10 +2415,11 @@ mod tests {
             "zero-AX-frame audio-identical rollback must not modify PCM"
         );
 
-        // Verify page-spanning overlapping `Aram::copy_within` in both directions and >16 KiB.
+        // Verify page-spanning overlapping `Aram::copy_within` in both directions and >16 KiB,
+        // using a non-periodic pattern across 256-byte blocks so reversed copy direction fails.
         let mut aram = Aram::new();
         let pat: Vec<u8> = (0..0x9500usize)
-            .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+            .map(|i| (((i ^ (i >> 8) ^ (i >> 16)).wrapping_mul(13) + 7) & 0xFF) as u8)
             .collect();
         let src = PAGE - 0x1000;
         let dest_up = PAGE - 0x800;

@@ -1001,7 +1001,9 @@ impl Renderer {
             p.texgens += texgens(state) as u64 * u64::from(mesh.stream_vertices);
         }
         // Draw calls queued so far go to the GPU while more come, a pass at a time.
-        if self.flush_at.is_some_and(|n| self.commands.len() >= n) {
+        if self.flush_at.is_some_and(|n| self.commands.len() >= n)
+            || (!self.commands.is_empty() && self.uniforms_need_flush(2))
+        {
             self.flush_unresolved();
         }
         let tg = texgens(state) as u32;
@@ -1322,7 +1324,9 @@ impl Renderer {
             *self.unsupported.entry(what).or_default() += n;
         }
         // Draw calls queued so far go to the GPU while more come, a pass at a time.
-        if self.flush_at.is_some_and(|n| self.commands.len() >= n) {
+        if self.flush_at.is_some_and(|n| self.commands.len() >= n)
+            || (!self.commands.is_empty() && self.uniforms_need_flush(2))
+        {
             self.flush_unresolved();
         }
         let count = d.indices.len() as u32;
