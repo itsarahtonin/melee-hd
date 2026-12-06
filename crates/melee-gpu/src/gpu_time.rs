@@ -65,11 +65,15 @@ impl FrameGpu {
     }
 }
 
-/// Queries a frame can have: two a pass.
+/// Queries a frame slot can have: two a pass.
 const QUERIES: u32 = 1024;
+/// Slots packed into a single [`wgpu::QuerySet`] (`4 × 1024 = 4096 = QUERY_SET_MAX_QUERIES`).
+/// Packing reduces `MTLCounterSampleBuffer` allocations 4× so concurrent timers stay well under
+/// Apple Silicon's per-device counter sample buffer limit.
+const SLOTS_PER_SET: usize = (wgpu::QUERY_SET_MAX_QUERIES / QUERIES) as usize;
 /// Query slots available across in-flight pending frames, active render/present frames, and
-/// queued finished render frames.
-const SLOTS: usize = 20;
+/// queued finished render frames (4 `QuerySet`s × 4 slots each).
+const SLOTS: usize = 16;
 /// Finished render frames queued for `end_frame` before older unpresented ones are dropped
 /// (e.g. headless runs that never present).
 const MAX_READY_RENDER: usize = 4;
@@ -89,12 +93,14 @@ enum UseState {
     Pending,
 }
 
-/// One frame's queries and the buffers they're read back through.
+/// One frame's queries (a sub-range of a shared `QuerySet`) and the buffers they're read back
+/// through.
 struct Slot {
     set: wgpu::QuerySet,
+    base_query: u32,
     resolve: wgpu::Buffer,
     readback: wgpu::Buffer,
-    /// Each pass's stage, the pass's queries at twice its index.
+    /// Each pass's stage, the pass's queries at `base_query + 2 * index`.
     passes: Vec<Stage>,
     /// Passes left untimed for want of queries.
     overflow: bool,
@@ -121,7 +127,7 @@ impl Slot {
         self.passes.push(stage);
         Some(PassTime {
             set: self.set.clone(),
-            index: 2 * n,
+            index: self.base_query + 2 * n,
         })
     }
 }
@@ -362,13 +368,20 @@ impl GpuTimer {
             return None;
         }
         let bytes = u64::from(QUERIES) * u64::from(wgpu::QUERY_SIZE);
-        let mut slots: Vec<Slot> = (0..SLOTS)
-            .map(|_| Slot {
-                set: device.create_query_set(&wgpu::QuerySetDescriptor {
+        let set_count = SLOTS.div_ceil(SLOTS_PER_SET);
+        let sets: Vec<wgpu::QuerySet> = (0..set_count)
+            .map(|_| {
+                device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("gpu time"),
                     ty: wgpu::QueryType::Timestamp,
-                    count: QUERIES,
-                }),
+                    count: QUERIES * SLOTS_PER_SET as u32,
+                })
+            })
+            .collect();
+        let mut slots: Vec<Slot> = (0..SLOTS)
+            .map(|i| Slot {
+                set: sets[i / SLOTS_PER_SET].clone(),
+                base_query: (i % SLOTS_PER_SET) as u32 * QUERIES,
                 resolve: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("gpu time resolve"),
                     size: bytes,
@@ -655,7 +668,12 @@ fn encode_frame_resolve(
         let slot = &mut slots[i];
         let n = 2 * slot.passes.len() as u32;
         let bytes = u64::from(n) * u64::from(wgpu::QUERY_SIZE);
-        encoder.resolve_query_set(&slot.set, 0..n, &slot.resolve, 0);
+        encoder.resolve_query_set(
+            &slot.set,
+            slot.base_query..slot.base_query + n,
+            &slot.resolve,
+            0,
+        );
         encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, bytes);
         slot.use_state = UseState::Pending;
         to_map.push((i, bytes));
