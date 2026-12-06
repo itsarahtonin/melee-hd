@@ -835,6 +835,11 @@ pub struct Player {
     /// transient truncated/unparseable `comm.json` rewrite during `ends_at` never clears mirror
     /// growth eligibility and terminates an active live mirror replay.
     live_mirror: bool,
+    /// Effective floating-point mode latched when the active replay booted, so a live replacement
+    /// cannot flip `played_on == "ssbm-rs"` / hardware FP on an already-booted match.
+    boot_fp: Option<melee_sim::gekko_fp::FpMode>,
+    /// Unlocks latched when the active replay booted.
+    boot_unlocks: Option<melee_sim::game::gm::Unlocks>,
 }
 
 /// A replay the comm file named, loaded.
@@ -861,6 +866,8 @@ impl Player {
             last_consumed: None,
             timed_out_at: None,
             live_mirror: false,
+            boot_fp: None,
+            boot_unlocks: None,
         }
     }
 
@@ -881,6 +888,8 @@ impl Player {
         self.last_consumed = None;
         self.timed_out_at = None;
         self.live_mirror = self.comm.settings.mirror();
+        self.boot_fp = Some(crate::session::replay_fp(&replay));
+        self.boot_unlocks = replay.unlocks;
         let watch = self.comm.current.clone();
         self.latest = latest_index(&replay);
         if self.cout {
@@ -1010,10 +1019,12 @@ impl Player {
                 }
                 Err(_) => return RefreshOutcome::RetryableIo,
             };
-            match parser.extend_file_capped(
+            match parser.extend_file_capped_guarded(
                 Arc::make_mut(replay),
                 &mut file,
                 crate::recordings::MAX_REPLAY_BYTES,
+                self.last_consumed,
+                true,
             ) {
                 Ok(progressed) => {
                     self.live_failed_stat = None;
@@ -1053,15 +1064,23 @@ impl Player {
         }
         match read_replay_live(path) {
             Ok((r, parser)) => {
-                // On every full re-parse, verify full boot identity (version/FP mode, header,
-                // seed, UCF/PAL/Frozen PS/language, filtered Gecko codes, Sheik starts) plus
-                // consumed-frame prefix so a replacement take cannot splice new inputs into a
-                // match booted under different rules or code heaps. Optional trailing metadata
-                // (`unlocks`, `played_on`) arrives at EOF and is excluded from boot identity.
+                // On every full re-parse, verify full boot identity (version, effective FP mode,
+                // header, seed, UCF/PAL/Frozen PS/language, nametags, display names, unlocks,
+                // filtered Gecko codes, Sheik starts) plus consumed-frame prefix so a replacement
+                // take cannot splice new inputs into a match booted under different rules, FP
+                // mode, or code heaps. Late trailing metadata (`played_on`) is allowed when it
+                // leaves the effective boot FP mode and unlocks unchanged.
+                let expected_fp = self
+                    .boot_fp
+                    .unwrap_or_else(|| crate::session::replay_fp(replay));
                 let boot_matches = r.version == replay.version
+                    && crate::session::replay_fp(&r) == expected_fp
                     && r.header == replay.header
                     && r.random_seed == replay.random_seed
                     && r.ucf_toggles == replay.ucf_toggles
+                    && r.nametags == replay.nametags
+                    && r.display_names == replay.display_names
+                    && r.unlocks == self.boot_unlocks
                     && r.is_pal == replay.is_pal
                     && r.is_frozen_ps == replay.is_frozen_ps
                     && r.language == replay.language

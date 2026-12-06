@@ -441,7 +441,13 @@ impl LiveParser {
             raw_live: raw_offset == 15 && raw_end.is_none(),
             ..Replay::default()
         };
-        let (valid_len, hit_unknown) = parser.validate_raw(raw, &replay)?;
+        let (valid_len, hit_unknown) =
+            parser
+                .validate_raw(raw, &replay, None, false)
+                .map_err(|e| match e {
+                    LiveError::Replay(r) => r,
+                    LiveError::Reset | LiveError::Io(_) => ReplayError::NotSlippi,
+                })?;
         parser.consume_raw(&mut replay, &raw[..valid_len])?;
         parser.update_tail_checkpoint(&raw[..valid_len]);
         if hit_unknown {
@@ -508,6 +514,21 @@ impl LiveParser {
         replay: &mut Replay,
         file: &mut std::fs::File,
         max_bytes: u64,
+    ) -> Result<bool, LiveError> {
+        self.extend_file_capped_guarded(replay, file, max_bytes, None, false)
+    }
+
+    /// Like [`LiveParser::extend_file_capped`], additionally rejecting incremental events that
+    /// would mutate already-consumed frames (`<= consumed_through`) or overwrite boot-time fields
+    /// (`GAME_START`, `GECKO_LIST`, or boot-altering EOF metadata when `boot_locked` is true).
+    /// Violating appends return [`LiveError::Reset`] without mutating `replay`.
+    pub fn extend_file_capped_guarded(
+        &mut self,
+        replay: &mut Replay,
+        file: &mut std::fs::File,
+        max_bytes: u64,
+        consumed_through: Option<i32>,
+        boot_locked: bool,
     ) -> Result<bool, LiveError> {
         // Verify OS file identity first so atomic-rename / unlink+recreate replacements at the
         // same path always fall back to `LiveError::Reset` and full consumed-prefix verification.
@@ -583,12 +604,13 @@ impl LiveParser {
             }
             let before = self.raw_at;
             let data = std::mem::take(&mut self.buf);
-            let valid = self.validate_raw(&data[..filled], replay);
-            let res = valid.and_then(|(valid_len, hit_unknown)| {
-                self.consume_raw(replay, &data[..valid_len])?;
-                self.update_tail_checkpoint(&data[..valid_len]);
-                Ok((valid_len, hit_unknown))
-            });
+            let valid = self.validate_raw(&data[..filled], replay, consumed_through, boot_locked);
+            let res: Result<(usize, bool), LiveError> =
+                valid.and_then(|(valid_len, hit_unknown)| {
+                    self.consume_raw(replay, &data[..valid_len])?;
+                    self.update_tail_checkpoint(&data[..valid_len]);
+                    Ok((valid_len, hit_unknown))
+                });
             self.buf = data;
             let (valid_len, hit_unknown) = res?;
             progressed |= self.raw_at > before;
@@ -638,6 +660,17 @@ impl LiveParser {
                 if let Some((unlocks, played_on)) =
                     crate::metadata::parse_unlocks_and_played_on(&meta_buf)
                 {
+                    if boot_locked {
+                        if unlocks.is_some() && unlocks != replay.unlocks {
+                            return Err(LiveError::Reset);
+                        }
+                        if played_on.as_deref() == Some("ssbm-rs")
+                            && replay.played_on.as_deref() != Some("ssbm-rs")
+                            && !replay.gecko_codes.is_empty()
+                        {
+                            return Err(LiveError::Reset);
+                        }
+                    }
                     if unlocks.is_some() {
                         replay.unlocks = unlocks;
                     }
@@ -678,30 +711,42 @@ impl LiveParser {
     /// truncated `GAME_START` payloads, or distinct frame-key overflows (including split-message
     /// frame events) fail atomically without leaving partial mutations on `replay`. Returns the
     /// byte length of valid complete events and whether parsing stopped on an unknown command.
-    fn validate_raw(&self, chunk: &[u8], replay: &Replay) -> Result<(usize, bool), ReplayError> {
+    fn validate_raw(
+        &self,
+        chunk: &[u8],
+        replay: &Replay,
+        consumed_through: Option<i32>,
+        boot_locked: bool,
+    ) -> Result<(usize, bool), LiveError> {
         let mut at = 0;
         let mut hit_unknown = false;
         let mut split_buf = self.split.clone();
         let mut new_keys: std::collections::HashSet<i32> = std::collections::HashSet::new();
         let mut extra_event_bytes = 0usize;
-        let mut check_event = |cmd: u8, payload: &[u8]| -> Result<(), ReplayError> {
+        let mut check_event = |cmd: u8, payload: &[u8]| -> Result<(), LiveError> {
             extra_event_bytes =
                 extra_event_bytes.saturating_add(1usize.saturating_add(payload.len()));
             match cmd {
+                event::GAME_START | event::GECKO_LIST if boot_locked => {
+                    return Err(LiveError::Reset);
+                }
                 event::GAME_START if payload.len() < MIN_GAME_START_BYTES => {
-                    return Err(ReplayError::Truncated);
+                    return Err(LiveError::Replay(ReplayError::Truncated));
                 }
                 event::FRAME_START | event::PRE_FRAME | event::POST_FRAME => {
                     if let Some(frame) = frame_event_index(cmd, payload) {
                         if frame == i32::MIN {
-                            return Err(ReplayError::NotSlippi);
+                            return Err(LiveError::Replay(ReplayError::NotSlippi));
+                        }
+                        if consumed_through.is_some_and(|max| frame <= max) {
+                            return Err(LiveError::Reset);
                         }
                         let limit = frame_limit(self.event_bytes.saturating_add(extra_event_bytes));
                         if !replay.frames.contains_key(&frame)
                             && new_keys.insert(frame)
                             && replay.frames.len() + new_keys.len() > limit
                         {
-                            return Err(ReplayError::TooLarge);
+                            return Err(LiveError::Replay(ReplayError::TooLarge));
                         }
                     }
                 }
@@ -721,17 +766,17 @@ impl LiveParser {
             at += 1 + size;
             if command == event::SPLIT_MESSAGE {
                 if payload.len() < SPLIT_MESSAGE_DATA_LEN + 4 {
-                    return Err(ReplayError::Truncated);
+                    return Err(LiveError::Replay(ReplayError::Truncated));
                 }
                 let block = usize::from(u16::from_be_bytes([
                     payload[SPLIT_MESSAGE_DATA_LEN],
                     payload[SPLIT_MESSAGE_DATA_LEN + 1],
                 ]));
                 if block > SPLIT_MESSAGE_DATA_LEN {
-                    return Err(ReplayError::Truncated);
+                    return Err(LiveError::Replay(ReplayError::Truncated));
                 }
                 if split_buf.len().saturating_add(block) > MAX_SPLIT_MESSAGE_BYTES {
-                    return Err(ReplayError::TooLarge);
+                    return Err(LiveError::Replay(ReplayError::TooLarge));
                 }
                 split_buf.extend_from_slice(&payload[..block]);
                 if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
@@ -1979,6 +2024,84 @@ mod tests {
             ),
             "replacing live file with a new inode/file-id must trigger Reset"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guarded_live_append_rejects_consumed_frame_rewrite_and_duplicate_game_start() {
+        let mut raw = Vec::new();
+        raw.push(event::PAYLOAD_SIZES);
+        raw.push(1 + 3 * 4);
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&(MIN_GAME_START_BYTES as u16).to_be_bytes());
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&8u16.to_be_bytes());
+        raw.push(event::PRE_FRAME);
+        raw.extend_from_slice(&63u16.to_be_bytes());
+        raw.push(event::POST_FRAME);
+        raw.extend_from_slice(&35u16.to_be_bytes());
+        raw.push(event::GAME_START);
+        raw.resize(raw.len() + MIN_GAME_START_BYTES, 0);
+        // Frame -123 complete
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&(-123i32).to_be_bytes());
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.push(event::POST_FRAME);
+        let p0 = raw.len();
+        raw.resize(p0 + 35, 0);
+        raw[p0..p0 + 4].copy_from_slice(&(-123i32).to_be_bytes());
+        let mut file_bytes = b"{U\x03raw[$U#l".to_vec();
+        file_bytes.extend_from_slice(&0u32.to_be_bytes());
+        file_bytes.extend_from_slice(&raw);
+
+        let dir =
+            std::env::temp_dir().join(format!("melee-slippi-guarded-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.slp");
+        std::fs::write(&path, &file_bytes).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let (mut replay, mut parser) = LiveParser::start(&file_bytes).unwrap();
+        parser.bind_file(&f);
+        drop(f);
+
+        // Append a FRAME_START targeting already-consumed frame -123: must reject with Reset
+        // without mutating `replay.frames[-123]`.
+        let mut with_rewrite = file_bytes.clone();
+        with_rewrite.push(event::FRAME_START);
+        with_rewrite.extend_from_slice(&(-123i32).to_be_bytes());
+        with_rewrite.extend_from_slice(&999u32.to_be_bytes());
+        {
+            use std::io::Write;
+            let mut w = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            w.write_all(&with_rewrite).unwrap();
+        }
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            parser.extend_file_capped_guarded(&mut replay, &mut f, 1024 * 1024, Some(-123), true),
+            Err(LiveError::Reset)
+        ));
+        assert_eq!(replay.frames[&-123].random_seed, Some(1));
+        assert!(replay.frames[&-123].complete);
+
+        // Unconsumed frame -122 rollback retry is allowed, while a duplicate GAME_START is rejected.
+        let mut with_dup_gs = file_bytes.clone();
+        with_dup_gs.push(event::GAME_START);
+        with_dup_gs.resize(with_dup_gs.len() + MIN_GAME_START_BYTES, 0xAA);
+        {
+            use std::io::Write;
+            let mut w = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            w.write_all(&with_dup_gs).unwrap();
+        }
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            parser.extend_file_capped_guarded(&mut replay, &mut f, 1024 * 1024, Some(-123), true),
+            Err(LiveError::Reset)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

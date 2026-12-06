@@ -332,7 +332,15 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
     let head = read_at(&mut f, 0, HEAD as u64).map_err(e)?;
     if let Some(s) = melee_slippi::slpz::sections(&head) {
         // The payload sizes and the game start, a bare event stream's first events, then the
-        // metadata, as a `.slp` holds them.
+        // metadata, as a `.slp` holds them. Also verify the compressed events section starts
+        // before EOF so tail-truncated `.slpz` files are rejected consistently with `decompress`
+        // (without an extra seek when `head` already reaches past `s.events`).
+        if s.events >= head.len() {
+            let size = f.seek(SeekFrom::End(0)).map_err(e)?;
+            if size <= s.events as u64 {
+                return Err("not a Slippi replay".to_owned());
+            }
+        }
         let start = s.metadata.start - s.payload_sizes.start;
         if start > SLPZ_START {
             return Err("not a Slippi replay".to_owned());
@@ -2459,5 +2467,20 @@ mod tests {
             with(Some(i64::MAX)).length().as_deref(),
             Some(format!("{}:{:02}", max_s / 60, max_s % 60).as_str())
         );
+    }
+
+    #[test]
+    fn tail_truncated_slpz_is_rejected_by_summary_reader() {
+        let slp = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../data/bench/fox-fox-fd.slp"),
+        )
+        .expect("bench replay");
+        let slpz = melee_slippi::slpz::compress(&slp).expect("compress bench replay");
+        let secs = melee_slippi::slpz::sections(&slpz).expect("slpz sections");
+        // Intact fixed sections and metadata, but truncated right at the compressed events offset.
+        let truncated = &slpz[..secs.events];
+        assert!(read_from(std::io::Cursor::new(truncated)).is_err());
+        assert!(read_from(std::io::Cursor::new(&slpz)).is_ok());
     }
 }
