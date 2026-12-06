@@ -577,7 +577,12 @@ impl PhobPanel {
                 return Err(Text::PhobSaveFailed);
             }
         } else if old_file != new_file {
-            if !self.write_rename(&old_file, &new_file, &profile_text) {
+            // Same-file (case-only / Unicode-normalizing) rename: update contents atomically at
+            // `old_path` and try an in-place OS rename first so there is no window where both
+            // copies exist only as `.tmp` files; fall back to two-step swap if the OS refuses.
+            let direct_ok = self.write(&old_file, &profile_text)
+                && std::fs::rename(&old_path, &new_path).is_ok();
+            if !direct_ok && !self.write_rename(&old_file, &new_file, &profile_text) {
                 return Err(Text::PhobSaveFailed);
             }
         } else if !self.write(&new_file, &profile_text) {
@@ -1741,7 +1746,7 @@ fn extract_snapback_capture_into(
         return None;
     }
     times.clear();
-    times.reserve(samples.len().saturating_sub(times.capacity()));
+    times.reserve(samples.len());
     let mut t = 0.0f32;
     for s in samples {
         t += s.step_ms.max(0.0);
@@ -2121,6 +2126,7 @@ fn show_snapback_view(
             });
         if state.snapback_axis != prev_axis {
             state.last_capture = None;
+            state.last_snapback_scan = None;
         }
         ui.selectable_value(
             &mut state.snapback_mode,
@@ -3070,5 +3076,51 @@ mod tests {
         );
         assert_eq!(state.snapback_times.as_ptr(), cap_ptr);
         assert_eq!(state.snapback_times.capacity(), cap_len);
+
+        // Clearing `last_capture` on axis switch while frozen must also invalidate
+        // `last_snapback_scan` so switching X -> Y -> X and unfreezing rebuilds the capture.
+        let mut release_samples = Vec::new();
+        for _ in 0..30 {
+            release_samples.push(Sample::passthrough(
+                1.0,
+                [90, 0],
+                [0, 0],
+                [0, 0],
+                false,
+                false,
+            ));
+        }
+        release_samples.push(Sample::passthrough(
+            1.0,
+            [0, 0],
+            [0, 0],
+            [0, 0],
+            false,
+            false,
+        ));
+        for _ in 0..20 {
+            release_samples.push(Sample::passthrough(
+                1.0,
+                [-30, 0],
+                [0, 0],
+                [0, 0],
+                false,
+                false,
+            ));
+        }
+        let mut s = DiagViewState::default();
+        let seq = release_samples.len() as u64;
+        update_snapback_capture(&mut s, &release_samples, seq);
+        assert!(s.last_capture.is_some());
+        s.freeze = true;
+        // Simulate switching axis away and back while frozen (clearing both capture & scan key).
+        s.last_capture = None;
+        s.last_snapback_scan = None;
+        s.freeze = false;
+        update_snapback_capture(&mut s, &release_samples, seq);
+        assert!(
+            s.last_capture.is_some(),
+            "unfreezing after frozen axis round-trip must rebuild capture on unchanged samples"
+        );
     }
 }

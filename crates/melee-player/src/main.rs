@@ -3030,11 +3030,17 @@ impl App {
         )
     }
 
+    /// Whether the GPU device has been lost (either observed by the event loop or flagged on the
+    /// wgpu watch callback), used to avoid pruning healthy shader keys on device-lost teardown.
+    fn gpu_is_lost(&self) -> bool {
+        self.gpu_lost || self.gpu.lost.lost()
+    }
+
     /// Saves the renderer's pipeline lists and lets it go, with the match.
     fn drop_renderer(&mut self) {
         if let Some(g) = self.renderer.take() {
             let raw = g.into_renderer();
-            self.specialized = pipelines::save_lists(&raw);
+            self.specialized = pipelines::save_lists_with_prune(&raw, !self.gpu_is_lost());
             let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
             drop(raw);
         }
@@ -3043,7 +3049,7 @@ impl App {
     /// Saves the pipelines of the menus' renderer set aside while a live match draws, if one
     /// is, and lets it go (its threads joined, `melee_gpu::Threaded`'s drop).
     fn drop_handoff(&mut self) {
-        save_menus(std::mem::take(&mut self.handoff));
+        save_menus(std::mem::take(&mut self.handoff), !self.gpu_is_lost());
     }
 
     /// The window's new size: the surface follows it at once, and the internal resolution at
@@ -3541,7 +3547,7 @@ impl App {
                 self.redraw = true;
             } else {
                 // The session went meanwhile: the next renderer is made as the settings say.
-                self.specialized = pipelines::save_lists(&r);
+                self.specialized = pipelines::save_lists_with_prune(&r, !self.gpu_is_lost());
             }
             (self.msaa, self.fast) = (kind.msaa, kind.fast);
         }
@@ -3575,7 +3581,8 @@ impl App {
     /// The renderer made anew as `r` (the fast one when `fast`), in place of the one drawing
     /// ([`renew`]).
     fn renew(&mut self, r: melee_gpu::Renderer, fast: bool) {
-        let (g, said) = renew(self.renderer.take(), r, self.one_thread, fast);
+        let prune_failed = !self.gpu_is_lost();
+        let (g, said) = renew(self.renderer.take(), r, self.one_thread, fast, prune_failed);
         self.renderer = Some(g);
         if said.is_some() {
             self.specialized = said;
@@ -3606,7 +3613,7 @@ impl App {
             if fast {
                 r.share_transforms(&mut old_r);
             }
-            pipelines::save_lists_with_prune(&old_r, !self.gpu.lost.lost())
+            pipelines::save_lists_with_prune(&old_r, !self.gpu_is_lost())
         });
         let r = pipelines::warmed(r);
         let mut g = gpu_for(r, self.one_thread, fast);
@@ -4198,9 +4205,10 @@ impl App {
             } = *a;
             drop(session);
             if let Some(g) = renderer {
-                self.specialized = pipelines::save_lists(&g.into_renderer());
+                self.specialized =
+                    pipelines::save_lists_with_prune(&g.into_renderer(), !self.gpu_is_lost());
             }
-            save_menus(handoff);
+            save_menus(handoff, !self.gpu_is_lost());
         }
     }
 
@@ -5784,10 +5792,10 @@ fn start_gpu() -> GpuStart {
 /// it's presented), or on this one with `--one-thread`.
 /// Saves the pipelines of the menus' renderer `handoff` set aside, if a live match drew, and
 /// lets it go: quitting during a Slippi live match saves the menus' pipelines as the match's.
-fn save_menus(handoff: handoff::Handoff<Option<Gpu>>) {
+fn save_menus(handoff: handoff::Handoff<Option<Gpu>>, prune_failed: bool) {
     if let Some(Some(g)) = handoff.into_menus() {
         let raw = g.into_renderer();
-        pipelines::save_lists(&raw);
+        pipelines::save_lists_with_prune(&raw, prune_failed);
         let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
         drop(raw);
     }
@@ -5803,6 +5811,7 @@ fn renew(
     mut r: melee_gpu::Renderer,
     one_thread: bool,
     fast: bool,
+    prune_failed: bool,
 ) -> (Gpu, Option<String>) {
     let mut old_state = None;
     let said = old.and_then(|o| {
@@ -5814,7 +5823,7 @@ fn renew(
         if fast {
             r.share_transforms(&mut old_r);
         }
-        pipelines::save_lists(&old_r)
+        pipelines::save_lists_with_prune(&old_r, prune_failed)
     });
     let mut g = gpu_for(r, one_thread, fast);
     if let Some(state) = &old_state {
@@ -6406,13 +6415,14 @@ fn run(
         app.drop_renderer();
         app.drop_handoff();
         if let Some((renderer, console_view, last_image, handoff)) = aside_gpu {
+            let prune_failed = !app.gpu_is_lost();
             if let Some(g) = renderer {
                 let raw = g.into_renderer();
-                app.specialized = pipelines::save_lists(&raw);
+                app.specialized = pipelines::save_lists_with_prune(&raw, prune_failed);
                 let _drop = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
                 drop(raw);
             }
-            save_menus(handoff);
+            save_menus(handoff, prune_failed);
             let _drop = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
             drop(console_view);
             drop(last_image);
