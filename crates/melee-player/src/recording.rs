@@ -104,28 +104,132 @@ enum SaveJob {
     Delay(Duration),
 }
 
+/// Maximum failed replay save jobs retained for retry so a permanently unwritable drive cannot
+/// accumulate unbounded memory over a long session.
+const MAX_FAILED_JOBS: usize = 16;
+
 impl SaveJob {
-    fn run(self) {
-        let result = match self {
+    fn try_run(&self) -> Result<Option<PathBuf>, String> {
+        match self {
             SaveJob::Recorder {
                 recording,
                 recorder,
-            } => recording.save(&recorder),
+            } => recording.save(recorder),
             SaveJob::Raw {
                 recording,
                 raw,
                 meta,
-            } => recording.save_raw(&raw, &meta),
+            } => recording.save_raw(raw, meta),
             #[cfg(test)]
             SaveJob::Delay(d) => {
-                std::thread::sleep(d);
-                return;
+                std::thread::sleep(*d);
+                Ok(None)
             }
-        };
-        match result {
+        }
+    }
+
+    /// Last-resort fallback into the OS temp folder when the configured replay folder stays
+    /// unwritable at shutdown or watchdog exit.
+    fn try_run_recovery(&self) -> Result<Option<PathBuf>, String> {
+        let dir = std::env::temp_dir().join("melee-hd-unsaved-replays");
+        match self {
+            SaveJob::Recorder {
+                recording,
+                recorder,
+            } => {
+                let mut rec = recording.clone();
+                rec.dir = dir;
+                rec.save(recorder)
+            }
+            SaveJob::Raw {
+                recording,
+                raw,
+                meta,
+            } => {
+                let mut rec = recording.clone();
+                rec.dir = dir;
+                rec.save_raw(raw, meta)
+            }
+            #[cfg(test)]
+            SaveJob::Delay(_) => Ok(None),
+        }
+    }
+
+    /// Runs the save with short bounded retries on transient I/O errors; returns `Some(self)` if
+    /// all immediate attempts failed so the caller can retain it for later retry/recovery.
+    fn run_with_retries(self) -> Option<Self> {
+        let delays = [
+            Duration::ZERO,
+            Duration::from_millis(50),
+            Duration::from_millis(150),
+        ];
+        let mut last_err = String::new();
+        for delay in delays {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            match self.try_run() {
+                Ok(Some(path)) => {
+                    eprintln!("saved the replay {}", path.display());
+                    return None;
+                }
+                Ok(None) => return None,
+                Err(e) => last_err = e,
+            }
+        }
+        eprintln!("the replay couldn't be saved (retained for retry): {last_err}");
+        Some(self)
+    }
+}
+
+fn push_failed(failed: &Mutex<Vec<SaveJob>>, job: SaveJob) {
+    let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
+    if list.len() >= MAX_FAILED_JOBS {
+        list.remove(0);
+    }
+    list.push(job);
+}
+
+fn retry_failed_jobs(failed: &Mutex<Vec<SaveJob>>, recovery_fallback: bool) {
+    let jobs = {
+        let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *list)
+    };
+    let mut still_failed = Vec::new();
+    for job in jobs {
+        match job.try_run() {
             Ok(Some(path)) => eprintln!("saved the replay {}", path.display()),
             Ok(None) => {}
-            Err(e) => eprintln!("the replay couldn't be saved: {e}"),
+            Err(e) => {
+                if recovery_fallback {
+                    match job.try_run_recovery() {
+                        Ok(Some(path)) => {
+                            eprintln!(
+                                "the replay folder was unwritable ({e}); recovered replay to {}",
+                                path.display()
+                            );
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(e2) => {
+                            eprintln!(
+                                "the replay couldn't be saved ({e}; recovery fallback failed: {e2})"
+                            );
+                        }
+                    }
+                } else {
+                    still_failed.push(job);
+                }
+            }
+        }
+    }
+    if !still_failed.is_empty() {
+        let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
+        for job in still_failed {
+            if list.len() >= MAX_FAILED_JOBS {
+                list.remove(0);
+            }
+            list.push(job);
         }
     }
 }
@@ -150,27 +254,33 @@ impl Drop for PendingGuard {
     }
 }
 
-/// Weak handle that waits for an owner's [`BackgroundSaver`] to finish queued replay writes before
-/// the GPU hang watchdog terminates the process.
+/// Weak handle that waits for an owner's [`BackgroundSaver`] to finish queued replay writes and
+/// retries any retained failed jobs before the GPU hang watchdog terminates the process.
 #[derive(Clone)]
-pub struct ReplayDrain(Weak<(Mutex<usize>, Condvar)>);
+pub struct ReplayDrain {
+    pending: Weak<(Mutex<usize>, Condvar)>,
+    failed: Weak<Mutex<Vec<SaveJob>>>,
+}
 
 impl ReplayDrain {
     /// Whether the owning [`BackgroundSaver`] is still alive.
     pub fn alive(&self) -> bool {
-        self.0.strong_count() > 0
+        self.pending.strong_count() > 0
     }
 
-    /// Waits up to `timeout` for all queued replay saves to reach 0.
+    /// Waits up to `timeout` for all queued replay saves to reach 0, then retries any failed jobs
+    /// (with temp-dir recovery fallback if the configured replay directory is still unwritable).
     pub fn wait(&self, timeout: Duration) -> bool {
-        let Some(pending) = self.0.upgrade() else {
+        let Some(pending) = self.pending.upgrade() else {
             return true;
         };
         let deadline = Instant::now() + timeout;
         let mut count = pending.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut drained = true;
         while *count > 0 {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
+                drained = false;
+                break;
             };
             let (guard, res) = pending
                 .1
@@ -178,39 +288,58 @@ impl ReplayDrain {
                 .unwrap_or_else(|p| p.into_inner());
             count = guard;
             if res.timed_out() && *count > 0 {
-                return false;
+                drained = false;
+                break;
             }
         }
-        true
+        drop(count);
+        if let Some(failed) = self.failed.upgrade() {
+            retry_failed_jobs(&failed, true);
+        }
+        drained
     }
 }
 
 /// Offloads match-end `.slp`/`.slpz` compression and atomic writes onto a single FIFO background
-/// thread (preserving filename deduplication ordering) and joins cleanly on drop so queued replays
-/// are never lost on quit.
+/// thread (preserving filename deduplication ordering), retains transiently failed saves for retry
+/// and recovery, and joins cleanly on drop so queued replays are never lost on quit.
 #[derive(Default)]
 pub struct BackgroundSaver {
     tx: Option<mpsc::Sender<(SaveJob, PendingGuard)>>,
     thread: Option<std::thread::JoinHandle<()>>,
     pending: Arc<(Mutex<usize>, Condvar)>,
+    failed: Arc<Mutex<Vec<SaveJob>>>,
 }
 
 impl BackgroundSaver {
     /// Weak handle for the GPU hang watchdog to wait for queued replay writes before exiting.
     pub fn waiter(&self) -> ReplayDrain {
-        ReplayDrain(Arc::downgrade(&self.pending))
+        ReplayDrain {
+            pending: Arc::downgrade(&self.pending),
+            failed: Arc::downgrade(&self.failed),
+        }
     }
 
-    /// Queues `recorder`'s completed replay for background compression and atomic write. Falls
-    /// back synchronously if the worker thread cannot be spawned.
-    pub fn save_recorder(&mut self, recording: Recording, recorder: Box<Recorder>) {
+    /// Queues `recorder`'s completed replay for background compression and atomic write, clearing
+    /// `live` only after the pending background count is published so a concurrent GPU hang
+    /// watchdog never observes a zero-copy gap between the live mirror and background saver.
+    pub fn save_recorder_from_live(
+        &mut self,
+        recording: Recording,
+        recorder: Box<Recorder>,
+        live: &LiveSlot,
+    ) {
         if recorder.last_frame().is_none() {
+            live.clear();
             return;
         }
-        self.enqueue(SaveJob::Recorder {
-            recording,
-            recorder,
-        });
+        self.enqueue(
+            SaveJob::Recorder {
+                recording,
+                recorder,
+            },
+            Some(live),
+        );
     }
 
     /// Queues an already-captured raw event stream and metadata for background saving.
@@ -219,35 +348,61 @@ impl BackgroundSaver {
         if raw.is_empty() {
             return;
         }
-        self.enqueue(SaveJob::Raw {
-            recording,
-            raw,
-            meta,
-        });
+        self.enqueue(
+            SaveJob::Raw {
+                recording,
+                raw,
+                meta,
+            },
+            None,
+        );
     }
 
     #[cfg(test)]
     pub(crate) fn enqueue_delay(&mut self, delay: Duration) {
-        self.enqueue(SaveJob::Delay(delay));
+        self.enqueue(SaveJob::Delay(delay), None);
     }
 
-    fn enqueue(&mut self, job: SaveJob) {
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
+        *self.pending.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_count(&self) -> usize {
+        self.failed.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    fn enqueue(&mut self, job: SaveJob, live: Option<&LiveSlot>) {
+        // Increment `pending` BEFORE clearing `live` so EmergencySaver always sees at least one
+        // live copy or an active pending drain at every instant during handoff.
         let guard = PendingGuard::new(&self.pending);
+        if let Some(slot) = live {
+            slot.clear();
+        }
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel::<(SaveJob, PendingGuard)>();
+            let failed = Arc::clone(&self.failed);
             match std::thread::Builder::new()
                 .name("replay saver".into())
                 .spawn(move || {
                     while let Ok((job, _guard)) = rx.recv() {
-                        job.run();
+                        retry_failed_jobs(&failed, false);
+                        if let Some(job) = job.run_with_retries() {
+                            push_failed(&failed, job);
+                        }
                     }
+                    retry_failed_jobs(&failed, true);
                 }) {
                 Ok(handle) => {
                     self.tx = Some(tx);
                     self.thread = Some(handle);
                 }
                 Err(_) => {
-                    job.run();
+                    retry_failed_jobs(&self.failed, false);
+                    if let Some(job) = job.run_with_retries() {
+                        push_failed(&self.failed, job);
+                    }
                     return;
                 }
             }
@@ -255,16 +410,21 @@ impl BackgroundSaver {
         if let Some(tx) = &self.tx
             && let Err(mpsc::SendError((job, _guard))) = tx.send((job, guard))
         {
-            job.run();
+            retry_failed_jobs(&self.failed, false);
+            if let Some(job) = job.run_with_retries() {
+                push_failed(&self.failed, job);
+            }
         }
     }
 
-    /// Drains all queued replay saves and waits for the background thread to finish.
+    /// Drains all queued replay saves, retries any retained failed saves (with recovery fallback),
+    /// and waits for the background thread to finish.
     pub fn finish(&mut self) {
         self.tx = None;
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        retry_failed_jobs(&self.failed, true);
     }
 }
 
@@ -492,5 +652,66 @@ mod tests {
             assert!(parsed.events.is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Transient write failure retains the `SaveJob` instead of dropping it, and recovers the
+    /// replay into the configured directory on shutdown/drain retry once the obstacle clears.
+    #[test]
+    fn transient_save_failure_retains_job_and_recovers_on_finish() {
+        let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench/fox-fox-fd.slp");
+        let slp_bytes = std::fs::read(&bench).expect("bench replay");
+        let raw = melee_slippi::replay::raw_events(&slp_bytes)
+            .expect("raw events")
+            .to_vec();
+        let root =
+            std::env::temp_dir().join(format!("melee-hd-bg-saver-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let blocker = root.join("blocked-dir");
+        // Block directory creation with a regular file so initial retries fail.
+        std::fs::write(&blocker, b"not a dir").unwrap();
+
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let local = [2026, 12, 2, 12, 34, 56];
+        let rec = Recording {
+            dir: blocker.clone(),
+            compress: false,
+            started,
+            local,
+        };
+        let meta = Metadata {
+            start_at: started,
+            last_frame: 100,
+            characters: [const { Vec::new() }; 4],
+            played_on: "melee-hd".into(),
+            unlocks: None,
+            playback_note: None,
+        };
+
+        let mut saver = BackgroundSaver::default();
+        saver.save_raw(rec, raw, meta);
+        // Wait for the initial job + its immediate retries to complete and land in `failed`.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (saver.pending_count() > 0 || saver.failed_count() == 0) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(saver.failed_count(), 1, "failed job must be retained");
+
+        // Clear the obstacle and finish: the retained job must retry and write the valid replay.
+        std::fs::remove_file(&blocker).unwrap();
+        saver.finish();
+        assert_eq!(saver.failed_count(), 0);
+        let saved = blocker.join("Game_20261202T123456.slp");
+        assert!(
+            saved.is_file(),
+            "expected recovered replay at {}",
+            saved.display()
+        );
+        let parsed = melee_slippi::Replay::parse_playback(&std::fs::read(&saved).unwrap()).unwrap();
+        assert!(!parsed.frames.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

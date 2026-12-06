@@ -212,14 +212,18 @@ impl Platform {
         }
     }
 
-    /// Saves the match's replay asynchronously, if one started and is kept.
+    /// Saves the match's replay asynchronously, if one started and is kept, transferring
+    /// ownership from `live_replay` to `replay_saver` without a zero-coverage watchdog gap.
     fn save_replay(&mut self, r: Box<melee_sim::game::record::Recorder>) {
-        self.clear_live_replay();
         if let Some(note) = r.playback_note() {
             eprintln!("the match's replay {note}");
         }
         if let Some((to, true)) = self.slp.take() {
-            self.replay_saver.save_recorder(to, r);
+            self.replay_saver
+                .save_recorder_from_live(to, r, &self.live_replay);
+            self.live_sync_ticks = 0;
+        } else {
+            self.clear_live_replay();
         }
     }
 
