@@ -348,10 +348,15 @@ impl Ctx<'_> {
     /// narrower ([`Ctx::screen_widening`]), and with `stadium_screen_ratio` set the text screen
     /// enlarges inside the EFB ([`Ctx::stadium_text_size`]).
     pub fn screen_image(&self, n: u8) -> Option<Image> {
+        self.screen_image_for(n, false)
+    }
+
+    fn screen_image_for(&self, n: u8, for_copy: bool) -> Option<Image> {
         use melee_sim::game::gr::pokemon_stadium;
         let s = self.game.gr.stadium_screen(usize::from(n))?;
         let desc = &s.desc;
-        let (width, height) = if n == pokemon_stadium::SCREEN_TEXT {
+        let format = desc.format as u32;
+        let (target_w, target_h) = if n == pokemon_stadium::SCREEN_TEXT {
             enlarged_corner(desc.width, desc.height, self.hsd.stadium_screen_ratio)
         } else {
             let w = match self.screen_widening(n) {
@@ -360,10 +365,33 @@ impl Ctx<'_> {
             };
             (w, desc.height)
         };
-        let format = desc.format as u32;
-        let size = crate::gx::get_tex_buffer_size(width, height, format, 0, 0);
+        let target_size = crate::gx::get_tex_buffer_size(target_w, target_h, format, 0, 0);
+        // Reserve at least the native feed size for aspect-narrowed screens so switching from
+        // widescreen back to native 4:3 never evicts the dynamic allocation to zeroed memory
+        // before the next feed copy arrives.
+        let alloc_size = if n == pokemon_stadium::SCREEN_TEXT {
+            target_size
+        } else {
+            target_size.max(crate::gx::get_tex_buffer_size(
+                desc.width,
+                desc.height,
+                format,
+                0,
+                0,
+            ))
+        };
+        let ptr = self.space.dynamic(Dynamic::Screen(n), alloc_size);
+        let (width, height) = if !for_copy
+            && n != pokemon_stadium::SCREEN_TEXT
+            && let Some((cw, ch, cf)) = self.space.dynamic_dims(Dynamic::Screen(n))
+            && cf == format
+        {
+            (cw, ch)
+        } else {
+            (target_w, target_h)
+        };
         Some(Image {
-            ptr: self.space.dynamic(Dynamic::Screen(n), size),
+            ptr,
             width,
             height,
             format,
@@ -377,10 +405,12 @@ impl Ctx<'_> {
     /// render (from the top left corner, which it clears for the screen's pass) or the screen's
     /// own frame, for the big screen's feeds.
     pub fn screen_copy(&mut self, n: u8, x: u16, y: u16, clear: bool) {
-        let Some(img) = self.screen_image(n) else {
+        let Some(img) = self.screen_image_for(n, true) else {
             self.hsd.note_once("a screen copy without an image");
             return;
         };
+        self.space
+            .set_dynamic_dims(Dynamic::Screen(n), img.width, img.height, img.format);
         let x = match self.screen_widening(n) {
             Some(k) => widened_x(x, k),
             None => x,

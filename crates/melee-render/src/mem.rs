@@ -104,12 +104,15 @@ struct Ranges {
 }
 
 /// An image the presentation makes: where, its size, what it is, its bytes, its residency
-/// token, and the last frame that drew or wrote it.
+/// token, the last copied `(width, height, format)` (when tracked so live aspect switches keep
+/// sampling the retained EFB copy until the next copy arrives), and the last frame that drew or
+/// wrote it.
 struct DynImage {
     start: u32,
     size: u32,
     what: Dynamic,
     residency: u64,
+    copied_dims: Option<(u16, u16, u32)>,
     bytes: Vec<u8>,
     used: AtomicU32,
 }
@@ -529,6 +532,7 @@ impl Space {
                 size,
                 what,
                 residency,
+                copied_dims: None,
                 bytes: vec![0; size as usize],
                 used: AtomicU32::new(frame),
             },
@@ -538,6 +542,24 @@ impl Space {
             self.write_gen.fetch_add(1, Ordering::Release);
         }
         (start, residency)
+    }
+
+    /// Last `(width, height, format)` copied into `what`, if recorded.
+    pub fn dynamic_dims(&self, what: Dynamic) -> Option<(u16, u16, u32)> {
+        let ranges = self.ranges.read().unwrap();
+        ranges
+            .dynamic
+            .iter()
+            .find(|d| d.what == what)
+            .and_then(|d| d.copied_dims)
+    }
+
+    /// Records the `(width, height, format)` most recently copied into `what`.
+    pub fn set_dynamic_dims(&self, what: Dynamic, width: u16, height: u16, format: u32) {
+        let mut ranges = self.ranges.write().unwrap();
+        if let Some(d) = ranges.dynamic.iter_mut().find(|d| d.what == what) {
+            d.copied_dims = Some((width, height, format));
+        }
     }
 
     /// Starts image `what` (at `at`) as `seed`'s bytes, unless it already started as them: a
@@ -1177,5 +1199,21 @@ mod tests {
             res1, res2,
             "reallocated dynamic image must get a new residency token"
         );
+    }
+
+    #[test]
+    fn dynamic_dims_persists_until_updated_or_reallocated() {
+        let space = Space::default();
+        space.begin_frame(&[]);
+        let ptr = space.dynamic(Dynamic::Screen(1), 4096);
+        assert_eq!(space.dynamic_dims(Dynamic::Screen(1)), None);
+        space.set_dynamic_dims(Dynamic::Screen(1), 240, 208, 4);
+        assert_eq!(space.dynamic_dims(Dynamic::Screen(1)), Some((240, 208, 4)));
+        // Same or smaller allocation reuses address and retains recorded copy dimensions.
+        assert_eq!(space.dynamic(Dynamic::Screen(1), 4096), ptr);
+        assert_eq!(space.dynamic_dims(Dynamic::Screen(1)), Some((240, 208, 4)));
+        // Growing past reserved size reallocates and clears stale dimensions.
+        let _ = space.dynamic(Dynamic::Screen(1), 8192);
+        assert_eq!(space.dynamic_dims(Dynamic::Screen(1)), None);
     }
 }
