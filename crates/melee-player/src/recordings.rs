@@ -308,12 +308,12 @@ pub(crate) struct StampedRead {
     pub(crate) post_meta: std::fs::Metadata,
 }
 
-/// Why [`read_regular_capped_stamped`] failed, carrying handle metadata where available so callers
-/// never reopen a rejected FIFO or oversized file.
+/// Why [`read_regular_capped_stamped`] failed, carrying boxed handle metadata where available so
+/// callers never reopen a rejected FIFO or oversized file while keeping `Result` small on Unix.
 pub(crate) enum ReadStampedError {
     Io(std::io::Error),
-    NotRegular(std::fs::Metadata),
-    TooLarge(std::fs::File, std::fs::Metadata, u64),
+    NotRegular(Box<std::fs::Metadata>),
+    TooLarge(std::fs::File, Box<std::fs::Metadata>, u64),
 }
 
 /// Reads a regular file up to `max_bytes` without blocking on FIFOs or unboundedly allocating on
@@ -332,10 +332,14 @@ pub(crate) fn read_regular_capped_stamped(
     let mut file = opts.open(path).map_err(ReadStampedError::Io)?;
     let pre_meta = file.metadata().map_err(ReadStampedError::Io)?;
     if !pre_meta.is_file() {
-        return Err(ReadStampedError::NotRegular(pre_meta));
+        return Err(ReadStampedError::NotRegular(Box::new(pre_meta)));
     }
     if pre_meta.len() > max_bytes {
-        return Err(ReadStampedError::TooLarge(file, pre_meta, max_bytes));
+        return Err(ReadStampedError::TooLarge(
+            file,
+            Box::new(pre_meta),
+            max_bytes,
+        ));
     }
     let mut out = Vec::with_capacity((pre_meta.len() as usize).min(4 << 20));
     file.by_ref()
@@ -344,7 +348,7 @@ pub(crate) fn read_regular_capped_stamped(
         .map_err(ReadStampedError::Io)?;
     if out.len() as u64 > max_bytes {
         let meta = file.metadata().unwrap_or(pre_meta);
-        return Err(ReadStampedError::TooLarge(file, meta, max_bytes));
+        return Err(ReadStampedError::TooLarge(file, Box::new(meta), max_bytes));
     }
     let post_meta = file.metadata().map_err(ReadStampedError::Io)?;
     Ok(StampedRead {
@@ -2764,11 +2768,9 @@ mod tests {
         // exceeds 4 KiB must still summarize cleanly via the bounded second read.
         let mut straddle = Vec::new();
         // Push `raw` to start at byte 4094 (inside 4 KiB, with the payload-sizes table straddling
-        // 4096).
-        let prefix_overhead = 22; // `{U\x03extSI` (10) + `U\x03raw[$U#l` (12) + 4-byte len = 26 -> adjust exact
-        let _ = prefix_overhead;
+        // 4096): 10-byte `{U\x03extSI` + 2-byte length + `pad_len` + 14-byte `U\x03raw[$U#l` + len.
         straddle.extend_from_slice(b"{U\x03extSI");
-        let pad_len: usize = 4094 - 10 - 14; // header before raw bytes = 10 + pad_len + 14 = 4094
+        let pad_len: usize = 4094 - 10 - 14;
         straddle.extend_from_slice(&(pad_len as i16).to_be_bytes());
         straddle.extend(std::iter::repeat_n(b'p', pad_len));
         straddle.extend_from_slice(b"U\x03raw[$U#l");

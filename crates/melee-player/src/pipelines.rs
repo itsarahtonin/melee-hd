@@ -525,26 +525,38 @@ fn is_unsupported_lock_error(err: &std::io::Error) -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockFail {
+    Retryable,
+    #[cfg(unix)]
+    NoLocks,
+}
+
 fn classify_try_lock(
     file: std::fs::File,
     result: Result<(), std::fs::TryLockError>,
-) -> Result<Option<std::fs::File>, ()> {
+) -> Result<Option<std::fs::File>, LockFail> {
     match result {
         Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(LockFail::Retryable),
         Err(std::fs::TryLockError::Error(e)) if is_unsupported_lock_error(&e) => Ok(None),
-        Err(std::fs::TryLockError::Error(_)) => Err(()),
+        #[cfg(unix)]
+        Err(std::fs::TryLockError::Error(e)) if e.raw_os_error() == Some(libc::ENOLCK) => {
+            Err(LockFail::NoLocks)
+        }
+        Err(std::fs::TryLockError::Error(_)) => Err(LockFail::Retryable),
     }
 }
 
 /// Non-blocking exclusive advisory lock over the pipeline-list directory so concurrent player
 /// processes serialize read-merge-write updates to `pipelines.bin` and `specialized-pipelines.bin`
 /// without ever stalling the player thread on a renderer switch. Returns `Ok(None)` only when
-/// locking is explicitly unsupported on the underlying filesystem, and `Err(())` when contended
-/// (`WouldBlock`) or on any other I/O error so callers stash pending lists for retry.
-fn lock_list_dir(dir: &Path) -> Result<Option<std::fs::File>, ()> {
+/// locking is explicitly unsupported on the underlying filesystem, `Err(LockFail::NoLocks)` on
+/// Unix `ENOLCK`, and `Err(LockFail::Retryable)` when contended (`WouldBlock`) or on any other
+/// I/O error so callers stash pending lists for retry.
+fn lock_list_dir(dir: &Path) -> Result<Option<std::fs::File>, LockFail> {
     if std::fs::create_dir_all(dir).is_err() {
-        return Err(());
+        return Err(LockFail::Retryable);
     }
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
@@ -553,7 +565,7 @@ fn lock_list_dir(dir: &Path) -> Result<Option<std::fs::File>, ()> {
         .truncate(false)
         .open(dir.join(".pipelines.lock"))
     else {
-        return Err(());
+        return Err(LockFail::Retryable);
     };
     let res = file.try_lock();
     classify_try_lock(file, res)
@@ -562,21 +574,29 @@ fn lock_list_dir(dir: &Path) -> Result<Option<std::fs::File>, ()> {
 fn lock_list_dir_for(
     dir: &Path,
     wait_budget: std::time::Duration,
-) -> Result<Option<std::fs::File>, ()> {
-    if let Ok(f) = lock_list_dir(dir) {
-        return Ok(f);
-    }
+) -> Result<Option<std::fs::File>, LockFail> {
+    let mut last = match lock_list_dir(dir) {
+        Ok(f) => return Ok(f),
+        Err(e) => e,
+    };
     if wait_budget.is_zero() {
-        return Err(());
+        return Err(last);
     }
     let deadline = std::time::Instant::now() + wait_budget;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
-        if let Ok(f) = lock_list_dir(dir) {
-            return Ok(f);
+        match lock_list_dir(dir) {
+            Ok(f) => return Ok(f),
+            Err(e) => last = e,
         }
     }
-    Err(())
+    // Persistent `ENOLCK` across the exit retry budget (e.g. an NFS mount without `lockd`)
+    // falls back to an unlocked atomic tmp+rename write so pipeline lists are not lost every run.
+    #[cfg(unix)]
+    if last == LockFail::NoLocks {
+        return Ok(None);
+    }
+    Err(last)
 }
 
 struct PendingLists {
@@ -1429,14 +1449,15 @@ mod tests {
                 ),
                 Ok(None)
             ));
-            assert!(
+            assert_eq!(
                 classify_try_lock(
                     open(),
                     Err(std::fs::TryLockError::Error(
                         std::io::Error::from_raw_os_error(libc::ENOLCK)
                     ))
                 )
-                .is_err()
+                .err(),
+                Some(LockFail::NoLocks)
             );
         }
 

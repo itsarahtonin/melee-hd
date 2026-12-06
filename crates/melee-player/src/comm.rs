@@ -1031,9 +1031,12 @@ fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveRea
                 stamp: ReplayStamp::from_metadata(&meta),
             });
         }
-        Err(crate::recordings::ReadStampedError::TooLarge(file, meta, _)) => {
+        Err(crate::recordings::ReadStampedError::TooLarge(file, meta, max)) => {
+            // Only cache `Failed` when the stamped handle still exceeds `max`; if the file was
+            // truncated or replaced back within the cap before the post-read stat, leave `stamp`
+            // as `None` so the next poll retries the now-valid file.
             return Err(LiveReadError::Failed {
-                stamp: ReplayStamp::from_file_and_meta(&file, &meta),
+                stamp: ReplayStamp::from_file_and_meta(&file, &meta).filter(|s| s.len > max),
             });
         }
     };
