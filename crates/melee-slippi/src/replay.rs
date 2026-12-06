@@ -1278,12 +1278,16 @@ impl Replay {
 
     fn parse_inner(file: &[u8], keep_events: bool) -> Result<Self, ReplayError> {
         let file = &*crate::slpz::slp(file)?;
-        let (raw, raw_live) = if file.first() == Some(&event::PAYLOAD_SIZES) {
-            (file, false)
+        let (raw, raw_live, header) = if file.first() == Some(&event::PAYLOAD_SIZES) {
+            (file, false, None)
         } else {
             let header = crate::metadata::parse_raw_header(file).ok_or(ReplayError::NotSlippi)?;
             let end = header.raw_end.map_or(file.len(), |e| e.min(file.len()));
-            (&file[header.raw_offset..end], header.raw_end.is_none())
+            (
+                &file[header.raw_offset..end],
+                header.raw_end.is_none(),
+                Some(header),
+            )
         };
         let mut replay = Replay {
             header: vec![0; GAME_INFO_HEADER_WORDS],
@@ -1306,7 +1310,20 @@ impl Replay {
         if !has_game_start {
             return Err(ReplayError::Truncated);
         }
-        let (unlocks, played_on) = crate::metadata::unlocks_and_played_on(file);
+        let (unlocks, played_on) = match header {
+            Some(h) if h.leading_meta.is_some() => h.leading_meta.unwrap(),
+            Some(h) => match h.raw_end {
+                Some(raw_end) if raw_end <= file.len() => {
+                    crate::metadata::parse_trailing_unlocks_and_played_on(
+                        &file[raw_end..],
+                        h.trailing_header,
+                    )
+                    .unwrap_or((None, None))
+                }
+                _ => (None, None),
+            },
+            None => (None, None),
+        };
         replay.unlocks = unlocks;
         replay.played_on = played_on;
         Ok(replay)
@@ -2863,6 +2880,28 @@ mod tests {
         let (live, _parser) = LiveParser::start(&slp).unwrap();
         assert_eq!(live.played_on.as_deref(), Some("ssbm-rs"));
         assert!(!live.raw_live);
+
+        // Unfinished live replay (raw len == 0) with leading metadata before `raw`: static
+        // `Replay::parse` and `LiveParser::start` must both preserve leading `played_on`.
+        let mut live_leading = vec![b'{', b'#', b'U', 2];
+        live_leading.extend_from_slice(&[b'U', 8]);
+        live_leading.extend_from_slice(b"metadata");
+        live_leading.extend_from_slice(&[b'{', b'#', b'U', 1, b'U', 8]);
+        live_leading.extend_from_slice(b"playedOn");
+        live_leading.extend_from_slice(&[b'S', b'U', 7]);
+        live_leading.extend_from_slice(b"ssbm-rs");
+        live_leading.extend_from_slice(&[b'U', 3]);
+        live_leading.extend_from_slice(b"raw");
+        live_leading.extend_from_slice(b"[$U#l");
+        live_leading.extend_from_slice(&0u32.to_be_bytes());
+        live_leading.extend_from_slice(&raw);
+
+        let parsed_live = Replay::parse(&live_leading).unwrap();
+        let (stream_live, _) = LiveParser::start(&live_leading).unwrap();
+        assert!(parsed_live.raw_live);
+        assert!(stream_live.raw_live);
+        assert_eq!(parsed_live.played_on.as_deref(), Some("ssbm-rs"));
+        assert_eq!(stream_live.played_on.as_deref(), Some("ssbm-rs"));
     }
 
     /// A live counted-root `.slp` (`{#U\x02` with `raw` first and `metadata` second, starting with
