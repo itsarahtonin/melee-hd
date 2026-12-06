@@ -91,7 +91,7 @@ pub(crate) fn driver_data() -> Option<Vec<u8>> {
 /// Returns freed glibc heap pages to the OS after large transient allocations drop (saving
 /// `driver-pipelines.bin`, finishing drawing ahead, etc.).
 pub(crate) fn trim_heap() {
-    #[cfg(target_env = "gnu")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         let _ = libc::malloc_trim(0);
     }
@@ -509,35 +509,46 @@ fn rename_cache_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Non-blocking exclusive advisory lock over the pipeline-list directory so concurrent player
 /// processes serialize read-merge-write updates to `pipelines.bin` and `specialized-pipelines.bin`
-/// without ever stalling the player thread on a renderer switch.
-fn lock_list_dir(dir: &Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(dir).ok()?;
-    let file = std::fs::OpenOptions::new()
+/// without ever stalling the player thread on a renderer switch. Returns `Ok(None)` when locking
+/// is unsupported on the underlying filesystem, and `Err(())` when contended (`WouldBlock`).
+fn lock_list_dir(dir: &Path) -> Result<Option<std::fs::File>, ()> {
+    if std::fs::create_dir_all(dir).is_err() {
+        return Err(());
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(dir.join(".pipelines.lock"))
-        .ok()?;
-    file.try_lock().ok()?;
-    Some(file)
+    else {
+        return Err(());
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+    }
 }
 
-fn lock_list_dir_for(dir: &Path, wait_budget: std::time::Duration) -> Option<std::fs::File> {
-    if let Some(f) = lock_list_dir(dir) {
-        return Some(f);
+fn lock_list_dir_for(
+    dir: &Path,
+    wait_budget: std::time::Duration,
+) -> Result<Option<std::fs::File>, ()> {
+    if let Ok(f) = lock_list_dir(dir) {
+        return Ok(f);
     }
     if wait_budget.is_zero() {
-        return None;
+        return Err(());
     }
     let deadline = std::time::Instant::now() + wait_budget;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
-        if let Some(f) = lock_list_dir(dir) {
-            return Some(f);
+        if let Ok(f) = lock_list_dir(dir) {
+            return Ok(f);
         }
     }
-    None
+    Err(())
 }
 
 struct PendingLists {
@@ -586,7 +597,7 @@ fn persist_lists(
     let Some(dir) = lists_dir() else {
         return;
     };
-    let Some(_lock) = lock_list_dir_for(&dir, wait_budget) else {
+    let Ok(_lock) = lock_list_dir_for(&dir, wait_budget) else {
         stash_pending(keys, specialized, failed_keys, failed_specialized);
         return;
     };
@@ -1263,12 +1274,12 @@ mod tests {
         // `lock_list_dir` is non-blocking so a contended lock never stalls a renderer switch.
         let held = lock_list_dir(&dir).expect("acquire initial pipelines lock");
         assert!(
-            lock_list_dir(&dir).is_none(),
-            "contended lock_list_dir must return None immediately instead of blocking"
+            lock_list_dir(&dir).is_err(),
+            "contended lock_list_dir must return Err immediately instead of blocking"
         );
         drop(held);
         assert!(
-            lock_list_dir(&dir).is_some(),
+            lock_list_dir(&dir).is_ok(),
             "lock_list_dir must succeed again once the lock is released"
         );
 

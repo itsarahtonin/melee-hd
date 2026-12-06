@@ -5331,10 +5331,9 @@ impl ApplicationHandler for App {
     /// rest go after `run_app` returns.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(f) = &mut self.front {
-            f.panel
-                .phob
-                .take_all_calibrations(self.inputs.adapter.as_deref());
-            f.panel.phob.flush_pending_saves_now();
+            let adapter = self.inputs.adapter.as_deref();
+            f.panel.phob.take_all_calibrations(adapter);
+            f.panel.phob.flush_pending_saves_now(adapter);
         }
         self.drain_loading();
         end_feedback(&mut self.shown);
@@ -5345,10 +5344,9 @@ impl ApplicationHandler for App {
             return;
         }
         if let Some(f) = &mut self.front {
-            f.panel
-                .phob
-                .take_all_calibrations(self.inputs.adapter.as_deref());
-            f.panel.phob.flush_pending_saves();
+            let adapter = self.inputs.adapter.as_deref();
+            f.panel.phob.take_all_calibrations(adapter);
+            f.panel.phob.flush_pending_saves(adapter);
         }
         if self.lose_at.is_some_and(|t| self.ticks >= t) {
             self.lose_at = None;

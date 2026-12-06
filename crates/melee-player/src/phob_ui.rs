@@ -211,6 +211,9 @@ struct PendingSave {
     a: bool,
     c: bool,
     settings: bool,
+    /// True while queued by an active slider drag so background flushes debounce until pointer
+    /// release (or quiet pause).
+    dragging: bool,
 }
 
 /// The PhobGCC workspace state: profiles, per-port assignments, and live diagnostic state.
@@ -582,20 +585,70 @@ impl PhobPanel {
     }
 
     fn mark_pending(&mut self, name: &str, a: bool, c: bool, settings: bool) {
-        let now = std::time::Instant::now();
+        self.mark_pending_at(name, a, c, settings, std::time::Instant::now(), false);
+    }
+
+    fn mark_pending_at(
+        &mut self,
+        name: &str,
+        a: bool,
+        c: bool,
+        settings: bool,
+        retry_at: std::time::Instant,
+        dragging: bool,
+    ) {
         let entry = self
             .pending_saves
             .entry(name.to_owned())
             .or_insert(PendingSave {
-                retry_at: now,
+                retry_at,
                 a: false,
                 c: false,
                 settings: false,
+                dragging,
             });
-        entry.retry_at = now;
+        entry.retry_at = retry_at;
         entry.a |= a;
         entry.c |= c;
         entry.settings |= settings;
+        entry.dragging = dragging;
+    }
+
+    /// Promotes any drag-deferred pending saves to due immediately once the pointer is released.
+    fn release_drag_saves(&mut self) {
+        let now = std::time::Instant::now();
+        for p in self.pending_saves.values_mut() {
+            if p.dragging {
+                p.dragging = false;
+                p.retry_at = now;
+            }
+        }
+    }
+
+    /// Pushes `name`'s current stick calibrations (`a`, `c`) to all active adapter ports running
+    /// `name` (optionally excluding `skip_port`) whose processor revision still matches `self.saved`,
+    /// so adopted or sibling calibrations reach live controllers without interrupting an active
+    /// calibration.
+    fn sync_calibrations_to_adapter(
+        &self,
+        name: &str,
+        skip_port: Option<usize>,
+        adapter: Option<&Adapter>,
+    ) {
+        let (Some(adapter), Some(stored)) = (adapter, self.profiles.get(name)) else {
+            return;
+        };
+        let (a, c) = (stored.a, stored.c);
+        for (i, p) in self.ports.iter().enumerate() {
+            if skip_port != Some(i) && p.on && p.profile == name {
+                let expected_rev = self.saved[i];
+                adapter.phob(i, |proc| {
+                    if proc.revision() == expected_rev {
+                        proc.sync_sibling_calibrations(a, c);
+                    }
+                });
+            }
+        }
     }
 
     fn save_ports_locked(&self, _lock: &Option<std::fs::File>, ports: &[Port; 4]) -> bool {
@@ -1226,33 +1279,22 @@ impl PhobPanel {
             if let Some(c) = new_c {
                 stored.c = c;
             }
-            let updated = stored.clone();
-            if let Some(a) = adapter {
-                for (i, p) in self.ports.iter().enumerate() {
-                    if i != port && p.on && p.profile == old_name {
-                        let expected_rev = self.saved[i];
-                        a.phob(i, |proc| {
-                            if proc.revision() == expected_rev {
-                                proc.sync_sibling_calibrations(updated.a, updated.c);
-                            }
-                        });
-                    }
-                }
-            }
+            self.sync_calibrations_to_adapter(old_name, Some(port), adapter);
             self.mark_pending(old_name, new_a.is_some(), new_c.is_some(), false);
-            self.flush_pending_saves();
+            self.flush_pending_saves(adapter);
         }
     }
 
-    /// Retries any profile whose calibration save previously failed (independent of which port or
-    /// tab is currently shown).
-    pub(crate) fn flush_pending_saves(&mut self) {
-        self.flush_pending_saves_inner(false);
+    /// Retries any profile whose calibration or settings save previously failed or finished a
+    /// slider drag, pushing any adopted on-disk calibrations to `adapter`.
+    pub(crate) fn flush_pending_saves(&mut self, adapter: Option<&Adapter>) {
+        self.flush_pending_saves_inner(false, adapter);
     }
 
-    /// Retries all pending calibration saves immediately regardless of backoff (for clean exit).
-    pub(crate) fn flush_pending_saves_now(&mut self) {
-        self.flush_pending_saves_inner(true);
+    /// Retries all pending calibration/settings saves immediately regardless of backoff (for clean
+    /// exit).
+    pub(crate) fn flush_pending_saves_now(&mut self, adapter: Option<&Adapter>) {
+        self.flush_pending_saves_inner(true, adapter);
         if !self.pending_saves.is_empty() {
             let names: Vec<&str> = self.pending_saves.keys().map(String::as_str).collect();
             eprintln!(
@@ -1262,7 +1304,7 @@ impl PhobPanel {
         }
     }
 
-    fn flush_pending_saves_inner(&mut self, force: bool) {
+    fn flush_pending_saves_inner(&mut self, force: bool, adapter: Option<&Adapter>) {
         const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
         if self.pending_saves.is_empty() {
             return;
@@ -1277,14 +1319,20 @@ impl PhobPanel {
         for (name, pend) in due {
             if !self.profiles.contains_key(&name) {
                 self.pending_saves.remove(&name);
-            } else if !self
-                .save_profile_merged(&name, pend.a, pend.c, pend.settings, !force)
-                .0
-            {
-                if let Some(entry) = self.pending_saves.get_mut(&name) {
-                    entry.retry_at = now + RETRY_DELAY;
+            } else {
+                let (ok, cal_adopted) =
+                    self.save_profile_merged(&name, pend.a, pend.c, pend.settings, !force);
+                if ok {
+                    if cal_adopted {
+                        self.sync_calibrations_to_adapter(&name, None, adapter);
+                    }
+                } else {
+                    if let Some(entry) = self.pending_saves.get_mut(&name) {
+                        entry.retry_at = now + RETRY_DELAY;
+                        entry.dragging = false;
+                    }
+                    self.save_error = Some(Text::PhobSaveFailed);
                 }
-                self.save_error = Some(Text::PhobSaveFailed);
             }
         }
         if self.pending_saves.is_empty() {
@@ -1312,32 +1360,23 @@ impl PhobPanel {
     /// non-visible port or tab is never dropped on exit or overwritten by a sibling port update.
     /// Reads only the integer revision under the adapter lock on the common unchanged path.
     pub(crate) fn take_all_calibrations(&mut self, adapter: Option<&Adapter>) {
-        if let Some(adapter) = adapter {
+        if let Some(a) = adapter {
             let mut changed_profiles: BTreeMap<String, (bool, bool)> = BTreeMap::new();
             for port in 0..4 {
-                if let Some((name, dirty_a, dirty_c)) = self.take_calibration(port, adapter) {
+                if let Some((name, dirty_a, dirty_c)) = self.take_calibration(port, a) {
                     let entry = changed_profiles.entry(name).or_insert((false, false));
                     entry.0 |= dirty_a;
                     entry.1 |= dirty_c;
                 }
             }
             for (name, (dirty_a, dirty_c)) in changed_profiles {
-                if let Some(stored) = self.profiles.get(&name).cloned() {
-                    for (i, p) in self.ports.iter().enumerate() {
-                        if p.on && p.profile == name {
-                            let expected_rev = self.saved[i];
-                            adapter.phob(i, |proc| {
-                                if proc.revision() == expected_rev {
-                                    proc.sync_sibling_calibrations(stored.a, stored.c);
-                                }
-                            });
-                        }
-                    }
+                if self.profiles.contains_key(&name) {
+                    self.sync_calibrations_to_adapter(&name, None, adapter);
                     self.mark_pending(&name, dirty_a, dirty_c, false);
                 }
             }
         }
-        self.flush_pending_saves();
+        self.flush_pending_saves(adapter);
     }
 
     /// Picks up a calibration `port`'s processor finished, merging only the newly calibrated
@@ -1479,7 +1518,10 @@ impl PhobPanel {
             self.deleting = None;
         }
 
-        self.flush_pending_saves();
+        if !ui.ctx().egui_is_using_pointer() {
+            self.release_drag_saves();
+        }
+        self.flush_pending_saves(None);
         self.show_rename_or_delete_bar(ui, None, None);
 
         let name = self.offline_profile.clone();
@@ -1489,6 +1531,9 @@ impl PhobPanel {
 
     /// Two-pane live PhobGCC workspace for adapter port `port` (0..4).
     pub fn show(&mut self, ui: &mut egui::Ui, port: usize, adapter: Option<&Adapter>) {
+        if !ui.ctx().egui_is_using_pointer() {
+            self.release_drag_saves();
+        }
         self.take_all_calibrations(adapter);
 
         let on = self.ports[port].on;
@@ -2092,10 +2137,19 @@ impl PhobPanel {
         }
 
         if profile.settings != before {
-            // Defer disk persistence while dragging a slider so dragging never does 60/s locked
-            // read-merge-writes or stalls the UI; `flush_pending_saves` persists on release.
+            const DRAG_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+            // Debounce disk persistence while dragging a slider so dragging never does 60/s locked
+            // read-merge-writes or stalls the UI; `release_drag_saves` promotes it immediately on
+            // pointer release.
             if ui.ctx().egui_is_using_pointer() {
-                self.mark_pending(name, false, false, true);
+                self.mark_pending_at(
+                    name,
+                    false,
+                    false,
+                    true,
+                    std::time::Instant::now() + DRAG_DEBOUNCE,
+                    true,
+                );
                 self.push(name, adapter, true);
             } else {
                 let (ok, cal_adopted) = self.save_profile_merged(name, false, false, true, false);
@@ -2104,20 +2158,8 @@ impl PhobPanel {
                     self.save_error = Some(Text::PhobSaveFailed);
                 }
                 self.push(name, adapter, true);
-                if cal_adopted
-                    && let (Some(adapter), Some(stored)) = (adapter, self.profiles.get(name))
-                {
-                    let (a, c) = (stored.a, stored.c);
-                    for (i, p) in self.ports.iter().enumerate() {
-                        if p.on && p.profile == name {
-                            let expected_rev = self.saved[i];
-                            adapter.phob(i, |proc| {
-                                if proc.revision() == expected_rev {
-                                    proc.sync_sibling_calibrations(a, c);
-                                }
-                            });
-                        }
-                    }
+                if cal_adopted {
+                    self.sync_calibrations_to_adapter(name, None, adapter);
                 }
             }
         }
@@ -3917,7 +3959,7 @@ mod tests {
         let held_lock = open_rename_lock(&dir).unwrap();
         held_lock.lock().unwrap();
         let t0 = std::time::Instant::now();
-        panel.flush_pending_saves();
+        panel.flush_pending_saves(None);
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(250),
             "nonblocking flush must fail fast on WouldBlock without blocking gameplay"
@@ -3928,12 +3970,50 @@ mod tests {
         );
         drop(held_lock);
 
-        panel.flush_pending_saves_now();
+        panel.flush_pending_saves_now(None);
         assert!(panel.pending_saves.is_empty());
         let reloaded = PhobPanel::load(dir.clone());
         assert_eq!(
             reloaded.profiles.get("Alpha").unwrap().settings.x_snapback,
             5
+        );
+
+        // Drag-deferred saves must NOT flush while `dragging` is active before debounce expires,
+        // and MUST flush immediately once `release_drag_saves()` promotes them.
+        panel.profiles.get_mut("Alpha").unwrap().settings.x_snapback = 8;
+        panel.mark_pending_at(
+            "Alpha",
+            false,
+            false,
+            true,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            true,
+        );
+        panel.flush_pending_saves(None);
+        assert!(
+            panel.pending_saves.contains_key("Alpha"),
+            "drag-deferred save must remain pending while pointer is still held"
+        );
+        assert_eq!(
+            PhobPanel::load(dir.clone())
+                .profiles
+                .get("Alpha")
+                .unwrap()
+                .settings
+                .x_snapback,
+            5
+        );
+        panel.release_drag_saves();
+        panel.flush_pending_saves(None);
+        assert!(panel.pending_saves.is_empty());
+        assert_eq!(
+            PhobPanel::load(dir.clone())
+                .profiles
+                .get("Alpha")
+                .unwrap()
+                .settings
+                .x_snapback,
+            8
         );
 
         let _ = std::fs::remove_dir_all(&dir);

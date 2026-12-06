@@ -102,18 +102,20 @@ fn try_acquire_lock(folder: &std::path::Path, wait: Duration) -> Result<Option<s
     }
 }
 
-/// Runs one serialized update check against `folder`. If a sibling instance holds `update.lock`
-/// beyond `wait`, falls back to reading any cached `update.txt` without making a network request
-/// so a second launch still displays a known newer release notice.
+/// Runs one serialized update check against `folder`, sampling the clock via `now_fn` AFTER
+/// acquiring `update.lock` so a delayed launch never mistakes a newer sibling timestamp for a
+/// clock rollback. If a sibling instance holds `update.lock` beyond `wait`, falls back to reading
+/// any cached `update.txt` without making a network request.
 fn run_serialized(
     folder: &std::path::Path,
-    now: u64,
+    now_fn: impl FnOnce() -> u64,
     running: &str,
     wait: Duration,
     fetch: impl FnOnce() -> Result<String, String>,
 ) -> Outcome {
     match try_acquire_lock(folder, wait) {
         Ok(_lock) => {
+            let now = now_fn();
             let kept = std::fs::read_to_string(folder.join(FILE))
                 .ok()
                 .map_or_else(Kept::default, |t| Kept::parse(&t));
@@ -157,13 +159,18 @@ pub fn start(on: bool) -> Notice {
     let thread = std::thread::Builder::new()
         .name("update check".into())
         .spawn(move || {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
             let folder = crate::settings::folder();
-            let out = run_serialized(&folder, now, VERSION, Duration::from_secs(5), || {
-                fetch(&agent(true), &api_url())
-            });
+            let out = run_serialized(
+                &folder,
+                || {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs())
+                },
+                VERSION,
+                Duration::from_secs(5),
+                || fetch(&agent(true), &api_url()),
+            );
             if let Some(line) = out.log {
                 eprintln!("{line}");
             }
@@ -767,10 +774,16 @@ mod tests {
             .expect("first lock should succeed")
             .expect("lock file should be held on supported filesystems");
         let mut called = false;
-        let blocked = run_serialized(&dir, 1_000_000, "0.1.0", Duration::ZERO, || {
-            called = true;
-            Ok(answer("v0.3.0"))
-        });
+        let blocked = run_serialized(
+            &dir,
+            || 1_000_000,
+            "0.1.0",
+            Duration::ZERO,
+            || {
+                called = true;
+                Ok(answer("v0.3.0"))
+            },
+        );
         assert!(!blocked.asked);
         assert!(
             !called,
@@ -783,18 +796,28 @@ mod tests {
         );
         drop(held);
 
-        let first = run_serialized(&dir, 1_000_000, "0.1.0", Duration::ZERO, || {
-            Ok(answer("v0.2.5"))
-        });
+        let first = run_serialized(
+            &dir,
+            || 1_000_000,
+            "0.1.0",
+            Duration::ZERO,
+            || Ok(answer("v0.2.5")),
+        );
         assert!(first.asked);
         assert_eq!(first.newer.as_ref().map(|r| r.tag.as_str()), Some("v0.2.5"));
 
         // Second run within the day reads the persisted `update.txt` under the lock and skips fetch.
         let mut called_again = false;
-        let second = run_serialized(&dir, 1_000_060, "0.1.0", Duration::ZERO, || {
-            called_again = true;
-            Ok(answer("v0.3.0"))
-        });
+        let second = run_serialized(
+            &dir,
+            || 1_000_060,
+            "0.1.0",
+            Duration::ZERO,
+            || {
+                called_again = true;
+                Ok(answer("v0.3.0"))
+            },
+        );
         assert!(!second.asked);
         assert!(!called_again);
         assert_eq!(

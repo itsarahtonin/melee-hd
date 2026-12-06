@@ -103,10 +103,15 @@ impl Pace {
         (s.playing, s.paused)
     }
 
-    /// Waits while `step_at` still says [`Step::Wait`] and the thread is not cancelled.
-    fn wait_while_far_ahead(&self, tick: u32, catching: bool) {
+    /// Waits while `step_at` still says [`Step::Wait`], the pause state matches `was_paused`, and
+    /// the thread is not cancelled. Returning on pause transitions lets the caller immediately
+    /// release or re-engage `ListsHeld` when the user pauses while draw-ahead is already waiting.
+    fn wait_while_far_ahead(&self, tick: u32, catching: bool, was_paused: bool) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !s.cancelled && step_at(tick, s.playing, s.paused, catching) == Step::Wait {
+        while !s.cancelled
+            && s.paused == was_paused
+            && step_at(tick, s.playing, s.paused, catching) == Step::Wait
+        {
             s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -394,7 +399,7 @@ pub fn start(
                             {
                                 h.pause();
                             }
-                            paced.wait_while_far_ahead(d.tick, catching);
+                            paced.wait_while_far_ahead(d.tick, catching, paused);
                             if paused
                                 && !p.cancelled()
                                 && let Some(h) = held.as_mut()
@@ -596,5 +601,21 @@ mod tests {
         assert!(matches!(ahead.take(), Take::Waiting));
         drop(tx);
         assert!(matches!(ahead.take(), Take::Failed));
+    }
+
+    #[test]
+    fn wait_while_far_ahead_wakes_on_pause_transition() {
+        let pace = Arc::new(Pace::default());
+        pace.set(0, false);
+        let p2 = pace.clone();
+        let handle = std::thread::spawn(move || {
+            p2.wait_while_far_ahead(MAX_LEAD + 10, false, false);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        // Pausing while still far ahead must wake and return so the outer loop can pause `ListsHeld`.
+        pace.set(0, true);
+        handle
+            .join()
+            .expect("wait_while_far_ahead must wake on pause");
     }
 }

@@ -331,7 +331,8 @@ fn read_at(f: &mut (impl Read + Seek), at: u64, n: u64) -> std::io::Result<Vec<u
 /// [`read`] from a file's bytes, a `.slp`'s or a `.slpz`'s.
 fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
     let e = |e: std::io::Error| e.to_string();
-    let head = read_at(&mut f, 0, HEAD as u64).map_err(e)?;
+    const MAX_HEADER_READ: u64 = 128 * 1024;
+    let mut head = read_at(&mut f, 0, HEAD as u64).map_err(e)?;
     if let Some(s) = melee_slippi::slpz::sections(&head) {
         // The payload sizes and the game start, a bare event stream's first events, then the
         // metadata, as a `.slp` holds them. Also verify the compressed events section starts
@@ -367,13 +368,33 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
         let tail = read_at(&mut f, s.metadata.start as u64, meta_len as u64).map_err(e)?;
         return summarize(&raw, &tail);
     }
+    // If a UBJSON root has leading metadata (or other keys) pushing `raw` or Game Start past
+    // `HEAD` (4 KiB), perform a single bounded larger header read so playback and the Recordings
+    // browser agree on valid metadata-first replays without penalizing ordinary `.slp` files.
+    let needs_more = head.first() == Some(&b'{')
+        && head.len() == HEAD
+        && match raw_of(&head) {
+            None => true,
+            Some((at, _, Some(_))) => head.len().saturating_sub(at) < HEAD,
+            Some(_) => false,
+        };
+    if needs_more {
+        head = read_at(&mut f, 0, MAX_HEADER_READ).map_err(e)?;
+    }
     let mut tail = Vec::new();
-    if let Some((at, Some(len), None)) = raw_of(&head) {
-        let end = (at as u64).saturating_add(len);
-        let size = f.seek(SeekFrom::End(0)).map_err(e)?;
-        if size > end {
-            tail = read_at(&mut f, end, TAIL).map_err(e)?;
+    match raw_of(&head) {
+        Some((at, Some(len), None)) => {
+            let end = (at as u64).saturating_add(len);
+            let size = f.seek(SeekFrom::End(0)).map_err(e)?;
+            if size > end {
+                tail = read_at(&mut f, end, TAIL).map_err(e)?;
+            }
         }
+        Some((at, _, Some(meta_range))) if head.len().saturating_sub(at) < HEAD => {
+            let raw_head = read_at(&mut f, at as u64, HEAD as u64).map_err(e)?;
+            return summarize(&raw_head, &head[meta_range]);
+        }
+        _ => {}
     }
     summarize(&head, &tail)
 }
@@ -2535,5 +2556,31 @@ mod tests {
         assert_eq!(sum.last_frame, Some(1234));
         assert_eq!(sum.names, vec!["Sarah"]);
         assert!(sum.stage.contains("Final Destination"), "{}", sum.stage);
+
+        // Extend leading metadata past `HEAD` (4 KiB) so `raw` starts beyond the fast 4 KiB read.
+        let pad = "x".repeat(5000);
+        let mut big_leading = Vec::new();
+        big_leading.extend_from_slice(b"{#U\x02");
+        big_leading.extend_from_slice(b"U\x08metadata{");
+        big_leading.extend_from_slice(b"U\x03padSI");
+        big_leading.extend_from_slice(&(pad.len() as i16).to_be_bytes());
+        big_leading.extend_from_slice(pad.as_bytes());
+        big_leading.extend_from_slice(b"U\x09lastFramel");
+        big_leading.extend_from_slice(&5678i32.to_be_bytes());
+        big_leading.extend_from_slice(b"U\x07netplaySU\x05Sarah");
+        big_leading.push(b'}');
+        big_leading.extend_from_slice(b"U\x03raw[$U#l");
+        big_leading.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        big_leading.extend_from_slice(raw);
+
+        let big_sum = read_from(std::io::Cursor::new(&big_leading))
+            .expect("recordings browser must accept >4 KiB leading-metadata replay");
+        assert_eq!(big_sum.last_frame, Some(5678));
+        assert_eq!(big_sum.names, vec!["Sarah"]);
+        assert!(
+            big_sum.stage.contains("Final Destination"),
+            "{}",
+            big_sum.stage
+        );
     }
 }

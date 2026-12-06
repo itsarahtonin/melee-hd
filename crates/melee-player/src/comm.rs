@@ -490,13 +490,13 @@ impl Settings {
 /// or rejected replay files are not re-read and re-parsed on every poll (or twice in queue mode).
 enum BootCacheKind {
     Deferred { bytes: Vec<u8>, since: Instant },
-    Failed,
+    Failed { retry_at: Instant },
     Io { retry_at: Instant },
 }
 
 struct BootCache {
     path: String,
-    stat: Option<(u64, Option<SystemTime>)>,
+    stat: (u64, Option<SystemTime>),
     kind: BootCacheKind,
 }
 
@@ -757,20 +757,25 @@ impl Comm {
 
     fn load_game_live(&mut self) -> Option<(Replay, Option<LiveParser>)> {
         const IO_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+        const FAILED_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
         let path = self.replay_path().to_owned();
         let stat = std::fs::metadata(&path)
             .map(|m| (m.len(), m.modified().ok()))
             .ok();
         let now = Instant::now();
         let mut fallback_bytes: Option<Vec<u8>> = None;
-        if let Some(cache) = &self.defer_wait
+        if let Some(cur_stat) = stat
+            && let Some(cache) = &self.defer_wait
             && cache.path == path
-            && cache.stat == stat
+            && cache.stat == cur_stat
         {
             match &cache.kind {
-                BootCacheKind::Failed => return None,
-                BootCacheKind::Io { retry_at } if now < *retry_at => return None,
-                BootCacheKind::Io { .. } => {}
+                BootCacheKind::Failed { retry_at } | BootCacheKind::Io { retry_at }
+                    if now < *retry_at =>
+                {
+                    return None;
+                }
+                BootCacheKind::Failed { .. } | BootCacheKind::Io { .. } => {}
                 BootCacheKind::Deferred { since, .. } => {
                     if now.saturating_duration_since(*since) <= PATIENCE {
                         return None;
@@ -789,11 +794,15 @@ impl Comm {
             match Replay::parse_playback(&bytes) {
                 Ok(r) => (r, None),
                 Err(_) => {
-                    self.defer_wait = Some(BootCache {
-                        path,
-                        stat,
-                        kind: BootCacheKind::Failed,
-                    });
+                    if let Some(s) = stat {
+                        self.defer_wait = Some(BootCache {
+                            path,
+                            stat: s,
+                            kind: BootCacheKind::Failed {
+                                retry_at: now + FAILED_RETRY_BACKOFF,
+                            },
+                        });
+                    }
                     return None;
                 }
             }
@@ -804,32 +813,56 @@ impl Comm {
                     loaded
                 }
                 Err(LiveReadError::Deferred(bytes)) => {
-                    let stat = std::fs::metadata(&path)
+                    // Cache ONLY under the pre-read `stat` (and only if the file remained
+                    // unchanged during the read) so concurrent writes never hide behind a
+                    // post-read stamp, and deleted files (`stat == None`) never play stale bytes.
+                    let after_stat = std::fs::metadata(&path)
                         .map(|m| (m.len(), m.modified().ok()))
                         .ok();
-                    self.defer_wait = Some(BootCache {
-                        path,
-                        stat,
-                        kind: BootCacheKind::Deferred { bytes, since: now },
-                    });
+                    if let Some(s) = stat
+                        && after_stat == Some(s)
+                    {
+                        self.defer_wait = Some(BootCache {
+                            path,
+                            stat: s,
+                            kind: BootCacheKind::Deferred { bytes, since: now },
+                        });
+                    } else {
+                        self.defer_wait = None;
+                    }
                     return None;
                 }
                 Err(LiveReadError::Failed) => {
-                    self.defer_wait = Some(BootCache {
-                        path,
-                        stat,
-                        kind: BootCacheKind::Failed,
-                    });
+                    let after_stat = std::fs::metadata(&path)
+                        .map(|m| (m.len(), m.modified().ok()))
+                        .ok();
+                    if let Some(s) = stat
+                        && after_stat == Some(s)
+                    {
+                        self.defer_wait = Some(BootCache {
+                            path,
+                            stat: s,
+                            kind: BootCacheKind::Failed {
+                                retry_at: now + FAILED_RETRY_BACKOFF,
+                            },
+                        });
+                    } else {
+                        self.defer_wait = None;
+                    }
                     return None;
                 }
                 Err(LiveReadError::Io) => {
-                    self.defer_wait = Some(BootCache {
-                        path,
-                        stat,
-                        kind: BootCacheKind::Io {
-                            retry_at: now + IO_RETRY_BACKOFF,
-                        },
-                    });
+                    if let Some(s) = stat {
+                        self.defer_wait = Some(BootCache {
+                            path,
+                            stat: s,
+                            kind: BootCacheKind::Io {
+                                retry_at: now + IO_RETRY_BACKOFF,
+                            },
+                        });
+                    } else {
+                        self.defer_wait = None;
+                    }
                     return None;
                 }
             }
