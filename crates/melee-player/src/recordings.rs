@@ -120,8 +120,14 @@ fn raw_game_start_needed(raw: &[u8]) -> Option<usize> {
 /// the event stream).
 pub fn summarize(head: &[u8], tail: &[u8]) -> Result<Summary, String> {
     let not = || "not a Slippi replay".to_owned();
-    let (at, _, leading_meta) = raw_of(head).ok_or_else(not)?;
-    let raw = &head[at..];
+    let (at, len, leading_meta) = raw_of(head).ok_or_else(not)?;
+    let raw_end = match len {
+        Some(declared) => at
+            .saturating_add(usize::try_from(declared).unwrap_or(usize::MAX))
+            .min(head.len()),
+        None => head.len(),
+    };
+    let raw = &head[at..raw_end];
     if raw.first() != Some(&PAYLOAD_SIZES) || raw.len() < 2 {
         return Err(not());
     }
@@ -293,13 +299,29 @@ pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Regular-file read result carrying both pre- and post-read handle metadata so callers can
+/// bind OS file identity without a second open or a read/stat race.
+pub(crate) struct StampedRead {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) file: std::fs::File,
+    pub(crate) pre_meta: std::fs::Metadata,
+    pub(crate) post_meta: std::fs::Metadata,
+}
+
+/// Why [`read_regular_capped_stamped`] failed, carrying handle metadata where available so callers
+/// never reopen a rejected FIFO or oversized file.
+pub(crate) enum ReadStampedError {
+    Io(std::io::Error),
+    NotRegular(std::fs::Metadata),
+    TooLarge(std::fs::File, std::fs::Metadata, u64),
+}
+
 /// Reads a regular file up to `max_bytes` without blocking on FIFOs or unboundedly allocating on
-/// huge/sparse files, returning both the bytes and the opened file handle (so callers can bind
-/// OS file identity without a second open).
-pub(crate) fn read_regular_capped_file(
+/// huge/sparse files, returning pre- and post-read handle metadata alongside the opened handle.
+pub(crate) fn read_regular_capped_stamped(
     path: &Path,
     max_bytes: u64,
-) -> Result<(Vec<u8>, std::fs::File), ReadCappedError> {
+) -> Result<StampedRead, ReadStampedError> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -307,29 +329,42 @@ pub(crate) fn read_regular_capped_file(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let mut file = opts.open(path).map_err(ReadCappedError::Io)?;
-    let meta = file.metadata().map_err(ReadCappedError::Io)?;
-    if !meta.is_file() {
-        return Err(ReadCappedError::NotRegular);
+    let mut file = opts.open(path).map_err(ReadStampedError::Io)?;
+    let pre_meta = file.metadata().map_err(ReadStampedError::Io)?;
+    if !pre_meta.is_file() {
+        return Err(ReadStampedError::NotRegular(pre_meta));
     }
-    if meta.len() > max_bytes {
-        return Err(ReadCappedError::TooLarge(max_bytes));
+    if pre_meta.len() > max_bytes {
+        return Err(ReadStampedError::TooLarge(file, pre_meta, max_bytes));
     }
-    let mut out = Vec::with_capacity((meta.len() as usize).min(4 << 20));
+    let mut out = Vec::with_capacity((pre_meta.len() as usize).min(4 << 20));
     file.by_ref()
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)
-        .map_err(ReadCappedError::Io)?;
+        .map_err(ReadStampedError::Io)?;
     if out.len() as u64 > max_bytes {
-        return Err(ReadCappedError::TooLarge(max_bytes));
+        let meta = file.metadata().unwrap_or(pre_meta);
+        return Err(ReadStampedError::TooLarge(file, meta, max_bytes));
     }
-    Ok((out, file))
+    let post_meta = file.metadata().map_err(ReadStampedError::Io)?;
+    Ok(StampedRead {
+        bytes: out,
+        file,
+        pre_meta,
+        post_meta,
+    })
 }
 
 /// Reads a regular file up to `max_bytes` without blocking on FIFOs or unboundedly allocating on
 /// huge/sparse files.
 pub(crate) fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ReadCappedError> {
-    read_regular_capped_file(path, max_bytes).map(|(bytes, _)| bytes)
+    read_regular_capped_stamped(path, max_bytes)
+        .map(|r| r.bytes)
+        .map_err(|e| match e {
+            ReadStampedError::Io(io) => ReadCappedError::Io(io),
+            ReadStampedError::NotRegular(_) => ReadCappedError::NotRegular,
+            ReadStampedError::TooLarge(_, _, max) => ReadCappedError::TooLarge(max),
+        })
 }
 
 /// Reads a replay's summary from its file: its first bytes and its end.
@@ -389,8 +424,10 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
     // perform a single bounded larger header read so playback and the Recordings browser agree
     // without penalizing ordinary `.slp` files or metadata-first replays whose Game Start already
     // fits in the initial 4 KiB read.
+    let mut header_limit = HEAD;
     if head.first() == Some(&b'{') && head.len() == HEAD && raw_of(&head).is_none() {
         head = read_at(&mut f, 0, MAX_HEADER_READ).map_err(e)?;
+        header_limit = MAX_HEADER_READ as usize;
     }
     let mut tail = Vec::new();
     if let Some((at, len, meta_range)) = raw_of(&head) {
@@ -403,12 +440,28 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
                 tail = read_at(&mut f, end, TAIL).map_err(e)?;
             }
         }
-        let raw = &head[at..];
+        let raw_cap = len.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        let raw_end = at.saturating_add(raw_cap).min(head.len());
+        let raw = &head[at..raw_end];
         let needed = raw_game_start_needed(raw);
         let fits = needed.is_some_and(|need| raw.len() >= need);
-        if !fits && at > 0 {
-            let to_read = needed.unwrap_or(HEAD).clamp(HEAD, MAX_HEADER_READ as usize) as u64;
-            let raw_head = read_at(&mut f, at as u64, to_read).map_err(e)?;
+        let truncated_by_head =
+            head.len() >= header_limit && raw_end == head.len() && raw.len() < raw_cap;
+        if !fits && truncated_by_head {
+            let cap_u64 = len.unwrap_or(MAX_HEADER_READ).min(MAX_HEADER_READ);
+            let to_read =
+                (needed.unwrap_or(HEAD).clamp(HEAD, MAX_HEADER_READ as usize) as u64).min(cap_u64);
+            let mut raw_head = read_at(&mut f, at as u64, to_read).map_err(e)?;
+            // If the payload-sizes table straddled the initial header read, `needed` was unknown
+            // above; compute it now and extend once within `cap_u64` if Game Start is larger.
+            if needed.is_none()
+                && let Some(actual_need) = raw_game_start_needed(&raw_head)
+                && actual_need > raw_head.len()
+                && (raw_head.len() as u64) < cap_u64
+            {
+                raw_head =
+                    read_at(&mut f, at as u64, (actual_need as u64).min(cap_u64)).map_err(e)?;
+            }
             let meta = meta_range.map_or(&tail[..], |r| &head[r]);
             return summarize(&raw_head, meta);
         }
@@ -2662,6 +2715,76 @@ mod tests {
             ext_sum.stage.contains("Final Destination"),
             "{}",
             ext_sum.stage
+        );
+
+        // 5. A declared UBJSON `raw` span shorter than Game Start must never read past `raw` into
+        // trailing bytes (whether inside `HEAD` or across the `HEAD` boundary).
+        let mut short_raw = Vec::new();
+        short_raw.extend_from_slice(b"{U\x03raw[$U#l");
+        let short_len = 64u32;
+        short_raw.extend_from_slice(&short_len.to_be_bytes());
+        short_raw.extend_from_slice(&raw[..short_len as usize]);
+        // Append the remaining Game Start bytes immediately after declared `raw` as fake trailing
+        // bytes: if `raw` is not clipped to `short_len`, `summarize` would mistakenly parse them.
+        short_raw.extend_from_slice(&raw[short_len as usize..]);
+        assert!(
+            read_from(std::io::Cursor::new(&short_raw)).is_err(),
+            "declared raw span shorter than Game Start must fail rather than reading trailing bytes"
+        );
+
+        // 6. A bare event stream (`at == 0`) with a >4 KiB Game Start payload must summarize.
+        let orig_table_len = usize::from(raw[1]);
+        let orig_gs_at = 1 + orig_table_len;
+        assert_eq!(raw[orig_gs_at], GAME_START);
+        let orig_gs_size = raw_game_start_needed(raw).unwrap() - orig_gs_at - 1;
+        let padded_gs_size: u16 = 5000;
+        let mut big_bare = Vec::new();
+        big_bare.extend_from_slice(&raw[..orig_gs_at]);
+        // Patch the GAME_START size in the payload-sizes table to 5000 bytes.
+        for entry in big_bare[2..1 + orig_table_len].as_chunks_mut::<3>().0 {
+            if entry[0] == GAME_START {
+                entry[1..3].copy_from_slice(&padded_gs_size.to_be_bytes());
+            }
+        }
+        big_bare.push(GAME_START);
+        big_bare.extend_from_slice(&raw[orig_gs_at + 1..orig_gs_at + 1 + orig_gs_size]);
+        big_bare.resize(
+            big_bare.len() + usize::from(padded_gs_size) - orig_gs_size,
+            0,
+        );
+        let bare_sum = read_from(std::io::Cursor::new(&big_bare))
+            .expect("bare event stream with >4 KiB Game Start must summarize");
+        assert!(
+            bare_sum.stage.contains("Final Destination"),
+            "{}",
+            bare_sum.stage
+        );
+
+        // 7. A UBJSON file whose payload-sizes table straddles `HEAD` (4 KiB) AND whose Game Start
+        // exceeds 4 KiB must still summarize cleanly via the bounded second read.
+        let mut straddle = Vec::new();
+        // Push `raw` to start at byte 4094 (inside 4 KiB, with the payload-sizes table straddling
+        // 4096).
+        let prefix_overhead = 22; // `{U\x03extSI` (10) + `U\x03raw[$U#l` (12) + 4-byte len = 26 -> adjust exact
+        let _ = prefix_overhead;
+        straddle.extend_from_slice(b"{U\x03extSI");
+        let pad_len: usize = 4094 - 10 - 14; // header before raw bytes = 10 + pad_len + 14 = 4094
+        straddle.extend_from_slice(&(pad_len as i16).to_be_bytes());
+        straddle.extend(std::iter::repeat_n(b'p', pad_len));
+        straddle.extend_from_slice(b"U\x03raw[$U#l");
+        straddle.extend_from_slice(&(big_bare.len() as u32).to_be_bytes());
+        assert_eq!(straddle.len(), 4094);
+        straddle.extend_from_slice(&big_bare);
+        straddle.extend_from_slice(b"U\x08metadata{U\x09lastFramel");
+        straddle.extend_from_slice(&777i32.to_be_bytes());
+        straddle.extend_from_slice(b"}}");
+        let straddle_sum = read_from(std::io::Cursor::new(&straddle))
+            .expect("straddling payload table with >4 KiB Game Start must summarize");
+        assert_eq!(straddle_sum.last_frame, Some(777));
+        assert!(
+            straddle_sum.stage.contains("Final Destination"),
+            "{}",
+            straddle_sum.stage
         );
     }
 }

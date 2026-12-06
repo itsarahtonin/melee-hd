@@ -511,10 +511,14 @@ fn is_unsupported_lock_error(err: &std::io::Error) -> bool {
     if err.kind() == std::io::ErrorKind::Unsupported {
         return true;
     }
+    // On macOS, `ENOTSUP` (45) and `EOPNOTSUPP` (102) are distinct errnos and SMB/exFAT `flock`
+    // failures report `ENOTSUP`. Deliberately exclude `ENOLCK`, which can signal transient lock
+    // table exhaustion while another writer still holds a valid lock.
     #[cfg(unix)]
+    #[allow(unreachable_patterns)]
     if matches!(
         err.raw_os_error(),
-        Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS)
+        Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS)
     ) {
         return true;
     }
@@ -1414,6 +1418,27 @@ mod tests {
             )
             .is_err()
         );
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                classify_try_lock(
+                    open(),
+                    Err(std::fs::TryLockError::Error(
+                        std::io::Error::from_raw_os_error(libc::ENOTSUP)
+                    ))
+                ),
+                Ok(None)
+            ));
+            assert!(
+                classify_try_lock(
+                    open(),
+                    Err(std::fs::TryLockError::Error(
+                        std::io::Error::from_raw_os_error(libc::ENOLCK)
+                    ))
+                )
+                .is_err()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

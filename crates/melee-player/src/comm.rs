@@ -486,32 +486,51 @@ impl Settings {
     }
 }
 
-/// File identity and modification stamp captured from an opened replay handle so pre-boot caches
-/// catch same-length, same-mtime atomic replacements as well as in-place edits.
+/// File identity and modification stamp captured from an opened replay handle (or path metadata
+/// when opening would fail or block, e.g. FIFOs or locked files) so pre-boot caches catch
+/// same-length, same-mtime atomic replacements as well as in-place edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReplayStamp {
     len: u64,
     modified: SystemTime,
     file_id: Option<melee_slippi::replay::FileId>,
+    is_regular: bool,
 }
 
 impl ReplayStamp {
-    fn from_file(file: &std::fs::File) -> Option<Self> {
-        let meta = file.metadata().ok()?;
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         let modified = meta.modified().ok()?;
-        let file_id = melee_slippi::replay::metadata_file_id(&meta)
+        Some(Self {
+            len: meta.len(),
+            modified,
+            file_id: melee_slippi::replay::metadata_file_id(meta),
+            is_regular: meta.is_file(),
+        })
+    }
+
+    fn from_file_and_meta(file: &std::fs::File, meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let file_id = melee_slippi::replay::metadata_file_id(meta)
             .or_else(|| melee_slippi::replay::file_id(file));
         Some(Self {
             len: meta.len(),
             modified,
             file_id,
+            is_regular: meta.is_file(),
         })
     }
 
-    /// Checks whether `path` still refers to the same file at the same `(len, modified, file_id)`.
-    /// On Windows, where path `metadata()` lacks `FileId`, re-opens the handle at most every
-    /// [`COMM_ID_RECHECK`] (or immediately when `force_id_check` is true, e.g. before committing
-    /// deferred bytes after `PATIENCE`).
+    #[cfg(test)]
+    fn from_file(file: &std::fs::File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        Self::from_file_and_meta(file, &meta)
+    }
+
+    /// Checks whether `path` still refers to the same file at the same
+    /// `(is_regular, len, modified, file_id)`. On Windows, where path `metadata()` lacks `FileId`,
+    /// re-opens regular files at most every [`COMM_ID_RECHECK`] (or immediately when
+    /// `force_id_check` is true, e.g. before committing deferred bytes after `PATIENCE`) via
+    /// `open_regular`, never blocking on non-regular entries.
     fn matches_path(
         &self,
         path: &Path,
@@ -525,21 +544,26 @@ impl ReplayStamp {
         let Ok(modified) = meta.modified() else {
             return false;
         };
-        if meta.len() != self.len || modified != self.modified {
+        if meta.is_file() != self.is_regular || meta.len() != self.len || modified != self.modified
+        {
             return false;
         }
         let path_id = melee_slippi::replay::metadata_file_id(&meta);
         if path_id.is_some() {
             return path_id == self.file_id;
         }
-        if self.file_id.is_some()
+        if self.is_regular
+            && self.file_id.is_some()
             && (force_id_check || now.saturating_duration_since(*last_id_check) >= COMM_ID_RECHECK)
         {
             *last_id_check = now;
-            let Ok(f) = std::fs::File::open(path) else {
+            let Ok(f) = crate::recordings::open_regular(path) else {
                 return false;
             };
-            let Some(cur) = Self::from_file(&f) else {
+            let Ok(fmeta) = f.metadata() else {
+                return false;
+            };
+            let Some(cur) = Self::from_file_and_meta(&f, &fmeta) else {
                 return false;
             };
             return cur == *self;
@@ -916,16 +940,24 @@ impl Comm {
                     return None;
                 }
                 Err(LiveReadError::Io) => {
-                    if let Ok(f) = std::fs::File::open(&path)
-                        && let Some(s) = ReplayStamp::from_file(&f)
+                    // Use path metadata (never reopening) so Windows sharing violations or Unix
+                    // permission errors on regular files get the retry backoff, while non-regular
+                    // entries that fail open (e.g. directories on Windows) cache as `Failed`.
+                    if let Ok(meta) = std::fs::metadata(&path)
+                        && let Some(s) = ReplayStamp::from_metadata(&meta)
                     {
+                        let kind = if s.is_regular {
+                            BootCacheKind::Io {
+                                retry_at: now + IO_RETRY_BACKOFF,
+                            }
+                        } else {
+                            BootCacheKind::Failed
+                        };
                         self.defer_wait = Some(BootCache {
                             path,
                             stamp: s,
                             last_id_check: now,
-                            kind: BootCacheKind::Io {
-                                retry_at: now + IO_RETRY_BACKOFF,
-                            },
+                            kind,
                         });
                     } else {
                         self.defer_wait = None;
@@ -988,36 +1020,42 @@ enum LiveReadError {
 /// Reads a replay file and, when uncompressed `.slp`, returns an incremental [`LiveParser`] so
 /// subsequent live-growth polls read only newly appended bytes.
 fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveReadError> {
-    let (bytes, file) = match crate::recordings::read_regular_capped_file(
+    let sr = match crate::recordings::read_regular_capped_stamped(
         path,
         crate::recordings::MAX_REPLAY_BYTES,
     ) {
-        Ok(b) => b,
-        Err(crate::recordings::ReadCappedError::Io(_)) => return Err(LiveReadError::Io),
-        Err(
-            crate::recordings::ReadCappedError::NotRegular
-            | crate::recordings::ReadCappedError::TooLarge(_),
-        ) => {
-            let stamp = std::fs::File::open(path)
-                .ok()
-                .and_then(|f| ReplayStamp::from_file(&f));
-            return Err(LiveReadError::Failed { stamp });
+        Ok(r) => r,
+        Err(crate::recordings::ReadStampedError::Io(_)) => return Err(LiveReadError::Io),
+        Err(crate::recordings::ReadStampedError::NotRegular(meta)) => {
+            return Err(LiveReadError::Failed {
+                stamp: ReplayStamp::from_metadata(&meta),
+            });
+        }
+        Err(crate::recordings::ReadStampedError::TooLarge(file, meta, _)) => {
+            return Err(LiveReadError::Failed {
+                stamp: ReplayStamp::from_file_and_meta(&file, &meta),
+            });
         }
     };
-    let stamp = ReplayStamp::from_file(&file).filter(|s| s.len == bytes.len() as u64);
-    if melee_slippi::slpz::is_slpz(&bytes) {
-        Replay::parse_playback(&bytes)
+    let pre = ReplayStamp::from_file_and_meta(&sr.file, &sr.pre_meta);
+    let post = ReplayStamp::from_file_and_meta(&sr.file, &sr.post_meta);
+    // Only trust the stamp when pre- and post-read handle metadata agree and match the read byte
+    // count, eliminating read/stat races with concurrent writers.
+    let stamp = pre.filter(|p| Some(*p) == post && p.len == sr.bytes.len() as u64);
+    if melee_slippi::slpz::is_slpz(&sr.bytes) {
+        Replay::parse_playback(&sr.bytes)
             .map(|r| (r, None))
             .map_err(|_| LiveReadError::Failed { stamp })
     } else {
-        match LiveParser::start(&bytes) {
+        match LiveParser::start(&sr.bytes) {
             Ok((r, mut p)) => {
-                p.bind_file(&file);
+                p.bind_file(&sr.file);
                 Ok((r, Some(p)))
             }
-            Err(melee_slippi::replay::ReplayError::Truncated) => {
-                Err(LiveReadError::Deferred { bytes, stamp })
-            }
+            Err(melee_slippi::replay::ReplayError::Truncated) => Err(LiveReadError::Deferred {
+                bytes: sr.bytes,
+                stamp,
+            }),
             Err(_) => Err(LiveReadError::Failed { stamp }),
         }
     }
@@ -2957,6 +2995,86 @@ mod tests {
             !stamp1.matches_path(&target, t0, &mut last_check, true),
             "force_id_check must catch same-len, same-mtime atomic replacement"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_regular_and_locked_replays_cache_without_reopening_or_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-comm-nonreg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Directory path (non-regular on all OSes): fails promptly and caches Failed without
+        // reopening.
+        let sub = dir.join("subdir.slp");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut comm = Comm::new(dir.join("comm.json"));
+        comm.settings.mode = "normal".into();
+        comm.settings.replay = sub.to_string_lossy().into_owned();
+        assert!(comm.load_game().is_none());
+        assert!(matches!(
+            comm.defer_wait
+                .as_ref()
+                .map(|c| (&c.kind, c.stamp.is_regular)),
+            Some((BootCacheKind::Failed, false))
+        ));
+        // Second poll hits cache without panicking or clearing it.
+        assert!(comm.load_game().is_none());
+        assert!(matches!(
+            comm.defer_wait.as_ref().map(|c| &c.kind),
+            Some(BootCacheKind::Failed)
+        ));
+
+        // 2. Unix FIFO: must return promptly without blocking and cache Failed with !is_regular.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo = dir.join("pipe.slp");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+            comm.settings.replay = fifo.to_string_lossy().into_owned();
+            comm.defer_wait = None;
+            assert!(comm.load_game().is_none());
+            assert!(matches!(
+                comm.defer_wait
+                    .as_ref()
+                    .map(|c| (&c.kind, c.stamp.is_regular)),
+                Some((BootCacheKind::Failed, false))
+            ));
+            // Repeated poll hits cache without opening the FIFO.
+            assert!(comm.load_game().is_none());
+        }
+
+        // 3. Windows sharing violation: Io error still populates the 250 ms retry backoff using
+        // path metadata instead of trying to reopen the locked file.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let locked = dir.join("locked.slp");
+            std::fs::write(&locked, b"not-yet-unlocked").unwrap();
+            let _hold = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked)
+                .unwrap();
+            comm.settings.replay = locked.to_string_lossy().into_owned();
+            comm.defer_wait = None;
+            assert!(comm.load_game().is_none());
+            assert!(matches!(
+                comm.defer_wait.as_ref().map(|c| &c.kind),
+                Some(BootCacheKind::Io { .. })
+            ));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
