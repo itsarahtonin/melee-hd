@@ -2983,7 +2983,11 @@ fn aim_orbit(c: &mut Camera) {
 /// Steps the pause camera's slot (`x2C4`) in direction `dir` until it holds an awake player
 /// to look at, the target into `x308`.
 fn seek_pause_target(game: &mut Game, dir: i32) {
-    loop {
+    // `next_slot` cycles through at most 6 player slots plus `SLOT_STAGE`, so 8 steps visit every
+    // reachable slot (including the starting slot if invalid). Original Melee (`Camera_8002CB0C` /
+    // `Camera_8002CDDC`) loops forever when every fighter is asleep or lacks a camera box; stop by
+    // name instead of hanging (see `docs/melee-bugs.md`).
+    for _ in 0..8 {
         let s = i32::from(game.camera.cam.pauser_slot);
         if s != SLOT_STAGE
             && let Some(p) = slot_target(game, s)
@@ -2995,6 +2999,9 @@ fn seek_pause_target(game: &mut Game, dir: i32) {
         }
         game.camera.cam.pauser_slot = next_slot(game, s, dir) as i8;
     }
+    panic!(
+        "Melee hangs: pause camera seeks a target when every fighter is asleep or has no camera box"
+    );
 }
 
 /// The pausing player's controller drives the pause camera: L and R switch players, X and Y
@@ -4215,5 +4222,18 @@ mod playback_camera_tests {
         assert_eq!(stopped_snap.boxes.followed.as_ptr(), stopped_ptr);
         assert_eq!(stopped_snap.boxes.followed.capacity(), stopped_cap);
         assert!(!stopped_snap.boxes.following);
+    }
+
+    #[test]
+    fn seek_pause_target_stops_instead_of_hanging_without_awake_fighter() {
+        let mut g = Box::<Game>::default();
+        g.camera.cam.pauser_slot = 0;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            seek_pause_target(&mut g, 1);
+        }));
+        assert!(
+            res.is_err(),
+            "expected named hang panic when no awake fighter exists"
+        );
     }
 }

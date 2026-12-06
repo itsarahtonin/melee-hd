@@ -365,14 +365,15 @@ impl DrawPlan {
             notes |= 1 << 2;
         }
         // A z test before texturing still updates depth where the alpha test then fails: a
-        // depth pass, then color where depth now matches. Skip splitting when the depth compare is
-        // `NEVER` (0): the depth pass always rejects, so an `EQUAL` color pass would wrongly paint
-        // fragments matching the existing stored depth.
+        // depth pass, then color where depth now matches. Split only when the depth compare
+        // includes equality (`c & 2 != 0`: EQUAL, LEQUAL, GEQUAL, ALWAYS): for strict compares
+        // (`NEVER`, `LESS`, `GREATER`, `NEQUAL`), a fragment with z equal to stored z is rejected
+        // in pass 1 (leaving stored depth unchanged), so an `EQUAL` color pass would wrongly paint
+        // it.
         let early = bits(state.bp[0x43], 6, 1) != 0;
-        let two_passes = early
-            && base.depth_write
-            && base.depth_compare != Some(0)
-            && alpha_can_fail(state.bp[0xF3]);
+        let compare_includes_equal = base.depth_compare.is_some_and(|c| c & 2 != 0);
+        let two_passes =
+            early && base.depth_write && compare_includes_equal && alpha_can_fail(state.bp[0xF3]);
         let passes = if two_passes {
             [
                 PassPlan {
@@ -412,8 +413,8 @@ impl DrawPlan {
         let early = bits(state.bp[0x43], 6, 1) != 0;
         let zmode = state.bp[0x40];
         let depth_write = bits(zmode, 0, 1) != 0 && bits(zmode, 4, 1) != 0;
-        let depth_never = bits(zmode, 1, 3) == 0;
-        early && depth_write && !depth_never && alpha_can_fail(state.bp[0xF3])
+        let compare_includes_equal = bits(zmode, 1, 3) & 2 != 0;
+        early && depth_write && compare_includes_equal && alpha_can_fail(state.bp[0xF3])
     }
 
     pub(crate) fn passes(&self) -> &[PassPlan] {
@@ -697,6 +698,12 @@ impl Renderer {
         self.tev.uber_keys().map(|k| k.pack()).collect()
     }
 
+    /// Uber pipeline keys that failed compilation on this device, so persisted pipeline lists can
+    /// prune previously cached keys that fail after a driver or device change.
+    pub fn failed_pipeline_keys(&self) -> Vec<[u32; 8]> {
+        self.tev.failed_uber_keys().map(|k| k.pack()).collect()
+    }
+
     /// Makes the pipelines `keys` name, as [`Renderer::pipeline_keys`] gave them, on the shader
     /// threads, in their order, before the lists' specialized ones on a third of the threads (at
     /// once with `MELEE_TEV=0` or `sync`): a draw whose uber pipeline isn't made yet has its
@@ -731,6 +738,12 @@ impl Renderer {
     /// the next run's start ([`Renderer::warm_specialized`]).
     pub fn specialized_keys(&self) -> Vec<Vec<u32>> {
         self.tev.keys()
+    }
+
+    /// Specialized pipeline keys that failed compilation on this device, formatted identically to
+    /// [`Renderer::specialized_keys`], so persisted pipeline lists can prune broken entries.
+    pub fn failed_specialized_keys(&self) -> Vec<Vec<u32>> {
+        self.tev.failed_keys()
     }
 
     /// The words of each of [`Renderer::specialized_keys`]' entries, and a mark that changes
@@ -950,8 +963,8 @@ mod tests {
     #[test]
     fn draw_plan_splits_only_on_early_z_depth_write_and_failing_alpha() {
         let mut s = State::new();
-        // Depth test (Less, write enabled), early Z before texturing, alpha test can fail (a > 0).
-        s.bp[0x40] = 1 | (1 << 1) | (1 << 4);
+        // Depth test (LessEqual, write enabled), early Z before texturing, alpha test can fail (a > 0).
+        s.bp[0x40] = 1 | (3 << 1) | (1 << 4);
         s.bp[0x41] = 1 | (1 << 3) | (4 << 8) | (5 << 5);
         s.bp[0x43] = 1 << 6;
         s.bp[0xF3] = (4 << 16) | (7 << 19); // (a > 0) && true -> fails at a == 0
@@ -971,7 +984,22 @@ mod tests {
         assert!(!split.passes()[1].key.depth_write);
         assert!(split.passes()[1].key.blend.is_some());
 
+        // Strict depth compares (NEVER=0, LESS=1, GREATER=4, NEQUAL=5) must not split into an
+        // EQUAL color pass; equality-including compares (EQUAL=2, LEQUAL=3, GEQUAL=6, ALWAYS=7) do.
+        for cmp in 0..8u32 {
+            s.bp[0x40] = 1 | (cmp << 1) | (1 << 4);
+            let want = matches!(cmp, 2 | 3 | 6 | 7);
+            let plan = DrawPlan::of(&s, false, false, |_| true);
+            assert_eq!(plan.two_passes, want, "DrawPlan::of for cmp={cmp}");
+            assert_eq!(
+                DrawPlan::is_two_pass(&s, |_| true),
+                want,
+                "DrawPlan::is_two_pass for cmp={cmp}"
+            );
+        }
+
         // When alpha test always passes, stays single-pass.
+        s.bp[0x40] = 1 | (3 << 1) | (1 << 4);
         s.bp[0xF3] = (7 << 16) | (7 << 19);
         let single = DrawPlan::of(&s, false, false, |at| {
             !(0..=255).all(|a| alpha_passes(at, a))

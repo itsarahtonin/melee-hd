@@ -149,6 +149,9 @@ struct Phob {
     interval: Option<f64>,
     /// The latest output, while a controller is plugged in.
     out: Option<melee_phob::Output>,
+    /// Whether `[A, C]` sticks were uncalibrated passthrough on `out` (outside active calibration),
+    /// so `read_with_time` keeps the ordinary adapter's origin-corrected axes bit-for-bit.
+    passthrough: [bool; 2],
 }
 
 impl Phob {
@@ -158,6 +161,7 @@ impl Phob {
             last: None,
             interval: None,
             out: None,
+            passthrough: [false, false],
         }
     }
 
@@ -167,6 +171,7 @@ impl Phob {
             self.last = None;
             self.interval = None;
             self.out = None;
+            self.passthrough = [false, false];
         }
     }
 
@@ -244,8 +249,17 @@ impl Shared {
                     ],
                     origin: [origin[0], origin[1], origin[2], origin[3]],
                 };
+                let was_cal = phob.processor.calibration().is_some();
                 let step = phob.step(now);
                 phob.out = Some(phob.processor.process(&input, step));
+                phob.passthrough = if was_cal {
+                    [false, false]
+                } else {
+                    [
+                        !phob.processor.stick_calibrated(melee_phob::WhichStick::A),
+                        !phob.processor.stick_calibrated(melee_phob::WhichStick::C),
+                    ]
+                };
             } else {
                 self.diag[i].record(status(button, raw, origin), now);
             }
@@ -591,16 +605,29 @@ impl Adapter {
             } else {
                 port.combo = None;
             }
-            out[i] = Some(status(button, raw, port.origin));
-            // With PhobGCC's processing, its output, with the origin it reports.
-            if let Some(o) = phob[i].as_ref().and_then(|p| p.out) {
+            let base = status(button, raw, port.origin);
+            out[i] = Some(base);
+            // With PhobGCC's processing, its output, with the origin it reports. Uncalibrated
+            // sticks outside calibration keep the ordinary adapter's origin-corrected axes.
+            if let Some(p) = phob[i].as_ref()
+                && let Some(o) = p.out
+            {
                 let [ax, ay, cx, cy] = o.sticks;
                 let [l, r] = o.triggers;
-                out[i] = Some(status(
+                let mut s = status(
                     o.buttons,
                     [ax, ay, cx, cy, l, r],
                     melee_phob::processor::ORIGIN,
-                ));
+                );
+                if p.passthrough[0] {
+                    s.stick_x = base.stick_x;
+                    s.stick_y = base.stick_y;
+                }
+                if p.passthrough[1] {
+                    s.substick_x = base.substick_x;
+                    s.substick_y = base.substick_y;
+                }
+                out[i] = Some(s);
             }
         }
         (out, Some(report_at))
@@ -1635,5 +1662,27 @@ mod tests {
             silence_attempts.load(Ordering::Relaxed) >= 1,
             "expected close/disable silence attempt even when rumble was disabled"
         );
+    }
+
+    #[test]
+    fn uncalibrated_phob_matches_adapter_bad_x_origin_and_full_range() {
+        let a = adapter();
+        a.set_phob(0, Some(melee_phob::Profile::default()));
+        let t0 = Instant::now();
+        // Plug in with bad X origin 200 (> 128 + 0x40), then release to 128.
+        a.inner.lock().take(one(0, [200, 128, 128, 128, 0, 0]), t0);
+        a.inner.lock().take(
+            one(0, [128, 128, 128, 128, 0, 0]),
+            t0 + Duration::from_millis(8),
+        );
+        let pad = a.ports()[0].expect("port 0");
+        assert_eq!(pad.stick_x, 0, "bad X origin should patch to 0 at rest");
+        // Full-left raw X = 0 matches ordinary adapter (-128).
+        a.inner.lock().take(
+            one(0, [0, 128, 128, 128, 0, 0]),
+            t0 + Duration::from_millis(16),
+        );
+        let pad = a.ports()[0].expect("port 0");
+        assert_eq!(pad.stick_x, -128);
     }
 }

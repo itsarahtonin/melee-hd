@@ -1527,6 +1527,7 @@ fn assert_no_instance_cycle(objs: &Objects, from: JObjId, target: JObjId) {
         objs: &Objects,
         cur: JObjId,
         from: JObjId,
+        base: u32,
         marks: &mut [u32],
         stamp: u32,
         depth: usize,
@@ -1537,24 +1538,25 @@ fn assert_no_instance_cycle(objs: &Objects, from: JObjId, target: JObjId) {
             "instance joint depth exceeds {MAX_JOBJ_LOAD_DEPTH} at {from:?}"
         );
         if objs.jobjs[cur].flags & INSTANCE != 0 {
-            let slot = cur.raw() as usize;
+            let slot = (cur.raw() - base) as usize;
             if marks[slot] == stamp {
                 return;
             }
             marks[slot] = stamp;
             if let Some(child) = objs.jobjs[cur].child {
-                walk(objs, child, from, marks, stamp, depth + 1);
+                walk(objs, child, from, base, marks, stamp, depth + 1);
             }
         } else {
             let mut c = objs.jobjs[cur].child;
             while let Some(x) = c {
-                walk(objs, x, from, marks, stamp, depth + 1);
+                walk(objs, x, from, base, marks, stamp, depth + 1);
                 c = objs.jobjs[x].next;
             }
         }
     }
 
-    let slots = objs.jobjs.pool.len() as usize;
+    let base = objs.jobjs.pool.base();
+    let slots = objs.jobjs.pool.stored().len();
     MARKS.with(|cell| {
         let mut state = cell.borrow_mut();
         let (marks, stamp) = &mut *state;
@@ -1567,7 +1569,7 @@ fn assert_no_instance_cycle(objs: &Objects, from: JObjId, target: JObjId) {
             *stamp = 1;
         }
         let s = *stamp;
-        walk(objs, target, from, marks, s, 0);
+        walk(objs, target, from, base, marks, s, 0);
     });
 }
 
@@ -2613,5 +2615,21 @@ mod tests {
             assert_no_instance_cycle(&objs, a, b);
         }));
         assert!(indirect.is_err());
+
+        // Retiring the pool across scenes keeps live indexing relative to `pool.base()`, so
+        // `assert_no_instance_cycle` works cleanly on new scenes without growing scratch by retired
+        // slots.
+        objs.jobjs.pool.retire();
+        let base = objs.jobjs.pool.base();
+        assert!(base > 500);
+        let next_shared = alloc(&mut objs);
+        let next_inst = alloc(&mut objs);
+        objs.jobjs[next_inst].flags |= INSTANCE;
+        assert_no_instance_cycle(&objs, next_inst, next_shared);
+        objs.jobjs[next_inst].child = Some(next_shared);
+        let next_cycle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_no_instance_cycle(&objs, next_inst, next_inst);
+        }));
+        assert!(next_cycle.is_err());
     }
 }

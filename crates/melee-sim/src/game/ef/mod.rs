@@ -277,6 +277,32 @@ impl Params {
     }
 }
 
+/// Stack-allocated slice of at most 6 `(start, end)` byte-offset runs from [`Effect::pixel_runs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelRuns {
+    runs: [(u32, u32); 6],
+    len: usize,
+}
+
+impl PixelRuns {
+    fn push(&mut self, run: (u32, u32)) {
+        self.runs[self.len] = run;
+        self.len += 1;
+    }
+
+    pub fn as_slice(&self) -> &[(u32, u32)] {
+        &self.runs[..self.len]
+    }
+}
+
+impl std::ops::Deref for PixelRuns {
+    type Target = [(u32, u32)];
+
+    fn deref(&self) -> &[(u32, u32)] {
+        self.as_slice()
+    }
+}
+
 impl Effect {
     /// Whether `params`' word `i` is known: the block's, or written.
     pub fn param_known(&self, i: usize) -> bool {
@@ -285,9 +311,12 @@ impl Effect {
 
     /// The unknown words' and bytes' runs, as offsets from the effect, that its block held
     /// from a render target ([`EffectLeft::pixels`]).
-    pub fn pixel_runs(&self) -> Vec<(u32, u32)> {
+    pub fn pixel_runs(&self) -> PixelRuns {
         let px = self.left.pixels;
-        let mut out = Vec::new();
+        let mut out = PixelRuns {
+            runs: [(0, 0); 6],
+            len: 0,
+        };
         if px & 1 != 0 && self.left.user_data == Held::Unknown {
             out.push((0x14, 0x18));
         }

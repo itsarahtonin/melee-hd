@@ -1568,6 +1568,11 @@ impl Specializer {
             .filter(|k| !self.failed_uber.contains(k))
     }
 
+    /// Every uber pipeline key that failed compilation on this device.
+    pub(crate) fn failed_uber_keys(&self) -> impl Iterator<Item = &PipelineKey> {
+        self.failed_uber.iter()
+    }
+
     /// Takes those of `want` (specialized pipelines asked for, not made) that another renderer
     /// on the device has made since ([`SharedSpecialized`]), out of `want`: a renderer that drew
     /// a scene's first frames ahead (the player's, before a replay's first frame) made them for
@@ -1968,6 +1973,24 @@ impl Specializer {
                     return None;
                 }
                 let uid = self.uids[id as usize].0;
+                if !seen.insert((k, uid)) {
+                    return None;
+                }
+                let mut v = k.pack().to_vec();
+                v.extend_from_slice(&uid.0);
+                Some(v)
+            })
+            .collect()
+    }
+
+    /// Every specialized pipeline key that failed compilation on this device, formatted like
+    /// [`Self::keys`].
+    pub(crate) fn failed_keys(&self) -> Vec<Vec<u32>> {
+        let mut seen = rustc_hash::FxHashSet::default();
+        self.failed
+            .iter()
+            .filter_map(|&(k, id)| {
+                let uid = self.uids.get(id as usize)?.0;
                 if !seen.insert((k, uid)) {
                     return None;
                 }

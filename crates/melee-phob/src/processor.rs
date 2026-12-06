@@ -20,6 +20,7 @@ use crate::sticks::Sticks;
 use crate::triggers;
 
 // PADStatus buttons.
+const D_DOWN: u16 = 0x0004;
 const B: u16 = 0x0200;
 const X: u16 = 0x0400;
 const Y: u16 = 0x0800;
@@ -28,6 +29,9 @@ const A: u16 = 0x0100;
 const L: u16 = 0x0040;
 const R: u16 = 0x0020;
 const START: u16 = 0x1000;
+
+/// How long D-pad Down must be held alone during calibration to cancel it from the controller.
+const CAL_CANCEL_HOLD_MS: f32 = 1000.0;
 
 /// A report from the controller, as the adapter gives it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +88,8 @@ pub struct Processor {
     gains_for: Option<(f32, Settings)>,
     sticks: Sticks,
     cal: Option<Calibration>,
+    /// Accumulated hold time (ms) on D-pad Down alone while calibrating, to cancel from the pad.
+    cal_cancel_ms: f32,
     recent: VecDeque<[u8; 4]>,
     held: u16,
     diag: Diag,
@@ -109,9 +115,18 @@ impl Processor {
             gains_for: None,
             sticks: Sticks::default(),
             cal: None,
+            cal_cancel_ms: 0.0,
             recent: VecDeque::new(),
             held: 0,
             diag: Diag::default(),
+        }
+    }
+
+    /// Whether `stick` currently has a stored calibration with a usable linearization fit.
+    pub fn stick_calibrated(&self, stick: WhichStick) -> bool {
+        match stick {
+            WhichStick::A => self.profile.a.is_some() && usable_fit(&self.a),
+            WhichStick::C => self.profile.c.is_some() && usable_fit(&self.c),
         }
     }
 
@@ -185,6 +200,7 @@ impl Processor {
             WhichStick::C => self.profile.c,
         };
         self.cal = Some(Calibration::start(stick, stored.unwrap_or_default()));
+        self.cal_cancel_ms = 0.0;
     }
 
     pub fn calibration(&self) -> Option<&Calibration> {
@@ -202,6 +218,7 @@ impl Processor {
     /// Stops calibrating, keeping the calibration the stick had (or applying any sibling-port
     /// calibration that arrived while this stick was calibrating).
     pub fn cancel_calibration(&mut self) {
+        self.cal_cancel_ms = 0.0;
         if let Some(cal) = self.cal.take() {
             match cal.stick {
                 WhichStick::A => {
@@ -279,6 +296,7 @@ impl Processor {
             let fit_ok = !p.fit_coeffs_x.iter().all(|&v| v == 0.0)
                 && !p.fit_coeffs_y.iter().all(|&v| v == 0.0);
             self.cal = None;
+            self.cal_cancel_ms = 0.0;
             if fit_ok {
                 match stick {
                     WhichStick::A => {
@@ -353,10 +371,25 @@ impl Processor {
         let pressed = hw & !self.held;
         self.held = hw;
 
-        let passthrough = |k: usize| {
-            (input.sticks[k] as i32 - input.origin[k] as i32 + INT_ORIGIN as i32).clamp(0, 255)
-                as u8
+        let passthrough_s8 = |k: usize| -> i8 {
+            let centered = |v: u8| v.wrapping_sub(128) as i8;
+            let mut org = centered(input.origin[k]);
+            // Match GameCube PAD `UpdateOrigin` bad-X-origin patch (`org[0] > 0x40 => 0`).
+            if k == 0 && org > 0x40 {
+                org = 0;
+            }
+            let v = centered(input.sticks[k]);
+            let clamped = if org > 0 {
+                v.max(i8::MIN + org)
+            } else if org < 0 {
+                v.min(i8::MAX + org)
+            } else {
+                v
+            };
+            clamped.wrapping_sub(org)
         };
+        let passthrough =
+            |k: usize| (i32::from(passthrough_s8(k)) + INT_ORIGIN as i32).clamp(0, 255) as u8;
 
         if let Some(stick) = self.cal.as_ref().map(|c| c.stick) {
             let (cal, p) = self.cal_and_params();
@@ -387,8 +420,16 @@ impl Processor {
                     sticks[k + 1] = passthrough(k + 1);
                 }
             }
-            let a = [sticks[0] as i32 - 127, sticks[1] as i32 - 127];
-            let c = [sticks[2] as i32 - 127, sticks[3] as i32 - 127];
+            let a = if a_cal {
+                [sticks[0] as i32 - 127, sticks[1] as i32 - 127]
+            } else {
+                [i32::from(passthrough_s8(0)), i32::from(passthrough_s8(1))]
+            };
+            let c = if c_cal {
+                [sticks[2] as i32 - 127, sticks[3] as i32 - 127]
+            } else {
+                [i32::from(passthrough_s8(2)), i32::from(passthrough_s8(3))]
+            };
             let u = raw_out.unfiltered;
             let a_unfiltered = if a_cal {
                 [u[0], u[1]]
@@ -411,6 +452,20 @@ impl Processor {
                 l: hw & L != 0,
                 r: hw & R != 0,
             });
+            if hw == D_DOWN {
+                let dt = if step_ms.is_finite() {
+                    step_ms.clamp(0.0, CAL_CANCEL_HOLD_MS)
+                } else {
+                    0.0
+                };
+                self.cal_cancel_ms += dt;
+                if self.cal_cancel_ms >= CAL_CANCEL_HOLD_MS {
+                    self.cancel_calibration();
+                    return NEUTRAL;
+                }
+            } else {
+                self.cal_cancel_ms = 0.0;
+            }
             if hw & START != 0 {
                 self.skip();
             }
@@ -438,8 +493,16 @@ impl Processor {
             }
             let (buttons, triggers) =
                 triggers::buttons(&s, hw, [input.sliders[0] as f32, input.sliders[1] as f32]);
-            let a = [sticks[0] as i32 - 127, sticks[1] as i32 - 127];
-            let c = [sticks[2] as i32 - 127, sticks[3] as i32 - 127];
+            let a = if a_ready {
+                [sticks[0] as i32 - 127, sticks[1] as i32 - 127]
+            } else {
+                [i32::from(passthrough_s8(0)), i32::from(passthrough_s8(1))]
+            };
+            let c = if c_ready {
+                [sticks[2] as i32 - 127, sticks[3] as i32 - 127]
+            } else {
+                [i32::from(passthrough_s8(2)), i32::from(passthrough_s8(3))]
+            };
             let u = raw_out.unfiltered;
             let a_unfiltered = if a_ready {
                 [u[0], u[1]]
@@ -844,5 +907,62 @@ mod tests {
             "legalized smoothing must not poison stick to 0: {}",
             out.sticks[0]
         );
+    }
+
+    #[test]
+    fn uncalibrated_passthrough_applies_bad_x_origin_patch() {
+        let mut p = Processor::new(Profile::default());
+        assert!(!p.stick_calibrated(WhichStick::A));
+        // Plugged in with raw X = 200 (> 128 + 0x40), then released to 128: GameCube PAD patches
+        // the bad X origin to 0 so resting at 128 reports centered (0 / INT_ORIGIN).
+        let input = Input {
+            buttons: 0,
+            sticks: [128, 128, 128, 128],
+            sliders: [0, 0],
+            origin: [200, 128, 128, 128],
+        };
+        let out = p.process(&input, 8.0);
+        assert_eq!(out.sticks[0], INT_ORIGIN);
+        let sample = p.diag().samples().next_back().expect("diagnostic sample");
+        assert_eq!(sample.a, [0, 0]);
+    }
+
+    #[test]
+    fn holding_d_down_alone_for_one_second_cancels_calibration() {
+        let mut p = Processor::new(Profile::default());
+        p.calibrate(WhichStick::A);
+        let held_down = Input {
+            buttons: D_DOWN,
+            sticks: [128, 128, 128, 128],
+            sliders: [0, 0],
+            origin: [128, 128, 128, 128],
+        };
+        // Short hold and release resets timer and keeps calibration active.
+        for _ in 0..50 {
+            assert_eq!(p.process(&held_down, 10.0), NEUTRAL);
+        }
+        assert!(p.calibration().is_some());
+        let released = Input {
+            buttons: 0,
+            ..held_down
+        };
+        assert_eq!(p.process(&released, 10.0), NEUTRAL);
+        assert!(p.calibration().is_some());
+        // Holding D-down with another button does not cancel.
+        let combo = Input {
+            buttons: D_DOWN | B,
+            ..held_down
+        };
+        for _ in 0..150 {
+            assert_eq!(p.process(&combo, 10.0), NEUTRAL);
+        }
+        assert!(p.calibration().is_some());
+        // Continuous 1000 ms hold on D-down alone cancels calibration while returning NEUTRAL.
+        for _ in 0..99 {
+            assert_eq!(p.process(&held_down, 10.0), NEUTRAL);
+            assert!(p.calibration().is_some());
+        }
+        assert_eq!(p.process(&held_down, 10.0), NEUTRAL);
+        assert!(p.calibration().is_none());
     }
 }
