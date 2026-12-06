@@ -647,7 +647,6 @@ fn finish(a: &Args, built: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A release's profile-guided build ([`pgo`]), its builds in `target/pgo`.
 /// Temporary writable staged copy of a PGO profile, removed automatically on drop.
 struct StagedProfdata {
     path: PathBuf,
@@ -667,18 +666,50 @@ fn stage_profdata(
     profile_name: &str,
 ) -> Result<StagedProfdata, String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    stage_profdata_with_seq(src, dest_dir, profile_name, &SEQ)
+}
+
+fn stage_profdata_with_seq(
+    src: &Path,
+    dest_dir: &Path,
+    profile_name: &str,
+    seq_counter: &std::sync::atomic::AtomicU64,
+) -> Result<StagedProfdata, String> {
+    const MAX_ATTEMPTS: usize = 64;
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("{}: {e}", dest_dir.display()))?;
     let pid = std::process::id();
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = dest_dir.join(format!("use-{pid}-{seq}-{profile_name}"));
     let mut input =
         std::fs::File::open(src).map_err(|e| format!("staging {}: {e}", src.display()))?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| format!("staging {}: {e}", path.display()))?;
-    let staged = StagedProfdata { path };
+    let mut output = None;
+    let mut staged_path = PathBuf::new();
+    let mut last_err = None;
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = dest_dir.join(format!("use-{pid}-{seq}-{profile_name}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                staged_path = candidate;
+                output = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some((candidate, e));
+            }
+            Err(e) => return Err(format!("staging {}: {e}", candidate.display())),
+        }
+    }
+    let mut output = match output {
+        Some(file) => file,
+        None => {
+            let (candidate, e) = last_err.expect("MAX_ATTEMPTS > 0");
+            return Err(format!("staging {}: {e}", candidate.display()));
+        }
+    };
+    let staged = StagedProfdata { path: staged_path };
     std::io::copy(&mut input, &mut output)
         .and_then(|_| output.sync_all())
         .map_err(|e| {
@@ -691,6 +722,7 @@ fn stage_profdata(
     Ok(staged)
 }
 
+/// A release's profile-guided build ([`pgo`]), its builds in `target/pgo`.
 fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
     let pgo::Ready {
         toolchain: tc,
@@ -1141,6 +1173,34 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         wperms.set_readonly(false);
         let _ = std::fs::set_permissions(&src, wperms);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_profdata_skips_preexisting_collision_and_keeps_it_intact() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-stage-pgo-collision-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("pgo.profdata");
+        let dst_dir = dir.join("stage");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::write(&src, b"fresh-profile").unwrap();
+
+        let pid = std::process::id();
+        let colliding = dst_dir.join(format!("use-{pid}-0-pgo.profdata"));
+        std::fs::write(&colliding, b"crash-left-profile").unwrap();
+
+        let seq = std::sync::atomic::AtomicU64::new(0);
+        let staged = stage_profdata_with_seq(&src, &dst_dir, "pgo.profdata", &seq).unwrap();
+        assert_ne!(staged.path, colliding);
+        assert_eq!(std::fs::read(&staged.path).unwrap(), b"fresh-profile");
+        let staged_path = staged.path.clone();
+        drop(staged);
+
+        assert!(!staged_path.exists());
+        assert_eq!(std::fs::read(&colliding).unwrap(), b"crash-left-profile");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

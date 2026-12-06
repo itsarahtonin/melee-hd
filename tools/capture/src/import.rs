@@ -475,6 +475,27 @@ impl<'a> Importer<'a> {
             };
             self.game.world.procs[id.0] = proc;
         }
+        // Validate per-GObj `child` chains are acyclic so a corrupted proc pointer fails fast
+        // during import rather than looping forever in comparison or execution.
+        let mut child_state: HashMap<ProcId, u8> = HashMap::with_capacity(procs.len());
+        for &p in &procs {
+            let mut cur = Some(self.maps.procs[&p]);
+            let mut trail = Vec::new();
+            while let Some(id) = cur {
+                match child_state.get(&id).copied() {
+                    Some(2) => break,
+                    Some(1) => panic!("cycle in Proc::child chain at Proc {id:?}"),
+                    _ => {
+                        child_state.insert(id, 1);
+                        trail.push(id);
+                        cur = self.game.world.procs[id.0].child.get();
+                    }
+                }
+            }
+            for id in trail {
+                child_state.insert(id, 2);
+            }
+        }
         self.item_free_lists();
         self.link_free_list();
         self.map_generators();

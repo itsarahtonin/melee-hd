@@ -460,6 +460,8 @@ impl<'a> Comparer<'a> {
         );
         let mut p = g.proc;
         let mut tp = self.u32(t + 0x18);
+        let mut seen_our_procs = HashSet::new();
+        let mut seen_their_procs = HashSet::new();
         let mut i = 0;
         while p.is_some() || tp != 0 {
             let pp = format!("{path} proc {i}");
@@ -467,6 +469,14 @@ impl<'a> Comparer<'a> {
                 self.diff(&pp, "process", p, format!("{tp:#x}"));
                 break;
             };
+            assert!(
+                seen_our_procs.insert(op),
+                "cycle in our {path} Proc::child chain at Proc {op:?}"
+            );
+            assert!(
+                seen_their_procs.insert(tp),
+                "cycle in their {path} Proc::child chain at Proc {tp:#x}"
+            );
             self.maps.procs.entry(tp).or_insert(op);
             let pr = &self.game.world.procs[op.0];
             let flags = self.u8(tp + 0xD);

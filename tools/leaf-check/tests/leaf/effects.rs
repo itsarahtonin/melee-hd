@@ -117,9 +117,19 @@ fn each_dir(func: &str, min: usize, ours: &leaf_check::calls::Ours) {
         );
         return;
     }
-    for d in dirs {
-        check_calls(&d, func, min, ours);
+    let mut matched = 0usize;
+    for d in &dirs {
+        if leaf_check::calls::saved_calls(d, func).is_empty() {
+            continue;
+        }
+        matched += 1;
+        check_calls(d, func, min, ours);
     }
+    assert!(
+        min == 0 || matched > 0,
+        "{func}: no saved calls across {} effect capture dirs",
+        dirs.len()
+    );
 }
 
 #[test]

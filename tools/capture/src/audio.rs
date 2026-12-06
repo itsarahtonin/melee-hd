@@ -794,8 +794,9 @@ fn import_devcom(m: &Mem) -> DevCom {
             d.arq[i][j] = arq_request(m, sym("devComARQR") + 0x40 * i as u32 + 0x20 * j as u32);
         }
     }
-    d.arq_done = arq_in_flight(m);
-    d.arq_slots = arq_in_flight_slots(m);
+    let (arq_done, arq_slots) = arq_in_flight_both(m);
+    d.arq_done = arq_done;
+    d.arq_slots = arq_slots;
     d
 }
 
@@ -821,19 +822,21 @@ fn arq_chain(m: &Mem, pending: &str, queue: &str) -> Vec<u32> {
     chain
 }
 
-/// The ARAM queue's transfers in flight, in the order they finish: the high-priority one
-/// under way and those queued behind it, then the low-priority ones. Each is told by its
-/// callback, and its buffer by which of `devComARQR`'s requests it is.
-fn arq_in_flight(m: &Mem) -> Vec<melee_sim::audio::devcom::ArqDone> {
+/// The ARAM queue's transfers in flight and which of `devComARQR`'s requests each one is, derived
+/// from a single traversal of each priority chain (high-priority then low-priority).
+fn arq_in_flight_both(m: &Mem) -> (Vec<melee_sim::audio::devcom::ArqDone>, Vec<(u8, u8)>) {
     use melee_sim::audio::devcom::ArqDone;
-    let mut v = Vec::new();
+    let base = sym("devComARQR");
+    let mut done = Vec::new();
+    let mut slots = Vec::new();
     for (pending, queue) in [
         ("__ARQRequestPendingHi", "__ARQRequestQueueHi"),
         ("__ARQRequestPendingLo", "__ARQRequestQueueLo"),
     ] {
         for req in arq_chain(m, pending, queue) {
-            let b = (req.wrapping_sub(sym("devComARQR")) / 0x40) as u8;
-            v.push(match m.u32(req + 0x1C) {
+            let off = req.wrapping_sub(base);
+            let b = (off / 0x40) as u8;
+            done.push(match m.u32(req + 0x1C) {
                 0x8038_F098 => ArqDone::DvdStd(b),
                 0x8038_F110 => ArqDone::DvdEnd(b),
                 0x8038_EB50 => ArqDone::Std(b),
@@ -841,25 +844,17 @@ fn arq_in_flight(m: &Mem) -> Vec<melee_sim::audio::devcom::ArqDone> {
                 0x8035_1FDC => ArqDone::None,
                 cb => panic!("an ARAM transfer in flight with callback {cb:#x}"),
             });
+            slots.push((b, ((off % 0x40) / 0x20) as u8));
         }
     }
-    v
+    (done, slots)
 }
 
-/// Which of `devComARQR`'s requests the ARAM queue's transfers in flight are, in
-/// [`arq_in_flight`]'s order.
-fn arq_in_flight_slots(m: &Mem) -> Vec<(u8, u8)> {
-    let mut v = Vec::new();
-    for (pending, queue) in [
-        ("__ARQRequestPendingHi", "__ARQRequestQueueHi"),
-        ("__ARQRequestPendingLo", "__ARQRequestQueueLo"),
-    ] {
-        for req in arq_chain(m, pending, queue) {
-            let off = req.wrapping_sub(sym("devComARQR"));
-            v.push(((off / 0x40) as u8, ((off % 0x40) / 0x20) as u8));
-        }
-    }
-    v
+/// The ARAM queue's transfers in flight, in the order they finish: the high-priority one
+/// under way and those queued behind it, then the low-priority ones. Each is told by its
+/// callback, and its buffer by which of `devComARQR`'s requests it is.
+fn arq_in_flight(m: &Mem) -> Vec<melee_sim::audio::devcom::ArqDone> {
+    arq_in_flight_both(m).0
 }
 
 /// `lbFile`'s `cancel`, the flag its synchronous loads wait on.

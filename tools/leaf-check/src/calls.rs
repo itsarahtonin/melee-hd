@@ -190,6 +190,28 @@ pub fn check_calls_stubbed(
     )
 }
 
+fn handle_empty_calls(dir: &str, func: &str, min_compared: usize) -> Result<(), String> {
+    if !std::path::Path::new(dir).is_dir() {
+        melee_local_data::skip!(
+            "capture folder {dir:?} is missing for {func} ({})",
+            melee_capture::pack::holdings(dir)
+        );
+        return Ok(());
+    }
+    if min_compared > 0 {
+        return Err(format!(
+            "{func}: no saved calls in {dir:?}, needed at least {min_compared} ({})",
+            melee_capture::pack::holdings(dir)
+        ));
+    }
+    // An optional check (`min_compared == 0`) or a multi-set run without this function's calls.
+    eprintln!(
+        "no saved calls of {func}: skipping ({})",
+        melee_capture::pack::holdings(dir)
+    );
+    Ok(())
+}
+
 fn run_checks(
     dir: &str,
     func: &str,
@@ -206,18 +228,9 @@ fn run_checks(
         return Vec::new();
     };
     if paths.is_empty() {
-        if !std::path::Path::new(dir).is_dir() {
-            melee_local_data::skip!(
-                "capture folder {dir:?} is missing for {func} ({})",
-                melee_capture::pack::holdings(dir)
-            );
-            return Vec::new();
+        if let Err(e) = handle_empty_calls(dir, func, min_compared) {
+            panic!("{e}");
         }
-        // A set without this function's calls is one of many a check runs, not missing data.
-        eprintln!(
-            "no saved calls of {func}: skipping ({})",
-            melee_capture::pack::holdings(dir)
-        );
         return Vec::new();
     }
     let mut reports = Vec::new();
@@ -466,6 +479,11 @@ pub fn run_variants(
                             let at = match at {
                                 Some(at) => at,
                                 None => {
+                                    let _watched = Watched::start(format!(
+                                        "importing {} ({:#x})",
+                                        path.display(),
+                                        call.call.addr
+                                    ));
                                     let imported = catch_unwind(AssertUnwindSafe(|| {
                                         import(&call, index, None)
                                     }))
@@ -611,7 +629,15 @@ fn run_one(
 ) -> Outcome {
     let mut cap = Capture::read(path);
     prepare(&mut cap.call, i);
-    match import(&cap, index, None) {
+    let imported = {
+        let _watched = Watched::start(format!(
+            "importing {} ({:#x})",
+            path.display(),
+            cap.call.addr
+        ));
+        import(&cap, index, None)
+    };
+    match imported {
         Ok(imported) => run_imported(ctx, &cap, imported, index, ours, logged),
         Err(why) => Outcome::Failed(why),
     }
@@ -699,6 +725,7 @@ pub fn round_trips(paths: &[PathBuf], index: &DiscIndex) -> (usize, Vec<String>)
                 .stack_size(256 << 20)
                 .spawn_scoped(s, || {
                     while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let _watched = Watched::start(format!("round-trip {}", path.display()));
                         let imported = std::panic::catch_unwind(|| {
                             import(&Capture::read(path), index, None).map(|i| i.maps.unknown.len())
                         })
@@ -1212,4 +1239,34 @@ pub fn give_winds(call: &mut Call, i: usize, n: usize) {
     poke_u32(call, crate::sym("lb_804D63AC"), free);
     // Whether a box's wind blew last frame (`lb_804D63B4`).
     poke_u32(call, crate::sym("lb_804D63B4"), [0, 1, 2, u32::MAX][i % 4]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_capture_dir_fails_nonzero_minimum_and_skips_zero_or_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-leaf-empty-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        // Missing directory: skips unless MELEE_CHECKS_REQUIRE_DATA is set.
+        let missing = std::panic::catch_unwind(|| handle_empty_calls(&dir_str, "fn_test", 1));
+        if melee_local_data::data_required() {
+            assert!(missing.is_err());
+        } else {
+            assert!(missing.unwrap().is_ok());
+        }
+
+        // Existing empty directory: nonzero minimum must fail, zero minimum skips cleanly.
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = handle_empty_calls(&dir_str, "fn_test", 1).unwrap_err();
+        assert!(err.contains("fn_test"), "{err}");
+        assert!(err.contains("needed at least 1"), "{err}");
+        assert!(handle_empty_calls(&dir_str, "fn_test", 0).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

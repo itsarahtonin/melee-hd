@@ -1,6 +1,6 @@
 //! Plays a Slippi replay into melee-sim's VS match and reports how far it gets.
 //!
-//! `melee-vs-run DISC REPLAY.slp [--from CAPTURE.call] [--frames N]`
+//! `melee-vs-run DISC REPLAY.slp [--from CAPTURE.call] [--frames N] [--fp hardware|slippi]`
 //!
 //! The match plays the replay as a replay run of the original does: Slippi's playback codes
 //! set it up from the replay's game start and feed each frame's recorded inputs to the
@@ -23,9 +23,30 @@ use melee_data::disc::Disc;
 use melee_sim::game::gm::scene::{self, Resume};
 use melee_sim::game::playback::Playback;
 use melee_sim::game::state::Running;
-use melee_sim::game::vs_match::{Match, Settings};
+use melee_sim::game::vs_match::{FpModeGuard, Match, Settings};
+use melee_sim::gekko_fp::FpMode;
 use melee_slippi::Device;
 use melee_slippi::Replay;
+
+const USAGE: &str =
+    "usage: melee-vs-run DISC REPLAY.slp [--from CAPTURE.call] [--frames N] [--fp hardware|slippi]";
+
+/// Selects the floating-point mode a replay ran in, matching `melee-player`'s `replay_fp`.
+fn replay_fp(replay: &Replay) -> FpMode {
+    if replay.gecko_codes.is_empty() || replay.played_on.as_deref() == Some("ssbm-rs") {
+        FpMode::Hardware
+    } else {
+        FpMode::Slippi
+    }
+}
+
+fn parse_fp_mode(s: &str) -> Option<FpMode> {
+    match s {
+        "hardware" => Some(FpMode::Hardware),
+        "slippi" => Some(FpMode::Slippi),
+        _ => None,
+    }
+}
 
 fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
     p.downcast_ref::<String>()
@@ -35,47 +56,52 @@ fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 fn run(args: Vec<String>) -> ExitCode {
-    let (mut from, mut frames) = (None, u32::MAX);
+    let (mut from, mut frames, mut fp_override) = (None, u32::MAX, None);
     let mut pos = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--from" => {
                 let Some(path) = it.next() else {
-                    eprintln!(
-                        "usage: melee-vs-run DISC REPLAY.slp [--from CAPTURE.call] [--frames N]"
-                    );
+                    eprintln!("{USAGE}");
                     return ExitCode::from(2);
                 };
                 from = Some(path);
             }
             "--frames" => {
                 let Some(n) = it.next().and_then(|s| s.parse().ok()) else {
-                    eprintln!(
-                        "usage: melee-vs-run DISC REPLAY.slp [--from CAPTURE.call] [--frames N]"
-                    );
+                    eprintln!("{USAGE}");
                     return ExitCode::from(2);
                 };
                 frames = n;
+            }
+            "--fp" => {
+                let Some(mode) = it.next().and_then(|s| parse_fp_mode(&s)) else {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                };
+                fp_override = Some(mode);
             }
             _ => pos.push(a),
         }
     }
     let [disc_path, replay_path] = &pos[..] else {
-        eprintln!("usage: melee-vs-run DISC REPLAY.slp [--from CAPTURE.call] [--frames N]");
+        eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
     let disc = Disc::open(disc_path).unwrap_or_else(|e| panic!("{disc_path}: {e}"));
     let bytes = std::fs::read(replay_path).unwrap_or_else(|e| panic!("{replay_path}: {e}"));
     let replay = Replay::parse(&bytes).unwrap_or_else(|e| panic!("{replay_path}: {e}"));
+    let fp_mode = fp_override.unwrap_or_else(|| replay_fp(&replay));
     let settings = Settings::from_replay(&melee_slippi::start(&replay))
         .unwrap_or_else(|e| panic!("{replay_path}: {e}"));
     println!(
-        "replay: stage {}, {} frames, seed {:#010x}",
+        "replay: stage {}, {} frames, seed {:#010x}, fp {fp_mode:?}",
         settings.start.rules.stkind.raw(),
         replay.frames.len(),
         settings.seed
     );
+    let _fp = FpModeGuard::enter(fp_mode);
     let started = catch_unwind(AssertUnwindSafe(|| match &from {
         None => {
             let mut load = |name: &str| melee_sim::game::vs_match::DiscFile {
@@ -163,4 +189,34 @@ fn main() -> ExitCode {
         .unwrap()
         .join()
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_fp_mode_accepts_known_names() {
+        assert_eq!(parse_fp_mode("hardware"), Some(FpMode::Hardware));
+        assert_eq!(parse_fp_mode("slippi"), Some(FpMode::Slippi));
+        assert_eq!(parse_fp_mode("other"), None);
+    }
+
+    #[test]
+    fn replay_fp_matches_player_selection_rules() {
+        // Bench replays have Slippi Gecko codes and `playedOn: ssbm-rs` -> Hardware FP.
+        let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench/fox-fox-fd.slp");
+        let bytes = std::fs::read(&bench).unwrap();
+        let mut replay = Replay::parse(&bytes).unwrap();
+        assert_eq!(replay_fp(&replay), FpMode::Hardware);
+
+        // Same codes without `ssbm-rs` playedOn -> Slippi FP.
+        replay.played_on = Some("dolphin".into());
+        assert_eq!(replay_fp(&replay), FpMode::Slippi);
+
+        // Vanilla replay with no Gecko codes -> Hardware FP.
+        replay.gecko_codes.clear();
+        assert_eq!(replay_fp(&replay), FpMode::Hardware);
+    }
 }
