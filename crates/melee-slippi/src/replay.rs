@@ -94,6 +94,44 @@ pub struct Frame {
     pub complete: bool,
 }
 
+impl PlayerFrame {
+    /// Bitwise equality across all fields (including floats via `to_bits`), so byte-identical
+    /// frames carrying a `NaN` sentinel (such as pre-frames without `percent`) compare equal.
+    pub fn bit_eq(&self, other: &Self) -> bool {
+        self.random_seed == other.random_seed
+            && self.animation == other.animation
+            && self.location_x.to_bits() == other.location_x.to_bits()
+            && self.location_y.to_bits() == other.location_y.to_bits()
+            && self.facing.to_bits() == other.facing.to_bits()
+            && self.joystick_x.to_bits() == other.joystick_x.to_bits()
+            && self.joystick_y.to_bits() == other.joystick_y.to_bits()
+            && self.cstick_x.to_bits() == other.cstick_x.to_bits()
+            && self.cstick_y.to_bits() == other.cstick_y.to_bits()
+            && self.trigger.to_bits() == other.trigger.to_bits()
+            && self.buttons == other.buttons
+            && self.joystick_x_raw == other.joystick_x_raw
+            && self.percent.to_bits() == other.percent.to_bits()
+            && self.joystick_y_raw == other.joystick_y_raw
+            && self.cstick_x_raw == other.cstick_x_raw
+            && self.cstick_y_raw == other.cstick_y_raw
+    }
+}
+
+impl Frame {
+    /// Bitwise equality across all fields (including floats via `to_bits`).
+    pub fn bit_eq(&self, other: &Self) -> bool {
+        let opt_eq = |a: Option<PlayerFrame>, b: Option<PlayerFrame>| match (a, b) {
+            (Some(x), Some(y)) => x.bit_eq(&y),
+            (None, None) => true,
+            _ => false,
+        };
+        self.random_seed == other.random_seed
+            && self.complete == other.complete
+            && (0..4).all(|i| opt_eq(self.players[i], other.players[i]))
+            && (0..4).all(|i| opt_eq(self.followers[i], other.followers[i]))
+    }
+}
+
 /// A parsed replay.
 #[derive(Clone, Debug, Default)]
 pub struct Replay {
@@ -374,6 +412,7 @@ pub struct LiveParser {
     sizes: [Option<usize>; 256],
     split: Vec<u8>,
     has_game_start: bool,
+    first_post_seen: [bool; 4],
     file_id: Option<FileId>,
     header_prefix: Vec<u8>,
     tail_offset: u64,
@@ -404,13 +443,14 @@ struct PreparedExtend {
     reused_buf: bool,
     valid_len: usize,
     hit_unknown: bool,
+    mutates_replay: bool,
     will_close_live: bool,
     will_apply_meta: bool,
 }
 
 impl PreparedExtend {
     fn needs_replay_mut(&self) -> bool {
-        self.valid_len > 0 || self.will_close_live || self.will_apply_meta
+        self.mutates_replay || self.will_close_live || self.will_apply_meta
     }
 }
 
@@ -449,6 +489,7 @@ impl LiveParser {
             sizes,
             split: Vec::new(),
             has_game_start: false,
+            first_post_seen: [false; 4],
             file_id: None,
             header_prefix: normalized_prefix(file, raw_offset),
             tail_offset: 0,
@@ -463,7 +504,7 @@ impl LiveParser {
             raw_live: raw_offset == 15 && raw_end.is_none(),
             ..Replay::default()
         };
-        let (valid_len, hit_unknown) =
+        let (valid_len, hit_unknown, _) =
             parser
                 .validate_raw(raw, &replay, None, false)
                 .map_err(|e| match e {
@@ -479,10 +520,28 @@ impl LiveParser {
             return Err(ReplayError::Truncated);
         }
         // Defer booting a growing live replay while a split message (such as split `GECKO_LIST`)
-        // is still in flight, or while a declared `GECKO_LIST` has not yet arrived before any
-        // frames. Closed files (`raw_end.is_some()`) salvage their complete prefix immediately.
+        // is still in flight, while an ambiguous Zelda/Sheik port is waiting on its first-frame
+        // `POST_FRAME` to distinguish Sheik from Zelda, or while a declared `GECKO_LIST` has not
+        // yet arrived before any frames. Closed files (`raw_end.is_some()`) salvage their complete
+        // prefix immediately.
+        let unresolved_sheik = !replay.game_ended
+            && replay
+                .frames
+                .range((GAME_FIRST_FRAME + 1)..)
+                .next()
+                .is_none()
+            && (0..4).any(|port| {
+                replay.player_exists(port)
+                    && replay
+                        .header
+                        .get(24 + 9 * port)
+                        .is_some_and(|w| matches!(w >> 24, 0x12 | 0x13))
+                    && !parser.first_post_seen[port]
+                    && !replay.sheik_start[port]
+            });
         if raw_end.is_none()
             && (!parser.split.is_empty()
+                || unresolved_sheik
                 || (parser.sizes[usize::from(event::GECKO_LIST)].is_some()
                     && replay.gecko_codes.is_empty()
                     && replay.frames.is_empty()
@@ -569,8 +628,7 @@ impl LiveParser {
         let prepared =
             self.prepare_extend(replay, file, max_bytes, consumed_through, boot_locked)?;
         if !prepared.needs_replay_mut() {
-            self.apply_noop(prepared);
-            return Ok(false);
+            return self.apply_noop(prepared);
         }
         self.commit_extend(replay, prepared)
     }
@@ -590,8 +648,7 @@ impl LiveParser {
         let prepared =
             self.prepare_extend(replay, file, max_bytes, consumed_through, boot_locked)?;
         if !prepared.needs_replay_mut() {
-            self.apply_noop(prepared);
-            return Ok(false);
+            return self.apply_noop(prepared);
         }
         self.commit_extend(std::sync::Arc::make_mut(replay), prepared)
     }
@@ -710,6 +767,7 @@ impl LiveParser {
         let mut staged: Vec<u8> = Vec::new();
         let mut valid_len = 0usize;
         let mut hit_unknown = false;
+        let mut mutates_replay = false;
         if !self.stopped && limit > start_offset {
             let to_read = usize::try_from(limit - start_offset)
                 .ok()
@@ -722,7 +780,7 @@ impl LiveParser {
             } else {
                 staged.resize(to_read, 0);
             }
-            let read_and_validate: Result<(usize, bool), LiveError> = (|| {
+            let read_and_validate: Result<(usize, bool, bool), LiveError> = (|| {
                 file.seek(SeekFrom::Start(start_offset))?;
                 let mut filled = 0;
                 while filled < to_read {
@@ -736,14 +794,15 @@ impl LiveParser {
                     if file.metadata()?.len() < start_offset {
                         return Err(LiveError::Reset);
                     }
-                    return Ok((0, false));
+                    return Ok((0, false, false));
                 }
                 self.validate_raw(&staged[..filled], replay_ref, consumed_through, boot_locked)
             })();
             match read_and_validate {
-                Ok((vlen, unknown)) => {
+                Ok((vlen, unknown, mutates)) => {
                     valid_len = vlen;
                     hit_unknown = unknown;
+                    mutates_replay = mutates;
                 }
                 Err(err) => {
                     if reused_buf {
@@ -774,22 +833,43 @@ impl LiveParser {
             reused_buf,
             valid_len,
             hit_unknown,
+            mutates_replay,
             will_close_live,
             will_apply_meta,
         })
     }
 
-    fn apply_noop(&mut self, prepared: PreparedExtend) {
-        if prepared.reused_buf {
-            self.buf = prepared.staged;
+    fn apply_noop(&mut self, prepared: PreparedExtend) -> Result<bool, LiveError> {
+        let PreparedExtend {
+            resolved_raw_end,
+            pending_meta,
+            staged,
+            reused_buf,
+            valid_len,
+            hit_unknown,
+            ..
+        } = prepared;
+        let before = self.raw_at;
+        if valid_len > 0 {
+            let res = self.consume_parser_only(&staged[..valid_len]);
+            if res.is_ok() {
+                self.update_tail_checkpoint(&staged[..valid_len]);
+            }
+            if reused_buf {
+                self.buf = staged;
+            }
+            res?;
+        } else if reused_buf {
+            self.buf = staged;
         }
-        self.raw_end = prepared.resolved_raw_end;
-        if prepared.hit_unknown {
+        self.raw_end = resolved_raw_end;
+        if hit_unknown {
             self.stopped = true;
         }
-        if prepared.resolved_raw_end.is_some() && prepared.pending_meta.is_some() {
+        if resolved_raw_end.is_some() && pending_meta.is_some() {
             self.metadata_parsed = true;
         }
+        Ok(self.raw_at > before)
     }
 
     fn commit_extend(
@@ -879,16 +959,18 @@ impl LiveParser {
     /// Dry-runs complete events in `chunk` before mutating `replay` so malformed split messages,
     /// truncated `GAME_START` payloads, or distinct frame-key overflows (including split-message
     /// frame events) fail atomically without leaving partial mutations on `replay`. Returns the
-    /// byte length of valid complete events and whether parsing stopped on an unknown command.
+    /// byte length of valid complete events, whether parsing stopped on an unknown command, and
+    /// whether any complete event mutates `replay`.
     fn validate_raw(
         &self,
         chunk: &[u8],
         replay: &Replay,
         consumed_through: Option<i32>,
         boot_locked: bool,
-    ) -> Result<(usize, bool), LiveError> {
+    ) -> Result<(usize, bool, bool), LiveError> {
         let mut at = 0;
         let mut hit_unknown = false;
+        let mut mutates_replay = false;
         let mut split_buf = self.split.clone();
         let mut new_keys: std::collections::HashSet<i32> = std::collections::HashSet::new();
         let mut extra_event_bytes = 0usize;
@@ -896,11 +978,30 @@ impl LiveParser {
             extra_event_bytes =
                 extra_event_bytes.saturating_add(1usize.saturating_add(payload.len()));
             match cmd {
+                event::PAYLOAD_SIZES => {
+                    if !replay.has_bookend_finalization
+                        && let Some(table) = payload.get(1..)
+                        && table.as_chunks::<3>().0.iter().any(|entry| {
+                            entry[0] == event::FRAME_BOOKEND
+                                && u16::from_be_bytes([entry[1], entry[2]]) >= 8
+                        })
+                    {
+                        mutates_replay = true;
+                    }
+                }
                 event::GAME_START | event::GECKO_LIST if boot_locked => {
                     return Err(LiveError::Reset);
                 }
                 event::GAME_START if payload.len() < MIN_GAME_START_BYTES => {
                     return Err(LiveError::Replay(ReplayError::Truncated));
+                }
+                event::GAME_START | event::GECKO_LIST | event::GAME_END => {
+                    mutates_replay = true;
+                }
+                event::FRAME_BOOKEND => {
+                    if payload.len() >= 8 {
+                        mutates_replay = true;
+                    }
                 }
                 event::FRAME_START | event::PRE_FRAME | event::POST_FRAME => {
                     if let Some(frame) = frame_event_index(cmd, payload) {
@@ -910,6 +1011,14 @@ impl LiveParser {
                         if consumed_through.is_some_and(|max| frame <= max) {
                             return Err(LiveError::Reset);
                         }
+                        if boot_locked
+                            && cmd == event::POST_FRAME
+                            && frame == GAME_FIRST_FRAME
+                            && payload[6] == GAME_SHEIK_INTERNAL
+                            && !replay.sheik_start[usize::from(payload[4] & 3)]
+                        {
+                            return Err(LiveError::Reset);
+                        }
                         let limit = frame_limit(self.event_bytes.saturating_add(extra_event_bytes));
                         if !replay.frames.contains_key(&frame)
                             && new_keys.insert(frame)
@@ -917,6 +1026,7 @@ impl LiveParser {
                         {
                             return Err(LiveError::Replay(ReplayError::TooLarge));
                         }
+                        mutates_replay = true;
                     }
                 }
                 _ => {}
@@ -957,7 +1067,61 @@ impl LiveParser {
             }
             check_event(command, payload)?;
         }
-        Ok((at, hit_unknown))
+        Ok((at, hit_unknown, mutates_replay))
+    }
+
+    /// Advances parser state over `chunk` when `validate_raw` proved no event mutates `Replay`
+    /// (e.g. `ITEM` events or incomplete `SPLIT_MESSAGE` chunks), avoiding `Arc::make_mut`.
+    fn consume_parser_only(&mut self, chunk: &[u8]) -> Result<(), ReplayError> {
+        let mut at = 0;
+        while at < chunk.len() {
+            let command = chunk[at];
+            let Some(size) = self.sizes[usize::from(command)] else {
+                break;
+            };
+            let Some(payload) = chunk.get(at + 1..at + 1 + size) else {
+                break;
+            };
+            at += 1 + size;
+            if command == event::SPLIT_MESSAGE {
+                if payload.len() < SPLIT_MESSAGE_DATA_LEN + 4 {
+                    return Err(ReplayError::Truncated);
+                }
+                let block = usize::from(u16::from_be_bytes([
+                    payload[SPLIT_MESSAGE_DATA_LEN],
+                    payload[SPLIT_MESSAGE_DATA_LEN + 1],
+                ]));
+                if block > SPLIT_MESSAGE_DATA_LEN {
+                    return Err(ReplayError::Truncated);
+                }
+                if self.split.len().saturating_add(block) > MAX_SPLIT_MESSAGE_BYTES {
+                    return Err(ReplayError::TooLarge);
+                }
+                self.split.extend_from_slice(&payload[..block]);
+                if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
+                    self.event_bytes = self
+                        .event_bytes
+                        .saturating_add(1usize.saturating_add(self.split.len()));
+                    self.split.clear();
+                }
+                continue;
+            }
+            self.event_bytes = self
+                .event_bytes
+                .saturating_add(1usize.saturating_add(payload.len()));
+        }
+        self.raw_at += at;
+        Ok(())
+    }
+
+    fn record_first_post(&mut self, command: u8, payload: &[u8]) {
+        if command == event::POST_FRAME
+            && payload.len() >= MIN_POST_FRAME_BYTES
+            && i32::from_be_bytes(payload[..4].try_into().unwrap()) == GAME_FIRST_FRAME
+            && payload[5] == 0
+        {
+            self.first_post_seen[usize::from(payload[4] & 3)] = true;
+        }
     }
 
     fn consume_raw(&mut self, replay: &mut Replay, chunk: &[u8]) -> Result<(), ReplayError> {
@@ -987,16 +1151,26 @@ impl LiveParser {
                 }
                 self.split.extend_from_slice(&payload[..block]);
                 if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
+                    let inner_cmd = payload[SPLIT_MESSAGE_DATA_LEN + 2];
                     replay.apply_event(
-                        payload[SPLIT_MESSAGE_DATA_LEN + 2],
+                        inner_cmd,
                         &self.split,
                         &mut self.has_game_start,
                         &mut self.event_bytes,
                     )?;
+                    if inner_cmd == event::POST_FRAME
+                        && self.split.len() >= MIN_POST_FRAME_BYTES
+                        && i32::from_be_bytes(self.split[..4].try_into().unwrap())
+                            == GAME_FIRST_FRAME
+                        && self.split[5] == 0
+                    {
+                        self.first_post_seen[usize::from(self.split[4] & 3)] = true;
+                    }
                     self.split.clear();
                 }
                 continue;
             }
+            self.record_first_post(command, payload);
             replay.apply_event(
                 command,
                 payload,
@@ -2362,6 +2536,138 @@ mod tests {
             parser.extend_file_capped_guarded(&mut replay, &mut f, 1024 * 1024, Some(-123), true),
             Err(LiveError::Reset)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_bit_eq_treats_nan_sentinels_as_equal_and_parser_only_item_avoids_arc_clone() {
+        let mut p1 = PlayerFrame {
+            percent: f32::from_bits(0xFFFF_FFFF),
+            joystick_x: 0.5,
+            ..PlayerFrame::default()
+        };
+        let p2 = p1;
+        let f1 = Frame {
+            random_seed: Some(7),
+            players: [Some(p1), None, None, None],
+            followers: [None; 4],
+            complete: true,
+        };
+        let f2 = Frame {
+            players: [Some(p2), None, None, None],
+            ..f1.clone()
+        };
+        assert_ne!(f1, f2, "PartialEq treats NaN percent sentinels as unequal");
+        assert!(
+            f1.bit_eq(&f2),
+            "bit_eq must treat identical NaN bits as equal"
+        );
+        p1.percent = 0.0;
+        let f3 = Frame {
+            players: [Some(p1), None, None, None],
+            ..f1.clone()
+        };
+        assert!(!f1.bit_eq(&f3));
+
+        // Build a growing live replay with Zelda (0x12) on port 0: LiveParser::start must defer
+        // until port 0's first-frame POST_FRAME arrives, and an ITEM-only append must not clone a
+        // shared Arc<Replay>.
+        let mut raw = Vec::new();
+        raw.push(event::PAYLOAD_SIZES);
+        raw.push(1 + 3 * 5);
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&(MIN_GAME_START_BYTES as u16).to_be_bytes());
+        raw.push(event::PRE_FRAME);
+        raw.extend_from_slice(&63u16.to_be_bytes());
+        raw.push(event::POST_FRAME);
+        raw.extend_from_slice(&35u16.to_be_bytes());
+        raw.push(event::ITEM);
+        raw.extend_from_slice(&42u16.to_be_bytes());
+        raw.push(event::GAME_END);
+        raw.extend_from_slice(&1u16.to_be_bytes());
+        raw.push(event::GAME_START);
+        let gs = raw.len();
+        raw.resize(gs + MIN_GAME_START_BYTES, 0);
+        // Header word 24 (offset 4 + 24*4 = 100 in GAME_START): port 0 CSS character = 0x12 (Zelda),
+        // slot type = 0 (human).
+        let p0_word = gs + 4 + 24 * 4;
+        raw[p0_word..p0_word + 4].copy_from_slice(&(0x12u32 << 24).to_be_bytes());
+        // Mark ports 1..4 as None (slot type 3).
+        for port in 1..4 {
+            let pw = gs + 4 + (24 + 9 * port) * 4;
+            raw[pw..pw + 4].copy_from_slice(&(3u32 << 16).to_be_bytes());
+        }
+        let mut file_bytes = b"{U\x03raw[$U#l".to_vec();
+        file_bytes.extend_from_slice(&0u32.to_be_bytes());
+        file_bytes.extend_from_slice(&raw);
+        assert!(
+            matches!(LiveParser::start(&file_bytes), Err(ReplayError::Truncated)),
+            "growing live replay with Zelda/Sheik port must defer boot until -123 POST_FRAME"
+        );
+
+        // Append -123 POST_FRAME for port 0 as Zelda (internal 0x12 != Sheik 0x07): now boots.
+        file_bytes.push(event::POST_FRAME);
+        let p0 = file_bytes.len();
+        file_bytes.resize(p0 + 35, 0);
+        file_bytes[p0..p0 + 4].copy_from_slice(&GAME_FIRST_FRAME.to_be_bytes());
+        file_bytes[p0 + 4] = 0;
+        file_bytes[p0 + 5] = 0;
+        file_bytes[p0 + 6] = 0x12;
+
+        let dir =
+            std::env::temp_dir().join(format!("melee-slippi-item-noclone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.slp");
+        std::fs::write(&path, &file_bytes).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let (replay, mut parser) = LiveParser::start(&file_bytes).unwrap();
+        parser.bind_file(&f);
+        drop(f);
+        assert!(!replay.sheik_start[0]);
+        let mut arc = std::sync::Arc::new(replay);
+        let shared = std::sync::Arc::clone(&arc);
+
+        // Append a complete ITEM event: parser must advance without cloning `arc`.
+        file_bytes.push(event::ITEM);
+        file_bytes.resize(file_bytes.len() + 42, 0);
+        {
+            use std::io::Write;
+            let mut w = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            w.write_all(&file_bytes).unwrap();
+        }
+        let off_before = parser.file_offset();
+        let mut f = std::fs::File::open(&path).unwrap();
+        let progressed = parser
+            .extend_arc_capped_guarded(&mut arc, &mut f, 1024 * 1024, None, true)
+            .unwrap();
+        assert!(progressed);
+        assert!(parser.file_offset() > off_before);
+        assert!(
+            std::sync::Arc::ptr_eq(&arc, &shared),
+            "ITEM-only append must not call Arc::make_mut on shared Replay"
+        );
+
+        // Appending a late -123 Sheik POST_FRAME while boot_locked must trigger Reset instead of
+        // flipping `sheik_start` post-boot.
+        file_bytes.push(event::POST_FRAME);
+        let p1 = file_bytes.len();
+        file_bytes.resize(p1 + 35, 0);
+        file_bytes[p1..p1 + 4].copy_from_slice(&GAME_FIRST_FRAME.to_be_bytes());
+        file_bytes[p1 + 4] = 0;
+        file_bytes[p1 + 5] = 0;
+        file_bytes[p1 + 6] = GAME_SHEIK_INTERNAL;
+        {
+            use std::io::Write;
+            let mut w = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            w.write_all(&file_bytes).unwrap();
+        }
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            parser.extend_arc_capped_guarded(&mut arc, &mut f, 1024 * 1024, None, true),
+            Err(LiveError::Reset)
+        ));
+        assert!(!arc.sheik_start[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -496,7 +496,7 @@ struct DeferWait {
 pub struct Comm {
     path: PathBuf,
     /// When the file was last read (none: read it at the next look).
-    read_at: Option<SystemTime>,
+    read_at: Option<(u64, SystemTime)>,
     pub settings: Settings,
     previous_replay: String,
     previous_command: String,
@@ -532,19 +532,20 @@ impl Comm {
         &self.path
     }
 
-    /// Reads the file again if its modified time changed (`loadFile`). A file missing or that
-    /// can't be read is read again at every look. Uses the capped regular-file reader so a Unix
-    /// FIFO cannot block playback and an oversized file cannot trigger an unbounded allocation.
+    /// Reads the file again if its size or modified time changed (`loadFile`). A file missing or
+    /// that can't be read is read again at every look. Uses the capped regular-file reader so a
+    /// Unix FIFO cannot block playback and an oversized file cannot trigger an unbounded
+    /// allocation.
     pub fn load(&mut self) {
         /// Maximum comm JSON file size accepted (plenty for large Slippi playback queues).
         const MAX_COMM_BYTES: u64 = 16 << 20;
-        let modified = std::fs::metadata(&self.path)
-            .and_then(|m| m.modified())
-            .ok();
-        if modified.is_some() && modified == self.read_at {
+        let stamp = std::fs::metadata(&self.path)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        if stamp.is_some() && stamp == self.read_at {
             return;
         }
-        self.read_at = modified;
+        self.read_at = stamp;
         let text = match crate::recordings::read_regular_capped(&self.path, MAX_COMM_BYTES) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(crate::recordings::ReadCappedError::NotRegular) => {
@@ -1134,7 +1135,9 @@ impl Player {
                         .frames
                         .range(..=max_read)
                         .filter(|(_, f)| f.complete)
-                        .any(|(&idx, old_f)| r.frames.get(&idx) != Some(old_f)),
+                        .any(|(&idx, old_f)| {
+                            !r.frames.get(&idx).is_some_and(|new_f| new_f.bit_eq(old_f))
+                        }),
                     None => false,
                 };
                 if !boot_matches || prefix_changed {
@@ -1176,8 +1179,10 @@ impl Player {
     /// or `!replay.raw_live`) while trailing UBJSON metadata has not yet been parsed/skipped and is
     /// within its bounded [`METADATA_GRACE`] window. Covers both 2-write finalization (raw length
     /// patched before metadata completes) and 3-write finalization (`GAME_END` appended before raw
-    /// length is patched and metadata is written).
-    fn awaiting_metadata(&mut self, replay: &Replay, now: Instant) -> bool {
+    /// length is patched and metadata is written). Only starts/advances the grace clock when
+    /// `start_grace` is true (at stream end) so opportunistic polling during earlier frames cannot
+    /// expire the grace window before playback reaches EOF.
+    fn awaiting_metadata(&mut self, replay: &Replay, now: Instant, start_grace: bool) -> bool {
         if !self.live_mirror
             || !self.started_live
             || (!replay.game_ended && replay.raw_live)
@@ -1192,6 +1197,9 @@ impl Player {
             self.metadata_grace_since = None;
             return false;
         }
+        if !start_grace {
+            return true;
+        }
         let since = *self.metadata_grace_since.get_or_insert(now);
         if now.saturating_duration_since(since) > METADATA_GRACE {
             self.metadata_timed_out = true;
@@ -1205,7 +1213,7 @@ impl Player {
     /// played so late-arriving `unlocks` / `played_on` reaches the boot-identity guard without
     /// stalling playback.
     fn poll_pending_metadata(&mut self, replay: &mut Arc<Replay>, now: Instant) {
-        if !self.awaiting_metadata(replay, now) {
+        if !self.awaiting_metadata(replay, now, false) {
             return;
         }
         let path = PathBuf::from(&self.comm.current.path);
@@ -1231,7 +1239,7 @@ impl Player {
             self.poll_pending_metadata(replay, now);
         }
         let waiting_meta =
-            at_stream_end && !self.ends_at(index) && self.awaiting_metadata(replay, now);
+            at_stream_end && !self.ends_at(index) && self.awaiting_metadata(replay, now, true);
         if !at_stream_end || self.ends_at(index) || (!self.can_grow(replay) && !waiting_meta) {
             if self.timed_out_at.is_some_and(|t| holds(replay, t)) {
                 self.timed_out_at = None;
@@ -1285,7 +1293,7 @@ impl Player {
             let at_end_now =
                 !holds(replay, index) || (replay.game_ended && !replay.frames.contains_key(&index));
             let still_meta =
-                at_end_now && !self.ends_at(index) && self.awaiting_metadata(replay, now);
+                at_end_now && !self.ends_at(index) && self.awaiting_metadata(replay, now, true);
             if !at_end_now || self.ends_at(index) || (!self.can_grow(replay) && !still_meta) {
                 self.live_wait = None;
                 self.ready_for = Some(index);
@@ -1293,7 +1301,7 @@ impl Player {
             }
         }
         if !self.can_grow(replay) {
-            if !self.awaiting_metadata(replay, now) {
+            if !self.awaiting_metadata(replay, now, true) {
                 self.live_wait = None;
                 self.ready_for = Some(index);
                 return true;
@@ -1342,7 +1350,7 @@ impl Player {
                 }
                 break;
             }
-            if !self.can_grow(replay) && !self.awaiting_metadata(replay, now) {
+            if !self.can_grow(replay) && !self.awaiting_metadata(replay, now, true) {
                 break;
             }
             let stat = std::fs::metadata(&path)
@@ -1403,7 +1411,7 @@ pub fn step(
     if !at_stream_end {
         player.poll_pending_metadata(replay, now);
     } else if !player.ends_at(next)
-        && (player.can_grow(replay) || player.awaiting_metadata(replay, now))
+        && (player.can_grow(replay) || player.awaiting_metadata(replay, now, true))
     {
         let mut since = now;
         let mut last_latest = latest_index(replay);
@@ -2423,8 +2431,9 @@ mod tests {
         assert!(!player.timed_out());
 
         // Case 3: 3-write finalization (GAME_END first while raw_len is still 0, then raw_len
-        // patch, then metadata) stays in METADATA_GRACE AND does not deep-clone a shared Arc when
-        // a poll has no committable changes.
+        // patch, then metadata): opportunistic polling while playing earlier frames (`!at_stream_end`)
+        // must NOT start/expire METADATA_GRACE; once at EOF it waits within METADATA_GRACE AND does
+        // not deep-clone a shared Arc when a poll has no committable changes.
         let slp3 = dir.join("three-write.slp");
         let mut bytes3 = make_live();
         std::fs::write(&slp3, &bytes3).unwrap();
@@ -2440,10 +2449,20 @@ mod tests {
         bytes3.push(melee_slippi::replay::event::GAME_END);
         bytes3.push(2);
         std::fs::write(&slp3, &bytes3).unwrap();
-        let t2 = Instant::now();
+        let t_early = Instant::now();
+        // Polling while still on frame -123 (`!at_stream_end`) must NOT expire METADATA_GRACE even
+        // if >500ms passes before playback reaches EOF (-122).
+        assert!(player.poll_wait(&mut replay3, -123, t_early));
+        assert!(player.poll_wait(
+            &mut replay3,
+            -123,
+            t_early + METADATA_GRACE + std::time::Duration::from_secs(1)
+        ));
+
+        let t2 = t_early + METADATA_GRACE + std::time::Duration::from_secs(2);
         assert!(
             !player.poll_wait(&mut replay3, -122, t2),
-            "GAME_END before raw_len patch must still wait within METADATA_GRACE"
+            "GAME_END before raw_len patch must still wait within METADATA_GRACE at stream end"
         );
         assert!(replay3.game_ended && replay3.raw_live);
 

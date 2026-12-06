@@ -508,6 +508,23 @@ fn lock_list_dir(dir: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+fn lock_list_dir_for(dir: &Path, wait_budget: std::time::Duration) -> Option<std::fs::File> {
+    if let Some(f) = lock_list_dir(dir) {
+        return Some(f);
+    }
+    if wait_budget.is_zero() {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + wait_budget;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        if let Some(f) = lock_list_dir(dir) {
+            return Some(f);
+        }
+    }
+    None
+}
+
 /// Pipeline keys stashed when a non-blocking lock attempt hits contention during a renderer
 /// switch, merged and written on the next uncontended [`save_lists`] or at [`save_driver_cache`].
 static PENDING_LISTS: std::sync::Mutex<SavedLists> = std::sync::Mutex::new(SavedLists {
@@ -523,11 +540,15 @@ fn stash_pending(keys: Vec<[u32; 8]>, specialized: Vec<Vec<u32>>) {
     pending.specialized = merged(prev_spec, specialized);
 }
 
-fn persist_lists(keys: Vec<[u32; 8]>, specialized: Vec<Vec<u32>>) {
+fn persist_lists(
+    keys: Vec<[u32; 8]>,
+    specialized: Vec<Vec<u32>>,
+    wait_budget: std::time::Duration,
+) {
     let Some(dir) = lists_dir() else {
         return;
     };
-    let Some(_lock) = lock_list_dir(&dir) else {
+    let Some(_lock) = lock_list_dir_for(&dir, wait_budget) else {
         stash_pending(keys, specialized);
         return;
     };
@@ -540,6 +561,8 @@ fn persist_lists(keys: Vec<[u32; 8]>, specialized: Vec<Vec<u32>>) {
     };
     let all_keys = merged(pending_keys, keys);
     let all_spec = merged(pending_spec, specialized);
+    let mut failed_keys = Vec::new();
+    let mut failed_spec = Vec::new();
     if !all_keys.is_empty() {
         let on_disk = keys_path()
             .and_then(|p| std::fs::read(p).ok())
@@ -553,7 +576,9 @@ fn persist_lists(keys: Vec<[u32; 8]>, specialized: Vec<Vec<u32>>) {
                 .iter()
                 .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
                 .collect();
-            let _ = write_cache_atomic(&p, &bytes);
+            if write_cache_atomic(&p, &bytes).is_err() {
+                failed_keys = merged_keys;
+            }
         }
     }
     if !all_spec.is_empty() {
@@ -565,11 +590,16 @@ fn persist_lists(keys: Vec<[u32; 8]>, specialized: Vec<Vec<u32>>) {
             && let Some(p) = specialized_path()
         {
             let specialized: Vec<u8> = std::iter::once(mark)
-                .chain(merged_spec.into_iter().flatten())
+                .chain(merged_spec.iter().flatten().copied())
                 .flat_map(u32::to_le_bytes)
                 .collect();
-            let _ = write_cache_atomic(&p, &specialized);
+            if write_cache_atomic(&p, &specialized).is_err() {
+                failed_spec = merged_spec;
+            }
         }
+    }
+    if !failed_keys.is_empty() || !failed_spec.is_empty() {
+        stash_pending(failed_keys, failed_spec);
     }
 }
 
@@ -587,19 +617,25 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
     if let Some(s) = &summary {
         eprintln!("specialized shaders: {s}");
     }
-    persist_lists(r.pipeline_keys(), r.specialized_keys());
+    persist_lists(
+        r.pipeline_keys(),
+        r.specialized_keys(),
+        std::time::Duration::ZERO,
+    );
     summary
 }
 
 /// Writes `driver-pipelines.bin` once at process exit if any renderer compiled new pipelines
-/// during the run (or no driver cache exists on disk yet), and flushes any stashed pipeline keys.
+/// during the run (or no driver cache exists on disk yet), and flushes any stashed pipeline keys
+/// with a brief bounded lock retry so transient cross-process contention at exit does not drop
+/// newly compiled keys.
 pub fn save_driver_cache(gpu: &Gpu) {
     let has_pending = {
         let pending = PENDING_LISTS.lock().unwrap_or_else(|e| e.into_inner());
         !pending.keys.is_empty() || !pending.specialized.is_empty()
     };
     if has_pending {
-        persist_lists(Vec::new(), Vec::new());
+        persist_lists(Vec::new(), Vec::new(), std::time::Duration::from_millis(50));
     }
     let Some(p) = driver_path() else { return };
     let dirty = DRIVER_CACHE_DIRTY.swap(false, Ordering::AcqRel);

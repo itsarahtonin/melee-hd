@@ -75,13 +75,18 @@ impl EmergencySaver {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        // Sample live replay slots first (in-memory lock only, no disk I/O) to preserve
+        // live-to-background handoff ordering, then run live replay saves, session flushes, and
+        // background replay drains concurrently under the single shared 2-second deadline so a
+        // stalled session flush can never starve failed-replay recovery.
+        let taken_replays: Vec<_> = replays.iter().filter_map(|r| r.take_live()).collect();
         let mut waiters: Vec<mpsc::Receiver<()>> = Vec::new();
-        if !replays.is_empty() {
+        if !taken_replays.is_empty() {
             let (tx, rx) = mpsc::channel();
             match std::thread::Builder::new()
                 .name("watchdog replay save".into())
                 .spawn(move || {
-                    for r in replays {
+                    for r in taken_replays {
                         r.save();
                     }
                     let _ = tx.send(());
@@ -104,19 +109,32 @@ impl EmergencySaver {
                 Err(e) => eprintln!("watchdog session flush could not spawn helper thread: {e}"),
             }
         }
+        if !drains.is_empty() {
+            let (tx, rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("watchdog replay drain".into())
+                .spawn(move || {
+                    for d in drains {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        let _ = d.wait(left);
+                    }
+                    let _ = tx.send(());
+                }) {
+                Ok(_) => waiters.push(rx),
+                Err(e) => {
+                    eprintln!("watchdog replay drain could not spawn helper thread: {e}");
+                }
+            }
+        }
         for rx in waiters {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
             let _ = rx.recv_timeout(left);
-        }
-        for d in drains {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            let _ = d.wait(left);
         }
     }
 }

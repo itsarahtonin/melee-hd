@@ -505,7 +505,7 @@ pub enum Verdict {
 
 /// A frame meant for a refresh, waiting to hear when it reached the screen.
 #[derive(Clone, Copy, Debug)]
-struct Sent {
+pub struct Sent {
     number: u64,
     target: Instant,
     paced: bool,
@@ -558,6 +558,45 @@ impl OnScreen {
             by,
             paced: true,
             blame: false,
+        })
+    }
+
+    /// Removes present `number` (and any older unshown presents) from the queue so display
+    /// attribution can wait until a delayed GPU callback resolves whether the GPU missed instead
+    /// of prematurely blaming the display.
+    pub fn defer_displayed(&mut self, number: u64) -> Option<Sent> {
+        while self.sent.front().is_some_and(|s| s.number < number) {
+            self.sent.pop_front();
+        }
+        let s = self.sent.front().filter(|s| s.number == number).copied()?;
+        self.sent.pop_front();
+        (number > self.drained).then_some(s)
+    }
+
+    /// Resolves a previously deferred [`Sent`] entry once its late GPU completion arrives.
+    pub fn resolve_deferred(
+        &mut self,
+        s: Sent,
+        at: Instant,
+        period: Duration,
+        gpu_missed: bool,
+    ) -> Option<Verdict> {
+        if s.number <= self.drained || period.is_zero() {
+            return None;
+        }
+        let after = nanos_between(s.target, at);
+        let p = period.as_nanos() as i128;
+        if after <= p / 2 {
+            return (!gpu_missed).then_some(Verdict::OnTime { paced: s.paced });
+        }
+        if gpu_missed && !s.paced {
+            return None;
+        }
+        self.drained = self.newest;
+        Some(Verdict::Late {
+            by: refreshes(after, period),
+            paced: s.paced,
+            blame: !gpu_missed,
         })
     }
 
@@ -1707,6 +1746,34 @@ mod tests {
         c.shown_late(true);
         c.shown_late(false);
         assert_eq!((c.late_shown, c.drained), (1, 2));
+    }
+
+    #[test]
+    fn deferred_displayed_waits_for_late_gpu_status_before_blaming_display() {
+        let t0 = Instant::now();
+        let p = Duration::from_nanos(16_666_667);
+        let mut on = OnScreen::default();
+        on.sent(1, t0 + p, true);
+        let s1 = on.defer_displayed(1).expect("sent entry 1");
+        assert_eq!(
+            on.resolve_deferred(s1, t0 + p * 2, p, true),
+            Some(Verdict::Late {
+                by: p,
+                paced: true,
+                blame: false,
+            })
+        );
+
+        on.sent(2, t0 + p * 3, true);
+        let s2 = on.defer_displayed(2).expect("sent entry 2");
+        assert_eq!(
+            on.resolve_deferred(s2, t0 + p * 4, p, false),
+            Some(Verdict::Late {
+                by: p,
+                paced: true,
+                blame: true,
+            })
+        );
     }
 
     /// The lead's measured part: nothing before the costs are measured; one-off late frames

@@ -736,6 +736,7 @@ impl LiveSlot {
             Some(live) if live.raw.len() <= raw.len() => {
                 live.raw.extend_from_slice(&raw[live.raw.len()..]);
                 live.meta = meta;
+                live.note_key = (None, false);
             }
             _ => {
                 *guard = Some(LiveReplay {
@@ -763,38 +764,42 @@ impl LiveSlot {
 #[derive(Clone)]
 pub struct ReplaySaver(Weak<Mutex<Option<LiveReplay>>>);
 
+impl LiveReplay {
+    /// Writes this mirrored live replay snapshot to disk.
+    pub(crate) fn save(self) {
+        if let Some(note) = &self.meta.playback_note {
+            eprintln!("the match's replay {note}");
+        }
+        match self.recording.save_raw(&self.raw, &self.meta) {
+            Ok(Some(path)) => eprintln!("saved the replay {}", path.display()),
+            Ok(None) => {}
+            Err(e) => eprintln!("the replay couldn't be saved: {e}"),
+        }
+    }
+}
+
 impl ReplaySaver {
     /// Whether the owning session is still alive.
     pub fn alive(&self) -> bool {
         self.0.strong_count() > 0
     }
 
-    /// Saves the mirrored replay if one is in progress (taking it so it is saved at most once).
-    pub fn save(&self) {
-        let Some(slot) = self.0.upgrade() else {
-            return;
-        };
+    /// Takes the mirrored live replay out of its slot (at most once) without performing disk I/O,
+    /// so [`crate::present::EmergencySaver::save_all`] can sample live slots before launching
+    /// background drain recovery concurrently with live writes and session flushes.
+    pub(crate) fn take_live(&self) -> Option<LiveReplay> {
+        let slot = self.0.upgrade()?;
         let deadline = Instant::now() + Duration::from_millis(500);
-        let live = loop {
+        loop {
             match slot.try_lock() {
-                Ok(mut guard) => break guard.take(),
-                Err(TryLockError::Poisoned(p)) => break p.into_inner().take(),
+                Ok(mut guard) => return guard.take(),
+                Err(TryLockError::Poisoned(p)) => return p.into_inner().take(),
                 Err(TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
-                        return;
+                        return None;
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-            }
-        };
-        if let Some(live) = live {
-            if let Some(note) = &live.meta.playback_note {
-                eprintln!("the match's replay {note}");
-            }
-            match live.recording.save_raw(&live.raw, &live.meta) {
-                Ok(Some(path)) => eprintln!("saved the replay {}", path.display()),
-                Ok(None) => {}
-                Err(e) => eprintln!("the replay couldn't be saved: {e}"),
             }
         }
     }
