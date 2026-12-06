@@ -563,17 +563,30 @@ impl<K: Kinds> Geometry<K> {
         let data_of = |l: &Line| Line { flags: 0, ..*l };
         g.image_lines((0..read.len()).filter(|&i| data_of(&read[i]) != data_of(&g.lines[i])));
         g.build_islands();
-        // Reserve stage-bounded host capacity for dynamic islands so mid-match wall-to-floor/ceiling
-        // transitions and rollback clones never reallocate. Rebuilding dynamic floors can hold up to
-        // a joint's dynamic lines before its old dynamic ceilings return to `spare`, so reserve 2×.
-        let dynamic_lines: usize = g
+        g.reserve_dynamic_islands();
+        g.uncheck_bounding();
+        g
+    }
+
+    /// Reserves stage-bounded host capacity for dynamic collision islands so mid-match
+    /// wall-to-floor/ceiling transitions and rollback clones never reallocate (both on stage load
+    /// and after importing a captured state). Rebuilding dynamic floors can hold up to a joint's
+    /// dynamic lines before its old dynamic ceilings return to `spare`, so reserve 2×.
+    pub fn reserve_dynamic_islands(&mut self) {
+        let dynamic_lines: usize = self
             .joints
             .iter()
             .map(|j| usize::try_from(j.desc.ranges[GROUP_DYNAMIC].count).unwrap_or(0))
             .sum();
-        g.islands.reserve_dynamic(dynamic_lines.saturating_mul(2));
-        g.uncheck_bounding();
-        g
+        let target = self
+            .islands
+            .arena
+            .len()
+            .saturating_add(dynamic_lines.saturating_mul(2));
+        if self.islands.arena.capacity() < target {
+            self.islands
+                .reserve_dynamic(target - self.islands.arena.len());
+        }
     }
 
     /// The line descriptors `lines` as the load's pruning and the joints' linking left them in

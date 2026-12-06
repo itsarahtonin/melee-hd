@@ -769,6 +769,7 @@ impl Importer<'_> {
         *p.vertices_addr = vtx;
         *p.lines_addr = lines_addr;
         *p.lines_data = None;
+        g.reserve_dynamic_islands();
         Some(g)
     }
 

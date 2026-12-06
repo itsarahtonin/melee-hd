@@ -82,17 +82,36 @@ impl Clone for Islands {
     }
 
     fn clone_from(&mut self, other: &Self) {
-        self.arena.clone_from(&other.arena);
-        self.floors = other.floors;
-        self.ceilings = other.ceilings;
-        self.floors_end = other.floors_end;
-        self.ceilings_end = other.ceilings_end;
-        self.dynamic_floors = other.dynamic_floors;
-        self.dynamic_ceilings = other.dynamic_ceilings;
-        self.dead_floors = other.dead_floors;
-        self.dead_ceilings = other.dead_ceilings;
-        self.spare = other.spare;
-        self.addrs.clone_from(&other.addrs);
+        let Self {
+            arena,
+            floors,
+            ceilings,
+            floors_end,
+            ceilings_end,
+            dynamic_floors,
+            dynamic_ceilings,
+            dead_floors,
+            dead_ceilings,
+            spare,
+            addrs,
+        } = other;
+        if self.arena.capacity() < arena.capacity() {
+            self.arena.reserve(arena.capacity() - self.arena.len());
+        }
+        self.arena.clone_from(arena);
+        self.floors = *floors;
+        self.ceilings = *ceilings;
+        self.floors_end = *floors_end;
+        self.ceilings_end = *ceilings_end;
+        self.dynamic_floors = *dynamic_floors;
+        self.dynamic_ceilings = *dynamic_ceilings;
+        self.dead_floors = *dead_floors;
+        self.dead_ceilings = *dead_ceilings;
+        self.spare = *spare;
+        if self.addrs.capacity() < addrs.capacity() {
+            self.addrs.reserve(addrs.capacity() - self.addrs.len());
+        }
+        self.addrs.clone_from(addrs);
     }
 }
 
