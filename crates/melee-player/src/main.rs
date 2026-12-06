@@ -572,6 +572,8 @@ struct App {
     pending_displays: jit::PendingDisplays,
     /// Reusable scratch buffer for draining ready verdicts without per-drain heap allocation.
     ready_verdicts: Vec<(u64, jit::Verdict, bool)>,
+    /// Reusable scratch buffer for draining GPU timestamps without per-frame heap allocation.
+    gpu_times_buf: Vec<melee_gpu::gpu_time::FrameGpu>,
     /// With Interpolate or Extrapolate: a frame's lead before its refresh.
     frame_lead: jit::Lead,
     /// The frames meant for refreshes, matched to when they reached the screen where the
@@ -2009,6 +2011,8 @@ impl App {
                 } else {
                     self.on_screen.discard_through(d.number);
                 }
+            } else {
+                self.on_screen.discard_through(d.number);
             }
             if let Some(r) = self.rows.iter_mut().find(|r| r.number == Some(d.number))
                 && let Some(t) = &mut r.tick.frame
@@ -2361,6 +2365,7 @@ impl App {
             }
             self.vrr.reset();
             self.on_screen = jit::OnScreen::default();
+            self.pending_displays.clear();
             self.policy = None;
         }
         if let Some(p) = &mut self.pacer {
@@ -2977,14 +2982,15 @@ impl App {
     /// for the overlay and the perf report.
     fn measure(&mut self, at: Instant, cpu: latency::CpuTimes) {
         self.live.cpu(at, cpu);
-        let gpu = self.gpu.gpu_times();
-        for f in &gpu {
-            self.live.gpu(at, *f);
+        self.gpu_times_buf.clear();
+        self.gpu.gpu_times_into(&mut self.gpu_times_buf);
+        for &f in &self.gpu_times_buf {
+            self.live.gpu(at, f);
         }
         if let Some(p) = &mut self.perf {
             p.ticks(self.ticks);
             p.frame(at, cpu);
-            for f in gpu {
+            for &f in &self.gpu_times_buf {
                 p.gpu(f);
             }
         }
@@ -5441,9 +5447,20 @@ impl ApplicationHandler for App {
             }
         }
         // Poll any background renderer rebuild unconditionally so closing unpaused Settings
-        // still picks up the rebuilt renderer once ready without stalling gameplay.
+        // still picks up the rebuilt renderer once ready without stalling gameplay, and a
+        // rebuild completing while paused immediately redraws the preview and clears the meter.
         if self.rebuild.busy() {
             self.follow_kind(false);
+            if !self.rebuild.busy() && self.panel_open() {
+                if self.panel_pauses()
+                    || self.viewer.as_ref().is_some_and(|v| v.paused || v.finished)
+                {
+                    self.show_redrawn();
+                }
+                if let Some(s) = &self.shown {
+                    s.window.request_redraw();
+                }
+            }
         }
         // While Settings is open and unpaused, poll controller navigation alongside live gameplay.
         if self.panel_open() && !self.panel_pauses() {
@@ -6170,6 +6187,7 @@ fn run(
         late_inflight: VecDeque::new(),
         pending_displays: jit::PendingDisplays::default(),
         ready_verdicts: Vec::new(),
+        gpu_times_buf: Vec::new(),
         frame_lead: jit::Lead::new(args.jit_margin, Duration::from_secs_f64(0.5 / TICK_RATE)),
         on_screen: jit::OnScreen::default(),
         rows: VecDeque::new(),

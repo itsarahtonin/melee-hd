@@ -743,6 +743,14 @@ impl Gpu {
             .as_ref()
             .map_or_else(Vec::new, melee_gpu::GpuTimer::collect)
     }
+
+    /// Appends the presented frames' GPU times read back since the last call, oldest first, into
+    /// `out` without allocating on the steady-state present path.
+    pub fn gpu_times_into(&self, out: &mut Vec<melee_gpu::gpu_time::FrameGpu>) {
+        if let Some(t) = &self.timer {
+            t.collect_into(out);
+        }
+    }
 }
 
 const BLIT: &str = r#"

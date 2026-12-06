@@ -369,6 +369,37 @@ fn recover_interrupted_renames(folder: &std::path::Path) {
     drop(lock_file);
 }
 
+/// Parses raw `ports.txt` entries without resolving against in-memory profile names so locked
+/// read-modify-write merges preserve port assignments made by another player instance.
+fn parse_ports_file(path: &std::path::Path) -> Option<[Port; 4]> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut ports: [Port; 4] = Default::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(n) = key
+            .trim()
+            .strip_prefix("adapter-port-")
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| (1..=4).contains(n))
+        else {
+            continue;
+        };
+        let value = value.trim();
+        let (on, profile) = match value.split_once(' ') {
+            Some(("on", p)) => (true, p),
+            Some(("off", p)) => (false, p),
+            _ => (false, ""),
+        };
+        ports[n - 1] = Port {
+            on,
+            profile: profile.to_owned(),
+        };
+    }
+    Some(ports)
+}
+
 impl PhobPanel {
     /// The profiles and ports kept in `folder`.
     pub fn load(folder: PathBuf) -> PhobPanel {
@@ -483,9 +514,31 @@ impl PhobPanel {
             .unwrap_or_else(|| file_name(name))
     }
 
-    fn save_ports(&self) -> bool {
+    fn acquire_disk_lock(&self) -> Result<std::fs::File, Text> {
+        if let Err(e) = std::fs::create_dir_all(&self.folder) {
+            eprintln!("phob: couldn't create {}: {e}", self.folder.display());
+            return Err(Text::PhobSaveFailed);
+        }
+        let lock = open_rename_lock(&self.folder).map_err(|e| {
+            eprintln!(
+                "phob: couldn't open profile lock in {}: {e}",
+                self.folder.display()
+            );
+            Text::PhobSaveFailed
+        })?;
+        if let Err(e) = lock.lock() {
+            eprintln!(
+                "phob: couldn't lock profiles in {}: {e}",
+                self.folder.display()
+            );
+            return Err(Text::PhobSaveFailed);
+        }
+        Ok(lock)
+    }
+
+    fn save_ports_locked(&self, _lock: &std::fs::File, ports: &[Port; 4]) -> bool {
         let mut text = String::from("# melee-hd: PhobGCC on the adapter's ports\n");
-        for (i, p) in self.ports.iter().enumerate() {
+        for (i, p) in ports.iter().enumerate() {
             if !p.profile.is_empty() {
                 let state = if p.on { "on" } else { "off" };
                 text += &format!("adapter-port-{} = {state} {}\n", i + 1, p.profile);
@@ -494,12 +547,21 @@ impl PhobPanel {
         self.write("ports.txt", &text)
     }
 
+    fn save_ports(&self) -> bool {
+        let Ok(lock) = self.acquire_disk_lock() else {
+            return false;
+        };
+        self.save_ports_locked(&lock, &self.ports)
+    }
+
     fn save_profile(&self, name: &str) -> bool {
-        if let Some(p) = self.profiles.get(name) {
-            self.write(&self.disk_file_for(name), &p.to_text())
-        } else {
-            false
-        }
+        let Some(p) = self.profiles.get(name) else {
+            return false;
+        };
+        let Ok(_lock) = self.acquire_disk_lock() else {
+            return false;
+        };
+        self.write(&self.disk_file_for(name), &p.to_text())
     }
 
     /// Atomically writes `file` inside `self.folder` via `melee_save::card::write_atomic`.
@@ -560,11 +622,13 @@ impl PhobPanel {
     /// Creates a new default profile using the canonicalized name.
     pub(crate) fn create(&mut self, raw_name: String) -> Result<String, Text> {
         let name = self.validate_profile_name(&raw_name, None)?;
+        let lock = self.acquire_disk_lock()?;
         let profile = Profile::default();
-        if !self.write(&file_name(&name), &profile.to_text()) {
-            return Err(Text::PhobSaveFailed);
-        }
+        let fname = file_name(&name);
+        self.write_new_exclusive(&lock, &fname, &profile.to_text())?;
+        drop(lock);
         self.profiles.insert(name.clone(), profile);
+        self.disk_files.insert(name.clone(), fname);
         if self.offline_profile.is_empty() {
             self.offline_profile = name.clone();
         }
@@ -662,12 +726,9 @@ impl PhobPanel {
                 let _ = std::fs::remove_file(&tmp_path);
                 Err(Text::PhobNameExists)
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-                ) =>
-            {
+            // Fall back to `create_new` on any non-collision hard-link failure (SMB, FUSE,
+            // FAT/exFAT can return `Unsupported`, `PermissionDenied`, `InvalidInput`, or `Other`).
+            Err(_) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 use std::io::Write;
                 let mut f = match std::fs::OpenOptions::new()
@@ -698,55 +759,53 @@ impl PhobPanel {
                 }
                 Ok(())
             }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                eprintln!(
-                    "phob: couldn't publish {new_file} in {}: {e}",
-                    self.folder.display()
-                );
-                Err(Text::PhobSaveFailed)
-            }
         }
     }
 
     /// Renames `old` to the canonicalized form of `raw_new`. Serializes disk operations under
-    /// `.rename.lock` from collision check through `ports.txt` commit and cleanup so concurrent
-    /// instances cannot overwrite each other's calibrations, and rolls back if `ports.txt` fails
-    /// to persist.
+    /// `.rename.lock` from source verification through `ports.txt` merge and cleanup so concurrent
+    /// instances cannot overwrite fresher calibrations or clobber each other's port assignments,
+    /// and rolls back if `ports.txt` fails to persist.
     pub(crate) fn rename_profile(&mut self, old: &str, raw_new: &str) -> Result<String, Text> {
         let new = self.validate_profile_name(raw_new, Some(old))?;
         if new == old {
             return Ok(new);
         }
-        let Some(profile) = self.profiles.get(old).cloned() else {
+        let Some(mut profile) = self.profiles.get(old).cloned() else {
             return Err(Text::PhobNameEmpty);
         };
-        if let Err(e) = std::fs::create_dir_all(&self.folder) {
-            eprintln!(
-                "phob: couldn't create {} for rename: {e}",
-                self.folder.display()
-            );
-            return Err(Text::PhobSaveFailed);
-        }
-        let lock = open_rename_lock(&self.folder).map_err(|e| {
-            eprintln!(
-                "phob: couldn't open rename lock in {}: {e}",
-                self.folder.display()
-            );
-            Text::PhobSaveFailed
-        })?;
-        if let Err(e) = lock.lock() {
-            eprintln!(
-                "phob: couldn't lock rename in {}: {e}",
-                self.folder.display()
-            );
-            return Err(Text::PhobSaveFailed);
-        }
+        let lock = self.acquire_disk_lock()?;
         let old_file = self.disk_file_for(old);
         let new_file = file_name(&new);
-        let profile_text = profile.to_text();
         let old_path = self.folder.join(&old_file);
         let new_path = self.folder.join(&new_file);
+        // Under the lock, re-read the source profile so a stale instance never overwrites a
+        // fresher calibration written by another player instance (or resurrects a profile that
+        // another instance already renamed or deleted).
+        let profile_text = match std::fs::read_to_string(&old_path) {
+            Ok(disk_text) if !self.pending_saves.contains_key(old) => {
+                profile = Profile::from_text(&disk_text);
+                disk_text
+            }
+            Ok(_) => profile.to_text(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.disk_files.contains_key(old) {
+                    eprintln!(
+                        "phob: source {} disappeared before rename",
+                        old_path.display()
+                    );
+                    return Err(Text::PhobSaveFailed);
+                }
+                profile.to_text()
+            }
+            Err(e) => {
+                eprintln!(
+                    "phob: couldn't read {} before rename: {e}",
+                    old_path.display()
+                );
+                return Err(Text::PhobSaveFailed);
+            }
+        };
         // For a distinct, unused destination keep the old file intact on disk until `ports.txt`
         // commits (so a crash mid-rename never strands the port pointing at a deleted file). Use
         // the two-step temp swap only when `new_path` already resolves to the same file as
@@ -783,15 +842,25 @@ impl PhobPanel {
 
         let prev_ports = self.ports.clone();
         let prev_offline = self.offline_profile.clone();
-        for p in &mut self.ports {
-            if p.profile == old {
-                p.profile = new.clone();
+        let mut merged_ports =
+            parse_ports_file(&self.folder.join("ports.txt")).unwrap_or_else(|| self.ports.clone());
+        for (dp, mp) in merged_ports.iter_mut().zip(self.ports.iter_mut()) {
+            if dp.profile == old {
+                dp.profile = new.clone();
+            } else if dp.profile.is_empty() && mp.profile == old {
+                *dp = Port {
+                    on: mp.on,
+                    profile: new.clone(),
+                };
+            }
+            if mp.profile == old {
+                mp.profile = new.clone();
             }
         }
         if self.offline_profile == old {
             self.offline_profile = new.clone();
         }
-        if !self.save_ports() {
+        if !self.save_ports_locked(&lock, &merged_ports) {
             self.ports = prev_ports;
             self.offline_profile = prev_offline;
             if distinct_new {
@@ -818,8 +887,9 @@ impl PhobPanel {
     }
 
     /// Deletes `name` when at least one other profile remains, reassigning any ports using it.
-    /// Persists the updated port assignments and deletes the old profile file before committing
-    /// in-memory removal so I/O failures never leave disk and memory diverged.
+    /// Persists the updated port assignments under the profile lock and deletes the old profile
+    /// file before committing in-memory removal so I/O failures never leave disk and memory
+    /// diverged.
     pub(crate) fn delete_profile(&mut self, name: &str, adapter: Option<&Adapter>) -> bool {
         if self.profiles.len() <= 1 || !self.profiles.contains_key(name) {
             return false;
@@ -828,18 +898,34 @@ impl PhobPanel {
         let Some(fallback) = self.profiles.keys().find(|k| k.as_str() != name).cloned() else {
             return false;
         };
+        let Ok(lock) = self.acquire_disk_lock() else {
+            self.save_error = Some(Text::PhobSaveFailed);
+            return false;
+        };
         let old_file = self.disk_file_for(name);
         let prev_ports = self.ports.clone();
         let prev_offline = self.offline_profile.clone();
-        for p in &mut self.ports {
-            if p.profile == name {
-                p.profile = fallback.clone();
+        let prev_disk_ports = parse_ports_file(&self.folder.join("ports.txt"));
+        let mut merged_ports = prev_disk_ports
+            .clone()
+            .unwrap_or_else(|| self.ports.clone());
+        for (dp, mp) in merged_ports.iter_mut().zip(self.ports.iter_mut()) {
+            if dp.profile == name {
+                dp.profile = fallback.clone();
+            } else if dp.profile.is_empty() && mp.profile == name {
+                *dp = Port {
+                    on: mp.on,
+                    profile: fallback.clone(),
+                };
+            }
+            if mp.profile == name {
+                mp.profile = fallback.clone();
             }
         }
         if self.offline_profile == name {
             self.offline_profile = fallback.clone();
         }
-        if !self.save_ports() {
+        if !self.save_ports_locked(&lock, &merged_ports) {
             self.ports = prev_ports;
             self.offline_profile = prev_offline;
             self.save_error = Some(Text::PhobSaveFailed);
@@ -852,10 +938,12 @@ impl PhobPanel {
             eprintln!("phob: couldn't delete {}: {e}", old_path.display());
             self.ports = prev_ports;
             self.offline_profile = prev_offline;
-            let _ = self.save_ports();
+            let restore = prev_disk_ports.as_ref().unwrap_or(&self.ports);
+            let _ = self.save_ports_locked(&lock, restore);
             self.save_error = Some(Text::PhobSaveFailed);
             return false;
         }
+        drop(lock);
         self.profiles.remove(name);
         self.disk_files.remove(name);
         self.pending_saves.remove(name);
@@ -3398,6 +3486,63 @@ mod tests {
             .collect();
         vals.sort_unstable();
         assert_eq!(vals, vec![3, 7]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When another instance saves a newer calibration or renames another port's profile in the
+    /// same folder, a stale instance renaming a profile must preserve the newer on-disk
+    /// calibration and merge `ports.txt` rather than clobbering either.
+    #[test]
+    fn rename_preserves_fresher_on_disk_calibration_and_merges_ports() {
+        let dir = folder("rename-stale-merge");
+        let mut a = PhobPanel::load(dir.clone());
+        a.create("Alpha".into()).unwrap();
+        a.create("Beta".into()).unwrap();
+        a.ports[0] = Port {
+            on: true,
+            profile: "Alpha".into(),
+        };
+        a.ports[1] = Port {
+            on: true,
+            profile: "Beta".into(),
+        };
+        assert!(a.save_ports());
+
+        // Second instance loads the same folder with the older Alpha calibration (x_snapback = 0).
+        let mut b = PhobPanel::load(dir.clone());
+
+        // Instance A saves a fresher calibration on Alpha and renames Beta -> Gamma.
+        a.profiles.get_mut("Alpha").unwrap().settings.x_snapback = 9;
+        assert!(a.save_profile("Alpha"));
+        assert_eq!(a.rename_profile("Beta", "Gamma").unwrap(), "Gamma");
+
+        // Instance B (still holding stale Alpha and stale Beta port) renames Alpha -> Alpha2.
+        assert_eq!(b.rename_profile("Alpha", "Alpha2").unwrap(), "Alpha2");
+        assert_eq!(
+            b.profiles.get("Alpha2").unwrap().settings.x_snapback,
+            9,
+            "in-memory renamed profile must adopt the fresher on-disk calibration"
+        );
+
+        let reloaded = PhobPanel::load(dir.clone());
+        assert_eq!(
+            reloaded.profiles.get("Alpha2").unwrap().settings.x_snapback,
+            9,
+            "rename from stale instance must not erase another instance's calibration"
+        );
+        assert_eq!(reloaded.ports[0].profile, "Alpha2");
+        assert!(reloaded.ports[0].on);
+        assert_eq!(
+            reloaded.ports[1].profile, "Gamma",
+            "rename must preserve concurrent port updates made by another instance"
+        );
+        assert!(reloaded.ports[1].on);
+
+        // Renaming a profile that another instance already renamed away must fail instead of
+        // resurrecting a stale deleted copy.
+        assert_eq!(b.rename_profile("Beta", "Beta2"), Err(Text::PhobSaveFailed));
+        assert!(!dir.join("Beta2.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

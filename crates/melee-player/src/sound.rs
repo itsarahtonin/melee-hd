@@ -388,6 +388,10 @@ impl Sound {
         match rx.try_recv() {
             Ok(Some(out)) => {
                 self.recovering = None;
+                // Re-apply the latest user options and volume in case Settings changed while the
+                // background open was in flight.
+                out.configure(&options());
+                out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
                 self.output = Some(out);
                 self.output_opened_at = Some(Instant::now());
                 self.recover_needed = false;
@@ -617,10 +621,11 @@ impl Sound {
     }
 
     /// Plays by the output's options and volume as they stand now (the device is opened again
-    /// if they name another or open it another way, or opened for the first time if none was
-    /// available at startup). Only how the sound is heard changes: the mix, let alone the game,
-    /// never sees it.
+    /// if they name another or open it another way, or opened asynchronously if none was
+    /// available). Only how the sound is heard changes: the mix, let alone the game, never sees
+    /// it.
     pub fn configure(&mut self) {
+        self.poll_recover();
         if self.output.as_ref().is_some_and(|out| !out.alive()) {
             self.output = None;
             self.recover_needed = true;
@@ -629,16 +634,12 @@ impl Sound {
             out.configure(&options());
             out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
         } else if self.play {
-            self.recovering = None;
-            self.last_recover = Some(Instant::now());
-            self.output = output(true);
-            if self.output.is_some() {
-                self.output_opened_at = Some(Instant::now());
-                self.recover_backoff = RECOVER_BACKOFF;
-                self.recover_needed = false;
-                self.fade_in();
-            } else {
-                self.recover_needed = true;
+            self.recover_backoff = RECOVER_BACKOFF;
+            self.recover_needed = true;
+            // Keep any in-flight background open instead of orphaning its thread or blocking the
+            // UI thread; `poll_recover` will apply the latest options/volume as soon as it lands.
+            if self.recovering.is_none() {
+                self.start_recover();
             }
         }
     }
@@ -656,18 +657,20 @@ fn faded(s: [i16; 2], at: usize) -> [i16; 2] {
 /// Hands `from`'s output device to `to` (a replay played from the panel takes Melee's, and
 /// gives it back), so the player never holds two: an exclusive one can't be opened twice.
 /// Discards queued PCM from `from`'s timeline and fades in `to`. If `from`'s worker died or was
-/// absent while `to` wants live audio, opens a fresh output so `to` is never stranded silent.
+/// absent while `to` wants live audio, transfers any in-flight background reopen or starts one so
+/// `to` is never stranded silent without orphaning open threads.
 pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
     let Some(to) = to else { return };
     to.pending_handoff.clear();
-    to.recovering = None;
+    let mut from_recovering = None;
     if let Some(from) = from {
         from.pending_handoff.clear();
-        from.recovering = None;
+        from_recovering = from.recovering.take();
         if let Some(mut out) = from.output.take()
             && out.alive()
         {
             out.discard_queued();
+            to.recovering = None;
             to.output = Some(out);
             to.output_opened_at = Some(Instant::now());
             to.recover_backoff = RECOVER_BACKOFF;
@@ -678,7 +681,14 @@ pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
     }
     if to.play && to.output.is_none() {
         to.recover_needed = true;
-        to.start_recover();
+        if to.recovering.is_none() {
+            if let Some(rx) = from_recovering {
+                to.recovering = Some(rx);
+                to.poll_recover();
+            } else {
+                to.start_recover();
+            }
+        }
     }
 }
 
@@ -1069,5 +1079,29 @@ mod tests {
         assert!(recovering.recovering.is_none());
         assert!(recovering.recover_needed);
         assert_eq!(recovering.recover_backoff, RECOVER_BACKOFF * 2);
+
+        // `configure()` keeps an in-flight background recovery receiver (never dropping it or
+        // blocking synchronously) and resets backoff.
+        let (tx, rx) = mpsc::sync_channel(1);
+        recovering.recovering = Some(rx);
+        recovering.configure();
+        assert!(
+            recovering.recovering.is_some(),
+            "configure must retain an in-flight recovery instead of orphaning it"
+        );
+        assert_eq!(recovering.recover_backoff, RECOVER_BACKOFF);
+
+        // `hand_over()` transfers `from`'s in-flight recovery to `to` rather than dropping it.
+        let mut target = Sound::new(Mixer::new(), true, false);
+        hand_over(Some(&mut recovering), Some(&mut target));
+        assert!(recovering.recovering.is_none());
+        assert!(
+            target.recovering.is_some(),
+            "hand_over must transfer from's in-flight recovery receiver to target"
+        );
+        tx.send(None).unwrap();
+        target.poll_recover();
+        assert!(target.recovering.is_none());
+        assert!(target.recover_needed);
     }
 }
