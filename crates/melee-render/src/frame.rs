@@ -372,14 +372,53 @@ impl Frames {
             spare_records_rx,
             worker,
         } = sp;
+        let worker_stopped = std::sync::atomic::AtomicBool::new(false);
         struct EndGuard<'a>(&'a std::sync::mpsc::Sender<Piece>);
         impl Drop for EndGuard<'_> {
             fn drop(&mut self) {
                 let _ = self.0.send(Piece::End);
             }
         }
+        struct WorkerPanicGuard<'a>(&'a std::sync::atomic::AtomicBool, bool);
+        impl Drop for WorkerPanicGuard<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        struct DrainSpares<'a> {
+            spare_bytes_rx: &'a std::sync::mpsc::Receiver<Vec<u8>>,
+            spare_records_rx: &'a std::sync::mpsc::Receiver<Records>,
+            kept_bytes: &'a mut Vec<Vec<u8>>,
+            kept_records: &'a mut Vec<Records>,
+        }
+        impl Drop for DrainSpares<'_> {
+            fn drop(&mut self) {
+                for mut b in self.spare_bytes_rx.try_iter() {
+                    if self.kept_bytes.len() < SPARE_BYTES_CAP {
+                        b.clear();
+                        self.kept_bytes.push(b);
+                    }
+                }
+                for mut r in self.spare_records_rx.try_iter() {
+                    if self.kept_records.len() < SPARE_RECORDS_CAP {
+                        r.clear();
+                        self.kept_records.push(r);
+                    }
+                }
+            }
+        }
+        let drain = DrainSpares {
+            spare_bytes_rx,
+            spare_records_rx,
+            kept_bytes,
+            kept_records: kept,
+        };
         pool.in_place_scope(|s| {
+            let worker_stopped_ref = &worker_stopped;
             s.spawn(move |_| {
+                let mut panic_guard = WorkerPanicGuard(worker_stopped_ref, false);
                 while let Ok(piece) = worker.rx.recv() {
                     match piece {
                         Piece::Start => run.start(space),
@@ -400,14 +439,16 @@ impl Frames {
                         Piece::End => break,
                     }
                 }
+                panic_guard.1 = true;
             });
             let _end = EndGuard(tx);
             let mut pipe = Pipe {
                 tx,
-                spare_bytes_rx,
-                spare_records_rx,
-                spare_bytes: kept_bytes,
-                spare_records: kept,
+                spare_bytes_rx: drain.spare_bytes_rx,
+                spare_records_rx: drain.spare_records_rx,
+                spare_bytes: drain.kept_bytes,
+                spare_records: drain.kept_records,
+                worker_stopped: &worker_stopped,
                 need_marks,
                 marks: 0,
             };
@@ -429,21 +470,9 @@ impl Frames {
             }
             *handed_in = start.elapsed();
         });
-        // The scope waited for the stream's thread to run every piece.
-        for mut b in spare_bytes_rx.try_iter() {
-            if kept_bytes.len() >= SPARE_BYTES_CAP {
-                break;
-            }
-            b.clear();
-            kept_bytes.push(b);
-        }
-        for mut r in spare_records_rx.try_iter() {
-            if kept.len() >= SPARE_RECORDS_CAP {
-                break;
-            }
-            r.clear();
-            kept.push(r);
-        }
+        // The scope waited for the stream's thread to run every piece; dropping `drain` reclaims
+        // spare buffers up to the caps and discards any burst overflow from the persistent channels.
+        drop(drain);
         if let Some(mut r) = gx.records.take()
             && kept.len() < SPARE_RECORDS_CAP
         {
@@ -473,6 +502,7 @@ struct Pipe<'a> {
     spare_records_rx: &'a std::sync::mpsc::Receiver<Records>,
     spare_bytes: &'a mut Vec<Vec<u8>>,
     spare_records: &'a mut Vec<Records>,
+    worker_stopped: &'a std::sync::atomic::AtomicBool,
     need_marks: bool,
     /// The marks handed on so far.
     marks: usize,
@@ -480,12 +510,22 @@ struct Pipe<'a> {
 
 impl Stream for Pipe<'_> {
     fn start(&mut self, _space: &Space) {
-        self.tx
-            .send(Piece::Start)
-            .expect("the stream's thread stopped");
+        if self
+            .worker_stopped
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let _ = self.tx.send(Piece::Start);
     }
 
     fn piece(&mut self, _space: &Space, bytes: &[u8], marks: &[(u32, u32)]) {
+        if self
+            .worker_stopped
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         let mut piece = self
             .spare_bytes_rx
             .try_recv()
@@ -501,12 +541,16 @@ impl Stream for Pipe<'_> {
         } else {
             Vec::new()
         };
-        self.tx
-            .send(Piece::Bytes(piece, more))
-            .expect("the stream's thread stopped");
+        let _ = self.tx.send(Piece::Bytes(piece, more));
     }
 
     fn records(&mut self, _space: &Space, records: &mut Records, marks: &[(u32, u32)]) {
+        if self
+            .worker_stopped
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         // Copied, as a piece's bytes are: the build keeps its storage, grown to a piece's size,
         // rather than starting each piece on new storage (on the worker the build took up to
         // 0.25 ms more a frame so).
@@ -528,9 +572,7 @@ impl Stream for Pipe<'_> {
         } else {
             Vec::new()
         };
-        self.tx
-            .send(Piece::Records(piece, more))
-            .expect("the stream's thread stopped");
+        let _ = self.tx.send(Piece::Records(piece, more));
     }
     fn wants_marks(&self) -> bool {
         self.need_marks

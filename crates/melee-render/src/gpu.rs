@@ -248,12 +248,17 @@ fn prep(
     d: melee_data::archive::DataRef,
     tlut: Option<melee_data::archive::DataRef>,
 ) -> Option<melee_gpu::TexturePrep> {
-    let (width, height) = (u32::from(data.u16(d.at(4))), u32::from(data.u16(d.at(6))));
-    if width == 0 || height == 0 {
+    let desc_bytes = data.get(d.archive).data();
+    let desc_off = d.offset as usize;
+    if desc_off.checked_add(0x10)? > desc_bytes.len() {
         return None;
     }
+    let (width, height) = (u32::from(data.u16(d.at(4))), u32::from(data.u16(d.at(6))));
     let format = data.u32(d.at(8));
     let levels = if data.u32(d.at(0xC)) != 0 {
+        if desc_off.checked_add(0x18)? > desc_bytes.len() {
+            return None;
+        }
         // `GXInitTexObjLOD`'s largest level of detail, in sixteenths.
         let max = (data.f32(d.at(0x14)).clamp(0.0, 10.0) * 16.0) as u32;
         max.div_ceil(16) + 1
@@ -267,16 +272,20 @@ fn prep(
         format,
         levels,
     };
+    let size = image.checked_size()?;
     let at = data.ptr(d)?;
     let bytes = data
         .get(at.archive)
         .data()
         .get(at.offset as usize..)?
-        .get(..image.size() as usize)?;
+        .get(..size)?;
     let (tlut_format, tlut) = match (melee_gx::texture::palette_entries(format), tlut) {
         (None, _) => (0, Vec::new()),
         (Some(_), None) => return None,
         (Some(_), Some(t)) => {
+            if (t.offset as usize).checked_add(0x10)? > data.get(t.archive).data().len() {
+                return None;
+            }
             let n = usize::from(data.u16(t.at(0xC)));
             let lut = data.ptr(t)?;
             let palette = data
@@ -1043,17 +1052,30 @@ mod tests {
     }
 
     #[test]
-    fn prep_rejects_zero_dimension_image_descriptors() {
+    fn prep_rejects_zero_dimension_and_oversized_image_descriptors() {
         let mut archives = Archives::default();
-        for (w, h) in [(0u16, 0u16), (0, 8), (8, 0)] {
+        for (w, h, fmt) in [
+            (0u16, 0u16, 0u32),
+            (0, 8, 0),
+            (8, 0, 0),
+            (65535, 65535, 6),
+            (1025, 8, 6),
+            (8, 8, 99),
+        ] {
             let mut body = vec![0u8; 0x40];
             body[4..6].copy_from_slice(&w.to_be_bytes());
             body[6..8].copy_from_slice(&h.to_be_bytes());
+            body[8..12].copy_from_slice(&fmt.to_be_bytes());
             let mut file = vec![0u8; 0x20];
             file.extend_from_slice(&body);
+            // Add a relocation at offset 0 pointing to offset 0x20 so `data.ptr(d)` succeeds.
+            file.extend_from_slice(&0u32.to_be_bytes());
             let len = file.len() as u32;
             file[..4].copy_from_slice(&len.to_be_bytes());
             file[4..8].copy_from_slice(&(body.len() as u32).to_be_bytes());
+            file[8..12].copy_from_slice(&1u32.to_be_bytes());
+            body[0..4].copy_from_slice(&0x20u32.to_be_bytes());
+            file[0x20..0x24].copy_from_slice(&0x20u32.to_be_bytes());
             let id = archives.add(melee_data::archive::Archive::parse(&file).expect("valid DAT"));
             let d = melee_data::archive::DataRef {
                 archive: id,
@@ -1061,7 +1083,7 @@ mod tests {
             };
             assert!(
                 prep(&archives, d, None).is_none(),
-                "zero-dimension {w}x{h} image descriptor must return None instead of panicking"
+                "invalid {w}x{h} fmt={fmt} image descriptor must return None"
             );
         }
     }

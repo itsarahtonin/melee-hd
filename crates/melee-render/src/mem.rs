@@ -811,52 +811,86 @@ impl Space {
     /// rewrites applied) or an image the presentation made; zeros elsewhere.
     pub fn read(&self, data: &Archives, phys: u32, out: &mut [u8]) {
         out.fill(0);
-        let phys = phys & 0x03FF_FFFF;
-        if phys < ARCHIVE_BASE {
+        let mut phys = phys & 0x03FF_FFFF;
+        let mut rest = out;
+        if phys < ARCHIVE_BASE && !rest.is_empty() {
+            let n = rest.len().min((ARCHIVE_BASE - phys) as usize);
+            let seg = &mut rest[..n];
             for (start, bytes) in &self.dol {
-                if phys >= *start && ((phys - start) as usize) < bytes.len() {
-                    let at = (phys - start) as usize;
-                    let n = out.len().min(bytes.len() - at);
-                    out[..n].copy_from_slice(&bytes[at..at + n]);
+                let d_end = start.saturating_add(bytes.len() as u32);
+                let seg_end = phys.saturating_add(n as u32);
+                let (lo, hi) = ((*start).max(phys), d_end.min(seg_end));
+                if lo < hi {
+                    seg[(lo - phys) as usize..(hi - phys) as usize]
+                        .copy_from_slice(&bytes[(lo - start) as usize..(hi - start) as usize]);
                 }
             }
-            self.apply_overlay(phys, out);
-            return;
+            self.apply_overlay(phys, seg);
+            phys = phys.saturating_add(n as u32);
+            rest = &mut rest[n..];
         }
-        if phys >= DYNAMIC_BASE {
-            let ranges = self.ranges.read().unwrap();
-            for d in &ranges.dynamic {
-                if phys >= d.start && phys < d.start + d.size {
-                    let at = (phys - d.start) as usize;
-                    let n = out.len().min(d.bytes.len() - at);
-                    out[..n].copy_from_slice(&d.bytes[at..at + n]);
-                }
-            }
-            return;
-        }
-        let (start, end, archive) = {
-            let ranges = self.ranges.read().unwrap();
-            let i = ranges.archives.partition_point(|a| a.0 <= phys);
-            let Some(&entry) = i.checked_sub(1).and_then(|i| ranges.archives.get(i)) else {
-                return;
-            };
-            entry
-        };
-        if phys >= end {
-            return;
-        }
-        let bytes = data.get(archive).data();
-        let at = (phys - start) as usize;
-        let n = out.len().min(bytes.len() - at);
-        out[..n].copy_from_slice(&bytes[at..at + n]);
-        self.apply_overlay(phys, &mut out[..n]);
-        // The game's rewrites of refracting shapes' display lists.
-        if self.patched_archives.contains(&archive) {
-            for p in &self.patches {
-                if p.list.archive != archive {
+        if phys < DYNAMIC_BASE && !rest.is_empty() {
+            let n = rest.len().min((DYNAMIC_BASE - phys) as usize);
+            let mut seg = &mut rest[..n];
+            let mut cur = phys;
+            while !seg.is_empty() {
+                let next_entry = {
+                    let ranges = self.ranges.read().unwrap();
+                    let i = ranges.archives.partition_point(|a| a.0 <= cur);
+                    if let Some(&entry) = i.checked_sub(1).and_then(|j| ranges.archives.get(j))
+                        && cur < entry.1
+                    {
+                        Some(entry)
+                    } else {
+                        ranges.archives.get(i).copied()
+                    }
+                };
+                let Some((start, end, archive)) = next_entry else {
+                    break;
+                };
+                if cur < start {
+                    let skip = seg.len().min((start - cur) as usize);
+                    self.apply_overlay(cur, &mut seg[..skip]);
+                    cur = cur.saturating_add(skip as u32);
+                    seg = &mut seg[skip..];
                     continue;
                 }
-                patch_display_list(bytes, p, at, &mut out[..n]);
+                let bytes = data.get(archive).data();
+                let at = (cur - start) as usize;
+                let avail = bytes.len().saturating_sub(at);
+                let step = seg.len().min((end - cur) as usize);
+                let copied = step.min(avail);
+                seg[..copied].copy_from_slice(&bytes[at..at + copied]);
+                self.apply_overlay(cur, &mut seg[..step]);
+                // The game's rewrites of refracting shapes' display lists.
+                if copied > 0 && self.patched_archives.contains(&archive) {
+                    for p in &self.patches {
+                        if p.list.archive != archive {
+                            continue;
+                        }
+                        patch_display_list(bytes, p, at, &mut seg[..copied]);
+                    }
+                }
+                cur = cur.saturating_add(step as u32);
+                seg = &mut seg[step..];
+            }
+            if !seg.is_empty() {
+                self.apply_overlay(cur, seg);
+            }
+            phys = phys.saturating_add(n as u32);
+            rest = &mut rest[n..];
+        }
+        if phys >= DYNAMIC_BASE && !rest.is_empty() {
+            let ranges = self.ranges.read().unwrap();
+            let seg_end = phys.saturating_add(rest.len() as u32);
+            for d in &ranges.dynamic {
+                let d_end = d.start.saturating_add(d.size.min(d.bytes.len() as u32));
+                let (lo, hi) = (d.start.max(phys), d_end.min(seg_end));
+                if lo < hi {
+                    rest[(lo - phys) as usize..(hi - phys) as usize].copy_from_slice(
+                        &d.bytes[(lo - d.start) as usize..(hi - d.start) as usize],
+                    );
+                }
             }
         }
     }
@@ -1255,5 +1289,32 @@ mod tests {
         assert_eq!(&out[..4], &[0xAA; 4]);
         assert_eq!(&out[4..8], &[0x11, 0x22, 0x33, 0x44]);
         assert_eq!(&out[8..], &[0xAA; 8]);
+    }
+
+    #[test]
+    fn cross_archive_boundary_read_includes_archive_bytes() {
+        let mut data = Archives::default();
+        let mut body = vec![0u8; 0x20];
+        body[0] = 0x5A;
+        body[1] = 0xA5;
+        let mut file = vec![0u8; 0x20];
+        file.extend_from_slice(&body);
+        let len = file.len() as u32;
+        file[..4].copy_from_slice(&len.to_be_bytes());
+        file[4..8].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        let id = data.add(melee_data::archive::Archive::parse(&file).expect("valid DAT"));
+
+        let space = Space::default();
+        let base = space.addr(
+            &data,
+            DataRef {
+                archive: id,
+                offset: 0,
+            },
+        );
+        assert_eq!(base, ARCHIVE_BASE);
+        let mut out = [0u8; 3];
+        space.read(&data, ARCHIVE_BASE - 1, &mut out);
+        assert_eq!(out, [0x00, 0x5A, 0xA5]);
     }
 }

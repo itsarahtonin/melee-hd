@@ -467,8 +467,9 @@ pub struct Renderer {
     /// `evict()` does not rebuild and sort the texture list every frame when the active working
     /// set exceeds `TEXTURE_BUDGET`.
     evict_stalled_bytes: u64,
-    /// Scratch buffer reused across periodic `evict()` scans.
+    /// Scratch buffers reused across periodic `evict()` scans.
     evict_entries: Vec<(usize, u64, u64)>,
+    evict_gone: Vec<usize>,
     /// Reads the EFB's depth back for a depth copy, made at the first.
     depth_reader: Option<copy::DepthReader>,
     /// Where copies went, to forget those the game writes over (copy::Footprints), when this
@@ -786,6 +787,7 @@ impl Renderer {
             decoded_bytes: 0,
             evict_stalled_bytes: 0,
             evict_entries: Vec::new(),
+            evict_gone: Vec::new(),
             depth_reader: None,
             footprints: copy::Footprints::default(),
             track_copies: true,

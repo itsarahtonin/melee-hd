@@ -383,24 +383,34 @@ pub(crate) fn copy_expired(last_used: u64, frame: u64) -> bool {
     last_used.saturating_add(COPY_KEPT_FOR) < frame
 }
 
-/// The textures to drop at frame `frame`, of `entries` (each its slot, the frame it was last
-/// used and its decoded bytes, 0 for a copy's): copies unused for [`COPY_KEPT_FOR`] frames, and
-/// while the decoded ones hold more than `budget` bytes, those not used this frame, least
-/// recently used first.
-pub(crate) fn to_evict(entries: &[(usize, u64, u64)], frame: u64, budget: u64) -> Vec<usize> {
-    let mut gone: Vec<usize> = entries
-        .iter()
-        .filter(|&&(_, used, decoded)| decoded == 0 && copy_expired(used, frame))
-        .map(|e| e.0)
-        .collect();
-    let mut held: u64 = entries.iter().map(|e| e.2).sum();
+/// Populates `gone` with the textures to drop at frame `frame` from `entries` (each its slot, the
+/// frame it was last used, and its decoded bytes, 0 for a copy's): copies unused for
+/// [`COPY_KEPT_FOR`] frames, and while the decoded ones hold more than `budget` bytes, those not
+/// used this frame, least recently used first (breaking ties by ascending slot index). Sorts
+/// `entries` in place without heap allocation when over budget.
+pub(crate) fn to_evict_into(
+    entries: &mut [(usize, u64, u64)],
+    frame: u64,
+    budget: u64,
+    gone: &mut Vec<usize>,
+) {
+    gone.clear();
+    let mut held: u64 = 0;
+    for &(slot, used, decoded) in entries.iter() {
+        if decoded == 0 {
+            if copy_expired(used, frame) {
+                gone.push(slot);
+            }
+        } else {
+            held += decoded;
+        }
+    }
     if held > budget {
-        let mut old: Vec<&(usize, u64, u64)> = entries
-            .iter()
-            .filter(|&&(_, used, decoded)| decoded > 0 && used < frame)
-            .collect();
-        old.sort_by_key(|e| e.1);
-        for &&(slot, _, decoded) in &old {
+        entries.sort_unstable_by_key(|&(slot, used, _)| (used, slot));
+        for &(slot, used, decoded) in entries.iter() {
+            if decoded == 0 || used >= frame {
+                continue;
+            }
             if held <= budget {
                 break;
             }
@@ -408,6 +418,14 @@ pub(crate) fn to_evict(entries: &[(usize, u64, u64)], frame: u64, budget: u64) -
             held -= decoded;
         }
     }
+}
+
+/// The textures to drop at frame `frame` (allocating helper for unit tests).
+#[cfg(test)]
+pub(crate) fn to_evict(entries: &[(usize, u64, u64)], frame: u64, budget: u64) -> Vec<usize> {
+    let mut scratch = entries.to_vec();
+    let mut gone = Vec::new();
+    to_evict_into(&mut scratch, frame, budget, &mut gone);
     gone
 }
 
@@ -432,6 +450,9 @@ impl TexturePrep {
     /// What it's decoded from as a draw's texture would key it ([`Content`]), the bytes its
     /// levels take; None when its bytes or palette are short of what a draw reads.
     fn content(&self) -> Option<(Content, usize)> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
         let max_levels = 32 - self.width.max(self.height).leading_zeros();
         let image = Image {
             address: 0,
@@ -440,7 +461,7 @@ impl TexturePrep {
             format: self.format,
             levels: self.levels.clamp(1, max_levels),
         };
-        let size = image.size() as usize;
+        let size = image.checked_size()?;
         let mut hash = hash_bytes(self.bytes.get(..size)?);
         let mut tlut_format = 0;
         if let Some(entries) = texture::palette_entries(self.format) {
@@ -1236,17 +1257,18 @@ impl Renderer {
             // Note: GPU copy textures have `decoded == 0`, so `to_evict` never evicts them for
             // `TEXTURE_BUDGET` — only after `COPY_KEPT_FOR` unused frames, which `viewer::screens`
             // explicitly models as dropping the copy (never materializing it into `self.copies`).
-            let gone = to_evict(
-                &self.evict_entries,
+            to_evict_into(
+                &mut self.evict_entries,
                 self.frame.saturating_sub(1),
                 TEXTURE_BUDGET,
+                &mut self.evict_gone,
             );
-            for &slot in &gone {
+            for &slot in &self.evict_gone {
                 if let Some(entry) = self.textures[slot].take() {
                     self.decoded_bytes -= entry.decoded;
                 }
             }
-            if !gone.is_empty() {
+            if !self.evict_gone.is_empty() {
                 self.evict_stalled_bytes = 0;
                 let textures = &self.textures;
                 self.gpu_copies.retain(|_, c| {

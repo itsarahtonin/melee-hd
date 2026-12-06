@@ -623,8 +623,12 @@ impl Post {
             return;
         }
         let (fw, fh) = (frame.width() as f32, frame.height() as f32);
+        let target_size = (view.texture().width(), view.texture().height());
         let (present_rect, mid_size) = if filters.sharpening.is_some() {
-            sharpen_rect(rect)
+            let Some(snapped) = sharpen_rect(rect, target_size) else {
+                return;
+            };
+            snapped
         } else {
             (
                 rect,
@@ -764,8 +768,10 @@ impl Post {
         if preset {
             // Drawn at the picture's whole size into a picture of its own, then copied into
             // place: a preset sizes its passes and its last pass's pixels by its output's size.
-            let (x, y) = (x.round(), y.round());
-            let (w, h) = (vw.round().max(1.0) as u32, vh.round().max(1.0) as u32);
+            let target_size = (view.texture().width(), view.texture().height());
+            let Some(([x, y, _, _], (w, h))) = sharpen_rect(rect, target_size) else {
+                return true;
+            };
             let source_tex = match source_mid {
                 Some(idx) => self.screen_mids[idx]
                     .as_ref()
@@ -996,17 +1002,42 @@ fn clear_pass(
     }
 }
 
-/// Snaps a viewport rectangle to integer pixel bounds so the sharpening intermediate texture and
-/// final present viewport cover the exact same pixel rows/columns without clamping an edge row.
-fn sharpen_rect(rect: [f32; 4]) -> ([f32; 4], (u32, u32)) {
+/// Snaps a viewport rectangle to in-bounds integer pixel edges so the intermediate texture and
+/// final present viewport cover the exact same pixel rows/columns without clamping an edge row or
+/// overflowing `target_size`. Returns `None` when the target or covered rectangle is empty.
+fn sharpen_rect(rect: [f32; 4], target_size: (u32, u32)) -> Option<([f32; 4], (u32, u32))> {
     let [x, y, vw, vh] = rect;
-    let x0 = x.round();
-    let y0 = y.round();
-    let x1 = (x + vw).round();
-    let y1 = (y + vh).round();
-    let w = (x1 - x0).max(1.0) as u32;
-    let h = (y1 - y0).max(1.0) as u32;
-    ([x0, y0, w as f32, h as f32], (w, h))
+    let (tw, th) = (target_size.0 as f32, target_size.1 as f32);
+    if target_size.0 == 0
+        || target_size.1 == 0
+        || !x.is_finite()
+        || !y.is_finite()
+        || !vw.is_finite()
+        || !vh.is_finite()
+        || vw <= 0.0
+        || vh <= 0.0
+    {
+        return None;
+    }
+    let rx0 = x.clamp(0.0, tw);
+    let ry0 = y.clamp(0.0, th);
+    let rx1 = (x + vw).clamp(0.0, tw);
+    let ry1 = (y + vh).clamp(0.0, th);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return None;
+    }
+    let snap_axis = |lo: f32, hi: f32, limit: f32| -> (f32, u32) {
+        let mut s0 = lo.round().clamp(0.0, limit);
+        let mut s1 = hi.round().clamp(0.0, limit);
+        if s1 <= s0 {
+            s0 = ((lo + hi) * 0.5).floor().clamp(0.0, limit - 1.0);
+            s1 = s0 + 1.0;
+        }
+        (s0, (s1 - s0) as u32)
+    };
+    let (x0, w) = snap_axis(rx0, rx1, tw);
+    let (y0, h) = snap_axis(ry0, ry1, th);
+    Some(([x0, y0, w as f32, h as f32], (w, h)))
 }
 
 /// An RGBA8 texture's pixels, read back.
@@ -1061,8 +1092,18 @@ mod tests {
         // 1001x600 window displaying a centered 16:9 picture (563.0625 rows centered at y=18.46875):
         // snapping both ends to integer pixel edges keeps intermediate height and viewport height
         // identical (564) so `fs_sharpen` never clamps and duplicates the last edge row.
-        let (rect, size) = sharpen_rect([0.0, 18.46875, 1001.0, 563.0625]);
+        let (rect, size) = sharpen_rect([0.0, 18.46875, 1001.0, 563.0625], (1001, 600)).unwrap();
         assert_eq!(size, (1001, 564));
         assert_eq!(rect, [0.0, 18.0, 1001.0, 564.0]);
+
+        // An in-bounds sub-pixel rect near the far edge of a 1x1 target stays within [0, 1].
+        let (rect, size) = sharpen_rect([0.75, 0.0, 0.25, 1.0], (1, 1)).unwrap();
+        assert_eq!(size, (1, 1));
+        assert_eq!(rect, [0.0, 0.0, 1.0, 1.0]);
+
+        // Empty or out-of-bounds coverage returns None instead of allocating an invalid viewport.
+        assert_eq!(sharpen_rect([1.0, 0.0, 0.5, 1.0], (1, 1)), None);
+        assert_eq!(sharpen_rect([0.0, 0.0, 0.0, 1.0], (10, 10)), None);
+        assert_eq!(sharpen_rect([0.0, 0.0, 1.0, 1.0], (0, 10)), None);
     }
 }
