@@ -364,36 +364,53 @@ impl DrawPlan {
         if bits(state.bp[0x43], 0, 3) > 1 {
             notes |= 1 << 2;
         }
-        // A z test before texturing still updates depth where the alpha test then fails: a
-        // depth pass, then color where depth now matches. Split only when the depth compare
-        // includes equality (`c & 2 != 0`: EQUAL, LEQUAL, GEQUAL, ALWAYS): for strict compares
-        // (`NEVER`, `LESS`, `GREATER`, `NEQUAL`), a fragment with z equal to stored z is rejected
-        // in pass 1 (leaving stored depth unchanged), so an `EQUAL` color pass would wrongly paint
-        // it.
+        // A z test before texturing still updates depth where the alpha test then fails. Split
+        // every non-NEVER depth compare into two passes:
+        // - Equality-including compares (`c & 2 != 0`: EQUAL, LEQUAL, GEQUAL, ALWAYS): depth-only
+        //   pass first (preserving intra-draw self-occlusion), then `EQUAL` color pass.
+        // - Strict compares (`LESS`, `GREATER`, `NEQUAL`): color pass first against the original
+        //   depth with writes disabled (so coplanar `z == stored_z` fragments are never painted),
+        //   then depth-only pass with the original compare and writes enabled (so alpha-failed
+        //   fragments still write depth).
         let early = bits(state.bp[0x43], 6, 1) != 0;
-        let compare_includes_equal = base.depth_compare.is_some_and(|c| c & 2 != 0);
-        let two_passes =
-            early && base.depth_write && compare_includes_equal && alpha_can_fail(state.bp[0xF3]);
+        let two_passes = early
+            && base.depth_write
+            && base.depth_compare != Some(0)
+            && alpha_can_fail(state.bp[0xF3]);
         let passes = if two_passes {
-            [
-                PassPlan {
-                    key: PipelineKey {
-                        blend: None,
-                        write_color: false,
-                        write_alpha: false,
-                        ..base
-                    },
-                    mode: MODE_DEPTH_ONLY,
+            let depth_only = PassPlan {
+                key: PipelineKey {
+                    blend: None,
+                    write_color: false,
+                    write_alpha: false,
+                    ..base
                 },
-                PassPlan {
-                    key: PipelineKey {
-                        depth_compare: Some(2),
-                        depth_write: false,
-                        ..base
+                mode: MODE_DEPTH_ONLY,
+            };
+            if base.depth_compare.is_some_and(|c| c & 2 != 0) {
+                [
+                    depth_only,
+                    PassPlan {
+                        key: PipelineKey {
+                            depth_compare: Some(2),
+                            depth_write: false,
+                            ..base
+                        },
+                        mode: MODE_DRAW,
                     },
-                    mode: MODE_DRAW,
-                },
-            ]
+                ]
+            } else {
+                [
+                    PassPlan {
+                        key: PipelineKey {
+                            depth_write: false,
+                            ..base
+                        },
+                        mode: MODE_DRAW,
+                    },
+                    depth_only,
+                ]
+            }
         } else {
             [PassPlan {
                 key: base,
@@ -407,14 +424,13 @@ impl DrawPlan {
         }
     }
 
-    /// Returns true when `state` requires a two-pass early-Z split (depth pass then color pass)
-    /// under [`DrawPlan::of`].
+    /// Returns true when `state` requires a two-pass early-Z split under [`DrawPlan::of`].
     pub(crate) fn is_two_pass(state: &State, alpha_can_fail: impl FnOnce(u32) -> bool) -> bool {
         let early = bits(state.bp[0x43], 6, 1) != 0;
         let zmode = state.bp[0x40];
         let depth_write = bits(zmode, 0, 1) != 0 && bits(zmode, 4, 1) != 0;
-        let compare_includes_equal = bits(zmode, 1, 3) & 2 != 0;
-        early && depth_write && compare_includes_equal && alpha_can_fail(state.bp[0xF3])
+        let depth_never = bits(zmode, 1, 3) == 0;
+        early && depth_write && !depth_never && alpha_can_fail(state.bp[0xF3])
     }
 
     pub(crate) fn passes(&self) -> &[PassPlan] {
@@ -984,18 +1000,33 @@ mod tests {
         assert!(!split.passes()[1].key.depth_write);
         assert!(split.passes()[1].key.blend.is_some());
 
-        // Strict depth compares (NEVER=0, LESS=1, GREATER=4, NEQUAL=5) must not split into an
-        // EQUAL color pass; equality-including compares (EQUAL=2, LEQUAL=3, GEQUAL=6, ALWAYS=7) do.
+        // NEVER (0) stays single-pass; equality-including compares (2, 3, 6, 7) run depth-only
+        // then EQUAL color; strict compares (1, 4, 5) run color with depth_write=false then
+        // depth-only so coplanar fragments are rejected while alpha-failed fragments still write
+        // depth.
         for cmp in 0..8u32 {
             s.bp[0x40] = 1 | (cmp << 1) | (1 << 4);
-            let want = matches!(cmp, 2 | 3 | 6 | 7);
+            let want_two = cmp != 0;
             let plan = DrawPlan::of(&s, false, false, |_| true);
-            assert_eq!(plan.two_passes, want, "DrawPlan::of for cmp={cmp}");
+            assert_eq!(plan.two_passes, want_two, "DrawPlan::of for cmp={cmp}");
             assert_eq!(
                 DrawPlan::is_two_pass(&s, |_| true),
-                want,
+                want_two,
                 "DrawPlan::is_two_pass for cmp={cmp}"
             );
+            if matches!(cmp, 2 | 3 | 6 | 7) {
+                assert_eq!(plan.passes()[0].mode, MODE_DEPTH_ONLY);
+                assert_eq!(plan.passes()[1].mode, MODE_DRAW);
+                assert_eq!(plan.passes()[1].key.depth_compare, Some(2));
+                assert!(!plan.passes()[1].key.depth_write);
+            } else if matches!(cmp, 1 | 4 | 5) {
+                assert_eq!(plan.passes()[0].mode, MODE_DRAW);
+                assert_eq!(plan.passes()[0].key.depth_compare, Some(cmp));
+                assert!(!plan.passes()[0].key.depth_write);
+                assert_eq!(plan.passes()[1].mode, MODE_DEPTH_ONLY);
+                assert_eq!(plan.passes()[1].key.depth_compare, Some(cmp));
+                assert!(plan.passes()[1].key.depth_write);
+            }
         }
 
         // When alpha test always passes, stays single-pass.

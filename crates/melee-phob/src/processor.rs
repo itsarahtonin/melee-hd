@@ -90,6 +90,9 @@ pub struct Processor {
     cal: Option<Calibration>,
     /// Accumulated hold time (ms) on D-pad Down alone while calibrating, to cancel from the pad.
     cal_cancel_ms: f32,
+    /// Buttons held when calibration cancelled, masked out on the normal path until released so
+    /// the cancel hold never leaks into gameplay.
+    suppress_buttons: u16,
     recent: VecDeque<[u8; 4]>,
     held: u16,
     diag: Diag,
@@ -116,6 +119,7 @@ impl Processor {
             sticks: Sticks::default(),
             cal: None,
             cal_cancel_ms: 0.0,
+            suppress_buttons: 0,
             recent: VecDeque::new(),
             held: 0,
             diag: Diag::default(),
@@ -247,6 +251,7 @@ impl Processor {
         self.sticks = Sticks::default();
         self.recent.clear();
         self.held = 0;
+        self.suppress_buttons = 0;
         self.diag = Diag::default();
     }
 
@@ -360,6 +365,12 @@ impl Processor {
 
     /// Processes one report, `step_ms` milliseconds after the one before.
     pub fn process(&mut self, input: &Input, step_ms: f32) -> Output {
+        self.process_with_dt(input, step_ms, step_ms)
+    }
+
+    /// Processes one report using `step_ms` for the Phob digital filter clock and `elapsed_ms`
+    /// for wall-clock holds such as the 1-second D-pad Down calibration cancel.
+    pub fn process_with_dt(&mut self, input: &Input, step_ms: f32, elapsed_ms: f32) -> Output {
         let n = self.gains(step_ms);
         let s = self.profile.settings;
         if self.recent.len() == MEASURE {
@@ -453,14 +464,15 @@ impl Processor {
                 r: hw & R != 0,
             });
             if hw == D_DOWN {
-                let dt = if step_ms.is_finite() {
-                    step_ms.clamp(0.0, CAL_CANCEL_HOLD_MS)
+                let dt = if elapsed_ms.is_finite() {
+                    elapsed_ms.clamp(0.0, CAL_CANCEL_HOLD_MS)
                 } else {
                     0.0
                 };
                 self.cal_cancel_ms += dt;
                 if self.cal_cancel_ms >= CAL_CANCEL_HOLD_MS {
                     self.cancel_calibration();
+                    self.suppress_buttons = hw;
                     return NEUTRAL;
                 }
             } else {
@@ -491,8 +503,13 @@ impl Processor {
                     sticks[k + 1] = passthrough(k + 1);
                 }
             }
-            let (buttons, triggers) =
-                triggers::buttons(&s, hw, [input.sliders[0] as f32, input.sliders[1] as f32]);
+            self.suppress_buttons &= hw;
+            let eff_hw = hw & !self.suppress_buttons;
+            let (buttons, triggers) = triggers::buttons(
+                &s,
+                eff_hw,
+                [input.sliders[0] as f32, input.sliders[1] as f32],
+            );
             let a = if a_ready {
                 [sticks[0] as i32 - 127, sticks[1] as i32 - 127]
             } else {
@@ -963,6 +980,25 @@ mod tests {
             assert!(p.calibration().is_some());
         }
         assert_eq!(p.process(&held_down, 10.0), NEUTRAL);
+        assert!(p.calibration().is_none());
+        // Continuing to hold D-down after cancel must NOT leak D-down to the game until released.
+        assert_eq!(p.process(&held_down, 10.0).buttons & D_DOWN, 0);
+        // Once released and pressed anew, D-down passes through normally.
+        assert_eq!(p.process(&released, 10.0).buttons & D_DOWN, 0);
+        assert_eq!(p.process(&held_down, 10.0).buttons & D_DOWN, D_DOWN);
+
+        // `process_with_dt` uses the wall-clock `elapsed_ms` rather than the rounded filter clock.
+        p.calibrate(WhichStick::A);
+        for _ in 0..600 {
+            assert_eq!(p.process_with_dt(&held_down, 2.0, 1.5), NEUTRAL);
+        }
+        assert!(
+            p.calibration().is_some(),
+            "900 ms wall time should not cancel yet even though rounded 2 ms filter clock hit 1200 ms"
+        );
+        for _ in 0..67 {
+            assert_eq!(p.process_with_dt(&held_down, 2.0, 1.5), NEUTRAL);
+        }
         assert!(p.calibration().is_none());
     }
 }

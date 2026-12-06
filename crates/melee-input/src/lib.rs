@@ -441,17 +441,22 @@ impl Inputs {
         }
     }
 
-    /// The connected gamepad (or box) `d` and how it's read now.
-    fn pad(&self, d: &DeviceId) -> Option<(&Pad, How)> {
+    /// The connected gamepad (or box) `d` and how `config` reads it.
+    fn pad_with_config(&self, d: &DeviceId, config: &Config) -> Option<(&Pad, How)> {
         let pad = self.pads.iter().find(|p| p.device == *d)?;
-        Some((pad, how(&self.config, d, pad.model)))
+        Some((pad, how(config, d, pad.model)))
     }
 
-    /// The GameCube report box `d` sends now, as a `PADStatus` ([`boxes`]), while it's read as
-    /// a box.
-    fn box_report(&self, d: &DeviceId) -> Option<PadStatus> {
+    /// The connected gamepad (or box) `d` and how it's read now.
+    fn pad(&self, d: &DeviceId) -> Option<(&Pad, How)> {
+        self.pad_with_config(d, &self.config)
+    }
+
+    /// The GameCube report box `d` sends now, as a `PADStatus` ([`boxes`]), while `config` reads
+    /// it as a box.
+    fn box_report_with_config(&self, d: &DeviceId, config: &Config) -> Option<PadStatus> {
         let g = self.gilrs.as_ref()?;
-        let (pad, How::Box(report)) = self.pad(d)? else {
+        let (pad, How::Box(report)) = self.pad_with_config(d, config)? else {
             return None;
         };
         let gp = g.gamepad(pad.id);
@@ -461,6 +466,12 @@ impl Inputs {
             }
             boxes::Report::HayBoxXInput => boxes::XInput::of(&gp).haybox_status(),
         })
+    }
+
+    /// The GameCube report box `d` sends now, as a `PADStatus` ([`boxes`]), while it's read as
+    /// a box.
+    fn box_report(&self, d: &DeviceId) -> Option<PadStatus> {
+        self.box_report_with_config(d, &self.config)
     }
 
     /// The `PADStatus` device `d` plays now. A box layout's Melee mode moves on by one report.
@@ -638,9 +649,17 @@ impl Inputs {
     }
 
     /// What `device` holds pressed now (and, for a gamepad, any button it pressed since the
-    /// last look), for Rebind… to take the input the player presses. The keyboard's come from
-    /// the window's key events instead.
+    /// last look), for Rebind… to take the input the player presses under the applied config.
+    /// The keyboard's come from the window's key events instead.
     pub fn active(&mut self, device: &DeviceId) -> Vec<Source> {
+        let cfg = self.config.clone();
+        self.active_with_config(device, &cfg)
+    }
+
+    /// Like [`Inputs::active`], decoding box-vs-gamepad reading mode using `config` (such as a
+    /// Settings panel's draft config before Close/Apply) so toggling "Read as a box controller"
+    /// and rebinding immediately captures the matching [`Source`] kind.
+    pub fn active_with_config(&mut self, device: &DeviceId, config: &Config) -> Vec<Source> {
         let mut out = Vec::new();
         let gc_held = |p: PadStatus, out: &mut Vec<Source>| {
             let r = bindings::GcReader(&p);
@@ -660,11 +679,13 @@ impl Inputs {
             }
             DeviceId::Box { .. } | DeviceId::Gamepad { .. } => {
                 self.pump(true);
-                let (Some(g), Some((pad, how))) = (self.gilrs.as_ref(), self.pad(device)) else {
+                let (Some(g), Some((pad, how))) =
+                    (self.gilrs.as_ref(), self.pad_with_config(device, config))
+                else {
                     return out;
                 };
                 if let How::Box(_) = how {
-                    if let Some(p) = self.box_report(device) {
+                    if let Some(p) = self.box_report_with_config(device, config) {
                         gc_held(p, &mut out);
                     }
                     return out;

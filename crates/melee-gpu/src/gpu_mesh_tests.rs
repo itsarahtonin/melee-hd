@@ -663,3 +663,143 @@ fn two_pass_early_z_preserves_primitive_order_and_pool_compaction_keeps_survivor
     assert_eq!(gm.resident_count(), 0);
     assert!(!gm.has_cached_groups());
 }
+
+#[test]
+fn strict_less_early_z_writes_depth_on_alpha_fail_and_rejects_coplanar() {
+    use melee_gx::vertex;
+
+    let Some(mut exact) = crate::testing::renderer() else {
+        return;
+    };
+    let Some(mut fast) = crate::testing::renderer() else {
+        return;
+    };
+    fast.gpu_transforms = true;
+
+    let mut state = melee_gx::State::new();
+    state.bp[0x4F] = 0xFF00;
+    state.bp[0x50] = 0x0000;
+    state.bp[0x51] = 0xFF_FFFF;
+    state.cp[vertex::VCD_LO as usize] = (1 << 9) | (1 << 13);
+    state.cp[vertex::VAT_A as usize] = 1 | (4 << 1) | (1 << 13) | (5 << 14);
+    state.xf[0] = 1.0f32.to_bits();
+    state.xf[5] = 1.0f32.to_bits();
+    state.xf[10] = 1.0f32.to_bits();
+    state.xf[0x1020] = 1.0f32.to_bits();
+    state.xf[0x1022] = 1.0f32.to_bits();
+    state.xf[0x1024] = 1.0f32.to_bits();
+    state.xf[0x1025] = 0.0f32.to_bits();
+    state.xf[0x1026] = 1;
+    state.xf[0x101A] = 320.0f32.to_bits();
+    state.xf[0x101B] = (-240.0f32).to_bits();
+    state.xf[0x101C] = 16_777_215.0f32.to_bits();
+    state.xf[0x101D] = (320.0f32 + 342.0).to_bits();
+    state.xf[0x101E] = (240.0f32 + 342.0).to_bits();
+    state.xf[0x101F] = 16_777_215.0f32.to_bits();
+    state.xf[0x1009] = 1;
+    state.xf[0x100E] = 1;
+    state.xf[0x1010] = 1;
+    state.bp[0x00] = 1 << 4;
+    state.bp[0x20] = 342 | (342 << 12);
+    state.bp[0x21] = (342 + 479) | ((342 + 639) << 12);
+    state.bp[0x59] = (342 >> 1) | ((342 >> 1) << 10);
+    state.bp[0xC0] = (15 << 12) | (15 << 8) | (15 << 4) | 10 | (1 << 19);
+    state.bp[0xC1] = (7 << 13) | (7 << 10) | (7 << 7) | (5 << 4) | (1 << 19);
+    state.bp[0x28] = 0;
+    state.bp[0xF6] = 1 << 2;
+    state.bp[0xF7] = 2 | (3 << 2);
+    // Depth test LESS (1), depth enable (1), depth update (1).
+    state.bp[0x40] = 1 | (1 << 1) | (1 << 4);
+    state.bp[0x41] = (1 << 3) | (1 << 4);
+    // Early-Z before texture (bit 6 = 1).
+    state.bp[0x43] = 1 << 6;
+    // Alpha compare: alpha >= 128 AND alpha >= 128.
+    state.bp[0xF3] = 128 | (128 << 8) | (6 << 16) | (6 << 19);
+
+    let make_tri = |x0: f32, x1: f32, z: f32, rgba: [u8; 4]| -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.push(0x90);
+        buf.extend(3u16.to_be_bytes());
+        let xm = (x0 + x1) * 0.5;
+        for [x, y] in [[x0, -0.5f32], [x1, -0.5], [xm, 0.5]] {
+            buf.extend(x.to_be_bytes());
+            buf.extend(y.to_be_bytes());
+            buf.extend(z.to_be_bytes());
+            buf.extend(rgba);
+        }
+        buf.resize(buf.len().next_multiple_of(32), 0);
+        buf
+    };
+
+    // Left half [-0.9, -0.1]:
+    // 1) Base opaque red at z = -0.25 (farther)
+    // 2) Early-Z LESS + alpha-fail green at z = -0.75 (nearer) -> writes depth -0.75, no color
+    // 3) Opaque yellow at z = -0.50 (middle) -> must be OCCLUDED by (2)'s depth write -> stays RED!
+    // Right half [0.1, 0.9]:
+    // 1) Base opaque red at z = -0.25
+    // 2) Early-Z LESS + alpha-pass blue at z = -0.25 (coplanar) -> must be REJECTED -> stays RED!
+    let d1_left = make_tri(-0.9, -0.1, -0.25, [255, 0, 0, 255]);
+    let d2_left = make_tri(-0.9, -0.1, -0.75, [0, 255, 0, 0]);
+    let d3_left = make_tri(-0.9, -0.1, -0.50, [255, 255, 0, 255]);
+    let d1_right = make_tri(0.1, 0.9, -0.25, [255, 0, 0, 255]);
+    let d2_right = make_tri(0.1, 0.9, -0.25, [0, 0, 255, 255]);
+
+    let mem = Flat(Vec::new());
+    let layout = vertex::layout(&state.cp, 0);
+    let draw_exact = |r: &mut crate::Renderer, s: &melee_gx::State, list: &[u8]| {
+        let count = u16::from_be_bytes([list[1], list[2]]);
+        let len = 3 + usize::from(count) * vertex::stream_size(&layout) as usize;
+        let d = melee_gx::Draw {
+            primitive: 0x90,
+            vat: 0,
+            count,
+            layout: &layout,
+            data: &list[3..len],
+            fetched: false,
+        };
+        r.draw_timed(s, &d, &mem);
+    };
+
+    let meshes: Vec<Arc<Mesh>> = [&d1_left, &d2_left, &d3_left, &d1_right, &d2_right]
+        .into_iter()
+        .map(|l| Arc::new(Mesh::decode(&state.cp, l, &mem).expect("decoded mesh")))
+        .collect();
+
+    exact.clear_efb(&state);
+    for l in [&d1_left, &d2_left, &d3_left, &d1_right, &d2_right] {
+        draw_exact(&mut exact, &state, l);
+    }
+    exact.flush();
+    let exact_px = exact.read_efb();
+
+    fast.clear_efb(&state);
+    for m in &meshes {
+        fast.draw_mesh(&state, m, &mem);
+    }
+    fast.flush();
+    let fast_px = fast.read_efb();
+
+    // Sample interior of left triangle (x = 160, y = 240) and right triangle (x = 480, y = 240).
+    let left_px = ((240 * crate::EFB_WIDTH + 160) * 4) as usize;
+    let right_px = ((240 * crate::EFB_WIDTH + 480) * 4) as usize;
+    assert_eq!(
+        &exact_px[left_px..left_px + 3],
+        &[255, 0, 0],
+        "exact LESS early-Z alpha-fail must write depth and occlude later middle triangle"
+    );
+    assert_eq!(
+        &exact_px[right_px..right_px + 3],
+        &[255, 0, 0],
+        "exact LESS early-Z must reject coplanar alpha-passing triangle"
+    );
+    assert_eq!(
+        &fast_px[left_px..left_px + 3],
+        &exact_px[left_px..left_px + 3],
+        "fast LESS early-Z alpha-fail depth write must match exact"
+    );
+    assert_eq!(
+        &fast_px[right_px..right_px + 3],
+        &exact_px[right_px..right_px + 3],
+        "fast LESS early-Z coplanar reject must match exact"
+    );
+}

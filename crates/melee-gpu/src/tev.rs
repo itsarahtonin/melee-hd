@@ -1984,14 +1984,24 @@ impl Specializer {
     }
 
     /// Every specialized pipeline key that failed compilation on this device, formatted like
-    /// [`Self::keys`].
+    /// [`Self::keys`]. Excludes any `(key, uid)` that has another compiled variant (for example,
+    /// non-anisotropic working while anisotropic failed) so persisting failures never evicts a
+    /// working shared entry.
     pub(crate) fn failed_keys(&self) -> Vec<Vec<u32>> {
+        let working: rustc_hash::FxHashSet<(PipelineKey, Uid)> = self
+            .pipelines
+            .iter()
+            .filter_map(|(&(k, id), p)| {
+                p.as_ref()
+                    .and_then(|_| self.uids.get(id as usize).map(|u| (k, u.0)))
+            })
+            .collect();
         let mut seen = rustc_hash::FxHashSet::default();
         self.failed
             .iter()
             .filter_map(|&(k, id)| {
                 let uid = self.uids.get(id as usize)?.0;
-                if !seen.insert((k, uid)) {
+                if working.contains(&(k, uid)) || !seen.insert((k, uid)) {
                     return None;
                 }
                 let mut v = k.pack().to_vec();

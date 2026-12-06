@@ -175,18 +175,23 @@ impl Phob {
         }
     }
 
-    /// The time step the filters run with: the reports' average interval in whole
-    /// milliseconds (USB polls in 1 ms frames), so a late or bunched report doesn't jolt them.
-    fn step(&mut self, now: Instant) -> f32 {
-        if let Some(last) = self.last {
+    /// Returns `(filter_step_ms, raw_elapsed_ms)`: the rounded average USB interval for the Phob
+    /// digital filter clock (so a late or bunched report doesn't jolt it), plus the actual elapsed
+    /// milliseconds since the previous report for wall-clock holds like calibration cancel.
+    fn step(&mut self, now: Instant) -> (f32, f32) {
+        let elapsed_ms = if let Some(last) = self.last {
             let ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
             self.interval = Some(match self.interval {
                 Some(avg) => avg + (ms - avg) / 32.0,
                 None => ms,
             });
-        }
+            ms.clamp(0.0, 1000.0) as f32
+        } else {
+            0.0
+        };
         self.last = Some(now);
-        self.interval.unwrap_or(8.0).round().clamp(1.0, 16.0) as f32
+        let filter_step = self.interval.unwrap_or(8.0).round().clamp(1.0, 16.0) as f32;
+        (filter_step, elapsed_ms)
     }
 }
 
@@ -250,8 +255,8 @@ impl Shared {
                     origin: [origin[0], origin[1], origin[2], origin[3]],
                 };
                 let was_cal = phob.processor.calibration().is_some();
-                let step = phob.step(now);
-                phob.out = Some(phob.processor.process(&input, step));
+                let (step, elapsed_ms) = phob.step(now);
+                phob.out = Some(phob.processor.process_with_dt(&input, step, elapsed_ms));
                 phob.passthrough = if was_cal {
                     [false, false]
                 } else {
