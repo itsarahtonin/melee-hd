@@ -524,6 +524,8 @@ pub enum CodeError {
     InvalidSpawn { slot: u8, spawn: i8 },
     /// A malformed replay: a human slot names a nametag index past `0x78` (`NO_NAMETAG`).
     InvalidNametag { slot: u8, nametag: u8 },
+    /// A malformed replay: a CPU slot names an unported/unused CPU AI kind (kind 26).
+    UnsupportedCpuKind { slot: u8, kind: u8 },
 }
 
 impl std::fmt::Display for CodeError {
@@ -563,6 +565,9 @@ impl std::fmt::Display for CodeError {
             }
             CodeError::InvalidNametag { slot, nametag } => {
                 write!(f, "invalid nametag ({nametag}) for slot {}", slot + 1)
+            }
+            CodeError::UnsupportedCpuKind { slot, kind } => {
+                write!(f, "unsupported CPU kind ({kind}) for slot {}", slot + 1)
             }
         }
     }

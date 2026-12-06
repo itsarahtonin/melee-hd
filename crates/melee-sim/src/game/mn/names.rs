@@ -354,37 +354,56 @@ impl Running<'_> {
             if !self.name_valid(i) {
                 break;
             }
-            if compare_names(&name_of(self.name_tag(i)), name) == 0 {
+            let (buf, len) = name_of_buf(self.name_tag(i));
+            if compare_names(&buf[..len], name) == 0 {
                 return true;
             }
         }
         false
     }
 
-    /// A list of strings in the menus' archive (`char**` to an empty one).
-    fn string_list(&self, list: DataRef) -> Vec<Vec<u8>> {
-        let mut out = vec![];
-        for i in 0.. {
+    /// Borrows a NUL-terminated Shift-JIS string from `p`'s archive without allocating.
+    fn archive_cstr(&self, p: DataRef) -> &[u8] {
+        let tail = &self.data.get(p.archive).data()[p.offset as usize..];
+        let len = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+        &tail[..len]
+    }
+
+    /// Number of non-empty entries in a `char**` archive string table terminated by an empty string.
+    fn string_list_len(&self, list: DataRef) -> usize {
+        for i in 0u32.. {
             let p = self.data.ptr(list.at(4 * i)).expect("a name list's string");
-            let s: Vec<u8> = (0..)
-                .map(|k| self.data.u8(p.at(k)))
-                .take_while(|&c| c != 0)
-                .collect();
-            if s.is_empty() {
-                break;
+            if self.archive_cstr(p).is_empty() {
+                return i as usize;
             }
-            out.push(s);
         }
-        out
+        0
+    }
+
+    /// Borrows entry `i` from a `char**` archive string table without allocating.
+    fn string_list_at(&self, list: DataRef, i: usize) -> &[u8] {
+        let p = self
+            .data
+            .ptr(list.at(4 * i as u32))
+            .expect("a name list's string");
+        self.archive_cstr(p)
     }
 
     /// `IsNameNotAllowed`: whether a name is one the game refuses.
     #[doc(alias = "IsNameNotAllowed")]
     fn name_refused(&self, name: &[u8]) -> bool {
         let list = self.names().refused_names.expect("the refused names");
-        self.string_list(list)
-            .iter()
-            .any(|s| compare_names(s, name) == 0)
+        for i in 0u32.. {
+            let p = self.data.ptr(list.at(4 * i)).expect("a name list's string");
+            let s = self.archive_cstr(p);
+            if s.is_empty() {
+                return false;
+            }
+            if compare_names(s, name) == 0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// `DeleteName`: every name's KOs against `pos` taken out (the later ones moved down),
@@ -1511,25 +1530,38 @@ impl Running<'_> {
     /// one of the last five picked (`HSD_Randi` draws until one fits), into the name.
     #[doc(alias = "PickAutoName")]
     fn pick_auto_name(&mut self) {
-        let list = self.string_list(self.names().auto_names.expect("the random names"));
-        let d = self.keys_data();
+        let list = self.names().auto_names.expect("the random names");
+        let list_len = self.string_list_len(list) as i32;
         let pick = loop {
             let pick = loop {
-                let p = self.game.objs.rng.below(list.len() as i32);
-                if !self.name_taken(&list[p as usize]) {
+                let p = self.game.objs.rng.below(list_len);
+                let candidate = self.string_list_at(list, p as usize);
+                if !self.name_taken(candidate) {
                     break p;
                 }
             };
-            if !d.auto_history.iter().any(|&h| pick == i32::from(h)) {
+            if !self
+                .keys_data()
+                .auto_history
+                .iter()
+                .any(|&h| pick == i32::from(h))
+            {
                 break pick;
             }
+        };
+        let mut picked = [0u8; 16];
+        let name_len = {
+            let src = self.string_list_at(list, pick as usize);
+            let n = src.len().min(picked.len());
+            picked[..n].copy_from_slice(&src[..n]);
+            n
         };
         let t = &mut self.names_mut().text;
         t[0] = 0;
         t[3] = 0;
         t[6] = 0;
         t[9] = 0;
-        let name = &list[pick as usize];
+        let name = &picked[..name_len];
         let mut n = 0;
         let mut ci = 0;
         while ci < name.len() {
@@ -2212,8 +2244,7 @@ impl Running<'_> {
             .init_user_data(gobj, 0, UserData::NameNew(addr));
         let h = self.game.menu.flow.hovered_selection as u8;
         let us = self.game.game_data.saved_language() == LANG_US;
-        let names = self.string_list(self.names().auto_names.expect("the random names"));
-        let count = names.len() as i8 as u8;
+        let count = self.string_list_len(self.names().auto_names.expect("the random names")) as i8 as u8;
         let mut d = NameNewData {
             hovered: h,
             jobjs: [None; 19],

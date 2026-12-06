@@ -396,8 +396,11 @@ impl Settings {
 /// Applies Slippi playback's `RestoreGameInfo` preprocessing (`fn_8016E730+0x18`): zeroes the
 /// callback table (`0x40..0x5C`) and resets any human slot whose replay nametag string is empty
 /// (`tag[0] >> 8 == 0`) to `0x78` (`NO_NAMETAG`). Shared by [`Settings::from_replay`] and the
-/// Recordings browser so both validate replays identically.
+/// Recordings browser so both apply the same game-start checks (`retail_kinds`).
 pub fn normalize_replay_info(info: &mut [u8], nametags: &[[u16; 8]; 4]) {
+    if info.len() < StartMeleeData::SIZE as usize {
+        return;
+    }
     info[0x40..0x5C].fill(0);
     for (i, tag) in nametags.iter().enumerate() {
         let p = 0x60 + 0x24 * i;
@@ -453,6 +456,12 @@ pub fn retail_kinds(start: &StartMeleeData) -> Result<(), CodeError> {
                 return Err(CodeError::InvalidNametag {
                     slot: slot as u8,
                     nametag: p.nametag,
+                });
+            }
+            if p.slot_type == PlayerKind::Cpu && p.cpu_kind.get() == super::ft::CpuKind::Unused26 {
+                return Err(CodeError::UnsupportedCpuKind {
+                    slot: slot as u8,
+                    kind: p.cpu_kind.raw(),
                 });
             }
         }
@@ -2090,6 +2099,19 @@ mod tests {
         ok_tag.info[ckind(0) + 0x01] = 0;
         ok_tag.info[ckind(0) + 0x0A] = 0x78; // NO_NAMETAG
         assert_eq!(Settings::from_replay(&ok_tag).err(), None);
+        // CPU slot with unported `CpuKind::Unused26` (26) must be refused; human slots ignore
+        // `cpu_kind`.
+        let mut bad_cpu = retail.clone();
+        bad_cpu.info[ckind(0) + 0x01] = 1; // Cpu
+        bad_cpu.info[ckind(0) + 0x0E] = 26;
+        assert_eq!(
+            Settings::from_replay(&bad_cpu).err(),
+            Some(CodeError::UnsupportedCpuKind { slot: 0, kind: 26 })
+        );
+        let mut human_cpu26 = retail.clone();
+        human_cpu26.info[ckind(0) + 0x01] = 0; // Human
+        human_cpu26.info[ckind(0) + 0x0E] = 26;
+        assert_eq!(Settings::from_replay(&human_cpu26).err(), None);
     }
 
     #[test]

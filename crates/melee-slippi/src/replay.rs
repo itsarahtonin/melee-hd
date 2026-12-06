@@ -1443,6 +1443,10 @@ impl Replay {
         Ok(())
     }
 
+    const fn game_start_nametags_offset(major: u8) -> usize {
+        4 + GAME_INFO_HEADER_WORDS * 4 + 4 + if major >= 1 { UCF_TOGGLE_WORDS * 4 } else { 0 }
+    }
+
     fn game_start(&mut self, r: &mut Reader) {
         for v in &mut self.version {
             *v = r.u8();
@@ -1455,6 +1459,10 @@ impl Replay {
         for t in &mut self.ucf_toggles {
             *t = if has_ucf { r.u32() } else { 0 };
         }
+        debug_assert_eq!(
+            r.at,
+            Self::game_start_nametags_offset(self.version[0]).min(r.data.len())
+        );
         for tag in &mut self.nametags {
             for h in tag.iter_mut() {
                 *h = r.u16();
@@ -1476,14 +1484,9 @@ impl Replay {
     /// matching [`Replay::game_start`]'s version-dependent UCF toggle offset and zero-padding
     /// truncated tails.
     pub fn game_start_nametags(payload: &[u8]) -> [[u16; NAMETAG_HALVES]; 4] {
-        let mut r = Reader {
-            data: payload,
-            at: 0,
-        };
-        let major = r.u8();
-        let skip =
-            3 + GAME_INFO_HEADER_WORDS * 4 + 4 + if major >= 1 { UCF_TOGGLE_WORDS * 4 } else { 0 };
-        r.at = r.at.saturating_add(skip).min(r.data.len());
+        let major = payload.first().copied().unwrap_or(0);
+        let at = Self::game_start_nametags_offset(major).min(payload.len());
+        let mut r = Reader { data: payload, at };
         let mut out = [[0u16; NAMETAG_HALVES]; 4];
         for tag in &mut out {
             for h in tag.iter_mut() {
