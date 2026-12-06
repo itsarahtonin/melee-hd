@@ -671,7 +671,7 @@ pub struct LiveReplay {
     recording: Recording,
     raw: Vec<u8>,
     meta: Metadata,
-    note_key: (Option<(u32, u32)>, bool),
+    note_key: Option<(Option<(u32, u32)>, bool)>,
 }
 
 /// Shared slot holding a session's in-progress [`LiveReplay`], updated incrementally each tick
@@ -704,8 +704,8 @@ impl LiveSlot {
                     chars.extend_from_slice(r.characters(p));
                 }
                 live.meta.unlocks = r.unlocks().copied();
-                if live.note_key != note_key {
-                    live.note_key = note_key;
+                if live.note_key != Some(note_key) {
+                    live.note_key = Some(note_key);
                     live.meta.playback_note = r.playback_note();
                 }
             }
@@ -722,7 +722,7 @@ impl LiveSlot {
                     recording: recording.clone(),
                     raw: raw_buf,
                     meta,
-                    note_key,
+                    note_key: Some(note_key),
                 });
             }
         }
@@ -736,14 +736,14 @@ impl LiveSlot {
             Some(live) if live.raw.len() <= raw.len() => {
                 live.raw.extend_from_slice(&raw[live.raw.len()..]);
                 live.meta = meta;
-                live.note_key = (None, false);
+                live.note_key = None;
             }
             _ => {
                 *guard = Some(LiveReplay {
                     recording: recording.clone(),
                     raw: raw.to_vec(),
                     meta,
-                    note_key: (None, false),
+                    note_key: None,
                 });
             }
         }

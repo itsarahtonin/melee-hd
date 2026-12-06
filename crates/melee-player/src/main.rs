@@ -331,11 +331,12 @@ struct InFlight {
     done_at: Option<Instant>,
 }
 
-/// An `InFlight` frame whose display feedback arrived ahead of its `gpu-done` callback, retaining
-/// any deferred [`jit::OnScreen`] attribution until the GPU timestamp arrives (or expires).
+/// An `InFlight` frame whose display feedback arrived ahead of its `gpu-done` callback (or whose
+/// stalled head was skipped past 4 newer completions), retaining any deferred [`jit::OnScreen`]
+/// attribution until the GPU timestamp arrives or expires.
 struct LateInFlight {
     frame: InFlight,
-    deferred: Option<(jit::Sent, Instant, Duration)>,
+    deferred: Option<(jit::DeferredSent, Instant, Duration)>,
 }
 
 /// A latency log row, waiting for its frame's GPU time and, where the system says, the time it
@@ -567,6 +568,10 @@ struct App {
     /// Bounded tail of `InFlight` frames whose latency log row was retired on OS display feedback
     /// before the GPU callback arrived, so late callbacks still feed `frame_lead`/`jit` accounting.
     late_inflight: VecDeque<LateInFlight>,
+    /// Display feedback notifications queued behind an earlier unresolved `late_inflight` frame so
+    /// later frames are never attributed out of order or double-counted before the earlier frame's
+    /// GPU status resolves.
+    queued_displays: VecDeque<(jit::DeferredSent, Instant, Duration)>,
     /// With Interpolate or Extrapolate: a frame's lead before its refresh.
     frame_lead: jit::Lead,
     /// The frames meant for refreshes, matched to when they reached the screen where the
@@ -1803,16 +1808,11 @@ impl App {
             // ([`jit::Scheduler::ready`]): only whether it missed matters here.
             (self.jit.ready(f.start, f.target, at, self.grid)).map(|m| m.then_some(Duration::ZERO))
         } else {
-            // Late out-of-order completion on the 1-frame-per-tick schedule: record counts only so
-            // out-of-order callbacks cannot disturb streak or EMA state.
-            f.target.map(|t| {
-                let missed = jit::missed_by(self.grid, t, at, Duration::ZERO).is_some();
-                self.jit.counts.targeted += 1;
-                if missed {
-                    self.jit.counts.missed += 1;
-                }
-                missed.then_some(Duration::ZERO)
-            })
+            // Late out-of-order completion on the 1-frame-per-tick schedule: record lead cost and
+            // grid-gated totals without disturbing out-of-order streak state.
+            self.jit
+                .record_late(f.start, f.target, at, self.grid)
+                .map(|m| m.then_some(Duration::ZERO))
         };
         let missed = late.map(|l| l.is_some());
         // A paced frame that missed: the frames queued behind it are passed over now, as one
@@ -1838,24 +1838,57 @@ impl App {
         missed.unwrap_or(false)
     }
 
+    /// Resolves any queued display notifications whose present number precedes all remaining
+    /// unresolved `late_inflight` deferred entries so verdicts always emit in present order.
+    fn drain_queued_displays(&mut self) {
+        let block_at = self
+            .late_inflight
+            .iter()
+            .filter(|e| e.deferred.is_some())
+            .map(|e| e.frame.number)
+            .min();
+        while self
+            .queued_displays
+            .front()
+            .is_some_and(|(ds, _, _)| block_at.is_none_or(|b| ds.number() < b))
+        {
+            let (ds, d_at, period) = self.queued_displays.pop_front().expect("queued display");
+            let number = ds.number();
+            let gpu_missed = ds.gpu_missed().unwrap_or(false);
+            if let Some(v) = self
+                .on_screen
+                .resolve_deferred(ds, d_at, period, gpu_missed)
+            {
+                if matches!(v, jit::Verdict::Late { .. }) {
+                    self.live.mark_missed(number);
+                }
+                self.measured(v);
+            }
+        }
+    }
+
     /// Retires an `InFlight` frame's latency log row so later rows never block 500 ms on it while
-    /// preserving `r.number` for OS display feedback. When `keep_for_late` is true (display
-    /// feedback arrived slightly ahead of the `gpu-done` worker thread), keeps a bounded entry in
-    /// `late_inflight` so a late GPU callback still feeds `frame_lead` / `jit.counts` and resolves
-    /// any deferred display verdict without mis-blaming the display for a GPU miss.
+    /// preserving `r.number` for OS display feedback. When `keep_for_late` is true, keeps a bounded
+    /// entry in `late_inflight` so a late GPU callback still feeds `frame_lead` / `jit.counts` and
+    /// resolves any deferred display verdict without mis-blaming the display for a GPU miss.
     fn retire_inflight(&mut self, f: InFlight, keep_for_late: bool) {
         if let Some(r) = self.rows.iter_mut().find(|r| r.id == Some(f.id)) {
             r.done = true;
             r.queued = Instant::now();
         }
         if keep_for_late {
-            if self.late_inflight.len() >= 8 {
-                self.late_inflight.pop_front();
-            }
+            let evicted = if self.late_inflight.len() >= 8 {
+                self.late_inflight.pop_front().is_some()
+            } else {
+                false
+            };
             self.late_inflight.push_back(LateInFlight {
                 frame: f,
                 deferred: None,
             });
+            if evicted {
+                self.drain_queued_displays();
+            }
         }
     }
 
@@ -1878,19 +1911,23 @@ impl App {
             }
         }
         self.done_buf = done;
-        for e in matched_late {
-            let number = e.frame.number;
-            let gpu_missed = self.finish_inflight(e.frame, false);
-            if let Some((sent, d_at, period)) = e.deferred
-                && let Some(v) = self
-                    .on_screen
-                    .resolve_deferred(sent, d_at, period, gpu_missed)
-            {
-                if matches!(v, jit::Verdict::Late { .. }) {
-                    self.live.mark_missed(number);
+        if !matched_late.is_empty() {
+            matched_late.sort_by_key(|e| e.frame.number);
+            for e in matched_late {
+                let number = e.frame.number;
+                let gpu_missed = self.finish_inflight(e.frame, false);
+                if let Some((sent, d_at, period)) = e.deferred
+                    && let Some(v) = self
+                        .on_screen
+                        .resolve_deferred(sent, d_at, period, gpu_missed)
+                {
+                    if matches!(v, jit::Verdict::Late { .. }) {
+                        self.live.mark_missed(number);
+                    }
+                    self.measured(v);
                 }
-                self.measured(v);
             }
+            self.drain_queued_displays();
         }
     }
 
@@ -1911,7 +1948,7 @@ impl App {
                     .count();
                 if completed_after >= 4 {
                     let stale = self.inflight.pop_front().expect("stalled head");
-                    self.retire_inflight(stale, false);
+                    self.retire_inflight(stale, true);
                     continue;
                 }
                 break;
@@ -1970,6 +2007,17 @@ impl App {
                     {
                         if let Some(sent) = self.on_screen.defer_displayed(d.number) {
                             late.deferred = Some((sent, d.at, g.period));
+                        }
+                    } else if self
+                        .late_inflight
+                        .iter()
+                        .any(|e| e.deferred.is_some() && e.frame.number < d.number)
+                    {
+                        if let Some(sent) = self.on_screen.defer_displayed(d.number) {
+                            if self.queued_displays.len() >= 16 {
+                                self.queued_displays.pop_front();
+                            }
+                            self.queued_displays.push_back((sent, d.at, g.period));
                         }
                     } else if let Some(v) = self.on_screen.displayed(d.number, d.at, g.period) {
                         if matches!(v, jit::Verdict::Late { .. }) {
@@ -2270,6 +2318,7 @@ impl App {
         self.policy = None;
         self.inflight.clear();
         self.late_inflight.clear();
+        self.queued_displays.clear();
     }
 
     /// Starts drawing frames as `mode` says, from the next tick.
@@ -6094,6 +6143,7 @@ fn run(
         gpu_done: None,
         inflight: VecDeque::new(),
         late_inflight: VecDeque::new(),
+        queued_displays: VecDeque::new(),
         frame_lead: jit::Lead::new(args.jit_margin, Duration::from_secs_f64(0.5 / TICK_RATE)),
         on_screen: jit::OnScreen::default(),
         rows: VecDeque::new(),

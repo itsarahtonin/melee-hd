@@ -75,26 +75,11 @@ impl EmergencySaver {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        // Sample live replay slots first (in-memory lock only, no disk I/O) to preserve
-        // live-to-background handoff ordering, then run live replay saves, session flushes, and
-        // background replay drains concurrently under the single shared 2-second deadline so a
-        // stalled session flush can never starve failed-replay recovery.
-        let taken_replays: Vec<_> = replays.iter().filter_map(|r| r.take_live()).collect();
+        // Start session flushes FIRST so a wedged live-slot lock (up to 500 ms in `take_live`)
+        // cannot delay session flushing, then sample live slots in memory to preserve
+        // live-to-background handoff ordering before spawning live replay saves and background
+        // drain recovery concurrently under the shared 2-second deadline.
         let mut waiters: Vec<mpsc::Receiver<()>> = Vec::new();
-        if !taken_replays.is_empty() {
-            let (tx, rx) = mpsc::channel();
-            match std::thread::Builder::new()
-                .name("watchdog replay save".into())
-                .spawn(move || {
-                    for r in taken_replays {
-                        r.save();
-                    }
-                    let _ = tx.send(());
-                }) {
-                Ok(_) => waiters.push(rx),
-                Err(e) => eprintln!("watchdog live replay save could not spawn helper thread: {e}"),
-            }
-        }
         if !sessions.is_empty() {
             let (tx, rx) = mpsc::channel();
             match std::thread::Builder::new()
@@ -109,6 +94,7 @@ impl EmergencySaver {
                 Err(e) => eprintln!("watchdog session flush could not spawn helper thread: {e}"),
             }
         }
+        let taken_replays: Vec<_> = replays.iter().filter_map(|r| r.take_live()).collect();
         if !drains.is_empty() {
             let (tx, rx) = mpsc::channel();
             match std::thread::Builder::new()
@@ -126,6 +112,38 @@ impl EmergencySaver {
                 Ok(_) => waiters.push(rx),
                 Err(e) => {
                     eprintln!("watchdog replay drain could not spawn helper thread: {e}");
+                }
+            }
+        }
+        if !taken_replays.is_empty() {
+            let (tx, rx) = mpsc::channel();
+            let taken = std::sync::Arc::new(std::sync::Mutex::new(Some(taken_replays)));
+            let taken_thread = taken.clone();
+            match std::thread::Builder::new()
+                .name("watchdog replay save".into())
+                .spawn(move || {
+                    if let Some(list) = taken_thread
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        for r in list {
+                            r.save();
+                        }
+                    }
+                    let _ = tx.send(());
+                }) {
+                Ok(_) => waiters.push(rx),
+                Err(e) => {
+                    eprintln!("watchdog live replay save could not spawn helper thread: {e}");
+                    if let Some(list) = taken.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        for r in list {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            r.save();
+                        }
+                    }
                 }
             }
         }

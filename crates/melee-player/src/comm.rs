@@ -496,7 +496,7 @@ struct DeferWait {
 pub struct Comm {
     path: PathBuf,
     /// When the file was last read (none: read it at the next look).
-    read_at: Option<(u64, SystemTime)>,
+    read_at: Option<(u64, SystemTime, Option<melee_slippi::replay::FileId>)>,
     pub settings: Settings,
     previous_replay: String,
     previous_command: String,
@@ -532,23 +532,19 @@ impl Comm {
         &self.path
     }
 
-    /// Reads the file again if its size or modified time changed (`loadFile`). A file missing or
-    /// that can't be read is read again at every look. Uses the capped regular-file reader so a
-    /// Unix FIFO cannot block playback and an oversized file cannot trigger an unbounded
-    /// allocation.
+    /// Reads the file again if its size, modified time, or OS file identity changed (`loadFile`).
+    /// A file missing or that can't be read is read again at every look. Opens with `open_regular`
+    /// and reads from the same handle (capped at 16 MiB) so a Unix FIFO cannot block playback, an
+    /// oversized file cannot trigger an unbounded allocation, and an atomic replacement with the
+    /// same length and modified time is still detected.
     pub fn load(&mut self) {
+        use std::io::Read as _;
         /// Maximum comm JSON file size accepted (plenty for large Slippi playback queues).
         const MAX_COMM_BYTES: u64 = 16 << 20;
-        let stamp = std::fs::metadata(&self.path)
-            .ok()
-            .and_then(|m| Some((m.len(), m.modified().ok()?)));
-        if stamp.is_some() && stamp == self.read_at {
-            return;
-        }
-        self.read_at = stamp;
-        let text = match crate::recordings::read_regular_capped(&self.path, MAX_COMM_BYTES) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-            Err(crate::recordings::ReadCappedError::NotRegular) => {
+        let file = match crate::recordings::open_regular(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                self.read_at = None;
                 self.settings.reset();
                 let e = "not a regular file".to_owned();
                 if self.said.as_ref() != Some(&e) {
@@ -557,7 +553,52 @@ impl Comm {
                 }
                 return;
             }
-            Err(crate::recordings::ReadCappedError::TooLarge(_)) => {
+            Err(_) => {
+                self.read_at = None;
+                let (r, queued) = self.settings.read("");
+                if queued {
+                    self.queue_was_empty = false;
+                }
+                if let Err(e) = r
+                    && self.said.as_ref() != Some(&e)
+                {
+                    eprintln!("the comm file {} can't be read: {e}", self.path.display());
+                    self.said = Some(e);
+                }
+                return;
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(_) => {
+                self.read_at = None;
+                return;
+            }
+        };
+        let stamp = meta
+            .modified()
+            .ok()
+            .map(|m| (meta.len(), m, melee_slippi::replay::file_id(&file)));
+        if stamp.is_some() && stamp == self.read_at {
+            return;
+        }
+        if meta.len() > MAX_COMM_BYTES {
+            self.read_at = stamp;
+            self.settings.reset();
+            let e = "comm file exceeds size limit".to_owned();
+            if self.said.as_ref() != Some(&e) {
+                eprintln!("the comm file {} can't be read: {e}", self.path.display());
+                self.said = Some(e);
+            }
+            return;
+        }
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(4 << 20));
+        let read_res = file
+            .take(MAX_COMM_BYTES.saturating_add(1))
+            .read_to_end(&mut buf);
+        let text = match read_res {
+            Ok(_) if buf.len() as u64 > MAX_COMM_BYTES => {
+                self.read_at = stamp;
                 self.settings.reset();
                 let e = "comm file exceeds size limit".to_owned();
                 if self.said.as_ref() != Some(&e) {
@@ -566,7 +607,11 @@ impl Comm {
                 }
                 return;
             }
-            Err(crate::recordings::ReadCappedError::Io(_)) => {
+            Ok(_) => {
+                self.read_at = stamp;
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+            Err(_) => {
                 self.read_at = None;
                 String::new()
             }
@@ -882,6 +927,14 @@ pub struct Player {
 pub struct Loaded {
     pub replay: Replay,
     pub watch: Watch,
+}
+
+/// Whether `index` is at stream end for playback: not held yet, or the game ended without a
+/// complete frame at `index` (matching `melee_slippi::playback::Device::frame`, which requires
+/// `complete` and otherwise terminates playback).
+fn at_stream_end(replay: &Replay, index: i32) -> bool {
+    !holds(replay, index)
+        || (replay.game_ended && !replay.frames.get(&index).is_some_and(|f| f.complete))
 }
 
 impl Player {
@@ -1233,14 +1286,13 @@ impl Player {
     /// without monotonic frame progress), and `false` while still waiting so the event loop stays
     /// responsive.
     pub fn poll_wait(&mut self, replay: &mut Arc<Replay>, index: i32, now: Instant) -> bool {
-        let at_stream_end =
-            !holds(replay, index) || (replay.game_ended && !replay.frames.contains_key(&index));
-        if !at_stream_end {
+        let at_end = at_stream_end(replay, index);
+        if !at_end {
             self.poll_pending_metadata(replay, now);
         }
         let waiting_meta =
-            at_stream_end && !self.ends_at(index) && self.awaiting_metadata(replay, now, true);
-        if !at_stream_end || self.ends_at(index) || (!self.can_grow(replay) && !waiting_meta) {
+            at_end && !self.ends_at(index) && self.awaiting_metadata(replay, now, true);
+        if !at_end || self.ends_at(index) || (!self.can_grow(replay) && !waiting_meta) {
             if self.timed_out_at.is_some_and(|t| holds(replay, t)) {
                 self.timed_out_at = None;
             }
@@ -1290,8 +1342,7 @@ impl Player {
                 wait.last_attempted_stat = None;
                 wait.retry_after = None;
             }
-            let at_end_now =
-                !holds(replay, index) || (replay.game_ended && !replay.frames.contains_key(&index));
+            let at_end_now = at_stream_end(replay, index);
             let still_meta =
                 at_end_now && !self.ends_at(index) && self.awaiting_metadata(replay, now, true);
             if !at_end_now || self.ends_at(index) || (!self.can_grow(replay) && !still_meta) {
@@ -1342,10 +1393,9 @@ impl Player {
         let mut retry_after: Option<Instant> = None;
         loop {
             let now = Instant::now();
-            let at_stream_end =
-                !holds(replay, index) || (replay.game_ended && !replay.frames.contains_key(&index));
-            if !at_stream_end || self.ends_at(index) {
-                if !at_stream_end {
+            let at_end = at_stream_end(replay, index);
+            if !at_end || self.ends_at(index) {
+                if !at_end {
                     self.poll_pending_metadata(replay, now);
                 }
                 break;
@@ -1406,9 +1456,8 @@ pub fn step(
     use melee_sim::game::playback::Playback;
     let next = Playback::next_index(&m.game);
     let now = Instant::now();
-    let at_stream_end =
-        !holds(replay, next) || (replay.game_ended && !replay.frames.contains_key(&next));
-    if !at_stream_end {
+    let at_end = at_stream_end(replay, next);
+    if !at_end {
         player.poll_pending_metadata(replay, now);
     } else if !player.ends_at(next)
         && (player.can_grow(replay) || player.awaiting_metadata(replay, now, true))
@@ -2505,6 +2554,57 @@ mod tests {
             "3-write EOF metadata completion must finish immediately"
         );
         assert_eq!(replay3.played_on.as_deref(), Some("melee-hd"));
+
+        // Case 4: incomplete final frame (PRE_FRAME without POST_FRAME) followed by GAME_END must
+        // be treated as stream end so METADATA_GRACE still runs before termination. Also verify
+        // atomic replacement of `comm.json` with identical length and mtime still reloads.
+        let slp4 = dir.join("incomplete-end.slp");
+        let mut bytes4 = make_live();
+        std::fs::write(&slp4, &bytes4).unwrap();
+        let fixed_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_comm_same_mtime = |path: &Path, json: &str| {
+            let tmp = dir.join("comm.tmp");
+            std::fs::write(&tmp, json).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&tmp)
+                .unwrap()
+                .set_modified(fixed_time)
+                .unwrap();
+            std::fs::rename(&tmp, path).unwrap();
+        };
+        let json4a = format!(
+            r#"{{"mode":"mirror","replay":"{}","commandId":"a4"}}"#,
+            slp4.display().to_string().replace('\\', "\\\\")
+        );
+        let json4b = format!(
+            r#"{{"mode":"mirror","replay":"{}","commandId":"b4"}}"#,
+            slp4.display().to_string().replace('\\', "\\\\")
+        );
+        assert_eq!(json4a.len(), json4b.len());
+        write_comm_same_mtime(&comm_path, &json4a);
+        let _ = player.poll().expect("case 4a loads");
+        write_comm_same_mtime(&comm_path, &json4b);
+        let loaded4 = player
+            .poll()
+            .expect("atomic same-len same-mtime comm replacement must reload via file_id");
+        let mut replay4 = Arc::new(loaded4.replay);
+
+        // Append PRE_FRAME for frame -122 (no POST_FRAME!) + GAME_END.
+        bytes4.push(melee_slippi::replay::event::PRE_FRAME);
+        let pre = bytes4.len();
+        bytes4.resize(pre + 63, 0);
+        bytes4[pre..pre + 4].copy_from_slice(&(-122i32).to_be_bytes());
+        bytes4.push(melee_slippi::replay::event::GAME_END);
+        bytes4.push(2);
+        std::fs::write(&slp4, &bytes4).unwrap();
+        let t4 = Instant::now();
+        assert!(
+            !player.poll_wait(&mut replay4, -122, t4),
+            "incomplete final frame after GAME_END must enter METADATA_GRACE instead of terminating"
+        );
+        assert!(replay4.game_ended);
+        assert!(replay4.frames.get(&-122).is_some_and(|f| !f.complete));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

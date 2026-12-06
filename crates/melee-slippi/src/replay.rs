@@ -320,9 +320,10 @@ impl From<ReplayError> for LiveError {
 }
 
 /// OS-level file identity used to detect unlink+recreate or atomic-rename replacements at the
-/// same path in O(1) before incrementally extending a live `.slp` stream.
+/// same path in O(1) before incrementally extending a live `.slp` stream or skipping a `comm.json`
+/// reload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileId {
+pub struct FileId {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -333,7 +334,8 @@ struct FileId {
     file_index: u64,
 }
 
-fn file_id(file: &std::fs::File) -> Option<FileId> {
+/// Returns the OS-level identity of an opened file handle, when available on this platform.
+pub fn file_id(file: &std::fs::File) -> Option<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -525,6 +527,7 @@ impl LiveParser {
         // yet arrived before any frames. Closed files (`raw_end.is_some()`) salvage their complete
         // prefix immediately.
         let unresolved_sheik = !replay.game_ended
+            && !parser.stopped
             && replay
                 .frames
                 .range((GAME_FIRST_FRAME + 1)..)

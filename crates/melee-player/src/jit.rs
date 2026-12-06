@@ -513,6 +513,25 @@ pub struct Sent {
     missed: Option<bool>,
 }
 
+/// A deferred [`Sent`] entry together with the newest present submitted when its display
+/// notification arrived, so resolving it later drains only presents that were already queued
+/// behind it rather than newer presents submitted afterward.
+#[derive(Clone, Copy, Debug)]
+pub struct DeferredSent {
+    sent: Sent,
+    newest: u64,
+}
+
+impl DeferredSent {
+    pub fn number(&self) -> u64 {
+        self.sent.number
+    }
+
+    pub fn gpu_missed(&self) -> Option<bool> {
+        self.sent.missed
+    }
+}
+
 /// The frames meant for refreshes, matched to when they reached the screen where the
 /// presentation feedback says (docs/player.md, "Presentation feedback"): the measured misses.
 #[derive(Debug, Default)]
@@ -563,39 +582,46 @@ impl OnScreen {
 
     /// Removes present `number` (and any older unshown presents) from the queue so display
     /// attribution can wait until a delayed GPU callback resolves whether the GPU missed instead
-    /// of prematurely blaming the display.
-    pub fn defer_displayed(&mut self, number: u64) -> Option<Sent> {
+    /// of prematurely blaming the display. Captures `self.newest` at notification time so later
+    /// resolution only drains presents that were actually queued behind this one.
+    pub fn defer_displayed(&mut self, number: u64) -> Option<DeferredSent> {
         while self.sent.front().is_some_and(|s| s.number < number) {
             self.sent.pop_front();
         }
-        let s = self.sent.front().filter(|s| s.number == number).copied()?;
+        let sent = self.sent.front().filter(|s| s.number == number).copied()?;
         self.sent.pop_front();
-        (number > self.drained).then_some(s)
+        (number > self.drained).then_some(DeferredSent {
+            sent,
+            newest: self.newest,
+        })
     }
 
-    /// Resolves a previously deferred [`Sent`] entry once its late GPU completion arrives.
+    /// Resolves a previously deferred [`DeferredSent`] entry once its late GPU completion arrives
+    /// (or once earlier deferred entries ahead of it have been resolved).
     pub fn resolve_deferred(
         &mut self,
-        s: Sent,
+        d: DeferredSent,
         at: Instant,
         period: Duration,
         gpu_missed: bool,
     ) -> Option<Verdict> {
-        if s.number <= self.drained || period.is_zero() {
+        if d.sent.number <= self.drained || period.is_zero() {
             return None;
         }
-        let after = nanos_between(s.target, at);
+        let after = nanos_between(d.sent.target, at);
         let p = period.as_nanos() as i128;
         if after <= p / 2 {
-            return (!gpu_missed).then_some(Verdict::OnTime { paced: s.paced });
+            return (!gpu_missed).then_some(Verdict::OnTime {
+                paced: d.sent.paced,
+            });
         }
-        if gpu_missed && !s.paced {
+        if gpu_missed && !d.sent.paced {
             return None;
         }
-        self.drained = self.newest;
+        self.drained = self.drained.max(d.newest);
         Some(Verdict::Late {
             by: refreshes(after, period),
-            paced: s.paced,
+            paced: d.sent.paced,
             blame: !gpu_missed,
         })
     }
@@ -910,6 +936,26 @@ impl Scheduler {
             self.lead.met();
             Some(false)
         }
+    }
+
+    /// Late out-of-order GPU completion on the 1-frame-per-tick schedule: records cost and
+    /// grid-gated totals (`targeted`/`missed`) without disturbing out-of-order streak state or
+    /// `last_slot`.
+    pub fn record_late(
+        &mut self,
+        start: Instant,
+        target: Option<Instant>,
+        ready: Instant,
+        grid: Option<Grid>,
+    ) -> Option<bool> {
+        self.lead.add(ready.saturating_duration_since(start));
+        let (target, grid) = (target?, grid?);
+        self.counts.targeted += 1;
+        let missed = shown_at(grid, target, ready) > target;
+        if missed {
+            self.counts.missed += 1;
+        }
+        Some(missed)
     }
 
     /// A frame was measured on screen `by` later than the refresh it was meant for
@@ -1755,6 +1801,9 @@ mod tests {
         let mut on = OnScreen::default();
         on.sent(1, t0 + p, true);
         let s1 = on.defer_displayed(1).expect("sent entry 1");
+        // Submit present 2 AFTER present 1 was deferred: resolving present 1 late must drain only
+        // up to newest at defer time (1), never suppressing present 2.
+        on.sent(2, t0 + p * 3, true);
         assert_eq!(
             on.resolve_deferred(s1, t0 + p * 2, p, true),
             Some(Verdict::Late {
@@ -1764,7 +1813,6 @@ mod tests {
             })
         );
 
-        on.sent(2, t0 + p * 3, true);
         let s2 = on.defer_displayed(2).expect("sent entry 2");
         assert_eq!(
             on.resolve_deferred(s2, t0 + p * 4, p, false),
