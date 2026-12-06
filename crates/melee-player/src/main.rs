@@ -571,7 +571,7 @@ struct App {
     /// callback to arrive (or expire) so verdicts always emit in present order.
     pending_displays: jit::PendingDisplays,
     /// Reusable scratch buffer for draining ready verdicts without per-drain heap allocation.
-    ready_verdicts: Vec<(u64, jit::Verdict)>,
+    ready_verdicts: Vec<(u64, jit::Verdict, bool)>,
     /// With Interpolate or Extrapolate: a frame's lead before its refresh.
     frame_lead: jit::Lead,
     /// The frames meant for refreshes, matched to when they reached the screen where the
@@ -1848,12 +1848,12 @@ impl App {
         let mut pending = std::mem::take(&mut self.pending_displays);
         let mut ready = std::mem::take(&mut self.ready_verdicts);
         ready.clear();
-        pending.drain(&mut self.on_screen, now, |number, v| {
-            ready.push((number, v));
+        pending.drain(&mut self.on_screen, now, |number, v, from_display| {
+            ready.push((number, v, from_display));
         });
         self.pending_displays = pending;
-        for (number, v) in ready.drain(..) {
-            if matches!(v, jit::Verdict::Late { .. }) {
+        for (number, v, from_display) in ready.drain(..) {
+            if from_display && matches!(v, jit::Verdict::Late { .. }) {
                 self.live.mark_missed(number);
             }
             self.measured(v);
@@ -1918,30 +1918,9 @@ impl App {
     /// Takes in the frames the GPU finished: their costs and missed refreshes, and their log
     /// rows' times; writes the rows that are complete.
     fn collect_done(&mut self) {
-        self.absorb_gpu_done();
-        // Drain completed frames strictly in submission order so out-of-order callback wakeups
-        // never reorder `Lead::met`/`missed` streaks or `OnScreen::drained` verdicts; skip a
-        // stalled head only once 4 later frames have already completed ahead of it.
-        while let Some(front) = self.inflight.front() {
-            if front.done_at.is_none() {
-                let completed_after = self
-                    .inflight
-                    .iter()
-                    .skip(1)
-                    .filter(|f| f.done_at.is_some())
-                    .count();
-                if completed_after >= 4 {
-                    let stale = self.inflight.pop_front().expect("stalled head");
-                    self.retire_inflight(stale, true);
-                    continue;
-                }
-                break;
-            }
-            let f = self.inflight.pop_front().expect("the frame");
-            self.finish_inflight(f, true);
-        }
-        // When frames reached the screen, where the system says: the rows' shown times, and
-        // the display's kind from the refreshes read as they came.
+        // Stage OS display feedback first, then absorb GPU completion timestamps so any GPU
+        // callback delivered alongside `drain_displayed` is available immediately, and any older
+        // unresolved display enters `pending_displays` before newer GPU misses are processed.
         let mut displayed = std::mem::take(&mut self.displayed_buf);
         displayed.clear();
         let (measures, steers) = match &mut self.shown {
@@ -1951,11 +1930,7 @@ impl App {
             }
             None => (false, true),
         };
-        // Re-drain `gpu_done` right before display attribution so any GPU callback delivered while
-        // `drain_displayed` ran is attributed in order before `on_screen.displayed(d.number)`.
-        if !displayed.is_empty() {
-            self.absorb_gpu_done();
-        }
+        self.absorb_gpu_done();
         for &d in &displayed {
             // A displayed present proves all earlier presents are past: flush any already-completed
             // `inflight` entries up to `d.number` in submission order BEFORE calling
@@ -2019,6 +1994,27 @@ impl App {
         }
         displayed.clear();
         self.displayed_buf = displayed;
+        // Drain remaining completed frames strictly in submission order so out-of-order callback
+        // wakeups never reorder `Lead::met`/`missed` streaks or `OnScreen::drained` verdicts; skip
+        // a stalled head only once 4 later frames have already completed ahead of it.
+        while let Some(front) = self.inflight.front() {
+            if front.done_at.is_none() {
+                let completed_after = self
+                    .inflight
+                    .iter()
+                    .skip(1)
+                    .filter(|f| f.done_at.is_some())
+                    .count();
+                if completed_after >= 4 {
+                    let stale = self.inflight.pop_front().expect("stalled head");
+                    self.retire_inflight(stale, true);
+                    continue;
+                }
+                break;
+            }
+            let f = self.inflight.pop_front().expect("the frame");
+            self.finish_inflight(f, true);
+        }
         if !self.pending_displays.is_empty() {
             self.drain_pending_displays(Instant::now());
         }

@@ -830,7 +830,7 @@ impl PendingDisplays {
         &mut self,
         on_screen: &mut OnScreen,
         now: Instant,
-        mut on_verdict: impl FnMut(u64, Verdict),
+        mut on_verdict: impl FnMut(u64, Verdict, bool),
     ) {
         loop {
             let display_count = self
@@ -847,7 +847,7 @@ impl PendingDisplays {
                         unreachable!()
                     };
                     if let Some(v) = on_screen.resolve_gpu_miss(g) {
-                        on_verdict(g.number, v);
+                        on_verdict(g.number, v, false);
                     }
                 }
                 PendingEntry::Display(p) => {
@@ -864,7 +864,7 @@ impl PendingDisplays {
                     let number = p.sent.number();
                     let gpu = p.gpu.unwrap_or(DeferredGpu::Unknown);
                     if let Some(v) = on_screen.resolve_deferred(p.sent, p.at, p.period, gpu) {
-                        on_verdict(number, v);
+                        on_verdict(number, v, true);
                     }
                 }
             }
@@ -2405,7 +2405,10 @@ mod tests {
         pending.mark_gpu(40, DeferredGpu::Met);
         pending.mark_gpu(42, DeferredGpu::Met);
         let mut emitted = Vec::new();
-        pending.drain(&mut on_screen, t0 + period * 3, |n, v| emitted.push((n, v)));
+        pending.drain(&mut on_screen, t0 + period * 3, |n, v, from_display| {
+            assert!(from_display);
+            emitted.push((n, v));
+        });
 
         // Verdicts must emit strictly in order 40 -> 41 -> 42; 42 being Late must NOT suppress 41.
         assert_eq!(emitted.len(), 3);
@@ -2449,7 +2452,9 @@ mod tests {
 
         let mut emitted = Vec::new();
         // Before timeout, neither emits.
-        pending.drain(&mut on_screen, t0 + ms(100.0), |n, v| emitted.push((n, v)));
+        pending.drain(&mut on_screen, t0 + ms(100.0), |n, v, _| {
+            emitted.push((n, v))
+        });
         assert!(emitted.is_empty());
 
         // Once the deadline expires, frame 10 resolves with `blame: false` (never falsely blaming
@@ -2457,7 +2462,10 @@ mod tests {
         pending.drain(
             &mut on_screen,
             t0 + period + PENDING_DISPLAY_TIMEOUT,
-            |n, v| emitted.push((n, v)),
+            |n, v, from_display| {
+                assert!(from_display);
+                emitted.push((n, v));
+            },
         );
         assert_eq!(emitted.len(), 2);
         assert!(matches!(
@@ -2496,14 +2504,18 @@ mod tests {
 
         // Nothing drains yet because 40 is still unresolved at the head.
         let mut emitted = Vec::new();
-        pending.drain(&mut on_screen, t0 + period, |n, v| emitted.push((n, v)));
+        pending.drain(&mut on_screen, t0 + period, |n, v, from_display| {
+            emitted.push((n, v, from_display))
+        });
         assert!(emitted.is_empty());
 
-        // When 40's GPU callback arrives, 40 emits FIRST, followed by 41's GPU miss SECOND.
+        // When 40's GPU callback arrives, 40 emits FIRST (display), followed by 41's GPU miss SECOND.
         pending.mark_gpu(40, DeferredGpu::Met);
-        pending.drain(&mut on_screen, t0 + period, |n, v| emitted.push((n, v)));
+        pending.drain(&mut on_screen, t0 + period, |n, v, from_display| {
+            emitted.push((n, v, from_display))
+        });
         assert_eq!(emitted.len(), 2);
-        assert_eq!(emitted[0], (40, Verdict::OnTime { paced: true }));
+        assert_eq!(emitted[0], (40, Verdict::OnTime { paced: true }, true));
         assert_eq!(
             emitted[1],
             (
@@ -2512,7 +2524,8 @@ mod tests {
                     by: period,
                     paced: true,
                     blame: false,
-                }
+                },
+                false
             )
         );
     }
