@@ -820,7 +820,7 @@ pub fn verify_file(path: &Path, recorded: u32) -> Result<(), NKitError> {
 
 /// [`verify_file`], `progress` hearing the bytes read so far and of all before each read and
 /// after the last, and stopping the check ([`NKitError::Cancelled`]) when it breaks.
-fn verify_file_with(
+pub fn verify_file_with(
     path: &Path,
     recorded: u32,
     mut progress: impl FnMut(Step) -> ControlFlow<()>,

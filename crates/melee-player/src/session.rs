@@ -24,6 +24,21 @@ use crate::{
     progress, recording, restore, saves, session_rec, settings, sound,
 };
 
+/// Classification of [`Session::start_with_classified`] errors so hidden queue mode skips only
+/// replay-local failures and exits with failure on broken discs or fatal boot errors.
+pub(crate) enum StartError {
+    Replay(String),
+    Fatal(String),
+}
+
+impl StartError {
+    pub(crate) fn into_string(self) -> String {
+        match self {
+            StartError::Replay(s) | StartError::Fatal(s) => s,
+        }
+    }
+}
+
 /// The engine tick's length: a 60th of a second, or shorter in a game sped up (Lightning
 /// Melee's, whose tick the game's clock sets at its speed, `lb_80019628`).
 pub(crate) fn engine_tick(game: &melee_sim::game::state::Game) -> Duration {
@@ -696,12 +711,14 @@ impl Session {
         Session::start_with_disc_inner(a, replay, disc, cancel)
     }
 
-    /// [`Session::start`] with the replay read already (and its file's name, for errors).
-    pub(crate) fn start_with(
+    /// [`Session::start`] with the replay read already (and its file's name, for errors),
+    /// classifying replay-local errors separately from fatal disc/boot failures so queue mode
+    /// skips only bad replays and fails fast on a broken disc.
+    pub(crate) fn start_with_classified(
         a: &Args,
         replay: Option<(Replay, String)>,
-    ) -> Result<Session, String> {
-        Session::start_with_disc_inner(a, replay, None, None)
+    ) -> Result<Session, StartError> {
+        Session::start_with_disc_classified(a, replay, None, None)
     }
 
     fn start_with_disc_inner(
@@ -710,23 +727,33 @@ impl Session {
         disc: Option<Disc>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Session, String> {
+        Session::start_with_disc_classified(a, replay, disc, cancel)
+            .map_err(StartError::into_string)
+    }
+
+    fn start_with_disc_classified(
+        a: &Args,
+        replay: Option<(Replay, String)>,
+        disc: Option<Disc>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Session, StartError> {
         let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         if cancelled() {
-            return Err("cancelled".into());
+            return Err(StartError::Fatal("cancelled".into()));
         }
         let disc = match disc {
             Some(d) => d,
             None => Disc::open(restore::playable(&a.disc))
-                .map_err(|e| format!("{}: {}", a.disc, settings::why(&e)))?,
+                .map_err(|e| StartError::Fatal(format!("{}: {}", a.disc, settings::why(&e))))?,
         };
         if cancelled() {
-            return Err("cancelled".into());
+            return Err(StartError::Fatal("cancelled".into()));
         }
         let (settings, replay) = match replay {
             Some((replay, path)) => {
                 melee_sim::gekko_fp::set_fp_mode(replay_fp(&replay));
                 let s = Settings::from_replay(&melee_slippi::start(&replay))
-                    .map_err(|e| format!("{path}: {e}"))?;
+                    .map_err(|e| StartError::Replay(format!("{path}: {e}")))?;
                 (s, Some(replay))
             }
             None => {
@@ -768,7 +795,7 @@ impl Session {
             ..settings
         };
         if cancelled() {
-            return Err("cancelled".into());
+            return Err(StartError::Fatal("cancelled".into()));
         }
         let mut s = Session::begin_inner(
             &disc,
@@ -777,7 +804,8 @@ impl Session {
             a.bench.is_none() && !a.mute,
             a.bench.is_none() && !a.mute && !a.defer_audio,
             cancel,
-        )?;
+        )
+        .map_err(StartError::Fatal)?;
         s.set_aspect(a.aspect);
         Ok(s)
     }

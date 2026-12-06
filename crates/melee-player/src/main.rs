@@ -4920,7 +4920,12 @@ impl App {
     /// come, then does what `then` says ([`App::restored`]).
     fn restore(&mut self, r: restore::Pending, then: Restored) {
         let file = r.file();
-        let wait = progress::Wait::start(restore::RESTORING.get(), true, move |p| {
+        let label = if r.is_verify_only() {
+            restore::CHECKING.get()
+        } else {
+            restore::RESTORING.get()
+        };
+        let wait = progress::Wait::start(label, true, move |p| {
             r.run(|what, fraction| {
                 p.say(what.get());
                 p.set(fraction);

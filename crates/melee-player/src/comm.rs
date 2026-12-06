@@ -1071,6 +1071,14 @@ fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveRea
                 bytes: sr.bytes,
                 stamp,
             })
+    } else if melee_slippi::slpz::is_slpz_prefix(&sr.bytes) {
+        // A recognized `.slpz` header (split header or complete header before body bytes reach the
+        // events offset) may still be mid-write; defer through `PATIENCE` instead of falling into
+        // the raw `.slp` parser and skipping it immediately.
+        Err(LiveReadError::Deferred {
+            bytes: sr.bytes,
+            stamp,
+        })
     } else {
         match LiveParser::start(&sr.bytes) {
             Ok((r, mut p)) => {
@@ -1248,11 +1256,20 @@ pub(crate) struct ActiveState {
     metadata_last_stat: Option<(u64, Option<SystemTime>)>,
 }
 
+/// Identity of a pending candidate replay so callers key per-entry wait timeouts to the specific
+/// candidate rather than carrying an earlier skipped entry's elapsed time across queue entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingKey {
+    command_id: String,
+    queue_index: Option<usize>,
+    path: String,
+}
+
 /// Outcome of [`Player::poll_status`]: distinguishes an idle/exhausted comm file from a new
 /// candidate replay that is temporarily pending (IO retry backoff or mid-write deferred file).
 pub enum PollOutcome {
     Loaded(Box<Loaded>),
-    Pending,
+    Pending(PendingKey),
     Idle,
 }
 
@@ -1358,9 +1375,14 @@ impl Player {
                 self.comm.next_replay(&mut *self.out);
                 return PollOutcome::Idle;
             }
+            let pending_key = |c: &Comm| PendingKey {
+                command_id: c.settings.command_id.clone(),
+                queue_index: c.settings.queue.front().map(|w| w.index),
+                path: c.replay_path().to_owned(),
+            };
             let (replay, parser) = match self.comm.load_game_live() {
                 LoadOutcome::Loaded(pair) => *pair,
-                LoadOutcome::Pending => return PollOutcome::Pending,
+                LoadOutcome::Pending => return PollOutcome::Pending(pending_key(&self.comm)),
                 LoadOutcome::TerminalFailed => {
                     if self.comm.settings.queue_mode() {
                         let bad = self.comm.replay_path().to_owned();
@@ -1369,7 +1391,7 @@ impl Player {
                         self.comm.next_replay(&mut *self.out);
                         continue;
                     }
-                    return PollOutcome::Pending;
+                    return PollOutcome::Pending(pending_key(&self.comm));
                 }
             };
             self.live_parser = parser;
@@ -1411,7 +1433,7 @@ impl Player {
     pub fn poll_candidate(&mut self) -> Option<Loaded> {
         match self.poll_status() {
             PollOutcome::Loaded(loaded) => Some(*loaded),
-            PollOutcome::Pending | PollOutcome::Idle => None,
+            PollOutcome::Pending(_) | PollOutcome::Idle => None,
         }
     }
 
@@ -3349,15 +3371,62 @@ mod tests {
 
         let mut p = Player::new(f.comm(), false, Box::new(Lines::default()));
         // 0-byte newly created file must remain Pending, not skipped as TerminalFailed.
-        assert!(matches!(p.poll_status(), PollOutcome::Pending));
+        assert!(matches!(p.poll_status(), PollOutcome::Pending(_)));
         // Incomplete `{` UBJSON prefix must also remain Pending.
         std::fs::write(&growing, b"{U\x03raw").unwrap();
-        assert!(matches!(p.poll_status(), PollOutcome::Pending));
+        assert!(matches!(p.poll_status(), PollOutcome::Pending(_)));
+        // Split `.slpz` header (< 24 bytes) must also remain Pending.
+        std::fs::write(&growing, b"\x00\x00\x00\x00\x00\x00\x00\x18").unwrap();
+        assert!(matches!(p.poll_status(), PollOutcome::Pending(_)));
+        // Complete 24-byte `.slpz` header whose body has not reached `events` offset yet must
+        // remain Pending instead of falling into the raw `.slp` parser and skipping immediately.
+        let mut partial_slpz = Vec::with_capacity(32);
+        partial_slpz.extend_from_slice(&0u32.to_be_bytes()); // version 0
+        partial_slpz.extend_from_slice(&24u32.to_be_bytes()); // payload_sizes
+        partial_slpz.extend_from_slice(&40u32.to_be_bytes()); // game_start
+        partial_slpz.extend_from_slice(&80u32.to_be_bytes()); // metadata
+        partial_slpz.extend_from_slice(&120u32.to_be_bytes()); // events (past current EOF)
+        partial_slpz.extend_from_slice(&256u32.to_be_bytes()); // events_size
+        partial_slpz.extend_from_slice(&[0u8; 8]);
+        std::fs::write(&growing, &partial_slpz).unwrap();
+        assert!(matches!(p.poll_status(), PollOutcome::Pending(_)));
         // Once the full replay lands, it loads cleanly without having been dropped from the queue.
         std::fs::copy(bench("fox-fox-fd"), &growing).unwrap();
         match p.poll_status() {
             PollOutcome::Loaded(loaded) => assert_eq!(loaded.watch.path, growing_raw),
             _ => panic!("completed replay must load cleanly after pending header write"),
         }
+    }
+
+    #[test]
+    fn pending_key_changes_when_queue_skips_terminal_entry_to_next_pending() {
+        let mut f = File::new("pending-key");
+        let a = f.dir.join("a_corrupt.slp");
+        let b = f.dir.join("b_growing.slp");
+        std::fs::write(&a, b"").unwrap();
+        std::fs::write(&b, b"").unwrap();
+        let a_str = json_str(&a.display().to_string());
+        let b_raw = b.display().to_string();
+        let b_str = json_str(&b_raw);
+        f.write(&format!(
+            r#"{{"mode":"queue","queue":[{{"path":"{a_str}"}},{{"path":"{b_str}"}}]}}"#
+        ));
+        let mut p = Player::new(f.comm(), false, Box::new(Lines::default()));
+        let key_a = match p.poll_status() {
+            PollOutcome::Pending(k) => k,
+            _ => panic!("expected Pending for a"),
+        };
+        // Turn A into a terminal corrupt file so the next poll skips A and lands on pending B.
+        std::fs::write(&a, b"not a slippi file at all").unwrap();
+        let key_b = match p.poll_status() {
+            PollOutcome::Pending(k) => k,
+            _ => panic!("expected Pending for b after skipping corrupt a"),
+        };
+        assert_ne!(
+            key_a, key_b,
+            "pending key must change when queue advances to a different pending entry"
+        );
+        assert_eq!(key_b.path, b_raw);
+        assert_eq!(key_b.queue_index, Some(1));
     }
 }

@@ -103,6 +103,53 @@ pub fn is_slpz(file: &[u8]) -> bool {
     sections(file).is_some_and(|s| file.len() >= s.events)
 }
 
+/// Whether `bytes` is a recognized `.slpz` prefix (either a valid complete 24-byte header whose
+/// body has not finished writing yet, or an in-progress `< 24`-byte header prefix whose leading
+/// big-endian version/offset words are consistent with a `.slpz` container). Returns `false` for
+/// empty slices, raw `.slp` headers (which begin with `{` or `0x35`), and clearly invalid headers.
+pub fn is_slpz_prefix(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.len() >= HEADER {
+        return sections(bytes).is_some();
+    }
+    // Version word (u32 big-endian, currently 0..=VERSION).
+    if bytes.len() < 4 {
+        // Every currently valid version has leading zero bytes in big-endian u32.
+        return bytes.iter().all(|&b| b == 0);
+    }
+    let word = |i: usize| -> Option<usize> {
+        let b = bytes.get(i * 4..i * 4 + 4)?;
+        Some(u32::from_be_bytes(b.try_into().ok()?) as usize)
+    };
+    if word(0).is_none_or(|v| v as u32 > VERSION) {
+        return false;
+    }
+    let Some(sizes) = word(1) else {
+        return true;
+    };
+    if sizes < HEADER {
+        return false;
+    }
+    let Some(start) = word(2) else {
+        return true;
+    };
+    if sizes > start {
+        return false;
+    }
+    let Some(meta) = word(3) else {
+        return true;
+    };
+    if start > meta {
+        return false;
+    }
+    let Some(events) = word(4) else {
+        return true;
+    };
+    meta <= events
+}
+
 /// A replay file's `.slp` bytes: a `.slp` as it is, a `.slpz` decompressed.
 pub fn slp(file: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
     if is_slpz(file) {
@@ -583,5 +630,29 @@ mod tests {
         extra_sizes[24..30].copy_from_slice(&[EVENT_PAYLOADS, 4, GAME_START, 0, 1, 0x99]);
         extra_sizes[30..32].copy_from_slice(&[GAME_START, 0]);
         assert_eq!(decompress(&extra_sizes), Err(Error::InvalidSlpz));
+    }
+
+    #[test]
+    fn slpz_prefix_distinguishes_partial_slpz_from_raw_slp_and_garbage() {
+        assert!(!is_slpz_prefix(b""));
+        assert!(!is_slpz_prefix(b"{U\x03raw"));
+        assert!(!is_slpz_prefix(b"\x35\x04"));
+        assert!(!is_slpz_prefix(b"not a slippi file"));
+        // Split header (< 24 bytes): valid version & ordered offsets so far.
+        assert!(is_slpz_prefix(b"\x00\x00"));
+        assert!(is_slpz_prefix(b"\x00\x00\x00\x00"));
+        assert!(is_slpz_prefix(b"\x00\x00\x00\x00\x00\x00\x00\x18"));
+        // Reject impossible version or sizes < HEADER.
+        assert!(!is_slpz_prefix(b"\x00\x00\x00\x09"));
+        assert!(!is_slpz_prefix(b"\x00\x00\x00\x00\x00\x00\x00\x04"));
+        // Complete 24-byte header whose body hasn't reached `events` yet.
+        let mut head = [0u8; HEADER];
+        head[4..8].copy_from_slice(&24u32.to_be_bytes());
+        head[8..12].copy_from_slice(&40u32.to_be_bytes());
+        head[12..16].copy_from_slice(&80u32.to_be_bytes());
+        head[16..20].copy_from_slice(&120u32.to_be_bytes());
+        head[20..24].copy_from_slice(&256u32.to_be_bytes());
+        assert!(!is_slpz(&head));
+        assert!(is_slpz_prefix(&head));
     }
 }

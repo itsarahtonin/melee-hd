@@ -83,12 +83,20 @@ pub fn first_replay(
 pub fn session_for(
     args: &Args,
     loaded: Loaded,
-    mut player: Player,
+    player: Player,
 ) -> Result<Session, (String, Box<Player>)> {
+    session_for_classified(args, loaded, player).map_err(|(e, p)| (e.into_string(), p))
+}
+
+fn session_for_classified(
+    args: &Args,
+    loaded: Loaded,
+    mut player: Player,
+) -> Result<Session, (crate::session::StartError, Box<Player>)> {
     let watch = loaded.watch;
     let lras = Player::is_lras(&loaded.replay);
     let path = watch.path.clone();
-    match Session::start_with(args, Some((loaded.replay, path))) {
+    match Session::start_with_classified(args, Some((loaded.replay, path))) {
         Ok(mut s) => {
             player.commit_start(&watch, lras);
             s.cli = Some(Box::new(player));
@@ -183,6 +191,10 @@ pub fn play(
     // Heard nowhere: the mix is made all the same, for the audio dump.
     let mut args = args.clone();
     args.mute = true;
+    // Validate the disc image before polling or consuming queue entries so a missing/invalid disc
+    // fails fast with a non-zero exit instead of skipping every queued replay or waiting forever.
+    melee_data::disc::Disc::open(crate::restore::playable(&args.disc))
+        .map_err(|e| format!("{}: {}", args.disc, crate::settings::why(&e)))?;
     let comm_path = args.comm.clone().expect("a comm file");
     let mut player = Player::new(&comm_path, args.cout, out);
     let mut played = 0u32;
@@ -195,9 +207,9 @@ pub fn play(
         // Before the first replay, wait as long as it takes; after one, distinguish an idle/empty
         // queue (popping the finished entry on the first idle poll and stopping on the second) from
         // a pending next replay (IO retry backoff or mid-write file), which waits up to `PATIENCE`
-        // so hidden mode never exits early with remaining queued replays unplayed.
+        // per candidate entry so hidden mode never exits early or starves a subsequent entry.
         let mut idle_looks = 0u32;
-        let mut pending_since: Option<std::time::Instant> = None;
+        let mut pending_since: Option<(comm::PendingKey, std::time::Instant)> = None;
         let mut said = played > 0;
         let loaded = loop {
             match player.poll_status() {
@@ -209,9 +221,16 @@ pub fn play(
                         break None;
                     }
                 }
-                comm::PollOutcome::Pending => {
+                comm::PollOutcome::Pending(key) => {
                     if played > 0 {
-                        let start = *pending_since.get_or_insert_with(std::time::Instant::now);
+                        let start = match &mut pending_since {
+                            Some((prev_key, start)) if *prev_key == key => *start,
+                            slot => {
+                                let now = std::time::Instant::now();
+                                *slot = Some((key, now));
+                                now
+                            }
+                        };
                         if start.elapsed() > comm::PATIENCE + std::time::Duration::from_secs(1) {
                             if player.comm.settings.queue_mode() {
                                 player.skip_pending_queue_entry();
@@ -241,16 +260,14 @@ pub fn play(
         };
         let watch = loaded.watch.clone();
         eprintln!("playing the replay {} (hidden)", watch.path);
-        let mut session = match session_for(&args, loaded, player) {
+        let mut session = match session_for_classified(&args, loaded, player) {
             Ok(s) => s,
-            Err((e, p)) => {
-                if p.comm.settings.queue_mode() {
-                    eprintln!("{e}");
-                    player = *p;
-                    continue;
-                }
-                return Err(e);
+            Err((crate::session::StartError::Replay(e), p)) if p.comm.settings.queue_mode() => {
+                eprintln!("{e}");
+                player = *p;
+                continue;
             }
+            Err((e, _)) => return Err(e.into_string()),
         };
         played += 1;
         let mut frames = crate::session::make_match_frames(&session.dol, args.aspect, &args);

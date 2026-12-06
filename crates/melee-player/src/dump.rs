@@ -599,16 +599,31 @@ pub fn ffmpeg_args(config: &Config, size: (u32, u32), path: &Path) -> Vec<String
         a.extend(["-g", "12", "-pix_fmt", "yuv420p"].map(str::to_owned));
     }
     a.extend(["-f".to_owned(), config.format.clone()]);
-    a.push(path.display().to_string());
+    // Prefix with `file:` so FFmpeg always opens the literal local filesystem path and never
+    // interprets a leading `proto:` (e.g. `file:out.wav` or `pipe:1`) as a protocol specifier.
+    a.push(format!("file:{}", path.display()));
     a
 }
 
 impl Video {
     /// Starts the video at `path` for frames of `size`: through `ffmpeg` if it's on the path,
-    /// else uncompressed (an AVI only).
-    pub fn create(config: &Config, path: &Path, size: (u32, u32)) -> Result<Video, String> {
+    /// else uncompressed (an AVI only), refusing to overwrite an open audio dump (`avoid`).
+    fn create_checking(
+        config: &Config,
+        path: &Path,
+        size: (u32, u32),
+        avoid: Option<melee_slippi::replay::FileId>,
+    ) -> Result<Video, String> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        if let Some(avoid_id) = avoid
+            && path_file_id(path) == Some(avoid_id)
+        {
+            return Err(format!(
+                "video dump {} resolves to the same file as the open audio dump",
+                path.display()
+            ));
         }
         let mut cmd = Command::new("ffmpeg");
         cmd.args(ffmpeg_args(config, size, path))
@@ -644,7 +659,7 @@ impl Video {
                     "dumping frames to {} uncompressed (no ffmpeg on the path)",
                     path.display()
                 );
-                Avi::create(path, size)
+                Avi::create_checking(path, size, avoid)
                     .map(Video::Avi)
                     .map_err(|e| format!("{}: {e}", path.display()))
             }
@@ -885,7 +900,16 @@ const DMLH_TOTAL: u64 = 0xE8;
 const HEADER_LEN: u64 = 0x1EC;
 
 impl Avi {
-    pub fn create(path: &Path, (width, height): (u32, u32)) -> std::io::Result<Avi> {
+    #[cfg(test)]
+    pub fn create(path: &Path, size: (u32, u32)) -> std::io::Result<Avi> {
+        Avi::create_checking(path, size, None)
+    }
+
+    fn create_checking(
+        path: &Path,
+        (width, height): (u32, u32),
+        avoid: Option<melee_slippi::replay::FileId>,
+    ) -> std::io::Result<Avi> {
         let stride = width
             .checked_mul(3)
             .and_then(|w| w.checked_next_multiple_of(4))
@@ -949,7 +973,20 @@ impl Avi {
         let movi = h.len() as u64;
         h.extend_from_slice(b"LIST\0\0\0\0movi");
         debug_assert_eq!(&h[AVIH_TOTAL as usize - 24..][..4], b"avih");
-        let mut file = BufWriter::new(File::create(path)?);
+        let raw = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        if let Some(avoid_id) = avoid
+            && melee_slippi::replay::file_id(&raw) == Some(avoid_id)
+        {
+            return Err(std::io::Error::other(
+                "resolves to the same file as the open audio dump",
+            ));
+        }
+        raw.set_len(0)?;
+        let mut file = BufWriter::new(raw);
         file.write_all(&h)?;
         let at = h.len() as u64;
         let mut a = Avi {
@@ -1034,8 +1071,35 @@ pub struct Dump {
     failed: bool,
 }
 
-/// Resolves `path` using filesystem semantics before folding `..` so symlinked directories and
-/// dangling symlinks map to the same physical target the OS opens.
+/// Canonicalizes the deepest existing ancestor of `path` and reattaches any non-existent tail
+/// components so relative and absolute spellings of a non-existent destination share the same
+/// canonical prefix (e.g. Windows `\\?\` verbatim prefixes and resolved parent symlinks/junctions).
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Resolves `path` using OS path semantics so symlinked directories, junctions, and dangling
+/// symlinks map to the same physical target the OS opens.
 fn resolve_dest(path: &Path) -> PathBuf {
     resolve_dest_depth(path, 0)
 }
@@ -1044,10 +1108,7 @@ fn resolve_dest_depth(path: &Path, depth: u8) -> PathBuf {
     let mut cur = if path.is_absolute() {
         PathBuf::new()
     } else {
-        std::env::current_dir()
-            .and_then(std::fs::canonicalize)
-            .or_else(|_| std::env::current_dir())
-            .unwrap_or_default()
+        std::env::current_dir().unwrap_or_default()
     };
     for comp in path.components() {
         match comp {
@@ -1055,8 +1116,9 @@ fn resolve_dest_depth(path: &Path, depth: u8) -> PathBuf {
             std::path::Component::RootDir => cur.push(comp.as_os_str()),
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                // Canonicalize any existing prefix (including symlinks) BEFORE stepping to its
-                // physical parent so `link/../file` resolves through `link`'s target, not lexically.
+                // On Unix, `..` traverses through symlink targets physically; on Windows, Win32
+                // folds `..` lexically before consulting junctions/symlinks.
+                #[cfg(not(windows))]
                 if let Ok(canon) = std::fs::canonicalize(&cur) {
                     cur = canon;
                 }
@@ -1082,7 +1144,7 @@ fn resolve_dest_depth(path: &Path, depth: u8) -> PathBuf {
             }
         }
     }
-    std::fs::canonicalize(&cur).unwrap_or(cur)
+    canonicalize_existing_prefix(&cur)
 }
 
 /// Cross-platform file identity (`(dev, ino)` on Unix; `(volume_serial, file_index)` on Windows
@@ -1118,7 +1180,11 @@ impl Dump {
                 audio.display()
             ));
         }
-        let audio_existed = config
+        let audio_link_existed = config
+            .audio
+            .as_ref()
+            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok());
+        let audio_target_existed = config
             .audio
             .as_ref()
             .is_some_and(|p| std::fs::metadata(p).is_ok());
@@ -1133,9 +1199,19 @@ impl Dump {
             && let (Some(wid), Some(vid)) = (w.file_id(), path_file_id(video))
             && wid == vid
         {
+            // If `audio` was a pre-existing dangling symlink, `Wav::create` created its target
+            // file, not the symlink itself: resolve that target before dropping `wav` so we
+            // unlink only the newly created target and leave the user's symlink intact.
+            let created_path = if audio_target_existed {
+                None
+            } else if audio_link_existed {
+                std::fs::canonicalize(audio).ok()
+            } else {
+                Some(audio.clone())
+            };
             drop(wav);
-            if !audio_existed {
-                let _ = std::fs::remove_file(audio);
+            if let Some(p) = created_path {
+                let _ = std::fs::remove_file(p);
             }
             return Err(format!(
                 "video dump {} and audio dump {} resolve to the same file",
@@ -1175,18 +1251,12 @@ impl Dump {
             && !self.failed
         {
             if self.video.is_none() {
-                if let Some(wid) = self.wav.as_ref().and_then(Wav::file_id)
-                    && path_file_id(path) == Some(wid)
-                {
-                    self.failed = true;
-                    return Err(format!(
-                        "video dump {} resolves to the same file as the open audio dump",
-                        path.display()
-                    ));
-                }
-                self.video = Some(Video::create(&self.config, path, size).inspect_err(|_| {
-                    self.failed = true;
-                })?);
+                let avoid = self.wav.as_ref().and_then(Wav::file_id);
+                self.video = Some(
+                    Video::create_checking(&self.config, path, size, avoid).inspect_err(|_| {
+                        self.failed = true;
+                    })?,
+                );
             }
             let v = self.video.as_mut().expect("the video");
             if v.size() != size {
@@ -1306,7 +1376,15 @@ mod tests {
         let a = ffmpeg_args(&c, (640, 480), Path::new("f.avi")).join(" ");
         assert_eq!(
             a,
-            "-hide_banner -loglevel error -y -f rawvideo -pixel_format rgba -video_size 640x480 -framerate 60/1 -i - -c:v mpeg4 -vtag XVID -b:v 2500k -g 12 -pix_fmt yuv420p -f avi f.avi"
+            "-hide_banner -loglevel error -y -f rawvideo -pixel_format rgba -video_size 640x480 -framerate 60/1 -i - -c:v mpeg4 -vtag XVID -b:v 2500k -g 12 -pix_fmt yuv420p -f avi file:f.avi"
+        );
+        // A filename containing a protocol-like prefix (`file:out.wav`) must still be wrapped
+        // with `file:` so FFmpeg opens the literal filename instead of stripping the prefix.
+        assert_eq!(
+            ffmpeg_args(&c, (640, 480), Path::new("file:out.wav"))
+                .last()
+                .map(String::as_str),
+            Some("file:file:out.wav")
         );
         let ffv1 = Config {
             ffv1: true,
@@ -1597,7 +1675,7 @@ mod tests {
             symlink(&target, &dangling).unwrap();
             let cfg_dangling = Config {
                 frames: Some(target.clone()),
-                audio: Some(dangling),
+                audio: Some(dangling.clone()),
                 format: "avi".to_owned(),
                 codec: String::new(),
                 ffv1: false,
@@ -1612,7 +1690,27 @@ mod tests {
                 !target.exists(),
                 "rejected dangling symlink must not leave target behind"
             );
+            assert!(
+                std::fs::symlink_metadata(&dangling).is_ok(),
+                "rejected dangling symlink must not delete the user's symlink"
+            );
         }
+
+        // `Avi::create_checking` must inspect the opened handle's FileId before truncating so an
+        // alias created right before video open never truncates the open WAV.
+        let wav_path = d.join("keep.wav");
+        let wav = Wav::create(&wav_path).unwrap();
+        let wid = wav.file_id().expect("wav file_id");
+        let err = Avi::create_checking(&wav_path, (4, 4), Some(wid))
+            .err()
+            .expect("Avi::create_checking must reject matching FileId");
+        assert!(err.to_string().contains("same file"), "unexpected: {err}");
+        drop(wav);
+        assert_eq!(
+            std::fs::metadata(&wav_path).unwrap().len(),
+            44,
+            "rejected Avi::create_checking must not truncate existing WAV"
+        );
 
         let _ = std::fs::remove_dir_all(&d);
     }

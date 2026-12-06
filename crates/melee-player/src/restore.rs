@@ -143,46 +143,71 @@ fn restored(path: &Path) -> Option<PathBuf> {
     restored_in(&crate::pipelines::dir()?, path)
 }
 
+/// Outcome of verifying an existing cached RVZ image.
+enum RestoredCheck {
+    Valid(PathBuf),
+    Cancelled,
+    Busy,
+    Invalid,
+}
+
 /// [`restored`] with the cache folder `cache`: verifies that the cached RVZ opens as a disc and
 /// matches its verified identity stamp (re-verifying the full CRC32 when the stamp is missing or
 /// stale, and removing corrupt cache files only if the file identity hasn't changed meanwhile so
 /// NKit recovery is never permanently blocked and a newer replacement is never unlinked).
 fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
-    let header = Header::of(path).ok().flatten()?;
+    match restored_in_with(cache, path, |_| ControlFlow::Continue(())) {
+        RestoredCheck::Valid(rvz) => Some(rvz),
+        RestoredCheck::Cancelled | RestoredCheck::Busy | RestoredCheck::Invalid => None,
+    }
+}
+
+/// Like [`restored_in`], forwarding CRC32 verification progress and cancellation to `progress`
+/// and distinguishing cancellation and cross-process lock contention from a corrupt cache file.
+fn restored_in_with(
+    cache: &Path,
+    path: &Path,
+    mut progress: impl FnMut(Step) -> ControlFlow<()>,
+) -> RestoredCheck {
+    let Some(header) = Header::of(path).ok().flatten() else {
+        return RestoredCheck::Invalid;
+    };
     let rvz = rvz_in(cache, header.crc32);
     if !rvz.is_file() {
-        return None;
+        return RestoredCheck::Invalid;
     }
     if stamp_matches(&rvz, header.crc32) && melee_data::disc::Disc::open(&rvz).is_ok() {
-        return Some(rvz);
+        return RestoredCheck::Valid(rvz);
     }
     // Hold the same per-output lock as `write_rvz` before verifying, stamping, or invalidating
     // so a concurrent restore's replacement is never unlinked or mis-stamped. If another process
-    // currently holds the lock (`WouldBlock`), return `None`; on read-only cache directories where
+    // currently holds the lock (`WouldBlock`), report `Busy`; on read-only cache directories where
     // the lock file cannot be created, fall back to read-only verification without mutating disk.
     let (_lock, can_mutate) = match melee_data::nkit::try_lock_output(&rvz) {
         Ok(lock) => (lock, true),
-        Err(NKitError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+        Err(NKitError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return RestoredCheck::Busy;
+        }
         Err(_) => (None, false),
     };
     if !rvz.is_file() {
-        return None;
+        return RestoredCheck::Invalid;
     }
     let before = file_identity(&rvz);
     if let Err(e) = melee_data::disc::Disc::open(&rvz) {
         if can_mutate && !e.is_io() && before.is_some() && file_identity(&rvz) == before {
             invalidate(&rvz);
         }
-        return None;
+        return RestoredCheck::Invalid;
     }
     if stamp_matches(&rvz, header.crc32) {
-        return Some(rvz);
+        return RestoredCheck::Valid(rvz);
     }
-    match melee_data::nkit::verify_file(&rvz, header.crc32) {
+    match melee_data::nkit::verify_file_with(&rvz, header.crc32, &mut progress) {
         Ok(()) => {
             if let Some(id) = before {
                 if file_identity(&rvz) != Some(id) {
-                    return None;
+                    return RestoredCheck::Invalid;
                 }
                 if can_mutate {
                     write_stamp_for(&rvz, id, header.crc32);
@@ -193,13 +218,14 @@ fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
                         .insert((rvz.clone(), id.0, id.1, id.2, header.crc32));
                 }
             }
-            Some(rvz)
+            RestoredCheck::Valid(rvz)
         }
+        Err(NKitError::Cancelled) => RestoredCheck::Cancelled,
         Err(e) => {
             if can_mutate && !e.is_io() && before.is_some() && file_identity(&rvz) == before {
                 invalidate(&rvz);
             }
-            None
+            RestoredCheck::Invalid
         }
     }
 }
@@ -273,6 +299,11 @@ pub fn prepare(path: &Path, file: &str) -> Result<Option<Pending>, Option<String
 }
 
 impl Pending {
+    /// Whether this job only verifies an already-cached unstamped RVZ (not a confirmed full restore).
+    pub fn is_verify_only(&self) -> bool {
+        self.verify_existing
+    }
+
     /// The NKit file's name, for what the dialogs say.
     pub fn file(&self) -> String {
         self.nkit.file_name().map_or_else(
@@ -281,7 +312,7 @@ impl Pending {
         )
     }
 
-    /// Restores the image (or verifies an unstamped cached RVZ first), telling `tell` the meter's
+    /// Restores the image (or verifies an unstamped cached RVZ), telling `tell` the meter's
     /// words and how far it has come ([`meter`]), and stopping cleanly (nothing left in the cache)
     /// when `tell` breaks. Why it didn't restore: none when it was cancelled.
     pub fn run(
@@ -292,12 +323,35 @@ impl Pending {
             if tell(CHECKING, 0.0).is_break() {
                 return Err(None);
             }
-            if let Some(cache) = self.out.parent().and_then(Path::parent)
-                && restored_in(cache, &self.nkit).is_some()
-            {
-                let _ = tell(CHECKING, 1.0);
-                return Ok(());
-            }
+            let check = match self.out.parent().and_then(Path::parent) {
+                Some(cache) => restored_in_with(cache, &self.nkit, |step| {
+                    let frac = if step.of == 0 {
+                        0.0
+                    } else {
+                        (step.done as f32 / step.of as f32).clamp(0.0, 1.0)
+                    };
+                    tell(CHECKING, frac)
+                }),
+                None => RestoredCheck::Invalid,
+            };
+            return match check {
+                RestoredCheck::Valid(_) => {
+                    if tell(CHECKING, 1.0).is_break() {
+                        Err(None)
+                    } else {
+                        Ok(())
+                    }
+                }
+                RestoredCheck::Cancelled => Err(None),
+                RestoredCheck::Busy => Err(Some(
+                    "another melee-hd instance is currently checking or restoring its cached disc image."
+                        .to_owned(),
+                )),
+                RestoredCheck::Invalid => Err(Some(
+                    "its cached restored disc image failed verification and was cleared; choose it again to restore it."
+                        .to_owned(),
+                )),
+            };
         }
         eprintln!("{RESTORING}");
         let start = std::time::Instant::now();
@@ -481,6 +535,29 @@ mod tests {
         }
         .run(|_, _| ControlFlow::Continue(()));
         assert!(matches!(missing, Err(Some(_))), "{missing:?}");
+
+        // A `verify_existing` job cancelled at 0% returns `Err(None)` without touching disk or
+        // falling through into an unconfirmed restore; when verification fails on an invalid
+        // cached RVZ it returns `Err(Some(_))` instead of silently launching a restore.
+        let verify_cancel = Pending {
+            nkit: dir.join("missing.nkit.iso"),
+            out: discs.join("x.rvz"),
+            crc32: 0,
+            verify_existing: true,
+        }
+        .run(|_, _| ControlFlow::Break(()));
+        assert_eq!(verify_cancel, Err(None));
+        let verify_invalid = Pending {
+            nkit: dir.join("missing.nkit.iso"),
+            out: discs.join("x.rvz"),
+            crc32: 0,
+            verify_existing: true,
+        }
+        .run(|_, _| ControlFlow::Continue(()));
+        assert!(
+            matches!(verify_invalid, Err(Some(ref msg)) if msg.contains("failed verification")),
+            "{verify_invalid:?}"
+        );
         let Ok(nkit) = std::env::var("SSBM_NKIT") else {
             eprintln!("no SSBM_NKIT (an NKit image of Melee): only the refusal checked");
             return;
