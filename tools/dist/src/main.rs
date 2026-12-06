@@ -648,6 +648,49 @@ fn finish(a: &Args, built: &Path, target: &Path) -> Result<(), String> {
 }
 
 /// A release's profile-guided build ([`pgo`]), its builds in `target/pgo`.
+/// Temporary writable staged copy of a PGO profile, removed automatically on drop.
+struct StagedProfdata {
+    path: PathBuf,
+}
+
+impl Drop for StagedProfdata {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Streams `src` into a fresh normally-writable file inside `dest_dir` so read-only input
+/// permissions/attributes (which `std::fs::copy` preserves) never break subsequent runs.
+fn stage_profdata(
+    src: &Path,
+    dest_dir: &Path,
+    profile_name: &str,
+) -> Result<StagedProfdata, String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("{}: {e}", dest_dir.display()))?;
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dest_dir.join(format!("use-{pid}-{seq}-{profile_name}"));
+    let mut input =
+        std::fs::File::open(src).map_err(|e| format!("staging {}: {e}", src.display()))?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("staging {}: {e}", path.display()))?;
+    let staged = StagedProfdata { path };
+    std::io::copy(&mut input, &mut output)
+        .and_then(|_| output.sync_all())
+        .map_err(|e| {
+            format!(
+                "staging {} -> {}: {e}",
+                src.display(),
+                staged.path.display()
+            )
+        })?;
+    Ok(staged)
+}
+
 fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
     let pgo::Ready {
         toolchain: tc,
@@ -763,7 +806,7 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
         }
         pgo::Mode::Full => None,
     };
-    let (profile, record) = match mode {
+    let (profile, record, _staged_guard) = match mode {
         pgo::Mode::Full | pgo::Mode::Profile(_) => {
             let gen_dir = base.join("gen");
             let raw = base.join("raw");
@@ -824,7 +867,7 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
                 println!("{}\n{}", profile.display(), record_path.display());
                 return Ok(());
             }
-            (profile, record)
+            (profile, record, None)
         }
         pgo::Mode::Use(dir) => {
             let record_path = dir.join(&record_name);
@@ -836,20 +879,14 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
                 return Err(format!("no profile at {}", src_profile.display()));
             }
             // In unlocked fallback mode (read-only directory where `.pgo.lock` could not be
-            // created), stage a private copy under `target/pgo/` before verifying its digest so a
-            // concurrent producer cannot replace the profile underneath rustc invocations.
-            let profile = if shared_pgo_lock.is_none() {
-                let staged = base.join(format!("use-{profile_name}"));
-                std::fs::copy(&src_profile, &staged).map_err(|e| {
-                    format!(
-                        "staging {} -> {}: {e}",
-                        src_profile.display(),
-                        staged.display()
-                    )
-                })?;
-                staged
+            // created), stream a private writable copy under `target/pgo/` before verifying its
+            // digest so a concurrent producer cannot replace the profile underneath rustc
+            // invocations and read-only source attributes never break subsequent runs.
+            let (profile, staged_guard) = if shared_pgo_lock.is_none() {
+                let staged = stage_profdata(&src_profile, &base, &profile_name)?;
+                (staged.path.clone(), Some(staged))
             } else {
-                src_profile
+                (src_profile, None)
             };
             let sha256 = record
                 .sha256
@@ -867,7 +904,7 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
             if let Some(why) = record.mismatch(&early) {
                 return Err(why);
             }
-            (profile, record)
+            (profile, record, staged_guard)
         }
     };
     let use_dir = base.join("use");
@@ -1066,5 +1103,44 @@ mod tests {
         assert_eq!(parse_cargo_executable(other_bin), None);
         let msg = r#"{"reason":"build-finished","success":true}"#;
         assert_eq!(parse_cargo_executable(msg), None);
+    }
+
+    #[test]
+    fn stage_profdata_handles_consecutive_readonly_inputs_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-stage-pgo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("ro");
+        let dst_dir = dir.join("stage");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("pgo.profdata");
+        std::fs::write(&src, b"profile-bytes-v1").unwrap();
+        let mut perms = std::fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&src, perms).unwrap();
+
+        let s1 = stage_profdata(&src, &dst_dir, "pgo.profdata").unwrap();
+        assert_eq!(std::fs::read(&s1.path).unwrap(), b"profile-bytes-v1");
+        assert!(
+            !std::fs::metadata(&s1.path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        let p1 = s1.path.clone();
+        drop(s1);
+        assert!(!p1.exists(), "staged file must be cleaned up on drop");
+
+        let s2 = stage_profdata(&src, &dst_dir, "pgo.profdata").unwrap();
+        assert_eq!(std::fs::read(&s2.path).unwrap(), b"profile-bytes-v1");
+        let p2 = s2.path.clone();
+        drop(s2);
+        assert!(!p2.exists());
+
+        // Restore writability before cleaning up temp directory on Windows.
+        let mut wperms = std::fs::metadata(&src).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        wperms.set_readonly(false);
+        let _ = std::fs::set_permissions(&src, wperms);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

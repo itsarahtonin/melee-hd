@@ -799,6 +799,28 @@ fn import_devcom(m: &Mem) -> DevCom {
     d
 }
 
+/// Walks one ARQ priority pair (`pending` + `queue`) with cycle detection so a damaged capture
+/// fails immediately instead of looping infinitely.
+fn arq_chain(m: &Mem, pending: &str, queue: &str) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let p = m.u32(sym(pending));
+    if p != 0 {
+        seen.insert(p);
+        chain.push(p);
+    }
+    let mut q = m.u32(sym(queue));
+    while q != 0 {
+        assert!(
+            seen.insert(q),
+            "cycle in {queue} at repeated ARQRequest address {q:#x}"
+        );
+        chain.push(q);
+        q = m.u32(q);
+    }
+    chain
+}
+
 /// The ARAM queue's transfers in flight, in the order they finish: the high-priority one
 /// under way and those queued behind it, then the low-priority ones. Each is told by its
 /// callback, and its buffer by which of `devComARQR`'s requests it is.
@@ -809,13 +831,7 @@ fn arq_in_flight(m: &Mem) -> Vec<melee_sim::audio::devcom::ArqDone> {
         ("__ARQRequestPendingHi", "__ARQRequestQueueHi"),
         ("__ARQRequestPendingLo", "__ARQRequestQueueLo"),
     ] {
-        let mut chain = vec![m.u32(sym(pending))];
-        let mut q = m.u32(sym(queue));
-        while q != 0 {
-            chain.push(q);
-            q = m.u32(q);
-        }
-        for req in chain.into_iter().filter(|&r| r != 0) {
+        for req in arq_chain(m, pending, queue) {
             let b = (req.wrapping_sub(sym("devComARQR")) / 0x40) as u8;
             v.push(match m.u32(req + 0x1C) {
                 0x8038_F098 => ArqDone::DvdStd(b),
@@ -838,13 +854,7 @@ fn arq_in_flight_slots(m: &Mem) -> Vec<(u8, u8)> {
         ("__ARQRequestPendingHi", "__ARQRequestQueueHi"),
         ("__ARQRequestPendingLo", "__ARQRequestQueueLo"),
     ] {
-        let mut chain = vec![m.u32(sym(pending))];
-        let mut q = m.u32(sym(queue));
-        while q != 0 {
-            chain.push(q);
-            q = m.u32(q);
-        }
-        for req in chain.into_iter().filter(|&r| r != 0) {
+        for req in arq_chain(m, pending, queue) {
             let off = req.wrapping_sub(sym("devComARQR"));
             v.push(((off / 0x40) as u8, ((off % 0x40) / 0x20) as u8));
         }

@@ -341,10 +341,15 @@ impl<'a> Comparer<'a> {
         for link in 0..P_LINKS {
             let mut o = w.plink_head[link].get();
             while let Some(g) = o {
-                linked.insert(g);
+                assert!(
+                    linked.insert(g),
+                    "cycle in our p_link {link} at GObj {:?}",
+                    g
+                );
                 o = w.gobjs[g.0].next;
             }
         }
+        let mut seen_theirs = HashSet::new();
         for link in 0..P_LINKS {
             let mut t = self.u32(heads + 4 * link as u32);
             let mut o = w.plink_head[link].get();
@@ -354,6 +359,10 @@ impl<'a> Comparer<'a> {
                 match (o, t) {
                     (None, 0) => break,
                     (Some(og), tg) if tg != 0 => {
+                        assert!(
+                            seen_theirs.insert(tg),
+                            "cycle or duplicate in HSD_GObjPLinkHead[{link}] at GObj {tg:#x}"
+                        );
                         let known = *self.maps.gobjs.entry(tg).or_insert(og);
                         if known != og && !linked.contains(&known) {
                             self.maps.gobjs.insert(tg, og);
@@ -1078,8 +1087,6 @@ impl<'a> Comparer<'a> {
             }
             let o = o.unwrap();
             let j = &self.game.objs.jobjs[o];
-            let floats =
-                |s: &Self, a: u32, n: u32| (0..n).map(|i| s.u32(a + 4 * i)).collect::<Vec<_>>();
             self.check(
                 &path,
                 "ref counts and flags",
@@ -1094,31 +1101,44 @@ impl<'a> Comparer<'a> {
             } else {
                 q.w
             };
-            let srt: Vec<u32> = [
-                q.x,
-                q.y,
-                q.z,
-                w,
-                j.scale.x,
-                j.scale.y,
-                j.scale.z,
-                j.translate.x,
-                j.translate.y,
-                j.translate.z,
-            ]
-            .iter()
-            .map(|v| v.to_bits())
-            .collect();
-            self.check(&path, "SRT", srt, floats(self, t + 0x1C, 10));
-            let m: Vec<u32> = j.mtx.m.iter().flatten().map(|v| v.to_bits()).collect();
-            self.check(&path, "matrix", m, floats(self, t + 0x44, 12));
+            let srt = [
+                q.x.to_bits(),
+                q.y.to_bits(),
+                q.z.to_bits(),
+                w.to_bits(),
+                j.scale.x.to_bits(),
+                j.scale.y.to_bits(),
+                j.scale.z.to_bits(),
+                j.translate.x.to_bits(),
+                j.translate.y.to_bits(),
+                j.translate.z.to_bits(),
+            ];
+            let their_srt: [u32; 10] = std::array::from_fn(|i| self.u32(t + 0x1C + 4 * i as u32));
+            self.check(&path, "SRT", srt, their_srt);
+            let m: [u32; 12] = [
+                j.mtx.m[0][0].to_bits(),
+                j.mtx.m[0][1].to_bits(),
+                j.mtx.m[0][2].to_bits(),
+                j.mtx.m[0][3].to_bits(),
+                j.mtx.m[1][0].to_bits(),
+                j.mtx.m[1][1].to_bits(),
+                j.mtx.m[1][2].to_bits(),
+                j.mtx.m[1][3].to_bits(),
+                j.mtx.m[2][0].to_bits(),
+                j.mtx.m[2][1].to_bits(),
+                j.mtx.m[2][2].to_bits(),
+                j.mtx.m[2][3].to_bits(),
+            ];
+            let their_m: [u32; 12] = std::array::from_fn(|i| self.u32(t + 0x44 + 4 * i as u32));
+            self.check(&path, "matrix", m, their_m);
             let scl = self.u32(t + 0x74);
             self.check(
                 &path,
                 "scl",
                 j.scl()
-                    .map(|v| vec![v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]),
-                (scl != 0).then(|| floats(self, scl, 3)),
+                    .map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]),
+                (scl != 0)
+                    .then(|| std::array::from_fn::<u32, 3, _>(|i| self.u32(scl + 4 * i as u32))),
             );
             // A stack descriptor's key is a stack address in memory, which isn't data.
             let id = j.id.get().filter(|&k| melee_sim::hsd::id::is_data_key(k));

@@ -405,6 +405,10 @@ impl<'a> Importer<'a> {
         for link in 0..P_LINKS as u32 {
             let mut g = self.u32(heads + 4 * link);
             while g != 0 {
+                assert!(
+                    !self.maps.gobjs.contains_key(&g),
+                    "cycle or duplicate in HSD_GObjPLinkHead[{link}] at GObj {g:#x}"
+                );
                 let id = GObjId(self.game.world.gobjs.alloc(blank_gobj()));
                 // Its address, as the allocator model would keep it: a Super Scope's reaches
                 // gameplay (`sscope::affordable`).
@@ -433,6 +437,10 @@ impl<'a> Importer<'a> {
         for s in 0..PROC_PRIORITIES as u32 {
             let mut p = self.u32(proc_heads + 4 * s);
             while p != 0 {
+                assert!(
+                    !self.maps.procs.contains_key(&p),
+                    "cycle or duplicate in HSD_GObj_GObjProcHead[{s}] at Proc {p:#x}"
+                );
                 let id = ProcId(self.game.world.procs.alloc(Proc {
                     child: melee_sim::hsd::gobj::OptProcId::NONE,
                     next: melee_sim::hsd::gobj::OptProcId::NONE,
