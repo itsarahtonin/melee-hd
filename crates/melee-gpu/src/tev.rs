@@ -186,6 +186,10 @@ impl Uid {
 /// Compiles a specialized fragment shader's WGSL (`fs_main` only) to SPIR-V so Vulkan's
 /// `create_shader_module_passthrough` creates a raw `VkShaderModule` without wgpu keeping naga's
 /// IR and validation tables alive inside every `RenderPipeline`.
+///
+/// Gated off Apple targets where `wgpu` uses Metal only and `naga::back::spv` is not enabled in
+/// standalone `melee-gpu` builds.
+#[cfg(not(target_vendor = "apple"))]
 fn compile_fragment_spirv(
     source: &str,
     checks: wgpu::ShaderRuntimeChecks,
@@ -332,6 +336,7 @@ pub(crate) struct Maker {
 impl Maker {
     fn module(&self, uid: &Uid, early_z: bool, aniso: bool) -> wgpu::ShaderModule {
         let source = uid.source(early_z, aniso);
+        #[cfg(not(target_vendor = "apple"))]
         if self.passthrough {
             match compile_fragment_spirv(&source, self.checks) {
                 Ok(spv) => {
@@ -2235,23 +2240,48 @@ mod tests {
                         !src.contains("fn vs_mesh"),
                         "mesh vertex entry left in fragment WGSL"
                     );
-                    let unchecked =
-                        compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::unchecked())
-                            .unwrap_or_else(|e| panic!("early_z={early_z} aniso={aniso}: {e}"));
-                    let checked =
-                        compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::checked())
-                            .unwrap_or_else(|e| {
-                                panic!("early_z={early_z} aniso={aniso} checked: {e}")
-                            });
-                    assert_eq!(unchecked.first(), Some(&0x0723_0203), "SPIR-V magic");
-                    assert_eq!(checked.first(), Some(&0x0723_0203), "SPIR-V magic");
-                    if strict_shrink {
-                        assert!(
-                            unchecked.len() < checked.len(),
-                            "unchecked SPIR-V ({}) should omit bounds/div checks compared to checked ({})",
-                            unchecked.len(),
-                            checked.len()
-                        );
+                    #[cfg(not(target_vendor = "apple"))]
+                    {
+                        let unchecked =
+                            compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::unchecked())
+                                .unwrap_or_else(|e| panic!("early_z={early_z} aniso={aniso}: {e}"));
+                        let checked =
+                            compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::checked())
+                                .unwrap_or_else(|e| {
+                                    panic!("early_z={early_z} aniso={aniso} checked: {e}")
+                                });
+                        assert_eq!(unchecked.first(), Some(&0x0723_0203), "SPIR-V magic");
+                        assert_eq!(checked.first(), Some(&0x0723_0203), "SPIR-V magic");
+                        if strict_shrink {
+                            assert!(
+                                unchecked.len() < checked.len(),
+                                "unchecked SPIR-V ({}) should omit bounds/div checks compared to checked ({})",
+                                unchecked.len(),
+                                checked.len()
+                            );
+                        }
+                    }
+                    #[cfg(target_vendor = "apple")]
+                    {
+                        let _ = strict_shrink;
+                        let module = wgpu::naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| {
+                            panic!(
+                                "early_z={early_z} aniso={aniso}: {}",
+                                e.emit_to_string(&src)
+                            )
+                        });
+                        wgpu::naga::valid::Validator::new(
+                            wgpu::naga::valid::ValidationFlags::all(),
+                            wgpu::naga::valid::Capabilities::DUAL_SOURCE_BLENDING
+                                | wgpu::naga::valid::Capabilities::EARLY_DEPTH_TEST,
+                        )
+                        .validate(&module)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "early_z={early_z} aniso={aniso}: {}",
+                                e.emit_to_string(&src)
+                            )
+                        });
                     }
                 }
             }
@@ -2285,9 +2315,30 @@ mod tests {
                 !src.contains("ind4"),
                 "nind={nind} emitted out-of-range indirect lookup ind4"
             );
-            let spv = compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::checked())
-                .unwrap_or_else(|e| panic!("nind={nind} SPIR-V compile failed: {e}"));
-            assert_eq!(spv.first(), Some(&0x0723_0203));
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                let spv = compile_fragment_spirv(&src, wgpu::ShaderRuntimeChecks::checked())
+                    .unwrap_or_else(|e| panic!("nind={nind} SPIR-V compile failed: {e}"));
+                assert_eq!(spv.first(), Some(&0x0723_0203));
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                let module = wgpu::naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| {
+                    panic!("nind={nind} WGSL parse failed: {}", e.emit_to_string(&src))
+                });
+                wgpu::naga::valid::Validator::new(
+                    wgpu::naga::valid::ValidationFlags::all(),
+                    wgpu::naga::valid::Capabilities::DUAL_SOURCE_BLENDING
+                        | wgpu::naga::valid::Capabilities::EARLY_DEPTH_TEST,
+                )
+                .validate(&module)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "nind={nind} WGSL validate failed: {}",
+                        e.emit_to_string(&src)
+                    )
+                });
+            }
 
             let mut state = melee_gx::State::new();
             state.bp = bp;

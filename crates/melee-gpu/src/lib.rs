@@ -711,7 +711,8 @@ impl Renderer {
             ],
             immediate_size: 0,
         });
-        let passthrough = device.adapter_info().backend == wgpu::Backend::Vulkan
+        let passthrough = cfg!(not(target_vendor = "apple"))
+            && device.adapter_info().backend == wgpu::Backend::Vulkan
             && device
                 .features()
                 .contains(wgpu::Features::PASSTHROUGH_SHADERS)
