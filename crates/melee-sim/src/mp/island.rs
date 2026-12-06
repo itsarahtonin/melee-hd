@@ -95,9 +95,6 @@ impl Clone for Islands {
             spare,
             addrs,
         } = other;
-        if self.arena.capacity() < arena.capacity() {
-            self.arena.reserve(arena.capacity() - self.arena.len());
-        }
         self.arena.clone_from(arena);
         self.floors = *floors;
         self.ceilings = *ceilings;
@@ -108,19 +105,20 @@ impl Clone for Islands {
         self.dead_floors = *dead_floors;
         self.dead_ceilings = *dead_ceilings;
         self.spare = *spare;
-        if self.addrs.capacity() < addrs.capacity() {
-            self.addrs.reserve(addrs.capacity() - self.addrs.len());
-        }
         self.addrs.clone_from(addrs);
     }
 }
 
 impl Islands {
-    /// Reserves space for `extra` dynamic islands beyond the currently allocated static ones so
+    /// Ensures both `arena` and `addrs` have capacity for at least `target` total islands so
     /// mid-match dynamic line transitions and rollback snapshots do not reallocate.
-    pub(super) fn reserve_dynamic(&mut self, extra: usize) {
-        self.arena.reserve(extra);
-        self.addrs.reserve(extra);
+    pub(super) fn reserve_dynamic(&mut self, target: usize) {
+        if self.arena.capacity() < target {
+            self.arena.reserve(target - self.arena.len());
+        }
+        if self.addrs.capacity() < target {
+            self.addrs.reserve(target - self.addrs.len());
+        }
     }
 
     pub fn get(&self, id: IslandId) -> &Island {

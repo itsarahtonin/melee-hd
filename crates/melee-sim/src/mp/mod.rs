@@ -583,10 +583,7 @@ impl<K: Kinds> Geometry<K> {
             .arena
             .len()
             .saturating_add(dynamic_lines.saturating_mul(2));
-        if self.islands.arena.capacity() < target {
-            self.islands
-                .reserve_dynamic(target - self.islands.arena.len());
-        }
+        self.islands.reserve_dynamic(target);
     }
 
     /// The line descriptors `lines` as the load's pruning and the joints' linking left them in
