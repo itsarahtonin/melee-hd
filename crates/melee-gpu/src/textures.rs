@@ -396,21 +396,24 @@ pub(crate) fn to_evict_into(
 ) {
     gone.clear();
     let mut held: u64 = 0;
-    for &(slot, used, decoded) in entries.iter() {
+    let mut eligible = 0usize;
+    for i in 0..entries.len() {
+        let entry @ (slot, used, decoded) = entries[i];
         if decoded == 0 {
             if copy_expired(used, frame) {
                 gone.push(slot);
             }
         } else {
             held += decoded;
+            if used < frame {
+                entries[eligible] = entry;
+                eligible += 1;
+            }
         }
     }
-    if held > budget {
-        entries.sort_unstable_by_key(|&(slot, used, _)| (used, slot));
-        for &(slot, used, decoded) in entries.iter() {
-            if decoded == 0 || used >= frame {
-                continue;
-            }
+    if held > budget && eligible > 0 {
+        entries[..eligible].sort_unstable_by_key(|&(slot, used, _)| (used, slot));
+        for &(slot, _, decoded) in &entries[..eligible] {
             if held <= budget {
                 break;
             }

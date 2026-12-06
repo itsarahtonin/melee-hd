@@ -626,6 +626,7 @@ impl Post {
         let target_size = (view.texture().width(), view.texture().height());
         let (present_rect, mid_size) = if filters.sharpening.is_some() {
             let Some(snapped) = sharpen_rect(rect, target_size) else {
+                clear_view(encoder, view);
                 return;
             };
             snapped
@@ -699,7 +700,7 @@ impl Post {
         poll_preset: bool,
     ) -> bool {
         let preset = matches!(filters.screen, Screen::Preset(_) | Screen::Royale(_));
-        if preset {
+        let preset_rect = if preset {
             let ready = if poll_preset {
                 self.preset.state() == preset::State::Ready
             } else {
@@ -708,7 +709,15 @@ impl Post {
             if !ready {
                 return false;
             }
-        }
+            let target_size = (view.texture().width(), view.texture().height());
+            let Some(snapped) = sharpen_rect(rect, target_size) else {
+                clear_view(encoder, view);
+                return true;
+            };
+            Some(snapped)
+        } else {
+            None
+        };
         let pass_time = || timer.and_then(|t| t.pass(Stage::Present));
         let ss = filters.supersampling.max(1);
         let size = ((frame.width() / ss).max(1), (frame.height() / ss).max(1));
@@ -765,13 +774,9 @@ impl Post {
             source_mid = Some(1);
         }
         let [x, y, vw, vh] = rect;
-        if preset {
+        if let Some(([x, y, _, _], (w, h))) = preset_rect {
             // Drawn at the picture's whole size into a picture of its own, then copied into
             // place: a preset sizes its passes and its last pass's pixels by its output's size.
-            let target_size = (view.texture().width(), view.texture().height());
-            let Some(([x, y, _, _], (w, h))) = sharpen_rect(rect, target_size) else {
-                return true;
-            };
             let source_tex = match source_mid {
                 Some(idx) => self.screen_mids[idx]
                     .as_ref()
@@ -969,6 +974,23 @@ fn pass_into(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
     pass.draw(0..3, 0..1);
+}
+
+/// A pass that clears `view` to black without binding a pipeline (safe for any surface format).
+fn clear_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("present clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
 }
 
 /// A pass that clears `view` to black, writing `timestamp_writes`. When timestamps are requested,
