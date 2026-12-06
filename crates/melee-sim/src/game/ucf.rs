@@ -91,7 +91,7 @@ impl Pads {
 impl Pad {
     /// The raw stick's travel since two frames ago, squared, per axis.
     fn travel(&self) -> (i32, i32) {
-        let now = self.history[usize::from(self.index)];
+        let now = self.history[usize::from(self.index & 3)];
         let before = self.history[usize::from(self.index.wrapping_sub(2) & 3)];
         let d = |a: usize| i32::from(now[a]) - i32::from(before[a]);
         (d(0) * d(0), d(1) * d(1))
@@ -351,5 +351,21 @@ impl Running<'_> {
         }
         let (tx, ty) = self.game.ucf.0[usize::from(fp.pad_port)].travel();
         tx.wrapping_add(ty) > 3844
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_travel_masks_out_of_range_index() {
+        let pad = Pad {
+            history: [[80, 0], [0, 0], [-80, 0], [0, 0]],
+            index: 4,
+            flicked: 0,
+            unused: [0; 2],
+        };
+        assert_eq!(pad.travel(), (160 * 160, 0));
     }
 }

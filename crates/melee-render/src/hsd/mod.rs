@@ -145,9 +145,10 @@ pub struct Hsd {
     pub tags_camera: bool,
     /// What a frame between two ticks keeps track of as it draws (`crate::blend`).
     pub motion: Motion,
-    /// The movie frame the planes' images hold (its file, record offset, and the three planes'
-    /// dynamic residency tokens), decoded once while resident.
-    pub movie: Option<(melee_data::archive::ArchiveId, u32, [u64; 3])>,
+    /// The movie/still frame the planes' images hold (its archive id, archive serial, record
+    /// offset or `u32::MAX` for stills, and the three planes' dynamic residency tokens), decoded
+    /// once while resident.
+    pub movie: Option<(melee_data::archive::ArchiveId, u64, u32, [u64; 3])>,
     /// Last Congratulations still archive `(id, serial)` that failed to decode, cached so
     /// corrupt/modified files are not copied and re-decoded on every frame while archive reload or
     /// `Archives::clone_from` ID reuse invalidates automatically.

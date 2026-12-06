@@ -219,83 +219,94 @@ fn launch_key(o: &mut FObj) {
 /// Reads one keyframe number at the cursor in the format `frac` gives, `parseFloat`.
 #[doc(alias = "parseFloat")]
 fn parse_float(data: &Archives, o: &mut FObj, frac: u8) -> f64 {
-    let byte = |o: &mut FObj, i: u32| {
-        data.u8(DataRef {
-            archive: o.archive,
-            offset: o.ad + i,
-        })
+    let need = if frac == 0 {
+        4u32
+    } else {
+        match frac & 0xE0 {
+            0x60 | 0x80 => 1,
+            0x20 | 0x40 => 2,
+            _ => return 0.0,
+        }
     };
+    let rem = o.length.saturating_sub(consumed(o));
+    let bytes = data.get(o.archive).data();
+    let start = o.ad as usize;
+    let Some(slice) = (rem >= need)
+        .then(|| bytes.get(start..start.saturating_add(need as usize)))
+        .flatten()
+    else {
+        o.ad = o.ad_head.wrapping_add(o.length);
+        return 0.0;
+    };
+    o.ad = o.ad.wrapping_add(need);
     if frac == 0 {
-        let bits = u32::from_le_bytes([byte(o, 0), byte(o, 1), byte(o, 2), byte(o, 3)]);
-        o.ad += 4;
+        let bits = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
         return fp::lfs(bits);
     }
     let denom = slw_i(1, u32::from(frac & 0x1F));
     let numer = match frac & 0xE0 {
-        0x60 => {
-            let v = byte(o, 0) as i8;
-            o.ad += 1;
-            fp::frsp(f64::from(v))
-        }
-        0x80 => {
-            let v = byte(o, 0);
-            o.ad += 1;
-            fp::frsp(f64::from(v))
-        }
-        0x20 => {
-            let v = slw_i(i32::from(byte(o, 1) as i8), 8) | i32::from(byte(o, 0));
-            o.ad += 2;
-            fp::frsp(f64::from(v))
-        }
-        0x40 => {
-            let v = slw_i(i32::from(byte(o, 1)), 8) | i32::from(byte(o, 0));
-            o.ad += 2;
-            fp::frsp(f64::from(v))
-        }
+        0x60 => fp::frsp(f64::from(slice[0] as i8)),
+        0x80 => fp::frsp(f64::from(slice[0])),
+        0x20 => fp::frsp(f64::from(
+            slw_i(i32::from(slice[1] as i8), 8) | i32::from(slice[0]),
+        )),
+        0x40 => fp::frsp(f64::from(
+            slw_i(i32::from(slice[1]), 8) | i32::from(slice[0]),
+        )),
         _ => return 0.0,
     };
     fp::fdivs(numer, fp::frsp(f64::from(denom)))
 }
 
-fn next_byte(data: &Archives, o: &mut FObj) -> u8 {
-    let b = data.u8(DataRef {
-        archive: o.archive,
-        offset: o.ad,
-    });
-    o.ad += 1;
-    b
+fn next_byte(data: &Archives, o: &mut FObj) -> Option<u8> {
+    if consumed(o) >= o.length {
+        return None;
+    }
+    match data.get(o.archive).data().get(o.ad as usize) {
+        Some(&b) => {
+            o.ad = o.ad.wrapping_add(1);
+            Some(b)
+        }
+        None => {
+            o.ad = o.ad_head.wrapping_add(o.length);
+            None
+        }
+    }
 }
 
 /// `parsePackInfo`: how many keys the opcode at the cursor covers.
 #[doc(alias = "parsePackInfo")]
 fn parse_pack_info(data: &Archives, o: &mut FObj) -> u32 {
-    let mut d = next_byte(data, o);
+    let Some(mut d) = next_byte(data, o) else {
+        return 1;
+    };
     let mut nb_pack = u32::from((d >> 4) & 7) + 1;
     let mut shift = 3u32;
     if d & 0x80 == 0 {
         return nb_pack;
     }
-    loop {
-        d = next_byte(data, o);
+    while let Some(next) = next_byte(data, o) {
+        d = next;
         nb_pack = nb_pack.wrapping_add(slw_i(i32::from(d & 0x7F), shift) as u32);
         shift = shift.wrapping_add(7);
         if d & 0x80 == 0 {
             return nb_pack;
         }
     }
+    nb_pack
 }
 
 /// `parseWait`: frames until the next key.
 fn parse_wait(data: &Archives, o: &mut FObj) -> i32 {
     let (mut wait, mut shift) = (0i32, 0u32);
-    loop {
-        let d = next_byte(data, o);
+    while let Some(d) = next_byte(data, o) {
         wait |= slw_i(i32::from(d & 0x7F), shift);
         shift = shift.wrapping_add(7);
         if d & 0x80 == 0 {
             return wait;
         }
     }
+    wait
 }
 
 fn consumed(o: &FObj) -> u32 {
@@ -324,10 +335,11 @@ fn load_data(data: &Archives, o: &mut FObj) -> u32 {
     }
     o.op_intrp = o.op;
     if o.nb_pack == 0 {
-        o.op = data.u8(DataRef {
-            archive: o.archive,
-            offset: o.ad,
-        }) & 0xF;
+        let Some(&head) = data.get(o.archive).data().get(o.ad as usize) else {
+            o.ad = o.ad_head.wrapping_add(o.length);
+            return 6;
+        };
+        o.op = head & 0xF;
         o.nb_pack = parse_pack_info(data, o) as u16;
     }
     o.nb_pack = o.nb_pack.wrapping_sub(1);
@@ -901,5 +913,41 @@ mod tests {
         }
         set_fp_mode(FpMode::Hardware);
         assert!(differed.iter().take(3).all(|&n| n > 0), "{differed:?}");
+    }
+
+    #[test]
+    fn malformed_fobj_continuation_stops_at_track_end() {
+        let mut data = Archives::default();
+        // Track is 2 bytes at archive end: OP_CON (1) with 1 key + trailing 0xFF continuation wait.
+        let id = data.add(Archive::raw(&[0x01, 0x10, 0xFF]));
+        let mut o = FObj {
+            archive: id,
+            ad_head: 0,
+            ad: 0,
+            length: 3,
+            frac_value: 0x60,
+            frac_slope: 0x60,
+            ..FObj::default()
+        };
+        o.set_state(1);
+        assert_eq!(load_data(&data, &mut o), 3);
+        assert_eq!(load_wait(&data, &mut o), 2);
+        assert_eq!(consumed(&o), o.length);
+        assert_eq!(load_wait(&data, &mut o), 6);
+
+        // Truncated varint pack header right at archive boundary must also stop cleanly.
+        let id2 = data.add(Archive::raw(&[0x81]));
+        let mut o2 = FObj {
+            archive: id2,
+            ad_head: 0,
+            ad: 0,
+            length: 1,
+            frac_value: 0x00,
+            frac_slope: 0x00,
+            ..FObj::default()
+        };
+        o2.set_state(1);
+        let _ = load_data(&data, &mut o2);
+        assert_eq!(consumed(&o2), o2.length);
     }
 }

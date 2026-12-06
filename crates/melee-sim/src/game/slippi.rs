@@ -546,7 +546,7 @@ impl Rules {
         }) {
             return Ok(Rules::default());
         }
-        let mut seen = Vec::new();
+        let mut seen = [false; KNOWN.len()];
         let mut sets = ALL;
         let mut player = super::player_codes::Collect::new();
         for c in codes {
@@ -562,15 +562,16 @@ impl Rules {
                     addr: c.addr,
                 });
             }
-            let k = KNOWN
+            let (idx, k) = KNOWN
                 .iter()
-                .find(|k| matches(k, c))
+                .enumerate()
+                .find(|(_, k)| matches(k, c))
                 .ok_or(CodeError::Changed { addr: c.addr })?;
             sets &= k.sets;
             if sets == 0 {
                 return Err(CodeError::Mixed);
             }
-            seen.push(k.rule);
+            seen[idx] = true;
         }
         let player = player.finish()?;
         // The first version the codes fit, whole: a list of only the codes all share plays as
@@ -587,8 +588,9 @@ impl Rules {
         Err(first.expect("a code list fits some version"))
     }
 
-    /// The rules `seen` (one per code) make in version `set`, each rule needing all its codes.
-    fn from_rules(seen: &[Rule], set: CodeSet) -> Result<Rules, CodeError> {
+    /// The rules `seen` (keyed by index into `KNOWN`) make in version `set`, each rule needing
+    /// every distinct code of its own rather than just a matching count.
+    fn from_rules(seen: &[bool; KNOWN.len()], set: CodeSet) -> Result<Rules, CodeError> {
         let mut on = Toggles::default();
         let (mut ucf084, mut ucf08) = (false, false);
         for (rule, name, flag) in [
@@ -616,15 +618,23 @@ impl Rules {
                 &mut on.freeze_glitch_fix,
             ),
         ] {
-            let all = KNOWN
-                .iter()
-                .filter(|k| k.rule == rule && k.sets & set.bit() != 0)
-                .count();
-            let have = seen.iter().filter(|&&r| r == rule).count();
-            match have {
-                0 => {}
-                n if n == all => *flag = true,
-                _ => return Err(CodeError::Partial { rule: name }),
+            let mut any_seen = false;
+            let mut all_present = true;
+            for (idx, k) in KNOWN.iter().enumerate() {
+                if k.rule == rule && k.sets & set.bit() != 0 {
+                    if seen[idx] {
+                        any_seen = true;
+                    } else {
+                        all_present = false;
+                    }
+                }
+            }
+            if any_seen {
+                if all_present {
+                    *flag = true;
+                } else {
+                    return Err(CodeError::Partial { rule: name });
+                }
             }
         }
         on.ucf = match (ucf084, ucf08) {
@@ -917,5 +927,35 @@ impl super::state::Game {
             || x > reg(cam_right(self))
             || y > reg(cam_top(self))
             || y < reg(cam_bottom(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_code_cannot_satisfy_missing_sibling_code() {
+        let mut seen = [false; KNOWN.len()];
+        let ucf_indices: Vec<usize> = KNOWN
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.rule == Rule::Ucf084 && k.sets & CodeSet::V3_19.bit() != 0)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(ucf_indices.len() > 1);
+        for &idx in &ucf_indices[..ucf_indices.len() - 1] {
+            seen[idx] = true;
+        }
+        // Re-marking an already-seen index (simulating a duplicated code in the list) must still
+        // report a partial rule rather than enabling UCF 0.84.
+        seen[ucf_indices[0]] = true;
+        assert_eq!(
+            Rules::from_rules(&seen, CodeSet::V3_19),
+            Err(CodeError::Partial { rule: "UCF 0.84" })
+        );
+        seen[*ucf_indices.last().unwrap()] = true;
+        let rules = Rules::from_rules(&seen, CodeSet::V3_19).expect("complete UCF 0.84");
+        assert_eq!(rules.ucf(), Ucf::V0_84);
     }
 }

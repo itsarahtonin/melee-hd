@@ -290,6 +290,11 @@ impl Settings {
             });
         }
         s.ucf = ucf::Pads::from_codes(&codes).unwrap_or_default();
+        if s.ucf.0.iter().any(|p| p.index > 3) {
+            return Err(CodeError::Changed {
+                addr: slippi::UCF_PAD_BUFFER,
+            });
+        }
         s.playback = true;
         // The allocator model as the rules choose (`docs/refactor.md`, task 6).
         s.heap = Settings::playback_needs_model(&s.rules, &s.start)

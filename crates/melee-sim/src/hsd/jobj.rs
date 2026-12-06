@@ -1568,15 +1568,7 @@ fn delete(objs: &mut Objects, j: JObjId) {
     }
     if objs.jobjs[j].named {
         let addr = objs.jobjs.pool.addr(j.raw());
-        let keys: Vec<DataRef> = objs
-            .ids
-            .entries()
-            .filter(|e| e.1 == j)
-            .map(|e| e.0)
-            .collect();
-        for k in keys {
-            objs.ids.insert(k, JObjId::new(DANGLING | addr));
-        }
+        objs.ids.replace_value(j, JObjId::new(DANGLING | addr));
     }
     // What the joint's block holds as it goes, for a session's leftovers.
     super::export::with_image(|img| super::export::jobj(objs, img, j));

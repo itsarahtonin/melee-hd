@@ -103,8 +103,10 @@ impl Ctx<'_> {
         });
         let addrs = allocated.map(|(a, _)| a);
         let res = allocated.map(|(_, r)| r);
-        if self.hsd.movie != Some((m.file, m.at, res)) {
-            let bytes = self.data.get(m.file).data();
+        let archive = self.data.get(m.file);
+        let movie_key = (m.file, archive.serial(), m.at, res);
+        if self.hsd.movie != Some(movie_key) {
+            let bytes = archive.data();
             let end = (m.at as usize + m.len as usize).min(bytes.len());
             match melee_sim::thp::decode_frame_into(
                 &bytes[m.at as usize..end],
@@ -117,7 +119,7 @@ impl Ctx<'_> {
                     for (at, plane) in addrs.iter().zip([&p.y, &p.u, &p.v]) {
                         self.space.write(*at, plane);
                     }
-                    self.hsd.movie = Some((m.file, m.at, res));
+                    self.hsd.movie = Some(movie_key);
                 }
                 Err(_) => {
                     self.hsd.note_once("a movie frame that doesn't decode");
@@ -156,9 +158,10 @@ impl Ctx<'_> {
         });
         let addrs = allocated.map(|(a, _)| a);
         let res = allocated.map(|(_, r)| r);
-        if self.hsd.movie != Some((s.file, u32::MAX, res)) {
-            let archive = self.data.get(s.file);
-            let still_key = (s.file, archive.serial());
+        let archive = self.data.get(s.file);
+        let still_key = (s.file, archive.serial());
+        let movie_key = (s.file, archive.serial(), u32::MAX, res);
+        if self.hsd.movie != Some(movie_key) {
             if self.hsd.still_failed == Some(still_key) {
                 return;
             }
@@ -176,7 +179,7 @@ impl Ctx<'_> {
                     for (at, plane) in addrs.iter().zip([&p.y, &p.u, &p.v]) {
                         self.space.write(*at, plane);
                     }
-                    self.hsd.movie = Some((s.file, u32::MAX, res));
+                    self.hsd.movie = Some(movie_key);
                     self.hsd.still_failed = None;
                 }
                 Err(_) => {

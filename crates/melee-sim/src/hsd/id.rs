@@ -119,6 +119,18 @@ impl<K: std::hash::Hash + Eq + Copy, V: Copy> IdTable<K, V> {
         self.map.is_empty()
     }
 
+    /// Replaces every entry whose value equals `old` with `new` in place, without allocating.
+    pub fn replace_value(&mut self, old: V, new: V)
+    where
+        V: PartialEq,
+    {
+        for (v, _) in self.map.values_mut() {
+            if *v == old {
+                *v = new;
+            }
+        }
+    }
+
     /// Copies `other` into `self` reusing `self`'s storage.
     pub fn restore_from(&mut self, other: &IdTable<K, V>) {
         self.map.clone_from(&other.map);
