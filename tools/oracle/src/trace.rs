@@ -259,6 +259,11 @@ fn read_tick(r: &mut impl Read) -> Result<Option<Tick>, ReadError> {
                     "time region length {len} is shorter than 8 bytes"
                 )));
             }
+            Kind::Seed if len < 4 => {
+                return Err(ReadError::Corrupt(format!(
+                    "seed region length {len} is shorter than 4 bytes"
+                )));
+            }
             _ => {}
         }
         let mut bytes = vec![0; len as usize];
@@ -390,6 +395,13 @@ mod tests {
         let short_time = encode_tick(3, &[(Kind::Time as u8, 0, 0, &[1, 2, 3, 4])]);
         assert!(matches!(
             read_tick(&mut short_time.as_slice()),
+            Err(ReadError::Corrupt(_))
+        ));
+
+        // Seed region shorter than 4 bytes must return Corrupt.
+        let short_seed = encode_tick(3, &[(Kind::Seed as u8, 0, 0, &[1, 2, 3])]);
+        assert!(matches!(
+            read_tick(&mut short_seed.as_slice()),
             Err(ReadError::Corrupt(_))
         ));
 

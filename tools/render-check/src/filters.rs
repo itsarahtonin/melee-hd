@@ -64,15 +64,30 @@ pub fn run(
         .collect();
     let (w, h) = (width(scale), 480 * scale);
     let save = |n: u32, name: &str, frame: &Frame| {
+        if frame.width == 0 || frame.height == 0 {
+            eprintln!("frame {n} ({name}) is empty; skipping PNG");
+            return;
+        }
         let path = dir.join(format!("frame_{n}_{name}.png"));
         frame.save_png(&path).expect("saving a frame");
         println!("{}", path.display());
     };
     let filtered_at =
         |gpu: &(wgpu::Device, wgpu::Queue), frame: &Frame, filters: Filters, (w, h)| {
+            if frame.width == 0 || frame.height == 0 {
+                return (
+                    Frame::from_rgba(0, 0, Vec::new()),
+                    melee_gpu::preset::State::Off,
+                );
+            }
+            let Some(texture) = frame.texture.as_ref() else {
+                return (
+                    Frame::from_rgba(0, 0, Vec::new()),
+                    melee_gpu::preset::State::Off,
+                );
+            };
             let (device, queue) = gpu;
             let mut post = Post::new(device, wgpu::TextureFormat::Rgba8Unorm);
-            let texture = frame.texture.as_ref().expect("the frame on the GPU");
             let rgba = post.image(device, queue, texture, w, h, &filters);
             let state = post.preset_state();
             (Frame::from_rgba(w, h, rgba), state)

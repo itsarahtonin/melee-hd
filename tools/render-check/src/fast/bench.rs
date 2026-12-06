@@ -75,7 +75,10 @@ pub fn measure(
     to: u32,
     r: &mut dyn FrameRenderer,
 ) -> Vec<Times> {
-    let mut out = Vec::with_capacity((to - from) as usize);
+    if to < from {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(to.saturating_sub(from) as usize);
     let mut perf = Perf::from_env();
     native::drive(disc, replay, to, Cosmetic::default(), |t| {
         let s = r.frame(t, true, false);

@@ -226,8 +226,11 @@ pub fn delta_e(a: &[u8], b: &[u8]) -> Vec<f32> {
 /// from `a`'s pixel to `b`'s pixel there and its eight neighbors, and from `b`'s to `a`'s, the
 /// larger of the two. `de` is the plain ΔE₀₀ ([`delta_e`]): a pixel where it's 0 is 0.
 pub fn shift_tolerant(a: &[u8], b: &[u8], w: u32, de: &[f32]) -> Vec<f32> {
-    let lin = linear_table();
     let (pa, pb) = (a.as_chunks::<3>().0, b.as_chunks::<3>().0);
+    if w == 0 || pa.is_empty() || pb.is_empty() {
+        return Vec::new();
+    }
+    let lin = linear_table();
     let h = (pa.len() / w as usize) as i64;
     let w = i64::from(w);
     let nearest = |from: &[u8; 3], other: &[[u8; 3]], x: i64, y: i64| -> f64 {
@@ -277,7 +280,7 @@ impl Sums {
     fn new(rgb: &[u8], w: u32, lin: &[f64; 256]) -> Sums {
         let fixed = lin.map(|l| (l * FIXED_ONE).round() as u64);
         let w = w as usize;
-        let h = rgb.len() / 3 / w;
+        let h = (rgb.len() / 3).checked_div(w).unwrap_or(0);
         let mut s = vec![[0u64; 3]; (w + 1) * (h + 1)];
         for y in 0..h {
             let mut row = [0u64; 3];
@@ -324,6 +327,9 @@ fn block_starts(len: usize, side: usize) -> Vec<usize> {
 }
 
 pub fn block_differences(a: &[u8], b: &[u8], w: u32, h: u32, scale: u32) -> Vec<f32> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
     let lin = linear_table();
     let (sa, sb) = (Sums::new(a, w, &lin), Sums::new(b, w, &lin));
     let side = (BLOCK * scale.max(1)) as usize;
@@ -708,5 +714,16 @@ mod tests {
         // Top-right corner of the clamped edge block is framed in pure red.
         let top_right = ((40 * w + (w - 1)) * 3) as usize;
         assert_eq!(&map[top_right..top_right + 3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn empty_frames_compare_without_divide_by_zero() {
+        let r = compare(&[], &[], &[], 0, 0, 1);
+        assert!(r.identical);
+        assert_eq!(r.mean, 0.0);
+        assert_eq!(r.max, 0.0);
+        assert_eq!(r.blocks_over, 0);
+        assert!(shift_tolerant(&[], &[], 0, &[]).is_empty());
+        assert!(heatmap(&[], &[], &[], 0, 0, 1).is_empty());
     }
 }
