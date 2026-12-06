@@ -185,13 +185,47 @@ impl Kept {
         let (card, notes) = if files.contains_key(SAVE_FILE) {
             let (mut card, notes) = card_of(&files);
             if let Err(why) = judge_card(&mut card) {
-                eprintln!("the save {why}: it's moved to the backups, and Melee offers a new one");
-                if let Err(e) = quarantine_damaged(dir, SAVE_FILE) {
-                    eprintln!("couldn't move the save to the backups: {e}");
-                    skip_backup_once.insert(SAVE_FILE.to_owned());
+                // Serialize quarantine with concurrent save imports/writes so a freshly imported
+                // good save is never moved aside by a stale pre-lock boot read.
+                match try_acquire_import_lock(dir) {
+                    Ok(_lock) => {
+                        files = read_dir(dir);
+                        if files.contains_key(SAVE_FILE) {
+                            let (mut fresh_card, fresh_notes) = card_of(&files);
+                            if let Err(fresh_why) = judge_card(&mut fresh_card) {
+                                eprintln!(
+                                    "the save {fresh_why}: it's moved to the backups, and Melee offers a new one"
+                                );
+                                if let Err(e) = quarantine_damaged(dir, SAVE_FILE) {
+                                    eprintln!("couldn't move the save to the backups: {e}");
+                                    skip_backup_once.insert(SAVE_FILE.to_owned());
+                                }
+                                files.remove(SAVE_FILE);
+                                card_of(&files)
+                            } else {
+                                (fresh_card, fresh_notes)
+                            }
+                        } else {
+                            card_of(&files)
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        eprintln!(
+                            "the save {why}, and another save operation is in progress: leaving the file on disk untouched"
+                        );
+                        skip_backup_once.insert(SAVE_FILE.to_owned());
+                        files.remove(SAVE_FILE);
+                        card_of(&files)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "the save {why}, and couldn't lock the backups folder ({e}): leaving the file on disk untouched"
+                        );
+                        skip_backup_once.insert(SAVE_FILE.to_owned());
+                        files.remove(SAVE_FILE);
+                        card_of(&files)
+                    }
                 }
-                files.remove(SAVE_FILE);
-                card_of(&files)
             } else {
                 (card, notes)
             }

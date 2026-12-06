@@ -1098,12 +1098,54 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Multi-file/pattern-expanding FFmpeg muxers (e.g. `image2` expands `%d` even under `file:`)
+/// that cannot safely target a single verified video output path.
+fn is_pattern_muxer(format: &str) -> bool {
+    matches!(
+        format.to_ascii_lowercase().as_str(),
+        "image2" | "image2pipe" | "segment" | "stream_segment" | "ssegment" | "hls" | "dash"
+    )
+}
+
 /// Resolves `path` using OS path semantics so symlinked directories, junctions, and dangling
 /// symlinks map to the same physical target the OS opens.
 fn resolve_dest(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        // Ordinary Win32 paths fold `.` and `..` lexically BEFORE consulting directory
+        // junctions or symlinks (`C:\a\link\..\out.wav` -> `C:\a\out.wav`). Only after lexical
+        // normalization do we canonicalize the deepest existing ancestor (resolving reparse
+        // points and drive/casing). Verbatim paths (`\\?\...`) are not lexically folded.
+        let is_verbatim = matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(p)) if p.kind().is_verbatim()
+        );
+        if is_verbatim {
+            return canonicalize_existing_prefix(path);
+        }
+        let mut cur = if path.is_absolute() {
+            PathBuf::new()
+        } else {
+            std::env::current_dir().unwrap_or_default()
+        };
+        for comp in path.components() {
+            match comp {
+                std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+                std::path::Component::RootDir => cur.push(comp.as_os_str()),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    cur.pop();
+                }
+                std::path::Component::Normal(name) => cur.push(name),
+            }
+        }
+        canonicalize_existing_prefix(&cur)
+    }
+    #[cfg(not(windows))]
     resolve_dest_depth(path, 0)
 }
 
+#[cfg(not(windows))]
 fn resolve_dest_depth(path: &Path, depth: u8) -> PathBuf {
     let mut cur = if path.is_absolute() {
         PathBuf::new()
@@ -1116,9 +1158,7 @@ fn resolve_dest_depth(path: &Path, depth: u8) -> PathBuf {
             std::path::Component::RootDir => cur.push(comp.as_os_str()),
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                // On Unix, `..` traverses through symlink targets physically; on Windows, Win32
-                // folds `..` lexically before consulting junctions/symlinks.
-                #[cfg(not(windows))]
+                // On Unix, `..` traverses through symlink targets physically.
                 if let Ok(canon) = std::fs::canonicalize(&cur) {
                     cur = canon;
                 }
@@ -1171,6 +1211,12 @@ fn paths_coincide(a: &Path, b: &Path) -> bool {
 
 impl Dump {
     pub fn new(config: Config) -> Result<Dump, String> {
+        if config.frames.is_some() && is_pattern_muxer(&config.format) {
+            return Err(format!(
+                "video dump format `{}` is a multi-file sequence muxer and is not supported for single-file frame dumps",
+                config.format
+            ));
+        }
         if let (Some(video), Some(audio)) = (&config.frames, &config.audio)
             && paths_coincide(video, audio)
         {
@@ -1711,6 +1757,23 @@ mod tests {
             44,
             "rejected Avi::create_checking must not truncate existing WAV"
         );
+
+        // Multi-file sequence muxers (e.g. `image2` expanding `%d` even under `file:`) must be
+        // rejected upfront before creating or touching any files.
+        let img_cfg = Config {
+            frames: Some(d.join("dspdump%d.wav")),
+            audio: Some(d.join("dspdump1.wav")),
+            format: "image2".to_owned(),
+            codec: "mjpeg".to_owned(),
+            ffv1: false,
+            bitrate_kbps: 2500,
+            scale: None,
+        };
+        let err = Dump::new(img_cfg)
+            .err()
+            .expect("multi-file sequence muxer must be rejected");
+        assert!(err.contains("multi-file"), "unexpected: {err}");
+        assert!(!d.join("dspdump1.wav").exists());
 
         let _ = std::fs::remove_dir_all(&d);
     }

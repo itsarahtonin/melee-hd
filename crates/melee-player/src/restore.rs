@@ -128,14 +128,20 @@ fn stamp_matches(rvz: &Path, crc32: u32) -> bool {
     false
 }
 
-/// Removes a cached restored RVZ and its verification stamp so the next start re-restores it.
-pub fn invalidate(rvz: &Path) {
+/// Removes a cached restored RVZ and its verification stamp, returning `Ok(true)` if the RVZ was
+/// removed (or already absent) and `Err` if removal failed (e.g. read-only cache or permission
+/// error).
+fn try_invalidate(rvz: &Path) -> std::io::Result<bool> {
     verified_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(p, ..)| p != rvz);
     let _ = std::fs::remove_file(stamp_for(rvz));
-    let _ = std::fs::remove_file(rvz);
+    match std::fs::remove_file(rvz) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 /// The RVZ the NKit image at `path` was restored to, if it is one and has been.
@@ -148,7 +154,10 @@ enum RestoredCheck {
     Valid(PathBuf),
     Cancelled,
     Busy,
-    Invalid,
+    Invalid {
+        cleared: bool,
+        reason: Option<String>,
+    },
 }
 
 /// [`restored`] with the cache folder `cache`: verifies that the cached RVZ opens as a disc and
@@ -158,23 +167,39 @@ enum RestoredCheck {
 fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     match restored_in_with(cache, path, |_| ControlFlow::Continue(())) {
         RestoredCheck::Valid(rvz) => Some(rvz),
-        RestoredCheck::Cancelled | RestoredCheck::Busy | RestoredCheck::Invalid => None,
+        RestoredCheck::Cancelled | RestoredCheck::Busy | RestoredCheck::Invalid { .. } => None,
     }
 }
 
 /// Like [`restored_in`], forwarding CRC32 verification progress and cancellation to `progress`
-/// and distinguishing cancellation and cross-process lock contention from a corrupt cache file.
+/// and distinguishing cancellation, lock contention, cleared corruption, and uncleared I/O or
+/// permission errors.
 fn restored_in_with(
     cache: &Path,
     path: &Path,
     mut progress: impl FnMut(Step) -> ControlFlow<()>,
 ) -> RestoredCheck {
-    let Some(header) = Header::of(path).ok().flatten() else {
-        return RestoredCheck::Invalid;
+    let header = match Header::of(path) {
+        Ok(Some(h)) => h,
+        Ok(None) => {
+            return RestoredCheck::Invalid {
+                cleared: false,
+                reason: Some("it is not a recognized NKit image.".to_owned()),
+            };
+        }
+        Err(e) => {
+            return RestoredCheck::Invalid {
+                cleared: false,
+                reason: Some(format!("couldn't read its NKit header ({e}).")),
+            };
+        }
     };
     let rvz = rvz_in(cache, header.crc32);
     if !rvz.is_file() {
-        return RestoredCheck::Invalid;
+        return RestoredCheck::Invalid {
+            cleared: true,
+            reason: None,
+        };
     }
     if stamp_matches(&rvz, header.crc32) && melee_data::disc::Disc::open(&rvz).is_ok() {
         return RestoredCheck::Valid(rvz);
@@ -191,14 +216,62 @@ fn restored_in_with(
         Err(_) => (None, false),
     };
     if !rvz.is_file() {
-        return RestoredCheck::Invalid;
+        return RestoredCheck::Invalid {
+            cleared: true,
+            reason: None,
+        };
     }
     let before = file_identity(&rvz);
-    if let Err(e) = melee_data::disc::Disc::open(&rvz) {
-        if can_mutate && !e.is_io() && before.is_some() && file_identity(&rvz) == before {
-            invalidate(&rvz);
+    let fail_and_maybe_clear = |is_io: bool, err: String| -> RestoredCheck {
+        if is_io {
+            return RestoredCheck::Invalid {
+                cleared: false,
+                reason: Some(format!(
+                    "couldn't verify its cached restored disc image ({err})."
+                )),
+            };
         }
-        return RestoredCheck::Invalid;
+        if !can_mutate {
+            return RestoredCheck::Invalid {
+                cleared: false,
+                reason: Some(format!(
+                    "its cached restored disc image at {} failed verification ({err}), and the cache folder is not writable so it could not be removed.",
+                    rvz.display()
+                )),
+            };
+        }
+        if before.is_none() || file_identity(&rvz) != before {
+            return RestoredCheck::Invalid {
+                cleared: false,
+                reason: Some(
+                    "its cached restored disc image changed during verification; choose it again to retry."
+                        .to_owned(),
+                ),
+            };
+        }
+        match try_invalidate(&rvz) {
+            Ok(true) => RestoredCheck::Invalid {
+                cleared: true,
+                reason: None,
+            },
+            Ok(false) => RestoredCheck::Invalid {
+                cleared: false,
+                reason: Some(format!(
+                    "its cached restored disc image at {} failed verification and could not be removed.",
+                    rvz.display()
+                )),
+            },
+            Err(rm_err) => RestoredCheck::Invalid {
+                cleared: false,
+                reason: Some(format!(
+                    "its cached restored disc image at {} failed verification ({err}) and couldn't be removed ({rm_err}).",
+                    rvz.display()
+                )),
+            },
+        }
+    };
+    if let Err(e) = melee_data::disc::Disc::open(&rvz) {
+        return fail_and_maybe_clear(e.is_io(), e.to_string());
     }
     if stamp_matches(&rvz, header.crc32) {
         return RestoredCheck::Valid(rvz);
@@ -207,7 +280,13 @@ fn restored_in_with(
         Ok(()) => {
             if let Some(id) = before {
                 if file_identity(&rvz) != Some(id) {
-                    return RestoredCheck::Invalid;
+                    return RestoredCheck::Invalid {
+                        cleared: false,
+                        reason: Some(
+                            "its cached restored disc image changed during verification; choose it again to retry."
+                                .to_owned(),
+                        ),
+                    };
                 }
                 if can_mutate {
                     write_stamp_for(&rvz, id, header.crc32);
@@ -221,12 +300,7 @@ fn restored_in_with(
             RestoredCheck::Valid(rvz)
         }
         Err(NKitError::Cancelled) => RestoredCheck::Cancelled,
-        Err(e) => {
-            if can_mutate && !e.is_io() && before.is_some() && file_identity(&rvz) == before {
-                invalidate(&rvz);
-            }
-            RestoredCheck::Invalid
-        }
+        Err(e) => fail_and_maybe_clear(e.is_io(), e.to_string()),
     }
 }
 
@@ -332,7 +406,12 @@ impl Pending {
                     };
                     tell(CHECKING, frac)
                 }),
-                None => RestoredCheck::Invalid,
+                None => RestoredCheck::Invalid {
+                    cleared: false,
+                    reason: Some(
+                        "melee-hd has no cache folder for the restored disc image.".to_owned(),
+                    ),
+                },
             };
             return match check {
                 RestoredCheck::Valid(_) => {
@@ -347,10 +426,16 @@ impl Pending {
                     "another melee-hd instance is currently checking or restoring its cached disc image."
                         .to_owned(),
                 )),
-                RestoredCheck::Invalid => Err(Some(
+                RestoredCheck::Invalid { cleared: true, .. } => Err(Some(
                     "its cached restored disc image failed verification and was cleared; choose it again to restore it."
                         .to_owned(),
                 )),
+                RestoredCheck::Invalid {
+                    cleared: false,
+                    reason,
+                } => Err(Some(reason.unwrap_or_else(|| {
+                    "its cached restored disc image could not be verified.".to_owned()
+                }))),
             };
         }
         eprintln!("{RESTORING}");
@@ -555,7 +640,7 @@ mod tests {
         }
         .run(|_, _| ControlFlow::Continue(()));
         assert!(
-            matches!(verify_invalid, Err(Some(ref msg)) if msg.contains("failed verification")),
+            matches!(verify_invalid, Err(Some(ref msg)) if msg.contains("NKit header") && !msg.contains("was cleared")),
             "{verify_invalid:?}"
         );
         let Ok(nkit) = std::env::var("SSBM_NKIT") else {

@@ -804,8 +804,7 @@ impl Session {
             a.bench.is_none() && !a.mute,
             a.bench.is_none() && !a.mute && !a.defer_audio,
             cancel,
-        )
-        .map_err(StartError::Fatal)?;
+        )?;
         s.set_aspect(a.aspect);
         Ok(s)
     }
@@ -827,6 +826,7 @@ impl Session {
         play: bool,
     ) -> Result<Session, String> {
         Session::begin_inner(disc, settings, replay, play, play, None)
+            .map_err(StartError::into_string)
     }
 
     fn begin_inner(
@@ -836,14 +836,15 @@ impl Session {
         play: bool,
         open_now: bool,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<Session, String> {
+    ) -> Result<Session, StartError> {
         // Private marker unwound via `resume_unwind` so cancelling a boot never invokes the
         // global panic hook or logs a fake crash panic to stderr / bug reports.
         struct BootCancelled;
         let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         if cancelled() {
-            return Err("cancelled".into());
+            return Err(StartError::Fatal("cancelled".into()));
         }
+        let has_replay = replay.is_some();
         let mut load = |name: &str| {
             if cancelled() {
                 std::panic::resume_unwind(Box::new(BootCancelled));
@@ -859,15 +860,26 @@ impl Session {
         };
         let (m, sound) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if cancelled() {
-                return Err("cancelled".to_owned());
+                return Err(StartError::Fatal("cancelled".to_owned()));
             }
-            sound::start_cancellable(settings, play, open_now, cancel, &mut load)
+            sound::start_cancellable(settings, play, open_now, cancel, &mut load).map_err(|e| {
+                if has_replay && e != "cancelled" {
+                    StartError::Replay(e)
+                } else {
+                    StartError::Fatal(e)
+                }
+            })
         }))
         .map_err(|p| {
             if p.is::<BootCancelled>() {
-                "cancelled".to_owned()
+                StartError::Fatal("cancelled".to_owned())
             } else {
-                format!("the match couldn't start: {}", panic_text(&p))
+                let msg = format!("the match couldn't start: {}", panic_text(&p));
+                if has_replay {
+                    StartError::Replay(msg)
+                } else {
+                    StartError::Fatal(msg)
+                }
             }
         })??;
         let modified_disc = matches!(disc.is_retail(), Ok(false));
@@ -878,7 +890,10 @@ impl Session {
         }
         Ok(Session {
             run: power::Run::Match(Box::new(m)),
-            dol: disc.dol().map_err(|e| format!("main.dol: {e}"))?.into(),
+            dol: disc
+                .dol()
+                .map_err(|e| StartError::Fatal(format!("main.dol: {e}")))?
+                .into(),
             replay: replay.map(std::sync::Arc::new),
             ended: false,
             sound,
