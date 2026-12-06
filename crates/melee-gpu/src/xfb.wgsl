@@ -56,21 +56,24 @@ fn yuv(i: u32, y: u32) -> vec3<i32> {
     );
 }
 
-// Each pixel's Y and its pair's U (even pixels) or V (odd), from the chroma of the pixels about
-// the pair, the row's ends repeated.
+// Each texel packs a YUYV pixel pair (Y0, U, Y1, V) from the chroma of the pixels about the pair,
+// the row's ends repeated. Packing pairs halves encode fragment invocations and duplicate filter
+// loads while preserving exact integer math and odd-width edge behavior.
 @fragment
 fn encode(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
-    let x = u32(pos.x);
+    let pair = u32(pos.x) * 2u;
     let y = e.top + u32(pos.y);
-    let pair = x & ~1u;
     let a = yuv(max(pair, 1u) - 1u, y);
     let b = yuv(pair, y);
     let c = yuv(min(pair + 1u, e.width - 1u), y);
-    let odd = x & 1u;
-    let luma = select(b.x, c.x, odd == 1u);
-    let k = 1u + odd;
-    let chroma = 128 + ((a[k] + (b[k] << 1u) + c[k]) >> 2u);
-    return vec4<u32>(u32(luma + 16) & 0xFFu, u32(chroma) & 0xFFu, 0u, 0u);
+    let u = 128 + ((a.y + (b.y << 1u) + c.y) >> 2u);
+    let v = 128 + ((a.z + (b.z << 1u) + c.z) >> 2u);
+    return vec4<u32>(
+        u32(b.x + 16) & 0xFFu,
+        u32(u) & 0xFFu,
+        u32(c.x + 16) & 0xFFu,
+        u32(v) & 0xFFu,
+    );
 }
 
 struct Decode {
@@ -103,16 +106,12 @@ fn entry(v: vec4<f32>, i: u32) -> f32 {
 fn decode(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let x = u32(pos.x);
     let sy = rows[u32(pos.y)];
-    let pair = x & ~1u;
-    let first = textureLoad(yuyv, vec2<u32>(pair, sy), 0).rg;
-    var second = vec2<u32>(first.r, 128u);
-    if pair + 1u < d.width {
-        second = textureLoad(yuyv, vec2<u32>(pair + 1u, sy), 0).rg;
-    }
-    let luma = select(first.r, second.r, (x & 1u) == 1u);
+    let packed = textureLoad(yuyv, vec2<u32>(x >> 1u, sy), 0);
+    let has_second = (x | 1u) < d.width;
+    let luma = select(packed.r, packed.b, (x & 1u) == 1u);
     let y = entry(d.y[luma >> 2u], luma);
-    let u = first.g;
-    let v = second.g;
+    let u = packed.g;
+    let v = select(128u, packed.a, has_second);
     let r = clamp(i32(y + entry(d.rv[v >> 2u], v)), 0, 255);
     let g = clamp(i32(g_yu[luma * 256u + u] - entry(d.gv[v >> 2u], v)), 0, 255);
     let b = clamp(i32(y + entry(d.bu[u >> 2u], u)), 0, 255);

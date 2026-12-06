@@ -246,7 +246,7 @@ impl Pipelines {
                 device,
                 &module,
                 &encode_layout,
-                ("encode", wgpu::TextureFormat::Rg8Uint),
+                ("encode", wgpu::TextureFormat::Rgba8Uint),
                 cache,
             ),
             decode: pipeline(
@@ -597,16 +597,17 @@ impl GpuXfb {
             })
         };
         let sized = |t: &wgpu::Texture, w: u32, h: u32| t.width() == w && t.height() == h;
+        let yuyv_width = width.div_ceil(2);
         if !self
             .yuyv
             .as_ref()
-            .is_some_and(|(t, _)| sized(t, width, height))
+            .is_some_and(|(t, _)| sized(t, yuyv_width, height))
         {
             let t = texture(
                 "xfb yuyv",
-                width,
+                yuyv_width,
                 height,
-                wgpu::TextureFormat::Rg8Uint,
+                wgpu::TextureFormat::Rgba8Uint,
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             );
             let v = t.create_view(&Default::default());
@@ -921,9 +922,30 @@ mod tests {
             [None, None],
         );
         assert_eq!((wo, ho), (63, 48));
+        assert_eq!(
+            r.gpu_xfb.as_ref().unwrap().yuyv.as_ref().unwrap().0.width(),
+            32,
+            "packed YUYV texture must be width.div_ceil(2) texels wide"
+        );
         let po = r.read_texture(&to, wo, ho);
         let cpuo = copy(&s1, v1, &efb, rect_odd);
         assert_eq!(po, cpuo.rgba, "odd-width nonzero-left crop must match CPU");
+
+        // 1-pixel-wide edge case must also agree bit-for-bit with CPU reference.
+        let rect_one = [7, 4, 8, 20]; // 1x16
+        let (t_one, _, w_one, h_one) = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s1,
+            v1,
+            rect_one,
+            (1, ew),
+            [None, None],
+        );
+        assert_eq!((w_one, h_one), (1, 16));
+        let p_one = r.read_texture(&t_one, w_one, h_one);
+        let cpu_one = copy(&s1, v1, &efb, rect_one);
+        assert_eq!(p_one, cpu_one.rgba, "1-pixel-wide crop must match CPU");
 
         // Zero Y-scale register with invert bit set must not divide by zero or explode out_height.
         let s_zero = make_state(0);
