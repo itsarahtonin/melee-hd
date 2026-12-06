@@ -494,6 +494,31 @@ mod chain {
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
         }
+        // Preflight every shader pass and LUT texture path before acquiring `ERROR_SCOPE` so a
+        // non-regular file (e.g. a FIFO on Linux) or oversized asset cannot block librashader
+        // under the global lock.
+        const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+        for asset in parsed
+            .passes
+            .iter()
+            .map(|p| &p.path)
+            .chain(parsed.textures.iter().map(|t| &t.path))
+        {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("cancelled".to_owned());
+            }
+            let meta = std::fs::metadata(asset).map_err(|e| format!("{}: {e}", asset.display()))?;
+            if !meta.is_file() {
+                return Err(format!("not a regular file: {}", asset.display()));
+            }
+            if meta.len() > MAX_ASSET_BYTES {
+                return Err(format!(
+                    "preset asset exceeds {} MiB: {}",
+                    MAX_ASSET_BYTES / (1024 * 1024),
+                    asset.display()
+                ));
+            }
+        }
         let _scope_guard = ERROR_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());

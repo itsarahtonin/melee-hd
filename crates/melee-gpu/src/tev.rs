@@ -591,6 +591,7 @@ impl Drop for ActiveJob<'_> {
 pub struct ListsHeld {
     queue: Arc<Queue>,
     id: u64,
+    active: bool,
 }
 
 impl ListsHeld {
@@ -611,12 +612,19 @@ impl ListsHeld {
         if n > 0 {
             queue.cond.notify_all();
         }
-        ListsHeld { queue, id }
+        ListsHeld {
+            queue,
+            id,
+            active: true,
+        }
     }
-}
 
-impl Drop for ListsHeld {
-    fn drop(&mut self) {
+    /// Temporarily releases this hold so queued warming jobs can make progress while the holder
+    /// is idle (for example while replay draw-ahead waits paused). Safe to call repeatedly.
+    pub fn pause(&mut self) {
+        if !self.active {
+            return;
+        }
         self.queue
             .jobs
             .lock()
@@ -624,6 +632,26 @@ impl Drop for ListsHeld {
             .holds
             .retain(|&(id, _)| id != self.id);
         self.queue.cond.notify_all();
+        self.active = false;
+    }
+
+    /// Re-engages a previously [`pause`](Self::pause)d hold. Safe to call repeatedly.
+    pub fn resume(&mut self) {
+        if self.active {
+            return;
+        }
+        let mut jobs = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let id = jobs.next_hold_id;
+        jobs.next_hold_id = jobs.next_hold_id.wrapping_add(1);
+        jobs.holds.push((id, 0));
+        self.id = id;
+        self.active = true;
+    }
+}
+
+impl Drop for ListsHeld {
+    fn drop(&mut self) {
+        self.pause();
     }
 }
 
@@ -2228,6 +2256,19 @@ mod tests {
         queue.jobs.lock().unwrap().warming.push_back(job(3, 3));
         assert!(queue.jobs.lock().unwrap().next().is_none());
         drop(held);
+
+        // Pausing a hold lets queued warming jobs run; resuming re-engages the hold.
+        let mut paused = ListsHeld::new(queue.clone());
+        assert!(queue.jobs.lock().unwrap().next().is_none());
+        paused.pause();
+        paused.pause(); // idempotent
+        assert!(queue.jobs.lock().unwrap().next().is_some());
+        paused.resume();
+        paused.resume(); // idempotent
+        queue.jobs.lock().unwrap().warming.push_back(job(4, 4));
+        assert!(queue.jobs.lock().unwrap().next().is_none());
+        drop(paused);
+        assert!(queue.jobs.lock().unwrap().next().is_some());
     }
 
     /// Specialized fragment WGSL omits the vertex entry points and compiles cleanly to SPIR-V

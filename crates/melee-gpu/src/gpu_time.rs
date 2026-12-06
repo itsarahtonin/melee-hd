@@ -577,9 +577,10 @@ impl GpuTimer {
     /// allocating on the steady-state present path.
     pub fn collect_into(&self, out: &mut Vec<FrameGpu>) {
         // On Metal, flush any GPU-completed deferred frames that were not yet piggybacked onto a
-        // later `end_frame_into` encoder. Frames enter `inner.pending` in `RESOLVING` state before
-        // unlocking so a concurrent `end_frame_into` cannot overtake them, and `FrameResolve`'s
-        // Drop guard cleans them up if submission ever aborts.
+        // later `end_frame_into` encoder. Declare `resolved` BEFORE acquiring `Inner`'s mutex so
+        // Rust's reverse drop order always drops the `MutexGuard` before `FrameResolve::drop` if
+        // encoding ever unwinds, and finish the command encoder after unlocking.
+        let mut resolved = FrameResolve::empty(self.clone());
         let flush = {
             let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if inner.defer_resolve && front_deferred_ready(&inner) {
@@ -589,14 +590,14 @@ impl GpuTimer {
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("gpu time metal resolve"),
                         });
-                let mut resolved = FrameResolve::empty(self.clone());
                 encode_ready_deferred(&mut inner, &mut encoder, &mut resolved);
-                Some((inner.queue.clone(), encoder.finish(), resolved))
+                Some((inner.queue.clone(), encoder))
             } else {
                 None
             }
         };
-        if let Some((queue, cmd, resolved)) = flush {
+        if let Some((queue, encoder)) = flush {
+            let cmd = encoder.finish();
             {
                 let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
                 queue.submit([cmd]);
@@ -679,10 +680,17 @@ fn encode_frame_resolve(
     encoder: &mut wgpu::CommandEncoder,
     resolved: &mut FrameResolve,
 ) {
+    // Register ownership in `pending` and `resolved` BEFORE calling fallible encoder methods so a
+    // panic partway through encoding still releases every slot in `FrameResolve::drop`.
+    inner.pending.push_back(frame);
+    resolved.push_frame(frame);
     for i in [frame.render, frame.present].into_iter().flatten() {
         let slot = &mut inner.slots[i];
         let n = 2 * slot.passes.len() as u32;
         let bytes = u64::from(n) * u64::from(wgpu::QUERY_SIZE);
+        slot.use_state = UseState::Pending;
+        slot.state.store(RESOLVING, Ordering::Release);
+        resolved.push_map(i, bytes);
         encoder.resolve_query_set(
             &slot.set,
             slot.base_query..slot.base_query + n,
@@ -690,12 +698,7 @@ fn encode_frame_resolve(
             0,
         );
         encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, bytes);
-        slot.use_state = UseState::Pending;
-        slot.state.store(RESOLVING, Ordering::Release);
-        resolved.push_map(i, bytes);
     }
-    inner.pending.push_back(frame);
-    resolved.push_frame(frame);
 }
 
 fn encode_ready_deferred(
