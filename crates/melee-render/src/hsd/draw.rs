@@ -750,8 +750,9 @@ impl<'a> Ctx<'a> {
             self.shape_anim_disp(p, verts, display, n_display);
             return;
         }
-        self.setup_array_desc(verts);
-        self.setup_vtx_desc(verts);
+        if !self.setup_array_desc(verts) || !self.setup_vtx_desc(verts) {
+            return;
+        }
         let addr = self.hsd.archive_bases.addr(self.space, self.data, display);
         if self.hsd.debug_dl {
             let mut b = vec![0u8; (usize::from(n_display) << 5).min(4096)];
@@ -788,7 +789,9 @@ impl<'a> Ctx<'a> {
     #[doc(alias = "interpretShapeAnimDisplayList")]
     fn shape_anim_disp(&mut self, p: PObjId, verts: DataRef, display: DataRef, n_display: u16) {
         let data = self.data;
-        let span = self.hsd.vtx_descs.get_or_decode(data, verts);
+        let Some(span) = self.hsd.vtx_descs.get_or_decode(data, verts) else {
+            return;
+        };
         let mut archive_base = None;
         for &a in self.hsd.vtx_descs.slice(span) {
             if a.desc_type != GX_DIRECT && !matches!(a.attr, GX_VA_POS | GX_VA_NRM | GX_VA_NBT) {
@@ -1209,12 +1212,16 @@ impl<'a> Ctx<'a> {
 
     /// `setupArrayDesc`: the arrays of a vertex description, unless it was the last one set.
     #[doc(alias = "setupArrayDesc")]
-    fn setup_array_desc(&mut self, verts: DataRef) {
+    fn setup_array_desc(&mut self, verts: DataRef) -> bool {
         if self.hsd.prev_array == Some(verts) {
-            return;
+            return true;
         }
         let data = self.data;
-        let span = self.hsd.vtx_descs.get_or_decode(data, verts);
+        let Some(span) = self.hsd.vtx_descs.get_or_decode(data, verts) else {
+            self.hsd.prev_array = None;
+            self.gx.arrays_of = None;
+            return false;
+        };
         let mut archive_base = None;
         for &a in self.hsd.vtx_descs.slice(span) {
             if a.desc_type != GX_DIRECT {
@@ -1239,17 +1246,21 @@ impl<'a> Ctx<'a> {
         }
         self.gx.arrays_of = Some(verts);
         self.hsd.prev_array = Some(verts);
+        true
     }
 
     /// `setupVtxDesc`.
     #[doc(alias = "setupVtxDesc")]
-    fn setup_vtx_desc(&mut self, verts: DataRef) {
+    fn setup_vtx_desc(&mut self, verts: DataRef) -> bool {
         if self.hsd.prev_vtxdesc == Some(verts) {
-            return;
+            return true;
         }
         let data = self.data;
         self.gx.clear_vtx_desc();
-        let span = self.hsd.vtx_descs.get_or_decode(data, verts);
+        let Some(span) = self.hsd.vtx_descs.get_or_decode(data, verts) else {
+            self.hsd.prev_vtxdesc = None;
+            return false;
+        };
         for &a in self.hsd.vtx_descs.slice(span) {
             self.gx.set_vtx_desc(a.attr, a.desc_type);
             if !(GX_VA_PNMTXIDX..=GX_VA_TEX7MTXIDX).contains(&a.attr) {
@@ -1258,6 +1269,7 @@ impl<'a> Ctx<'a> {
             }
         }
         self.hsd.prev_vtxdesc = Some(verts);
+        true
     }
 
     /// `HSD_ClearVtxDesc`.

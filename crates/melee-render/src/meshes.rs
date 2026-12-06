@@ -232,8 +232,8 @@ impl Meshes {
         pobjs: &melee_sim::hsd::pobj::PObjs,
     ) -> usize {
         use crate::gx::enums::{
-            GX_DIRECT, GX_VA_NBT, GX_VA_NRM, GX_VA_NULL, GX_VA_PNMTXIDX, GX_VA_POS,
-            GX_VA_TEX7MTXIDX, GX_VTXFMT0,
+            GX_DIRECT, GX_VA_NBT, GX_VA_NRM, GX_VA_PNMTXIDX, GX_VA_POS, GX_VA_TEX7MTXIDX,
+            GX_VTXFMT0,
         };
         type Todo = (Key, Box<[u32; 256]>, Vec<u8>, [Option<(DataRef, u8)>; 12]);
         let pool = &pobjs.pool;
@@ -252,30 +252,32 @@ impl Meshes {
             let mut gx = crate::gx::Gx::new();
             gx.clear_vtx_desc();
             let mut arrays = [None; 12];
-            let mut d = verts;
-            loop {
-                let attr = data.u32(d);
-                if attr == GX_VA_NULL {
-                    break;
+            if crate::hsd::for_each_vtx_desc(data, verts, |v| {
+                gx.set_vtx_desc(v.attr, v.desc_type);
+                if !(GX_VA_PNMTXIDX..=GX_VA_TEX7MTXIDX).contains(&v.attr) {
+                    gx.set_vtx_attr_fmt(GX_VTXFMT0, v.attr, v.comp_cnt, v.comp_type, v.frac);
                 }
-                gx.set_vtx_desc(attr, data.u32(d.at(4)));
-                if !(GX_VA_PNMTXIDX..=GX_VA_TEX7MTXIDX).contains(&attr) {
-                    gx.set_vtx_attr_fmt(
-                        GX_VTXFMT0,
-                        attr,
-                        data.u32(d.at(8)),
-                        data.u32(d.at(0xC)),
-                        data.u8(d.at(0x10)),
-                    );
-                }
-                if data.u32(d.at(4)) != GX_DIRECT {
-                    let a = if attr == GX_VA_NBT { GX_VA_NRM } else { attr };
+                if v.desc_type != GX_DIRECT {
+                    let a = if v.attr == GX_VA_NBT {
+                        GX_VA_NRM
+                    } else {
+                        v.attr
+                    };
                     let slot = a.wrapping_sub(GX_VA_POS) as usize;
-                    if let (Some(s), Some(base)) = (arrays.get_mut(slot), data.ptr(d.at(0x14))) {
-                        *s = Some((base, data.u16(d.at(0x12)) as u8));
+                    if let (Some(s), Some(off)) = (arrays.get_mut(slot), v.array_offset) {
+                        *s = Some((
+                            DataRef {
+                                archive: verts.archive,
+                                offset: off,
+                            },
+                            v.stride,
+                        ));
                     }
                 }
-                d = d.at(0x18);
+            })
+            .is_none()
+            {
+                continue;
             }
             let mut cp = Box::new([0u32; 256]);
             let g = &gx.data;
@@ -580,23 +582,32 @@ impl Meshes {
 
     /// Decodes `setupArrayDesc`'s vertex-array table (`verts`) into indexed slots.
     fn decode_named_arrays(data: &Archives, verts: DataRef) -> Option<NamedArrays> {
-        use crate::gx::enums::{GX_DIRECT, GX_VA_NBT, GX_VA_NRM, GX_VA_NULL, GX_VA_POS};
+        use crate::gx::enums::{GX_DIRECT, GX_VA_NBT, GX_VA_NRM, GX_VA_POS};
         let mut named = [None; 12];
-        let mut d = verts;
-        loop {
-            let attr = data.u32(d);
-            if attr == GX_VA_NULL {
-                break;
-            }
-            if data.u32(d.at(4)) != GX_DIRECT {
-                let a = if attr == GX_VA_NBT { GX_VA_NRM } else { attr };
+        let mut ok = true;
+        crate::hsd::for_each_vtx_desc(data, verts, |v| {
+            if v.desc_type != GX_DIRECT {
+                let a = if v.attr == GX_VA_NBT {
+                    GX_VA_NRM
+                } else {
+                    v.attr
+                };
                 if let Some(s) = named.get_mut(a.wrapping_sub(GX_VA_POS) as usize) {
-                    *s = Some((data.ptr(d.at(0x14))?, data.u16(d.at(0x12)) as u8));
+                    if let Some(off) = v.array_offset {
+                        *s = Some((
+                            DataRef {
+                                archive: verts.archive,
+                                offset: off,
+                            },
+                            v.stride,
+                        ));
+                    } else {
+                        ok = false;
+                    }
                 }
             }
-            d = d.at(0x18);
-        }
-        Some(named)
+        })?;
+        ok.then_some(named)
     }
 
     fn key_from_named_arrays(

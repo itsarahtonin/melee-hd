@@ -257,13 +257,57 @@ pub(crate) struct VtxDescCache {
     transient_start: Option<usize>,
 }
 
+/// Walks a bounded `HSD_VtxDescList` in `verts`'s archive, invoking `f` for each complete
+/// 24-byte attribute descriptor up to `GX_VA_NULL`. Returns `None` if the list reaches the end of
+/// the archive without `GX_VA_NULL` or has a truncated record.
+pub(crate) fn for_each_vtx_desc(
+    data: &melee_data::archive::Archives,
+    verts: DataRef,
+    mut f: impl FnMut(VtxAttr),
+) -> Option<()> {
+    let bytes = data.get(verts.archive).data();
+    let mut off = verts.offset as usize;
+    loop {
+        let attr_bytes = bytes.get(off..off.checked_add(4)?)?;
+        let attr = u32::from_be_bytes(attr_bytes.try_into().unwrap());
+        if attr == crate::gx::enums::GX_VA_NULL {
+            return Some(());
+        }
+        let rec = bytes.get(off..off.checked_add(0x18)?)?;
+        let desc_type = u32::from_be_bytes(rec[4..8].try_into().unwrap());
+        let array_offset = if desc_type != crate::gx::enums::GX_DIRECT {
+            let ptr_off = u32::try_from(off + 0x14).ok()?;
+            data.ptr(DataRef {
+                archive: verts.archive,
+                offset: ptr_off,
+            })
+            .map(|p| {
+                debug_assert_eq!(p.archive, verts.archive);
+                p.offset
+            })
+        } else {
+            None
+        };
+        f(VtxAttr {
+            attr,
+            desc_type,
+            comp_cnt: u32::from_be_bytes(rec[8..12].try_into().unwrap()),
+            comp_type: u32::from_be_bytes(rec[0xC..0x10].try_into().unwrap()),
+            frac: rec[0x10],
+            stride: u16::from_be_bytes([rec[0x12], rec[0x13]]) as u8,
+            array_offset,
+        });
+        off += 0x18;
+    }
+}
+
 impl VtxDescCache {
     #[inline]
     pub(crate) fn get_or_decode(
         &mut self,
         data: &melee_data::archive::Archives,
         verts: DataRef,
-    ) -> (usize, usize) {
+    ) -> Option<(usize, usize)> {
         if let Some(start) = self.transient_start.take() {
             self.attrs.truncate(start);
         }
@@ -271,11 +315,11 @@ impl VtxDescCache {
         if let Some((k, (start, len))) = self.last
             && k == key
         {
-            return (start as usize, len as usize);
+            return Some((start as usize, len as usize));
         }
         if let Some(&(start, len)) = self.map.get(&key) {
             self.last = Some((key, (start, len)));
-            return (start as usize, len as usize);
+            return Some((start as usize, len as usize));
         }
         if self.map.len() >= MAX_VTX_DESCS {
             self.map.clear();
@@ -283,31 +327,9 @@ impl VtxDescCache {
             self.last = None;
         }
         let start = self.attrs.len();
-        let mut d = verts;
-        loop {
-            let attr = data.u32(d);
-            if attr == crate::gx::enums::GX_VA_NULL {
-                break;
-            }
-            let desc_type = data.u32(d.at(4));
-            let array_offset = if desc_type != crate::gx::enums::GX_DIRECT {
-                data.ptr(d.at(0x14)).map(|p| {
-                    debug_assert_eq!(p.archive, verts.archive);
-                    p.offset
-                })
-            } else {
-                None
-            };
-            self.attrs.push(VtxAttr {
-                attr,
-                desc_type,
-                comp_cnt: data.u32(d.at(8)),
-                comp_type: data.u32(d.at(0xC)),
-                frac: data.u8(d.at(0x10)),
-                stride: data.u16(d.at(0x12)) as u8,
-                array_offset,
-            });
-            d = d.at(0x18);
+        if for_each_vtx_desc(data, verts, |a| self.attrs.push(a)).is_none() {
+            self.attrs.truncate(start);
+            return None;
         }
         let len = self.attrs.len() - start;
         if let (Ok(s), Ok(l)) = (u32::try_from(start), u16::try_from(len)) {
@@ -316,7 +338,7 @@ impl VtxDescCache {
         } else {
             self.transient_start = Some(start);
         }
-        (start, len)
+        Some((start, len))
     }
 
     #[inline]
@@ -765,25 +787,29 @@ mod vtx_desc_cache_tests {
         assert_eq!(id1, ArchiveId(0));
         assert_eq!(id2, ArchiveId(0));
 
-        let s1 = cache.get_or_decode(
-            &a1,
-            DataRef {
-                archive: id1,
-                offset: 0,
-            },
-        );
+        let s1 = cache
+            .get_or_decode(
+                &a1,
+                DataRef {
+                    archive: id1,
+                    offset: 0,
+                },
+            )
+            .expect("valid vtx desc");
         assert_eq!(cache.slice(s1).len(), 1);
         assert_eq!(cache.slice(s1)[0].stride, 12);
         assert_eq!(cache.slice(s1)[0].array_offset, Some(0x30));
 
         // Same (ArchiveId(0), offset 0) in a different Archive instance must miss via serial.
-        let s2 = cache.get_or_decode(
-            &a2,
-            DataRef {
-                archive: id2,
-                offset: 0,
-            },
-        );
+        let s2 = cache
+            .get_or_decode(
+                &a2,
+                DataRef {
+                    archive: id2,
+                    offset: 0,
+                },
+            )
+            .expect("valid vtx desc");
         assert_eq!(cache.slice(s2).len(), 1);
         assert_eq!(cache.slice(s2)[0].stride, 24);
         assert_eq!(cache.slice(s2)[0].array_offset, Some(0x40));
@@ -794,15 +820,68 @@ mod vtx_desc_cache_tests {
         }
         let mut a3 = Archives::default();
         let id3 = a3.add(make_vtx_archive(16, 0x38));
-        let s3 = cache.get_or_decode(
-            &a3,
-            DataRef {
-                archive: id3,
-                offset: 0,
-            },
-        );
+        let s3 = cache
+            .get_or_decode(
+                &a3,
+                DataRef {
+                    archive: id3,
+                    offset: 0,
+                },
+            )
+            .expect("valid vtx desc");
         assert_eq!(cache.slice(s3)[0].stride, 16);
         assert_eq!(cache.map.len(), 1);
+    }
+
+    #[test]
+    fn vtx_desc_cache_rejects_truncated_and_unterminated_lists() {
+        let make_raw_dat = |data: &[u8]| {
+            let mut file = vec![0u8; 0x20];
+            file.extend_from_slice(data);
+            let len = file.len() as u32;
+            file[..4].copy_from_slice(&len.to_be_bytes());
+            file[4..8].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            Archive::parse(&file).expect("valid DAT container")
+        };
+
+        // 1. Unterminated list reaching end of archive without GX_VA_NULL.
+        let mut unterminated = vec![0u8; 0x18];
+        unterminated[0..4].copy_from_slice(&9u32.to_be_bytes());
+        unterminated[4..8].copy_from_slice(&crate::gx::enums::GX_DIRECT.to_be_bytes());
+
+        // 2. Partial trailing descriptor (< 0x18 bytes).
+        let mut partial = vec![0u8; 0x10];
+        partial[0..4].copy_from_slice(&9u32.to_be_bytes());
+        partial[4..8].copy_from_slice(&crate::gx::enums::GX_DIRECT.to_be_bytes());
+
+        let mut archives = Archives::default();
+        let id_unterm = archives.add(make_raw_dat(&unterminated));
+        let id_partial = archives.add(make_raw_dat(&partial));
+        let mut cache = VtxDescCache::default();
+        assert!(
+            cache
+                .get_or_decode(
+                    &archives,
+                    DataRef {
+                        archive: id_unterm,
+                        offset: 0
+                    }
+                )
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_or_decode(
+                    &archives,
+                    DataRef {
+                        archive: id_partial,
+                        offset: 0
+                    }
+                )
+                .is_none()
+        );
+        assert!(cache.attrs.is_empty());
+        assert!(cache.map.is_empty());
     }
 
     #[test]
@@ -829,31 +908,37 @@ mod vtx_desc_cache_tests {
         let big_id = archives.add(big);
 
         let mut cache = VtxDescCache::default();
-        let _ = cache.get_or_decode(
-            &archives,
-            DataRef {
-                archive: small_id,
-                offset: 0,
-            },
-        );
+        let _ = cache
+            .get_or_decode(
+                &archives,
+                DataRef {
+                    archive: small_id,
+                    offset: 0,
+                },
+            )
+            .expect("small valid");
         let before = cache.attrs.len();
-        let span_big = cache.get_or_decode(
-            &archives,
-            DataRef {
-                archive: big_id,
-                offset: 0,
-            },
-        );
+        let span_big = cache
+            .get_or_decode(
+                &archives,
+                DataRef {
+                    archive: big_id,
+                    offset: 0,
+                },
+            )
+            .expect("big valid");
         assert_eq!(cache.slice(span_big).len(), count);
         assert!(cache.transient_start.is_some());
         // The next lookup truncates the transient oversized decode without losing cached entries.
-        let s_small = cache.get_or_decode(
-            &archives,
-            DataRef {
-                archive: small_id,
-                offset: 0,
-            },
-        );
+        let s_small = cache
+            .get_or_decode(
+                &archives,
+                DataRef {
+                    archive: small_id,
+                    offset: 0,
+                },
+            )
+            .expect("small cached");
         assert_eq!(cache.slice(s_small)[0].stride, 12);
         assert_eq!(cache.attrs.len(), before);
         assert!(cache.transient_start.is_none());
