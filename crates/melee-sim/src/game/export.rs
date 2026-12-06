@@ -1579,47 +1579,48 @@ pub fn effect(game: &Game, img: &mut Image, e: super::ef::EffectId) {
         return;
     }
     let o = &game.ef.effects[e.0];
-    let mut l = Lay::new(at, 0x2C);
-    {
-        let cx = Addrs { game, img };
-        l.put_word(at, cx.handle("EffectId", o.next.map(|n| n.0)));
-        l.put_word(at + 4, cx.handle("GObjId", o.gobj.map(|g| g.0)));
-        l.put_word(at + 8, cx.handle("GObjId", o.parent.map(|g| g.0)));
-        l.put_word(
-            at + 0xC,
-            cx.handle("JObjId", o.attach_jobj.map(|j| j.raw())),
+    Lay::with_scratch(at, 0x2C, |l| {
+        {
+            let cx = Addrs { game, img };
+            l.put_word(at, cx.handle("EffectId", o.next.map(|n| n.0)));
+            l.put_word(at + 4, cx.handle("GObjId", o.gobj.map(|g| g.0)));
+            l.put_word(at + 8, cx.handle("GObjId", o.parent.map(|g| g.0)));
+            l.put_word(
+                at + 0xC,
+                cx.handle("JObjId", o.attach_jobj.map(|j| j.raw())),
+            );
+            let ud = match o.left.user_data {
+                Held::Written => cx.handle("FighterId", o.user_data.map(|f| f.0)),
+                Held::Word(w) => Some(w),
+                Held::Unknown => None,
+            };
+            l.put_word(at + 0x14, ud);
+        }
+        l.u32(0x10, o.update.map_or(0, |u| u.addr()));
+        let p = [o.params.x, o.params.y, o.params.z];
+        for (i, f) in p.iter().enumerate() {
+            if o.param_known(i) {
+                l.f32(0x18 + 4 * i as u32, *f);
+            }
+        }
+        l.u16(0x24, o.lifetime);
+        l.bytes(
+            0x26,
+            &[
+                o.expire_flags as u8,
+                o.scale_flags,
+                o.state_flags,
+                o.is_async,
+            ],
         );
-        let ud = match o.left.user_data {
-            Held::Written => cx.handle("FighterId", o.user_data.map(|f| f.0)),
-            Held::Word(w) => Some(w),
-            Held::Unknown => None,
-        };
-        l.put_word(at + 0x14, ud);
-    }
-    l.u32(0x10, o.update.map_or(0, |u| u.addr()));
-    let p = [o.params.x, o.params.y, o.params.z];
-    for (i, f) in p.iter().enumerate() {
-        if o.param_known(i) {
-            l.f32(0x18 + 4 * i as u32, *f);
+        for (i, b) in o.left.unwritten.iter().enumerate() {
+            if let Some(b) = *b {
+                l.u8(0x2A + i as u32, b);
+            }
         }
-    }
-    l.u16(0x24, o.lifetime);
-    l.bytes(
-        0x26,
-        &[
-            o.expire_flags as u8,
-            o.scale_flags,
-            o.state_flags,
-            o.is_async,
-        ],
-    );
-    for (i, b) in o.left.unwritten.iter().enumerate() {
-        if let Some(b) = *b {
-            l.u8(0x2A + i as u32, b);
-        }
-    }
-    l.keep_render_target(&o.pixel_runs(), img.render_fill);
-    l.put(img);
+        l.keep_render_target(&o.pixel_runs(), img.render_fill);
+        l.put(img);
+    });
 }
 
 /// A deferred spawn (`EF_QueuedEffect`, 0x24), as its block goes back (`HSD_ObjFree`, or with
@@ -1640,18 +1641,19 @@ pub fn queued(game: &Game, img: &mut Image, q: super::ef::QueuedId) {
         Some(PosOffsetParam2) => &[o.params.x, o.params.y, o.params.z, o.extra1, o.extra2],
         _ => &[],
     };
-    let mut l = Lay::new(at, 0x24);
-    {
-        let cx = Addrs { game, img };
-        l.put_word(at, cx.handle("QueuedId", o.next.map(|n| n.0)));
-        l.put_word(at + 0xC, cx.handle("JObjId", o.jobj.map(|j| j.raw())));
-    }
-    l.u8(4, o.kind);
-    l.u32(8, o.gfx_id as u32);
-    l.f32s(0x10, words);
-    img.unclaim(at + 5, at + 8);
-    img.unclaim(at + 0x10 + 4 * words.len() as u32, at + 0x24);
-    l.put(img);
+    Lay::with_scratch(at, 0x24, |l| {
+        {
+            let cx = Addrs { game, img };
+            l.put_word(at, cx.handle("QueuedId", o.next.map(|n| n.0)));
+            l.put_word(at + 0xC, cx.handle("JObjId", o.jobj.map(|j| j.raw())));
+        }
+        l.u8(4, o.kind);
+        l.u32(8, o.gfx_id as u32);
+        l.f32s(0x10, words);
+        img.unclaim(at + 5, at + 8);
+        img.unclaim(at + 0x10 + 4 * words.len() as u32, at + 0x24);
+        l.put(img);
+    });
 }
 
 /// A fighter's animation buffer (`fighter_x59C_alloc_data`, 0x8000): the archives its loads

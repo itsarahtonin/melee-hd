@@ -1561,9 +1561,11 @@ impl Specializer {
         std::mem::take(&mut self.had_failures)
     }
 
-    /// Every uber pipeline asked for, made or not, in the order first asked for.
+    /// Every uber pipeline asked for that hasn't failed compilation, in the order first asked for.
     pub(crate) fn uber_keys(&self) -> impl Iterator<Item = &PipelineKey> {
-        self.uber_order.iter()
+        self.uber_order
+            .iter()
+            .filter(|k| !self.failed_uber.contains(k))
     }
 
     /// Takes those of `want` (specialized pipelines asked for, not made) that another renderer
@@ -1955,13 +1957,16 @@ impl Specializer {
         self.pipelines.get(&(key, id))?.as_ref()
     }
 
-    /// Every pipeline asked for, in the order first asked for: what it's made for
-    /// (`PipelineKey::pack`), then its uid.
+    /// Every pipeline asked for that hasn't failed compilation, in the order first asked for:
+    /// what it's made for (`PipelineKey::pack`), then its uid.
     pub(crate) fn keys(&self) -> Vec<Vec<u32>> {
         let mut seen = rustc_hash::FxHashSet::default();
         self.order
             .iter()
             .filter_map(|&(k, id)| {
+                if self.failed.contains(&(k, id)) {
+                    return None;
+                }
                 let uid = self.uids[id as usize].0;
                 if !seen.insert((k, uid)) {
                     return None;

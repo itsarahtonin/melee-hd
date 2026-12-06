@@ -60,6 +60,24 @@ impl Lay {
         self.pixels.clear();
     }
 
+    /// Runs `f` with a thread-local scratch [`Lay`] reset via [`Lay::reuse`] (avoiding per-object
+    /// heap allocations on warmed ticks), falling back to a fresh `Lay` if re-entrantly borrowed.
+    pub fn with_scratch<R>(at: u32, len: u32, f: impl FnOnce(&mut Lay) -> R) -> R {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Lay> = std::cell::RefCell::new(Lay::new(0, 0));
+        }
+        SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut lay) => {
+                lay.reuse(at, len);
+                f(&mut lay)
+            }
+            Err(_) => {
+                let mut lay = Lay::new(at, len);
+                f(&mut lay)
+            }
+        })
+    }
+
     /// An object made over the GPU's pixels (`runs`, offsets into it, as its creation found
     /// them, [`crate::hsd::image::Src::RenderTarget`]) keeps them where it holds the image's
     /// `fill` that its creation gave it: a byte laid as the fill, or one the layout leaves
@@ -75,7 +93,7 @@ impl Lay {
                     continue;
                 }
                 if self.pixels.is_empty() {
-                    self.pixels = vec![false; self.bytes.len()];
+                    self.pixels.resize(self.bytes.len(), false);
                 }
                 self.pixels[i] = true;
                 self.known[i] = false;
@@ -292,7 +310,7 @@ impl Lay {
 
     /// Writes the known bytes into the image, run by run, and the members it doesn't lay out
     /// as theirs ([`Lay::forget_as`]).
-    pub fn put(self, img: &mut Image) {
+    pub fn put(&self, img: &mut Image) {
         let pixel = |i: usize| self.pixels.get(i).copied().unwrap_or(false);
         let mut i = 0;
         while i < self.owners.len() {
@@ -1570,10 +1588,11 @@ pub fn generator(
 
 /// A list node (`HSD_SList`, 8): its next node and its data word.
 pub fn slist_node(img: &mut Image, at: u32, next: u32, data: u32) {
-    let mut l = Lay::new(at, 8);
-    l.u32(0, next);
-    l.u32(4, data);
-    l.put(img);
+    Lay::with_scratch(at, 8, |l| {
+        l.u32(0, next);
+        l.u32(4, data);
+        l.put(img);
+    });
 }
 
 /// A node of the generators waiting to be oriented (`hsd_8039F6CC`'s list): the next node and

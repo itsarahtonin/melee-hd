@@ -2051,9 +2051,17 @@ impl Session {
                             let bytes =
                                 &self.data.get(file.archive).data()[file.offset as usize + 4..];
                             let n = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                            let name = String::from_utf8_lossy(&bytes[..n]).into_owned();
-                            if !ring_models.contains(&name) {
-                                ring_models.push(name);
+                            let raw = &bytes[..n];
+                            if let Ok(s) = std::str::from_utf8(raw)
+                                && self.has_archive(s)
+                            {
+                                continue;
+                            }
+                            let name = String::from_utf8_lossy(raw);
+                            if !self.has_archive(&name)
+                                && !ring_models.iter().any(|m| m == name.as_ref())
+                            {
+                                ring_models.push(name.into_owned());
                             }
                         }
                     }
@@ -2070,10 +2078,20 @@ impl Session {
                         for delta in [-2i32, -1, 0, 1, 2] {
                             let idx = (sel + delta).rem_euclid(total_usize as i32) as usize;
                             let trophy = i32::from(g.order[idx]);
-                            if let Some(name) = trophy_model_name(&self.game, &self.data, trophy)
-                                && !ring_models.contains(&name)
+                            if let Some(raw) =
+                                trophy_model_name_bytes(&self.game, &self.data, trophy)
                             {
-                                ring_models.push(name);
+                                if let Ok(s) = std::str::from_utf8(raw)
+                                    && self.has_archive(s)
+                                {
+                                    continue;
+                                }
+                                let name = String::from_utf8_lossy(raw);
+                                if !self.has_archive(&name)
+                                    && !ring_models.iter().any(|m| m == name.as_ref())
+                                {
+                                    ring_models.push(name.into_owned());
+                                }
                             }
                         }
                     }
@@ -2926,12 +2944,12 @@ fn all_trophy_model_names(game: &Game, data: &Archives) -> Vec<String> {
     models
 }
 
-/// The trophy model archive name for `trophy` in `TyDataf.dat` (matching `Running::toy_model_file`).
-pub(crate) fn trophy_model_name(game: &Game, data: &Archives, trophy: i32) -> Option<String> {
+/// Borrowed trophy model archive name bytes for `trophy` in `TyDataf.dat` (no heap allocation).
+fn trophy_model_name_bytes<'a>(game: &Game, data: &'a Archives, trophy: i32) -> Option<&'a [u8]> {
     let dataf = game.ft.data.files.archive_id("TyDataf.dat")?;
     let a = data.get(dataf);
     let bytes = a.data();
-    let find_in = |table: &str, count: usize| -> Option<String> {
+    let find_in = |table: &str, count: usize| -> Option<&'a [u8]> {
         let at = a.public(table)? as usize;
         for i in 0..count {
             let off = at + 0x54 * i;
@@ -2939,17 +2957,22 @@ pub(crate) fn trophy_model_name(game: &Game, data: &Archives, trophy: i32) -> Op
             if id == trophy {
                 let raw = &bytes[off + 4..off + 0x24];
                 let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                return Some(String::from_utf8_lossy(&raw[..len]).into_owned());
+                return Some(&raw[..len]);
             }
         }
         None
     };
     if super::gm::language_setting_is_us()
-        && let Some(name) = find_in("tyModelFileUsTbl", 5)
+        && let Some(raw) = find_in("tyModelFileUsTbl", 5)
     {
-        return Some(name);
+        return Some(raw);
     }
     find_in("tyModelFileTbl", super::ty::TROPHY_COUNT)
+}
+
+/// The trophy model archive name for `trophy` in `TyDataf.dat` (matching `Running::toy_model_file`).
+pub(crate) fn trophy_model_name(game: &Game, data: &Archives, trophy: i32) -> Option<String> {
+    trophy_model_name_bytes(game, data, trophy).map(|raw| String::from_utf8_lossy(raw).into_owned())
 }
 
 /// Fast digest of `files.archives` (length + archive IDs) used to validate the non-state

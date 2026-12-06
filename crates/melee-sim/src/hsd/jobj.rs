@@ -1514,16 +1514,21 @@ pub fn load_joint(objs: &mut Objects, data: &Archives, joint: Option<DataRef>) -
 }
 
 /// Rejects an `INSTANCE` link `from -> target` that would create a cycle in the display graph
-/// (`HSD_JObjDispAll`), without rejecting wide acyclic trees or shared DAG subtrees and without
-/// heap allocation. Plain `child`/`next` links already form an acyclic tree (`load_sub`), so only
-/// `INSTANCE` joints need deduplication across shared branches while recursion tracks depth only.
+/// (`HSD_JObjDispAll`), without rejecting wide acyclic trees or shallow graphs with many
+/// `INSTANCE` nodes. Plain `child`/`next` links already form an acyclic tree (`load_sub`), while
+/// `INSTANCE` nodes are deduplicated in O(1) via reusable generation-stamped slot marks.
 fn assert_no_instance_cycle(objs: &Objects, from: JObjId, target: JObjId) {
+    thread_local! {
+        static MARKS: std::cell::RefCell<(Vec<u32>, u32)> =
+            const { std::cell::RefCell::new((Vec::new(), 0)) };
+    }
+
     fn walk(
         objs: &Objects,
         cur: JObjId,
         from: JObjId,
-        visited_inst: &mut [JObjId; MAX_JOBJ_LOAD_DEPTH],
-        vlen: &mut usize,
+        marks: &mut [u32],
+        stamp: u32,
         depth: usize,
     ) {
         assert_ne!(cur, from, "cyclic instance joint reference at {from:?}");
@@ -1532,30 +1537,38 @@ fn assert_no_instance_cycle(objs: &Objects, from: JObjId, target: JObjId) {
             "instance joint depth exceeds {MAX_JOBJ_LOAD_DEPTH} at {from:?}"
         );
         if objs.jobjs[cur].flags & INSTANCE != 0 {
-            if visited_inst[..*vlen].contains(&cur) {
+            let slot = cur.raw() as usize;
+            if marks[slot] == stamp {
                 return;
             }
-            assert!(
-                *vlen < MAX_JOBJ_LOAD_DEPTH,
-                "instance joint graph visits more than {MAX_JOBJ_LOAD_DEPTH} instance nodes at {from:?}"
-            );
-            visited_inst[*vlen] = cur;
-            *vlen += 1;
+            marks[slot] = stamp;
             if let Some(child) = objs.jobjs[cur].child {
-                walk(objs, child, from, visited_inst, vlen, depth + 1);
+                walk(objs, child, from, marks, stamp, depth + 1);
             }
         } else {
             let mut c = objs.jobjs[cur].child;
             while let Some(x) = c {
-                walk(objs, x, from, visited_inst, vlen, depth + 1);
+                walk(objs, x, from, marks, stamp, depth + 1);
                 c = objs.jobjs[x].next;
             }
         }
     }
 
-    let mut visited_inst = [target; MAX_JOBJ_LOAD_DEPTH];
-    let mut vlen = 0usize;
-    walk(objs, target, from, &mut visited_inst, &mut vlen, 0);
+    let slots = objs.jobjs.pool.len() as usize;
+    MARKS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let (marks, stamp) = &mut *state;
+        if marks.len() < slots {
+            marks.resize(slots, 0);
+        }
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            marks.fill(0);
+            *stamp = 1;
+        }
+        let s = *stamp;
+        walk(objs, target, from, marks, s, 0);
+    });
 }
 
 /// Points the joint's references and instance at the joints their descriptors name,
@@ -2571,6 +2584,22 @@ mod tests {
         let inst_wide = alloc(&mut objs);
         objs.jobjs[inst_wide].flags |= INSTANCE;
         assert_no_instance_cycle(&objs, inst_wide, wide_root);
+
+        // Shallow acyclic graph with >MAX_JOBJ_LOAD_DEPTH distinct INSTANCE nodes (520 instances
+        // pointing at `shared`) must also pass cleanly.
+        let inst_root = alloc(&mut objs);
+        let mut prev_inst = None;
+        for _ in 0..520 {
+            let inst = alloc(&mut objs);
+            objs.jobjs[inst].flags |= INSTANCE;
+            objs.jobjs[inst].child = Some(shared);
+            objs.jobjs[inst].next = prev_inst;
+            prev_inst = Some(inst);
+        }
+        objs.jobjs[inst_root].child = prev_inst;
+        let inst_many = alloc(&mut objs);
+        objs.jobjs[inst_many].flags |= INSTANCE;
+        assert_no_instance_cycle(&objs, inst_many, inst_root);
 
         // Self-cycle `a -> a` must panic.
         let self_cycle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

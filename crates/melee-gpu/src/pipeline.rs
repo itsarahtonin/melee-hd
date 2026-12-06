@@ -365,9 +365,14 @@ impl DrawPlan {
             notes |= 1 << 2;
         }
         // A z test before texturing still updates depth where the alpha test then fails: a
-        // depth pass, then color where depth now matches.
+        // depth pass, then color where depth now matches. Skip splitting when the depth compare is
+        // `NEVER` (0): the depth pass always rejects, so an `EQUAL` color pass would wrongly paint
+        // fragments matching the existing stored depth.
         let early = bits(state.bp[0x43], 6, 1) != 0;
-        let two_passes = early && base.depth_write && alpha_can_fail(state.bp[0xF3]);
+        let two_passes = early
+            && base.depth_write
+            && base.depth_compare != Some(0)
+            && alpha_can_fail(state.bp[0xF3]);
         let passes = if two_passes {
             [
                 PassPlan {
@@ -407,7 +412,8 @@ impl DrawPlan {
         let early = bits(state.bp[0x43], 6, 1) != 0;
         let zmode = state.bp[0x40];
         let depth_write = bits(zmode, 0, 1) != 0 && bits(zmode, 4, 1) != 0;
-        early && depth_write && alpha_can_fail(state.bp[0xF3])
+        let depth_never = bits(zmode, 1, 3) == 0;
+        early && depth_write && !depth_never && alpha_can_fail(state.bp[0xF3])
     }
 
     pub(crate) fn passes(&self) -> &[PassPlan] {

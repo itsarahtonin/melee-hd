@@ -948,6 +948,13 @@ impl Control {
             .clone()
     }
 
+    /// Returns whether the configured device target differs from `current_name` without cloning
+    /// `OutputOptions` on every 20 ms poll tick.
+    fn wants_device_poll(&self, current_name: &str) -> bool {
+        let opts = self.options.lock().unwrap_or_else(|e| e.into_inner());
+        opts.device.as_deref() != Some(current_name)
+    }
+
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -1358,11 +1365,11 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
             ctl.lost.store(false, Ordering::Relaxed);
             let options = ctl.options();
             let reopen = first.is_none();
-            let opened = cpal_device(&host, &options).and_then(|(device, name)| {
-                open_cpal(&device, &ring, &ctl, reopen).map(|o| (o, name))
+            let opened = cpal_device(&host, &options).and_then(|(device, name, id)| {
+                open_cpal(&device, &ring, &ctl, reopen).map(|o| (o, name, id))
             });
             match opened {
-                Ok(((stream, rate, buffer), name)) => {
+                Ok(((stream, rate, buffer), name, id)) => {
                     said = false;
                     ctl.opened.fetch_add(1, Ordering::Relaxed);
                     let info = Info {
@@ -1404,13 +1411,20 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
                             break;
                         }
                         let recheck = ctl.recheck.swap(false, Ordering::AcqRel);
-                        let opts = ctl.options();
-                        let poll = opts.device.as_deref() != Some(name.as_str());
-                        let look = recheck || (poll && looked.elapsed() >= Duration::from_secs(1));
+                        let look = recheck
+                            || (looked.elapsed() >= Duration::from_secs(1)
+                                && ctl.wants_device_poll(&name));
                         if look {
                             looked = Instant::now();
-                            let wanted = cpal_device(&host, &opts).map(|d| d.1);
-                            if wanted.as_deref() != Ok(name.as_str()) {
+                            let opts = ctl.options();
+                            let same = match cpal_device(&host, &opts) {
+                                Ok((_, wanted_name, wanted_id)) => match (&id, &wanted_id) {
+                                    (Some(a), Some(b)) => a == b,
+                                    _ => wanted_name == name,
+                                },
+                                Err(_) => false,
+                            };
+                            if !same {
                                 break;
                             }
                         }
@@ -1435,22 +1449,25 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
     })
 }
 
-/// The device `options` name while it's there, else the default, and its name.
+/// The device `options` name while it's there, else the default, its name, and its stable ID when
+/// the backend provides one.
 fn cpal_device(
     host: &cpal::Host,
     options: &OutputOptions,
-) -> Result<(cpal::Device, String), String> {
+) -> Result<(cpal::Device, String, Option<cpal::DeviceId>), String> {
     if let Some(want) = &options.device
         && let Ok(mut all) = host.output_devices()
         && let Some(d) = all.find(|d| device_name(d).as_deref() == Some(want.as_str()))
     {
-        return Ok((d, want.clone()));
+        let id = d.id().ok();
+        return Ok((d, want.clone(), id));
     }
     let d = host
         .default_output_device()
         .ok_or("no audio output device")?;
+    let id = d.id().ok();
     let name = device_name(&d).unwrap_or_else(|| "the default device".to_owned());
-    Ok((d, name))
+    Ok((d, name, id))
 }
 
 /// A device through cpal, shared, with buffers of about 5 ms where it allows that.
