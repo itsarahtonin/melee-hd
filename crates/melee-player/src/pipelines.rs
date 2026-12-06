@@ -492,8 +492,9 @@ fn rename_cache_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Exclusive advisory lock over the pipeline-list directory so concurrent player processes
-/// serialize read-merge-write updates to `pipelines.bin` and `specialized-pipelines.bin`.
+/// Non-blocking exclusive advisory lock over the pipeline-list directory so concurrent player
+/// processes serialize read-merge-write updates to `pipelines.bin` and `specialized-pipelines.bin`
+/// without ever stalling the player thread on a renderer switch.
 fn lock_list_dir(dir: &Path) -> Option<std::fs::File> {
     std::fs::create_dir_all(dir).ok()?;
     let file = std::fs::OpenOptions::new()
@@ -503,7 +504,7 @@ fn lock_list_dir(dir: &Path) -> Option<std::fs::File> {
         .truncate(false)
         .open(dir.join(".pipelines.lock"))
         .ok()?;
-    file.lock().ok()?;
+    file.try_lock().ok()?;
     Some(file)
 }
 
@@ -523,7 +524,9 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
     let Some(dir) = lists_dir() else {
         return summary;
     };
-    let _lock = lock_list_dir(&dir);
+    let Some(_lock) = lock_list_dir(&dir) else {
+        return summary;
+    };
     let on_disk = keys_path()
         .and_then(|p| std::fs::read(p).ok())
         .map_or_else(Vec::new, |b| pipeline_list(&b));
@@ -1090,6 +1093,18 @@ mod tests {
         );
         assert!(!stale_other.exists());
         assert!(same_pid.is_file() && unrelated.is_file());
+
+        // `lock_list_dir` is non-blocking so a contended lock never stalls a renderer switch.
+        let held = lock_list_dir(&dir).expect("acquire initial pipelines lock");
+        assert!(
+            lock_list_dir(&dir).is_none(),
+            "contended lock_list_dir must return None immediately instead of blocking"
+        );
+        drop(held);
+        assert!(
+            lock_list_dir(&dir).is_some(),
+            "lock_list_dir must succeed again once the lock is released"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

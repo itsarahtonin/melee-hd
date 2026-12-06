@@ -341,6 +341,11 @@ fn poll_resets_hard_ffw_between_replays_and_poll_wait_is_nonblocking() {
     partial_mid_gecko[11..15].copy_from_slice(&0u32.to_be_bytes());
     let mut partial = full[..65536.min(15 + raw_len)].to_vec();
     partial[11..15].copy_from_slice(&0u32.to_be_bytes());
+    // `fox-fox-fd.slp` carries `playedOn: "ssbm-rs"` metadata (which switches `replay_fp` from
+    // `Slippi` to `Hardware`), whereas a live Slippi mirror stream boots without metadata under
+    // `FpMode::Slippi` and finalizes with Dolphin metadata (`playedOn: "dolphin"`).
+    let mut full_live = full[..15 + raw_len].to_vec();
+    full_live.extend_from_slice(b"U\x08metadata{U\x08playedOnSU\x07dolphin}}");
     let slp_a = dir.join("live.slp");
     let slp_b = dir.join("next.slp");
     std::fs::write(&slp_a, &partial_mid_gecko).unwrap();
@@ -381,10 +386,12 @@ fn poll_resets_hard_ffw_between_replays_and_poll_wait_is_nonblocking() {
         target,
         t0 + crate::comm::PATIENCE + std::time::Duration::from_millis(1)
     ));
-    // Now append full file bytes and verify incremental refresh picks up target frame.
-    std::fs::write(&slp_a, &full).unwrap();
+    // Now append full live stream bytes (with compatible Dolphin EOF metadata) and verify
+    // incremental refresh picks up target frame and metadata.
+    std::fs::write(&slp_a, &full_live).unwrap();
     assert!(player.poll_wait(&mut arc_a, target, t0));
     assert!(arc_a.frames.get(&target).is_some_and(|f| f.complete));
+    assert_eq!(arc_a.played_on.as_deref(), Some("dolphin"));
 
     // Switch to normal replay B while mirror replay A still had hard_ffw == true: hard_ffw must
     // reset to false for replay B!

@@ -54,33 +54,55 @@ impl EmergencySaver {
         drains.push(drain);
     }
 
-    /// Flushes every live session recording, saves every in-progress Slippi replay, and waits up
-    /// to 2 seconds for queued background replay saves to finish before returning.
+    /// Flushes every live session recording, saves every in-progress Slippi replay, and waits for
+    /// queued background replay saves under one unified 2-second deadline, running filesystem
+    /// writes off the watchdog thread so a stalled volume can never prevent process termination.
     pub fn save_all(&self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
         let sessions = self
             .sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        for s in sessions {
-            s.flush();
-        }
         let replays = self
             .replays
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        for r in replays {
-            r.save();
-        }
         let drains = self
             .drains
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        if !sessions.is_empty() || !replays.is_empty() {
+            let (done_tx, done_rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("watchdog save".into())
+                .spawn(move || {
+                    for s in sessions {
+                        s.flush();
+                    }
+                    for r in replays {
+                        r.save();
+                    }
+                    let _ = done_tx.send(());
+                }) {
+                Ok(_) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        let _ = done_rx.recv_timeout(left);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("watchdog emergency save could not spawn helper thread: {e}");
+                }
+            }
+        }
         for d in drains {
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
             let _ = d.wait(left);
         }
     }
@@ -1370,9 +1392,13 @@ impl Shown {
     }
 
     /// Clears any cached display refresh grid after the window moves to another monitor or
-    /// changes refresh rate ([`crate::feedback::Feedback::reset_grid`]).
+    /// changes refresh rate ([`crate::feedback::Feedback::reset_grid`]) and prevents already
+    /// buffered pre-move feedback samples from steering pacing while keeping their log timestamps.
     pub fn reset_feedback_grid(&mut self) {
         self.feedback.reset_grid();
+        for d in &mut self.displayed {
+            d.steers_pacing = false;
+        }
     }
 
     /// The display's refresh period while it's known to be fixed, else None: a frame's time can
@@ -2730,12 +2756,29 @@ mod tests {
         let tex = frame_texture(&gpu, w, h, &rgba);
         let frame = melee_gpu::Frame::from_texture(w, h, tex);
         let mut off = Offscreen::new(&gpu, w, h);
+        let mut last_sub = None;
         for _ in 0..3 {
-            assert!(off.present_queued(&gpu, &frame).is_some());
+            let sub = off.present_queued(&gpu, &frame);
+            assert!(sub.is_some());
+            last_sub = sub;
         }
-        let _ = melee_gpu::lost::wait(&gpu.device);
+        let _ = gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: last_sub,
+            timeout: Some(Duration::from_secs(2)),
+        });
         if gpu.timer.is_some() {
-            let times = gpu.gpu_times();
+            // On the shared test device, another parallel test's `device.poll` can handle this
+            // readback and dispatch our `map_async` callback right after `poll` releases its
+            // internal lock; retry briefly so callback delivery never flakes.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut times = gpu.gpu_times();
+            while times.is_empty() && Instant::now() < deadline {
+                let _ = melee_gpu::lost::poll(&gpu.device, wgpu::PollType::Poll);
+                times = gpu.gpu_times();
+                if times.is_empty() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             assert!(
                 !times.is_empty(),
                 "single-submit Offscreen::present_queued must resolve and map GPU timestamps"

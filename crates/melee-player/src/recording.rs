@@ -5,7 +5,8 @@
 //! on (design call 12 of docs/milestone-7.md: off by default, as Slippi's own tools read only
 //! `.slp`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,6 +21,32 @@ pub struct Recording {
     compress: bool,
     started: SystemTime,
     local: [u32; 6],
+}
+
+/// Probes that `dir` exists (creating it if needed) and actually accepts new file creation so an
+/// existing read-only or ACL-denied directory fails fast before serializing and compressing a
+/// replay.
+fn probe_dir_writable(dir: &Path) -> Result<(), String> {
+    static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".melee-hd-probe-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&probe);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
 }
 
 impl Recording {
@@ -37,6 +64,7 @@ impl Recording {
     }
 
     /// Writes the recording, unless nothing was recorded: the file's path.
+    #[cfg(test)]
     pub fn save(&self, r: &Recorder) -> Result<Option<PathBuf>, String> {
         if r.last_frame().is_none() {
             return Ok(None);
@@ -49,10 +77,12 @@ impl Recording {
         if raw.is_empty() {
             return Ok(None);
         }
-        // Probe/create the target directory BEFORE serializing and compressing the replay so an
-        // unwritable folder fails fast instead of recompressing retained failed jobs on every
-        // match end.
-        std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        probe_dir_writable(&self.dir)?;
+        let (file, ext) = self.encode_raw(raw, meta);
+        self.write_encoded_in(&self.dir, &file, ext).map(Some)
+    }
+
+    fn encode_raw(&self, raw: &[u8], meta: &Metadata) -> (Vec<u8>, &'static str) {
         let mut file = melee_slippi::write::slp(raw, meta);
         let mut ext = "slp";
         if self.compress {
@@ -62,16 +92,21 @@ impl Recording {
                 Err(e) => eprintln!("the replay is saved uncompressed: {e}"),
             }
         }
+        (file, ext)
+    }
+
+    fn write_encoded_in(&self, dir: &Path, file: &[u8], ext: &str) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let name = melee_slippi::write::file_name(self.local);
         let stem = name.trim_end_matches(".slp");
         // Two matches started in the same second keep both, compressed or not.
         let taken = |s: &str| {
             ["slp", melee_slippi::slpz::EXTENSION]
                 .iter()
-                .any(|x| self.dir.join(format!("{s}.{x}")).exists())
+                .any(|x| dir.join(format!("{s}.{x}")).exists())
         };
         let mut n = 0usize;
-        let path = loop {
+        loop {
             let base = if n == 0 {
                 stem.to_owned()
             } else {
@@ -81,14 +116,13 @@ impl Recording {
             if taken(&base) {
                 continue;
             }
-            let candidate = self.dir.join(format!("{base}.{ext}"));
-            match melee_slippi::write::write_atomic_new(&candidate, &file) {
-                Ok(()) => break candidate,
+            let candidate = dir.join(format!("{base}.{ext}"));
+            match melee_slippi::write::write_atomic_new(&candidate, file) {
+                Ok(()) => return Ok(candidate),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("{}: {e}", candidate.display())),
             }
-        };
-        Ok(Some(path))
+        }
     }
 }
 
@@ -103,6 +137,13 @@ enum SaveJob {
         raw: Vec<u8>,
         meta: Metadata,
     },
+    /// Already serialized (and compressed when requested) replay bytes cached for retries and
+    /// recovery so a failed write never re-serializes or re-compresses.
+    Built {
+        recording: Recording,
+        bytes: Vec<u8>,
+        ext: &'static str,
+    },
     #[cfg(test)]
     Delay(Duration),
 }
@@ -111,56 +152,103 @@ enum SaveJob {
 /// accumulate unbounded memory over a long session.
 const MAX_FAILED_JOBS: usize = 16;
 
+fn recovery_dir() -> PathBuf {
+    std::env::temp_dir().join("melee-hd-unsaved-replays")
+}
+
 impl SaveJob {
-    fn try_run(&self) -> Result<Option<PathBuf>, String> {
+    /// Drops any 12 MiB `Box<Recorder>` pre-reserve before retaining a failed job so retained
+    /// failures hold only the exact recorded bytes.
+    fn into_compact(self) -> Self {
         match self {
             SaveJob::Recorder {
                 recording,
                 recorder,
-            } => recording.save(recorder),
+            } => {
+                let raw = recorder.raw().to_vec();
+                let meta = Metadata::of(&recorder, recording.started);
+                SaveJob::Raw {
+                    recording,
+                    raw,
+                    meta,
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn try_run(&mut self) -> Result<Option<PathBuf>, String> {
+        self.try_run_in(None)
+    }
+
+    /// Last-resort fallback into the OS temp folder when the configured replay folder stays
+    /// unwritable at shutdown or watchdog exit.
+    fn try_run_recovery(&mut self) -> Result<Option<PathBuf>, String> {
+        let dir = recovery_dir();
+        self.try_run_in(Some(&dir))
+    }
+
+    fn try_run_in(&mut self, override_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+        match self {
+            SaveJob::Built {
+                recording,
+                bytes,
+                ext,
+            } => {
+                let dir = override_dir.unwrap_or(&recording.dir);
+                recording.write_encoded_in(dir, bytes, ext).map(Some)
+            }
+            SaveJob::Recorder {
+                recording,
+                recorder,
+            } => {
+                if recorder.last_frame().is_none() {
+                    return Ok(None);
+                }
+                let dir = override_dir.unwrap_or(&recording.dir);
+                probe_dir_writable(dir)?;
+                let meta = Metadata::of(recorder, recording.started);
+                let (bytes, ext) = recording.encode_raw(recorder.raw(), &meta);
+                let recording = recording.clone();
+                *self = SaveJob::Built {
+                    recording,
+                    bytes,
+                    ext,
+                };
+                self.try_run_in(override_dir)
+            }
             SaveJob::Raw {
                 recording,
                 raw,
                 meta,
-            } => recording.save_raw(raw, meta),
+            } => {
+                if raw.is_empty() {
+                    return Ok(None);
+                }
+                let dir = override_dir.unwrap_or(&recording.dir);
+                probe_dir_writable(dir)?;
+                let (bytes, ext) = recording.encode_raw(raw, meta);
+                let recording = recording.clone();
+                *self = SaveJob::Built {
+                    recording,
+                    bytes,
+                    ext,
+                };
+                self.try_run_in(override_dir)
+            }
             #[cfg(test)]
             SaveJob::Delay(d) => {
-                std::thread::sleep(*d);
+                if override_dir.is_none() {
+                    std::thread::sleep(*d);
+                }
                 Ok(None)
             }
         }
     }
 
-    /// Last-resort fallback into the OS temp folder when the configured replay folder stays
-    /// unwritable at shutdown or watchdog exit.
-    fn try_run_recovery(&self) -> Result<Option<PathBuf>, String> {
-        let dir = std::env::temp_dir().join("melee-hd-unsaved-replays");
-        match self {
-            SaveJob::Recorder {
-                recording,
-                recorder,
-            } => {
-                let mut rec = recording.clone();
-                rec.dir = dir;
-                rec.save(recorder)
-            }
-            SaveJob::Raw {
-                recording,
-                raw,
-                meta,
-            } => {
-                let mut rec = recording.clone();
-                rec.dir = dir;
-                rec.save_raw(raw, meta)
-            }
-            #[cfg(test)]
-            SaveJob::Delay(_) => Ok(None),
-        }
-    }
-
     /// Runs the save with short bounded retries on transient I/O errors; returns `Some(self)` if
     /// all immediate attempts failed so the caller can retain it for later retry/recovery.
-    fn run_with_retries(self) -> Option<Self> {
+    fn run_with_retries(mut self) -> Option<Self> {
         let delays = [
             Duration::ZERO,
             Duration::from_millis(50),
@@ -185,7 +273,16 @@ impl SaveJob {
     }
 }
 
-fn recover_evicted(job: SaveJob) {
+#[derive(Default)]
+struct SaverState {
+    pending: usize,
+    failed: Vec<SaveJob>,
+    /// True while a single owner (background worker, `finish()`, or `ReplayDrain::wait` helper)
+    /// is actively running final recovery on taken failed jobs.
+    recovering: bool,
+}
+
+fn recover_evicted(mut job: SaveJob) {
     match job.try_run_recovery() {
         Ok(Some(path)) => eprintln!(
             "failed replay queue full; recovered oldest replay to {}",
@@ -198,15 +295,16 @@ fn recover_evicted(job: SaveJob) {
     }
 }
 
-fn push_failed(failed: &Mutex<Vec<SaveJob>>, job: SaveJob) {
+fn push_failed(state: &Arc<(Mutex<SaverState>, Condvar)>, job: SaveJob) {
+    let job = job.into_compact();
     let evicted = {
-        let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
-        let evicted = if list.len() >= MAX_FAILED_JOBS {
-            Some(list.remove(0))
+        let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+        let evicted = if guard.failed.len() >= MAX_FAILED_JOBS {
+            Some(guard.failed.remove(0))
         } else {
             None
         };
-        list.push(job);
+        guard.failed.push(job);
         evicted
     };
     if let Some(old) = evicted {
@@ -214,23 +312,13 @@ fn push_failed(failed: &Mutex<Vec<SaveJob>>, job: SaveJob) {
     }
 }
 
-fn retry_failed_jobs(
-    failed: &Mutex<Vec<SaveJob>>,
-    pending: Option<&Arc<(Mutex<usize>, Condvar)>>,
+fn run_recovery_jobs(
+    state: &Arc<(Mutex<SaverState>, Condvar)>,
+    jobs: Vec<SaveJob>,
     recovery_fallback: bool,
 ) {
-    // Keep recovery work counted as pending BEFORE taking jobs from `failed` so a concurrent
-    // `ReplayDrain::wait` never observes `pending == 0 && failed.is_empty()` mid-write.
-    let _guard = pending.map(PendingGuard::new);
-    let jobs = {
-        let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
-        std::mem::take(&mut *list)
-    };
-    if jobs.is_empty() {
-        return;
-    }
     let mut still_failed = Vec::new();
-    for job in jobs {
+    for mut job in jobs {
         match job.try_run() {
             Ok(Some(path)) => eprintln!("saved the replay {}", path.display()),
             Ok(None) => {}
@@ -252,19 +340,19 @@ fn retry_failed_jobs(
                         }
                     }
                 } else {
-                    still_failed.push(job);
+                    still_failed.push(job.into_compact());
                 }
             }
         }
     }
     let mut evicted = Vec::new();
     if !still_failed.is_empty() {
-        let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
         for job in still_failed {
-            if list.len() >= MAX_FAILED_JOBS {
-                evicted.push(list.remove(0));
+            if guard.failed.len() >= MAX_FAILED_JOBS {
+                evicted.push(guard.failed.remove(0));
             }
-            list.push(job);
+            guard.failed.push(job);
         }
     }
     for old in evicted {
@@ -272,22 +360,72 @@ fn retry_failed_jobs(
     }
 }
 
-struct PendingGuard(Arc<(Mutex<usize>, Condvar)>);
+fn retry_failed_jobs(state: &Arc<(Mutex<SaverState>, Condvar)>, recovery_fallback: bool) {
+    let (jobs, _pending_guard, _recovering_guard) = {
+        let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.recovering || guard.failed.is_empty() {
+            return;
+        }
+        let jobs = std::mem::take(&mut guard.failed);
+        if recovery_fallback {
+            guard.recovering = true;
+            (jobs, None, Some(RecoveringGuard(Arc::clone(state))))
+        } else {
+            guard.pending += 1;
+            (jobs, Some(PendingGuard(Arc::clone(state))), None)
+        }
+    };
+    run_recovery_jobs(state, jobs, recovery_fallback);
+}
+
+struct PendingGuard(Arc<(Mutex<SaverState>, Condvar)>);
 
 impl PendingGuard {
-    fn new(pending: &Arc<(Mutex<usize>, Condvar)>) -> Self {
-        let mut count = pending.0.lock().unwrap_or_else(|p| p.into_inner());
-        *count += 1;
-        Self(Arc::clone(pending))
+    fn new(state: &Arc<(Mutex<SaverState>, Condvar)>) -> Self {
+        let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending += 1;
+        Self(Arc::clone(state))
     }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        let mut count = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
-        *count = count.saturating_sub(1);
-        if *count == 0 {
+        let mut guard = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending = guard.pending.saturating_sub(1);
+        if guard.pending == 0 && !guard.recovering {
             self.0.1.notify_all();
+        }
+    }
+}
+
+struct RecoveringGuard(Arc<(Mutex<SaverState>, Condvar)>);
+
+impl Drop for RecoveringGuard {
+    fn drop(&mut self) {
+        let mut guard = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.recovering = false;
+        self.0.1.notify_all();
+    }
+}
+
+struct RecoveryHandoff {
+    state: Arc<(Mutex<SaverState>, Condvar)>,
+    jobs: Vec<SaveJob>,
+}
+
+impl RecoveryHandoff {
+    fn take(&mut self) -> Vec<SaveJob> {
+        std::mem::take(&mut self.jobs)
+    }
+}
+
+impl Drop for RecoveryHandoff {
+    fn drop(&mut self) {
+        if !self.jobs.is_empty() {
+            let mut guard = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+            let mut restored = std::mem::take(&mut self.jobs);
+            restored.append(&mut guard.failed);
+            guard.failed = restored;
         }
     }
 }
@@ -296,70 +434,73 @@ impl Drop for PendingGuard {
 /// retries any retained failed jobs before the GPU hang watchdog terminates the process.
 #[derive(Clone)]
 pub struct ReplayDrain {
-    pending: Weak<(Mutex<usize>, Condvar)>,
-    failed: Weak<Mutex<Vec<SaveJob>>>,
+    state: Weak<(Mutex<SaverState>, Condvar)>,
 }
 
 impl ReplayDrain {
     /// Whether the owning [`BackgroundSaver`] is still alive.
     pub fn alive(&self) -> bool {
-        self.pending.strong_count() > 0
+        self.state.strong_count() > 0
     }
 
-    /// Waits up to `timeout` for all queued replay saves to reach 0, then retries any failed jobs
-    /// (with temp-dir recovery fallback if the configured replay directory is still unwritable).
+    /// Waits up to `timeout` for all queued replay saves and any active final recovery to finish,
+    /// then claims and dispatches remaining failed jobs onto a bounded helper thread (never
+    /// performing synchronous filesystem I/O on the watchdog thread).
     pub fn wait(&self, timeout: Duration) -> bool {
-        let Some(pending) = self.pending.upgrade() else {
+        let Some(state) = self.state.upgrade() else {
             return true;
         };
         let deadline = Instant::now() + timeout;
-        let mut count = pending.0.lock().unwrap_or_else(|p| p.into_inner());
-        let mut drained = true;
-        while *count > 0 {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                drained = false;
-                break;
-            };
-            let (guard, res) = pending
-                .1
-                .wait_timeout(count, left)
-                .unwrap_or_else(|p| p.into_inner());
-            count = guard;
-            if res.timed_out() && *count > 0 {
-                drained = false;
-                break;
-            }
-        }
-        drop(count);
-        if let Some(failed) = self.failed.upgrade() {
-            let has_failed = !failed.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
-            if has_failed {
+        let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            while guard.pending > 0 || guard.recovering {
                 let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                     return false;
                 };
-                // Run final recovery on a helper thread bounded by `deadline` so an unresponsive
-                // replay directory can never trap the GPU hang watchdog past its timeout.
-                let (done_tx, done_rx) = mpsc::channel();
-                let failed_clone = Arc::clone(&failed);
-                let pending_clone = Arc::clone(&pending);
-                match std::thread::Builder::new()
-                    .name("replay recovery".into())
-                    .spawn(move || {
-                        retry_failed_jobs(&failed_clone, Some(&pending_clone), true);
-                        let _ = done_tx.send(());
-                    }) {
-                    Ok(_) => {
-                        if done_rx.recv_timeout(left).is_err() {
-                            drained = false;
-                        }
-                    }
-                    Err(_) => {
-                        retry_failed_jobs(&failed, Some(&pending), true);
-                    }
+                let (next, res) = state
+                    .1
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(|p| p.into_inner());
+                guard = next;
+                if res.timed_out() && (guard.pending > 0 || guard.recovering) {
+                    return false;
+                }
+            }
+            if guard.failed.is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            // Atomically claim single-owner final recovery BEFORE releasing the lock so neither
+            // `BackgroundSaver::finish()` nor another drain can race or return mid-write.
+            let jobs = std::mem::take(&mut guard.failed);
+            guard.recovering = true;
+            drop(guard);
+            let recovering = RecoveringGuard(Arc::clone(&state));
+            let mut handoff = RecoveryHandoff {
+                state: Arc::clone(&state),
+                jobs,
+            };
+            let state_clone = Arc::clone(&state);
+            match std::thread::Builder::new()
+                .name("replay recovery".into())
+                .spawn(move || {
+                    let _guard = recovering;
+                    let jobs = handoff.take();
+                    run_recovery_jobs(&state_clone, jobs, true);
+                }) {
+                Ok(_) => {
+                    guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+                }
+                Err(e) => {
+                    // `handoff` and `recovering` drop on spawn error, restoring `jobs` and
+                    // clearing `recovering` without blocking the watchdog thread.
+                    eprintln!("watchdog replay recovery could not spawn helper thread: {e}");
+                    return false;
                 }
             }
         }
-        drained
     }
 }
 
@@ -370,16 +511,14 @@ impl ReplayDrain {
 pub struct BackgroundSaver {
     tx: Option<mpsc::Sender<(SaveJob, PendingGuard)>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    pending: Arc<(Mutex<usize>, Condvar)>,
-    failed: Arc<Mutex<Vec<SaveJob>>>,
+    state: Arc<(Mutex<SaverState>, Condvar)>,
 }
 
 impl BackgroundSaver {
     /// Weak handle for the GPU hang watchdog to wait for queued replay writes before exiting.
     pub fn waiter(&self) -> ReplayDrain {
         ReplayDrain {
-            pending: Arc::downgrade(&self.pending),
-            failed: Arc::downgrade(&self.failed),
+            state: Arc::downgrade(&self.state),
         }
     }
 
@@ -428,44 +567,52 @@ impl BackgroundSaver {
 
     #[cfg(test)]
     pub(crate) fn pending_count(&self) -> usize {
-        *self.pending.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
     }
 
     #[cfg(test)]
     pub(crate) fn failed_count(&self) -> usize {
-        self.failed.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .failed
+            .len()
     }
 
     fn enqueue(&mut self, job: SaveJob, live: Option<&LiveSlot>) {
         // Increment `pending` BEFORE clearing `live` so EmergencySaver always sees at least one
         // live copy or an active pending drain at every instant during handoff.
-        let guard = PendingGuard::new(&self.pending);
+        let guard = PendingGuard::new(&self.state);
         if let Some(slot) = live {
             slot.clear();
         }
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel::<(SaveJob, PendingGuard)>();
-            let failed = Arc::clone(&self.failed);
-            let pending = Arc::clone(&self.pending);
+            let state = Arc::clone(&self.state);
             match std::thread::Builder::new()
                 .name("replay saver".into())
                 .spawn(move || {
                     while let Ok((job, _guard)) = rx.recv() {
-                        retry_failed_jobs(&failed, Some(&pending), false);
+                        retry_failed_jobs(&state, false);
                         if let Some(job) = job.run_with_retries() {
-                            push_failed(&failed, job);
+                            push_failed(&state, job);
                         }
                     }
-                    retry_failed_jobs(&failed, Some(&pending), true);
+                    retry_failed_jobs(&state, true);
                 }) {
                 Ok(handle) => {
                     self.tx = Some(tx);
                     self.thread = Some(handle);
                 }
                 Err(_) => {
-                    retry_failed_jobs(&self.failed, Some(&self.pending), false);
+                    retry_failed_jobs(&self.state, false);
                     if let Some(job) = job.run_with_retries() {
-                        push_failed(&self.failed, job);
+                        push_failed(&self.state, job);
                     }
                     return;
                 }
@@ -474,24 +621,32 @@ impl BackgroundSaver {
         if let Some(tx) = &self.tx
             && let Err(mpsc::SendError((job, _guard))) = tx.send((job, guard))
         {
-            retry_failed_jobs(&self.failed, Some(&self.pending), false);
+            retry_failed_jobs(&self.state, false);
             if let Some(job) = job.run_with_retries() {
-                push_failed(&self.failed, job);
+                push_failed(&self.state, job);
             }
         }
     }
 
-    /// Drains all queued replay saves, retries any retained failed saves (with recovery fallback),
-    /// and waits for the background thread to finish.
+    /// Drains all queued replay saves, runs or joins single-owner final recovery (with temp-dir
+    /// fallback), and waits until every in-flight write has finished before returning.
     pub fn finish(&mut self) {
-        // Hold a pending guard across worker shutdown and final recovery so a concurrent
-        // `ReplayDrain::wait` never sees `pending == 0 && failed.is_empty()` mid-recovery.
-        let _shutdown_guard = PendingGuard::new(&self.pending);
+        // Hold a pending guard across worker shutdown and final recovery handoff so a concurrent
+        // `ReplayDrain::wait` never sees `pending == 0 && !recovering && failed.is_empty()`
+        // mid-shutdown.
+        let shutdown_guard = PendingGuard::new(&self.state);
         self.tx = None;
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        retry_failed_jobs(&self.failed, Some(&self.pending), true);
+        retry_failed_jobs(&self.state, true);
+        drop(shutdown_guard);
+        // If a concurrent `ReplayDrain::wait` helper already claimed final recovery before
+        // `finish()` ran, wait for that shared recovery operation to complete before returning.
+        let mut guard = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+        while guard.pending > 0 || guard.recovering {
+            guard = self.state.1.wait(guard).unwrap_or_else(|p| p.into_inner());
+        }
     }
 }
 
@@ -807,7 +962,7 @@ mod tests {
             .join("Game_20990102T030405.slp");
         let _ = std::fs::remove_file(&recovered_path);
 
-        let failed: Mutex<Vec<SaveJob>> = Mutex::new(Vec::new());
+        let state = Arc::new((Mutex::new(SaverState::default()), Condvar::new()));
         for i in 0..=MAX_FAILED_JOBS {
             let local = if i == 0 {
                 oldest_local
@@ -831,9 +986,9 @@ mod tests {
                     playback_note: None,
                 },
             };
-            push_failed(&failed, job);
+            push_failed(&state, job);
         }
-        assert_eq!(failed.lock().unwrap().len(), MAX_FAILED_JOBS);
+        assert_eq!(state.0.lock().unwrap().failed.len(), MAX_FAILED_JOBS);
         assert!(
             recovered_path.is_file(),
             "evicted oldest failed job must recover to {}",

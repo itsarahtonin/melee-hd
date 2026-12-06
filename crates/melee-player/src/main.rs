@@ -1740,8 +1740,10 @@ impl App {
         if let Some(t) = target {
             self.on_screen.sent(shown.number, t, paced);
         }
-        if self.inflight.len() >= 64 {
-            self.inflight.pop_front();
+        if self.inflight.len() >= 64
+            && let Some(old) = self.inflight.pop_front()
+        {
+            self.retire_inflight(old);
         }
         self.inflight.push_back(InFlight {
             id,
@@ -1752,6 +1754,68 @@ impl App {
             done_at: None,
         });
         id
+    }
+
+    /// Processes a completed `InFlight` frame in submission order: updates `frame_lead`, `jit`,
+    /// `on_screen`, and marks its latency log row complete.
+    fn finish_inflight(&mut self, f: InFlight) {
+        let id = f.id;
+        let at = f.done_at.expect("completed");
+        let shown = match (self.waits, self.grid, f.target) {
+            (true, Some(g), Some(t)) => jit::shown_at(g, t, at),
+            (true, Some(g), None) => g.at_or_after(at + jit::LATCH),
+            _ => at,
+        };
+        // By how much the frame missed its refresh, if it did.
+        let late = if f.paced {
+            self.frame_lead.add(at.saturating_duration_since(f.start));
+            let period = self.pacer.as_ref().map_or(Duration::ZERO, |p| p.refresh());
+            f.target.map(|t| {
+                let late = jit::missed_by(self.grid, t, at, period);
+                self.jit.counts.targeted += 1;
+                if late.is_some() {
+                    self.jit.counts.missed += 1;
+                    self.frame_lead.missed();
+                } else {
+                    self.frame_lead.met();
+                }
+                late
+            })
+        } else {
+            // One frame a tick's schedule takes the late refresh itself
+            // ([`jit::Scheduler::ready`]): only whether it missed matters here.
+            (self.jit.ready(f.start, f.target, at, self.grid)).map(|m| m.then_some(Duration::ZERO))
+        };
+        let missed = late.map(|l| l.is_some());
+        // A paced frame that missed: the frames queued behind it are passed over now, as one
+        // frame a tick's are, measured or not.
+        if let Some(l) = late
+            && let Some(v) = self.on_screen.ready(f.number, l)
+        {
+            self.measured(v);
+        }
+        if let Some(r) = self.rows.iter_mut().find(|r| r.id == Some(id)) {
+            let from = r.tick.at.unwrap_or(f.start);
+            if let Some(t) = &mut r.tick.frame {
+                t.ready = Some(at.saturating_duration_since(from));
+                if !t.measured {
+                    t.shown = Some(shown.saturating_duration_since(from));
+                }
+                t.missed = missed;
+            }
+            r.done = true;
+            r.queued = Instant::now();
+        }
+    }
+
+    /// Retires an `InFlight` frame whose GPU completion callback never arrived (proven past by 4
+    /// later GPU completions or a later displayed present): marks its latency log row `done` while
+    /// keeping `r.number` intact for OS display feedback so later rows never block 500 ms on it.
+    fn retire_inflight(&mut self, f: InFlight) {
+        if let Some(r) = self.rows.iter_mut().find(|r| r.id == Some(f.id)) {
+            r.done = true;
+            r.queued = Instant::now();
+        }
     }
 
     /// Takes in the frames the GPU finished: their costs and missed refreshes, and their log
@@ -1780,60 +1844,14 @@ impl App {
                     .filter(|f| f.done_at.is_some())
                     .count();
                 if completed_after >= 4 {
-                    self.inflight.pop_front();
+                    let stale = self.inflight.pop_front().expect("stalled head");
+                    self.retire_inflight(stale);
                     continue;
                 }
                 break;
             }
             let f = self.inflight.pop_front().expect("the frame");
-            let id = f.id;
-            let at = f.done_at.expect("completed");
-            let shown = match (self.waits, self.grid, f.target) {
-                (true, Some(g), Some(t)) => jit::shown_at(g, t, at),
-                (true, Some(g), None) => g.at_or_after(at + jit::LATCH),
-                _ => at,
-            };
-            // By how much the frame missed its refresh, if it did.
-            let late = if f.paced {
-                self.frame_lead.add(at.saturating_duration_since(f.start));
-                let period = self.pacer.as_ref().map_or(Duration::ZERO, |p| p.refresh());
-                f.target.map(|t| {
-                    let late = jit::missed_by(self.grid, t, at, period);
-                    self.jit.counts.targeted += 1;
-                    if late.is_some() {
-                        self.jit.counts.missed += 1;
-                        self.frame_lead.missed();
-                    } else {
-                        self.frame_lead.met();
-                    }
-                    late
-                })
-            } else {
-                // One frame a tick's schedule takes the late refresh itself
-                // ([`jit::Scheduler::ready`]): only whether it missed matters here.
-                (self.jit.ready(f.start, f.target, at, self.grid))
-                    .map(|m| m.then_some(Duration::ZERO))
-            };
-            let missed = late.map(|l| l.is_some());
-            // A paced frame that missed: the frames queued behind it are passed over now, as one
-            // frame a tick's are, measured or not.
-            if let Some(l) = late
-                && let Some(v) = self.on_screen.ready(f.number, l)
-            {
-                self.measured(v);
-            }
-            if let Some(r) = self.rows.iter_mut().find(|r| r.id == Some(id)) {
-                let from = r.tick.at.unwrap_or(f.start);
-                if let Some(t) = &mut r.tick.frame {
-                    t.ready = Some(at.saturating_duration_since(from));
-                    if !t.measured {
-                        t.shown = Some(shown.saturating_duration_since(from));
-                    }
-                    t.missed = missed;
-                }
-                r.done = true;
-                r.queued = Instant::now();
-            }
+            self.finish_inflight(f);
         }
         self.done_buf = done;
         // When frames reached the screen, where the system says: the rows' shown times, and
@@ -1848,6 +1866,18 @@ impl App {
             None => (false, true),
         };
         for &d in &displayed {
+            // A displayed present proves all earlier presents are past: flush any already-completed
+            // `inflight` entries up to `d.number` in submission order BEFORE calling
+            // `on_screen.displayed(d.number)` so GPU misses are never mis-blamed on the display,
+            // and retire any entry without a GPU callback so its log row won't block later rows.
+            while self.inflight.front().is_some_and(|f| f.number <= d.number) {
+                let f = self.inflight.pop_front().expect("the frame");
+                if f.done_at.is_some() {
+                    self.finish_inflight(f);
+                } else {
+                    self.retire_inflight(f);
+                }
+            }
             // Watched only (`MELEE_PRESENT_FEEDBACK=watch`): the rows' times alone.
             if d.exact && steers {
                 if d.steers_pacing {
