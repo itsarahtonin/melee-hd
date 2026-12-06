@@ -350,6 +350,21 @@ fn merged<T: Clone + Eq + std::hash::Hash>(on_disk: Vec<T>, ours: Vec<T>) -> Vec
     list
 }
 
+/// Like [`merged`], then removes any entries reported in `failed` so previously persisted keys
+/// that fail compilation on the current device/driver are pruned rather than retried every boot.
+fn merged_without_failed<T: Clone + Eq + std::hash::Hash>(
+    on_disk: Vec<T>,
+    ours: Vec<T>,
+    failed: &[T],
+) -> Vec<T> {
+    let mut list = merged(on_disk, ours);
+    if !failed.is_empty() {
+        let drop_set: std::collections::HashSet<&T> = failed.iter().collect();
+        list.retain(|k| !drop_set.contains(k));
+    }
+    list
+}
+
 /// Writes `bytes` to `path` via a unique sibling temp file and atomic rename (without
 /// `sync_all`, suitable for regenerable caches). Creates the parent directory if needed and
 /// removes the temp file on any error.
@@ -525,82 +540,138 @@ fn lock_list_dir_for(dir: &Path, wait_budget: std::time::Duration) -> Option<std
     None
 }
 
+struct PendingLists {
+    keys: Vec<[u32; 8]>,
+    specialized: Vec<Vec<u32>>,
+    failed_keys: Vec<[u32; 8]>,
+    failed_specialized: Vec<Vec<u32>>,
+}
+
 /// Pipeline keys stashed when a non-blocking lock attempt hits contention during a renderer
 /// switch, merged and written on the next uncontended [`save_lists`] or at [`save_driver_cache`].
-static PENDING_LISTS: std::sync::Mutex<SavedLists> = std::sync::Mutex::new(SavedLists {
+static PENDING_LISTS: std::sync::Mutex<PendingLists> = std::sync::Mutex::new(PendingLists {
     keys: Vec::new(),
     specialized: Vec::new(),
+    failed_keys: Vec::new(),
+    failed_specialized: Vec::new(),
 });
 
-fn stash_pending(keys: Vec<[u32; 8]>, specialized: Vec<Vec<u32>>) {
+fn stash_pending(
+    keys: Vec<[u32; 8]>,
+    specialized: Vec<Vec<u32>>,
+    failed_keys: Vec<[u32; 8]>,
+    failed_specialized: Vec<Vec<u32>>,
+) {
     let mut pending = PENDING_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let prev_keys = std::mem::take(&mut pending.keys);
     let prev_spec = std::mem::take(&mut pending.specialized);
-    pending.keys = merged(prev_keys, keys);
-    pending.specialized = merged(prev_spec, specialized);
+    let prev_failed_keys = std::mem::take(&mut pending.failed_keys);
+    let prev_failed_spec = std::mem::take(&mut pending.failed_specialized);
+    let next_failed_keys = merged_without_failed(prev_failed_keys, failed_keys, &keys);
+    let next_failed_spec =
+        merged_without_failed(prev_failed_spec, failed_specialized, &specialized);
+    pending.keys = merged_without_failed(prev_keys, keys, &next_failed_keys);
+    pending.specialized = merged_without_failed(prev_spec, specialized, &next_failed_spec);
+    pending.failed_keys = next_failed_keys;
+    pending.failed_specialized = next_failed_spec;
 }
 
 fn persist_lists(
     keys: Vec<[u32; 8]>,
     specialized: Vec<Vec<u32>>,
+    failed_keys: Vec<[u32; 8]>,
+    failed_specialized: Vec<Vec<u32>>,
     wait_budget: std::time::Duration,
 ) {
     let Some(dir) = lists_dir() else {
         return;
     };
     let Some(_lock) = lock_list_dir_for(&dir, wait_budget) else {
-        stash_pending(keys, specialized);
+        stash_pending(keys, specialized, failed_keys, failed_specialized);
         return;
     };
-    let (pending_keys, pending_spec) = {
+    let (pending_keys, pending_spec, pending_failed_keys, pending_failed_spec) = {
         let mut pending = PENDING_LISTS.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut pending.keys),
             std::mem::take(&mut pending.specialized),
+            std::mem::take(&mut pending.failed_keys),
+            std::mem::take(&mut pending.failed_specialized),
         )
     };
-    let all_keys = merged(pending_keys, keys);
-    let all_spec = merged(pending_spec, specialized);
-    let mut failed_keys = Vec::new();
-    let mut failed_spec = Vec::new();
-    if !all_keys.is_empty() {
-        let on_disk = keys_path()
-            .and_then(|p| std::fs::read(p).ok())
+    let all_failed_keys = merged_without_failed(pending_failed_keys, failed_keys, &keys);
+    let all_failed_spec =
+        merged_without_failed(pending_failed_spec, failed_specialized, &specialized);
+    let all_keys = merged_without_failed(pending_keys, keys, &all_failed_keys);
+    let all_spec = merged_without_failed(pending_spec, specialized, &all_failed_spec);
+    let (retry_keys, retry_spec, retry_failed_keys, retry_failed_spec) = write_merged_lists(
+        keys_path().as_deref(),
+        specialized_path().as_deref(),
+        all_keys,
+        all_spec,
+        all_failed_keys,
+        all_failed_spec,
+    );
+    if !retry_keys.is_empty()
+        || !retry_spec.is_empty()
+        || !retry_failed_keys.is_empty()
+        || !retry_failed_spec.is_empty()
+    {
+        stash_pending(retry_keys, retry_spec, retry_failed_keys, retry_failed_spec);
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn write_merged_lists(
+    keys_file: Option<&Path>,
+    spec_file: Option<&Path>,
+    all_keys: Vec<[u32; 8]>,
+    all_spec: Vec<Vec<u32>>,
+    all_failed_keys: Vec<[u32; 8]>,
+    all_failed_spec: Vec<Vec<u32>>,
+) -> (Vec<[u32; 8]>, Vec<Vec<u32>>, Vec<[u32; 8]>, Vec<Vec<u32>>) {
+    let mut retry_keys = Vec::new();
+    let mut retry_spec = Vec::new();
+    let mut retry_failed_keys = Vec::new();
+    let mut retry_failed_spec = Vec::new();
+    if (!all_keys.is_empty() || !all_failed_keys.is_empty())
+        && let Some(p) = keys_file
+    {
+        let on_disk = std::fs::read(p)
+            .ok()
             .map_or_else(Vec::new, |b| pipeline_list(&b));
-        let on_disk_len = on_disk.len();
-        let merged_keys = merged(on_disk, all_keys);
-        if merged_keys.len() > on_disk_len
-            && let Some(p) = keys_path()
-        {
+        let merged_keys = merged_without_failed(on_disk.clone(), all_keys, &all_failed_keys);
+        if merged_keys != on_disk {
             let bytes: Vec<u8> = merged_keys
                 .iter()
                 .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
                 .collect();
-            if write_cache_atomic(&p, &bytes).is_err() {
-                failed_keys = merged_keys;
+            if write_cache_atomic(p, &bytes).is_err() {
+                retry_keys = merged_keys;
+                retry_failed_keys = all_failed_keys;
             }
         }
     }
-    if !all_spec.is_empty() {
+    if (!all_spec.is_empty() || !all_failed_spec.is_empty())
+        && let Some(p) = spec_file
+    {
         let (_, mark) = melee_gpu::Renderer::specialized_key_format();
-        let on_disk_spec = specialized_keys();
-        let on_disk_spec_len = on_disk_spec.len();
-        let merged_spec = merged(on_disk_spec, all_spec);
-        if merged_spec.len() > on_disk_spec_len
-            && let Some(p) = specialized_path()
-        {
+        let on_disk_spec = std::fs::read(p)
+            .ok()
+            .map_or_else(Vec::new, |b| specialized_list(&b));
+        let merged_spec = merged_without_failed(on_disk_spec.clone(), all_spec, &all_failed_spec);
+        if merged_spec != on_disk_spec {
             let specialized: Vec<u8> = std::iter::once(mark)
                 .chain(merged_spec.iter().flatten().copied())
                 .flat_map(u32::to_le_bytes)
                 .collect();
-            if write_cache_atomic(&p, &specialized).is_err() {
-                failed_spec = merged_spec;
+            if write_cache_atomic(p, &specialized).is_err() {
+                retry_spec = merged_spec;
+                retry_failed_spec = all_failed_spec;
             }
         }
     }
-    if !failed_keys.is_empty() || !failed_spec.is_empty() {
-        stash_pending(failed_keys, failed_spec);
-    }
+    (retry_keys, retry_spec, retry_failed_keys, retry_failed_spec)
 }
 
 /// Keeps the tiny pipeline key lists (`pipelines.bin`, `specialized-pipelines.bin`) without
@@ -620,6 +691,8 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
     persist_lists(
         r.pipeline_keys(),
         r.specialized_keys(),
+        r.failed_pipeline_keys(),
+        r.failed_specialized_keys(),
         std::time::Duration::ZERO,
     );
     summary
@@ -632,10 +705,19 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
 pub fn save_driver_cache(gpu: &Gpu) {
     let has_pending = {
         let pending = PENDING_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-        !pending.keys.is_empty() || !pending.specialized.is_empty()
+        !pending.keys.is_empty()
+            || !pending.specialized.is_empty()
+            || !pending.failed_keys.is_empty()
+            || !pending.failed_specialized.is_empty()
     };
     if has_pending {
-        persist_lists(Vec::new(), Vec::new(), std::time::Duration::from_millis(50));
+        persist_lists(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            std::time::Duration::from_millis(50),
+        );
     }
     let Some(p) = driver_path() else { return };
     let dirty = DRIVER_CACHE_DIRTY.swap(false, Ordering::AcqRel);
@@ -1181,6 +1263,62 @@ mod tests {
         assert!(
             lock_list_dir(&dir).is_some(),
             "lock_list_dir must succeed again once the lock is released"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_merged_lists_prunes_failed_keys_from_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-prune-failed-lists-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys_file = dir.join("pipelines.bin");
+        let spec_file = dir.join("specialized-pipelines.bin");
+
+        let shipped_uber = pipeline_list(SHIPPED_PIPELINES);
+        let shipped_spec = specialized_list(SHIPPED_SPECIALIZED);
+        assert!(shipped_uber.len() >= 2 && shipped_spec.len() >= 2);
+        let (k1, k2) = (shipped_uber[0], shipped_uber[1]);
+        let (s1, s2) = (shipped_spec[0].clone(), shipped_spec[1].clone());
+
+        let retry = write_merged_lists(
+            Some(&keys_file),
+            Some(&spec_file),
+            vec![k1, k2],
+            vec![s1.clone(), s2.clone()],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(retry.0.is_empty() && retry.1.is_empty());
+        assert_eq!(
+            pipeline_list(&std::fs::read(&keys_file).unwrap()),
+            vec![k1, k2]
+        );
+        assert_eq!(
+            specialized_list(&std::fs::read(&spec_file).unwrap()),
+            vec![s1.clone(), s2.clone()]
+        );
+
+        // Report k1 and s1 as failed: persisted files must prune them even when no new keys are
+        // added.
+        let retry = write_merged_lists(
+            Some(&keys_file),
+            Some(&spec_file),
+            Vec::new(),
+            Vec::new(),
+            vec![k1],
+            vec![s1],
+        );
+        assert!(
+            retry.0.is_empty() && retry.1.is_empty() && retry.2.is_empty() && retry.3.is_empty()
+        );
+        assert_eq!(pipeline_list(&std::fs::read(&keys_file).unwrap()), vec![k2]);
+        assert_eq!(
+            specialized_list(&std::fs::read(&spec_file).unwrap()),
+            vec![s2]
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1817,12 +1817,16 @@ impl App {
         let missed = late.map(|l| l.is_some());
         // A paced frame that missed: the frames queued behind it are passed over now, as one
         // frame a tick's are, measured or not. If an older display verdict is still unresolved in
-        // `pending_displays`, defer the paced GPU-miss verdict into `pending_displays` so it
-        // cannot advance `drained` and suppress the older display verdict.
+        // `pending_displays`, or an older present is still awaiting exact OS display feedback,
+        // defer the paced GPU-miss verdict into `pending_displays` so it cannot advance `drained`
+        // and suppress the older display verdict.
         if in_order && let Some(l) = late {
-            if self.pending_displays.has_older_unresolved(f.number) {
+            let wait_display = l.is_some()
+                && self.exact_steering_feedback()
+                && self.on_screen.has_older_unshown(f.number);
+            if self.pending_displays.has_older_unresolved(f.number) || wait_display {
                 if let Some(g) = self.on_screen.ready_deferred(f.number, l) {
-                    self.pending_displays.push_gpu_miss(g);
+                    self.pending_displays.push_gpu_miss(g, Instant::now());
                 }
             } else if let Some(v) = self.on_screen.ready(f.number, l) {
                 self.measured(v);
@@ -1843,14 +1847,28 @@ impl App {
         missed.unwrap_or(false)
     }
 
+    /// Whether the active presentation backend delivers exact OS display feedback that steers
+    /// pacing/lead (`measures_frames() && steers()`).
+    fn exact_steering_feedback(&self) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|s| s.feedback().measures_frames() && s.feedback().steers())
+    }
+
     /// Emits ready verdicts from `pending_displays` strictly in present order.
     fn drain_pending_displays(&mut self, now: Instant) {
+        let wait_older = self.exact_steering_feedback();
         let mut pending = std::mem::take(&mut self.pending_displays);
         let mut ready = std::mem::take(&mut self.ready_verdicts);
         ready.clear();
-        pending.drain(&mut self.on_screen, now, |number, v, from_display| {
-            ready.push((number, v, from_display));
-        });
+        pending.drain(
+            &mut self.on_screen,
+            now,
+            wait_older,
+            |number, v, from_display| {
+                ready.push((number, v, from_display));
+            },
+        );
         self.pending_displays = pending;
         for (number, v, from_display) in ready.drain(..) {
             if from_display && matches!(v, jit::Verdict::Late { .. }) {

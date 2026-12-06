@@ -562,7 +562,7 @@ texts! {
     PhobAdjustHelp = "Hold X or Y to turn the notch, B to put it back, then press A.";
     PhobStep = "Step {n} of 32";
     PhobNotchStep = "Notch {n} of 12";
-    PhobCalibratingNote = "The game gets nothing from this controller until calibration ends.";
+    PhobCalibratingNote = "The game gets nothing from this controller until calibration ends. Hold D-pad down for 1 second to cancel.";
     /// Shown prominently in the live PhobGCC workspace while analog-stick menu navigation is suppressed.
     PhobStickNavHint = "Control stick is live for testing here \u{2014} use the D-pad or mouse to navigate the menu.";
     /// The notches' names, counterclockwise from the right.
