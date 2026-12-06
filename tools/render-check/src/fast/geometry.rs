@@ -673,14 +673,13 @@ pub fn compare(reference: &Geometry, test: &Geometry) -> GeometryReport {
             continue;
         }
         // The vertices in order, each with its draw's viewport.
-        let vertices = |g: &Group<'_>| {
+        fn vertices<'a>(g: &'a Group<'_>) -> impl Iterator<Item = ([f32; 4], Viewport)> + 'a {
             g.draws
                 .iter()
                 .flat_map(|d| d.clip.iter().map(move |c| (*c, d.viewport)))
-                .collect::<Vec<_>>()
-        };
+        }
         let (mut n, mut crossed, mut worst): (usize, usize, Option<VertexError>) = (0, 0, None);
-        for ((a, vp), (b, vp_test)) in vertices(gr).into_iter().zip(vertices(gt)) {
+        for ((a, vp), (b, vp_test)) in vertices(gr).zip(vertices(gt)) {
             let e = vertex_error(a, b, &vp, &vp_test);
             if e.ratio > 0.0 {
                 identical = false;

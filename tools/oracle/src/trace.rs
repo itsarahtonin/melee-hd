@@ -323,6 +323,17 @@ impl Image {
         }
     }
 
+    /// Reverts the `Kind::Page` XOR deltas from `tick`, restoring `mem1` to its pre-tick bytes.
+    #[allow(dead_code)]
+    pub fn undo_pages(&mut self, tick: &Tick) {
+        for p in tick.of(Kind::Page) {
+            let at = (p.address - MEM1) as usize;
+            for (m, x) in self.mem1[at..at + p.bytes.len()].iter_mut().zip(&p.bytes) {
+                *m ^= x;
+            }
+        }
+    }
+
     pub fn u32(&self, addr: u32) -> u32 {
         let i = (addr - MEM1) as usize;
         u32::from_be_bytes(self.mem1[i..i + 4].try_into().unwrap())
@@ -419,5 +430,7 @@ mod tests {
         img.apply(&tick);
         assert_eq!(img.u32(MEM1 + 0x100), 0xAABB_CCDD);
         assert_eq!(img.tb, Some(0x0102_0304_0506_0708));
+        img.undo_pages(&tick);
+        assert_eq!(img.u32(MEM1 + 0x100), 0);
     }
 }

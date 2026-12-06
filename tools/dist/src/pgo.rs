@@ -126,7 +126,11 @@ pub fn disc(var: Option<OsString>) -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .ok_or(why)?;
     if path.is_file() {
-        Ok(path)
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            std::path::absolute(&path).map_err(|e| format!("resolving {}: {e}", path.display()))
+        }
     } else {
         Err(format!(
             "SSBM_DISC is {}, which isn't a file: {why}",
@@ -473,6 +477,27 @@ mod tests {
         let dir = scratch("merge");
         let e = merge(Path::new("llvm-profdata"), &dir, &dir.join("out.profdata")).unwrap_err();
         assert!(e.contains("no profile"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disc_resolves_relative_paths_to_absolute() {
+        let dir = scratch("disc");
+        let file = dir.join("game.iso");
+        std::fs::write(&file, b"disc").unwrap();
+        let candidate = Path::new("Cargo.toml");
+        if candidate.is_file() {
+            let resolved = disc(Some(candidate.as_os_str().to_os_string())).unwrap();
+            assert!(
+                resolved.is_absolute(),
+                "expected absolute path from relative Cargo.toml, got {}",
+                resolved.display()
+            );
+            assert!(resolved.is_file());
+        }
+        let resolved_file = disc(Some(file.as_os_str().to_os_string())).unwrap();
+        assert!(resolved_file.is_absolute());
+        assert_eq!(resolved_file, file);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

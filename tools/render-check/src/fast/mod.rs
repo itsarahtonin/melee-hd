@@ -166,6 +166,10 @@ fn rgb(f: &Frame) -> Vec<u8> {
 }
 
 fn save(path: &std::path::Path, w: u32, h: u32, rgb: &[u8]) {
+    if w == 0 || h == 0 {
+        eprintln!("skipping empty {w}x{h} image {}", path.display());
+        return;
+    }
     let file = std::io::BufWriter::new(std::fs::File::create(path).expect("an image file"));
     let mut e = png::Encoder::new(file, w, h);
     e.set_color(png::ColorType::Rgb);
@@ -234,7 +238,7 @@ pub fn compare(
             b.height,
             &rb,
         );
-        if (a.width, a.height) == (b.width, b.height) {
+        if (a.width, a.height) == (b.width, b.height) && a.width > 0 && a.height > 0 {
             let heat = image::heatmap(&ra, &rb, &spreads, a.width, a.height, scale);
             save(
                 &dir.join(format!("frame_{n}_heat.png")),

@@ -45,9 +45,7 @@ impl Boot {
             return Err(format!("{path}: the boot state needs a version 5 trace"));
         }
         let mut image = trace::Image::default();
-        let mut prev_mem1 = vec![0u8; image.mem1.len()];
         loop {
-            prev_mem1.copy_from_slice(&image.mem1);
             let prev_tb = image.tb;
             let Some(t) = reader.tick() else {
                 return Err(format!(
@@ -56,7 +54,6 @@ impl Boot {
             };
             image.apply(&t);
             if image.seen && is_first_tick(&image) {
-                let mem1 = prev_mem1;
                 let tb = prev_tb.ok_or(format!("{path}: no time base at the boot state"))?;
                 let mut fighter_addresses = Vec::new();
                 for slot in 0..6 {
@@ -68,8 +65,9 @@ impl Boot {
                         }
                     }
                 }
+                image.undo_pages(&t);
                 return Ok(Boot {
-                    mem1,
+                    mem1: image.mem1,
                     tb,
                     first_tick: t.number,
                     fighter_addresses,

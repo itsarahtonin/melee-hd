@@ -268,6 +268,14 @@ impl Dup {
             let texture: ID3D11Texture2D = frame.cast().map_err(|e| format!("frame: {e}"))?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
+            if !matches!(
+                desc.Format,
+                DXGI_FORMAT_B8G8R8A8_UNORM
+                    | DXGI_FORMAT_R10G10B10A2_UNORM
+                    | DXGI_FORMAT_R16G16B16A16_FLOAT
+            ) {
+                return Err(format!("the desktop's format {:?} isn't read", desc.Format));
+            }
             if self.staging.as_ref().is_none_or(|(_, f)| *f != desc.Format) {
                 let staging_desc = D3D11_TEXTURE2D_DESC {
                     Width: READ as u32,
@@ -305,6 +313,14 @@ impl Dup {
             self.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| format!("map: {e}"))?;
+            struct UnmapGuard<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+            impl Drop for UnmapGuard<'_> {
+                fn drop(&mut self) {
+                    // SAFETY: created immediately after Map succeeded on subresource 0.
+                    unsafe { self.0.Unmap(self.1, 0) };
+                }
+            }
+            let _unmap = UnmapGuard(&self.context, staging);
             let mut sum = 0.0f64;
             for row in 0..READ as usize {
                 let line = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
@@ -312,7 +328,7 @@ impl Dup {
                     sum += f64::from(pixel(*format, line, col)?);
                 }
             }
-            self.context.Unmap(staging, 0);
+            drop(_unmap);
             Ok(Some((sum / f64::from(READ * READ)) as f32))
         }
     }
@@ -689,9 +705,11 @@ fn probe(o: &Options, hwnd: HWND) -> Result<(), String> {
     })();
     stop.store(true, Ordering::Relaxed);
     let _ = watcher.join();
-    // The images the watcher sent last.
-    while let Ok(Ok(s)) = screen.recv.try_recv() {
-        screen.samples.push(s);
+    // The images the watcher sent last (skip any transient capture errors so later samples aren't dropped).
+    while let Ok(res) = screen.recv.try_recv() {
+        if let Ok(s) = res {
+            screen.samples.push(s);
+        }
     }
     let mut samples = String::from("present_ms,acquired_ms,level\n");
     for s in &screen.samples {

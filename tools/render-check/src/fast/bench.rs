@@ -78,7 +78,7 @@ pub fn measure(
     if to < from {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(to.saturating_sub(from) as usize);
+    let mut out = Vec::with_capacity(to.saturating_sub(from).min(4096) as usize);
     let mut perf = Perf::from_env();
     native::drive(disc, replay, to, Cosmetic::default(), |t| {
         let s = r.frame(t, true, false);
