@@ -49,6 +49,10 @@ impl Recording {
         if raw.is_empty() {
             return Ok(None);
         }
+        // Probe/create the target directory BEFORE serializing and compressing the replay so an
+        // unwritable folder fails fast instead of recompressing retained failed jobs on every
+        // match end.
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let mut file = melee_slippi::write::slp(raw, meta);
         let mut ext = "slp";
         if self.compress {
@@ -58,7 +62,6 @@ impl Recording {
                 Err(e) => eprintln!("the replay is saved uncompressed: {e}"),
             }
         }
-        std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let name = melee_slippi::write::file_name(self.local);
         let stem = name.trim_end_matches(".slp");
         // Two matches started in the same second keep both, compressed or not.
@@ -329,7 +332,32 @@ impl ReplayDrain {
         }
         drop(count);
         if let Some(failed) = self.failed.upgrade() {
-            retry_failed_jobs(&failed, None, true);
+            let has_failed = !failed.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
+            if has_failed {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                // Run final recovery on a helper thread bounded by `deadline` so an unresponsive
+                // replay directory can never trap the GPU hang watchdog past its timeout.
+                let (done_tx, done_rx) = mpsc::channel();
+                let failed_clone = Arc::clone(&failed);
+                let pending_clone = Arc::clone(&pending);
+                match std::thread::Builder::new()
+                    .name("replay recovery".into())
+                    .spawn(move || {
+                        retry_failed_jobs(&failed_clone, Some(&pending_clone), true);
+                        let _ = done_tx.send(());
+                    }) {
+                    Ok(_) => {
+                        if done_rx.recv_timeout(left).is_err() {
+                            drained = false;
+                        }
+                    }
+                    Err(_) => {
+                        retry_failed_jobs(&failed, Some(&pending), true);
+                    }
+                }
+            }
         }
         drained
     }

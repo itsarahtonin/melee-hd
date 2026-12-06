@@ -573,6 +573,16 @@ impl Entry {
         }
     }
 
+    /// Whether the entry has been read and cannot be played (either unreadable/corrupt or refused
+    /// as a modified-game replay).
+    fn unplayable(&self) -> bool {
+        match &self.summary {
+            State::Read(Err(_)) => true,
+            State::Read(Ok(s)) => s.refused.is_some(),
+            _ => false,
+        }
+    }
+
     /// Whether it's read only when the player asks: a placeholder not read yet.
     fn left_in_cloud(&self) -> bool {
         self.cloud && matches!(self.summary, State::Unread)
@@ -1103,16 +1113,12 @@ impl Recordings {
         self.stale = true;
     }
 
-    /// The replay chosen to play: none if not in the current listing or while refused
+    /// The replay chosen to play: none if not in the current listing, unreadable, or refused
     /// (`Recordings::refusal`).
     pub fn chosen(&self) -> Option<&Path> {
         let chosen = self.chosen.as_deref()?;
         let entry = self.entries.iter().find(|e| e.path == chosen)?;
-        entry
-            .summary()
-            .and_then(|s| s.refused.as_deref())
-            .is_none()
-            .then_some(chosen)
+        (!entry.unplayable()).then_some(chosen)
     }
 
     /// Why the chosen replay can't be played, once its row is read.
@@ -1728,7 +1734,7 @@ impl Recordings {
                         }
                         _ => resp.on_hover_text(e.shown.as_str()),
                     };
-                    let refused = refused.is_some();
+                    let unplayable = e.unplayable();
                     if resp.clicked() || resp.double_clicked() {
                         self.chosen = Some(e.path.clone());
                         // A placeholder chosen is read: the player asked.
@@ -1736,7 +1742,7 @@ impl Recordings {
                             self.ask_row(i);
                         }
                     }
-                    if resp.double_clicked() && !busy && !refused {
+                    if resp.double_clicked() && !busy && !unplayable {
                         action = Some(Action::Play);
                     }
                 }
@@ -2476,5 +2482,26 @@ mod tests {
         let truncated = &slpz[..secs.events];
         assert!(read_from(std::io::Cursor::new(truncated)).is_err());
         assert!(read_from(std::io::Cursor::new(&slpz)).is_ok());
+    }
+
+    #[test]
+    fn unreadable_replay_entry_is_not_chosen_for_play() {
+        let path = PathBuf::from("broken.slpz");
+        let mut entry = Entry::new(
+            path.clone(),
+            "broken.slpz".into(),
+            String::new(),
+            None,
+            false,
+        );
+        entry.set_summary(State::Read(Err("not a Slippi replay".to_owned())));
+        assert!(entry.unplayable());
+        let mut recs = Recordings::default();
+        recs.entries.push(entry);
+        recs.chosen = Some(path);
+        assert!(
+            recs.chosen().is_none(),
+            "unreadable replay must not enable Play"
+        );
     }
 }

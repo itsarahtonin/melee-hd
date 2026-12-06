@@ -110,6 +110,9 @@ struct Port {
     /// Stick was tilted when analog navigation re-enabled; ignore all stick directions until both
     /// axes return below [`STICK`] so rolling a held stick does not emit a spurious move.
     need_neutral: bool,
+    /// True after a disconnected/error poll (`p.err != 0`): the first valid reconnect poll seeds
+    /// held buttons and stick state without synthesizing a fresh press.
+    disconnected: bool,
 }
 
 /// The controllers' moves in the panel.
@@ -139,6 +142,7 @@ impl PadNav {
     /// panel (what it holds stays out of the game as the panel closes).
     pub fn resync(&mut self, pads: &PadData) {
         for (i, (port, p)) in self.ports.iter_mut().zip(pads).enumerate() {
+            port.disconnected = p.err != 0;
             let p = present(p);
             port.buttons = p.button;
             let got = direction(&p, true, None);
@@ -187,8 +191,27 @@ impl PadNav {
         let reenabled_stick = self.stick_ignored && !ignore_stick;
         self.stick_ignored = ignore_stick;
         let mut out = Vec::new();
-        for (i, (port, p)) in self.ports.iter_mut().zip(pads).enumerate() {
-            let p = present(p);
+        for (i, (port, raw)) in self.ports.iter_mut().zip(pads).enumerate() {
+            if raw.err != 0 {
+                port.disconnected = true;
+                port.buttons = 0;
+                port.held = None;
+                port.stick_held = None;
+                port.need_neutral = false;
+                continue;
+            }
+            let p = *raw;
+            if port.disconnected {
+                port.disconnected = false;
+                port.buttons = p.button;
+                let stick_tilted =
+                    i32::from(p.stick_x).abs().max(i32::from(p.stick_y).abs()) >= STICK;
+                port.need_neutral = stick_tilted;
+                let got = direction(&p, !ignore_stick && !port.need_neutral, None);
+                port.held = got.map(|(d, _)| (d, None));
+                port.stick_held = got.and_then(|(d, from_stick)| from_stick.then_some(d));
+                continue;
+            }
             let before = out.len();
             let pressed = p.button & !port.buttons;
             port.buttons = p.button;
@@ -398,5 +421,30 @@ mod tests {
         let mut n2 = PadNav::default();
         assert_eq!(n2.read(&pads(0, BUTTON_UP, (70, 60)), ms(0)), [Nav::Up]);
         assert_eq!(n2.read(&pads(0, 0, (70, 60)), ms(8)), [Nav::Right]);
+    }
+
+    #[test]
+    fn reconnect_with_held_buttons_does_not_synthesize_press() {
+        let t0 = Instant::now();
+        let ms = |m| t0 + Duration::from_millis(m);
+        let mut n = PadNav::default();
+        // Port 0 presses A (fires once), then drops out while A/Start remain held.
+        assert_eq!(n.read(&pads(0, BUTTON_A, (0, 0)), ms(0)), [Nav::Activate]);
+        let mut dropped = pads(0, BUTTON_A | BUTTON_START, (0, 80));
+        dropped[0].err = ERR_NO_CONTROLLER;
+        assert_eq!(n.read(&dropped, ms(8)), []);
+        // Reconnecting with A/Start and tilted stick still held must seed without emitting.
+        assert_eq!(
+            n.read(&pads(0, BUTTON_A | BUTTON_START, (0, 80)), ms(16)),
+            []
+        );
+        // Continuing to hold A/Start still emits nothing.
+        assert_eq!(
+            n.read(&pads(0, BUTTON_A | BUTTON_START, (0, 80)), ms(24)),
+            []
+        );
+        // After releasing and pressing A again, Activate fires normally.
+        assert_eq!(n.read(&pads(0, 0, (0, 0)), ms(32)), []);
+        assert_eq!(n.read(&pads(0, BUTTON_A, (0, 0)), ms(40)), [Nav::Activate]);
     }
 }
