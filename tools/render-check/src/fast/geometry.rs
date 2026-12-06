@@ -411,6 +411,26 @@ pub fn vertex_error(
     }
     if in_front(reference) && in_front(test) {
         let (a, b) = (vp.screen(reference), vp_test.screen(test));
+        // Reject mismatched non-finite projected coordinates (e.g. a NaN viewport depth range)
+        // before combining error ratios with `f64::max`, which would otherwise ignore NaN.
+        if a.iter().any(|v| !v.is_finite()) || b.iter().any(|v| !v.is_finite()) {
+            let same_non_finite_class = a.iter().zip(b.iter()).all(|(&x, &y)| {
+                if x.is_nan() && y.is_nan() {
+                    true
+                } else if x.is_infinite() || y.is_infinite() {
+                    x == y
+                } else {
+                    x.is_finite() && y.is_finite() && x.to_bits() == y.to_bits()
+                }
+            });
+            if same_non_finite_class {
+                return none;
+            }
+            return VertexError {
+                ratio: f64::INFINITY,
+                ..none
+            };
+        }
         // Off screen, a vertex k half-diagonals from the middle turns its edges' parts on
         // screen k times less than it moves: the tolerance grows with it.
         let half = f64::from(vp.wd).hypot(f64::from(vp.ht)).max(1.0);
@@ -876,6 +896,11 @@ mod tests {
         let b = [0.25, -0.5, f32::NAN, 1.0];
         let e = vertex_error(a, b, &v, &v);
         assert!(!e.ratio.is_finite() || e.ratio > 1.0, "{e:?}");
+        // Non-finite test viewport depth range must also be rejected instead of masked by f64::max.
+        let mut nan_depth_vp = v;
+        nan_depth_vp.z_range = f32::NAN;
+        let e_vp = vertex_error(a, a, &v, &nan_depth_vp);
+        assert!(!e_vp.ratio.is_finite() || e_vp.ratio > 1.0, "{e_vp:?}");
     }
 
     #[test]

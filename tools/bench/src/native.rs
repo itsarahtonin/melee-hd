@@ -1157,18 +1157,21 @@ mod tests {
             return;
         }
         let mut failures = Vec::new();
+        let mut checked = 0usize;
         for name in MATCHES {
             let trace = crate::sync::start_trace_path(&dir, name);
             if !trace.exists() {
-                eprintln!(
+                melee_local_data::skip!(
                     "no start trace of {name} ({}): skipping it",
                     trace.display()
                 );
                 continue;
             }
+            checked += 1;
             let dir = dir.clone();
             failures.extend(on_sim_thread(move || rollback_allocations(&dir, name)));
         }
+        eprintln!("checked zero-allocation rollback across {checked} match(es)");
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 

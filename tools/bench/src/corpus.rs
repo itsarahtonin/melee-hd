@@ -23,11 +23,12 @@
 //! frame, how far it ran, the first frame out of sync (or `-`), whether its own rules are
 //! the ones it ran under, and the seconds it took; then a summary of the stops by message.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use melee_data::disc::Disc;
@@ -154,26 +155,40 @@ struct Outcome {
     secs: f64,
 }
 
-/// The disc's files, read once per job.
+/// Shared cache of disc files across worker jobs so N jobs hold one copy instead of N.
+type DiscCache = Arc<Mutex<HashMap<String, (i32, Arc<[u8]>)>>>;
+
+/// The disc's files, read once across all jobs.
 struct Files {
     disc: Disc,
-    cache: HashMap<String, (i32, Vec<u8>)>,
+    cache: DiscCache,
 }
 
 impl Files {
     fn load(&mut self, name: &str) -> DiscFile {
-        let disc = &self.disc;
-        let (entrynum, bytes) = self.cache.entry(name.to_owned()).or_insert_with(|| {
-            (
-                disc.entrynum(name)
-                    .unwrap_or_else(|e| panic!("{name}: {e}")),
-                disc.read_file(name)
-                    .unwrap_or_else(|e| panic!("{name}: {e}")),
-            )
-        });
+        if let Some((entrynum, bytes)) = self.cache.lock().unwrap().get(name) {
+            return DiscFile {
+                entrynum: *entrynum,
+                bytes: bytes.to_vec(),
+            };
+        }
+        let entrynum = self
+            .disc
+            .entrynum(name)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let raw = self
+            .disc
+            .read_file(name)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let shared: Arc<[u8]> = Arc::from(raw.as_slice());
+        self.cache
+            .lock()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_insert((entrynum, shared));
         DiscFile {
-            entrynum: *entrynum,
-            bytes: bytes.clone(),
+            entrynum,
+            bytes: raw,
         }
     }
 }
@@ -181,6 +196,21 @@ impl Files {
 thread_local! {
     /// Where the last panic on this thread was raised, for the report.
     static WHERE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Suppresses default panic printing only while inside `catch_play` so fatal panics outside
+    /// `play()` (e.g. `Disc::open` failure) still print normally.
+    static IN_PLAY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn catch_play<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_PLAY.with(|p| p.set(self.0));
+        }
+    }
+    let prev = IN_PLAY.with(|p| p.replace(true));
+    let _reset = Reset(prev);
+    catch_unwind(AssertUnwindSafe(f))
 }
 
 fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
@@ -265,9 +295,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
     });
     let want = post_frames(&original);
     let last = replay_last_frame(&original);
-    let mut m = match catch_unwind(AssertUnwindSafe(|| {
-        Match::start(&settings, &mut |name| files.load(name))
-    })) {
+    let mut m = match catch_play(|| Match::start(&settings, &mut |name| files.load(name))) {
         Ok(m) => m,
         Err(p) => {
             let why = panic_text(&p);
@@ -286,7 +314,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
     let mut desync = None;
     let mut sampled = FIRST_FRAME - 1;
     let (result, stop) = loop {
-        let step = catch_unwind(AssertUnwindSafe(|| {
+        let step = catch_play(|| {
             let (mut f, render) = m.step_replay_tick(&mut device);
             let now = frame(&m);
             let sample = (now != sampled).then(|| fighters(&m.game));
@@ -294,7 +322,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
                 f.draws = m.render();
             }
             (f, now, sample)
-        }));
+        });
         match step {
             Ok((f, now, sample)) => {
                 ticks += 1;
@@ -368,13 +396,18 @@ pub fn main(args: &[String]) {
         },
         o.jobs
     );
-    std::panic::set_hook(Box::new(|info| {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
         let at = info
             .location()
             .map_or(String::new(), |l| format!("{}:{}", l.file(), l.line()));
         WHERE.with(|w| *w.borrow_mut() = at);
+        if !IN_PLAY.with(Cell::get) {
+            prev_hook(info);
+        }
     }));
     let disc_path = std::env::var("SSBM_DISC").expect("SSBM_DISC names the disc");
+    let shared_cache: DiscCache = Arc::new(Mutex::new(HashMap::new()));
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
     let out = Mutex::new(());
@@ -386,7 +419,7 @@ pub fn main(args: &[String]) {
                 .spawn_scoped(s, || {
                     let mut files = Files {
                         disc: Disc::open(&disc_path).unwrap_or_else(|e| panic!("{disc_path}: {e}")),
-                        cache: HashMap::new(),
+                        cache: shared_cache.clone(),
                     };
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);

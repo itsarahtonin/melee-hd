@@ -665,25 +665,26 @@ pub fn diff(args: &[&str]) -> ExitCode {
     let mut image = Image::default();
     // Reads the trace up to tick `n` (or the match's first tick), keeping memory's image.
     let mut first = None;
-    let mut advance = |image: &mut Image, until: &dyn Fn(u32, &Image) -> bool| -> Option<u32> {
-        loop {
-            let t0 = Instant::now();
-            let Some(t) = reader.tick() else { break };
-            let t1 = Instant::now();
-            image.apply(&t);
-            TIMES.with(|x| {
-                x.add(&x.read, t1 - t0);
-                x.add(&x.apply, t1.elapsed());
-            });
-            if first.is_none() && image.seen && is_first_tick(image) {
-                first = Some(t.number);
+    let mut advance_tick =
+        |image: &mut Image, until: &dyn Fn(u32, &Image) -> bool| -> Option<crate::trace::Tick> {
+            loop {
+                let t0 = Instant::now();
+                let Some(t) = reader.tick() else { break };
+                let t1 = Instant::now();
+                image.apply(&t);
+                TIMES.with(|x| {
+                    x.add(&x.read, t1 - t0);
+                    x.add(&x.apply, t1.elapsed());
+                });
+                if first.is_none() && image.seen && is_first_tick(image) {
+                    first = Some(t.number);
+                }
+                if until(t.number, image) {
+                    return Some(t);
+                }
             }
-            if until(t.number, image) {
-                return Some(t.number);
-            }
-        }
-        None
-    };
+            None
+        };
     // The import's dangling slots (`Maps::dangling_gobjs` and the rest): nothing the
     // simulation runs follows them, so every tick compares them by the original's address,
     // which the reference's heap may since have given to a new object.
@@ -699,28 +700,34 @@ pub fn diff(args: &[&str]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
             // The boot state: memory at the end of the tick before the match's scene.
-            let mut boot = None;
+            let mut boot_tb = None;
             let mut first_seen = None;
             while first_seen.is_none() {
-                let before = (image.mem1.clone(), image.tb);
-                let Some(t) = advance(&mut image, &|_, _| true) else {
+                let prev_tb = image.tb;
+                let Some(t) = advance_tick(&mut image, &|_, _| true) else {
                     break;
                 };
                 if image.seen && is_first_tick(&image) {
                     first_seen = Some(t);
-                    boot = Some(before);
+                    boot_tb = prev_tb;
                 }
             }
-            let (Some(t), Some((boot, Some(boot_tb)))) = (first_seen, boot) else {
+            let (Some(first_tick), Some(boot_tb)) = (first_seen, boot_tb) else {
                 eprintln!(
                     "{trace_path}: no tick runs the match's first, or no memory in the trace"
                 );
                 return ExitCode::FAILURE;
             };
+            let t = first_tick.number;
             // The fighters' addresses come from the allocator model (`hsd::heap`); the trace's
             // check them as the match starts, and the comparison every tick after.
             let traced = fighter_addresses(&image);
             settings.stadium_buffer = stadium_buffer(&image);
+            // Invert the matched tick's XOR page deltas once instead of cloning 24 MiB on every
+            // preceding boot/menu tick, then reapply them so `image` stays at the first tick.
+            image.undo_pages(&first_tick);
+            let boot = image.mem1.clone();
+            image.undo_pages(&first_tick);
             // The save data's unlocks and the unlock-all codes, as the boot state has them.
             settings.unlocks = melee_sim::game::gm::Unlocks::from_memory(&|a| {
                 let i = (a - 0x8000_0000) as usize;
@@ -827,7 +834,7 @@ pub fn diff(args: &[&str]) -> ExitCode {
             (m, files, t - 1, Some(t))
         }
         Some(n) => {
-            if advance(&mut image, &|t, _| t == n).is_none() || !image.seen {
+            if advance_tick(&mut image, &|t, _| t == n).is_none() || !image.seen {
                 eprintln!("{trace_path}: no tick {n} with memory");
                 return ExitCode::FAILURE;
             }
@@ -882,7 +889,7 @@ pub fn diff(args: &[&str]) -> ExitCode {
             // `--against TICK`: the import compared with a later tick's memory instead of run, a
             // check that the comparison tells states apart.
             if let Some(t) = against {
-                if advance(&mut image, &|tick, _| tick == t).is_none() {
+                if advance_tick(&mut image, &|tick, _| tick == t).is_none() {
                     eprintln!("{trace_path}: no tick {t}");
                     return ExitCode::FAILURE;
                 }
@@ -969,7 +976,7 @@ pub fn diff(args: &[&str]) -> ExitCode {
         }
         let next = match held.take() {
             Some(t) if t == tick + 1 => Some(t),
-            _ => advance(&mut image, &|t, _| t == tick + 1),
+            _ => advance_tick(&mut image, &|t, _| t == tick + 1).map(|t| t.number),
         };
         let Some(t) = next else {
             println!("the trace ends after tick {tick}");
@@ -1170,7 +1177,6 @@ fn check_golden(
 pub fn trace_heap(trace_path: &str) -> ExitCode {
     let mut reader = Reader::open(trace_path);
     let mut image = Image::default();
-    let mut boot: Option<Vec<u8>> = None;
     let show = |label: &str, mem: &[u8]| {
         let w = |a: u32| {
             let i = (a - 0x8000_0000) as usize;
@@ -1222,20 +1228,23 @@ pub fn trace_heap(trace_path: &str) -> ExitCode {
             );
         }
     };
+    let mut matched = None;
     while let Some(t) = reader.tick() {
-        let before = image.seen.then(|| image.mem1.clone());
+        let had_mem = image.seen;
         image.apply(&t);
-        if image.seen && is_first_tick(&image) {
-            boot = before;
+        if had_mem && is_first_tick(&image) {
             println!("first tick {}", t.number);
+            matched = Some(t);
             break;
         }
     }
-    let Some(boot) = boot else {
+    let Some(first_tick) = matched else {
         eprintln!("{trace_path}: no first tick with memory");
         return ExitCode::FAILURE;
     };
-    show("boot state", &boot);
+    image.undo_pages(&first_tick);
+    show("boot state", &image.mem1);
+    image.undo_pages(&first_tick);
     show("first tick", &image.mem1);
     let h = melee_capture::heap::read(&image.mem1);
     for (k, a) in melee_sim::hsd::heap::Kind::ALL.iter().zip(&h.allocs) {
