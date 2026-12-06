@@ -840,6 +840,16 @@ pub struct Player {
     boot_fp: Option<melee_sim::gekko_fp::FpMode>,
     /// Unlocks latched when the active replay booted.
     boot_unlocks: Option<melee_sim::game::gm::Unlocks>,
+    /// Whether the active replay started as a live growing `.slp` (`raw_live == true`) so only
+    /// originally live streams wait through [`METADATA_GRACE`] for split-write EOF metadata.
+    started_live: bool,
+    /// Start of the bounded grace window waiting for trailing UBJSON metadata after `raw_end`
+    /// finalizes.
+    metadata_grace_since: Option<Instant>,
+    /// Latched once [`METADATA_GRACE`] elapses without usable metadata so salvage proceeds cleanly.
+    metadata_timed_out: bool,
+    /// Last file `(len, modified)` observed during opportunistic pending-metadata polling.
+    metadata_last_stat: Option<(u64, Option<SystemTime>)>,
 }
 
 /// A replay the comm file named, loaded.
@@ -868,6 +878,10 @@ impl Player {
             live_mirror: false,
             boot_fp: None,
             boot_unlocks: None,
+            started_live: false,
+            metadata_grace_since: None,
+            metadata_timed_out: false,
+            metadata_last_stat: None,
         }
     }
 
@@ -890,6 +904,10 @@ impl Player {
         self.live_mirror = self.comm.settings.mirror();
         self.boot_fp = Some(crate::session::replay_fp(&replay));
         self.boot_unlocks = replay.unlocks;
+        self.started_live = replay.raw_live;
+        self.metadata_grace_since = None;
+        self.metadata_timed_out = false;
+        self.metadata_last_stat = None;
         let watch = self.comm.current.clone();
         self.latest = latest_index(&replay);
         if self.cout {
@@ -1129,12 +1147,64 @@ impl Player {
         }
     }
 
+    /// Whether the active live replay finalized its `raw` length (`!replay.raw_live`) while
+    /// trailing UBJSON metadata is still pending and within its bounded [`METADATA_GRACE`] window.
+    fn awaiting_metadata(&mut self, replay: &Replay, now: Instant) -> bool {
+        if !self.live_mirror
+            || !self.started_live
+            || replay.raw_live
+            || self.live_replaced
+            || self.live_too_large_len.is_some()
+            || self.metadata_timed_out
+            || !self
+                .live_parser
+                .as_ref()
+                .is_some_and(LiveParser::metadata_pending)
+        {
+            self.metadata_grace_since = None;
+            return false;
+        }
+        let since = *self.metadata_grace_since.get_or_insert(now);
+        if now.saturating_duration_since(since) > METADATA_GRACE {
+            self.metadata_timed_out = true;
+            self.metadata_grace_since = None;
+            return false;
+        }
+        true
+    }
+
+    /// Opportunistically refreshes pending split-write EOF metadata while frames are still being
+    /// played so late-arriving `unlocks` / `played_on` reaches the boot-identity guard without
+    /// stalling playback.
+    fn poll_pending_metadata(&mut self, replay: &mut Arc<Replay>, now: Instant) {
+        if !self.awaiting_metadata(replay, now) {
+            return;
+        }
+        let path = PathBuf::from(&self.comm.current.path);
+        let stat = std::fs::metadata(&path)
+            .map(|m| (m.len(), m.modified().ok()))
+            .ok();
+        if stat != self.metadata_last_stat {
+            let outcome = self.refresh_live(replay, &path);
+            if outcome != RefreshOutcome::RetryableIo {
+                self.metadata_last_stat = stat;
+            }
+        }
+    }
+
     /// Non-blocking poll for frame `index` on a live replay (windowed playback): returns `true`
     /// when ready to step (the frame arrived, the replay ended/changed, or [`PATIENCE`] elapsed
     /// without monotonic frame progress), and `false` while still waiting so the event loop stays
     /// responsive.
     pub fn poll_wait(&mut self, replay: &mut Arc<Replay>, index: i32, now: Instant) -> bool {
-        if holds(replay, index) || self.ends_at(index) || !self.can_grow(replay) {
+        let at_stream_end =
+            !holds(replay, index) || (replay.game_ended && !replay.frames.contains_key(&index));
+        if !at_stream_end {
+            self.poll_pending_metadata(replay, now);
+        }
+        let waiting_meta =
+            at_stream_end && !self.ends_at(index) && self.awaiting_metadata(replay, now);
+        if !at_stream_end || self.ends_at(index) || (!self.can_grow(replay) && !waiting_meta) {
             if self.timed_out_at.is_some_and(|t| holds(replay, t)) {
                 self.timed_out_at = None;
             }
@@ -1184,11 +1254,24 @@ impl Player {
                 wait.last_attempted_stat = None;
                 wait.retry_after = None;
             }
-            if holds(replay, index) || self.ends_at(index) || !self.can_grow(replay) {
+            let at_end_now =
+                !holds(replay, index) || (replay.game_ended && !replay.frames.contains_key(&index));
+            let still_meta =
+                at_end_now && !self.ends_at(index) && self.awaiting_metadata(replay, now);
+            if !at_end_now || self.ends_at(index) || (!self.can_grow(replay) && !still_meta) {
                 self.live_wait = None;
                 self.ready_for = Some(index);
                 return true;
             }
+        }
+        if !self.can_grow(replay) {
+            if !self.awaiting_metadata(replay, now) {
+                self.live_wait = None;
+                self.ready_for = Some(index);
+                return true;
+            }
+            self.ready_for = None;
+            return false;
         }
         let latest = latest_index(replay);
         let finalized = replay.latest_finalized_frame;
@@ -1221,11 +1304,22 @@ impl Player {
         let mut last_stat = None;
         let mut last_attempted_stat = None;
         let mut retry_after: Option<Instant> = None;
-        while !holds(replay, index) && !self.ends_at(index) && self.can_grow(replay) {
+        loop {
+            let now = Instant::now();
+            let at_stream_end =
+                !holds(replay, index) || (replay.game_ended && !replay.frames.contains_key(&index));
+            if !at_stream_end || self.ends_at(index) {
+                if !at_stream_end {
+                    self.poll_pending_metadata(replay, now);
+                }
+                break;
+            }
+            if !self.can_grow(replay) && !self.awaiting_metadata(replay, now) {
+                break;
+            }
             let stat = std::fs::metadata(&path)
                 .map(|m| (m.len(), m.modified().ok()))
                 .ok();
-            let now = Instant::now();
             let changed = stat != last_stat && stat != last_attempted_stat;
             if changed || retry_after.is_some_and(|t| now >= t) {
                 match self.refresh_live(replay, &path) {
@@ -1258,6 +1352,11 @@ impl Player {
 /// mirrored game paused this long ends.
 pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Bounded grace window after a live mirror replay finalizes its `raw` length to receive
+/// split-write trailing UBJSON metadata (`unlocks` / `played_on`) while still salvaging files
+/// without usable metadata promptly.
+pub const METADATA_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// How often the windowed event loop polls a growing live replay while waiting for the next frame.
 pub const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(4);
 
@@ -1270,8 +1369,15 @@ pub fn step(
 ) -> (melee_sim::game::vs_match::Frame, Option<(i32, bool)>) {
     use melee_sim::game::playback::Playback;
     let next = Playback::next_index(&m.game);
-    if !holds(replay, next) && !player.ends_at(next) && player.can_grow(replay) {
-        let mut since = Instant::now();
+    let now = Instant::now();
+    let at_stream_end =
+        !holds(replay, next) || (replay.game_ended && !replay.frames.contains_key(&next));
+    if !at_stream_end {
+        player.poll_pending_metadata(replay, now);
+    } else if !player.ends_at(next)
+        && (player.can_grow(replay) || player.awaiting_metadata(replay, now))
+    {
+        let mut since = now;
         let mut last_latest = latest_index(replay);
         let mut last_finalized = replay.latest_finalized_frame;
         player.wait_for(replay, next, |replay| {
@@ -2177,6 +2283,116 @@ mod tests {
             p5.live_replaced,
             "replacement take with altered Gecko codes must latch live_replaced"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_write_eof_metadata_polls_within_grace_and_salvages_after_timeout() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-comm-meta-grace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_live = || {
+            let mut raw = Vec::new();
+            raw.push(melee_slippi::replay::event::PAYLOAD_SIZES);
+            raw.push(1 + 4 * 3);
+            raw.push(melee_slippi::replay::event::GAME_START);
+            raw.extend_from_slice(&350u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::PRE_FRAME);
+            raw.extend_from_slice(&63u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::POST_FRAME);
+            raw.extend_from_slice(&52u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::GAME_END);
+            raw.extend_from_slice(&1u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::GAME_START);
+            raw.resize(raw.len() + 350, 0);
+            raw.push(melee_slippi::replay::event::PRE_FRAME);
+            let pre = raw.len();
+            raw.resize(pre + 63, 0);
+            raw[pre..pre + 4].copy_from_slice(&(-123i32).to_be_bytes());
+            raw.push(melee_slippi::replay::event::POST_FRAME);
+            let post = raw.len();
+            raw.resize(post + 52, 0);
+            raw[post..post + 4].copy_from_slice(&(-123i32).to_be_bytes());
+            let mut file = b"{U\x03raw[$U#l".to_vec();
+            file.extend_from_slice(&0u32.to_be_bytes());
+            file.extend_from_slice(&raw);
+            file
+        };
+
+        // Case 1: `raw` length finalizes with partial metadata in write 1, then completes in write 2.
+        let slp1 = dir.join("split-meta.slp");
+        let mut bytes = make_live();
+        std::fs::write(&slp1, &bytes).unwrap();
+        let comm_path = dir.join("comm.json");
+        let json = format!(
+            r#"{{"mode":"mirror","replay":"{}","commandId":"m1"}}"#,
+            slp1.display().to_string().replace('\\', "\\\\")
+        );
+        std::fs::write(&comm_path, json).unwrap();
+        let mut player = Player::new(&comm_path, false, Box::new(Vec::new()));
+        let loaded = player.poll().expect("live replay loads");
+        let mut replay = Arc::new(loaded.replay);
+        assert!(replay.raw_live);
+
+        // Finalize raw length + GAME_END + incomplete metadata tail (write 1).
+        bytes.push(melee_slippi::replay::event::GAME_END);
+        bytes.push(2);
+        let raw_len = (bytes.len() - 15) as u32;
+        bytes[11..15].copy_from_slice(&raw_len.to_be_bytes());
+        bytes.extend_from_slice(b"U\x08metadata{U\x07players{}");
+        std::fs::write(&slp1, &bytes).unwrap();
+
+        let t0 = Instant::now();
+        // Polling past the last frame (-122) consumes write 1 (clearing `raw_live`), but stays
+        // waiting within METADATA_GRACE because metadata is still pending.
+        assert!(
+            !player.poll_wait(&mut replay, -122, t0),
+            "poll_wait must keep polling within METADATA_GRACE for incomplete EOF metadata"
+        );
+        assert!(!replay.raw_live);
+        assert_eq!(replay.played_on, None);
+
+        // Write 2 finishes the metadata object -> poll_wait parses it and finishes immediately.
+        bytes.extend_from_slice(b"U\x08playedOnSU\x08melee-hd}}");
+        std::fs::write(&slp1, &bytes).unwrap();
+        assert!(
+            player.poll_wait(&mut replay, -122, t0 + std::time::Duration::from_millis(20)),
+            "poll_wait must complete immediately once split-write EOF metadata arrives"
+        );
+        assert_eq!(replay.played_on.as_deref(), Some("melee-hd"));
+        assert!(!player.timed_out());
+
+        // Case 2: finalized live file with no usable metadata salvages after METADATA_GRACE.
+        let slp2 = dir.join("no-meta.slp");
+        let mut bytes2 = make_live();
+        std::fs::write(&slp2, &bytes2).unwrap();
+        let json2 = format!(
+            r#"{{"mode":"mirror","replay":"{}","commandId":"m2"}}"#,
+            slp2.display().to_string().replace('\\', "\\\\")
+        );
+        std::fs::write(&comm_path, json2).unwrap();
+        let loaded2 = player.poll().expect("second live replay loads");
+        let mut replay2 = Arc::new(loaded2.replay);
+        bytes2.push(melee_slippi::replay::event::GAME_END);
+        bytes2.push(2);
+        let raw_len2 = (bytes2.len() - 15) as u32;
+        bytes2[11..15].copy_from_slice(&raw_len2.to_be_bytes());
+        std::fs::write(&slp2, &bytes2).unwrap();
+
+        let t1 = Instant::now();
+        assert!(!player.poll_wait(&mut replay2, -122, t1));
+        assert!(
+            player.poll_wait(
+                &mut replay2,
+                -122,
+                t1 + METADATA_GRACE + std::time::Duration::from_millis(10)
+            ),
+            "missing EOF metadata must salvage cleanly once METADATA_GRACE expires"
+        );
+        assert!(!player.timed_out());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

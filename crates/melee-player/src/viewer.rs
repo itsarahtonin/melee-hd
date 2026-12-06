@@ -291,6 +291,10 @@ impl Ahead {
         run.game_mut().audio.mix = s.game().audio.mix.clone();
         let mixer = s.sound.as_ref().map(crate::sound::Sound::keep);
         let fp = s.fp;
+        let end_frame = s
+            .cli
+            .as_ref()
+            .map_or(i32::MAX, |p| p.comm.current.end_frame);
         let (tx, made) = std::sync::mpsc::channel();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let reached = std::sync::Arc::new(AtomicU64::new(0));
@@ -304,7 +308,9 @@ impl Ahead {
                 if lowest {
                     lowest_priority();
                 }
-                build(run, mixer, &replay, fp, every, end, &tx, &stop2, &reached2);
+                build(
+                    run, mixer, &replay, end_frame, fp, every, end, &tx, &stop2, &reached2,
+                );
                 finished2.store(true, std::sync::atomic::Ordering::Release);
             })
             .ok()?;
@@ -345,15 +351,40 @@ enum Made {
     Screens(u64, Vec<u8>),
 }
 
-/// [`Ahead`]'s thread: plays `run` with `replay`'s inputs, mixing with `mixer`, a keyframe sent
-/// every `every` ticks, until `end`, the match's end, `stop` or the viewer gone. On Pokémon
-/// Stadium each tick runs the full display pass, whose draws say what it did with the screens;
-/// elsewhere the state-only one.
+/// Replay input source bounded by a comm-file clip's `end_frame` so background keyframe building
+/// terminates on the exact same terminal tick as foreground `comm::Feed` playback.
+struct ClippedDevice<'a> {
+    replay: &'a melee_slippi::Replay,
+    end_frame: i32,
+}
+
+impl melee_sim::game::playback::Source for ClippedDevice<'_> {
+    fn frame(&mut self, index: i32) -> melee_sim::game::playback::Frame {
+        if index > self.end_frame {
+            return melee_sim::game::playback::Frame::terminate();
+        }
+        melee_slippi::Device(self.replay).frame(index)
+    }
+
+    fn has_player(&mut self, index: i32, port: u8) -> bool {
+        melee_slippi::Device(self.replay).has_player(index, port)
+    }
+
+    fn players(&mut self, index: i32) -> [bool; 4] {
+        melee_slippi::Device(self.replay).players(index)
+    }
+}
+
+/// [`Ahead`]'s thread: plays `run` with `replay`'s inputs (bounded by `end_frame`), mixing with
+/// `mixer`, a keyframe sent every `every` ticks, until `end`, the match's end, `stop` or the
+/// viewer gone. On Pokémon Stadium each tick runs the full display pass, whose draws say what it
+/// did with the screens; elsewhere the state-only one.
 #[allow(clippy::too_many_arguments)]
 fn build(
     mut run: Run,
     mut mixer: Option<melee_audio::Mixer>,
     replay: &melee_slippi::Replay,
+    end_frame: i32,
     fp: melee_sim::gekko_fp::FpMode,
     every: u64,
     end: u64,
@@ -372,7 +403,7 @@ fn build(
     while tick < end && !stop.load(Ordering::Relaxed) {
         let Run::Match(m) = &mut run else { return };
         m.game.objs.display.state_only = tick > 0 && !stadium;
-        let f = m.step_replay(&mut melee_slippi::Device(replay));
+        let f = m.step_replay(&mut ClippedDevice { replay, end_frame });
         m.game.objs.display.state_only = false;
         stadium |= copies_frames(&m.game);
         if stadium {
@@ -551,6 +582,8 @@ pub struct Viewer {
     /// The replay's first and last frames (Slippi's numbering, the first -123).
     first: i32,
     last: i32,
+    /// Optional comm-file clip `endFrame` cap so seeks and keyframes never go past the clip's end.
+    clip_end: Option<i32>,
     /// Whether this replay is a still-growing live Slippi comm stream (`raw_live && !game_ended`):
     /// while growing, seeks clamp to `last` (the newest playable frame) instead of `last + 1`, so
     /// mirror seeks never block on an unfinalized/unwritten EOF tick.
@@ -576,15 +609,19 @@ pub struct Position {
 }
 
 /// Last frame index the viewer exposes for seeking: the replay's highest stored frame, capped at
-/// the finalized edge ([`crate::comm::playable_latest`]) when mirroring a live Slippi comm stream.
-fn viewer_last(r: &melee_slippi::Replay, is_cli: bool) -> Option<i32> {
+/// the finalized edge ([`crate::comm::playable_latest`]) and any comm-file clip `endFrame`.
+fn viewer_last(r: &melee_slippi::Replay, is_cli: bool, clip_end: Option<i32>) -> Option<i32> {
     let last_frame = *r.frames.keys().next_back()?;
-    if is_cli {
+    let mut last = if is_cli {
         let first = *r.frames.keys().next()?;
-        Some(crate::comm::playable_latest(r).map_or(first, |p| last_frame.min(p)))
+        crate::comm::playable_latest(r).map_or(first, |p| last_frame.min(p))
     } else {
-        Some(last_frame)
+        last_frame
+    };
+    if let Some(end_frame) = clip_end {
+        last = last.min(end_frame);
     }
+    Some(last)
 }
 
 impl Viewer {
@@ -593,7 +630,8 @@ impl Viewer {
     pub fn new(s: &Session) -> Option<Viewer> {
         let r = s.replay.as_ref()?;
         let first = *r.frames.keys().next()?;
-        let last = viewer_last(r, s.cli.is_some())?.max(first);
+        let clip_end = s.cli.as_ref().map(|p| p.comm.current.end_frame);
+        let last = viewer_last(r, s.cli.is_some(), clip_end)?.max(first);
         let mut v = Viewer {
             keyframes: Keyframes::new(KEYFRAME_TICKS, MAX_KEYFRAMES),
             ahead: None,
@@ -614,7 +652,11 @@ impl Viewer {
             rewound: false,
             first,
             last,
-            live_growing: s.cli.is_some() && r.raw_live && !r.game_ended,
+            clip_end,
+            live_growing: s.cli.is_some()
+                && r.raw_live
+                && !r.game_ended
+                && clip_end.is_none_or(|e| crate::comm::playable_latest(r).is_none_or(|p| p < e)),
             offset: 1 - i64::from(first),
             frame: first.saturating_sub(1),
             shown_until: None,
@@ -687,6 +729,9 @@ impl Viewer {
     /// replay, or the tick reading the last playable finalized frame while a live mirror stream is
     /// still growing. A seek goes no further.
     pub fn end(&self) -> u64 {
+        if self.clip_end.is_some_and(|e| e < self.first) {
+            return 1;
+        }
         let eof = i64::from(!self.live_growing);
         (i64::from(self.last) + eof + self.offset).max(1) as u64
     }
@@ -694,12 +739,17 @@ impl Viewer {
     /// Syncs the replay's latest finalized frame and live-growth flag when mirroring a live
     /// Slippi comm stream.
     fn sync_last(&mut self, s: &Session) {
-        if s.cli.is_some()
+        if let Some(p) = s.cli.as_ref()
             && let Some(r) = s.replay.as_ref()
         {
-            self.live_growing = r.raw_live && !r.game_ended;
-            if let Some(last) = viewer_last(r, true) {
-                self.last = self.last.max(last);
+            let clip_end = p.comm.current.end_frame;
+            self.clip_end = Some(clip_end);
+            self.live_growing = r.raw_live
+                && !r.game_ended
+                && crate::comm::playable_latest(r).is_none_or(|lat| lat < clip_end);
+            if let Some(last) = viewer_last(r, true, Some(clip_end)) {
+                let cap = clip_end.max(self.first);
+                self.last = self.last.max(last.max(self.first)).min(cap);
             }
         }
     }
@@ -2163,5 +2213,40 @@ mod tests {
             Vec::<Control>::new()
         );
         assert_eq!(pads.apply_key_rewind(false), Some(Control::Rewind(false)));
+    }
+
+    #[test]
+    fn clip_end_frame_caps_viewer_last_and_clipped_device() {
+        use melee_sim::game::playback::Source;
+        let mut r = melee_slippi::Replay {
+            game_ended: true,
+            latest_index: 500,
+            ..Default::default()
+        };
+        for f in -123..=500 {
+            r.frames.insert(
+                f,
+                melee_slippi::replay::Frame {
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(viewer_last(&r, true, Some(200)), Some(200));
+        assert_eq!(viewer_last(&r, true, Some(i32::MAX)), Some(500));
+        assert_eq!(viewer_last(&r, false, None), Some(500));
+
+        let mut dev = ClippedDevice {
+            replay: &r,
+            end_frame: 200,
+        };
+        assert_ne!(
+            dev.frame(200),
+            melee_sim::game::playback::Frame::terminate()
+        );
+        assert_eq!(
+            dev.frame(201),
+            melee_sim::game::playback::Frame::terminate()
+        );
     }
 }

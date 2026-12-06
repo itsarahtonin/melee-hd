@@ -392,6 +392,23 @@ fn normalized_prefix(bytes: &[u8], raw_offset: usize) -> Vec<u8> {
     prefix
 }
 
+/// Carried dry-run parser state for atomic multi-chunk validation in
+/// [`LiveParser::extend_file_capped_guarded`].
+struct ValidateState {
+    split_buf: Vec<u8>,
+    new_keys: std::collections::HashSet<i32>,
+    extra_event_bytes: usize,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 impl LiveParser {
     /// Parses the initial bytes of an uncompressed `.slp` file and returns the replay along with
     /// an incremental parser positioned at the first incomplete trailing event.
@@ -495,6 +512,15 @@ impl LiveParser {
         (self.raw_offset + self.raw_at) as u64
     }
 
+    /// Whether the file's `raw` length is finalized (`raw_end.is_some()`) while trailing UBJSON
+    /// metadata has not yet been parsed or skipped. Callers that want late-written EOF metadata
+    /// (such as `unlocks` or `played_on` arriving in a second write right after the raw length is
+    /// patched) can keep polling [`LiveParser::extend_file_capped_guarded`] through a bounded
+    /// grace window.
+    pub fn metadata_pending(&self) -> bool {
+        self.raw_end.is_some() && !self.metadata_parsed
+    }
+
     /// Reads and parses only newly appended event bytes from `file` into `replay`, and parses
     /// trailing UBJSON metadata once the file finalizes. Validates appended events before mutating
     /// `replay` so a malformed append never leaves the active replay half-mutated.
@@ -553,10 +579,11 @@ impl LiveParser {
         let prefix_len = self.header_prefix.len();
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut prefix[..prefix_len])?;
-        if self.raw_offset == 15 && self.raw_end.is_none() && prefix_len >= 15 {
+        let mut resolved_raw_end = self.raw_end;
+        if self.raw_offset == 15 && resolved_raw_end.is_none() && prefix_len >= 15 {
             let len = u32::from_be_bytes(prefix[11..15].try_into().unwrap()) as usize;
             if len != 0 {
-                self.raw_end = Some(15usize.saturating_add(len));
+                resolved_raw_end = Some(15usize.saturating_add(len));
             }
         }
         if self.raw_offset == 15 && prefix_len >= 15 {
@@ -583,7 +610,7 @@ impl LiveParser {
         let mut pending_meta: Option<
             Option<(Option<melee_sim::game::gm::Unlocks>, Option<String>)>,
         > = None;
-        if let Some(raw_end) = self.raw_end
+        if let Some(raw_end) = resolved_raw_end
             && !self.metadata_parsed
             && file_len > raw_end as u64
         {
@@ -626,50 +653,131 @@ impl LiveParser {
         }
 
         let mut progressed = false;
-        let limit = self.raw_end.map_or(file_len, |e| (e as u64).min(file_len));
-        while !self.stopped && limit > self.file_offset() {
-            let cur_offset = self.file_offset();
-            let remaining = limit - cur_offset;
-            let to_read = usize::try_from(remaining.min(LIVE_CHUNK_BYTES as u64))
-                .expect("LIVE_CHUNK_BYTES fits in usize");
-            self.buf.resize(to_read, 0);
-            file.seek(SeekFrom::Start(cur_offset))?;
-            let mut filled = 0;
-            while filled < to_read {
-                let n = file.read(&mut self.buf[filled..])?;
-                if n == 0 {
-                    break;
+        let limit = resolved_raw_end.map_or(file_len, |e| (e as u64).min(file_len));
+        let start_offset = self.file_offset();
+        if !self.stopped && limit > start_offset {
+            if limit - start_offset <= LIVE_CHUNK_BYTES as u64 {
+                // Fast path: entire append fits in a single chunk (one read, atomic dry-run + commit).
+                let to_read =
+                    usize::try_from(limit - start_offset).expect("LIVE_CHUNK_BYTES fits in usize");
+                self.buf.resize(to_read, 0);
+                file.seek(SeekFrom::Start(start_offset))?;
+                let mut filled = 0;
+                while filled < to_read {
+                    let n = file.read(&mut self.buf[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
                 }
-                filled += n;
-            }
-            if filled == 0 {
-                // Premature EOF before `limit`: re-stat so a concurrent truncation resets cleanly
-                // rather than falling through to the stale `file_len >= raw_end` close check.
-                if file.metadata()?.len() < cur_offset {
-                    return Err(LiveError::Reset);
+                if filled == 0 {
+                    if file.metadata()?.len() < start_offset {
+                        return Err(LiveError::Reset);
+                    }
+                } else {
+                    let before = self.raw_at;
+                    let data = std::mem::take(&mut self.buf);
+                    let valid =
+                        self.validate_raw(&data[..filled], replay, consumed_through, boot_locked);
+                    let res: Result<(usize, bool), LiveError> =
+                        valid.and_then(|(valid_len, hit_unknown)| {
+                            self.consume_raw(replay, &data[..valid_len])?;
+                            self.update_tail_checkpoint(&data[..valid_len]);
+                            Ok((valid_len, hit_unknown))
+                        });
+                    self.buf = data;
+                    let (_valid_len, hit_unknown) = res?;
+                    progressed |= self.raw_at > before;
+                    if hit_unknown {
+                        self.stopped = true;
+                    }
                 }
-                break;
-            }
-            let before = self.raw_at;
-            let data = std::mem::take(&mut self.buf);
-            let valid = self.validate_raw(&data[..filled], replay, consumed_through, boot_locked);
-            let res: Result<(usize, bool), LiveError> =
-                valid.and_then(|(valid_len, hit_unknown)| {
-                    self.consume_raw(replay, &data[..valid_len])?;
-                    self.update_tail_checkpoint(&data[..valid_len]);
-                    Ok((valid_len, hit_unknown))
-                });
-            self.buf = data;
-            let (valid_len, hit_unknown) = res?;
-            progressed |= self.raw_at > before;
-            if hit_unknown {
-                self.stopped = true;
-                break;
-            }
-            if valid_len == 0 {
-                break;
+            } else {
+                // Multi-chunk append (> 1 MiB): dry-run EVERY chunk with carried parser/frame-limit
+                // state before mutating `replay` or `self`, so a boot-locked or consumed-frame
+                // violation in a later chunk never leaves earlier chunks committed.
+                let mut state = ValidateState {
+                    split_buf: self.split.clone(),
+                    new_keys: std::collections::HashSet::new(),
+                    extra_event_bytes: 0,
+                };
+                let mut plan: Vec<(u64, usize, u64)> = Vec::new();
+                let mut scan_offset = start_offset;
+                let mut hit_unknown = false;
+                let mut data = std::mem::take(&mut self.buf);
+                let scan_res: Result<(), LiveError> = (|| {
+                    while scan_offset < limit {
+                        let remaining = limit - scan_offset;
+                        let to_read = usize::try_from(remaining.min(LIVE_CHUNK_BYTES as u64))
+                            .expect("LIVE_CHUNK_BYTES fits in usize");
+                        data.resize(to_read, 0);
+                        file.seek(SeekFrom::Start(scan_offset))?;
+                        let mut filled = 0;
+                        while filled < to_read {
+                            let n = file.read(&mut data[filled..])?;
+                            if n == 0 {
+                                break;
+                            }
+                            filled += n;
+                        }
+                        if filled == 0 {
+                            if file.metadata()?.len() < scan_offset {
+                                return Err(LiveError::Reset);
+                            }
+                            break;
+                        }
+                        let (valid_len, unknown) = self.validate_raw_with_state(
+                            &data[..filled],
+                            replay,
+                            consumed_through,
+                            boot_locked,
+                            &mut state,
+                        )?;
+                        if valid_len > 0 {
+                            plan.push((scan_offset, valid_len, fnv1a_64(&data[..valid_len])));
+                            scan_offset += valid_len as u64;
+                        }
+                        if unknown {
+                            hit_unknown = true;
+                            break;
+                        }
+                        if valid_len == 0 {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = scan_res {
+                    self.buf = data;
+                    return Err(err);
+                }
+                let commit_res: Result<(), LiveError> = (|| {
+                    for (chunk_offset, valid_len, expected_hash) in plan {
+                        data.resize(valid_len, 0);
+                        file.seek(SeekFrom::Start(chunk_offset))?;
+                        file.read_exact(&mut data[..valid_len])
+                            .map_err(|e| match e.kind() {
+                                std::io::ErrorKind::UnexpectedEof => LiveError::Reset,
+                                _ => LiveError::Io(e),
+                            })?;
+                        if fnv1a_64(&data[..valid_len]) != expected_hash {
+                            return Err(LiveError::Reset);
+                        }
+                        let before = self.raw_at;
+                        self.consume_raw(replay, &data[..valid_len])?;
+                        self.update_tail_checkpoint(&data[..valid_len]);
+                        progressed |= self.raw_at > before;
+                    }
+                    Ok(())
+                })();
+                self.buf = data;
+                commit_res?;
+                if hit_unknown {
+                    self.stopped = true;
+                }
             }
         }
+        self.raw_end = resolved_raw_end;
 
         // Once the file's raw length is finalized and either parsing consumed through `raw_end` or
         // hit a terminal unknown command (`self.stopped`), mark the stream closed and apply the
@@ -731,14 +839,28 @@ impl LiveParser {
         consumed_through: Option<i32>,
         boot_locked: bool,
     ) -> Result<(usize, bool), LiveError> {
+        let mut state = ValidateState {
+            split_buf: self.split.clone(),
+            new_keys: std::collections::HashSet::new(),
+            extra_event_bytes: 0,
+        };
+        self.validate_raw_with_state(chunk, replay, consumed_through, boot_locked, &mut state)
+    }
+
+    fn validate_raw_with_state(
+        &self,
+        chunk: &[u8],
+        replay: &Replay,
+        consumed_through: Option<i32>,
+        boot_locked: bool,
+        state: &mut ValidateState,
+    ) -> Result<(usize, bool), LiveError> {
         let mut at = 0;
         let mut hit_unknown = false;
-        let mut split_buf = self.split.clone();
-        let mut new_keys: std::collections::HashSet<i32> = std::collections::HashSet::new();
-        let mut extra_event_bytes = 0usize;
         let mut check_event = |cmd: u8, payload: &[u8]| -> Result<(), LiveError> {
-            extra_event_bytes =
-                extra_event_bytes.saturating_add(1usize.saturating_add(payload.len()));
+            state.extra_event_bytes = state
+                .extra_event_bytes
+                .saturating_add(1usize.saturating_add(payload.len()));
             match cmd {
                 event::GAME_START | event::GECKO_LIST if boot_locked => {
                     return Err(LiveError::Reset);
@@ -754,10 +876,11 @@ impl LiveParser {
                         if consumed_through.is_some_and(|max| frame <= max) {
                             return Err(LiveError::Reset);
                         }
-                        let limit = frame_limit(self.event_bytes.saturating_add(extra_event_bytes));
+                        let limit =
+                            frame_limit(self.event_bytes.saturating_add(state.extra_event_bytes));
                         if !replay.frames.contains_key(&frame)
-                            && new_keys.insert(frame)
-                            && replay.frames.len() + new_keys.len() > limit
+                            && state.new_keys.insert(frame)
+                            && replay.frames.len() + state.new_keys.len() > limit
                         {
                             return Err(LiveError::Replay(ReplayError::TooLarge));
                         }
@@ -788,14 +911,14 @@ impl LiveParser {
                 if block > SPLIT_MESSAGE_DATA_LEN {
                     return Err(LiveError::Replay(ReplayError::Truncated));
                 }
-                if split_buf.len().saturating_add(block) > MAX_SPLIT_MESSAGE_BYTES {
+                if state.split_buf.len().saturating_add(block) > MAX_SPLIT_MESSAGE_BYTES {
                     return Err(LiveError::Replay(ReplayError::TooLarge));
                 }
-                split_buf.extend_from_slice(&payload[..block]);
+                state.split_buf.extend_from_slice(&payload[..block]);
                 if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
                     let inner_cmd = payload[SPLIT_MESSAGE_DATA_LEN + 2];
-                    check_event(inner_cmd, &split_buf)?;
-                    split_buf.clear();
+                    check_event(inner_cmd, &state.split_buf)?;
+                    state.split_buf.clear();
                 }
                 continue;
             }
@@ -1541,6 +1664,7 @@ mod tests {
         assert!(parser.extend_file(&mut replay, &mut f).unwrap());
         assert_eq!(replay.latest_finalized_frame, Some(GAME_FIRST_FRAME));
         assert_eq!(replay.played_on, None);
+        assert!(parser.metadata_pending());
 
         // Completing the metadata object later must still parse `playedOn`.
         slp.extend_from_slice(b"U\x08playedOnSU\x08melee-hd}}");
@@ -1549,6 +1673,96 @@ mod tests {
         assert!(parser.extend_file(&mut replay, &mut f).unwrap());
         assert_eq!(replay.played_on.as_deref(), Some("melee-hd"));
         assert!(!replay.raw_live);
+        assert!(!parser.metadata_pending());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn guarded_multi_chunk_append_rejects_second_chunk_violation_atomically() {
+        let gs_len = MIN_GAME_START_BYTES as u16;
+        let mut slp = Vec::new();
+        slp.extend_from_slice(b"{U\x03raw[$U#l");
+        slp.extend_from_slice(&0u32.to_be_bytes());
+        slp.extend_from_slice(&[
+            event::PAYLOAD_SIZES,
+            13,
+            event::GAME_START,
+            (gs_len >> 8) as u8,
+            (gs_len & 0xFF) as u8,
+            event::FRAME_START,
+            0,
+            8,
+            event::PRE_FRAME,
+            0,
+            MIN_PRE_FRAME_BYTES as u8,
+            event::POST_FRAME,
+            0,
+            MIN_POST_FRAME_BYTES as u8,
+        ]);
+        let mut gs = vec![0u8; MIN_GAME_START_BYTES];
+        gs[0] = 3;
+        gs[1] = 14;
+        slp.push(event::GAME_START);
+        slp.extend_from_slice(&gs);
+        // Initial frame -123.
+        let mut pre = vec![0u8; MIN_PRE_FRAME_BYTES];
+        pre[..4].copy_from_slice(&GAME_FIRST_FRAME.to_be_bytes());
+        slp.push(event::PRE_FRAME);
+        slp.extend_from_slice(&pre);
+        slp.push(event::POST_FRAME);
+        slp.extend_from_slice(&GAME_FIRST_FRAME.to_be_bytes());
+        slp.extend_from_slice(&[0, 0, 0]);
+
+        let (mut replay, mut parser) = LiveParser::start(&slp).unwrap();
+        let offset_before = parser.file_offset();
+        let latest_before = replay.latest_index;
+        let keys_before: Vec<i32> = replay.frames.keys().copied().collect();
+
+        // Append > LIVE_CHUNK_BYTES (1 MiB) of valid frames (> GAME_FIRST_FRAME), followed by a
+        // violating event in chunk 2 that rewrites already-consumed frame GAME_FIRST_FRAME.
+        let mut frame_idx = GAME_FIRST_FRAME + 1;
+        while slp.len() < LIVE_CHUNK_BYTES + 64 * 1024 {
+            let mut p = vec![0u8; MIN_PRE_FRAME_BYTES];
+            p[..4].copy_from_slice(&frame_idx.to_be_bytes());
+            slp.push(event::PRE_FRAME);
+            slp.extend_from_slice(&p);
+            slp.push(event::POST_FRAME);
+            slp.extend_from_slice(&frame_idx.to_be_bytes());
+            slp.extend_from_slice(&[0, 0, 0]);
+            frame_idx += 1;
+        }
+        // Violating consumed-frame rewrite in chunk 2.
+        slp.push(event::FRAME_START);
+        slp.extend_from_slice(&GAME_FIRST_FRAME.to_be_bytes());
+        slp.extend_from_slice(&0u32.to_be_bytes());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "melee-slippi-multichunk-{}.slp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &slp).unwrap();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        let err = parser
+            .extend_file_capped_guarded(&mut replay, &mut f, u64::MAX, Some(GAME_FIRST_FRAME), true)
+            .unwrap_err();
+        assert!(
+            matches!(err, LiveError::Reset),
+            "expected Reset, got {err:?}"
+        );
+        assert_eq!(
+            parser.file_offset(),
+            offset_before,
+            "parser offset must stay untouched on multi-chunk Reset"
+        );
+        assert_eq!(
+            replay.latest_index, latest_before,
+            "latest_index must stay untouched on multi-chunk Reset"
+        );
+        assert_eq!(
+            replay.frames.keys().copied().collect::<Vec<_>>(),
+            keys_before,
+            "chunk 1 frames must not be committed when chunk 2 violates consumed_through"
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 
