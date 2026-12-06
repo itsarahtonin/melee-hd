@@ -53,6 +53,24 @@ impl Cx for ImageCx<'_> {
     }
 }
 
+fn import_stack<T: Mirror, const N: usize>(
+    image: &mut crate::hsd::image::Image,
+    data: &Archives,
+    addr: u32,
+    fill: u8,
+) -> T {
+    let len = T::SIZE as usize;
+    let mut bytes = [0u8; N];
+    let mut known = [true; N];
+    let bytes = &mut bytes[..len];
+    let known = &mut known[..len];
+    image.leftover_bytes_into(data, addr, bytes, known);
+    image.apply_render_target(addr, bytes, fill);
+    let m = Mem { bytes, base: addr };
+    let mut cx = ImageCx { image, data };
+    T::import(&m, addr, &mut cx)
+}
+
 /// What a block at `addr` holds where its new `T` doesn't write, read as a `T`, in a session
 /// whose heap's image knows it; none outside one. `fresh` says whether the block is new from
 /// the heap this scene (a pool that grew); one a pool hands out again holds its last object's
@@ -74,20 +92,17 @@ pub fn import<T: Mirror>(data: &Archives, addr: u32, fresh: bool) -> Option<T> {
         // The GPU's pixels: the image's fill (docs/engine.md, "Uninitialized values").
         let fill = h.image.render_fill;
         let len = T::SIZE as usize;
-        const STACK: usize = 10240;
-        if len <= STACK {
-            let mut bytes = [0u8; STACK];
-            let mut known = [true; STACK];
-            let bytes = &mut bytes[..len];
-            let known = &mut known[..len];
-            h.image.leftover_bytes_into(data, addr, bytes, known);
-            h.image.apply_render_target(addr, bytes, fill);
-            let m = Mem { bytes, base: addr };
-            let mut cx = ImageCx {
-                image: &mut h.image,
-                data,
-            };
-            Some(T::import(&m, addr, &mut cx))
+        // Tier stack scratch buffers by compile-time `T::SIZE` so small types (`FighterBone`,
+        // 16 B) do not reserve/zero 20 KiB while large types (`Fighter`, 0x23EC B) still avoid
+        // heap allocation on live ticks.
+        if len <= 64 {
+            Some(import_stack::<T, 64>(&mut h.image, data, addr, fill))
+        } else if len <= 512 {
+            Some(import_stack::<T, 512>(&mut h.image, data, addr, fill))
+        } else if len <= 2048 {
+            Some(import_stack::<T, 2048>(&mut h.image, data, addr, fill))
+        } else if len <= 10240 {
+            Some(import_stack::<T, 10240>(&mut h.image, data, addr, fill))
         } else {
             let (mut bytes, _) = h.image.leftover_bytes(data, addr, T::SIZE);
             h.image.apply_render_target(addr, &mut bytes, fill);
@@ -112,25 +127,7 @@ pub fn render_target_runs(addr: u32, len: u32) -> Vec<(u32, u32)> {
     if !heap::image_on() || addr == 0 {
         return Vec::new();
     }
-    heap::with(|h| {
-        if !h.image.has_render_target(addr, len) {
-            return Vec::new();
-        }
-        let rt = h.image.render_target(addr, len);
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < rt.len() {
-            if !rt[i] {
-                i += 1;
-                continue;
-            }
-            let j = (i..rt.len()).find(|&j| !rt[j]).unwrap_or(rt.len());
-            out.push((i as u32, j as u32));
-            i = j;
-        }
-        out
-    })
-    .unwrap_or_default()
+    heap::with(|h| h.image.render_target_runs(addr, len)).unwrap_or_default()
 }
 
 /// A fighter's parts table grown to `len` entries (`MAX_FT_PARTS` for Samus's grapple beam's

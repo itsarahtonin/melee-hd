@@ -1186,21 +1186,23 @@ impl Image {
                 .any(|(_, s)| s.src.is_render_target())
     }
 
-    /// Overwrites bytes in `out` (covering `[lo, lo + out.len())`) that originate from a render
-    /// target with `fill`, without heap allocation when no render-target spans overlap or when
-    /// `out.len() <= 2048`.
-    pub fn apply_render_target(&self, lo: u32, out: &mut [u8], fill: u8) {
-        let len = out.len() as u32;
-        if !self.has_render_target(lo, len) {
-            return;
-        }
-        const STACK: usize = 2048;
-        let mark_into = |rt: &mut [bool]| {
+    /// Populates a per-byte bitset covering `[lo, lo + len)` with whether each byte's effective
+    /// source (respecting base -> overlay -> live precedence) is `Src::RenderTarget`, using tiered
+    /// stack bitsets up to 10,240 bytes (`Fighter::SIZE` = `0x23EC`) with zero heap allocation.
+    fn with_render_target_bits<R>(&self, lo: u32, len: u32, f: impl FnOnce(&[u64]) -> R) -> R {
+        let mark_bits = |bits: &mut [u64]| {
             let hi = lo + len;
             let mut mark = |runs: &mut dyn Iterator<Item = (u32, &Span)>| {
                 for (k, s) in runs {
+                    let is_rt = s.src.is_render_target();
                     for a in k.max(lo)..s.end.min(hi) {
-                        rt[(a - lo) as usize] = s.src.is_render_target();
+                        let i = (a - lo) as usize;
+                        let mask = 1u64 << (i & 63);
+                        if is_rt {
+                            bits[i >> 6] |= mask;
+                        } else {
+                            bits[i >> 6] &= !mask;
+                        }
                     }
                 }
             };
@@ -1208,24 +1210,73 @@ impl Image {
             mark(&mut self.overlay.range(lo, hi));
             mark(&mut self.live.range(lo, hi).filter(|(_, s)| !s.src.is_unknown()));
         };
-        if out.len() <= STACK {
-            let mut rt = [false; STACK];
-            let rt = &mut rt[..out.len()];
-            mark_into(rt);
-            for (b, &is_rt) in out.iter_mut().zip(rt.iter()) {
-                if is_rt {
-                    *b = fill;
-                }
-            }
+        let words = (len as usize).div_ceil(64);
+        if words <= 4 {
+            let mut bits = [0u64; 4];
+            mark_bits(&mut bits[..words]);
+            f(&bits[..words])
+        } else if words <= 32 {
+            let mut bits = [0u64; 32];
+            mark_bits(&mut bits[..words]);
+            f(&bits[..words])
+        } else if words <= 160 {
+            let mut bits = [0u64; 160];
+            mark_bits(&mut bits[..words]);
+            f(&bits[..words])
         } else {
-            let mut rt = vec![false; out.len()];
-            mark_into(&mut rt);
-            for (b, is_rt) in out.iter_mut().zip(rt) {
-                if is_rt {
-                    *b = fill;
+            let mut bits = vec![0u64; words];
+            mark_bits(&mut bits);
+            f(&bits)
+        }
+    }
+
+    /// Overwrites bytes in `out` (covering `[lo, lo + out.len())`) that originate from a render
+    /// target with `fill`, without heap allocation when no render-target spans overlap or when
+    /// `out.len() <= 10240`.
+    pub fn apply_render_target(&self, lo: u32, out: &mut [u8], fill: u8) {
+        let len = out.len() as u32;
+        if !self.has_render_target(lo, len) {
+            return;
+        }
+        self.with_render_target_bits(lo, len, |bits| {
+            for (word_idx, &word) in bits.iter().enumerate() {
+                let mut w = word;
+                let base = word_idx * 64;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    out[base + tz] = fill;
+                    w &= w - 1;
                 }
             }
+        });
+    }
+
+    /// The contiguous runs of `[lo, lo + len)` whose effective source is `Src::RenderTarget`,
+    /// returned as `(start_off, end_off)` pairs without allocating a `Vec<bool>` mask. Returns an
+    /// empty `Vec` (zero heap allocations) when no render-target bytes survive overlay precedence.
+    pub fn render_target_runs(&self, lo: u32, len: u32) -> Vec<(u32, u32)> {
+        if !self.has_render_target(lo, len) {
+            return Vec::new();
         }
+        self.with_render_target_bits(lo, len, |bits| {
+            let mut out = Vec::new();
+            let mut run_start: Option<u32> = None;
+            for i in 0..len as usize {
+                let is_rt = (bits[i >> 6] >> (i & 63)) & 1 != 0;
+                match (run_start, is_rt) {
+                    (None, true) => run_start = Some(i as u32),
+                    (Some(start), false) => {
+                        out.push((start, i as u32));
+                        run_start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(start) = run_start {
+                out.push((start, len));
+            }
+            out
+        })
     }
 
     /// The runs of `[lo, lo + len)` a new object's block holds unknown, as
@@ -2418,6 +2469,39 @@ mod tests {
                 offset: 0x100,
             }),
             Some(0x8070_0100)
+        );
+    }
+
+    #[test]
+    fn fighter_sized_render_target_apply_and_runs_preserve_overlay_precedence() {
+        let mut img = Image::power_on();
+        let lo = 0x8040_0000;
+        let len = 0x23ECusize; // Fighter::SIZE (9,196 bytes)
+        // Base has render-target bytes covering [0x100, 0x2200), then a later non-RT span
+        // overwrites [0x400, 0x1000).
+        img.hold(lo + 0x100, lo + 0x2200, Src::RenderTarget);
+        img.hold(
+            lo + 0x400,
+            lo + 0x1000,
+            Src::Bytes {
+                bytes: Arc::from(vec![0u8; 0xC00]),
+                offset: 0,
+            },
+        );
+
+        let mut bytes = vec![0xAAu8; len];
+        img.apply_render_target(lo, &mut bytes, 0x55);
+        for (i, &b) in bytes.iter().enumerate() {
+            let want = if (0x100..0x400).contains(&i) || (0x1000..0x2200).contains(&i) {
+                0x55
+            } else {
+                0xAA
+            };
+            assert_eq!(b, want, "mismatch at offset 0x{i:X}");
+        }
+        assert_eq!(
+            img.render_target_runs(lo, len as u32),
+            vec![(0x100, 0x400), (0x1000, 0x2200)]
         );
     }
 }

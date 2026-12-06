@@ -203,7 +203,13 @@ impl Running<'_> {
         if !zeroed && address != 0 && crate::hsd::heap::image_on() {
             crate::hsd::heap::with(|h| h.image.unclaim(address + 0x18E9, address + 0x18EC));
         }
-        let attrs = AttrsId(self.game.fighter_attrs.alloc(vec![0; FIGHTER_ATTRS_SIZE]));
+        let attrs = AttrsId(self.game.fighter_attrs.alloc_reuse(
+            |buf| {
+                buf.resize(FIGHTER_ATTRS_SIZE, 0);
+                buf.fill(0);
+            },
+            || vec![0; FIGHTER_ATTRS_SIZE],
+        ));
         self.game.fighters[f.0].dat_attrs_backup = Some(attrs);
         f
     }

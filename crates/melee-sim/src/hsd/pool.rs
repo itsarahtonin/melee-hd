@@ -555,6 +555,23 @@ impl<T, const K: u8> Pool<T, K> {
         slot
     }
 
+    /// Like [`Pool::alloc`], reusing an existing free slot's storage in place via `reuse` (avoiding
+    /// fresh heap allocations for heap-backed elements like `Vec<u8>`) and invoking `make` only
+    /// when the pool must grow.
+    pub fn alloc_reuse(&mut self, reuse: impl FnOnce(&mut T), make: impl FnOnce() -> T) -> u32 {
+        self.check_limit();
+        let addr = Self::model_alloc();
+        let slot = match self.take(addr) {
+            Some(slot) => {
+                reuse(&mut self.store[(slot - self.base) as usize]);
+                slot
+            }
+            None => self.push(make()),
+        };
+        self.count_alloc(slot, addr);
+        slot
+    }
+
     /// A new slot for `value`, on no list.
     fn push(&mut self, value: T) -> u32 {
         let slot = self.len();
