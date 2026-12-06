@@ -67,6 +67,8 @@ pub struct Ax {
     coeffs: Option<std::sync::Arc<[i16]>>,
     buffers: [[i32; SAMPLES]; 9],
     compressor_pos: u32,
+    /// Reusable buffer for command lists exceeding the 64-word inline stack array.
+    heap_list: Vec<u16>,
 }
 
 fn be16(b: &[u8], at: usize) -> u16 {
@@ -93,6 +95,7 @@ impl Ax {
             coeffs: coeffs.map(std::sync::Arc::from),
             buffers: [[0; SAMPLES]; 9],
             compressor_pos: 0,
+            heap_list: Vec::new(),
         }
     }
 
@@ -153,7 +156,7 @@ impl Ax {
         // 64-voice max), shared across all `0x03` commands and `0x0D` list links.
         const MAX_FRAME_READS: usize = 2_000_000;
         let mut inline_list = [0u16; 64];
-        let mut heap_list = Vec::new();
+        let mut heap_list = std::mem::take(&mut self.heap_list);
         let mut list_len = usize::from(size);
         if list_len <= inline_list.len() {
             Self::read_words_into(bus, addr, &mut inline_list[..list_len]);
@@ -322,6 +325,7 @@ impl Ax {
                 _ => break,
             }
         }
+        self.heap_list = heap_list;
     }
 
     fn setup(&mut self, bus: &dyn Bus, addr: u32) {
@@ -721,7 +725,11 @@ impl Ax {
 
     fn mix_auxb_lr(&mut self, bus: &mut dyn Bus, up: u32, down: u32) {
         Self::write_samples(bus, up, &self.buffers[AUXB_L]);
-        Self::write_samples(bus, up + (SAMPLES * 4) as u32, &self.buffers[AUXB_R]);
+        Self::write_samples(
+            bus,
+            up.wrapping_add((SAMPLES * 4) as u32),
+            &self.buffers[AUXB_R],
+        );
         let mut s = [0i32; 2 * SAMPLES];
         Self::read_samples_into(bus, down, &mut s);
         let (left, right) = s.split_at(SAMPLES);
@@ -739,7 +747,7 @@ impl Ax {
         for i in 0..3 {
             Self::write_samples(
                 bus,
-                a[0] + (i * SAMPLES * 4) as u32,
+                a[0].wrapping_add((i * SAMPLES * 4) as u32),
                 &self.buffers[AUXA_L + i],
             );
         }
@@ -912,5 +920,21 @@ mod tests {
             "2-node cycle was not stopped promptly: {} ARAM reads",
             cbus.aram_reads.get()
         );
+
+        // 6. Opcodes 0x10 and 0x13 near u32::MAX wrap addresses cleanly without debug overflow.
+        let mut wrap_bus = CountingBus {
+            mem: vec![0u8; 0x100],
+            aram_reads: std::cell::Cell::new(0),
+        };
+        let words: [u16; 20] = [
+            0x0010, 0xFFFF, 0xFF00, 0xFFFF, 0xFF80, // mix_auxb_lr near u32::MAX
+            0x0013, 0xFFFF, 0xFF00, 0xFFFF, 0xFF10, 0xFFFF, 0xFF20, 0xFFFF, 0xFF30, 0xFFFF, 0xFF40,
+            0xFFFF, 0xFF50, // send_aux_and_mix near u32::MAX
+            0x000F, 0x0000,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            wrap_bus.mem[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
+        }
+        ax.run(&mut wrap_bus, 0, words.len() as u16);
     }
 }
