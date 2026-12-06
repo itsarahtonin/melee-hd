@@ -159,6 +159,10 @@ pub struct Inputs {
     ports: Ports,
     /// The gamepads connected, in gilrs's order.
     pads: Vec<Pad>,
+    /// Session-scoped `(backend id -> DeviceId)` history so unplugging two identical controllers
+    /// and reconnecting the second one first reclaims its previous ordinal on a stable backend id
+    /// instead of silently transferring the first controller's bindings and port.
+    seen_pads: Vec<(usize, DeviceId)>,
     /// Gamepad buttons pressed since the last game read.
     taps: Vec<(usize, gilrs::Button)>,
     /// Gamepad buttons pressed during the current Controllers tab frame (for [`Inputs::active`],
@@ -207,6 +211,7 @@ impl Inputs {
             config: Config::default(),
             ports: Ports::default(),
             pads: Vec::new(),
+            seen_pads: Vec::new(),
             taps: Vec::new(),
             ui_taps: Vec::new(),
             playing: Vec::new(),
@@ -358,11 +363,14 @@ impl Inputs {
                     },
                     None => DeviceId::Gamepad { uuid, nth },
                 };
-                // The first number no gamepad of its kind connected now has: one unplugged and
-                // plugged back in is the same gamepad again.
-                let nth = (0..)
-                    .find(|&n| !self.pads.iter().any(|p| p.device == device(n)))
-                    .unwrap_or(0);
+                let nth = assign_pad_ordinal(usize::from(id), &device, &self.pads, &self.seen_pads);
+                let assigned = device(nth);
+                let raw_id = usize::from(id);
+                if let Some(slot) = self.seen_pads.iter_mut().find(|(k, _)| *k == raw_id) {
+                    slot.1 = assigned.clone();
+                } else {
+                    self.seen_pads.push((raw_id, assigned.clone()));
+                }
                 let name = |base: &str| match nth {
                     0 => base.to_owned(),
                     n => format!("{base} ({})", n + 1),
@@ -370,7 +378,7 @@ impl Inputs {
                 let names = (name(gp.name()), model.map(|m| name(m.name)));
                 self.pads.push(Pad {
                     id,
-                    device: device(nth),
+                    device: assigned,
                     model,
                     names,
                 });
@@ -781,6 +789,32 @@ fn motors(playing: &[(DeviceId, Option<u8>)], on: [bool; 4]) -> [bool; 4] {
     m
 }
 
+/// Chooses the ordinal (`nth`) for a newly connected gamepad with backend id `raw_id`: if this
+/// backend id previously belonged to the same device kind in this session and that ordinal is not
+/// currently held by another connected pad, reclaim it so unplugging two identical controllers and
+/// reconnecting the second one first preserves its bindings and port.
+fn assign_pad_ordinal(
+    raw_id: usize,
+    device: &impl Fn(u8) -> DeviceId,
+    connected: &[Pad],
+    seen: &[(usize, DeviceId)],
+) -> u8 {
+    let in_use = |n: u8| connected.iter().any(|p| p.device == device(n));
+    if let Some((_, prev)) = seen.iter().find(|(k, _)| *k == raw_id) {
+        let prev_nth = match prev {
+            DeviceId::Gamepad { nth, .. } | DeviceId::Box { nth, .. } => Some(*nth),
+            _ => None,
+        };
+        if let Some(n) = prev_nth
+            && *prev == device(n)
+            && !in_use(n)
+        {
+            return n;
+        }
+    }
+    (0..=u8::MAX).find(|&n| !in_use(n)).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,6 +1015,7 @@ mod tests {
             config: Config::default(),
             ports: Ports::default(),
             pads: Vec::new(),
+            seen_pads: Vec::new(),
             taps: Vec::new(),
             ui_taps: Vec::new(),
             playing: Vec::new(),
@@ -1324,5 +1359,26 @@ mod tests {
         );
         assert_eq!(p1_holders[0].id, pad5);
         assert!(p1_holders[0].connected);
+    }
+
+    #[test]
+    fn identical_controllers_reclaim_session_ordinal_on_stable_backend_id() {
+        let uuid = [0x42; 16];
+        let device = |nth| DeviceId::Gamepad { uuid, nth };
+        let mut seen: Vec<(usize, DeviceId)> = Vec::new();
+
+        // Both identical controllers connect (backend ids 10 and 20 -> ordinals 0 and 1).
+        let n0 = assign_pad_ordinal(10, &device, &[], &seen);
+        assert_eq!(n0, 0);
+        seen.push((10, device(n0)));
+
+        // Disconnect both (`connected` is empty), then reconnect the second pad (id 20) first:
+        // it must reclaim ordinal 1 instead of taking ordinal 0.
+        seen.push((20, device(1)));
+        let reclaimed = assign_pad_ordinal(20, &device, &[], &seen);
+        assert_eq!(reclaimed, 1);
+
+        // Reconnecting pad 10 still gets ordinal 0.
+        assert_eq!(assign_pad_ordinal(10, &device, &[], &seen), 0);
     }
 }
