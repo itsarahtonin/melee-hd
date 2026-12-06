@@ -687,8 +687,9 @@ mod chain {
             .map_err(|e| message(&e))
         }))
         .map_err(|_| "the shader compiler stopped".to_owned())??;
-        // Re-verify decoded RGBA LUT pixel counts before touching wgpu so a concurrent replacement
-        // between preflight and `load_from_preset` cannot upload an over-budget texture.
+        // Guard GPU uploads by re-checking decoded RGBA LUT pixel counts before touching wgpu
+        // (preflight above already rejects oversized headers before decoding, and `ERROR_SCOPE`
+        // below captures any wgpu dimension validation errors).
         let mut decoded_total_pixels = 0u64;
         for tex in &pack.textures {
             let pixels = (tex.data.as_ref().len() / 4) as u64;
