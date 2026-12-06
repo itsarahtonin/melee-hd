@@ -678,13 +678,9 @@ fn write_merged_lists(
 /// synchronously serializing the 20–100 MB driver cache (`driver-pipelines.bin`), marking the
 /// driver cache dirty whenever new pipelines were compiled so [`save_driver_cache`] writes it
 /// once at process exit. If the directory lock is contended, newly compiled keys are stashed
-/// in memory and persisted on the next uncontended save or at process exit.
-pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
-    save_lists_with_prune(r, true)
-}
-
-/// Like [`save_lists`], optionally skipping removal of failed keys (used when the GPU device was
-/// lost so transient device-lost compile panics do not prune healthy keys from disk).
+/// in memory and persisted on the next uncontended save or at process exit. Callers pass
+/// `prune_failed = false` when the GPU device is lost (checked after draining the renderer) so
+/// transient device-lost compile panics never prune healthy keys from disk.
 pub fn save_lists_with_prune(r: &melee_gpu::Renderer, prune_failed: bool) -> Option<String> {
     let stats = r.specialized_stats();
     if stats.made > 0 || stats.uber_made > 0 {

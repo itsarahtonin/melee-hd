@@ -1001,12 +1001,16 @@ pub(crate) fn bench(args: &Args, ticks: u32) -> ExitCode {
             .unwrap_or_else(|e| eprintln!("{path}: {e}"));
     }
     if let Some(g) = renderer {
-        pipelines::save_lists(&g.into_renderer());
+        let raw = g.into_renderer();
+        pipelines::save_lists_with_prune(&raw, !gpu.lost.lost());
     }
     if let Some(Some(r)) = handoff.into_menus() {
-        pipelines::save_lists(&r.into_renderer());
+        let raw = r.into_renderer();
+        pipelines::save_lists_with_prune(&raw, !gpu.lost.lost());
     }
-    pipelines::save_driver_cache(&gpu);
+    if !gpu.lost.lost() {
+        pipelines::save_driver_cache(&gpu);
+    }
     let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n.max(1));
     println!(
         "a frame: GX stream {:.3} ms, renderer {:.3} ms, presenting (with the GPU's wait) {:.3} ms",
@@ -1481,12 +1485,16 @@ fn bench_paced(args: &Args, ticks: u32) -> ExitCode {
             .unwrap_or_else(|e| eprintln!("{path}: {e}"));
     }
     if let Some(g) = renderer {
-        pipelines::save_lists(&g.into_renderer());
+        let raw = g.into_renderer();
+        pipelines::save_lists_with_prune(&raw, !gpu.lost.lost());
     }
     if let Some(Some(r)) = handoff.into_menus() {
-        pipelines::save_lists(&r.into_renderer());
+        let raw = r.into_renderer();
+        pipelines::save_lists_with_prune(&raw, !gpu.lost.lost());
     }
-    pipelines::save_driver_cache(&gpu);
+    if !gpu.lost.lost() {
+        pipelines::save_driver_cache(&gpu);
+    }
     ExitCode::SUCCESS
 }
 

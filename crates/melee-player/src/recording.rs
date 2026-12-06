@@ -78,12 +78,12 @@ impl Recording {
             return Ok(None);
         }
         probe_dir_writable(&self.dir)?;
-        let (file, ext) = self.encode_raw(raw, meta);
+        let (file, ext) = self.encode_raw(raw, meta)?;
         self.write_encoded_in(&self.dir, &file, ext).map(Some)
     }
 
-    fn encode_raw(&self, raw: &[u8], meta: &Metadata) -> (Vec<u8>, &'static str) {
-        let mut file = melee_slippi::write::slp(raw, meta);
+    fn encode_raw(&self, raw: &[u8], meta: &Metadata) -> Result<(Vec<u8>, &'static str), String> {
+        let mut file = melee_slippi::write::try_slp(raw, meta).map_err(|e| e.to_string())?;
         let mut ext = "slp";
         if self.compress {
             match melee_slippi::slpz::compress(&file) {
@@ -92,7 +92,7 @@ impl Recording {
                 Err(e) => eprintln!("the replay is saved uncompressed: {e}"),
             }
         }
-        (file, ext)
+        Ok((file, ext))
     }
 
     fn write_encoded_in(&self, dir: &Path, file: &[u8], ext: &str) -> Result<PathBuf, String> {
@@ -208,7 +208,7 @@ impl SaveJob {
                 let dir = override_dir.unwrap_or(&recording.dir);
                 probe_dir_writable(dir)?;
                 let meta = Metadata::of(recorder, recording.started);
-                let (bytes, ext) = recording.encode_raw(recorder.raw(), &meta);
+                let (bytes, ext) = recording.encode_raw(recorder.raw(), &meta)?;
                 let recording = recording.clone();
                 *self = SaveJob::Built {
                     recording,
@@ -227,7 +227,7 @@ impl SaveJob {
                 }
                 let dir = override_dir.unwrap_or(&recording.dir);
                 probe_dir_writable(dir)?;
-                let (bytes, ext) = recording.encode_raw(raw, meta);
+                let (bytes, ext) = recording.encode_raw(raw, meta)?;
                 let recording = recording.clone();
                 *self = SaveJob::Built {
                     recording,

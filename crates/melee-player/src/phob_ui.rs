@@ -278,9 +278,66 @@ fn refresh_diag_samples(adapter: &Adapter, port: usize, seq: &mut u64, dst: &mut
     adapter.diag_samples_into(port, seq, dst);
 }
 
+/// Recovers any profile stranded by a crash during [`PhobPanel::write_rename`]'s two-step
+/// case-only fallback (between moving the original aside to `.rename-old-*` and installing
+/// `.rename-new-*`), and cleans up stale rename backups whose destination is already present.
+fn recover_interrupted_renames(folder: &std::path::Path) {
+    let Ok(dir) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let mut old_baks: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut new_tmps: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    let parse_staged = |fname: &str, prefix: &str| -> Option<(String, String)> {
+        let rest = fname.strip_prefix(prefix)?.strip_suffix(".tmp")?;
+        let (tag, target) = rest.split_once("--")?;
+        if tag.is_empty()
+            || target.is_empty()
+            || target.contains(['/', '\\'])
+            || !target.ends_with(".txt")
+        {
+            return None;
+        }
+        Some((tag.to_owned(), target.to_owned()))
+    };
+    for e in dir.flatten() {
+        let path = e.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some((tag, target)) = parse_staged(fname, ".rename-old-") {
+            old_baks.push((tag, path, target));
+        } else if let Some((tag, target)) = parse_staged(fname, ".rename-new-") {
+            new_tmps.insert(tag, (path, target));
+        }
+    }
+    for (tag, old_bak, old_file) in old_baks {
+        let old_path = folder.join(&old_file);
+        if let Some((new_tmp, new_file)) = new_tmps.remove(&tag) {
+            let new_path = folder.join(&new_file);
+            if !new_path.exists() && !old_path.exists() {
+                if std::fs::rename(&new_tmp, &new_path).is_ok() {
+                    let _ = std::fs::remove_file(&old_bak);
+                } else {
+                    let _ = std::fs::rename(&old_bak, &old_path);
+                    let _ = std::fs::remove_file(&new_tmp);
+                }
+            } else {
+                // Destination (or original) is already intact on disk; remove stale temp files.
+                let _ = std::fs::remove_file(&old_bak);
+                let _ = std::fs::remove_file(&new_tmp);
+            }
+        } else if !old_path.exists() {
+            let _ = std::fs::rename(&old_bak, &old_path);
+        } else {
+            let _ = std::fs::remove_file(&old_bak);
+        }
+    }
+}
+
 impl PhobPanel {
     /// The profiles and ports kept in `folder`.
     pub fn load(folder: PathBuf) -> PhobPanel {
+        recover_interrupted_renames(&folder);
         let mut profiles = BTreeMap::new();
         let mut disk_files = BTreeMap::new();
         if let Ok(dir) = std::fs::read_dir(&folder) {
@@ -495,8 +552,12 @@ impl PhobPanel {
         }
         let seq = RENAME_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let new_tmp = self.folder.join(format!(".rename-new-{pid}-{seq}.tmp"));
-        let old_bak = self.folder.join(format!(".rename-old-{pid}-{seq}.tmp"));
+        let new_tmp = self
+            .folder
+            .join(format!(".rename-new-{pid}-{seq}--{new_file}.tmp"));
+        let old_bak = self
+            .folder
+            .join(format!(".rename-old-{pid}-{seq}--{old_file}.tmp"));
         let old_path = self.folder.join(old_file);
         let new_path = self.folder.join(new_file);
 
@@ -3122,5 +3183,31 @@ mod tests {
             s.last_capture.is_some(),
             "unfreezing after frozen axis round-trip must rebuild capture on unchanged samples"
         );
+    }
+
+    #[test]
+    fn load_recovers_interrupted_case_only_rename_without_losing_port_assignment() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-phob-recover-rename-{}-{}",
+            std::process::id(),
+            RENAME_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let profile_text = Profile::default().to_text();
+        std::fs::write(dir.join(".rename-old-42-0--Fox.txt.tmp"), &profile_text).unwrap();
+        std::fs::write(dir.join(".rename-new-42-0--fox.txt.tmp"), &profile_text).unwrap();
+        std::fs::write(dir.join("ports.txt"), "adapter-port-1 = on Fox\n").unwrap();
+
+        let panel = PhobPanel::load(dir.clone());
+        assert!(panel.profiles.contains_key("fox"));
+        assert!(dir.join("fox.txt").exists());
+        assert!(!dir.join(".rename-old-42-0--Fox.txt.tmp").exists());
+        assert!(!dir.join(".rename-new-42-0--fox.txt.tmp").exists());
+        assert!(panel.ports[0].on);
+        assert_eq!(panel.ports[0].profile, "fox");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

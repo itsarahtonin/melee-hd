@@ -486,9 +486,10 @@ impl Sound {
         &self.samples
     }
 
-    /// Whether this session currently holds an active audio output device.
+    /// Whether this session currently holds an active audio output device whose worker thread is
+    /// still alive.
     pub fn has_output(&self) -> bool {
-        self.output.is_some()
+        self.output.as_ref().is_some_and(Output::alive)
     }
 
     /// What the output device has measured, while it plays.
@@ -509,6 +510,9 @@ impl Sound {
     /// available at startup). Only how the sound is heard changes: the mix, let alone the game,
     /// never sees it.
     pub fn configure(&mut self) {
+        if self.output.as_ref().is_some_and(|out| !out.alive()) {
+            self.output = None;
+        }
         if let Some(out) = &self.output {
             out.configure(&options());
             out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
@@ -539,9 +543,11 @@ pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
     {
         from.pending_handoff.clear();
         to.pending_handoff.clear();
-        out.discard_queued();
-        to.output = Some(out);
-        to.fade_in();
+        if out.alive() {
+            out.discard_queued();
+            to.output = Some(out);
+            to.fade_in();
+        }
     }
 }
 

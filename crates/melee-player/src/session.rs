@@ -1389,7 +1389,8 @@ pub(crate) fn follow_live(
     } = moved
     {
         if let Some(g) = old {
-            specialized = pipelines::save_lists(&g.into_renderer());
+            let raw = g.into_renderer();
+            specialized = pipelines::save_lists_with_prune(&raw, !gpu.lost.lost());
         }
         frames.hsd.widescreen = aspect.widescreen();
         cosmetic_frames(frames, args);
@@ -1448,7 +1449,8 @@ pub(crate) fn bench_follow(
         renderer: r,
     } = moved
     {
-        pipelines::save_lists(&r.into_renderer());
+        let raw = r.into_renderer();
+        pipelines::save_lists_with_prune(&raw, !gpu.lost.lost());
         if (was.scale, was.efb_width) != (shape.scale, shape.efb_width) {
             renderer.resize_efb(shape.scale, shape.efb_width);
         }

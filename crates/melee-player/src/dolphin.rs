@@ -280,7 +280,8 @@ pub fn play(
         }
         if let Some(r) = renderer {
             let raw = r.into_renderer();
-            pipelines::save_lists(&raw);
+            let prune_failed = gpu.is_none_or(|(g, _)| !g.lost.lost());
+            pipelines::save_lists_with_prune(&raw, prune_failed);
             if args.fast {
                 prev_renderer = Some(raw);
             }

@@ -951,10 +951,7 @@ fn melee_options(ui: &mut egui::Ui, config: &mut Config, d: &DeviceId) {
                             // A unit a step, so a controller's left and right step it.
                             .speed(1.0)
                             .custom_formatter(|n, _| stick_value(n))
-                            .custom_parser(|s| {
-                                let v: f64 = s.trim().parse().ok()?;
-                                Some((v / 0.0125).round())
-                            }),
+                            .custom_parser(parse_stick_value),
                     );
                 }
                 ui.weak(angle(*x, *y));
@@ -976,6 +973,13 @@ fn melee_options(ui: &mut egui::Ui, config: &mut Config, d: &DeviceId) {
     if o != config.box_options(d) {
         config.set_box_options(d, o);
     }
+}
+
+/// Parses a Melee stick coordinate string (in `0.0125` steps) into raw box units, rejecting
+/// non-finite values so invalid text like `"NaN"` or `"inf"` never commits a range endpoint.
+fn parse_stick_value(s: &str) -> Option<f64> {
+    let v: f64 = s.trim().parse().ok()?;
+    v.is_finite().then(|| (v / 0.0125).round())
 }
 
 #[cfg(test)]
@@ -1016,6 +1020,10 @@ mod tests {
     fn the_air_dodge_and_socd_as_shown() {
         assert_eq!(stick_value(51.0), "0.6375");
         assert_eq!(stick_value(80.0), "1.0000");
+        assert_eq!(parse_stick_value("0.6375"), Some(51.0));
+        assert_eq!(parse_stick_value("NaN"), None);
+        assert_eq!(parse_stick_value("inf"), None);
+        assert_eq!(parse_stick_value("-inf"), None);
         assert_eq!(angle(51, 30), "30.5\u{b0}");
         assert_eq!(angle(80, 0), "0.0\u{b0}");
         assert_eq!(angle(0, 80), "90.0\u{b0}");

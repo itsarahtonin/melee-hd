@@ -136,7 +136,7 @@ impl Viewer {
         if change.kind {
             // Made anew as `App::renew` makes it, going on from the old one's registers.
             let r = renderer(gpu, self.scale, new.kind, new.aspect);
-            self.gpu = Some(crate::renew(self.gpu.take(), r, true, new.kind.fast, true).0);
+            self.gpu = Some(crate::renew(self.gpu.take(), r, true, new.kind.fast, || false).0);
         }
         self.shown = new;
         change.redraws()
