@@ -528,6 +528,9 @@ pub struct Renderer {
     cache: Option<wgpu::PipelineCache>,
     /// Times each render pass on the GPU, when set ([`Renderer::set_timer`]).
     timer: Option<GpuTimer>,
+    /// Whether the underlying `wgpu` backend is Apple Metal (where drawless render passes do not
+    /// execute vertex/fragment stages and therefore omit timestamp queries).
+    is_metal: bool,
     /// This renderer's exclusive in-flight frame query slot until `queue.drain()`.
     render_slot: Option<gpu_time::RenderSlot>,
     /// The fast renderer's meshes drawn with their vertices transformed on the GPU (F3), and the
@@ -737,6 +740,7 @@ impl Renderer {
         let limits = device.limits();
         let max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
         let max_buffer_size = limits.max_buffer_size;
+        let is_metal = device.adapter_info().backend == wgpu::Backend::Metal;
         let mut r = Renderer {
             efb_view: targets.efb_view,
             efb_msaa: targets.efb_msaa,
@@ -812,6 +816,7 @@ impl Renderer {
             width,
             cache: None,
             timer: None,
+            is_metal,
             render_slot: None,
             gpu_transforms: false,
             gpu_meshes: None,

@@ -657,10 +657,16 @@ impl Renderer {
                 && (self.efb_msaa_dirty || clear.color.is_some());
             if has_clear || need_resolve {
                 let mut encoder = self.device.create_command_encoder(&Default::default());
-                // Omit timestamp writes on drawless clear/resolve passes: Metal samples pass
-                // timestamps at vertex/fragment stage boundaries, so a drawless pass leaves the
-                // queries unwritten and would mark the whole frame untimed.
-                drop(self.efb_pass(&mut encoder, clear, need_resolve, &None));
+                // Omit timestamp writes on drawless clear/resolve passes only on Metal: Metal
+                // samples pass timestamps at vertex/fragment stage boundaries, so a drawless pass
+                // leaves the queries unwritten and would mark the whole frame untimed. Vulkan and
+                // D3D12 time clear/resolve passes accurately, keeping MSAA resolves in Scene time.
+                let time = if self.is_metal {
+                    None
+                } else {
+                    self.pass_time(gpu_time::Stage::Scene)
+                };
+                drop(self.efb_pass(&mut encoder, clear, need_resolve, &time));
                 self.queue.submit(encoder);
                 if need_resolve {
                     self.efb_msaa_dirty = false;

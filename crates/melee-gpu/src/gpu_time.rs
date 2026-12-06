@@ -72,8 +72,8 @@ const QUERIES: u32 = 1024;
 /// Apple Silicon's per-device counter sample buffer limit.
 const SLOTS_PER_SET: usize = (wgpu::QUERY_SET_MAX_QUERIES / QUERIES) as usize;
 /// Query slots available across in-flight pending frames, active render/present frames, and
-/// queued finished render frames (4 `QuerySet`s × 4 slots each).
-const SLOTS: usize = 16;
+/// queued finished render frames (5 `QuerySet`s × 4 slots each).
+const SLOTS: usize = 20;
 /// Finished render frames queued for `end_frame` before older unpresented ones are dropped
 /// (e.g. headless runs that never present).
 const MAX_READY_RENDER: usize = 4;
@@ -84,6 +84,7 @@ const MAPPED: u8 = 2;
 const FAILED: u8 = 3;
 const WAITING_GPU: u8 = 4;
 const GPU_DONE: u8 = 5;
+const RESOLVING: u8 = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UseState {
@@ -137,7 +138,7 @@ enum ReadyRender {
     Untimed,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PendingFrame {
     render: Option<usize>,
     present: Option<usize>,
@@ -156,6 +157,9 @@ struct Inner {
     deferred: VecDeque<PendingFrame>,
     /// Frames being read back, oldest first.
     pending: VecDeque<PendingFrame>,
+    /// Reusable scratch buffers for `collect_into` so steady-state readbacks do not allocate.
+    scratch_passes: Vec<Stage>,
+    scratch_ticks: Vec<u64>,
     /// Whether `resolve_query_set` must wait for GPU completion of the frame's render passes.
     defer_resolve: bool,
     device: wgpu::Device,
@@ -281,25 +285,54 @@ pub fn writes(t: &Option<PassTime>) -> Option<wgpu::RenderPassTimestampWrites<'_
 #[must_use = "call map() after submitting the encoder"]
 pub struct FrameResolve {
     timer: GpuTimer,
-    /// Frames whose queries were encoded into the caller's encoder (`resolve_query_set` + copy).
-    resolved_frames: Vec<PendingFrame>,
+    /// Frames already enqueued in `Inner::pending` in `RESOLVING` state (inline fixed capacity so
+    /// steady-state presents never allocate on the heap).
+    resolved_frames: [PendingFrame; SLOTS],
+    resolved_len: usize,
     /// `(slot_index, byte_len)` pairs corresponding to `resolved_frames` to `map_async`.
-    to_map: Vec<(usize, u64)>,
+    to_map: [(usize, u64); SLOTS],
+    to_map_len: usize,
     /// Metal only: the current frame's slots deferred until `queue.on_submitted_work_done`.
     defer: Option<PendingFrame>,
     mapped: bool,
 }
 
 impl FrameResolve {
+    fn empty(timer: GpuTimer) -> Self {
+        Self {
+            timer,
+            resolved_frames: [PendingFrame::default(); SLOTS],
+            resolved_len: 0,
+            to_map: [(0, 0); SLOTS],
+            to_map_len: 0,
+            defer: None,
+            mapped: true,
+        }
+    }
+
+    fn push_frame(&mut self, frame: PendingFrame) {
+        debug_assert!(self.resolved_len < SLOTS);
+        self.resolved_frames[self.resolved_len] = frame;
+        self.resolved_len += 1;
+        self.mapped = false;
+    }
+
+    fn push_map(&mut self, slot: usize, bytes: u64) {
+        debug_assert!(self.to_map_len < SLOTS);
+        self.to_map[self.to_map_len] = (slot, bytes);
+        self.to_map_len += 1;
+        self.mapped = false;
+    }
+
     /// Whether any frame timing work was queued (either encoded into the encoder or deferred for
     /// GPU completion on Metal).
     pub fn has_work(&self) -> bool {
-        !self.to_map.is_empty() || self.defer.is_some()
+        self.to_map_len > 0 || self.defer.is_some()
     }
 
     /// Whether timestamp resolve commands were actually encoded into the caller's encoder.
     fn has_encoder_work(&self) -> bool {
-        !self.to_map.is_empty()
+        self.to_map_len > 0
     }
 
     /// Starts async readback mapping for the queries resolved in the submitted encoder, and on
@@ -311,7 +344,7 @@ impl FrameResolve {
         }
         let (queue, defer_states) = {
             let mut inner = self.timer.0.lock().unwrap_or_else(|e| e.into_inner());
-            for (i, bytes) in self.to_map.drain(..) {
+            for &(i, bytes) in &self.to_map[..self.to_map_len] {
                 let slot = &mut inner.slots[i];
                 let state = slot.state.clone();
                 state.store(MAPPING, Ordering::Release);
@@ -319,9 +352,6 @@ impl FrameResolve {
                     .map_async(wgpu::MapMode::Read, ..bytes, move |r| {
                         state.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
                     });
-            }
-            for frame in self.resolved_frames.drain(..) {
-                inner.pending.push_back(frame);
             }
             if let Some(frame) = self.defer.take() {
                 let mut states = [None, None];
@@ -352,7 +382,15 @@ impl Drop for FrameResolve {
     fn drop(&mut self) {
         if !self.mapped && self.has_work() {
             let mut inner = self.timer.0.lock().unwrap_or_else(|e| e.into_inner());
-            for frame in self.resolved_frames.drain(..).chain(self.defer.take()) {
+            for &frame in &self.resolved_frames[..self.resolved_len] {
+                if let Some(pos) = inner.pending.iter().position(|f| *f == frame) {
+                    inner.pending.remove(pos);
+                }
+                for i in [frame.render, frame.present].into_iter().flatten() {
+                    inner.slots[i].reset();
+                }
+            }
+            if let Some(frame) = self.defer.take() {
                 for i in [frame.render, frame.present].into_iter().flatten() {
                     inner.slots[i].reset();
                 }
@@ -408,6 +446,8 @@ impl GpuTimer {
             ready_render: VecDeque::new(),
             deferred: VecDeque::new(),
             pending: VecDeque::new(),
+            scratch_passes: Vec::with_capacity(QUERIES as usize / 2),
+            scratch_ticks: Vec::with_capacity(QUERIES as usize),
             defer_resolve,
             device: device.clone(),
             queue: queue.clone(),
@@ -472,24 +512,16 @@ impl GpuTimer {
     /// submitting `encoder`.
     pub fn end_frame_into(&self, encoder: &mut wgpu::CommandEncoder) -> FrameResolve {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut resolved_frames = Vec::new();
-        let mut to_map = Vec::new();
+        let mut resolved = FrameResolve::empty(self.clone());
         if inner.defer_resolve {
-            encode_ready_deferred(&mut inner, encoder, &mut resolved_frames, &mut to_map);
+            encode_ready_deferred(&mut inner, encoder, &mut resolved);
         }
         let render = inner.ready_render.pop_front();
         let present_has_passes = inner
             .present_current
             .is_some_and(|i| !inner.slots[i].passes.is_empty());
         if render.is_none() && inner.present_current.is_some() && !present_has_passes {
-            let mapped = to_map.is_empty();
-            return FrameResolve {
-                timer: self.clone(),
-                resolved_frames,
-                to_map,
-                defer: None,
-                mapped,
-            };
+            return resolved;
         }
         let render_untimed = matches!(render, Some(ReadyRender::Untimed));
         let present_untimed = inner.present_current.is_none();
@@ -502,14 +534,7 @@ impl GpuTimer {
             }
             inner.untimed += 1;
             inner.present_current = inner.take_free();
-            let mapped = to_map.is_empty();
-            return FrameResolve {
-                timer: self.clone(),
-                resolved_frames,
-                to_map,
-                defer: None,
-                mapped,
-            };
+            return resolved;
         }
         let r_idx = match render {
             Some(ReadyRender::Slot(r)) => Some(r),
@@ -524,34 +549,37 @@ impl GpuTimer {
             render: r_idx,
             present: p_idx,
         };
-        let defer = if inner.defer_resolve {
+        if inner.defer_resolve {
             for i in [r_idx, p_idx].into_iter().flatten() {
                 inner.slots[i].use_state = UseState::Pending;
             }
-            Some(current)
+            resolved.defer = Some(current);
+            resolved.mapped = false;
         } else {
-            encode_frame_resolve(&mut inner.slots, current, encoder, &mut to_map);
-            resolved_frames.push(current);
-            None
-        };
+            encode_frame_resolve(&mut inner, current, encoder, &mut resolved);
+        }
         if inner.present_current.is_none() {
             // A frame that starts without a free slot isn't timed, even if one frees partway.
             inner.present_current = inner.take_free();
         }
-        FrameResolve {
-            timer: self.clone(),
-            resolved_frames,
-            to_map,
-            defer,
-            mapped: false,
-        }
+        resolved
     }
 
     /// The frames read back since the last call, oldest first. Doesn't wait: the readbacks
     /// arrive as the device is polled (each submission polls it).
     pub fn collect(&self) -> Vec<FrameGpu> {
+        let mut out = Vec::new();
+        self.collect_into(&mut out);
+        out
+    }
+
+    /// Appends any frames read back since the last call, oldest first, into `out` without
+    /// allocating on the steady-state present path.
+    pub fn collect_into(&self, out: &mut Vec<FrameGpu>) {
         // On Metal, flush any GPU-completed deferred frames that were not yet piggybacked onto a
-        // later `end_frame_into` encoder. Submit outside the mutex to avoid lock inversion.
+        // later `end_frame_into` encoder. Frames enter `inner.pending` in `RESOLVING` state before
+        // unlocking so a concurrent `end_frame_into` cannot overtake them, and `FrameResolve`'s
+        // Drop guard cleans them up if submission ever aborts.
         let flush = {
             let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if inner.defer_resolve && front_deferred_ready(&inner) {
@@ -561,52 +589,38 @@ impl GpuTimer {
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("gpu time metal resolve"),
                         });
-                let mut resolved_frames = Vec::new();
-                let mut to_map = Vec::new();
-                encode_ready_deferred(&mut inner, &mut encoder, &mut resolved_frames, &mut to_map);
-                Some((
-                    inner.queue.clone(),
-                    encoder.finish(),
-                    resolved_frames,
-                    to_map,
-                ))
+                let mut resolved = FrameResolve::empty(self.clone());
+                encode_ready_deferred(&mut inner, &mut encoder, &mut resolved);
+                Some((inner.queue.clone(), encoder.finish(), resolved))
             } else {
                 None
             }
         };
-        if let Some((queue, cmd, resolved_frames, to_map)) = flush {
+        if let Some((queue, cmd, resolved)) = flush {
             {
                 let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
                 queue.submit([cmd]);
             }
-            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            for (i, bytes) in to_map {
-                let slot = &mut inner.slots[i];
-                let state = slot.state.clone();
-                state.store(MAPPING, Ordering::Release);
-                slot.readback
-                    .map_async(wgpu::MapMode::Read, ..bytes, move |r| {
-                        state.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
-                    });
-            }
-            for frame in resolved_frames {
-                inner.pending.push_back(frame);
-            }
+            resolved.map();
         }
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
+        let mut passes = std::mem::take(&mut inner.scratch_passes);
+        let mut ticks = std::mem::take(&mut inner.scratch_ticks);
         while let Some(front) = inner.pending.front() {
             let ready = [front.render, front.present]
                 .into_iter()
                 .flatten()
-                .all(|i| inner.slots[i].state.load(Ordering::Acquire) != MAPPING);
+                .all(|i| {
+                    let s = inner.slots[i].state.load(Ordering::Acquire);
+                    s != MAPPING && s != RESOLVING
+                });
             if !ready {
                 break;
             }
             let frame_slots = inner.pending.pop_front().unwrap();
             let period = inner.period;
-            let mut passes = Vec::new();
-            let mut ticks = Vec::new();
+            passes.clear();
+            ticks.clear();
             let mut valid = true;
             for i in [frame_slots.render, frame_slots.present]
                 .into_iter()
@@ -640,7 +654,8 @@ impl GpuTimer {
                 None => inner.untimed += 1,
             }
         }
-        out
+        inner.scratch_passes = passes;
+        inner.scratch_ticks = ticks;
     }
 
     /// Frames not timed so far.
@@ -659,13 +674,13 @@ fn front_deferred_ready(inner: &Inner) -> bool {
 }
 
 fn encode_frame_resolve(
-    slots: &mut [Slot],
+    inner: &mut Inner,
     frame: PendingFrame,
     encoder: &mut wgpu::CommandEncoder,
-    to_map: &mut Vec<(usize, u64)>,
+    resolved: &mut FrameResolve,
 ) {
     for i in [frame.render, frame.present].into_iter().flatten() {
-        let slot = &mut slots[i];
+        let slot = &mut inner.slots[i];
         let n = 2 * slot.passes.len() as u32;
         let bytes = u64::from(n) * u64::from(wgpu::QUERY_SIZE);
         encoder.resolve_query_set(
@@ -676,20 +691,21 @@ fn encode_frame_resolve(
         );
         encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, bytes);
         slot.use_state = UseState::Pending;
-        to_map.push((i, bytes));
+        slot.state.store(RESOLVING, Ordering::Release);
+        resolved.push_map(i, bytes);
     }
+    inner.pending.push_back(frame);
+    resolved.push_frame(frame);
 }
 
 fn encode_ready_deferred(
     inner: &mut Inner,
     encoder: &mut wgpu::CommandEncoder,
-    resolved_frames: &mut Vec<PendingFrame>,
-    to_map: &mut Vec<(usize, u64)>,
+    resolved: &mut FrameResolve,
 ) {
     while front_deferred_ready(inner) {
         let frame = inner.deferred.pop_front().unwrap();
-        encode_frame_resolve(&mut inner.slots, frame, encoder, to_map);
-        resolved_frames.push(frame);
+        encode_frame_resolve(inner, frame, encoder, resolved);
     }
 }
 
@@ -1117,6 +1133,90 @@ mod tests {
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         // Frame 1 piggybacks frame 0's resolve into frame 1's encoder.
         submit_present(2);
+        let frames = collect_all(&device, &timer);
+        assert_eq!(timer.untimed(), 0);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].passes[Stage::Present as usize], 1);
+        assert_eq!(frames[1].passes[Stage::Present as usize], 2);
+    }
+
+    /// Dropping an unmapped `FrameResolve` removes its `RESOLVING` entry from `pending` and frees
+    /// its slot, and an in-flight `RESOLVING` frame blocks later frames from overtaking it in FIFO
+    /// order until it maps and finishes.
+    #[test]
+    fn frame_resolve_drop_cleans_pending_and_resolving_preserves_fifo_order() {
+        let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Player)
+        else {
+            return;
+        };
+        let Some(timer) = GpuTimer::new(&device, &queue) else {
+            return;
+        };
+        timer.0.lock().unwrap().defer_resolve = false;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu time fifo test"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let pipeline = dummy_draw_pipeline(&device);
+        let encode_frame = |n_passes: usize| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            for _ in 0..n_passes {
+                let p = timer.pass(Stage::Present);
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("fifo present"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    timestamp_writes: writes(&p),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&pipeline);
+                rp.draw(0..3, 0..1);
+            }
+            let resolved = timer.end_frame_into(&mut enc);
+            (enc.finish(), resolved)
+        };
+
+        // Dropping an unmapped `FrameResolve` must leave `pending` empty and all slots reusable.
+        let (_abandoned_cmd, abandoned) = encode_frame(1);
+        assert!(abandoned.has_work());
+        drop(abandoned);
+        {
+            let inner = timer.0.lock().unwrap();
+            assert!(inner.pending.is_empty());
+        }
+
+        // Encode frame 0 (1 pass) and frame 1 (2 passes), submit and map frame 1 BEFORE frame 0.
+        // Frame 1 must NOT overtake frame 0 in `collect()`, and once frame 0 submits & maps both
+        // frames drain in strict FIFO order [1 pass, 2 passes].
+        let (cmd0, res0) = encode_frame(1);
+        let (cmd1, res1) = encode_frame(2);
+        queue.submit([cmd1]);
+        res1.map();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(
+            timer.collect().is_empty(),
+            "frame 1 must wait behind frame 0 while frame 0 is still RESOLVING"
+        );
+        queue.submit([cmd0]);
+        res0.map();
         let frames = collect_all(&device, &timer);
         assert_eq!(timer.untimed(), 0);
         assert_eq!(frames.len(), 2);
