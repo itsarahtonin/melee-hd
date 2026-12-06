@@ -423,7 +423,7 @@ impl<K: Kinds, H: CollHooks<K>> Coll<'_, K, H> {
         if bottom_y > reg(cd.contact.y) {
             return true;
         }
-        let ledge_joint = |g: &crate::mp::Geometry<K>| g.joint_from_line(ledge);
+        let mut ledge_joint: Option<i32> = None;
         let top = (
             add(cd.cur_pos.x, cd.ecb.top.x),
             add(cd.cur_pos.y, cd.ecb.top.y),
@@ -438,7 +438,8 @@ impl<K: Kinds, H: CollHooks<K>> Coll<'_, K, H> {
             cd.joint_id_only,
         ) {
             let other = self.g.joint_from_line(h.line);
-            if ledge_joint(self.g) != other {
+            let lj = *ledge_joint.get_or_insert_with(|| self.g.joint_from_line(ledge));
+            if lj != other {
                 return false;
             }
         }
@@ -453,7 +454,8 @@ impl<K: Kinds, H: CollHooks<K>> Coll<'_, K, H> {
             cd.joint_id_only,
         ) {
             let other = self.g.joint_from_line(h.line);
-            if ledge_joint(self.g) != other {
+            let lj = *ledge_joint.get_or_insert_with(|| self.g.joint_from_line(ledge));
+            if lj != other {
                 return false;
             }
         }
@@ -725,19 +727,26 @@ impl<K: Kinds, H: CollHooks<K>> Coll<'_, K, H> {
             let prev_b6 = cd.ecb_flags.b6;
             squeeze = 0;
             for _ in 0..2 {
-                if self.check_left_walls_air(cd) {
+                let hit_left = self.check_left_walls_air(cd);
+                if hit_left {
                     if self.collide_left_walls_air(cd) {
                         left_right |= 1;
                         squeeze |= 8;
                     }
                     x_after_left = cd.cur_pos.x;
                 }
-                if self.check_right_walls_air(cd) {
+                let hit_right = self.check_right_walls_air(cd);
+                if hit_right {
                     if self.collide_right_walls_air(cd) {
                         left_right |= 2;
                         squeeze |= 4;
                     }
                     x_after_right = cd.cur_pos.x;
+                }
+                // On a double miss, neither side mutated `cd`, `self.s` wall lists (both counts
+                // are 0), or RNG, so the second pass would repeat identical read-only searches.
+                if !hit_left && !hit_right {
+                    break;
                 }
             }
             if squeeze & 0xC == 0xC {
