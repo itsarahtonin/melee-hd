@@ -501,6 +501,11 @@ impl State {
         );
     }
 
+    /// The pending one-shot BP register write mask (`0x00FF_FFFF` when unmasked).
+    pub fn bp_mask(&self) -> u32 {
+        self.bp_mask
+    }
+
     /// Sets the pending one-shot BP register write mask (used when applying register deltas).
     pub fn set_bp_mask(&mut self, mask: u32) {
         self.bp_mask = mask;

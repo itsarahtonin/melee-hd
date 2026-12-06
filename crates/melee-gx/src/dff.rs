@@ -67,6 +67,18 @@ impl Log {
         }
     }
 
+    /// Preserves a pending one-shot `BP_MASK` at the capture boundary by emitting an explicit
+    /// `BP_MASK` FIFO write at the start of the first frame whenever `bp_mask` is non-default.
+    pub fn with_bp_mask(mut self, bp_mask: u32) -> Self {
+        let mask = bp_mask & 0x00FF_FFFF;
+        if mask != 0x00FF_FFFF {
+            let word = ((crate::BP_MASK as u32) << 24) | mask;
+            let b = word.to_be_bytes();
+            self.fifo(&[0x61, b[0], b[1], b[2], b[3]]);
+        }
+        self
+    }
+
     /// Bytes of commands fed to the GPU.
     pub fn fifo(&mut self, data: &[u8]) {
         self.current.fifo.extend_from_slice(data);
@@ -483,5 +495,40 @@ mod tests {
         assert_eq!(file.xf.len(), 0x1000 + xf_reg_words as usize);
         assert_eq!(file.xf[0x1000], 0x1111_0000);
         assert_eq!(file.xf[0x1003], 0x1111_0003);
+    }
+
+    #[test]
+    fn with_bp_mask_emits_pending_mask_and_skips_unmasked() {
+        struct NoMem;
+        impl crate::Memory for NoMem {
+            fn read(&self, _: u32, out: &mut [u8]) {
+                out.fill(0);
+            }
+        }
+        let s = crate::State::new();
+        let unmasked = Log::new(&s.bp, &s.cp, &s.xf, &s.tmem).with_bp_mask(s.bp_mask());
+        assert!(unmasked.current.fifo.is_empty());
+
+        // Pending BP_MASK (0x0000_00FF) must emit a single 5-byte `0x61 FE 00 00 FF` write
+        // before subsequent commands so a masked write to BP reg 0x40 preserves its upper bits.
+        let s = crate::State::load(&[0x00AB_CDEF; 256], &[0; 256], &[0; 0x1058], &[]);
+        let mut log = Log::new(&s.bp, &s.cp, &s.xf, &s.tmem).with_bp_mask(0x0000_00FF);
+        log.fifo(&[0x61, 0x40, 0x12, 0x34, 0x56]);
+        log.end_frame(0, 0);
+        let mut encoded = Vec::new();
+        log.save(&mut std::io::Cursor::new(&mut encoded))
+            .expect("save DFF");
+        let decoded = File::read(&encoded).expect("valid DFF");
+        assert_eq!(decoded.frames.len(), 1);
+        assert_eq!(
+            &decoded.frames[0].fifo[..5],
+            &[0x61, 0xFE, 0x00, 0x00, 0xFF]
+        );
+        // Replaying into a fresh State verifies BP reg 0x40 keeps 0xAB_CD from initial state and
+        // takes only 0x56 from the masked write.
+        let mut replay = crate::State::load(&decoded.bp, &decoded.cp, &decoded.xf, &decoded.tmem);
+        let mut out = Vec::new();
+        replay.feed(&NoMem, &decoded.frames[0].fifo, &mut out, false);
+        assert_eq!(replay.bp[0x40], 0x00AB_CD56);
     }
 }
