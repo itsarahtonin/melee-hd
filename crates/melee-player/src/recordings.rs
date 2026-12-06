@@ -89,26 +89,21 @@ fn stage(kind: u16) -> String {
     roster::stage_by_kind(kind).map_or_else(|| format!("stage {kind}"), |s| s.name.into())
 }
 
-/// The start of the raw event stream in a file's first bytes, and how long the stream is (the
-/// metadata follows it); a bare event stream has no metadata.
-fn raw_of(head: &[u8]) -> Option<(usize, Option<u64>)> {
+/// The start of the raw event stream in a file's first bytes, how long the stream is (when
+/// trailing metadata follows it), and any leading `metadata` byte range inside `head`.
+fn raw_of(head: &[u8]) -> Option<(usize, Option<u64>, Option<std::ops::Range<usize>>)> {
     if head.first() == Some(&PAYLOAD_SIZES) {
-        return Some((0, None));
+        return Some((0, None, None));
     }
-    // UBJSON: {U\x03raw[$U#l and the stream's length, big-endian.
-    if head.len() < 15 || head[0] != b'{' || &head[3..6] != b"raw" {
-        return None;
-    }
-    let len = u32::from_be_bytes(head[11..15].try_into().expect("four bytes"));
-    // Length 0 means the replay is still being written and has no trailing metadata yet.
-    Some((15, (len > 0).then_some(u64::from(len))))
+    let bounds = melee_slippi::metadata::raw_bounds(head)?;
+    Some((bounds.raw_offset, bounds.raw_len, bounds.leading_meta_range))
 }
 
 /// The summary from a replay's first bytes (`head`) and its metadata (`tail`, the bytes after
 /// the event stream).
 pub fn summarize(head: &[u8], tail: &[u8]) -> Result<Summary, String> {
     let not = || "not a Slippi replay".to_owned();
-    let (at, _) = raw_of(head).ok_or_else(not)?;
+    let (at, _, leading_meta) = raw_of(head).ok_or_else(not)?;
     let raw = &head[at..];
     if raw.first() != Some(&PAYLOAD_SIZES) || raw.len() < 2 {
         return Err(not());
@@ -141,8 +136,15 @@ pub fn summarize(head: &[u8], tail: &[u8]) -> Result<Summary, String> {
             }
         })
         .collect();
-    let mut names = strings_after(tail, b"U\x07netplay");
-    for code in strings_after(tail, b"U\x04code") {
+    let meta = if !tail.is_empty() {
+        tail
+    } else if let Some(range) = leading_meta {
+        &head[range]
+    } else {
+        tail
+    };
+    let mut names = strings_after(meta, b"U\x07netplay");
+    for code in strings_after(meta, b"U\x04code") {
         if !names.contains(&code) {
             names.push(code);
         }
@@ -150,7 +152,7 @@ pub fn summarize(head: &[u8], tail: &[u8]) -> Result<Summary, String> {
     Ok(Summary {
         players: players.join(" vs "),
         stage: stage(u16::from_be_bytes([info[0xE], info[0xF]])),
-        last_frame: last_frame(tail),
+        last_frame: last_frame(meta),
         names,
         refused,
     })
@@ -366,8 +368,8 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
         return summarize(&raw, &tail);
     }
     let mut tail = Vec::new();
-    if let Some((at, Some(len))) = raw_of(&head) {
-        let end = at as u64 + len;
+    if let Some((at, Some(len), None)) = raw_of(&head) {
+        let end = (at as u64).saturating_add(len);
         let size = f.seek(SeekFrom::End(0)).map_err(e)?;
         if size > end {
             tail = read_at(&mut f, end, TAIL).map_err(e)?;
@@ -1780,7 +1782,7 @@ mod tests {
         // The second port made a computer player at level 7, in the game start's block.
         let mut head = std::fs::read(dir.join("fox-marth-bf.slp")).unwrap();
         head.truncate(HEAD);
-        let (at, _) = raw_of(&head).unwrap();
+        let (at, _, _) = raw_of(&head).unwrap();
         let block = at + 1 + usize::from(head[at + 1]) + 1 + INFO_AT + 0x60 + 0x24;
         (head[block + 1], head[block + 0xF]) = (1, 7);
         assert_eq!(
@@ -1842,7 +1844,7 @@ mod tests {
         let mut head = std::fs::read(dir.join("fox-fox-fd.slp")).unwrap();
         head.truncate(HEAD);
         assert_eq!(summarize(&head, b"").unwrap().refused, None);
-        let (at, _) = raw_of(&head).unwrap();
+        let (at, _, _) = raw_of(&head).unwrap();
         let info = at + 1 + usize::from(head[at + 1]) + 1 + INFO_AT;
         // Port 1's character kind 49, as `Game_20260915T224214`'s.
         let mut modded = head.clone();
@@ -2503,5 +2505,35 @@ mod tests {
             recs.chosen().is_none(),
             "unreadable replay must not enable Play"
         );
+    }
+
+    #[test]
+    fn counted_root_leading_metadata_replay_summarizes_cleanly() {
+        let slp = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../data/bench/fox-fox-fd.slp"),
+        )
+        .expect("bench replay");
+        let bounds = melee_slippi::metadata::raw_bounds(&slp).expect("standard bench bounds");
+        let raw_len = bounds.raw_len.expect("finalized raw len") as usize;
+        let raw = &slp[bounds.raw_offset..bounds.raw_offset + raw_len];
+
+        // Build a counted UBJSON root with `metadata` BEFORE `raw`.
+        let mut leading = Vec::new();
+        leading.extend_from_slice(b"{#U\x02");
+        leading.extend_from_slice(b"U\x08metadata{");
+        leading.extend_from_slice(b"U\x09lastFramel");
+        leading.extend_from_slice(&1234i32.to_be_bytes());
+        leading.extend_from_slice(b"U\x07netplaySU\x05Sarah");
+        leading.push(b'}');
+        leading.extend_from_slice(b"U\x03raw[$U#l");
+        leading.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        leading.extend_from_slice(raw);
+
+        let sum = read_from(std::io::Cursor::new(&leading))
+            .expect("recordings browser must accept counted-root leading-metadata replay");
+        assert_eq!(sum.last_frame, Some(1234));
+        assert_eq!(sum.names, vec!["Sarah"]);
+        assert!(sum.stage.contains("Final Destination"), "{}", sum.stage);
     }
 }

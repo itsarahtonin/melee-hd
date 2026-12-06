@@ -2394,6 +2394,9 @@ impl App {
             self.on_screen = jit::OnScreen::default();
             self.pending_displays.clear();
             self.policy = None;
+            if let Some(p) = &mut self.pacer {
+                p.reset_phase();
+            }
         }
         if let Some(p) = &mut self.pacer {
             if p.refresh() != refresh {

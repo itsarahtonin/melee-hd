@@ -394,7 +394,6 @@ fn build(
 ) {
     use std::sync::atomic::Ordering;
     melee_sim::gekko_fp::set_fp_mode(fp);
-    let mut samples = Vec::new();
     let mut tick = 0;
     // Whether the stage copies frames (known after the first tick, which runs the full pass).
     let mut stadium = false;
@@ -412,8 +411,7 @@ fn build(
         let ended = f.ended;
         m.recycle(f);
         if let Some(mixer) = &mut mixer {
-            crate::sound::mix_with(mixer, &mut m.game.audio, &m.data, &mut samples);
-            samples.clear();
+            crate::sound::mix_discard_with(mixer, &mut m.game.audio, &m.data);
         }
         tick += 1;
         reached.store(tick, Ordering::Relaxed);

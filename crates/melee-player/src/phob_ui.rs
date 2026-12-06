@@ -610,23 +610,30 @@ impl PhobPanel {
     }
 
     /// Persists only `port`'s entry into `ports.txt` under `.rename.lock`, preserving concurrent
-    /// edits made to other ports by another player instance.
+    /// edits made to other ports by another player instance in the disk write without mutating
+    /// other ports' in-memory assignments (so each port stays aligned with its live adapter
+    /// processor). Refuses to write a stale profile name whose on-disk file was externally
+    /// renamed or deleted.
     fn save_port(&mut self, port: usize) -> bool {
         let Ok(lock) = self.acquire_disk_lock(false) else {
             return false;
         };
+        let target_profile = &self.ports[port].profile;
+        if !target_profile.is_empty() && self.disk_files.contains_key(target_profile) {
+            let disk_path = self.folder.join(self.disk_file_for(target_profile));
+            if !disk_path.exists() {
+                eprintln!(
+                    "phob: profile {} disappeared on disk before updating port {}",
+                    disk_path.display(),
+                    port + 1
+                );
+                return false;
+            }
+        }
         let mut merged =
             parse_ports_file(&self.folder.join("ports.txt")).unwrap_or_else(|| self.ports.clone());
         merged[port] = self.ports[port].clone();
-        let ok = self.save_ports_locked(&lock, &merged);
-        if ok {
-            for (i, dp) in merged.into_iter().enumerate() {
-                if i == port || dp.profile.is_empty() || self.profiles.contains_key(&dp.profile) {
-                    self.ports[i] = dp;
-                }
-            }
-        }
-        ok
+        self.save_ports_locked(&lock, &merged)
     }
 
     #[cfg(test)]
@@ -640,7 +647,7 @@ impl PhobPanel {
     /// Persists `name`'s locally dirty sections (`a`, `c`, `settings`, unioned with any pending
     /// local edits for `name`) under `.rename.lock`. Merges against any fresher on-disk profile so
     /// orthogonal updates from another instance are preserved, and refuses to resurrect a profile
-    /// whose on-disk file was externally renamed or deleted.
+    /// whose on-disk file was externally renamed or deleted. Returns `(saved, cal_adopted)`.
     fn save_profile_merged(
         &mut self,
         name: &str,
@@ -648,16 +655,16 @@ impl PhobPanel {
         dirty_c: bool,
         dirty_settings: bool,
         nonblocking: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let Some(local) = self.profiles.get(name).cloned() else {
-            return false;
+            return (false, false);
         };
         let pend = self.pending_saves.get(name).copied();
         let da = dirty_a || pend.is_some_and(|p| p.a);
         let dc = dirty_c || pend.is_some_and(|p| p.c);
         let ds = dirty_settings || pend.is_some_and(|p| p.settings);
         let Ok(_lock) = self.acquire_disk_lock(nonblocking) else {
-            return false;
+            return (false, false);
         };
         let disk_file = self.disk_file_for(name);
         let disk_path = self.folder.join(&disk_file);
@@ -681,21 +688,22 @@ impl PhobPanel {
                         "phob: profile {} disappeared on disk before save",
                         disk_path.display()
                     );
-                    return false;
+                    return (false, false);
                 }
-                local
+                local.clone()
             }
             Err(e) => {
                 eprintln!(
                     "phob: couldn't read {} before save: {e}",
                     disk_path.display()
                 );
-                return false;
+                return (false, false);
             }
         };
         if !self.write(&disk_file, &merged.to_text()) {
-            return false;
+            return (false, false);
         }
+        let cal_adopted = merged.a != local.a || merged.c != local.c;
         if let Some(stored) = self.profiles.get_mut(name) {
             *stored = merged;
         }
@@ -703,12 +711,12 @@ impl PhobPanel {
         if self.pending_saves.is_empty() {
             self.save_error = None;
         }
-        true
+        (true, cal_adopted)
     }
 
     #[cfg(test)]
     fn save_profile(&mut self, name: &str) -> bool {
-        self.save_profile_merged(name, true, true, true, false)
+        self.save_profile_merged(name, true, true, true, false).0
     }
 
     /// Atomically writes `file` inside `self.folder` via `melee_save::card::write_atomic`.
@@ -1041,11 +1049,6 @@ impl PhobPanel {
         self.profiles.insert(new.clone(), profile);
         self.disk_files.remove(old);
         self.disk_files.insert(new.clone(), new_file);
-        for (mp, dp) in self.ports.iter_mut().zip(merged_ports) {
-            if dp.profile.is_empty() || self.profiles.contains_key(&dp.profile) {
-                *mp = dp;
-            }
-        }
         self.pending_saves.remove(old);
         self.pending_saves.remove(&new);
         if self.pending_saves.is_empty() {
@@ -1089,7 +1092,7 @@ impl PhobPanel {
                 {
                     continue;
                 }
-                let is_old = fname.eq_ignore_ascii_case(&old_file)
+                let is_old = fname == old_file
                     || old_canon
                         .as_ref()
                         .is_some_and(|oc| std::fs::canonicalize(&path).ok().as_ref() == Some(oc));
@@ -1171,11 +1174,6 @@ impl PhobPanel {
         }
         self.profiles.remove(name);
         self.disk_files.remove(name);
-        for (mp, dp) in self.ports.iter_mut().zip(merged_ports) {
-            if dp.profile.is_empty() || self.profiles.contains_key(&dp.profile) {
-                *mp = dp;
-            }
-        }
         self.pending_saves.remove(name);
         if self.pending_saves.is_empty() {
             self.save_error = None;
@@ -1279,7 +1277,10 @@ impl PhobPanel {
         for (name, pend) in due {
             if !self.profiles.contains_key(&name) {
                 self.pending_saves.remove(&name);
-            } else if !self.save_profile_merged(&name, pend.a, pend.c, pend.settings, !force) {
+            } else if !self
+                .save_profile_merged(&name, pend.a, pend.c, pend.settings, !force)
+                .0
+            {
                 if let Some(entry) = self.pending_saves.get_mut(&name) {
                     entry.retry_at = now + RETRY_DELAY;
                 }
@@ -2091,11 +2092,34 @@ impl PhobPanel {
         }
 
         if profile.settings != before {
-            if !self.save_profile_merged(name, false, false, true, false) {
+            // Defer disk persistence while dragging a slider so dragging never does 60/s locked
+            // read-merge-writes or stalls the UI; `flush_pending_saves` persists on release.
+            if ui.ctx().egui_is_using_pointer() {
                 self.mark_pending(name, false, false, true);
-                self.save_error = Some(Text::PhobSaveFailed);
+                self.push(name, adapter, true);
+            } else {
+                let (ok, cal_adopted) = self.save_profile_merged(name, false, false, true, false);
+                if !ok {
+                    self.mark_pending(name, false, false, true);
+                    self.save_error = Some(Text::PhobSaveFailed);
+                }
+                self.push(name, adapter, true);
+                if cal_adopted
+                    && let (Some(adapter), Some(stored)) = (adapter, self.profiles.get(name))
+                {
+                    let (a, c) = (stored.a, stored.c);
+                    for (i, p) in self.ports.iter().enumerate() {
+                        if p.on && p.profile == name {
+                            let expected_rev = self.saved[i];
+                            adapter.phob(i, |proc| {
+                                if proc.revision() == expected_rev {
+                                    proc.sync_sibling_calibrations(a, c);
+                                }
+                            });
+                        }
+                    }
+                }
             }
-            self.push(name, adapter, true);
         }
     }
 }
@@ -3790,11 +3814,17 @@ mod tests {
         let mut cal = melee_phob::StickCal::default();
         cal.points_x[0] = 0.125;
         a.profiles.get_mut("Alpha").unwrap().a = Some(cal);
-        assert!(a.save_profile_merged("Alpha", true, false, false, false));
+        assert_eq!(
+            a.save_profile_merged("Alpha", true, false, false, false),
+            (true, false)
+        );
 
         // Instance B edits only settings (still holding stale stick-A = None).
         b.profiles.get_mut("Alpha").unwrap().settings.x_snapback = 6;
-        assert!(b.save_profile_merged("Alpha", false, false, true, false));
+        assert_eq!(
+            b.save_profile_merged("Alpha", false, false, true, false),
+            (true, true)
+        );
         assert_eq!(
             b.profiles.get("Alpha").unwrap().a,
             Some(cal),
@@ -3811,7 +3841,10 @@ mod tests {
             "AlphaRenamed"
         );
         b.profiles.get_mut("Alpha").unwrap().settings.x_snapback = 2;
-        assert!(!b.save_profile_merged("Alpha", false, false, true, false));
+        assert_eq!(
+            b.save_profile_merged("Alpha", false, false, true, false),
+            (false, false)
+        );
         assert!(!dir.join("Alpha.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3838,8 +3871,10 @@ mod tests {
         // Instance A renames Beta -> Gamma (updating ports.txt port 1 to Gamma).
         assert_eq!(a.rename_profile("Beta", "Gamma").unwrap(), "Gamma");
 
-        // Instance B toggles port 0 off via `set_port_mode` (`save_port(0)`): port 1 must stay Gamma.
+        // Instance B toggles port 0 off via `set_port_mode` (`save_port(0)`): port 1 must stay Gamma
+        // on disk while B's own port 1 assignment stays aligned with B's live adapter processor.
         b.set_port_mode(0, false, None);
+        assert_eq!(b.ports[1].profile, "Beta");
         let after_toggle = PhobPanel::load(dir.clone());
         assert!(!after_toggle.ports[0].on);
         assert_eq!(after_toggle.ports[0].profile, "Alpha");
@@ -3848,6 +3883,14 @@ mod tests {
             after_toggle.ports[1].profile, "Gamma",
             "saving port 0 must not overwrite port 1's rename by another instance"
         );
+
+        // Toggling B's stale port 1 (which still references removed Beta) must refuse to write
+        // a dangling profile assignment into ports.txt.
+        b.set_port_mode(1, false, None);
+        assert!(b.ports[1].on, "stale port toggle must roll back on failure");
+        let after_stale = PhobPanel::load(dir.clone());
+        assert_eq!(after_stale.ports[1].profile, "Gamma");
+        assert!(after_stale.ports[1].on);
 
         // Concurrent delete race: reload two instances seeing both Alpha and Gamma, delete Gamma
         // in A, then B tries to delete Alpha (the last remaining profile on disk) and must fail.

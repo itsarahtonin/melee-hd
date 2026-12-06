@@ -385,13 +385,18 @@ pub fn start(
                             d.step(false)
                         }
                         Step::Wait => {
-                            // Release the background warming hold while draw-ahead is sleeping so
-                            // queued list pipelines can compile during idle pauses.
-                            if let Some(h) = held.as_mut() {
+                            // Release the background warming hold ONLY while replay playback is
+                            // paused; during active playback `Step::Wait` wakes ~60x/s as the
+                            // playhead advances, and dropping the hold there would let multi-second
+                            // list compiles preempt draw-ahead pipelines.
+                            if paused
+                                && let Some(h) = held.as_mut()
+                            {
                                 h.pause();
                             }
                             paced.wait_while_far_ahead(d.tick, catching);
-                            if !p.cancelled()
+                            if paused
+                                && !p.cancelled()
                                 && let Some(h) = held.as_mut()
                             {
                                 h.resume();

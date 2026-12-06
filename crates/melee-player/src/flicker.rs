@@ -565,21 +565,28 @@ impl Scan {
             match readback.state() {
                 READY => {
                     let mut grid: Grid = self.detector.take_grid();
-                    if let Ok(data) = readback.buffer.slice(..).get_mapped_range() {
-                        for (g, b) in grid.iter_mut().zip(data.as_chunks::<4>().0) {
-                            *g = f32::from_le_bytes(*b);
-                        }
-                    } else {
-                        grid.fill(0.0);
-                    }
+                    let mapped = readback
+                        .buffer
+                        .slice(..)
+                        .get_mapped_range()
+                        .ok()
+                        .map(|data| {
+                            for (g, b) in grid.iter_mut().zip(data.as_chunks::<4>().0) {
+                                *g = f32::from_le_bytes(*b);
+                            }
+                        });
                     readback.buffer.unmap();
                     readback.state.store(FREE, Ordering::Release);
                     let (frame, meta) = (*frame, *meta);
                     self.order.pop_front();
-                    if let Some(hit) = self.detector.push(frame, grid, meta)
-                        && let Some(dir) = self.hit(gpu, hit, mode)
-                    {
-                        captured.push(dir);
+                    if mapped.is_some() {
+                        if let Some(hit) = self.detector.push(frame, grid, meta)
+                            && let Some(dir) = self.hit(gpu, hit, mode)
+                        {
+                            captured.push(dir);
+                        }
+                    } else {
+                        self.detector.recycle(grid);
                     }
                 }
                 FAILED => {

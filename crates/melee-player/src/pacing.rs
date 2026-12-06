@@ -178,10 +178,15 @@ impl Pacer {
         if (refresh, fifo) != (self.refresh, self.fifo) {
             self.refresh = refresh;
             self.fifo = fifo;
-            self.refreshed = None;
-            self.target = None;
-            self.last_target = None;
+            self.reset_phase();
         }
+    }
+
+    /// Clears learned refresh phase anchors (for example when moving between equal-rate monitors).
+    pub fn reset_phase(&mut self) {
+        self.refreshed = None;
+        self.target = None;
+        self.last_target = None;
     }
 
     pub fn refresh(&self) -> Duration {

@@ -71,10 +71,12 @@ pub fn asks(channel: Channel, on: bool) -> bool {
     on && channel == Channel::Stable
 }
 
-/// Attempts to acquire an exclusive non-blocking lock on `folder/update.lock`.
-/// Returns `Ok(Some(file))` when locked, `Ok(None)` when locking is unsupported or the folder
-/// cannot be locked, and `Err(())` when another instance currently holds the lock.
-fn try_acquire_lock(folder: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
+/// Attempts to acquire an exclusive lock on `folder/update.lock`, waiting up to `wait` when a
+/// sibling instance is currently checking so the second launch can read the freshly stamped
+/// `update.txt` without duplicating the network request. Returns `Ok(Some(file))` when locked,
+/// `Ok(None)` when locking is unsupported or the folder cannot be locked, and `Err(())` if the
+/// lock stayed contended past `wait`.
+fn try_acquire_lock(folder: &std::path::Path, wait: Duration) -> Result<Option<std::fs::File>, ()> {
     let _ = std::fs::create_dir_all(folder);
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
@@ -85,32 +87,63 @@ fn try_acquire_lock(folder: &std::path::Path) -> Result<Option<std::fs::File>, (
     else {
         return Ok(None);
     };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(()),
-        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return Ok(None),
+        }
     }
 }
 
-/// Runs one serialized update check against `folder`, returning `None` if a sibling instance
-/// currently holds `update.lock` so simultaneous launches never duplicate the daily API request.
+/// Runs one serialized update check against `folder`. If a sibling instance holds `update.lock`
+/// beyond `wait`, falls back to reading any cached `update.txt` without making a network request
+/// so a second launch still displays a known newer release notice.
 fn run_serialized(
     folder: &std::path::Path,
     now: u64,
     running: &str,
+    wait: Duration,
     fetch: impl FnOnce() -> Result<String, String>,
-) -> Option<Outcome> {
-    let _lock = try_acquire_lock(folder).ok()?;
-    let kept = std::fs::read_to_string(folder.join(FILE))
-        .ok()
-        .map_or_else(Kept::default, |t| Kept::parse(&t));
-    let out = check(now, kept, running, fetch);
-    if out.asked {
-        let _ = std::fs::create_dir_all(folder).and_then(|()| {
-            melee_save::card::write_atomic(folder.join(FILE), out.kept.save().as_bytes())
-        });
+) -> Outcome {
+    match try_acquire_lock(folder, wait) {
+        Ok(_lock) => {
+            let kept = std::fs::read_to_string(folder.join(FILE))
+                .ok()
+                .map_or_else(Kept::default, |t| Kept::parse(&t));
+            let out = check(now, kept, running, fetch);
+            if out.asked {
+                let _ = std::fs::create_dir_all(folder).and_then(|()| {
+                    melee_save::card::write_atomic(folder.join(FILE), out.kept.save().as_bytes())
+                });
+            }
+            out
+        }
+        Err(()) => {
+            let kept = std::fs::read_to_string(folder.join(FILE))
+                .ok()
+                .map_or_else(Kept::default, |t| Kept::parse(&t));
+            let newer = kept
+                .latest
+                .as_deref()
+                .filter(|tag| is_newer(tag, running))
+                .map(|tag| Release {
+                    tag: tag.to_owned(),
+                });
+            Outcome {
+                asked: false,
+                kept,
+                newer,
+                log: None,
+            }
+        }
     }
-    Some(out)
 }
 
 /// Starts the ask in the background if this build asks, with the setting `on`; the notice it
@@ -128,11 +161,9 @@ pub fn start(on: bool) -> Notice {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
             let folder = crate::settings::folder();
-            let Some(out) =
-                run_serialized(&folder, now, VERSION, || fetch(&agent(true), &api_url()))
-            else {
-                return;
-            };
+            let out = run_serialized(&folder, now, VERSION, Duration::from_secs(5), || {
+                fetch(&agent(true), &api_url())
+            });
             if let Some(line) = out.log {
                 eprintln!("{line}");
             }
@@ -729,38 +760,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let held = try_acquire_lock(&dir)
+        // Pre-populate a cached release notice so we also verify contention surfaces it.
+        std::fs::write(dir.join(FILE), "checked = 100\nlatest = v0.2.0\n").unwrap();
+
+        let held = try_acquire_lock(&dir, Duration::ZERO)
             .expect("first lock should succeed")
             .expect("lock file should be held on supported filesystems");
         let mut called = false;
-        let blocked = run_serialized(&dir, 1_000_000, "0.1.0", || {
+        let blocked = run_serialized(&dir, 1_000_000, "0.1.0", Duration::ZERO, || {
             called = true;
-            Ok(answer("v0.2.0"))
+            Ok(answer("v0.3.0"))
         });
-        assert!(blocked.is_none());
+        assert!(!blocked.asked);
         assert!(
             !called,
             "fetch must not run while sibling holds update.lock"
         );
+        assert_eq!(
+            blocked.newer.as_ref().map(|r| r.tag.as_str()),
+            Some("v0.2.0"),
+            "contended instance must still surface cached newer release"
+        );
         drop(held);
 
-        let first = run_serialized(&dir, 1_000_000, "0.1.0", || Ok(answer("v0.2.0")))
-            .expect("unlocked run should proceed");
+        let first = run_serialized(&dir, 1_000_000, "0.1.0", Duration::ZERO, || {
+            Ok(answer("v0.2.5"))
+        });
         assert!(first.asked);
-        assert_eq!(first.newer.as_ref().map(|r| r.tag.as_str()), Some("v0.2.0"));
+        assert_eq!(first.newer.as_ref().map(|r| r.tag.as_str()), Some("v0.2.5"));
 
         // Second run within the day reads the persisted `update.txt` under the lock and skips fetch.
         let mut called_again = false;
-        let second = run_serialized(&dir, 1_000_060, "0.1.0", || {
+        let second = run_serialized(&dir, 1_000_060, "0.1.0", Duration::ZERO, || {
             called_again = true;
             Ok(answer("v0.3.0"))
-        })
-        .expect("second unlocked run should read cached update.txt");
+        });
         assert!(!second.asked);
         assert!(!called_again);
         assert_eq!(
             second.newer.as_ref().map(|r| r.tag.as_str()),
-            Some("v0.2.0")
+            Some("v0.2.5")
         );
 
         let _ = std::fs::remove_dir_all(&dir);

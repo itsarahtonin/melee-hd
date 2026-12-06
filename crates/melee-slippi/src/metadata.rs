@@ -84,9 +84,30 @@ pub fn unlocks_and_played_on(file: &[u8]) -> (Option<Unlocks>, Option<String>) {
     parse_unlocks_and_played_on(file).unwrap_or((None, None))
 }
 
+/// Located `raw` stream bounds inside a `.slp` UBJSON root object, shared between replay playback
+/// and the recordings browser so counted roots and leading-metadata files behave identically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawBounds {
+    pub raw_offset: usize,
+    pub raw_len: Option<u64>,
+    pub leading_meta_range: Option<std::ops::Range<usize>>,
+}
+
+/// Parses a `.slp` UBJSON root header to locate the `raw` event stream and any leading `metadata`
+/// object slice inside `file`.
+pub fn raw_bounds(file: &[u8]) -> Option<RawBounds> {
+    let h = parse_raw_header(file)?;
+    Some(RawBounds {
+        raw_offset: h.raw_offset,
+        raw_len: h.raw_len,
+        leading_meta_range: h.leading_meta_range,
+    })
+}
+
 /// Located `raw` byte-array header inside a `.slp` UBJSON root object.
 pub(crate) struct RawHeader {
     pub raw_offset: usize,
+    pub raw_len: Option<u64>,
     pub raw_end: Option<usize>,
     /// File offset, UBJSON integer marker (`i`/`U`/`I`/`l`/`L`), and byte width of the `raw`
     /// array's length field so live finalization can detect length patching regardless of root
@@ -98,6 +119,8 @@ pub(crate) struct RawHeader {
     pub trailing_header: ObjectHeader,
     /// Metadata (`unlocks`, `played_on`) if a `metadata` entry appeared before `raw`.
     pub leading_meta: Option<(Option<Unlocks>, Option<String>)>,
+    /// Byte range in `file` covering a leading `metadata` object value, if present.
+    pub leading_meta_range: Option<std::ops::Range<usize>>,
 }
 
 /// Decodes a non-negative UBJSON integer length of type `marker` from `bytes`.
@@ -118,6 +141,7 @@ pub(crate) fn parse_raw_header(file: &[u8]) -> Option<RawHeader> {
     r.depth += 1;
     let mut header = r.object_header()?;
     let mut leading_meta = None;
+    let mut leading_meta_range = None;
     while let Some((k, fixed_ty)) = r.next_object_entry(&mut header)? {
         let m = match fixed_ty {
             Some(t) => t,
@@ -129,23 +153,29 @@ pub(crate) fn parse_raw_header(file: &[u8]) -> Option<RawHeader> {
             }
             let len_marker = r.byte()?;
             let len_offset = r.at;
-            let len = usize::try_from(r.int(len_marker)?).ok()?;
+            let len_u64 = u64::try_from(r.int(len_marker)?).ok()?;
             let len_width = r.at - len_offset;
             let start = r.at;
-            let end = (len != 0).then(|| start.saturating_add(len));
+            let raw_len = (len_u64 != 0).then_some(len_u64);
+            let end =
+                raw_len.map(|l| usize::try_from(l).map_or(usize::MAX, |n| start.saturating_add(n)));
             return Some(RawHeader {
                 raw_offset: start,
+                raw_len,
                 raw_end: end,
                 len_offset,
                 len_marker,
                 len_width,
                 trailing_header: header,
                 leading_meta,
+                leading_meta_range,
             });
         }
         if leading_meta.is_none() && k == b"metadata" {
+            let meta_start = r.at;
             if m == b'{' {
                 leading_meta = Some(r.parse_metadata_object()?);
+                leading_meta_range = Some(meta_start..r.at);
             } else {
                 leading_meta = Some((None, None));
                 r.skip_value_of(m)?;

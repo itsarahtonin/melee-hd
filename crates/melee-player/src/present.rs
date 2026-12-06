@@ -1310,6 +1310,9 @@ pub struct Shown {
     /// fixed.
     feedback: crate::feedback::Feedback,
     presents: u64,
+    /// Presents numbered `<= steer_after` were submitted before the latest monitor/refresh switch
+    /// so any late OS feedback for them still updates latency logs without steering pacing.
+    steer_after: u64,
     displayed: Vec<crate::feedback::Displayed>,
     fixed_period: Option<Duration>,
     /// Next retry time when surface recreation failed transiently, plus backoff & once-log state.
@@ -1422,6 +1425,7 @@ impl Shown {
             copyable,
             feedback,
             presents: 0,
+            steer_after: 0,
             displayed: Vec::new(),
             fixed_period: None,
             surface_retry_at: None,
@@ -1454,9 +1458,11 @@ impl Shown {
 
     /// Clears any cached display refresh grid after the window moves to another monitor or
     /// changes refresh rate ([`crate::feedback::Feedback::reset_grid`]) and prevents already
-    /// buffered pre-move feedback samples from steering pacing while keeping their log timestamps.
+    /// buffered or late-arriving pre-move feedback samples from steering pacing while keeping
+    /// their log timestamps.
     pub fn reset_feedback_grid(&mut self) {
         self.feedback.reset_grid();
+        self.steer_after = self.presents;
         for d in &mut self.displayed {
             d.steers_pacing = false;
         }
@@ -1485,8 +1491,14 @@ impl Shown {
     fn poll_displayed(&mut self) {
         const MAX_DISPLAYED: usize = 64;
         if let Some(surface) = &self.surface {
+            let prev = self.displayed.len();
             self.feedback
                 .poll_into(surface, self.fixed_period, &mut self.displayed);
+            for d in &mut self.displayed[prev..] {
+                if d.number <= self.steer_after {
+                    d.steers_pacing = false;
+                }
+            }
         }
         if self.displayed.len() > MAX_DISPLAYED {
             let excess = self.displayed.len() - MAX_DISPLAYED;

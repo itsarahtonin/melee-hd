@@ -71,18 +71,13 @@ fn options() -> OutputOptions {
 /// of samples.
 pub const FADE: usize = 640;
 
-/// Mixes the frames a tick ran with `mixer` as [`Sound::mix`] mixes them (the music's volume
-/// and the early starts as they're set), appending the samples to `out`: a replay viewer's
-/// keyframes built ahead mix their own mixer's copy this way (`viewer::Ahead`).
-pub fn mix_with(
-    mixer: &mut Mixer,
-    audio: &mut melee_sim::audio::Audio,
-    data: &Archives,
-    out: &mut Vec<[i16; 2]>,
-) {
+/// Advances `mixer` through all frames logged in `audio` as [`Sound::mix`] does (the music's
+/// volume and early starts as they're set) without unpacking output PCM: a replay viewer's
+/// keyframes built ahead advance their own mixer's copy this way (`viewer::Ahead`).
+pub fn mix_discard_with(mixer: &mut Mixer, audio: &mut melee_sim::audio::Audio, data: &Archives) {
     mixer.set_music(music_gain());
     mixer.set_early(EARLY.load(Ordering::Relaxed));
-    mixer.mix(audio, data, out);
+    mixer.mix_discard(audio, data);
 }
 
 /// How many audio frames logged inside one tick trigger mid-tick streaming even when the tick

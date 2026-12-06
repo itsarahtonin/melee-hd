@@ -486,10 +486,18 @@ impl Settings {
     }
 }
 
-struct DeferWait {
+/// Cached outcome of pre-boot replay inspection for a given `(path, stat)` so unchanged deferred
+/// or rejected replay files are not re-read and re-parsed on every poll (or twice in queue mode).
+enum BootCacheKind {
+    Deferred { bytes: Vec<u8>, since: Instant },
+    Failed,
+    Io { retry_at: Instant },
+}
+
+struct BootCache {
     path: String,
     stat: Option<(u64, Option<SystemTime>)>,
-    since: Instant,
+    kind: BootCacheKind,
 }
 
 /// How often Windows re-opens `comm.json` to check its `FileId` when `(len, mtime)` is unchanged,
@@ -514,10 +522,10 @@ pub struct Comm {
     pub current: Watch,
     /// The last reason the file couldn't be read, said once.
     said: Option<String>,
-    /// Tracks a live file whose `LiveParser::start` was deferred (e.g. mid-split `GECKO_LIST`)
-    /// so a crashed/stalled recording still falls back after [`PATIENCE`] instead of blocking a
-    /// queue indefinitely.
-    defer_wait: Option<DeferWait>,
+    /// Cached pre-boot inspection state for the pending replay path so unchanged deferred/failed
+    /// files avoid repeated full-file reads while stalled truncated recordings still fall back
+    /// after [`PATIENCE`].
+    defer_wait: Option<BootCache>,
 }
 
 impl Comm {
@@ -748,44 +756,83 @@ impl Comm {
     }
 
     fn load_game_live(&mut self) -> Option<(Replay, Option<LiveParser>)> {
+        const IO_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
         let path = self.replay_path().to_owned();
-        let (replay, parser) = match read_replay_live(Path::new(&path)) {
-            Ok(loaded) => {
-                self.defer_wait = None;
-                loaded
+        let stat = std::fs::metadata(&path)
+            .map(|m| (m.len(), m.modified().ok()))
+            .ok();
+        let now = Instant::now();
+        let mut fallback_bytes: Option<Vec<u8>> = None;
+        if let Some(cache) = &self.defer_wait
+            && cache.path == path
+            && cache.stat == stat
+        {
+            match &cache.kind {
+                BootCacheKind::Failed => return None,
+                BootCacheKind::Io { retry_at } if now < *retry_at => return None,
+                BootCacheKind::Io { .. } => {}
+                BootCacheKind::Deferred { since, .. } => {
+                    if now.saturating_duration_since(*since) <= PATIENCE {
+                        return None;
+                    }
+                    if let Some(BootCache {
+                        kind: BootCacheKind::Deferred { bytes, .. },
+                        ..
+                    }) = self.defer_wait.take()
+                    {
+                        fallback_bytes = Some(bytes);
+                    }
+                }
             }
-            Err(LiveReadError::Deferred(bytes)) => {
-                let stat = std::fs::metadata(&path)
-                    .map(|m| (m.len(), m.modified().ok()))
-                    .ok();
-                let now = Instant::now();
-                let stalled = match &mut self.defer_wait {
-                    Some(w) if w.path == path => {
-                        if w.stat != stat {
-                            w.stat = stat;
-                            w.since = now;
-                            false
-                        } else {
-                            now.saturating_duration_since(w.since) > PATIENCE
-                        }
-                    }
-                    slot => {
-                        *slot = Some(DeferWait {
-                            path: path.clone(),
-                            stat,
-                            since: now,
-                        });
-                        false
-                    }
-                };
-                if !stalled {
+        }
+        let (replay, parser) = if let Some(bytes) = fallback_bytes {
+            match Replay::parse_playback(&bytes) {
+                Ok(r) => (r, None),
+                Err(_) => {
+                    self.defer_wait = Some(BootCache {
+                        path,
+                        stat,
+                        kind: BootCacheKind::Failed,
+                    });
                     return None;
                 }
-                self.defer_wait = None;
-                let r = Replay::parse_playback(&bytes).ok()?;
-                (r, None)
             }
-            Err(LiveReadError::Failed | LiveReadError::Io) => return None,
+        } else {
+            match read_replay_live(Path::new(&path)) {
+                Ok(loaded) => {
+                    self.defer_wait = None;
+                    loaded
+                }
+                Err(LiveReadError::Deferred(bytes)) => {
+                    let stat = std::fs::metadata(&path)
+                        .map(|m| (m.len(), m.modified().ok()))
+                        .ok();
+                    self.defer_wait = Some(BootCache {
+                        path,
+                        stat,
+                        kind: BootCacheKind::Deferred { bytes, since: now },
+                    });
+                    return None;
+                }
+                Err(LiveReadError::Failed) => {
+                    self.defer_wait = Some(BootCache {
+                        path,
+                        stat,
+                        kind: BootCacheKind::Failed,
+                    });
+                    return None;
+                }
+                Err(LiveReadError::Io) => {
+                    self.defer_wait = Some(BootCache {
+                        path,
+                        stat,
+                        kind: BootCacheKind::Io {
+                            retry_at: now + IO_RETRY_BACKOFF,
+                        },
+                    });
+                    return None;
+                }
+            }
         };
         self.previous_replay = path.clone();
         self.previous_command = self.settings.command_id.clone();

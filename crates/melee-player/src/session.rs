@@ -240,13 +240,13 @@ impl Platform {
             let mut live = power::Live::with_prefetch(&self.disc, &mut self.prefetch, source);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.boot(&mut live)));
             let next = live.record(self.rec.as_mut());
-            if let Err(p) = r {
-                std::panic::resume_unwind(p);
-            }
-            next
+            (r, next)
         };
         self.feed = feed;
-        self.after(next);
+        if let Err(p) = next.0 {
+            std::panic::resume_unwind(p);
+        }
+        self.after(next.1);
     }
 
     /// Saves a live match's replay or discards an unended non-live recording (Training Mode,
