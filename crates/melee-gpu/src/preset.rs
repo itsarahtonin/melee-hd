@@ -459,6 +459,84 @@ mod chain {
         text
     }
 
+    /// Parses image header dimensions for formats `librashader-pack` accepts (PNG, JPEG, BMP,
+    /// TGA) without decoding pixel data so decompression bombs are rejected before allocation.
+    fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut head = [0u8; 32];
+        let n = file.read(&mut head).ok()?;
+        if n >= 24 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
+            let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
+            let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
+            return Some((w, h));
+        }
+        if n >= 26 && &head[..2] == b"BM" {
+            let dib_size = u32::from_le_bytes([head[14], head[15], head[16], head[17]]);
+            if dib_size == 12 {
+                let w = u32::from(u16::from_le_bytes([head[18], head[19]]));
+                let h = u32::from(u16::from_le_bytes([head[20], head[21]]));
+                return Some((w, h));
+            }
+            let w = i32::from_le_bytes([head[18], head[19], head[20], head[21]]).unsigned_abs();
+            let h = i32::from_le_bytes([head[22], head[23], head[24], head[25]]).unsigned_abs();
+            return Some((w, h));
+        }
+        if n >= 2 && head[0] == 0xFF && head[1] == 0xD8 {
+            // Scan JPEG markers up to 64 KiB for a Start Of Frame (SOF) segment.
+            use std::io::Seek;
+            let _ = file.seek(std::io::SeekFrom::Start(2));
+            let mut buf = Vec::new();
+            let _ = file.take(64 * 1024).read_to_end(&mut buf);
+            let mut i = 0;
+            while i + 3 < buf.len() {
+                if buf[i] != 0xFF {
+                    i += 1;
+                    continue;
+                }
+                while i < buf.len() && buf[i] == 0xFF {
+                    i += 1;
+                }
+                if i >= buf.len() {
+                    break;
+                }
+                let marker = buf[i];
+                i += 1;
+                if matches!(marker, 0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7) {
+                    continue;
+                }
+                if i + 2 > buf.len() {
+                    break;
+                }
+                let seg_len = usize::from(u16::from_be_bytes([buf[i], buf[i + 1]]));
+                if seg_len < 2 || i + seg_len > buf.len() {
+                    break;
+                }
+                if matches!(
+                    marker,
+                    0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                ) && seg_len >= 7
+                {
+                    let h = u32::from(u16::from_be_bytes([buf[i + 3], buf[i + 4]]));
+                    let w = u32::from(u16::from_be_bytes([buf[i + 5], buf[i + 6]]));
+                    return Some((w, h));
+                }
+                i += seg_len;
+            }
+            return None;
+        }
+        if n >= 18
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("tga"))
+        {
+            let w = u32::from(u16::from_le_bytes([head[12], head[13]]));
+            let h = u32::from(u16::from_le_bytes([head[14], head[15]]));
+            return Some((w, h));
+        }
+        None
+    }
+
     /// The preset `source` compiled into a filter chain on `device` (a built-in one unpacked
     /// first), any GPU error it caused caught. A panic in the compilers is caught as a failure
     /// too.
@@ -496,10 +574,11 @@ mod chain {
         }
         // Preflight every shader pass and LUT texture path, then load/preprocess all files and
         // decode LUT images into an in-memory `ShaderPresetPack` BEFORE acquiring `ERROR_SCOPE` so
-        // non-regular files (e.g. FIFOs), oversized images, or slow storage never block GPU error
-        // scopes and cannot race a TOCTOU swap.
+        // slow storage, non-regular files, and image decoding never run under the global GPU
+        // error-scope mutex.
         const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
         const MAX_LUT_PIXELS: u64 = 16 * 1024 * 1024;
+        const MAX_TOTAL_LUT_PIXELS: u64 = 32 * 1024 * 1024;
         let max_dim = device.limits().max_texture_dimension_2d;
         for asset in parsed
             .passes
@@ -522,23 +601,23 @@ mod chain {
                 ));
             }
         }
+        let mut total_lut_pixels = 0u64;
         for tex in &parsed.textures {
             if cancelled.load(Ordering::Acquire) {
                 return Err("cancelled".to_owned());
             }
-            if let Ok(file) = std::fs::File::open(&tex.path) {
-                let mut reader = std::io::BufReader::new(file);
-                let mut dec = png::Decoder::new(&mut reader);
-                if let Ok(info) = dec.read_header_info() {
-                    let pixels = u64::from(info.width).saturating_mul(u64::from(info.height));
-                    if info.width > max_dim || info.height > max_dim || pixels > MAX_LUT_PIXELS {
-                        return Err(format!(
-                            "preset LUT dimensions {}x{} exceed limit: {}",
-                            info.width,
-                            info.height,
-                            tex.path.display()
-                        ));
-                    }
+            if let Some((w, h)) = probe_image_dimensions(&tex.path) {
+                let pixels = u64::from(w).saturating_mul(u64::from(h));
+                total_lut_pixels = total_lut_pixels.saturating_add(pixels);
+                if w > max_dim
+                    || h > max_dim
+                    || pixels > MAX_LUT_PIXELS
+                    || total_lut_pixels > MAX_TOTAL_LUT_PIXELS
+                {
+                    return Err(format!(
+                        "preset LUT dimensions {w}x{h} exceed limit: {}",
+                        tex.path.display()
+                    ));
                 }
             }
         }
