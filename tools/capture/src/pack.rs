@@ -29,7 +29,10 @@ pub const FILE_NAME: &str = "calls.pack";
 const MAGIC: &[u8; 8] = b"MHDCALLS";
 const VERSION: u32 = 1;
 const PAGE: usize = 0x1000;
-const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+/// Cap on the decompressed pack index (must accommodate large real capture packs such as
+/// `calls/items/debug1/calls.pack`, whose uncompressed index is ~84.2 MiB, while still rejecting
+/// multi-gigabyte decompression bombs).
+const MAX_INDEX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_MEM1_LEN: usize = 32 * 1024 * 1024;
 const MAX_LOCKED_LEN: usize = 1024 * 1024;
 
