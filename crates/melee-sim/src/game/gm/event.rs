@@ -484,16 +484,15 @@ impl Running<'_> {
                 } else {
                     &[(1, 1), (2, 4)]
                 };
-                let v: Vec<(usize, i8, u8)> = picks
-                    .iter()
-                    .map(|&(slot, k)| {
-                        let r = self.event_round(e, k);
-                        (slot, self.data.u8(r) as i8, self.data.u8(r.at(3)))
-                    })
-                    .collect();
+                let mut v = [(0usize, 0i8, 0u8); 3];
+                let count = picks.len();
+                for (dst, &(slot, k)) in v.iter_mut().zip(picks) {
+                    let r = self.event_round(e, k);
+                    *dst = (slot, self.data.u8(r) as i8, self.data.u8(r.at(3)));
+                }
                 let ev = &mut self.game.game_data.vs.event;
                 ev.load_kind = if round == 0 { 2 } else { 4 };
-                for (slot, c, col) in v {
+                for &(slot, c, col) in &v[..count] {
                     ev.chars[slot] = c;
                     ev.colors[slot] = col;
                 }

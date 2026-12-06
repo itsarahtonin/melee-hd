@@ -365,7 +365,10 @@ impl Running<'_> {
     /// Borrows a NUL-terminated Shift-JIS string from `p`'s archive without allocating.
     fn archive_cstr(&self, p: DataRef) -> &[u8] {
         let tail = &self.data.get(p.archive).data()[p.offset as usize..];
-        let len = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+        let len = tail
+            .iter()
+            .position(|&c| c == 0)
+            .expect("a NUL-terminated archive string");
         &tail[..len]
     }
 
@@ -1532,6 +1535,7 @@ impl Running<'_> {
     fn pick_auto_name(&mut self) {
         let list = self.names().auto_names.expect("the random names");
         let list_len = self.string_list_len(list) as i32;
+        assert!(list_len > 0, "the random names list is empty");
         let pick = loop {
             let pick = loop {
                 let p = self.game.objs.rng.below(list_len);
@@ -1584,10 +1588,10 @@ impl Running<'_> {
         (0..4).all(|i| t[i * 3] == 0 || (t[i * 3] == SPACE[0] && t[i * 3 + 1] == SPACE[1]))
     }
 
-    /// The name's letters one after the other (`copyName`).
-    fn typed_name(&self) -> Vec<u8> {
+    /// The name's letters one after the other (`copyName`), without allocating.
+    fn typed_name(&self) -> crate::inline_vec::InlineVec<u8, 12> {
         let t = &self.names().text;
-        let mut out = vec![];
+        let mut out = crate::inline_vec::InlineVec::empty();
         for i in 0..4 {
             let mut k = i * 3;
             while t[k] != 0 {
@@ -2244,7 +2248,8 @@ impl Running<'_> {
             .init_user_data(gobj, 0, UserData::NameNew(addr));
         let h = self.game.menu.flow.hovered_selection as u8;
         let us = self.game.game_data.saved_language() == LANG_US;
-        let count = self.string_list_len(self.names().auto_names.expect("the random names")) as i8 as u8;
+        let count =
+            self.string_list_len(self.names().auto_names.expect("the random names")) as i8 as u8;
         let mut d = NameNewData {
             hovered: h,
             jobjs: [None; 19],

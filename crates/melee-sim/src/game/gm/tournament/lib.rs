@@ -876,17 +876,15 @@ impl Running<'_> {
             b.x.wrapping_sub(fp::fctiwz(fp::fmuls(0.5, reg(b.thickness))));
         let (y, w, h) = (b.y.wrapping_neg(), b.width, b.height.wrapping_neg());
         let entrants = self.game.tou.tm.entrants();
-        let mut q = Vec::new();
-        match b.kind {
-            0 => lines_0(&b, x, y, w, h, &mut q),
-            1 => lines_1(&b, entrants, x, y, w, h, r30, &mut q),
-            2 => lines_2(&b, x, y, w, h, r30, &mut q),
-            3 => lines_3(&b, x, y, w, h, r30, &mut q),
-            _ => {}
-        }
         let d = &mut self.game.objs.display;
         if d.drawing() {
-            d.draws.extend(q.into_iter().map(Draw::Quad));
+            match b.kind {
+                0 => lines_0(&b, x, y, w, h, &mut d.draws),
+                1 => lines_1(&b, entrants, x, y, w, h, r30, &mut d.draws),
+                2 => lines_2(&b, x, y, w, h, r30, &mut d.draws),
+                3 => lines_3(&b, x, y, w, h, r30, &mut d.draws),
+                _ => {}
+            }
         }
     }
 
@@ -1597,19 +1595,19 @@ impl Running<'_> {
 }
 
 /// `DrawRectangle(x, y, w, h)`: a quad from (`x`, `y`) to (`x + w`, `y + h`).
-fn rect(q: &mut Vec<Quad>, x: f64, y: f64, w: f64, h: f64, color: [u8; 4]) {
-    q.push(Quad {
+fn rect(q: &mut Vec<Draw>, x: f64, y: f64, w: f64, h: f64, color: [u8; 4]) {
+    q.push(Draw::Quad(Quad {
         x0: mem(x),
         y0: mem(y),
         x1: mem(fp::fadds(x, w)),
         y1: mem(fp::fadds(y, h)),
         color,
-    });
+    }));
 }
 
 /// `fn_8018C8D4`: the lines of a box of kind 0 (the first round's), by its seats' layout.
 #[doc(alias = "fn_8018C8D4")]
-fn lines_0(b: &super::BracketEntry, x: i32, y: i32, w: i32, h: i32, q: &mut Vec<Quad>) {
+fn lines_0(b: &super::BracketEntry, x: i32, y: i32, w: i32, h: i32, q: &mut Vec<Draw>) {
     let t = reg(b.thickness);
     let c = b.color;
     let lit = c[1] == 0;
@@ -1774,7 +1772,7 @@ fn lines_1(
     w: i32,
     h: i32,
     y5: i32,
-    q: &mut Vec<Quad>,
+    q: &mut Vec<Draw>,
 ) {
     let t = reg(b.thickness);
     let c = b.color;
@@ -1847,7 +1845,7 @@ fn lines_1(
 
 /// `fn_8018DC18`: the lines of a box of kind 2 (three players).
 #[doc(alias = "fn_8018DC18")]
-fn lines_2(b: &super::BracketEntry, x: i32, y: i32, w: i32, h: i32, y5: i32, q: &mut Vec<Quad>) {
+fn lines_2(b: &super::BracketEntry, x: i32, y: i32, w: i32, h: i32, y5: i32, q: &mut Vec<Draw>) {
     let t = reg(b.thickness);
     let c = b.color;
     rect(q, f(x), f(y), t, f(h), YELLOW);
@@ -1875,7 +1873,7 @@ fn lines_2(b: &super::BracketEntry, x: i32, y: i32, w: i32, h: i32, y5: i32, q: 
 
 /// `fn_8018DF68`: the lines of a box of kind 3 (four players).
 #[doc(alias = "fn_8018DF68")]
-fn lines_3(b: &super::BracketEntry, x: i32, y: i32, w: i32, h: i32, y5: i32, q: &mut Vec<Quad>) {
+fn lines_3(b: &super::BracketEntry, x: i32, y: i32, w: i32, h: i32, y5: i32, q: &mut Vec<Draw>) {
     let t = reg(b.thickness);
     let c = b.color;
     rect(q, f(x), f(y), t, f(h), YELLOW);

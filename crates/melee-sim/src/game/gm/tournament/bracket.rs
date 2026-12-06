@@ -1124,8 +1124,15 @@ impl Running<'_> {
             3
         };
         self.game.tou.bracket[i].slots[first].rank = 0;
-        let rest: Vec<usize> = (0..4).filter(|&k| k != first).collect();
-        let (a, b, c) = (rest[0], rest[1], rest[2]);
+        let mut rest = [0usize; 3];
+        let mut n = 0;
+        for k in 0..4 {
+            if k != first {
+                rest[n] = k;
+                n += 1;
+            }
+        }
+        let [a, b, c] = rest;
         let r = self.game.objs.rng.below(ws[a] + ws[b] + ws[c]);
         let (second, x, y) = if r < ws[a] {
             (a, b, c)

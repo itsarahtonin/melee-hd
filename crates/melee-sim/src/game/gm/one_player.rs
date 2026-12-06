@@ -825,14 +825,8 @@ impl Running<'_> {
     fn classic_pick(&self, table: usize) -> Option<MatchupRef> {
         let (off, t, at) = CLASSIC_TABLES[table];
         let me = i32::from(self.game.game_data.vs.classic.c_kind.raw());
-        let picks: Vec<Matchup> = self
-            .game
-            .one_player
-            .classic_picks
-            .iter()
-            .take(11)
-            .filter_map(|&r| matchup(r))
-            .collect();
+        let picks: [Option<Matchup>; 11] =
+            core::array::from_fn(|i| matchup(self.game.one_player.classic_picks[i]));
         let mut fallback = None;
         'outer: for outer in 0..matchup_count(t) {
             let idx = self.game.one_player.classic_order[at + outer];
@@ -845,13 +839,17 @@ impl Running<'_> {
                 if !self.stage_unlocked(entry.0)
                     || !self.game.gm.unlocks.ckind_unlocked(c as u8)
                     || c == me
-                    || picks.iter().any(|p| p.1.iter().any(|&k| i32::from(k) == c))
+                    || picks
+                        .iter()
+                        .flatten()
+                        .any(|p| p.1.iter().any(|&k| i32::from(k) == c))
                 {
                     continue 'outer;
                 }
                 let ground = crate::lb::audio::ground_kind(i32::from(entry.0));
                 if picks
                     .iter()
+                    .flatten()
                     .any(|p| crate::lb::audio::ground_kind(i32::from(p.0)) == ground)
                 {
                     fallback = Some(MatchupRef::Table(off, idx));
