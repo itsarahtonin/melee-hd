@@ -301,7 +301,7 @@ impl Bank {
 
     /// The palette flag of a command list's texture group, 0 without one.
     fn palflag(&self, data: &Archives, g: u16) -> u16 {
-        self.checked_tex_group(data, u32::from(g))
+        self.tex_group(data, u32::from(g))
             .map_or(0, |t| data.u16(t.at(0x16)))
     }
 }
@@ -1054,21 +1054,11 @@ fn point_jobj(objs: &Objects, index: usize) -> Option<JObjId> {
 fn enable_texture(objs: &mut Objects, data: &Archives, pp: ParticleId) {
     let o = &objs.particles[pp];
     let b = bank_of(objs, o.bank);
-    if let Some(tg) = b.checked_tex_group(data, u32::from(o.tex_group)) {
-        let bytes = data.get(tg.archive).data();
-        if let Some(off) = (tg.offset as usize)
-            .checked_add(0x18)
-            .and_then(|o0| o0.checked_add(4 * usize::from(o.pose_num)))
-            .and_then(|o1| o1.checked_add(4).filter(|&end| end <= bytes.len()))
-        {
-            let at = DataRef {
-                archive: tg.archive,
-                offset: (off - 4) as u32,
-            };
-            // The load relocates the table's non-null entries, so only null stays null.
-            if data.get(at.archive).is_pointer(at.offset) || data.u32(at) != 0 {
-                objs.particles[pp].kind |= DISP_TEXTURE;
-            }
+    if let Some(tg) = b.tex_group(data, u32::from(o.tex_group)) {
+        let at = tg.at(0x18 + 4 * u32::from(o.pose_num));
+        // The load relocates the table's non-null entries, so only null stays null.
+        if data.get(at.archive).is_pointer(at.offset) || data.u32(at) != 0 {
+            objs.particles[pp].kind |= DISP_TEXTURE;
         }
     }
 }

@@ -1031,7 +1031,7 @@ pub fn spawn(
         objs.generators[g].count = mem(rnd);
     }
     let o = &mut objs.generators[g];
-    if let Some(tg) = b.checked_tex_group(data, u32::from(o.tex_group))
+    if let Some(tg) = b.tex_group(data, u32::from(o.tex_group))
         && data.u16(tg.at(0x16)) != 0
     {
         o.kind |= 0x10;
