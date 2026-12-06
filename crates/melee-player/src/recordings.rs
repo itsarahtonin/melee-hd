@@ -1479,13 +1479,7 @@ impl Recordings {
         if let Some(name) = playing {
             ui.horizontal_wrapped(|ui| {
                 ui.label(crate::text::Text::Playing.with(&[("name", &name)]));
-                if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(crate::text::Text::BackToMelee.get()),
-                    )
-                    .clicked()
-                {
+                if ui.button(crate::text::Text::BackToMelee.get()).clicked() {
                     action = Some(Action::BackToMelee);
                 }
             });

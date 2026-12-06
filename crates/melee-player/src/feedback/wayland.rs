@@ -108,11 +108,13 @@ impl State {
                 last.number = number;
             } else {
                 // Previous number was already drained by an earlier poll: emit the higher number
-                // so the newer present still receives its exact display timestamp.
+                // so the newer present still receives its exact display timestamp without
+                // double-counting the same compositor refresh in the VRR estimator.
                 self.shown.push(Displayed {
                     number,
                     at,
                     exact: true,
+                    duplicate_commit: true,
                 });
             }
             return;
@@ -122,6 +124,7 @@ impl State {
             number,
             at,
             exact: true,
+            duplicate_commit: false,
         });
     }
 }
@@ -310,12 +313,15 @@ mod tests {
         s.record_presented(2, (100, 0, 500), t0, 16_666_667, true);
         assert_eq!(s.shown.len(), 1);
         assert_eq!(s.shown[0].number, 2);
+        assert!(!s.shown[0].duplicate_commit);
 
-        // Drain between duplicate callbacks: a higher number for the same commit still emits.
+        // Drain between duplicate callbacks: a higher number for the same commit still emits
+        // for attribution but is marked `duplicate_commit` so VRR does not double-count it.
         s.shown.clear();
         s.record_presented(3, (100, 0, 500), t0, 16_666_667, true);
         assert_eq!(s.shown.len(), 1);
         assert_eq!(s.shown[0].number, 3);
+        assert!(s.shown[0].duplicate_commit);
         // Older/equal duplicate after drain is suppressed.
         s.record_presented(2, (100, 0, 500), t0, 16_666_667, true);
         assert_eq!(s.shown.len(), 1);

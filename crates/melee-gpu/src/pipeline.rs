@@ -838,6 +838,14 @@ impl Renderer {
         self.tev.finish();
     }
 
+    /// Waits up to `limit` for the saved list's specialized pipelines, returning `(made, of, done)`
+    /// where `done` is true if all asked pipelines are finished or the shader workers have exited.
+    pub fn finish_specialized_step(&mut self, limit: std::time::Duration) -> (usize, usize, bool) {
+        let done = self.tev.finish_within(Some(limit), true);
+        let (made, of) = self.tev.made_of();
+        (made, of, done)
+    }
+
     /// [`Renderer::finish_specialized`] for the player's own pipelines (not those the shipped
     /// list alone asked for), waiting at most `limit`; returns how many of the player's own
     /// specialized pipelines asked for are made, and how many were asked for. The rest go on

@@ -626,6 +626,10 @@ struct App {
     /// True when audio settings changed while `self.session` was on the async scene loader, so
     /// `snd.configure()` runs as soon as the session returns.
     audio_dirty_during_load: bool,
+    /// True when tick timing or jitter margin changed in unpaused Settings while an async scene
+    /// load was in flight, deferring `start_clock()` until the load lands so the held scene frame
+    /// and next tick stay on one clock.
+    clock_dirty_during_load: bool,
     /// `--probe-flash`'s square and the probe key's events.
     probe: Option<probe::Flash>,
     /// F12 was pressed, or the flicker scan hit: the next frame drawn is captured into this
@@ -1121,10 +1125,13 @@ impl App {
     /// Applies any console recording-setting or controller handback deferred when unpaused
     /// Settings closed while `self.session` was on the async scene loader.
     fn flush_pending_panel_sync(&mut self) {
-        let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
         let Some(sync) = self.pending_panel_sync.take() else {
+            return;
+        };
+        let Some(p) = session.console.as_mut() else {
             return;
         };
         if let Some((replays, compress)) = sync.replays {
@@ -1173,6 +1180,9 @@ impl App {
             Err((why, last)) => {
                 self.record_stop(why, last);
             }
+        }
+        if std::mem::take(&mut self.clock_dirty_during_load) && !paused {
+            self.start_clock();
         }
         if paused && let Some(s) = &self.shown {
             s.window.request_redraw();
@@ -1335,7 +1345,7 @@ impl App {
     /// while the screen holds it through a scene's load.
     fn show_again(&mut self) {
         if let (Some(shown), Some(image)) = (&mut self.shown, &self.last_image) {
-            let _ = shown.present_frame(&self.gpu, image, None);
+            let _ = shown.present_frame(&self.gpu, image, None, None);
         }
     }
 
@@ -1716,12 +1726,14 @@ impl App {
         target: Option<Instant>,
         paced: bool,
     ) -> u64 {
-        let device = &self.gpu.device;
-        let queue = &self.gpu.queue;
-        let g = self
-            .gpu_done
-            .get_or_insert_with(|| present::GpuDone::new(device, queue));
-        let id = g.watch();
+        let id = shown.done_id.unwrap_or_else(|| {
+            let device = &self.gpu.device;
+            let queue = &self.gpu.queue;
+            let g = self
+                .gpu_done
+                .get_or_insert_with(|| present::GpuDone::new(device, queue));
+            g.watch()
+        });
         if let Some(t) = target {
             self.on_screen.sent(shown.number, t, paced);
         }
@@ -1751,8 +1763,10 @@ impl App {
             let Some(i) = self.inflight.iter().position(|f| f.id == id) else {
                 continue;
             };
-            // Frames before it that never reported won't now.
-            let f = self.inflight.drain(..=i).next_back().expect("the frame");
+            // Remove only the matched frame so out-of-order callback wakeups between the
+            // polling worker and queue-submit threads never discard earlier valid samples
+            // (`inflight` is independently capped at 64 entries).
+            let f = self.inflight.remove(i).expect("the frame");
             let shown = match (self.waits, self.grid, f.target) {
                 (true, Some(g), Some(t)) => jit::shown_at(g, t, at),
                 (true, Some(g), None) => g.at_or_after(at + jit::LATCH),
@@ -1815,9 +1829,11 @@ impl App {
         for &d in &displayed {
             // Watched only (`MELEE_PRESENT_FEEDBACK=watch`): the rows' times alone.
             if d.exact && steers {
-                self.vrr.add(d.at);
-                if let Some(p) = &mut self.pacer {
-                    p.displayed(d.at);
+                if !d.duplicate_commit {
+                    self.vrr.add(d.at);
+                    if let Some(p) = &mut self.pacer {
+                        p.displayed(d.at);
+                    }
                 }
                 // A frame meant for a refresh: shown late, the frames queued behind it wait a
                 // refresh fewer, and the lead takes the measured miss ([`jit::OnScreen`]).
@@ -2108,6 +2124,7 @@ impl App {
     /// tick's wait still to run (the settings panel opened and closed during a scene's load)
     /// is kept, as its sound plays on.
     fn start_clock(&mut self) {
+        self.clock_dirty_during_load = false;
         self.display_refresh();
         self.jit = jit::Scheduler::new(
             self.tick_length(),
@@ -2575,9 +2592,12 @@ impl App {
             || (note_painter.is_some() && (note.is_some() || options))
             || panel_out.is_some()
             || probe.is_some();
+        let gpu_done = self
+            .gpu_done
+            .get_or_insert_with(|| present::GpuDone::new(&gpu.device, &gpu.queue));
         let presented = if has_over {
             let scale = shown.window.scale_factor() as f32;
-            shown.present(gpu, &frame, scan, |view, w, h| {
+            shown.present(gpu, &frame, scan, Some(gpu_done), |view, w, h| {
                 let mut sub = None;
                 if let (Some(p), Some(text)) = (overlay, &overlay_text) {
                     sub = Some(latency::overlay(
@@ -2618,7 +2638,7 @@ impl App {
                 sub
             })
         } else {
-            shown.present_frame(gpu, &frame, scan)
+            shown.present_frame(gpu, &frame, scan, Some(gpu_done))
         };
         if let (Some(out), Some(f)) = (panel_out, self.front.as_mut())
             && let Some(pw) = &mut f.window
@@ -3014,6 +3034,7 @@ impl App {
         self.panel_was_paused = false;
         self.pending_panel_sync = None;
         self.audio_dirty_during_load = false;
+        self.clock_dirty_during_load = false;
         self.motors = [false; 4];
         self.inputs.rumble(self.motors);
         self.sync_cursor(Instant::now());
@@ -3107,6 +3128,7 @@ impl App {
             }
         }
         let deferred_replays = (self.session.is_none()
+            && self.replay.is_none()
             && (self.loading.is_some() || self.booting.is_some()))
         .then(|| {
             (
@@ -3129,7 +3151,7 @@ impl App {
         if let Some(p) = self.session.as_mut().and_then(|s| s.console.as_mut()) {
             p.hooks.after_panel(&pads, drove);
             self.pending_panel_sync = None;
-        } else if self.loading.is_some() || self.booting.is_some() {
+        } else if self.replay.is_none() && (self.loading.is_some() || self.booting.is_some()) {
             let sync = self
                 .pending_panel_sync
                 .get_or_insert_with(|| PendingPanelSync {
@@ -3476,7 +3498,9 @@ impl App {
             .or(live_adapter_hz);
         let Some(f) = &mut self.front else { return };
         let Some(w) = &mut f.window else { return };
-        f.panel.busy = self.booting.is_some() || self.restoring.is_some();
+        f.panel.busy = self.booting.is_some()
+            || self.pending_replay_boot.is_some()
+            || self.restoring.is_some();
         let now = Instant::now();
         w.set_wait(
             (self.restoring.as_ref())
@@ -3564,7 +3588,11 @@ impl App {
             self.timing = s.tick_timing;
             self.margin = new_margin;
             if !self.panel_pauses() {
-                self.start_clock();
+                if self.loading.is_some() {
+                    self.clock_dirty_during_load = true;
+                } else {
+                    self.start_clock();
+                }
             }
         }
         if s.high_refresh != self.mode {
@@ -3672,16 +3700,13 @@ impl App {
         if self.restoring.is_some() && !matches!(action, Action::Quit) {
             return;
         }
-        // While a power-on or replay load is in flight, refuse actions that would restart it or
-        // detach its boot thread.
-        if self.booting.is_some()
+        // While a power-on or replay load (active or queued) is in flight, refuse console
+        // actions that would restart it or block on retired boots; `BackToMelee` stays allowed
+        // while a replay is loading so the user can cancel an in-flight or queued replay boot.
+        if (self.booting.is_some() || self.pending_replay_boot.is_some())
             && matches!(
                 action,
-                Action::Restart
-                    | Action::ChangeDisc
-                    | Action::Import
-                    | Action::UnlockAll
-                    | Action::BackToMelee
+                Action::Restart | Action::ChangeDisc | Action::Import | Action::UnlockAll
             )
         {
             return;
@@ -4172,13 +4197,13 @@ impl App {
         let mut drawn_bar = None;
         if let (Some(p), Some(b)) = (painter.as_mut(), &bar) {
             let scale = shown.window.scale_factor() as f32;
-            let _ = shown.present(gpu, image, None, |view, w, h| {
+            let _ = shown.present(gpu, image, None, None, |view, w, h| {
                 let (rect, sub) = viewer::bar(p, gpu, b, view, w, h, scale);
                 drawn_bar = Some(rect);
                 Some(sub)
             });
         } else {
-            let _ = shown.present_frame(gpu, image, None);
+            let _ = shown.present_frame(gpu, image, None, None);
         }
         self.cursor.set_bar_rect(drawn_bar);
     }
@@ -5380,6 +5405,11 @@ impl ApplicationHandler for App {
             return;
         }
         if self.booting.is_some() || self.pending_replay_boot.is_some() || self.first.is_some() {
+            // Keep controller navigation responsive if Settings is open (for example while a
+            // replay boot is loading or queued in the Recordings tab so Back to Melee works).
+            if self.front.as_ref().is_some_and(|f| f.panel.open) {
+                self.poll_pads(event_loop);
+            }
             // The window stays black while the console powers on, or a command line's match
             // waits for its first frames, with a meter when that's slow.
             event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -5927,6 +5957,7 @@ fn run(
         pending_step: false,
         last_live_audio: None,
         audio_dirty_during_load: false,
+        clock_dirty_during_load: false,
         probe: args.probe_flash.then(probe::Flash::new),
         capture_next: None,
         capture_note: None,

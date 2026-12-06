@@ -285,8 +285,9 @@ pub fn start(
                             break;
                         }
                         let slice = remaining.min(Duration::from_millis(50));
-                        (made, of) = own_ref.finish_specialized_within(slice);
-                        if made == of {
+                        let done;
+                        (made, of, done) = own_ref.finish_specialized_step(slice);
+                        if done || made == of {
                             break;
                         }
                     }

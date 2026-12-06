@@ -806,14 +806,16 @@ impl Session {
         play: bool,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Session, String> {
-        const CANCEL_SENTINEL: &str = "__melee_hd_boot_cancelled__";
+        // Private marker unwound via `resume_unwind` so cancelling a boot never invokes the
+        // global panic hook or logs a fake crash panic to stderr / bug reports.
+        struct BootCancelled;
         let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         if cancelled() {
             return Err("cancelled".into());
         }
         let mut load = |name: &str| {
             if cancelled() {
-                panic!("{CANCEL_SENTINEL}");
+                std::panic::resume_unwind(Box::new(BootCancelled));
             }
             DiscFile {
                 entrynum: disc
@@ -831,11 +833,10 @@ impl Session {
             sound::start_cancellable(settings, play, cancel, &mut load)
         }))
         .map_err(|p| {
-            let msg = panic_text(&p);
-            if msg == CANCEL_SENTINEL {
+            if p.is::<BootCancelled>() {
                 "cancelled".to_owned()
             } else {
-                format!("the match couldn't start: {msg}")
+                format!("the match couldn't start: {}", panic_text(&p))
             }
         })??;
         let modified_disc = matches!(disc.is_retail(), Ok(false));

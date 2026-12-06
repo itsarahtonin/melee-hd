@@ -145,6 +145,7 @@ impl Stats {
             number,
             at,
             exact: behind == 0,
+            duplicate_commit: false,
         });
     }
 }

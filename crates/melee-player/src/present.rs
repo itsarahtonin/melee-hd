@@ -1669,32 +1669,37 @@ impl Shown {
 
     /// Shows a frame now with no extra overlay, folding the blit/post pass and GPU timestamp
     /// resolve into a single `CommandEncoder` / `queue.submit` whenever no notice or flicker scan
-    /// is active.
+    /// is active. When `gpu_done` is given, registers its completion callback right after the
+    /// frame's final submission and before `queue_present`.
     pub fn present_frame(
         &mut self,
         gpu: &Gpu,
         frame: &melee_gpu::Frame,
         scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
+        gpu_done: Option<&mut GpuDone>,
     ) -> Option<Presented> {
         self.present_inner(
             gpu,
             frame,
             scan,
+            gpu_done,
             None::<fn(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>>,
         )
     }
 
     /// Shows a frame now, with the notice of a preset that failed (else the notice at start) and
     /// `over` drawn over it (`over` given the image's view, width and height); the flicker scan,
-    /// when on, scans the image before them.
+    /// when on, scans the image before them. When `gpu_done` is given, registers its completion
+    /// callback right after the frame's final submission and before `queue_present`.
     pub fn present(
         &mut self,
         gpu: &Gpu,
         frame: &melee_gpu::Frame,
         scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
+        gpu_done: Option<&mut GpuDone>,
         over: impl FnOnce(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>,
     ) -> Option<Presented> {
-        self.present_inner(gpu, frame, scan, Some(over))
+        self.present_inner(gpu, frame, scan, gpu_done, Some(over))
     }
 
     fn present_inner(
@@ -1702,6 +1707,7 @@ impl Shown {
         gpu: &Gpu,
         frame: &melee_gpu::Frame,
         scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
+        gpu_done: Option<&mut GpuDone>,
         over: Option<impl FnOnce(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>>,
     ) -> Option<Presented> {
         let texture = frame.texture.as_ref()?;
@@ -1760,24 +1766,28 @@ impl Shown {
             }
             gpu.end_frame();
         }
+        let done_id = gpu_done.map(GpuDone::watch);
         let number = self.queue_present(gpu, out);
         Some(Presented {
             acquire,
             acquired,
             presented: Instant::now(),
             number,
+            done_id,
         })
     }
 }
 
 /// A frame shown: how long the swap chain's next image took to come, when it came, when the
-/// present call returned, and the window's number for the present, which the feedback names it
-/// by ([`Shown::displayed`]).
+/// present call returned, the window's number for the present (which the feedback names it
+/// by, [`Shown::displayed`]), and the optional GPU completion watch ID registered right after
+/// its final submission.
 pub struct Presented {
     pub acquire: Duration,
     pub acquired: Instant,
     pub presented: Instant,
     pub number: u64,
+    pub done_id: Option<u64>,
 }
 
 /// When the GPU finishes frames: each watched frame registers a `Queue::on_submitted_work_done`
@@ -1897,12 +1907,17 @@ impl GpuDone {
         let tell = self.tell.clone();
         let completed = Arc::clone(&self.completed_id);
         let wake = Arc::clone(&self.wake);
-        self.queue.on_submitted_work_done(move || {
-            let now = Instant::now();
-            completed.fetch_max(id, Ordering::Release);
-            let _ = tell.send((id, now));
-            wake.1.notify_one();
-        });
+        {
+            // `on_submitted_work_done` flushes pending queue writes and can submit synchronously
+            // inside `wgpu-core`, so guard it independently of the worker's poll watchdog.
+            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
+            self.queue.on_submitted_work_done(move || {
+                let now = Instant::now();
+                completed.fetch_max(id, Ordering::Release);
+                let _ = tell.send((id, now));
+                wake.1.notify_one();
+            });
+        }
         if self.thread.is_some() {
             let mut state = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
             state.pending.push_back(id);
