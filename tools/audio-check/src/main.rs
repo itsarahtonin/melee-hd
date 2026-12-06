@@ -175,14 +175,23 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     // offsets to that valid window so a matching snippet near the tail cannot mask a valid match.
     let min_overlap = (ours.len() * 9).div_ceil(10).max(1);
     let max_offset = theirs.len().checked_sub(min_overlap)?;
+    // Active window guaranteed to fit inside `theirs` at offset 0 even when `theirs` is slightly
+    // shorter than `ours` (still >= 90% overlap).
+    let avail_after_start = ours
+        .len()
+        .saturating_sub(start)
+        .min(theirs.len().saturating_sub(start));
+    if avail_after_start == 0 {
+        return None;
+    }
+    let win_len = N.min(avail_after_start);
     // Linear-time exact search first (also covering short clips with < N samples after `start`):
     // any zero-mismatch overlap covering both `min_overlap` and the active window beats every
     // mismatching candidate without matching on trailing silence or risking quadratic rescans.
-    let active_end = start.saturating_add(N).min(ours.len());
+    let active_end = start.saturating_add(win_len);
     if let Some(offset) = find_exact_overlap(ours, theirs, min_overlap.max(active_end)) {
         return Some((offset, "exactly"));
     }
-    let win_len = N.min(ours.len() - start);
     let w = &ours[start..start + win_len];
     let last = theirs
         .len()
@@ -762,6 +771,17 @@ mod tests {
         assert_eq!(
             align(&short_diff, &short_theirs),
             Some((40, "by cross-correlation"))
+        );
+
+        // Short clip where `theirs` is slightly shorter than `ours` (95% >= 90% overlap) still
+        // aligns at offset 0 even with a changed sample.
+        let mut ours_100: Vec<Sample> = (1..=100).map(|i| [i * 100, -i * 100]).collect();
+        let theirs_95 = ours_100[..95].to_vec();
+        assert_eq!(align(&ours_100, &theirs_95), Some((0, "exactly")));
+        ours_100[40][0] = ours_100[40][0].wrapping_add(200);
+        assert_eq!(
+            align(&ours_100, &theirs_95),
+            Some((0, "by cross-correlation"))
         );
     }
 }

@@ -8,9 +8,16 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let here = std::env::current_dir().expect("current directory");
-    let Some(root) = path_guard::repo_root(&here) else {
-        eprintln!("path-guard: not in a git checkout, nothing to check");
-        return ExitCode::SUCCESS;
+    let root = match path_guard::try_repo_root(&here) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            eprintln!("path-guard: not in a git checkout, nothing to check");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("path-guard: {e}");
+            return ExitCode::from(2);
+        }
     };
     let result = std::fs::read_to_string(root.join(path_guard::CONFIG))
         .map_err(|e| format!("{}: {e}", path_guard::CONFIG))

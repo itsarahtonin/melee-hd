@@ -86,18 +86,83 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// Strips `//` line comments and nested `/* ... */` block comments from Rust source while
+/// preserving line numbers and string literals (so `#[doc(alias = "...")]` remains intact while
+/// commented-out aliases are ignored).
+fn strip_comments_only(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < b.len() {
+        if depth > 0 {
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                depth += 1;
+                i += 2;
+            } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                depth -= 1;
+                i += 2;
+            } else {
+                if b[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+        } else if in_str {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 1;
+                let esc = src[i..].chars().next().unwrap();
+                out.push(esc);
+                i += esc.len_utf8();
+            } else {
+                if b[i] == b'"' {
+                    in_str = false;
+                }
+                i += ch.len_utf8();
+            }
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            depth = 1;
+            i += 2;
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            if b[i] == b'"' {
+                in_str = true;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Every `#[doc(alias = "NAME")]` under `crates/`, by name: where it is.
 fn aliases() -> BTreeMap<String, String> {
     let mut files = Vec::new();
     rust_files(Path::new("crates"), &mut files);
     let mut found = BTreeMap::new();
     for f in files {
-        let text = std::fs::read_to_string(&f).unwrap();
+        let raw = std::fs::read_to_string(&f).unwrap();
+        let text = strip_comments_only(&raw);
         for (i, line) in text.lines().enumerate() {
             let mut rest = line;
             while let Some(at) = rest.find("doc(alias = \"") {
                 rest = &rest[at + 13..];
-                let end = rest.find('"').unwrap();
+                let Some(end) = rest.find('"') else {
+                    eprintln!(
+                        "ledger: unclosed doc(alias) quote at {}:{}",
+                        f.display(),
+                        i + 1
+                    );
+                    break;
+                };
                 let place = format!("{}:{}", f.display().to_string().replace('\\', "/"), i + 1);
                 found.entry(rest[..end].to_owned()).or_insert(place);
                 rest = &rest[end..];

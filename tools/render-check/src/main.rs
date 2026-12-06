@@ -485,7 +485,14 @@ fn compare(args: &[String]) -> ExitCode {
     let mut max_align_candidates = align_candidates;
     let mut failed = false;
     let mut compared = 0usize;
+    let mut written_files: Vec<std::path::PathBuf> = Vec::new();
     for attempt in 0..2 {
+        for stale in written_files.drain(..) {
+            let _ = std::fs::remove_file(stale);
+        }
+        if attempt > 0 {
+            println!("retrying comparison over feasible alignment offsets");
+        }
         let results = results::Results::from_env();
         failed = false;
         compared = 0;
@@ -573,7 +580,10 @@ fn compare(args: &[String]) -> ExitCode {
                             )
                         })
                         .collect();
-                    let _ = std::fs::write(dir.join(format!("{name}_{k}.txt")), text);
+                    let p = dir.join(format!("{name}_{k}.txt"));
+                    if std::fs::write(&p, text).is_ok() {
+                        written_files.push(p);
+                    }
                 }
             }
             if let Ok(k) = std::env::var("CHECK_EVENT") {
@@ -596,7 +606,10 @@ fn compare(args: &[String]) -> ExitCode {
                         .flat_map(|p| [p[0], p[1], p[2]])
                         .collect();
                     if let Some(o) = &out {
-                        let _ = img.save_png(&o.join(format!("frame_{n}.png")));
+                        let p = o.join(format!("frame_{n}.png"));
+                        if img.save_png(&p).is_ok() {
+                            written_files.push(p);
+                        }
                     }
                     match load_png(&reference_png) {
                         Some((w, h, theirs)) if (w, h) == (img.width, img.height) => {
@@ -612,7 +625,9 @@ fn compare(args: &[String]) -> ExitCode {
                                 }
                             );
                             if let Some(o) = &out {
-                                save_rgba(&o.join(format!("diff_{n}.png")), w, h, &diff);
+                                let p = o.join(format!("diff_{n}.png"));
+                                save_rgba(&p, w, h, &diff);
+                                written_files.push(p);
                             }
                             if let Some(r) = &results {
                                 let what = k.to_string();

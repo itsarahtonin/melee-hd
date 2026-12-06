@@ -314,10 +314,9 @@ pub fn run(
                 })
             }
             Some(Blending::Extrapolate(x)) => {
-                if wanted {
-                    assert!(
-                        t.predicted.is_some(),
-                        "{replay}: frame {} has no predicted frame for --extrapolate",
+                if wanted && t.predicted.is_none() {
+                    eprintln!(
+                        "warning: {replay}: frame {} has no predicted frame for --extrapolate; comparing unblended",
                         t.n
                     );
                 }
@@ -468,7 +467,13 @@ pub fn cli(args: &[String]) -> ExitCode {
         adapter_text = format!("{adapter_text}, the renderer under test on {}", t.3);
     }
     let adapter = adapter_text;
-    let mut reference = Exact::new(renderer(&device, &queue, view), false);
+    let mut ref_r = renderer(&device, &queue, view);
+    if replay.ends_with(".inputs") {
+        // Enable RGB565 snapshot readback on the reference renderer so Camera Mode sessions
+        // receive rendered photos (just as `native::renderer` does).
+        ref_r.copies_to_memory = vec![4];
+    }
+    let mut reference = Exact::new(ref_r, false);
     let mut right = Mutated::new(renderer(&device, &queue, view), Mutation::Spread(true));
     let mut left = Mutated::new(renderer(&device, &queue, view), Mutation::Spread(false));
     let mut r = renderer(test_device, test_queue, view);

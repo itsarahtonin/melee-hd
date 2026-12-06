@@ -2,7 +2,6 @@
 //! in melee-hd from power-on, compared with ssbm-rs's trace of the same recording after every
 //! engine tick.
 
-use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -133,6 +132,7 @@ fn scene_of(image: &Image) -> (u8, u8, u32) {
 pub struct ReadRanges(Vec<(u32, u32)>);
 
 impl ReadRanges {
+    #[cfg(test)]
     fn push(&mut self, r: u32) -> bool {
         if let Some(last) = self.0.last_mut()
             && last.1.checked_add(1) == Some(r)
@@ -198,12 +198,12 @@ impl ReadRanges {
         step: u64,
         span: u64,
         max_read: u64,
-        matches: &ReadRanges,
+        matches: &[(u32, u32)],
         out: &mut ReadRanges,
         total_ranges: &mut usize,
         limit: usize,
     ) -> Result<(), ()> {
-        if self.0.is_empty() || matches.0.is_empty() {
+        if self.0.is_empty() || matches.is_empty() {
             return Ok(());
         }
         let mut next = 0u64;
@@ -219,10 +219,10 @@ impl ReadRanges {
             }
             let lo32 = lo as u32;
             let hi32 = hi as u32;
-            if m_idx < matches.0.len() && matches.0[m_idx].1 < lo32 {
-                m_idx += matches.0[m_idx..].partition_point(|&(_, m_hi)| m_hi < lo32);
+            if m_idx < matches.len() && matches[m_idx].1 < lo32 {
+                m_idx += matches[m_idx..].partition_point(|&(_, m_hi)| m_hi < lo32);
             }
-            while let Some(&(m_lo, m_hi)) = matches.0.get(m_idx) {
+            while let Some(&(m_lo, m_hi)) = matches.get(m_idx) {
                 if m_lo > hi32 {
                     break;
                 }
@@ -364,23 +364,72 @@ fn pad_key(pads: &PadData) -> PadKey {
     })
 }
 
-/// Indexes every distinct `PadData` in `reads` (plus the 120-read tail where ssbm-rs repeats the
-/// final poll past EOF) into sorted coalesced [`ReadRanges`].
-fn index_reads(reads: &[PadData], max_read: u64) -> HashMap<PadKey, ReadRanges> {
-    let mut by_pad: HashMap<PadKey, ReadRanges> = HashMap::new();
-    let capped_len = (reads.len() as u64).min(max_read.saturating_add(1)) as usize;
-    for (i, pad) in reads[..capped_len].iter().enumerate() {
-        by_pad.entry(pad_key(pad)).or_default().push(i as u32);
+/// Flat sorted index from distinct `PadData` polls to their coalesced inclusive read-index ranges,
+/// avoiding per-key heap allocations and bounded by `MAX_INDEX_RUNS`.
+struct PadIndex {
+    keys: Vec<(PadKey, u32, u32)>,
+    ranges: Vec<(u32, u32)>,
+}
+
+impl PadIndex {
+    fn build(reads: &[PadData], max_read: u64, max_runs: usize) -> Result<Self, String> {
+        let capped_len = (reads.len() as u64).min(max_read.saturating_add(1)) as usize;
+        let mut runs: Vec<(PadKey, u32, u32)> = Vec::new();
+        for (i, pad) in reads[..capped_len].iter().enumerate() {
+            let key = pad_key(pad);
+            let idx = i as u32;
+            if let Some(last) = runs.last_mut()
+                && last.0 == key
+                && last.2.saturating_add(1) == idx
+            {
+                last.2 = idx;
+            } else {
+                if runs.len() >= max_runs {
+                    return Err(format!(
+                        "recording exceeded {max_runs} distinct pad runs (too large to index)"
+                    ));
+                }
+                runs.push((key, idx, idx));
+            }
+        }
+        // Extend the final read across the 120-read post-EOF repeat window.
+        if let Some(last_run) = runs.last_mut()
+            && (reads.len() as u64) <= max_read
+        {
+            last_run.2 = max_read as u32;
+        }
+        runs.sort_unstable();
+        let mut keys: Vec<(PadKey, u32, u32)> = Vec::new();
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
+        for (key, lo, hi) in runs {
+            if let Some(entry) = keys.last_mut()
+                && entry.0 == key
+            {
+                let prev = ranges.last_mut().expect("existing range");
+                if prev.1.saturating_add(1) >= lo {
+                    prev.1 = prev.1.max(hi);
+                } else {
+                    ranges.push((lo, hi));
+                    entry.2 = ranges.len() as u32;
+                }
+            } else {
+                let start = ranges.len() as u32;
+                ranges.push((lo, hi));
+                keys.push((key, start, ranges.len() as u32));
+            }
+        }
+        Ok(PadIndex { keys, ranges })
     }
-    if let Some(last) = reads.last()
-        && (reads.len() as u64) <= max_read
-    {
-        by_pad
-            .entry(pad_key(last))
-            .or_default()
-            .push_range(reads.len() as u32, max_read as u32);
+
+    fn get(&self, key: &PadKey) -> &[(u32, u32)] {
+        match self.keys.binary_search_by_key(key, |e| e.0) {
+            Ok(i) => {
+                let (_, start, end) = self.keys[i];
+                &self.ranges[start as usize..end as usize]
+            }
+            Err(_) => &[],
+        }
     }
-    by_pad
 }
 
 /// Aligns the trace's ticks with the recording's reads ([`Plan`]), or says where they part:
@@ -392,12 +441,10 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
     }
     let n = rec.reads.len() as u64;
     let max_read = n.saturating_add(120).min(u64::from(u32::MAX));
-    let reads_by_pad = index_reads(&rec.reads, max_read);
+    const MAX_TOTAL_RANGES: usize = 4_000_000;
+    let reads_by_pad = PadIndex::build(&rec.reads, max_read, MAX_TOTAL_RANGES)?;
     let mut reader = crate::trace::Reader::open(trace_path);
     let mut image = Image::default();
-    // Bound total retained range segments across all ticks as an OOM backstop (~32 MiB max for
-    // `(u32, u32)` ranges). Contiguous neutral stretches coalesce into a single 8-byte range.
-    const MAX_TOTAL_RANGES: usize = 4_000_000;
     let mut total_ranges = 0usize;
     let mut ends: Vec<ReadRanges> = Vec::new();
     // How often the alarm fired between each tick's end and the one before's.
@@ -471,15 +518,13 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                         t.number
                     ));
                 }
-                if most >= 1
-                    && let Some(m) = matches
-                {
+                if most >= 1 && !matches.is_empty() {
                     let seed = ReadRanges(vec![(1, most as u32)]);
                     seed.intersect_expanded(
                         0,
                         0,
                         max_read,
-                        m,
+                        matches,
                         &mut now,
                         &mut total_ranges,
                         MAX_TOTAL_RANGES,
@@ -516,7 +561,7 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                     ));
                 }
                 let prev = ends.last().expect("the tick before's reads");
-                if let Some(m) = matches {
+                if !matches.is_empty() {
                     let (step, span) = if f == 0 && extra == 0 {
                         (0, 0)
                     } else {
@@ -526,7 +571,7 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                         step,
                         span,
                         max_read,
-                        m,
+                        matches,
                         &mut now,
                         &mut total_ranges,
                         MAX_TOTAL_RANGES,
@@ -2803,7 +2848,7 @@ mod tests {
         for (step, span, max_read) in [(0, 0, 25), (1, 2, 25), (1, 5, 20), (0, 3, 18)] {
             let mut got = ReadRanges::default();
             let mut total = 0;
-            prev.intersect_expanded(step, span, max_read, &matches, &mut got, &mut total, 1000)
+            prev.intersect_expanded(step, span, max_read, &matches.0, &mut got, &mut total, 1000)
                 .unwrap();
             let mut want = Vec::new();
             for j in 0..=max_read {
@@ -2819,7 +2864,7 @@ mod tests {
             assert_eq!(got_vec, want, "step={step} span={span} max_read={max_read}");
         }
 
-        let all_neutral = ReadRanges(vec![(0, 300_000)]);
+        let all_neutral = [(0, 300_000)];
         let mut cur = ReadRanges(vec![(1, 2)]);
         let mut total = 0usize;
         for _ in 0..100_000 {
@@ -2838,5 +2883,15 @@ mod tests {
         }
         assert_eq!(cur.0, vec![(100_001, 200_002)]);
         assert_eq!(total, 100_000);
+
+        // Verify `PadIndex::build` coalesces runs, extends EOF tail, and enforces max_runs cap.
+        let p0: PadData = [PadStatus::default(); 4];
+        let mut p1 = p0;
+        p1[0].button = 1;
+        let reads = vec![p0, p0, p1, p0, p1];
+        let idx = PadIndex::build(&reads, 10, 100).unwrap();
+        assert_eq!(idx.get(&pad_key(&p0)), &[(0, 1), (3, 3)]);
+        assert_eq!(idx.get(&pad_key(&p1)), &[(2, 2), (4, 10)]);
+        assert!(PadIndex::build(&reads, 10, 3).is_err());
     }
 }

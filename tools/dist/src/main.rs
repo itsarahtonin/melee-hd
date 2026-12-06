@@ -664,6 +664,21 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
     }
     let commit = commit();
     let base = target.join("pgo");
+    std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let lock_path = base.join(".pgo.lock");
+    let pgo_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    pgo_lock.try_lock().map_err(|_| {
+        format!(
+            "another dist --pgo build is already running in {}",
+            base.display()
+        )
+    })?;
     let exe_in = |dir: &Path| {
         dir.join(&tc.host)
             .join("dist")

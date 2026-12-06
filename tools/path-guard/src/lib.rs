@@ -139,18 +139,31 @@ fn git(root: &Path) -> Command {
     c
 }
 
-/// The root of the git checkout holding `dir`, or `None` outside one (or without git).
-pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+/// The root of the git checkout holding `dir`: `Ok(Some(root))` inside a git checkout, `Ok(None)`
+/// when `git` confirms `dir` is not inside a git repository, or `Err` if `git` failed to run.
+pub fn try_repo_root(dir: &Path) -> Result<Option<PathBuf>, String> {
     let out = git(dir)
         .args(["rev-parse", "--show-toplevel"])
-        .stderr(Stdio::null())
         .output()
-        .ok()?;
+        .map_err(|e| format!("git rev-parse: {e}"))?;
     if !out.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("not a git repository") {
+            return Ok(None);
+        }
+        return Err(format!(
+            "git rev-parse failed ({}): {}",
+            out.status,
+            stderr.trim()
+        ));
     }
-    let root = String::from_utf8(out.stdout).ok()?;
-    Some(PathBuf::from(root.trim_end()))
+    let root = String::from_utf8(out.stdout).map_err(|e| format!("git rev-parse utf8: {e}"))?;
+    Ok(Some(PathBuf::from(root.trim_end())))
+}
+
+/// The root of the git checkout holding `dir`, or `None` outside one (or without git).
+pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+    try_repo_root(dir).ok().flatten()
 }
 
 /// The names to refuse anywhere: `git config --get-all path-guard.name`, then `PATH_GUARD_NAMES`.
@@ -402,6 +415,67 @@ mod tests {
                 Finding::NameInPath { path, .. } if path == "SecretAlias_notes.txt"
             )),
             "expected NameInPath finding, got {found:?}"
+        );
+    }
+
+    #[test]
+    fn repo_conf_flags_uppercase_msys_wsl_and_non_ascii_user_paths() {
+        let conf_text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.githooks/path-guard.conf"),
+        )
+        .expect("read repo path-guard.conf");
+        let config = Config::parse(&conf_text).expect("parse path-guard.conf");
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-path-guard-patterns-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        let cases = [
+            ("win_upper.txt", concat!("C:\\USERS\\", "alice\\file.txt\n")),
+            ("msys.txt", concat!("/c/users/", "bob/file.txt\n")),
+            ("wsl.txt", concat!("/mnt/c/users/", "carol/file.txt\n")),
+            ("utf8.txt", concat!("/Users/", "\u{00E9}lise/file.txt\n")),
+            (
+                "allowed.txt",
+                concat!(
+                    "C:\\USERS\\",
+                    "Public\\file.txt\n/Users/",
+                    "USER/file.txt\n"
+                ),
+            ),
+        ];
+        for (name, body) in cases {
+            std::fs::write(dir.join(name), body).unwrap();
+            run(&["add", name]);
+        }
+        let found = check(&dir, &config, &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let flagged: Vec<&str> = found
+            .iter()
+            .filter_map(|f| match f {
+                Finding::Content { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        for want in ["win_upper.txt", "msys.txt", "wsl.txt", "utf8.txt"] {
+            assert!(
+                flagged.contains(&want),
+                "expected {want} to be flagged, got {flagged:?}"
+            );
+        }
+        assert!(
+            !flagged.contains(&"allowed.txt"),
+            "placeholder/Public paths must stay allowed, got {flagged:?}"
         );
     }
 }
