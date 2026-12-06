@@ -571,24 +571,19 @@ impl PhobPanel {
         Ok(name)
     }
 
-    /// Crash-safe two-step rename (`old_file` -> `new_file`): writes new contents to a unique
-    /// temp file, moves `old_path` aside to a backup temp path (so macOS APFS and Windows NTFS
-    /// update the directory entry's casing for ASCII or Unicode case-only/normalization renames
-    /// without any post-write `remove_file` ever deleting `new_path`, and case-sensitive Linux
-    /// never leaks the old file), renames the new temp file to `new_path` (restoring the backup
-    /// on failure), and removes the backup.
-    fn write_rename(&self, old_file: &str, new_file: &str, text: &str) -> bool {
-        if let Err(e) = std::fs::create_dir_all(&self.folder) {
-            eprintln!(
-                "phob: couldn't create {} for rename: {e}",
-                self.folder.display()
-            );
-            return false;
-        }
-        let lock_file = match open_rename_lock(&self.folder) {
-            Ok(f) if f.lock().is_ok() => Some(f),
-            _ => None,
-        };
+    /// Crash-safe two-step rename (`old_file` -> `new_file`) under the caller's held
+    /// `.rename.lock`: writes new contents to a unique temp file, moves `old_path` aside to a
+    /// backup temp path (so macOS APFS and Windows NTFS update the directory entry's casing for
+    /// ASCII or Unicode case-only/normalization renames without any post-write `remove_file` ever
+    /// deleting `new_path`, and case-sensitive Linux never leaks the old file), renames the new
+    /// temp file to `new_path` (restoring the backup on failure), and removes the backup.
+    fn write_rename(
+        &self,
+        _lock: &std::fs::File,
+        old_file: &str,
+        new_file: &str,
+        text: &str,
+    ) -> bool {
         let seq = RENAME_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let new_tmp = self
@@ -633,14 +628,91 @@ impl PhobPanel {
         if moved_old {
             let _ = std::fs::remove_file(&old_bak);
         }
-        drop(lock_file);
         true
     }
 
-    /// Renames `old` to the canonicalized form of `raw_new`. Always uses a two-step temporary swap
-    /// when filenames differ (so case-insensitive or Unicode-normalizing filesystems such as NTFS
-    /// and APFS never collide or delete the newly written file), and rolls back if `ports.txt`
-    /// fails to persist.
+    /// Publishes `text` at a distinct new path `new_path` without overwriting an existing file.
+    /// Stages via an atomic temp file + `hard_link` (failing with `PhobNameExists` if the target
+    /// already exists), falling back to `create_new` on filesystems without hard links.
+    fn write_new_exclusive(
+        &self,
+        _lock: &std::fs::File,
+        new_file: &str,
+        text: &str,
+    ) -> Result<(), Text> {
+        let seq = RENAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_path = self
+            .folder
+            .join(format!(".rename-new-{pid}-{seq}--{new_file}.tmp"));
+        let new_path = self.folder.join(new_file);
+        if let Err(e) = melee_save::card::write_atomic(&tmp_path, text.as_bytes()) {
+            eprintln!(
+                "phob: couldn't stage {new_file} in {}: {e}",
+                self.folder.display()
+            );
+            return Err(Text::PhobSaveFailed);
+        }
+        match std::fs::hard_link(&tmp_path, &new_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(Text::PhobNameExists)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                use std::io::Write;
+                let mut f = match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&new_path)
+                {
+                    Ok(f) => f,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(Text::PhobNameExists);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "phob: couldn't create {new_file} in {}: {err}",
+                            self.folder.display()
+                        );
+                        return Err(Text::PhobSaveFailed);
+                    }
+                };
+                if let Err(err) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&new_path);
+                    eprintln!(
+                        "phob: couldn't write {new_file} in {}: {err}",
+                        self.folder.display()
+                    );
+                    return Err(Text::PhobSaveFailed);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                eprintln!(
+                    "phob: couldn't publish {new_file} in {}: {e}",
+                    self.folder.display()
+                );
+                Err(Text::PhobSaveFailed)
+            }
+        }
+    }
+
+    /// Renames `old` to the canonicalized form of `raw_new`. Serializes disk operations under
+    /// `.rename.lock` from collision check through `ports.txt` commit and cleanup so concurrent
+    /// instances cannot overwrite each other's calibrations, and rolls back if `ports.txt` fails
+    /// to persist.
     pub(crate) fn rename_profile(&mut self, old: &str, raw_new: &str) -> Result<String, Text> {
         let new = self.validate_profile_name(raw_new, Some(old))?;
         if new == old {
@@ -649,6 +721,27 @@ impl PhobPanel {
         let Some(profile) = self.profiles.get(old).cloned() else {
             return Err(Text::PhobNameEmpty);
         };
+        if let Err(e) = std::fs::create_dir_all(&self.folder) {
+            eprintln!(
+                "phob: couldn't create {} for rename: {e}",
+                self.folder.display()
+            );
+            return Err(Text::PhobSaveFailed);
+        }
+        let lock = open_rename_lock(&self.folder).map_err(|e| {
+            eprintln!(
+                "phob: couldn't open rename lock in {}: {e}",
+                self.folder.display()
+            );
+            Text::PhobSaveFailed
+        })?;
+        if let Err(e) = lock.lock() {
+            eprintln!(
+                "phob: couldn't lock rename in {}: {e}",
+                self.folder.display()
+            );
+            return Err(Text::PhobSaveFailed);
+        }
         let old_file = self.disk_file_for(old);
         let new_file = file_name(&new);
         let profile_text = profile.to_text();
@@ -674,16 +767,14 @@ impl PhobPanel {
         }
         let distinct_new = old_file != new_file && !dest_exists;
         if distinct_new {
-            if !self.write(&new_file, &profile_text) {
-                return Err(Text::PhobSaveFailed);
-            }
+            self.write_new_exclusive(&lock, &new_file, &profile_text)?;
         } else if old_file != new_file {
             // Same-file (case-only / Unicode-normalizing) rename: update contents atomically at
             // `old_path` and try an in-place OS rename first so there is no window where both
             // copies exist only as `.tmp` files; fall back to two-step swap if the OS refuses.
             let direct_ok = self.write(&old_file, &profile_text)
                 && std::fs::rename(&old_path, &new_path).is_ok();
-            if !direct_ok && !self.write_rename(&old_file, &new_file, &profile_text) {
+            if !direct_ok && !self.write_rename(&lock, &old_file, &new_file, &profile_text) {
                 return Err(Text::PhobSaveFailed);
             }
         } else if !self.write(&new_file, &profile_text) {
@@ -706,13 +797,14 @@ impl PhobPanel {
             if distinct_new {
                 let _ = std::fs::remove_file(&new_path);
             } else if old_file != new_file {
-                let _ = self.write_rename(&new_file, &old_file, &profile_text);
+                let _ = self.write_rename(&lock, &new_file, &old_file, &profile_text);
             }
             return Err(Text::PhobSaveFailed);
         }
         if distinct_new {
             let _ = std::fs::remove_file(&old_path);
         }
+        drop(lock);
         self.profiles.remove(old);
         self.profiles.insert(new.clone(), profile);
         self.disk_files.remove(old);
@@ -3249,6 +3341,63 @@ mod tests {
         assert!(!dir.join(".rename-new-42-1--orphan.txt.tmp").exists());
         assert!(panel.ports[0].on);
         assert_eq!(panel.ports[0].profile, "fox");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_renames_to_same_destination_never_lose_a_calibration() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-phob-concurrent-rename-{}-{}",
+            std::process::id(),
+            RENAME_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut p1 = Profile::default();
+        p1.settings.x_snapback = 3;
+        let mut p2 = Profile::default();
+        p2.settings.x_snapback = 7;
+        std::fs::write(dir.join("Alpha.txt"), p1.to_text()).unwrap();
+        std::fs::write(dir.join("Beta.txt"), p2.to_text()).unwrap();
+
+        let dir_a = dir.clone();
+        let dir_b = dir.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+
+        let t1 = std::thread::spawn(move || {
+            let mut panel = PhobPanel::load(dir_a);
+            b1.wait();
+            panel.rename_profile("Alpha", "Target")
+        });
+        let t2 = std::thread::spawn(move || {
+            let mut panel = PhobPanel::load(dir_b);
+            b2.wait();
+            panel.rename_profile("Beta", "Target")
+        });
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+
+        assert_eq!(
+            usize::from(r1.is_ok()) + usize::from(r2.is_ok()),
+            1,
+            "exactly one concurrent rename must win: r1={r1:?} r2={r2:?}"
+        );
+        let loser_err = r1.as_ref().err().or(r2.as_ref().err()).unwrap();
+        assert!(matches!(loser_err, Text::PhobNameExists));
+
+        // Both calibrations must still exist on disk (one at Target.txt, the other at its original).
+        let reloaded = PhobPanel::load(dir.clone());
+        let mut vals: Vec<i32> = reloaded
+            .profiles
+            .values()
+            .map(|p| p.settings.x_snapback)
+            .collect();
+        vals.sort_unstable();
+        assert_eq!(vals, vec![3, 7]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

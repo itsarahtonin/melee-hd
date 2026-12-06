@@ -4,8 +4,8 @@
 //! runs the load's whole length on Melee's timeline) are queued to play whole, as the player
 //! waits that long before its next tick (`jit::Scheduler::took`).
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use melee_audio::{Mixer, Output, OutputOptions, OutputStats};
@@ -288,10 +288,14 @@ pub struct Sound {
     /// [`hand_over`], and [`Sound::check_alive`] to open or recover an output device).
     play: bool,
     /// Latched when an active output's worker thread exits unexpectedly or a hand-over fails to
-    /// open a replacement, so [`Sound::check_alive`] retries at [`RECOVER_BACKOFF`] without
-    /// polling on machines that legitimately had no audio device at startup.
+    /// open a replacement, so [`Sound::check_alive`] retries asynchronously with exponential
+    /// backoff without stalling gameplay ticks or polling machines with no audio device at startup.
     recover_needed: bool,
     last_recover: Option<Instant>,
+    recover_backoff: Duration,
+    output_opened_at: Option<Instant>,
+    /// In-flight background reopen spawned off the game tick thread.
+    recovering: Option<mpsc::Receiver<Option<Output>>>,
     samples: Vec<[i16; 2]>,
     /// Mixing without playing: a replay viewer's seek, pause or speed other than normal
     /// ([`crate::viewer`]). The mix goes on as ever, so it's the exact one when playing again.
@@ -316,20 +320,29 @@ pub struct Sound {
     pending_handoff: HandoffQueue,
 }
 
-/// Minimum interval between automatic recovery attempts after an audio worker exits.
+/// Initial interval between automatic recovery attempts after an audio worker exits.
 const RECOVER_BACKOFF: Duration = Duration::from_secs(2);
+/// Upper bound for exponential audio recovery backoff when a backend repeatedly fails.
+const RECOVER_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Continuous alive duration required before resetting recovery backoff to [`RECOVER_BACKOFF`].
+const RECOVER_STABLE: Duration = Duration::from_secs(5);
 
 impl Sound {
     /// Mixing with `mixer`, played on the output device when `play`. When `open_now` is false,
     /// opening the OS device is deferred until [`hand_over`] transfers an existing session's
     /// output (while preserving `play` so a dead source worker is still replaced).
     fn new(mixer: Mixer, play: bool, open_now: bool) -> Sound {
+        let out = output(play && open_now);
+        let opened_at = out.as_ref().map(|_| Instant::now());
         Sound {
             mixer,
-            output: output(play && open_now),
+            output: out,
             play,
             recover_needed: false,
             last_recover: None,
+            recover_backoff: RECOVER_BACKOFF,
+            output_opened_at: opened_at,
+            recovering: None,
             samples: Vec::new(),
             quiet: false,
             fade: None,
@@ -344,33 +357,89 @@ impl Sound {
         }
     }
 
-    /// Cheap per-tick check that recovers automatically if an active audio worker thread exited.
+    /// Starts a non-blocking background output reopen so `begin_tick` and `hand_over` never stall
+    /// gameplay waiting up to `OPEN_WAIT` (500 ms) for an OS audio device.
+    fn start_recover(&mut self) {
+        if !self.play || self.recovering.is_some() {
+            return;
+        }
+        self.last_recover = Some(Instant::now());
+        let (tx, rx) = mpsc::sync_channel(1);
+        match std::thread::Builder::new()
+            .name("melee-audio-recover".into())
+            .spawn(move || {
+                let _ = tx.send(output(true));
+            }) {
+            Ok(_) => {
+                self.recovering = Some(rx);
+            }
+            Err(_) => {
+                self.recover_needed = true;
+                self.recover_backoff = (self.recover_backoff * 2).min(RECOVER_MAX_BACKOFF);
+            }
+        }
+    }
+
+    /// Polls any in-flight background audio reopen without blocking.
+    fn poll_recover(&mut self) {
+        let Some(rx) = &self.recovering else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(out)) => {
+                self.recovering = None;
+                self.output = Some(out);
+                self.output_opened_at = Some(Instant::now());
+                self.recover_needed = false;
+                self.fade_in();
+            }
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.recovering = None;
+                self.recover_needed = true;
+                self.recover_backoff = (self.recover_backoff * 2).min(RECOVER_MAX_BACKOFF);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Cheap non-blocking per-tick check that recovers asynchronously if an active audio worker
+    /// thread exited.
     fn check_alive(&mut self) {
         if !self.play {
             return;
         }
+        self.poll_recover();
         if let Some(out) = &self.output {
             if out.alive() {
+                if self.recover_backoff > RECOVER_BACKOFF
+                    && self
+                        .output_opened_at
+                        .is_some_and(|t| t.elapsed() >= RECOVER_STABLE)
+                {
+                    self.recover_backoff = RECOVER_BACKOFF;
+                }
                 return;
             }
             self.output = None;
+            if self
+                .output_opened_at
+                .take()
+                .is_some_and(|t| t.elapsed() < RECOVER_STABLE)
+            {
+                self.recover_backoff = (self.recover_backoff * 2).min(RECOVER_MAX_BACKOFF);
+            }
             self.recover_needed = true;
         }
-        if !self.recover_needed {
+        if !self.recover_needed || self.recovering.is_some() {
             return;
         }
         if self
             .last_recover
-            .is_some_and(|t| t.elapsed() < RECOVER_BACKOFF)
+            .is_some_and(|t| t.elapsed() < self.recover_backoff)
         {
             return;
         }
-        self.last_recover = Some(Instant::now());
-        self.output = output(true);
-        if self.output.is_some() {
-            self.recover_needed = false;
-            self.fade_in();
-        }
+        self.start_recover();
     }
 
     /// Prepares for a tick that may stream audio frames mid-tick via [`Sound::stream_ready`].
@@ -560,11 +629,16 @@ impl Sound {
             out.configure(&options());
             out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
         } else if self.play {
+            self.recovering = None;
             self.last_recover = Some(Instant::now());
             self.output = output(true);
             if self.output.is_some() {
+                self.output_opened_at = Some(Instant::now());
+                self.recover_backoff = RECOVER_BACKOFF;
                 self.recover_needed = false;
                 self.fade_in();
+            } else {
+                self.recover_needed = true;
             }
         }
     }
@@ -586,27 +660,25 @@ fn faded(s: [i16; 2], at: usize) -> [i16; 2] {
 pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
     let Some(to) = to else { return };
     to.pending_handoff.clear();
+    to.recovering = None;
     if let Some(from) = from {
         from.pending_handoff.clear();
+        from.recovering = None;
         if let Some(mut out) = from.output.take()
             && out.alive()
         {
             out.discard_queued();
             to.output = Some(out);
+            to.output_opened_at = Some(Instant::now());
+            to.recover_backoff = RECOVER_BACKOFF;
             to.recover_needed = false;
             to.fade_in();
             return;
         }
     }
     if to.play && to.output.is_none() {
-        to.last_recover = Some(Instant::now());
-        to.output = output(true);
-        if to.output.is_some() {
-            to.recover_needed = false;
-            to.fade_in();
-        } else {
-            to.recover_needed = true;
-        }
+        to.recover_needed = true;
+        to.start_recover();
     }
 }
 
@@ -985,5 +1057,17 @@ mod tests {
         let deferred = Sound::new(Mixer::new(), true, false);
         assert!(deferred.play);
         assert!(!deferred.has_output());
+
+        // Async recovery polls non-blockingly and backs off exponentially when reopen fails.
+        let mut recovering = Sound::new(Mixer::new(), true, false);
+        let (tx, rx) = mpsc::sync_channel(1);
+        recovering.recovering = Some(rx);
+        recovering.poll_recover();
+        assert!(recovering.recovering.is_some());
+        tx.send(None).unwrap();
+        recovering.poll_recover();
+        assert!(recovering.recovering.is_none());
+        assert!(recovering.recover_needed);
+        assert_eq!(recovering.recover_backoff, RECOVER_BACKOFF * 2);
     }
 }
