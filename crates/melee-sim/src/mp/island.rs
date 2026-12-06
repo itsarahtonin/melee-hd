@@ -36,7 +36,7 @@ pub struct Island {
 }
 
 /// The island lists (`mpIsland_80458E88`).
-#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq, melee_derive::StateEq)]
+#[derive(Debug, Default, PartialEq, melee_derive::StateEq)]
 pub struct Islands {
     /// Every island ever allocated, in allocation order.
     pub arena: Vec<Island>,
@@ -60,7 +60,50 @@ pub struct Islands {
     pub addrs: Vec<u32>,
 }
 
+impl Clone for Islands {
+    fn clone(&self) -> Self {
+        let mut arena = Vec::with_capacity(self.arena.capacity());
+        arena.extend_from_slice(&self.arena);
+        let mut addrs = Vec::with_capacity(self.addrs.capacity());
+        addrs.extend_from_slice(&self.addrs);
+        Self {
+            arena,
+            floors: self.floors,
+            ceilings: self.ceilings,
+            floors_end: self.floors_end,
+            ceilings_end: self.ceilings_end,
+            dynamic_floors: self.dynamic_floors,
+            dynamic_ceilings: self.dynamic_ceilings,
+            dead_floors: self.dead_floors,
+            dead_ceilings: self.dead_ceilings,
+            spare: self.spare,
+            addrs,
+        }
+    }
+
+    fn clone_from(&mut self, other: &Self) {
+        self.arena.clone_from(&other.arena);
+        self.floors = other.floors;
+        self.ceilings = other.ceilings;
+        self.floors_end = other.floors_end;
+        self.ceilings_end = other.ceilings_end;
+        self.dynamic_floors = other.dynamic_floors;
+        self.dynamic_ceilings = other.dynamic_ceilings;
+        self.dead_floors = other.dead_floors;
+        self.dead_ceilings = other.dead_ceilings;
+        self.spare = other.spare;
+        self.addrs.clone_from(&other.addrs);
+    }
+}
+
 impl Islands {
+    /// Reserves space for `extra` dynamic islands beyond the currently allocated static ones so
+    /// mid-match dynamic line transitions and rollback snapshots do not reallocate.
+    pub(super) fn reserve_dynamic(&mut self, extra: usize) {
+        self.arena.reserve(extra);
+        self.addrs.reserve(extra);
+    }
+
     pub fn get(&self, id: IslandId) -> &Island {
         &self.arena[id.0 as usize]
     }
@@ -506,5 +549,132 @@ impl<K: Kinds> Geometry<K> {
             None => isl.ceilings = isl.dynamic_ceilings,
         }
         isl.ceilings_end = last;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Bounds, Joint, JointDesc, Line, LineRange, Vec2};
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct TestKinds;
+    impl Kinds for TestKinds {
+        type JObj = u8;
+        type Callback = u8;
+        type UserData = u8;
+    }
+
+    #[test]
+    fn dynamic_island_transitions_and_rollback_clone_do_not_reallocate() {
+        let mut ranges = [LineRange::default(); 5];
+        ranges[GROUP_DYNAMIC] = LineRange { start: 0, count: 2 };
+        let joint = Joint::<TestKinds> {
+            next: None,
+            desc: JointDesc {
+                ranges,
+                left: -10.0,
+                bottom: -10.0,
+                right: 10.0,
+                top: 10.0,
+                vtx_start: 0,
+                vtx_count: 3,
+            },
+            flags: super::super::JOINT_ENABLED,
+            stamp: 0,
+            dirty: false,
+            bounding_min: Vec2::default(),
+            bounding_max: Vec2::default(),
+            jobj: None,
+            ledge_callback: None,
+            ledge_user_data: None,
+            callback: None,
+            user_data: None,
+        };
+        let line = |v0, v1, flags| Line {
+            v0,
+            v1,
+            prev: -1,
+            next: -1,
+            prev_link: -1,
+            next_link: -1,
+            hi_flags: 0x10,
+            lo_flags: 0,
+            flags,
+        };
+        let v = |x, y| Vertex {
+            base: Vec2 { x, y },
+            pos: Vec2 { x, y },
+            prev: Vec2 { x, y },
+        };
+        let mut g = Geometry::<TestKinds> {
+            vertices: vec![v(-5.0, 0.0), v(0.0, 0.0), v(5.0, 0.0)],
+            lines: vec![line(0, 1, 0x10 | 4), line(1, 2, 0x10 | 8)],
+            joints: vec![joint],
+            ranges,
+            list_start: Some(0),
+            list_end: Some(0),
+            checked_bounding: false,
+            bounds: [Bounds::default(); 2],
+            generation: 0,
+            islands: Islands::default(),
+            joints_addr: 0,
+            vertices_addr: 0,
+            lines_addr: 0,
+            lines_data: None,
+            render_stamps: Vec::new(),
+            debug_rom: false,
+        };
+        g.build_islands();
+        assert_eq!(g.islands.arena.len(), 0);
+        g.islands.reserve_dynamic(2 * 2);
+
+        // Early rollback snapshot cloned BEFORE any dynamic islands exist must preserve capacity.
+        let mut early_snap = g.clone();
+        let live_arena_ptr = g.islands.arena.as_ptr();
+        let live_addrs_ptr = g.islands.addrs.as_ptr();
+        let snap_arena_ptr = early_snap.islands.arena.as_ptr();
+        let snap_addrs_ptr = early_snap.islands.addrs.as_ptr();
+        assert!(early_snap.islands.arena.capacity() >= 4);
+        assert!(early_snap.islands.addrs.capacity() >= 4);
+
+        // Transition both dynamic walls to floors, then both to ceilings, then back to floors.
+        g.lines[0].flags = 0x10 | FLOOR;
+        g.lines[1].flags = 0x10 | FLOOR;
+        g.update_islands(0, 0, 3, true);
+        assert_eq!(g.islands.arena.len(), 2);
+
+        g.lines[0].flags = 0x10 | CEILING;
+        g.lines[1].flags = 0x10 | CEILING;
+        g.update_islands(0, 0, 3, true);
+
+        g.lines[0].flags = 0x10 | FLOOR;
+        g.lines[1].flags = 0x10 | FLOOR;
+        g.update_islands(0, 0, 3, true);
+
+        assert_eq!(
+            g.islands.arena.as_ptr(),
+            live_arena_ptr,
+            "live islands arena reallocated during dynamic transitions"
+        );
+        assert_eq!(
+            g.islands.addrs.as_ptr(),
+            live_addrs_ptr,
+            "live islands addrs reallocated during dynamic transitions"
+        );
+
+        // Snapshotting post-transition state into an early clone must not reallocate either.
+        early_snap.clone_from(&g);
+        assert_eq!(early_snap.islands.arena.len(), g.islands.arena.len());
+        assert_eq!(
+            early_snap.islands.arena.as_ptr(),
+            snap_arena_ptr,
+            "rollback snapshot arena reallocated on clone_from"
+        );
+        assert_eq!(
+            early_snap.islands.addrs.as_ptr(),
+            snap_addrs_ptr,
+            "rollback snapshot addrs reallocated on clone_from"
+        );
     }
 }
