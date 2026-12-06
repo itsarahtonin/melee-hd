@@ -80,6 +80,14 @@ impl Link {
         })
     }
 
+    /// Clears the cached callback sample when the window moves to another monitor so `sync()`
+    /// waits for a fresh callback from the new display rather than reusing the old monitor's phase.
+    pub fn reset_grid(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = None;
+        }
+    }
+
     /// The refreshes, from the latest callback, if it came within the last second.
     pub fn grid(&self) -> Option<Grid> {
         let (shown, next) = (*self.last.lock().ok()?)?;

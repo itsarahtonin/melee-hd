@@ -180,13 +180,44 @@ impl Feedback {
         }
     }
 
-    /// The window's present number `n` was presented on `surface`.
-    pub fn presented(&mut self, surface: &wgpu::Surface<'static>, n: u64) {
+    /// The window's present number `n` was presented on `surface` (`before_present` was captured
+    /// immediately before calling `queue.present`).
+    pub fn presented(&mut self, surface: &wgpu::Surface<'static>, n: u64, before_present: Instant) {
         match &mut self.os {
             #[cfg(windows)]
-            Some(Os::Dxgi(s)) => s.presented(surface, n),
+            Some(Os::Dxgi(s)) => s.presented(surface, n, before_present),
             _ => {
-                let _ = (surface, n);
+                let _ = (surface, n, before_present);
+            }
+        }
+    }
+
+    /// Clears any cached display refresh grid after the window changes monitors or refresh rates.
+    pub fn reset_grid(&mut self) {
+        match &mut self.os {
+            #[cfg(target_os = "macos")]
+            Some(Os::Link(l)) => l.reset_grid(),
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            Some(Os::Wayland(w)) => w.reset_grid(),
+            _ => {}
+        }
+    }
+
+    /// Retires pending feedback requests up through present number `up_to` after swapchain
+    /// reconfiguration or `Outdated`/`Lost` recovery so an uncommitted prior request cannot label
+    /// a later commit with an older present number.
+    pub fn retire_pending(&mut self, up_to: u64) {
+        match &mut self.os {
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            Some(Os::Wayland(w)) => w.retire_pending(up_to),
+            _ => {
+                let _ = up_to;
             }
         }
     }

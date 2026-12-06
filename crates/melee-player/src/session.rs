@@ -643,7 +643,28 @@ impl Session {
         Session::start_with_disc_arg(a, None)
     }
 
+    /// Starts a replay or CLI match while checking `cancel` before expensive disc, archive, and
+    /// audio stages so cancelling a replay boot exits promptly without contending on audio or I/O.
+    pub(crate) fn start_cancellable(
+        a: &Args,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Session, String> {
+        Session::start_with_disc_arg_inner(a, None, Some(cancel))
+    }
+
     fn start_with_disc_arg(a: &Args, disc: Option<Disc>) -> Result<Session, String> {
+        Session::start_with_disc_arg_inner(a, disc, None)
+    }
+
+    fn start_with_disc_arg_inner(
+        a: &Args,
+        disc: Option<Disc>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Session, String> {
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+        if cancelled() {
+            return Err("cancelled".into());
+        }
         melee_data::archive::share_data();
         let replay = match &a.replay {
             Some(path) => {
@@ -653,6 +674,9 @@ impl Session {
                     crate::recordings::MAX_REPLAY_BYTES,
                 )
                 .map_err(|e| format!("{label}: {e}"))?;
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
                 Some((
                     Replay::parse_playback(&bytes).map_err(|e| format!("{label}: {e}"))?,
                     label,
@@ -660,7 +684,10 @@ impl Session {
             }
             None => None,
         };
-        Session::start_with_disc(a, replay, disc)
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        Session::start_with_disc_inner(a, replay, disc, cancel)
     }
 
     /// [`Session::start`] with the replay read already (and its file's name, for errors).
@@ -668,19 +695,27 @@ impl Session {
         a: &Args,
         replay: Option<(Replay, String)>,
     ) -> Result<Session, String> {
-        Session::start_with_disc(a, replay, None)
+        Session::start_with_disc_inner(a, replay, None, None)
     }
 
-    fn start_with_disc(
+    fn start_with_disc_inner(
         a: &Args,
         replay: Option<(Replay, String)>,
         disc: Option<Disc>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Session, String> {
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+        if cancelled() {
+            return Err("cancelled".into());
+        }
         let disc = match disc {
             Some(d) => d,
             None => Disc::open(restore::playable(&a.disc))
                 .map_err(|e| format!("{}: {}", a.disc, settings::why(&e)))?,
         };
+        if cancelled() {
+            return Err("cancelled".into());
+        }
         let (settings, replay) = match replay {
             Some((replay, path)) => {
                 melee_sim::gekko_fp::set_fp_mode(replay_fp(&replay));
@@ -726,6 +761,9 @@ impl Session {
             disc: a.disc_speed.unwrap_or(settings.disc),
             ..settings
         };
+        if cancelled() {
+            return Err("cancelled".into());
+        }
         let mut s = Session::begin(&disc, &settings, replay, a.bench.is_none() && !a.mute)?;
         s.set_aspect(a.aspect);
         Ok(s)

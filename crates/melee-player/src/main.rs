@@ -424,6 +424,35 @@ struct MonitorId {
     size: (u32, u32),
 }
 
+/// A background power-on or replay-load thread paired with its cancellation signal so cancelling
+/// a replay boot never detaches the loader or races shutdown.
+struct BootJob {
+    handle: std::thread::JoinHandle<Booted>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BootJob {
+    fn from_handle(handle: std::thread::JoinHandle<Booted>) -> Self {
+        Self {
+            handle,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    fn cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn join(self) -> std::thread::Result<Booted> {
+        self.handle.join()
+    }
+}
+
 struct App {
     /// The console (or a command line's match) playing; none while it powers on.
     session: Option<Session>,
@@ -431,7 +460,10 @@ struct App {
     early_window: Option<std::sync::Arc<winit::window::Window>>,
     /// The power-on running in the background, which makes the next session (a replay's
     /// match while `replay` is set), or says why it couldn't (with the stop, when it stopped).
-    booting: Option<std::thread::JoinHandle<Booted>>,
+    booting: Option<BootJob>,
+    /// Cancelled background replay boot jobs kept until their threads finish so repeated
+    /// cancellations cannot stack unboundedly or escape shutdown joins.
+    retired_boots: Vec<BootJob>,
     /// When that power-on started, for its meter.
     boot_started: Instant,
     /// The renderer for the console that power-on makes, made as it starts so its pipelines are
@@ -1114,19 +1146,62 @@ impl App {
         }
     }
 
+    /// Restores owned state after an async scene load completes and routes any worker panic
+    /// through [`App::record_stop`] instead of panicking on the UI thread.
+    fn land_loaded(
+        &mut self,
+        mut plan: jit::Plan,
+        state: LoadState,
+        res: Result<Ran, load::PanicError>,
+        paused: bool,
+    ) {
+        self.session = Some(state.session);
+        self.snap = state.snap;
+        self.paced.back = state.back;
+        self.flush_pending_panel_sync();
+        self.reconcile_session_after_load();
+        if paused {
+            plan.render = false;
+        }
+        match res {
+            Ok(ran) => {
+                self.after_tick(plan, ran);
+            }
+            Err((why, last)) => {
+                self.record_stop(why, last);
+            }
+        }
+        if paused && let Some(s) = &self.shown {
+            s.window.request_redraw();
+        }
+    }
+
     /// Lands an in-flight scene load once the worker finishes and `now >= plan.start`.
     fn poll_loading(&mut self, now: Instant) -> bool {
         let Some(pending) = self.loading.take() else {
             return false;
         };
         match pending.take_ready(now) {
-            Ok((plan, state, ran)) => {
-                self.session = Some(state.session);
-                self.snap = state.snap;
-                self.paced.back = state.back;
-                self.flush_pending_panel_sync();
-                self.reconcile_session_after_load();
-                self.after_tick(plan, ran);
+            Ok((plan, state, res)) => {
+                self.land_loaded(plan, state, res, false);
+                true
+            }
+            Err(pending) => {
+                self.loading = Some(pending);
+                false
+            }
+        }
+    }
+
+    /// Lands an in-flight scene load non-blockingly while Settings is open and paused so opening
+    /// Settings mid-load never freezes the event loop waiting for the worker thread.
+    fn poll_loading_paused(&mut self) -> bool {
+        let Some(pending) = self.loading.take() else {
+            return false;
+        };
+        match pending.take_done() {
+            Ok((plan, state, res)) => {
+                self.land_loaded(plan, state, res, true);
                 true
             }
             Err(pending) => {
@@ -1141,13 +1216,9 @@ impl App {
         let Some(pending) = self.loading.take() else {
             return;
         };
-        let (plan, state, ran) = pending.wait();
-        self.session = Some(state.session);
-        self.snap = state.snap;
-        self.paced.back = state.back;
-        self.flush_pending_panel_sync();
-        self.reconcile_session_after_load();
-        self.after_tick(plan, ran);
+        let (plan, state, res) = pending.wait();
+        let paused = self.panel_pauses();
+        self.land_loaded(plan, state, res, paused);
     }
 
     /// Blocks until any in-flight scene load finishes and restores `self.session` without running
@@ -1157,7 +1228,7 @@ impl App {
         let Some(pending) = self.loading.take() else {
             return;
         };
-        let (_plan, state, _ran) = pending.wait();
+        let (_plan, state, _res) = pending.wait();
         self.session = Some(state.session);
         self.snap = state.snap;
         self.paced.back = state.back;
@@ -1590,7 +1661,7 @@ impl App {
             // length has passed, the frame from before the load on screen meanwhile.
             self.hold.tick(Some(f), plan.due, later);
         } else {
-            let drew = !f.draws.is_empty() && plan.render;
+            let drew = !f.draws.is_empty() && plan.render && !self.panel_pauses();
             if drew {
                 if let Some((mut times, shown)) = self.draw_frame(&f.draws, start, None) {
                     times.target = plan.target.map(|t| t.saturating_duration_since(start));
@@ -1600,7 +1671,7 @@ impl App {
                 self.stats.frame(start.elapsed());
             }
             // Kept to draw again while the settings panel shows ([`App::draw_still`]).
-            if drew {
+            if drew || (self.panel_pauses() && !f.draws.is_empty()) {
                 self.still = Some(f);
             } else {
                 self.session.as_mut().expect("a match").recycle(f);
@@ -2072,6 +2143,9 @@ impl App {
         let (refresh, fifo) = self.display_refresh();
         if self.monitor_hz != prev_hz || self.monitor_id != prev_id {
             self.grid = None;
+            if let Some(s) = &mut self.shown {
+                s.reset_feedback_grid();
+            }
             self.vrr.reset();
             self.on_screen = jit::OnScreen::default();
             self.policy = None;
@@ -2798,8 +2872,35 @@ impl App {
         // The session's recording is known once the power-on made it.
         self.session_rec = None;
         self.boot_started = Instant::now();
-        self.booting = Some(boot(args, None));
+        self.booting = Some(BootJob::from_handle(boot(args, None)));
         self.make_next_renderer(ruleset);
+    }
+
+    /// Joins any retired cancelled boot jobs whose threads have finished.
+    fn reap_retired_boots(&mut self) {
+        let mut i = 0;
+        while i < self.retired_boots.len() {
+            if self.retired_boots[i].is_finished() {
+                let job = self.retired_boots.swap_remove(i);
+                let _ = job.join();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Signals cancellation and joins the active boot thread plus any retired cancelled boots.
+    fn join_all_boots(&mut self) {
+        if let Some(job) = self.booting.take() {
+            job.cancel();
+            let _ = job.join();
+        }
+        for job in &self.retired_boots {
+            job.cancel();
+        }
+        for job in self.retired_boots.drain(..) {
+            let _ = job.join();
+        }
     }
 
     /// The renderer for the console powering on under `ruleset`, made now: on a first run its
@@ -2879,9 +2980,7 @@ impl App {
     /// Powers the console off: the session ends (its recordings saved), its renderer goes.
     fn power_off(&mut self) {
         self.drain_loading();
-        if let Some(h) = self.booting.take() {
-            let _ = h.join();
-        }
+        self.join_all_boots();
         self.next_renderer = None;
         self.drop_viewer();
         self.paced.clear();
@@ -2903,15 +3002,9 @@ impl App {
     }
 
     /// Opens the settings panel over the game (pausing Melee only when `pause_on_settings` is on,
-    /// halted, or in the replay viewer).
+    /// halted, or in the replay viewer). Never blocks the event loop on an in-flight async scene
+    /// load; `about_to_wait` lands the finished load non-blockingly in the background.
     fn open_panel(&mut self) {
-        if self
-            .front
-            .as_ref()
-            .is_some_and(|f| f.panel.settings.pause_on_settings || f.panel.halted)
-        {
-            self.finish_loading();
-        }
         let Some(f) = &mut self.front else { return };
         f.panel.open = true;
         f.panel.look_at_save_async();
@@ -3732,21 +3825,30 @@ impl App {
             f.panel.stop = None;
             f.panel.message = None;
         }
+        self.reap_retired_boots();
+        // Bound concurrent cancelled replay loaders: if two cancelled boots are still winding
+        // down, wait for the oldest one before launching another heavy disc/archive load.
+        while self.retired_boots.len() >= 2 {
+            let oldest = self.retired_boots.remove(0);
+            oldest.cancel();
+            let _ = oldest.join();
+        }
         self.boot_started = Instant::now();
-        self.booting = Some(
-            std::thread::Builder::new()
-                .stack_size(GAME_STACK)
-                .spawn(move || {
-                    let _fp = ResetFpMode;
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        Session::start(&args)
-                    })) {
-                        Ok(r) => r.map_err(|e| (e, None)),
-                        Err(p) => Err((panic_text(&p), report::take_last())),
-                    }
-                })
-                .expect("the replay's thread"),
-        );
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = std::sync::Arc::clone(&cancel);
+        let handle = std::thread::Builder::new()
+            .stack_size(GAME_STACK)
+            .spawn(move || {
+                let _fp = ResetFpMode;
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Session::start_cancellable(&args, &cancel_worker)
+                })) {
+                    Ok(r) => r.map_err(|e| (e, None)),
+                    Err(p) => Err((panic_text(&p), report::take_last())),
+                }
+            })
+            .expect("the replay's thread");
+        self.booting = Some(BootJob { handle, cancel });
     }
 
     /// The replay's match, loaded: it plays from its start, the panel closed.
@@ -3832,8 +3934,13 @@ impl App {
         if let Some(w) = &why {
             eprintln!("{w}");
         }
-        // A replay still loading is let go: its thread drops the match it makes.
-        self.booting = None;
+        // A replay still loading is cancelled and retained until its thread finishes so it never
+        // detaches or escapes shutdown joins.
+        if let Some(job) = self.booting.take() {
+            job.cancel();
+            self.retired_boots.push(job);
+        }
+        self.reap_retired_boots();
         self.stopped = None;
         self.drop_session();
         let Some(a) = self.aside.take() else {
@@ -4927,11 +5034,8 @@ impl ApplicationHandler for App {
         // The power-on's console, once its boot ran. Its renderer's transforms may still be
         // being made (on a cold first run they take longer than the boot): its first frames are
         // built on the CPU meanwhile rather than wait (`melee_gpu::Renderer::cpu_frame`).
-        if self
-            .booting
-            .as_ref()
-            .is_some_and(std::thread::JoinHandle::is_finished)
-        {
+        self.reap_retired_boots();
+        if self.booting.as_ref().is_some_and(BootJob::is_finished) {
             let r = (self.booting.take().expect("the power-on").join())
                 .unwrap_or_else(|p| Err((format!("Melee stopped: {}", panic_text(&p)), None)));
             match r {
@@ -5232,6 +5336,9 @@ impl ApplicationHandler for App {
         // The panel: woken by events, when egui asked for its next frame, and to read the
         // controllers.
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
+        if paneled && self.panel_pauses() && self.loading.is_some() {
+            self.poll_loading_paused();
+        }
         if paneled && self.rebuild.busy() {
             // A renderer made anew comes in once it's made, and the paused frame is drawn with it.
             self.follow_kind(false);
@@ -5678,6 +5785,7 @@ fn run(
         session,
         early_window,
         booting: None,
+        retired_boots: Vec::new(),
         boot_started: Instant::now(),
         next_renderer: None,
         first: None,
@@ -5855,13 +5963,15 @@ fn run(
         match (restore, early_boot) {
             (Some(r), _) => app.restore(r, Restored::PowerOn),
             (None, Some((booting, started))) => {
-                (app.booting, app.boot_started) = (Some(booting.take_handle()), started);
+                (app.booting, app.boot_started) =
+                    (Some(BootJob::from_handle(booting.take_handle())), started);
                 app.make_next_renderer(app.args.ruleset);
             }
             (None, None) => app.power_on(),
         }
     } else if let Some((booting, started)) = early_boot {
-        (app.booting, app.boot_started) = (Some(booting.take_handle()), started);
+        (app.booting, app.boot_started) =
+            (Some(BootJob::from_handle(booting.take_handle())), started);
         app.make_next_renderer(cli_ruleset);
     }
     // The pipelines the last runs needed, made before the first tick. A replay or a match from
@@ -5971,10 +6081,9 @@ fn run(
             s.forget_feedback();
         }
         app.inputs.close();
-        // A power-on still running ends, its session's recordings saved as it goes.
-        if let Some(h) = app.booting.take() {
-            let _ = h.join();
-        }
+        // A power-on or cancelled replay load still running ends, its session's recordings saved
+        // as it goes.
+        app.join_all_boots();
         app.drop_renderer();
         app.drop_handoff();
         if let Some((renderer, console_view, last_image, handoff)) = aside_gpu {

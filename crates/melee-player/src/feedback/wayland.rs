@@ -56,6 +56,47 @@ struct State {
     shown: Vec<Displayed>,
     /// The latest refresh phase and output period from the same valid vsync event.
     grid: Option<Grid>,
+    /// Present numbers `<= retired_through` predate a swapchain reconfigure/outdated recovery and
+    /// are ignored if their `wp_presentation_feedback` later fires on a newer commit.
+    retired_through: u64,
+    /// Raw compositor timestamp `(tv_sec_hi, tv_sec_lo, tv_nsec)` of the last recorded commit,
+    /// used to coalesce duplicate feedback callbacks attached to the same `wl_surface.commit`.
+    last_commit_stamp: Option<(u32, u32, u32)>,
+}
+
+impl State {
+    fn record_presented(
+        &mut self,
+        number: u64,
+        stamp: (u32, u32, u32),
+        at: Instant,
+        refresh: u32,
+        vsync: bool,
+    ) {
+        if number <= self.retired_through {
+            return;
+        }
+        if refresh == 0 {
+            self.grid = None;
+        } else if vsync {
+            self.grid = Some(Grid {
+                phase: at,
+                period: Duration::from_nanos(u64::from(refresh)),
+            });
+        }
+        if self.last_commit_stamp == Some(stamp) {
+            if let Some(last) = self.shown.last_mut() {
+                last.number = last.number.max(number);
+            }
+            return;
+        }
+        self.last_commit_stamp = Some(stamp);
+        self.shown.push(Displayed {
+            number,
+            at,
+            exact: true,
+        });
+    }
 }
 
 impl Presentation {
@@ -109,6 +150,20 @@ impl Presentation {
     pub fn poll_into(&mut self, out: &mut Vec<Displayed>) {
         let _ = self.queue.dispatch_pending(&mut self.state);
         out.append(&mut self.state.shown);
+    }
+
+    /// Clears the cached refresh grid after a monitor or refresh-rate change.
+    pub fn reset_grid(&mut self) {
+        self.state.grid = None;
+    }
+
+    /// Retires pending feedback requests up through `up_to` after swapchain reconfiguration or
+    /// `Outdated`/`Lost` recovery so an uncommitted prior request cannot label a later commit.
+    pub fn retire_pending(&mut self, up_to: u64) {
+        self.state.retired_through = self.state.retired_through.max(up_to);
+        self.state
+            .shown
+            .retain(|d| d.number > self.state.retired_through);
     }
 
     /// The output's refreshes, from the latest frame shown at one.
@@ -207,18 +262,30 @@ impl Dispatch<WpPresentationFeedback, u64> for State {
         let vsync = flags
             .into_result()
             .is_ok_and(|f| f.contains(wp_presentation_feedback::Kind::Vsync));
-        if refresh == 0 {
-            state.grid = None;
-        } else if vsync {
-            state.grid = Some(Grid {
-                phase: at,
-                period: Duration::from_nanos(u64::from(refresh)),
-            });
-        }
-        state.shown.push(Displayed {
-            number: *n,
-            at,
-            exact: true,
-        });
+        state.record_presented(*n, (tv_sec_hi, tv_sec_lo, tv_nsec), at, refresh, vsync);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_commit_feedback_coalesces_to_newest_and_retired_ids_are_dropped() {
+        let mut s = State::default();
+        let t0 = Instant::now();
+        // Uncommitted present 1 and replacement present 2 share one commit timestamp.
+        s.record_presented(1, (100, 0, 500), t0, 16_666_667, true);
+        s.record_presented(2, (100, 0, 500), t0, 16_666_667, true);
+        assert_eq!(s.shown.len(), 1);
+        assert_eq!(s.shown[0].number, 2);
+
+        // Retiring through 3 suppresses late callbacks from <= 3.
+        s.retired_through = 3;
+        s.record_presented(3, (100, 0, 900), t0, 16_666_667, true);
+        assert_eq!(s.shown.len(), 1);
+        s.record_presented(4, (100, 0, 900), t0, 16_666_667, true);
+        assert_eq!(s.shown.len(), 2);
+        assert_eq!(s.shown[1].number, 4);
     }
 }

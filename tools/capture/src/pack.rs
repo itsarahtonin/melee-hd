@@ -118,7 +118,11 @@ impl Pack {
         if n_blocks > (index.len() - i) / 4 {
             return Err(bad("a pack's block count exceeds its index"));
         }
-        let mut blocks = Vec::with_capacity(n_blocks);
+        // Cap initial table reservations so a corrupt decompressed index cannot reserve hundreds of
+        // megabytes before validating the first entry; valid large packs grow cleanly as entries
+        // validate.
+        const INITIAL_TABLE_CAP: usize = 4096;
+        let mut blocks = Vec::with_capacity(n_blocks.min(INITIAL_TABLE_CAP));
         for _ in 0..n_blocks {
             let len = u32_at(&index, &mut i)? as usize;
             let end = at
@@ -137,7 +141,7 @@ impl Pack {
         if n_calls > (index.len() - i) / 16 {
             return Err(bad("a pack's call count exceeds its index"));
         }
-        let mut calls: Vec<Packed> = Vec::with_capacity(n_calls);
+        let mut calls: Vec<Packed> = Vec::with_capacity(n_calls.min(INITIAL_TABLE_CAP));
         for _ in 0..n_calls {
             let n = u32_at(&index, &mut i)? as usize;
             let name = String::from_utf8(bytes_at(&index, &mut i, n)?.to_vec())
@@ -160,7 +164,7 @@ impl Pack {
             // Each call's page ids are stored as their difference (xor) from the previous
             // call's at the same place, which are mostly the same.
             let prev = calls.last().map(|c| &c.pages[..]);
-            let mut pages = Vec::with_capacity(n);
+            let mut pages = Vec::with_capacity(n.min(INITIAL_TABLE_CAP));
             for k in 0..n {
                 let d = u32_at(&index, &mut i)?;
                 let p = prev.and_then(|p| p.get(k)).copied().unwrap_or(0);
@@ -654,6 +658,25 @@ mod tests {
         let p_big = dir.join("big.pack");
         std::fs::write(&p_big, &big_pack).unwrap();
         assert!(Pack::open(&p_big).is_err());
+
+        // 4. Corrupt index claiming many blocks whose very first block runs past EOF must fail
+        // cleanly without eagerly reserving full count-scale tables.
+        let fake_blocks: u32 = 250_000;
+        let mut fake_index = Vec::with_capacity(4 + fake_blocks as usize * 4);
+        fake_index.extend_from_slice(&fake_blocks.to_le_bytes());
+        fake_index.extend_from_slice(&1_000_000u32.to_le_bytes()); // block 0 runs past EOF
+        fake_index.resize(4 + fake_blocks as usize * 4, 0);
+        let c_fake = zstd::bulk::compress(&fake_index, 1).unwrap();
+        let mut fake_pack = Vec::new();
+        fake_pack.extend_from_slice(MAGIC);
+        fake_pack.extend_from_slice(&VERSION.to_le_bytes());
+        fake_pack.extend_from_slice(&(PAGE as u32).to_le_bytes());
+        fake_pack.extend_from_slice(&4u32.to_le_bytes());
+        fake_pack.extend_from_slice(&(c_fake.len() as u32).to_le_bytes());
+        fake_pack.extend_from_slice(&c_fake);
+        let p_fake = dir.join("fake-blocks.pack");
+        std::fs::write(&p_fake, &fake_pack).unwrap();
+        assert!(Pack::open(&p_fake).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

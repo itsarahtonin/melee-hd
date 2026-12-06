@@ -70,9 +70,9 @@ impl Stats {
         })
     }
 
-    /// The window's present `n` was presented.
-    pub fn presented(&mut self, surface: &wgpu::Surface<'static>, n: u64) {
-        let at = Instant::now();
+    /// The window's present `n` was presented (`before_present` was captured immediately before
+    /// the native present call so post-present thread stalls cannot reject valid flip timestamps).
+    pub fn presented(&mut self, surface: &wgpu::Surface<'static>, n: u64, before_present: Instant) {
         let Some(sc) = swap_chain(surface) else {
             return;
         };
@@ -94,7 +94,7 @@ impl Stats {
         if self.presents.len() == KEPT {
             self.presents.pop_front();
         }
-        self.presents.push_back((count, n, at));
+        self.presents.push_back((count, n, before_present));
     }
 
     /// Appends the present that last reached the screen, if it's new since the last call, into

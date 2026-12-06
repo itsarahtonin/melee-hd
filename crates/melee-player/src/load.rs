@@ -39,7 +39,9 @@ impl Default for Worker {
 
 impl Worker {
     /// Launches `run` on the worker thread with owned `state`, returning a handle whose result
-    /// lands at or after `plan.start`.
+    /// lands at or after `plan.start`. Any panic inside `run` is caught while retaining `state`
+    /// so the caller can always recover its owned session and route the panic through the normal
+    /// stop path.
     pub fn spawn<S, R>(
         &self,
         plan: jit::Plan,
@@ -62,17 +64,28 @@ impl Worker {
             }
             let _done = DoneGuard(flag);
             let tx = tx;
-            let out = run(&mut state);
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut state)))
+                .map_err(|p| {
+                    let msg = p
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_owned())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "panic".to_owned());
+                    (msg, crate::report::take_last())
+                });
             let _ = tx.send((state, out));
         });
         Pending { plan, rx, done }
     }
 }
 
+/// Panic payload captured by [`Worker::spawn`] when `run` unwinds outside an inner catch.
+pub type PanicError = (String, Option<crate::report::Stop>);
+
 /// An in-flight scene-transition tick running on [`Worker`].
 pub struct Pending<S, R> {
     plan: jit::Plan,
-    rx: mpsc::Receiver<(S, R)>,
+    rx: mpsc::Receiver<(S, Result<R, PanicError>)>,
     done: Arc<AtomicBool>,
 }
 
@@ -82,23 +95,37 @@ impl<S, R> Pending<S, R> {
         self.plan.start
     }
 
+    /// Whether the worker has finished (even if `plan.start` has not arrived yet).
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
     /// Whether the worker has finished and `now` has reached `plan.start` (so the scene-ending
     /// tick's last frame has had its slot to draw before the load's hold takes over).
     pub fn ready_at(&self, now: Instant) -> bool {
-        now >= self.plan.start && self.done.load(Ordering::Acquire)
+        now >= self.plan.start && self.is_done()
     }
 
     /// Takes the completed state and result if [`Pending::ready_at`] is true.
-    pub fn take_ready(self, now: Instant) -> Result<(jit::Plan, S, R), Self> {
+    pub fn take_ready(self, now: Instant) -> Result<(jit::Plan, S, Result<R, PanicError>), Self> {
         if !self.ready_at(now) {
             return Err(self);
         }
         Ok(self.wait())
     }
 
-    /// Blocks until the worker finishes and returns `(plan, state, result)` (used when opening
-    /// the settings panel, powering off, or closing the window mid-load).
-    pub fn wait(self) -> (jit::Plan, S, R) {
+    /// Takes the completed state and result as soon as [`Pending::is_done`] is true (used when
+    /// Settings is paused over a finished load so the event loop never blocks waiting).
+    pub fn take_done(self) -> Result<(jit::Plan, S, Result<R, PanicError>), Self> {
+        if !self.is_done() {
+            return Err(self);
+        }
+        Ok(self.wait())
+    }
+
+    /// Blocks until the worker finishes and returns `(plan, state, result)` (used when powering
+    /// off, importing a save, or closing the window mid-load).
+    pub fn wait(self) -> (jit::Plan, S, Result<R, PanicError>) {
         let (state, out) = self.rx.recv().expect("the scene load worker ended");
         (self.plan, state, out)
     }
@@ -134,16 +161,17 @@ mod tests {
             Err(p) => p,
             Ok(_) => panic!("landed before plan.start"),
         };
-        let (got_plan, state, (out, boosted)) = pending
+        let (got_plan, state, res) = pending
             .take_ready(plan.start)
             .unwrap_or_else(|_| panic!("ready at plan.start"));
+        let (out, boosted) = res.expect("load worker succeeded");
         assert!(boosted, "the load worker thread holds MMCSS Games priority");
         assert_eq!(got_plan, plan);
         assert_eq!((state, out), (42, 84));
     }
 
     #[test]
-    fn worker_marks_ready_on_unwind() {
+    fn worker_catches_unwind_and_preserves_state() {
         let worker = Worker::default();
         let now = Instant::now();
         let plan = jit::Plan {
@@ -152,7 +180,8 @@ mod tests {
             target: None,
             render: true,
         };
-        let pending = worker.spawn(plan, 0u32, |_| -> u32 {
+        let pending = worker.spawn(plan, 7u32, |s| -> u32 {
+            *s = 99;
             panic!("simulated load worker unwind");
         });
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -163,6 +192,9 @@ mod tests {
             pending.ready_at(Instant::now()),
             "Pending::ready_at must turn true even when the worker closure panics"
         );
-        assert!(pending.rx.try_recv().is_err());
+        let (_, state, res) = pending.wait();
+        assert_eq!(state, 99, "owned state must be returned intact on panic");
+        let (msg, _) = res.expect_err("panic must surface as Err");
+        assert!(msg.contains("simulated load worker unwind"), "got: {msg}");
     }
 }

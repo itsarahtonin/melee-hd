@@ -4,6 +4,7 @@
 //! deep, presenting each frame as soon as it's drawn, in the mode [`Present`] picks: mailbox
 //! by default, where the display has it, else FIFO.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -1368,6 +1369,12 @@ impl Shown {
         self.feedback.forget();
     }
 
+    /// Clears any cached display refresh grid after the window moves to another monitor or
+    /// changes refresh rate ([`crate::feedback::Feedback::reset_grid`]).
+    pub fn reset_feedback_grid(&mut self) {
+        self.feedback.reset_grid();
+    }
+
     /// The display's refresh period while it's known to be fixed, else None: a frame's time can
     /// then be worked back from a later refresh's.
     pub fn set_fixed_period(&mut self, period: Option<Duration>) {
@@ -1483,6 +1490,7 @@ impl Shown {
             self.blit = Blit::new(gpu, format);
             self.notice = None;
         }
+        self.feedback.retire_pending(self.presents);
         self.feedback
             .rebind_surface(&gpu.adapter, &surface, &self.window);
         self.displayed.clear();
@@ -1550,6 +1558,7 @@ impl Shown {
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface_retry_at = None;
+                self.feedback.retire_pending(self.presents);
                 let size = self.window.inner_size();
                 if size.width == 0 || size.height == 0 {
                     return None;
@@ -1588,12 +1597,16 @@ impl Shown {
         self.presents += 1;
         self.feedback.presenting(self.presents);
         self.window.pre_present_notify();
+        // Capture `before_present` right before the native present call so post-present thread
+        // descheduling cannot cause DXGI feedback to reject valid flip timestamps.
+        let before_present = Instant::now();
         {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::Present);
             gpu.queue.present(out);
         }
         if let Some(surface) = &self.surface {
-            self.feedback.presented(surface, self.presents);
+            self.feedback
+                .presented(surface, self.presents, before_present);
         }
         self.presents
     }
@@ -1818,35 +1831,65 @@ impl GpuDone {
         let thread = std::thread::Builder::new()
             .name("gpu-done".into())
             .spawn(move || {
-                for (id, index) in frames {
-                    // Hold one outer watchdog guard across 1 s poll timeout retries so a GPU
-                    // that stops completing submissions trips the watchdog even when
-                    // `vkWaitForFences` honors its timeout without reporting device loss.
+                // Poll non-blockingly (`timeout: Some(Duration::ZERO)`) on a short bounded cadence
+                // rather than blocking inside `Device::poll(PollType::Wait)`: wgpu-core holds
+                // `device.snatchable_lock.read()` across the fence wait while `Queue::present`
+                // needs `snatchable_lock.write()`, which would stall present N+1 behind frame N on
+                // Vulkan, DX12, and Metal.
+                const POLL_CADENCE: Duration = Duration::from_micros(500);
+                let mut pending = VecDeque::<(u64, wgpu::SubmissionIndex)>::new();
+                loop {
+                    if stopping.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if pending.is_empty() {
+                        match frames.recv() {
+                            Ok(item) => pending.push_back(item),
+                            Err(_) => return,
+                        }
+                    }
+                    while let Ok(item) = frames.try_recv() {
+                        pending.push_back(item);
+                    }
+                    // Hold one outer watchdog guard for the oldest outstanding submission across
+                    // zero-timeout retries so a wedged GPU still trips the watchdog while
+                    // releasing wgpu's snatch lock between polls.
                     let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::DevicePoll);
-                    loop {
+                    let mut head_done = false;
+                    while !head_done {
                         if stopping.load(Ordering::Acquire) {
                             return;
                         }
+                        let Some(&(id, ref index)) = pending.front() else {
+                            break;
+                        };
                         let waited = melee_gpu::lost::poll(
                             &device,
                             wgpu::PollType::Wait {
                                 submission_index: Some(index.clone()),
-                                timeout: Some(Duration::from_secs(1)),
+                                timeout: Some(Duration::ZERO),
                             },
                         );
                         match waited {
                             Ok(_) => {
+                                pending.pop_front();
                                 if tell.send((id, Instant::now())).is_err() {
                                     return;
                                 }
-                                break;
+                                head_done = true;
                             }
                             // A lost device ends the thread: no frame finishes on it.
                             Err(melee_gpu::lost::Failed::Lost) => return,
                             Err(melee_gpu::lost::Failed::Poll(wgpu::PollError::Timeout)) => {
-                                continue;
+                                while let Ok(item) = frames.try_recv() {
+                                    pending.push_back(item);
+                                }
+                                std::thread::sleep(POLL_CADENCE);
                             }
-                            Err(melee_gpu::lost::Failed::Poll(_)) => break,
+                            Err(melee_gpu::lost::Failed::Poll(_)) => {
+                                pending.pop_front();
+                                head_done = true;
+                            }
                         }
                     }
                 }
