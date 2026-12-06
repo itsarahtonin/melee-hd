@@ -691,22 +691,27 @@ enum LiveReadError {
 /// Reads a replay file and, when uncompressed `.slp`, returns an incremental [`LiveParser`] so
 /// subsequent live-growth polls read only newly appended bytes.
 fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveReadError> {
-    let bytes =
-        match crate::recordings::read_regular_capped(path, crate::recordings::MAX_REPLAY_BYTES) {
-            Ok(b) => b,
-            Err(crate::recordings::ReadCappedError::Io(_)) => return Err(LiveReadError::Io),
-            Err(
-                crate::recordings::ReadCappedError::NotRegular
-                | crate::recordings::ReadCappedError::TooLarge(_),
-            ) => return Err(LiveReadError::Failed),
-        };
+    let (bytes, file) = match crate::recordings::read_regular_capped_file(
+        path,
+        crate::recordings::MAX_REPLAY_BYTES,
+    ) {
+        Ok(b) => b,
+        Err(crate::recordings::ReadCappedError::Io(_)) => return Err(LiveReadError::Io),
+        Err(
+            crate::recordings::ReadCappedError::NotRegular
+            | crate::recordings::ReadCappedError::TooLarge(_),
+        ) => return Err(LiveReadError::Failed),
+    };
     if melee_slippi::slpz::is_slpz(&bytes) {
         Replay::parse_playback(&bytes)
             .map(|r| (r, None))
             .map_err(|_| LiveReadError::Failed)
     } else {
         match LiveParser::start(&bytes) {
-            Ok((r, p)) => Ok((r, Some(p))),
+            Ok((r, mut p)) => {
+                p.bind_file(&file);
+                Ok((r, Some(p)))
+            }
             Err(melee_slippi::replay::ReplayError::Truncated) => {
                 Err(LiveReadError::Deferred(bytes))
             }
@@ -922,6 +927,17 @@ impl Player {
         self.timed_out_at.is_some()
     }
 
+    /// Clears a latched live-wait timeout once the stream recovers past the timed-out frame or
+    /// finishes cleanly, so later seeks on the same replay can replan warm stretches at real EOF.
+    fn clear_timeout_if_recovered(&mut self, replay: &Replay) {
+        if self
+            .timed_out_at
+            .is_some_and(|t| holds(replay, t) || replay.game_ended || !replay.raw_live)
+        {
+            self.timed_out_at = None;
+        }
+    }
+
     fn note_consumed(&mut self, index: i32) {
         self.last_consumed = Some(self.last_consumed.map_or(index, |m| m.max(index)));
     }
@@ -1002,6 +1018,9 @@ impl Player {
                 Ok(progressed) => {
                     self.live_failed_stat = None;
                     self.latest = latest_index(replay);
+                    if progressed {
+                        self.clear_timeout_if_recovered(replay);
+                    }
                     return if progressed {
                         RefreshOutcome::Progressed
                     } else {
@@ -1060,6 +1079,7 @@ impl Player {
                 self.live_failed_stat = None;
                 self.live_too_large_len = None;
                 self.latest = latest_index(replay);
+                self.clear_timeout_if_recovered(replay);
                 RefreshOutcome::Progressed
             }
             Err(LiveReadError::Io) => RefreshOutcome::RetryableIo,
@@ -1088,6 +1108,9 @@ impl Player {
     /// responsive.
     pub fn poll_wait(&mut self, replay: &mut Arc<Replay>, index: i32, now: Instant) -> bool {
         if holds(replay, index) || self.ends_at(index) || !self.can_grow(replay) {
+            if self.timed_out_at.is_some_and(|t| holds(replay, t)) {
+                self.timed_out_at = None;
+            }
             self.live_wait = None;
             self.ready_for = Some(index);
             return true;
@@ -2036,6 +2059,42 @@ mod tests {
             replay_arc.frames[&-123].players[0].unwrap().buttons,
             0x0100,
             "original replay must not be spliced with replacement take"
+        );
+
+        // A latched live-wait timeout clears once the stalled frame arrives so later seeks on the
+        // same replay can replan warm stretches at real EOF.
+        let mut p4 = Player::new(&comm_path, false, Box::new(Vec::new()));
+        p4.live_mirror = true;
+        p4.timed_out_at = Some(-122);
+        assert!(p4.timed_out());
+        let mut grow_replay = Arc::new(Replay {
+            raw_live: true,
+            ..Replay::default()
+        });
+        Arc::make_mut(&mut grow_replay).frames.insert(
+            -123,
+            melee_slippi::replay::Frame {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        // Frame -122 has not arrived yet: polling an earlier frame must not clear the timeout.
+        assert!(p4.poll_wait(&mut grow_replay, -123, Instant::now()));
+        assert!(
+            p4.timed_out(),
+            "polling an earlier frame must not clear timed_out before the stalled frame arrives"
+        );
+        Arc::make_mut(&mut grow_replay).frames.insert(
+            -122,
+            melee_slippi::replay::Frame {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        assert!(p4.poll_wait(&mut grow_replay, -122, Instant::now()));
+        assert!(
+            !p4.timed_out(),
+            "timed_out must clear once the stalled frame arrives"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

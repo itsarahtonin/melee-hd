@@ -5889,7 +5889,14 @@ fn run(
         {
             ahead_args.replay = Some(std::path::PathBuf::from(&p.comm.current.path));
         }
-        let n = if session.is_match() {
+        // Skip draw-ahead seeding on growing live-mirror comm replays (matching the viewer's
+        // keyframe worker guard) so the foreground's first live refresh keeps `Arc::strong_count`
+        // at 1 instead of deep-cloning the replay's frame map via `Arc::make_mut`.
+        let growing_live = session
+            .cli
+            .as_ref()
+            .is_some_and(|p| session.replay.as_ref().is_some_and(|r| p.can_grow(r)));
+        let n = if session.is_match() && !growing_live {
             ahead::ticks()
         } else {
             0

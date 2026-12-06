@@ -275,8 +275,12 @@ pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Reads a regular file up to `max_bytes` without blocking on FIFOs or unboundedly allocating on
-/// huge/sparse files.
-pub(crate) fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ReadCappedError> {
+/// huge/sparse files, returning both the bytes and the opened file handle (so callers can bind
+/// OS file identity without a second open).
+pub(crate) fn read_regular_capped_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, std::fs::File), ReadCappedError> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -284,7 +288,7 @@ pub(crate) fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = opts.open(path).map_err(ReadCappedError::Io)?;
+    let mut file = opts.open(path).map_err(ReadCappedError::Io)?;
     let meta = file.metadata().map_err(ReadCappedError::Io)?;
     if !meta.is_file() {
         return Err(ReadCappedError::NotRegular);
@@ -293,13 +297,20 @@ pub(crate) fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>
         return Err(ReadCappedError::TooLarge(max_bytes));
     }
     let mut out = Vec::with_capacity((meta.len() as usize).min(4 << 20));
-    file.take(max_bytes.saturating_add(1))
+    file.by_ref()
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(ReadCappedError::Io)?;
     if out.len() as u64 > max_bytes {
         return Err(ReadCappedError::TooLarge(max_bytes));
     }
-    Ok(out)
+    Ok((out, file))
+}
+
+/// Reads a regular file up to `max_bytes` without blocking on FIFOs or unboundedly allocating on
+/// huge/sparse files.
+pub(crate) fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ReadCappedError> {
+    read_regular_capped_file(path, max_bytes).map(|(bytes, _)| bytes)
 }
 
 /// Reads a replay's summary from its file: its first bytes and its end.

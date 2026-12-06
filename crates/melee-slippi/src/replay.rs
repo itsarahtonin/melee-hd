@@ -279,12 +279,91 @@ impl From<ReplayError> for LiveError {
     }
 }
 
+/// OS-level file identity used to detect unlink+recreate or atomic-rename replacements at the
+/// same path in O(1) before incrementally extending a live `.slp` stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+}
+
+fn file_id(file: &std::fs::File) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        Some(FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                info: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        // SAFETY: `file.as_raw_handle()` is a live Win32 file handle and `info` points to a
+        // properly aligned `ByHandleFileInformation` output struct.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+        let info = unsafe { info.assume_init() };
+        Some(FileId {
+            volume_serial: info.volume_serial_number,
+            file_index: (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// Number of leading `.slp` bytes fingerprinted for replacement detection: large enough to cover
+/// the UBJSON header, `PAYLOAD_SIZES`, and the entire `GAME_START` event (including `random_seed`,
+/// stage, characters, and match ID).
+const HEADER_PREFIX_LEN: usize = 1024;
+
 /// Incremental tail parser for a live, growing uncompressed `.slp` file.
 ///
-/// Tracks the `PAYLOAD_SIZES` table, current byte offset into the raw event stream, a normalized
-/// header fingerprint (to detect same-path file replacement), and any in-progress split-message
-/// buffer so live mirror playback parses only newly appended bytes in O(delta) time instead of
-/// re-reading and re-parsing the whole file on every poll.
+/// Tracks the `PAYLOAD_SIZES` table, current byte offset into the raw event stream, OS file
+/// identity plus a normalized header fingerprint (to detect same-path file replacement), and any
+/// in-progress split-message buffer so live mirror playback parses only newly appended bytes in
+/// O(delta) time instead of re-reading and re-parsing the whole file on every poll.
 pub struct LiveParser {
     raw_offset: usize,
     raw_end: Option<usize>,
@@ -293,6 +372,7 @@ pub struct LiveParser {
     sizes: [Option<usize>; 256],
     split: Vec<u8>,
     has_game_start: bool,
+    file_id: Option<FileId>,
     header_prefix: Vec<u8>,
     tail_offset: u64,
     tail_check: Vec<u8>,
@@ -305,7 +385,7 @@ pub struct LiveParser {
 /// length field (`11..15`), which legitimately transitions from 0 to the final length when a live
 /// recording finishes.
 fn normalized_prefix(bytes: &[u8], raw_offset: usize) -> Vec<u8> {
-    let mut prefix = bytes[..bytes.len().min(64)].to_vec();
+    let mut prefix = bytes[..bytes.len().min(HEADER_PREFIX_LEN)].to_vec();
     if raw_offset == 15 && prefix.len() >= 15 {
         prefix[11..15].fill(0);
     }
@@ -347,6 +427,7 @@ impl LiveParser {
             sizes,
             split: Vec::new(),
             has_game_start: false,
+            file_id: None,
             header_prefix: normalized_prefix(file, raw_offset),
             tail_offset: 0,
             tail_check: Vec::new(),
@@ -396,6 +477,13 @@ impl LiveParser {
         Ok((replay, parser))
     }
 
+    /// Records the OS file identity of the initial file handle used to create this parser so
+    /// even the first [`LiveParser::extend_file_capped`] detects same-path unlink/rename
+    /// replacements in O(1).
+    pub fn bind_file(&mut self, file: &std::fs::File) {
+        self.file_id = file_id(file);
+    }
+
     /// Current byte offset in the `.slp` file where the next unparsed event starts.
     pub fn file_offset(&self) -> u64 {
         (self.raw_offset + self.raw_at) as u64
@@ -421,6 +509,14 @@ impl LiveParser {
         file: &mut std::fs::File,
         max_bytes: u64,
     ) -> Result<bool, LiveError> {
+        // Verify OS file identity first so atomic-rename / unlink+recreate replacements at the
+        // same path always fall back to `LiveError::Reset` and full consumed-prefix verification.
+        let current_id = file_id(file);
+        match (self.file_id, current_id) {
+            (Some(expected), Some(got)) if expected != got => return Err(LiveError::Reset),
+            (None, Some(got)) => self.file_id = Some(got),
+            _ => {}
+        }
         let file_len = file.metadata()?.len();
         if file_len > max_bytes {
             return Err(LiveError::Replay(ReplayError::TooLarge));
@@ -429,9 +525,10 @@ impl LiveParser {
         if file_len < offset || file_len < self.header_prefix.len() as u64 {
             return Err(LiveError::Reset);
         }
-        // Always verify the normalized header prefix so replacing the file at the same pathname
-        // with an equal-size or larger recording resets cleanly instead of splicing two streams.
-        let mut prefix = [0u8; 64];
+        // Always verify the normalized header prefix (covering UBJSON, `PAYLOAD_SIZES`, and
+        // `GAME_START`) so replacing or overwriting the file at the same pathname resets cleanly
+        // instead of splicing two streams.
+        let mut prefix = [0u8; HEADER_PREFIX_LEN];
         let prefix_len = self.header_prefix.len();
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut prefix[..prefix_len])?;
@@ -504,11 +601,13 @@ impl LiveParser {
             }
         }
 
-        // Once the file's raw length is finalized and parsing actually consumed through `raw_end`,
-        // mark the stream closed and parse the trailing UBJSON metadata suffix so `unlocks` and
-        // `played_on` match a full `Replay::parse_playback`.
+        // Once the file's raw length is finalized and either parsing consumed through `raw_end` or
+        // hit a terminal unknown command (`self.stopped`), mark the stream closed and parse the
+        // trailing UBJSON metadata suffix so `unlocks` and `played_on` match `Replay::parse_playback`.
         if let Some(raw_end) = self.raw_end {
-            if replay.raw_live && self.file_offset() >= raw_end as u64 && file_len >= raw_end as u64
+            if replay.raw_live
+                && file_len >= raw_end as u64
+                && (self.stopped || self.file_offset() >= raw_end as u64)
             {
                 replay.raw_live = false;
                 progressed = true;
@@ -1768,5 +1867,118 @@ mod tests {
             "live replay must stay raw_live when parser did not consume through raw_end"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Once a growing replay hits a terminal unknown command (`stopped = true`) and later
+    /// finalizes its UBJSON `raw` length, `extend_file_capped` must close `raw_live` so mirror
+    /// playback does not stall for 30 s waiting for bytes the parser can never consume.
+    #[test]
+    fn terminal_unknown_command_closes_live_replay_once_raw_end_is_present() {
+        let mut raw = Vec::new();
+        raw.push(event::PAYLOAD_SIZES);
+        raw.push(1 + 2 * 3);
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&(MIN_GAME_START_BYTES as u16).to_be_bytes());
+        raw.push(event::FRAME_START);
+        raw.extend_from_slice(&8u16.to_be_bytes());
+        raw.push(event::GAME_START);
+        raw.resize(raw.len() + MIN_GAME_START_BYTES, 0);
+
+        let mut initial = b"{U\x03raw[$U#l".to_vec();
+        initial.extend_from_slice(&0u32.to_be_bytes()); // live
+        initial.extend_from_slice(&raw);
+        let (mut replay, mut parser) = LiveParser::start(&initial).unwrap();
+        assert!(replay.raw_live);
+
+        // Append an unknown command (0xFF) followed by trailing bytes and finalize raw length.
+        let mut finalized_raw = raw.clone();
+        finalized_raw.push(0xFF);
+        finalized_raw.extend_from_slice(&[0u8; 16]);
+        let mut finalized = b"{U\x03raw[$U#l".to_vec();
+        finalized.extend_from_slice(&(finalized_raw.len() as u32).to_be_bytes());
+        finalized.extend_from_slice(&finalized_raw);
+        finalized.push(b'}');
+
+        let tmp = std::env::temp_dir().join(format!(
+            "melee-slippi-unknown-close-{}.slp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &finalized).unwrap();
+        let mut f = std::fs::File::open(&tmp).unwrap();
+        let progressed = parser
+            .extend_file_capped(&mut replay, &mut f, 1024 * 1024)
+            .unwrap();
+        assert!(progressed);
+        assert!(
+            !replay.raw_live,
+            "finalized replay stopped at unknown command must clear raw_live"
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Replacing a live `.slp` file at the same path (unlink+create / rename) with another file
+    /// that preserves both the leading header prefix and trailing 64-byte checkpoint while
+    /// modifying an interior frame must return `LiveError::Reset` via OS file identity.
+    #[test]
+    fn same_path_file_replacement_resets_via_file_id_even_with_matching_prefix_and_tail() {
+        let make_stream = |mid_buttons: u32, extra_frame: bool| {
+            let mut raw = Vec::new();
+            raw.push(event::PAYLOAD_SIZES);
+            raw.push(1 + 2 * 3);
+            raw.push(event::GAME_START);
+            raw.extend_from_slice(&(MIN_GAME_START_BYTES as u16).to_be_bytes());
+            raw.push(event::PRE_FRAME);
+            raw.extend_from_slice(&63u16.to_be_bytes());
+            raw.push(event::GAME_START);
+            raw.resize(raw.len() + MIN_GAME_START_BYTES, 0);
+            // Push enough frames so frame -100 lies past HEADER_PREFIX_LEN (1024) and before the
+            // 64-byte tail checkpoint.
+            for idx in -123..-90i32 {
+                raw.push(event::PRE_FRAME);
+                let start = raw.len();
+                raw.resize(start + 63, 0);
+                raw[start..start + 4].copy_from_slice(&idx.to_be_bytes());
+                if idx == -100 {
+                    raw[start + 44..start + 48].copy_from_slice(&mid_buttons.to_be_bytes());
+                }
+            }
+            if extra_frame {
+                raw.push(event::PRE_FRAME);
+                let start = raw.len();
+                raw.resize(start + 63, 0);
+                raw[start..start + 4].copy_from_slice(&(-90i32).to_be_bytes());
+            }
+            let mut file = b"{U\x03raw[$U#l".to_vec();
+            file.extend_from_slice(&0u32.to_be_bytes());
+            file.extend_from_slice(&raw);
+            file
+        };
+
+        let dir = std::env::temp_dir().join(format!("melee-slippi-file-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.slp");
+        let replacement = dir.join("replacement.slp");
+
+        let take1 = make_stream(0x1111, false);
+        std::fs::write(&path, &take1).unwrap();
+        let f1 = std::fs::File::open(&path).unwrap();
+        let (mut replay, mut parser) = LiveParser::start(&take1).unwrap();
+        parser.bind_file(&f1);
+        drop(f1);
+
+        // Replace via fresh file + rename so prefix and tail match while interior frame -100 differs.
+        let take2 = make_stream(0x2222, true);
+        std::fs::write(&replacement, &take2).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let mut f2 = std::fs::File::open(&path).unwrap();
+        assert!(
+            matches!(
+                parser.extend_file_capped(&mut replay, &mut f2, 1024 * 1024),
+                Err(LiveError::Reset)
+            ),
+            "replacing live file with a new inode/file-id must trigger Reset"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
