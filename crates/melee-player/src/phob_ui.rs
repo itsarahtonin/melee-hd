@@ -1112,6 +1112,21 @@ impl PhobPanel {
         Ok(new)
     }
 
+    /// Renames `old` to `raw_new` after harvesting any completed calibrations, and pushes any
+    /// on-disk settings or stick calibrations adopted during the rename to active adapter ports.
+    pub(crate) fn rename_profile_with_adapter(
+        &mut self,
+        old: &str,
+        raw_new: &str,
+        adapter: Option<&Adapter>,
+    ) -> Result<String, Text> {
+        self.take_all_calibrations(adapter);
+        let new = self.rename_profile(old, raw_new)?;
+        self.push(&new, adapter, true);
+        self.sync_calibrations_to_adapter(&new, None, adapter);
+        Ok(new)
+    }
+
     /// Deletes `name` when at least one other profile remains on disk, reassigning any ports
     /// using it. Persists the updated port assignments under the profile lock and deletes the old
     /// profile file before committing in-memory removal so I/O failures never leave disk and
@@ -1808,7 +1823,7 @@ impl PhobPanel {
             } else if commit {
                 let old = r.original.clone();
                 let draft = r.draft.clone();
-                match self.rename_profile(&old, &draft) {
+                match self.rename_profile_with_adapter(&old, &draft, adapter) {
                     Ok(_) => self.renaming = None,
                     Err(err) => {
                         if let Some(r) = &mut self.renaming {
@@ -4046,6 +4061,53 @@ mod tests {
                 .settings
                 .x_snapback,
             8
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_profile_with_adapter_syncs_adopted_settings_and_calibration() {
+        let dir = folder("rename-syncs-adapter");
+        let mut a = PhobPanel::load(dir.clone());
+        a.create("Alpha".into()).unwrap();
+        a.ports[0] = Port {
+            on: true,
+            profile: "Alpha".into(),
+        };
+        assert!(a.save_ports());
+
+        let mut b = PhobPanel::load(dir.clone());
+        let adapter = Adapter::disconnected();
+        adapter.set_phob(0, Some(b.profiles.get("Alpha").unwrap().clone()));
+
+        // Instance A updates Alpha's settings and A-stick calibration on disk.
+        let mut cal_a = melee_phob::StickCal::default();
+        cal_a.points_x[0] = 0.5;
+        let prof_a = a.profiles.get_mut("Alpha").unwrap();
+        prof_a.settings.y_snapback = 9;
+        prof_a.a = Some(cal_a);
+        assert_eq!(
+            a.save_profile_merged("Alpha", true, false, true, false),
+            (true, false, false)
+        );
+
+        // Instance B renames Alpha -> Alpha2 with a live adapter: adopted settings and calibration
+        // must reach port 0's active processor without requiring a manual reload.
+        assert_eq!(
+            b.rename_profile_with_adapter("Alpha", "Alpha2", Some(&adapter))
+                .unwrap(),
+            "Alpha2"
+        );
+        assert_eq!(
+            adapter.phob(0, |p| p.profile().settings.y_snapback),
+            Some(9),
+            "rename must push adopted settings to active ports"
+        );
+        assert_eq!(
+            adapter.phob(0, |p| p.profile().a.map(|c| c.points_x[0])),
+            Some(Some(0.5)),
+            "rename must push adopted calibrations to active ports"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

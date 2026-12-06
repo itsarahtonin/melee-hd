@@ -4353,10 +4353,12 @@ impl App {
         let Some(mut p) = s.cli.take() else {
             return false;
         };
+        let prev_active = p.take_active();
         let loaded = p
             .poll()
             .or_else(|| p.comm.settings.queue_mode().then(|| p.poll()).flatten());
         let Some(loaded) = loaded else {
+            p.restore_active(prev_active);
             s.cli = Some(p);
             return false;
         };
@@ -4373,7 +4375,8 @@ impl App {
                 self.comm_start();
                 true
             }
-            Err((e, p)) => {
+            Err((e, mut p)) => {
+                p.restore_active(prev_active);
                 eprintln!("{e}");
                 if let Some(s) = &mut self.session {
                     s.cli = Some(p);

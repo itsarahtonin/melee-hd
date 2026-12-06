@@ -1196,6 +1196,31 @@ pub struct Player {
     metadata_last_stat: Option<(u64, Option<SystemTime>)>,
 }
 
+/// Snapshot of the currently active replay's runtime state on [`Player`], saved before polling a
+/// replacement replay so a failed match boot restores the still-playing replay's clip bounds and
+/// live-growth state while leaving the rejected command/queue entry marked as seen.
+pub(crate) struct ActiveState {
+    current: Watch,
+    printing: bool,
+    hard_ffw: bool,
+    latest: i32,
+    live_parser: Option<LiveParser>,
+    live_replaced: bool,
+    live_failed_stat: Option<(u64, Option<SystemTime>)>,
+    live_too_large_len: Option<u64>,
+    live_wait: Option<LiveWait>,
+    ready_for: Option<i32>,
+    last_consumed: Option<i32>,
+    timed_out_at: Option<i32>,
+    live_mirror: bool,
+    boot_fp: Option<melee_sim::gekko_fp::FpMode>,
+    boot_unlocks: Option<melee_sim::game::gm::Unlocks>,
+    started_live: bool,
+    metadata_grace_since: Option<Instant>,
+    metadata_timed_out: bool,
+    metadata_last_stat: Option<(u64, Option<SystemTime>)>,
+}
+
 /// A replay the comm file named, loaded.
 pub struct Loaded {
     pub replay: Replay,
@@ -1235,6 +1260,57 @@ impl Player {
             metadata_timed_out: false,
             metadata_last_stat: None,
         }
+    }
+
+    /// Captures and detaches the active replay's runtime state prior to polling a candidate
+    /// replacement replay. Call [`Player::restore_active`] if polling yields no replay or booting
+    /// the candidate replay fails.
+    pub(crate) fn take_active(&mut self) -> ActiveState {
+        ActiveState {
+            current: self.comm.current.clone(),
+            printing: self.printing,
+            hard_ffw: self.hard_ffw,
+            latest: self.latest,
+            live_parser: self.live_parser.take(),
+            live_replaced: self.live_replaced,
+            live_failed_stat: self.live_failed_stat,
+            live_too_large_len: self.live_too_large_len,
+            live_wait: self.live_wait.take(),
+            ready_for: self.ready_for,
+            last_consumed: self.last_consumed,
+            timed_out_at: self.timed_out_at,
+            live_mirror: self.live_mirror,
+            boot_fp: self.boot_fp,
+            boot_unlocks: self.boot_unlocks,
+            started_live: self.started_live,
+            metadata_grace_since: self.metadata_grace_since,
+            metadata_timed_out: self.metadata_timed_out,
+            metadata_last_stat: self.metadata_last_stat,
+        }
+    }
+
+    /// Restores a previously captured active replay state after a candidate switch did not boot,
+    /// leaving `comm`'s seen command/queue cursor advanced so the rejected entry is not retried.
+    pub(crate) fn restore_active(&mut self, prev: ActiveState) {
+        self.comm.current = prev.current;
+        self.printing = prev.printing;
+        self.hard_ffw = prev.hard_ffw;
+        self.latest = prev.latest;
+        self.live_parser = prev.live_parser;
+        self.live_replaced = prev.live_replaced;
+        self.live_failed_stat = prev.live_failed_stat;
+        self.live_too_large_len = prev.live_too_large_len;
+        self.live_wait = prev.live_wait;
+        self.ready_for = prev.ready_for;
+        self.last_consumed = prev.last_consumed;
+        self.timed_out_at = prev.timed_out_at;
+        self.live_mirror = prev.live_mirror;
+        self.boot_fp = prev.boot_fp;
+        self.boot_unlocks = prev.boot_unlocks;
+        self.started_live = prev.started_live;
+        self.metadata_grace_since = prev.metadata_grace_since;
+        self.metadata_timed_out = prev.metadata_timed_out;
+        self.metadata_last_stat = prev.metadata_last_stat;
     }
 
     /// The playback scene's look for a replay (`prepareIsFileReady`): the next replay the comm
@@ -3080,5 +3156,44 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_switch_restore_active_preserves_current_clip_and_skips_rejected_candidate() {
+        let mut f = File::new("restore-active");
+        let a_raw = f.replay("a.slp");
+        let b_raw = f.replay("b.slp");
+        let a_str = json_str(&a_raw);
+        let b_str = json_str(&b_raw);
+        f.write(&format!(
+            r#"{{"mode":"normal","replay":"{a_str}","commandId":"cmd-a","startFrame":-123,"endFrame":500}}"#
+        ));
+
+        let mut p = Player::new(f.comm(), false, Box::new(Lines::default()));
+        let loaded_a = p.poll().expect("replay A loads");
+        assert_eq!(loaded_a.watch.end_frame, 500);
+        p.note_consumed(5);
+
+        // Queue candidate B with an earlier endFrame, poll it, then simulate boot rejection.
+        f.write(&format!(
+            r#"{{"mode":"normal","replay":"{b_str}","commandId":"cmd-b","startFrame":-123,"endFrame":2}}"#
+        ));
+        let prev = p.take_active();
+        let loaded_b = p.poll().expect("replay B parses");
+        assert_eq!(loaded_b.watch.end_frame, 2);
+        assert_eq!(p.comm.current.end_frame, 2);
+
+        p.restore_active(prev);
+        assert_eq!(p.comm.current.end_frame, 500);
+        assert_eq!(p.comm.current.path, a_raw);
+        assert_eq!(p.last_consumed, Some(5));
+        assert!(
+            !p.ends_at(4),
+            "still-playing replay A must keep its own endFrame (500) rather than rejected B's (2)"
+        );
+        assert!(
+            !p.comm.is_new_replay(),
+            "rejected candidate B must stay marked as seen so it is not retried in a loop"
+        );
     }
 }
