@@ -107,21 +107,24 @@ impl Ctx<'_> {
         let fail_key = (m.file, archive.serial(), m.at);
         let movie_key = (m.file, archive.serial(), m.at, res);
         if self.hsd.movie != Some(movie_key) {
-            if self.hsd.still_failed == Some(fail_key) {
+            if self.hsd.still_failed.contains(&Some(fail_key)) {
                 return;
             }
             let bytes = archive.data();
             let start = m.at as usize;
-            let end = start.saturating_add(m.len as usize).min(bytes.len());
-            let decoded = bytes.get(start..end).ok_or(()).and_then(|slice| {
-                melee_sim::thp::decode_frame_into(
-                    slice,
-                    m.width,
-                    m.height,
-                    &mut self.hsd.movie_planes,
-                )
-                .map_err(|_| ())
-            });
+            let decoded = start
+                .checked_add(m.len as usize)
+                .and_then(|end| bytes.get(start..end))
+                .ok_or(())
+                .and_then(|slice| {
+                    melee_sim::thp::decode_frame_into(
+                        slice,
+                        m.width,
+                        m.height,
+                        &mut self.hsd.movie_planes,
+                    )
+                    .map_err(|_| ())
+                });
             match decoded {
                 Ok(()) => {
                     let p = &self.hsd.movie_planes;
@@ -129,10 +132,11 @@ impl Ctx<'_> {
                         self.space.write(*at, plane);
                     }
                     self.hsd.movie = Some(movie_key);
-                    self.hsd.still_failed = None;
                 }
                 Err(()) => {
-                    self.hsd.still_failed = Some(fail_key);
+                    let slot = (self.hsd.still_failed_next as usize) % self.hsd.still_failed.len();
+                    self.hsd.still_failed[slot] = Some(fail_key);
+                    self.hsd.still_failed_next = self.hsd.still_failed_next.wrapping_add(1);
                     self.hsd.note_once("a movie frame that doesn't decode");
                     return;
                 }
@@ -173,7 +177,7 @@ impl Ctx<'_> {
         let still_key = (s.file, archive.serial(), u32::MAX);
         let movie_key = (s.file, archive.serial(), u32::MAX, res);
         if self.hsd.movie != Some(movie_key) {
-            if self.hsd.still_failed == Some(still_key) {
+            if self.hsd.still_failed.contains(&Some(still_key)) {
                 return;
             }
             // `decode_frame` takes a record: the frame from its fourth byte.
@@ -191,10 +195,11 @@ impl Ctx<'_> {
                         self.space.write(*at, plane);
                     }
                     self.hsd.movie = Some(movie_key);
-                    self.hsd.still_failed = None;
                 }
                 Err(_) => {
-                    self.hsd.still_failed = Some(still_key);
+                    let slot = (self.hsd.still_failed_next as usize) % self.hsd.still_failed.len();
+                    self.hsd.still_failed[slot] = Some(still_key);
+                    self.hsd.still_failed_next = self.hsd.still_failed_next.wrapping_add(1);
                     self.hsd.note_once("a still that doesn't decode");
                     return;
                 }

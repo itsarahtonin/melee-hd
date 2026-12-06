@@ -258,6 +258,7 @@ impl Renderer {
             corner(x + w, y + h),
             corner(x, y + h),
         );
+        self.ensure_batch_fits(6 * 6, 6, 1);
         self.push_in_order(&[a, b, c, a, c, d], 0);
         let u = Self::uniforms_of(state, [1; 8], mode);
         let uniform = self.push_uniforms(&u);

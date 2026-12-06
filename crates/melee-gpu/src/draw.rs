@@ -80,6 +80,16 @@ pub(crate) struct Command {
     pub(crate) scissor: [u32; 4],
 }
 
+/// Rounds `req` up to the next power of two without crossing `limit` when `req <= limit`.
+fn capped_pow2(req: u64, limit: u64) -> u64 {
+    let rounded = req.next_power_of_two();
+    if req <= limit && rounded > limit {
+        limit
+    } else {
+        rounded
+    }
+}
+
 /// The texture coordinates the transform unit generates for a draw.
 pub(crate) fn texgens(state: &State) -> usize {
     (state.xf[xform::NUM_TEXGENS] & 0xF).min(8) as usize
@@ -494,6 +504,40 @@ impl Renderer {
         at as u32
     }
 
+    /// Flushes queued draws if appending `add_vwords`, `add_indices`, and up to
+    /// `add_uniform_slots` would exceed the device's storage-binding or buffer-size limits.
+    pub(crate) fn ensure_batch_fits(
+        &mut self,
+        add_vwords: usize,
+        add_indices: usize,
+        add_uniform_slots: usize,
+    ) {
+        if self.commands.is_empty() {
+            return;
+        }
+        let next_vbytes = (self.vertices.len().saturating_add(add_vwords) as u64).saturating_mul(4);
+        let next_ibytes = (self.indices.len().saturating_add(add_indices) as u64).saturating_mul(4);
+        let next_ubytes = self
+            .uniforms
+            .len()
+            .saturating_add(add_uniform_slots.saturating_mul(UNIFORM_STRIDE))
+            as u64;
+        if next_vbytes > self.max_storage_buffer_binding_size
+            || next_ibytes > self.max_buffer_size
+            || next_ubytes > self.max_buffer_size
+        {
+            self.flush_unresolved();
+        }
+    }
+
+    pub(crate) fn uniforms_need_flush(&self, added_slots: usize) -> bool {
+        let next = self
+            .uniforms
+            .len()
+            .saturating_add(added_slots.saturating_mul(UNIFORM_STRIDE)) as u64;
+        next > self.max_buffer_size
+    }
+
     /// Vertices drawn in the order given, with `texgens` texture coordinates.
     pub(crate) fn push_in_order(&mut self, vs: &[GpuVertex], texgens: usize) {
         for v in vs {
@@ -656,14 +700,7 @@ impl Renderer {
                 .is_none_or(|(b, _)| b.size() < vbytes_len)
         {
             let made = std::time::Instant::now();
-            let req = vbytes_len.max(16);
-            let max_binding = self.device.limits().max_storage_buffer_binding_size;
-            let rounded = req.next_power_of_two();
-            let alloc = if req <= max_binding && rounded > max_binding {
-                max_binding
-            } else {
-                rounded
-            };
+            let alloc = capped_pow2(vbytes_len.max(16), self.max_storage_buffer_binding_size);
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vertices"),
                 size: alloc,
@@ -687,9 +724,13 @@ impl Renderer {
             .is_none_or(|(b, _)| b.size() < self.uniforms.len() as u64)
         {
             let made = std::time::Instant::now();
+            let alloc = capped_pow2(
+                self.uniforms.len().max(UNIFORM_STRIDE) as u64,
+                self.max_buffer_size,
+            );
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("uniforms"),
-                size: (self.uniforms.len().max(UNIFORM_STRIDE) as u64).next_power_of_two(),
+                size: alloc,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -716,9 +757,10 @@ impl Renderer {
                 .is_none_or(|b| b.size() < ibytes_len)
         {
             let made = std::time::Instant::now();
+            let alloc = capped_pow2(ibytes_len.max(16), self.max_buffer_size);
             self.index_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("indices"),
-                size: ibytes_len.max(16).next_power_of_two(),
+                size: alloc,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
@@ -1116,6 +1158,9 @@ impl Renderer {
         let stride = 6 + 3 * tg;
         let use_gpu_copy = self.gpu_meshes.is_some() && !self.cpu_frame();
         let added_copy_indices = if use_gpu_copy { d.indices.len() } else { 0 };
+        if !self.commands.is_empty() && self.uniforms_need_flush(2) {
+            self.flush_unresolved();
+        }
         if !self.commands.is_empty()
             && let Some(meshes) = &self.gpu_meshes
         {
@@ -1297,19 +1342,21 @@ impl Renderer {
             // whose transforms aren't made, the flush's own run ([`Renderer::cpu_frame`]).
             let stride = 6 + 3 * tg as u32;
             let cpu_frame = self.cpu_frame();
-            if !self.commands.is_empty()
-                && let Some(meshes) = &self.gpu_meshes
-            {
-                let next_words =
-                    self.vertices.len().next_multiple_of(stride as usize) + d.words.len();
-                let next_indices = self.indices.len() + d.indices.len();
-                let added_copy_indices = if cpu_frame { 0 } else { d.indices.len() };
-                if !meshes.can_append_cpu(
-                    &self.device,
-                    next_words,
-                    next_indices,
-                    added_copy_indices,
-                ) {
+            if !self.commands.is_empty() {
+                let mut need_flush = self.uniforms_need_flush(2);
+                if !need_flush && let Some(meshes) = &self.gpu_meshes {
+                    let next_words =
+                        self.vertices.len().next_multiple_of(stride as usize) + d.words.len();
+                    let next_indices = self.indices.len() + d.indices.len();
+                    let added_copy_indices = if cpu_frame { 0 } else { d.indices.len() };
+                    need_flush = !meshes.can_append_cpu(
+                        &self.device,
+                        next_words,
+                        next_indices,
+                        added_copy_indices,
+                    );
+                }
+                if need_flush {
                     self.flush_unresolved();
                 }
             }
@@ -1337,15 +1384,57 @@ impl Renderer {
                 vertices: Vertices::cpu_mesh(),
             }
         } else {
-            let max_binding = self.device.limits().max_storage_buffer_binding_size;
-            let max_buffer = self.device.limits().max_buffer_size;
-            let next_vbytes =
-                (self.vertices.len().saturating_add(d.words.len()) as u64).saturating_mul(4);
-            let next_ibytes =
-                (self.indices.len().saturating_add(d.indices.len()) as u64).saturating_mul(4);
-            if !self.commands.is_empty() && (next_vbytes > max_binding || next_ibytes > max_buffer)
+            self.ensure_batch_fits(d.words.len(), d.indices.len(), 2);
+            let draw_vbytes = (d.words.len() as u64).saturating_mul(4);
+            let draw_ibytes = (d.indices.len() as u64).saturating_mul(4);
+            if draw_vbytes > self.max_storage_buffer_binding_size
+                || draw_ibytes > self.max_buffer_size
             {
-                self.flush_unresolved();
+                // Single draw exceeds device buffer limits even on an empty batch: emit in
+                // triangle chunks, flushing each chunk so GPU buffers stay within device limits.
+                let stride = 6 + 3 * tg;
+                let max_tris_words = (self.max_storage_buffer_binding_size
+                    / (4 * stride as u64 * 3))
+                    .max(1) as usize;
+                let max_tris_idx = (self.max_buffer_size / 12).max(1) as usize;
+                let max_chunk_indices = max_tris_words.min(max_tris_idx) * 3;
+                let run_ends = &built.run_ends[d.run_ends.clone()];
+                let split_runs = run_ends.len() > 1
+                    && DrawPlan::is_two_pass(state, |at| self.alpha_can_fail(at));
+                let emit_span = |r: &mut Self, span_start: usize, span_end: usize| {
+                    let mut cur = span_start;
+                    while cur < span_end {
+                        let chunk_end = (cur + max_chunk_indices).min(span_end);
+                        let first = r.indices.len() as u32;
+                        for &word_off in &built.indices[cur..chunk_end] {
+                            let dst_off = r.vertices.len() as u32;
+                            let src_start = d.words.start + word_off as usize;
+                            r.vertices
+                                .extend_from_slice(&built.words[src_start..src_start + stride]);
+                            r.indices.push(dst_off);
+                        }
+                        let g = Geometry {
+                            first,
+                            count: (chunk_end - cur) as u32,
+                            vertices: Vertices::default(),
+                        };
+                        r.push_state(state, tg as u32, scissor, &[g], mem);
+                        r.flush_unresolved();
+                        cur = chunk_end;
+                    }
+                };
+                if split_runs {
+                    let mut from = d.indices.start;
+                    for &end in run_ends {
+                        if end > from {
+                            emit_span(self, from, end);
+                        }
+                        from = end;
+                    }
+                } else {
+                    emit_span(self, d.indices.start, d.indices.end);
+                }
+                return;
             }
             let first = self.indices.len() as u32;
             let base = self.vertices.len() as u32;

@@ -1443,7 +1443,9 @@ fn load_as(
         o.u = Contents::Particles(u.into());
         let mut entry = u;
         while let Some(e) = entry {
-            objs.jobj.pending_ptcl.insert(e);
+            if !objs.jobj.pending_ptcl.insert(e) {
+                break;
+            }
             entry = data.ptr(e);
         }
     } else {
@@ -1504,6 +1506,49 @@ pub fn load_joint(objs: &mut Objects, data: &Archives, joint: Option<DataRef>) -
     j
 }
 
+/// Rejects an `INSTANCE` link `from -> target` that would create a cycle in the display graph
+/// (`HSD_JObjDispAll`), without rejecting shared acyclic subtrees and without heap allocation.
+fn assert_no_instance_cycle(objs: &Objects, from: JObjId, target: JObjId) {
+    let mut stack = [target; MAX_JOBJ_LOAD_DEPTH];
+    let mut sp = 1usize;
+    let mut visited = [target; MAX_JOBJ_LOAD_DEPTH];
+    let mut vlen = 1usize;
+    while sp > 0 {
+        sp -= 1;
+        let cur = stack[sp];
+        assert_ne!(cur, from, "cyclic instance joint reference at {from:?}");
+        if objs.jobjs[cur].flags & INSTANCE != 0 {
+            if let Some(next) = objs.jobjs[cur].child
+                && !visited[..vlen].contains(&next)
+            {
+                assert!(
+                    vlen < MAX_JOBJ_LOAD_DEPTH && sp < MAX_JOBJ_LOAD_DEPTH,
+                    "instance joint graph exceeds {MAX_JOBJ_LOAD_DEPTH} joints at {from:?}"
+                );
+                visited[vlen] = next;
+                vlen += 1;
+                stack[sp] = next;
+                sp += 1;
+            }
+        } else {
+            let mut c = objs.jobjs[cur].child;
+            while let Some(x) = c {
+                if !visited[..vlen].contains(&x) {
+                    assert!(
+                        vlen < MAX_JOBJ_LOAD_DEPTH && sp < MAX_JOBJ_LOAD_DEPTH,
+                        "instance joint graph exceeds {MAX_JOBJ_LOAD_DEPTH} joints at {from:?}"
+                    );
+                    visited[vlen] = x;
+                    vlen += 1;
+                    stack[sp] = x;
+                    sp += 1;
+                }
+                c = objs.jobjs[x].next;
+            }
+        }
+    }
+}
+
 /// Points the joint's references and instance at the joints their descriptors name,
 /// `HSD_JObjResolveRefs`.
 #[doc(alias = "HSD_JObjResolveRefs")]
@@ -1520,9 +1565,10 @@ pub fn resolve_refs(
     if objs.jobjs[j].flags & INSTANCE != 0 {
         unref(objs, objs.jobjs[j].child);
         let target = data.ptr(joint.at(8)).and_then(|c| objs.ids.get(c));
-        assert!(target.is_some(), "jobj->child");
-        objs.jobjs[j].child = target;
-        ref_(&mut objs.jobjs, target);
+        let target_id = target.expect("jobj->child");
+        assert_no_instance_cycle(objs, j, target_id);
+        objs.jobjs[j].child = Some(target_id);
+        ref_(&mut objs.jobjs, Some(target_id));
     }
     if let Some(d) = objs.jobjs[j].dobj() {
         dobj::resolve_refs_all(objs, data, Some(d), data.ptr(joint.at(0x10)));
@@ -2480,5 +2526,33 @@ mod tests {
             "unexpected diff path: {}",
             diff.path()
         );
+    }
+
+    #[test]
+    fn instance_cycle_guard_allows_shared_dag_and_rejects_cycles() {
+        let mut objs = Objects::default();
+        let shared = alloc(&mut objs);
+        let a = alloc(&mut objs);
+        let b = alloc(&mut objs);
+        objs.jobjs[a].flags |= INSTANCE;
+        objs.jobjs[b].flags |= INSTANCE;
+        // Two instance joints referencing the same acyclic subtree must pass.
+        assert_no_instance_cycle(&objs, a, shared);
+        objs.jobjs[a].child = Some(shared);
+        assert_no_instance_cycle(&objs, b, shared);
+        objs.jobjs[b].child = Some(shared);
+
+        // Self-cycle `a -> a` must panic.
+        let self_cycle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_no_instance_cycle(&objs, a, a);
+        }));
+        assert!(self_cycle.is_err());
+
+        // Indirect cycle `a -> b -> a` must panic.
+        objs.jobjs[b].child = Some(a);
+        let indirect = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_no_instance_cycle(&objs, a, b);
+        }));
+        assert!(indirect.is_err());
     }
 }

@@ -398,6 +398,9 @@ pub struct Renderer {
     /// ([`Renderer::hold_transforms`], tests).
     transforms_held: Option<(std::sync::mpsc::Receiver<()>, std::time::Duration)>,
     device: wgpu::Device,
+    /// Cached device buffer limits so draw hot paths avoid querying `device.limits()` per draw.
+    max_storage_buffer_binding_size: u64,
+    max_buffer_size: u64,
     /// The queue, its writes to buffers and its submissions in order (on a thread of their
     /// own on the render thread: `submit`).
     queue: submit::Ordered,
@@ -728,6 +731,9 @@ impl Renderer {
                 dedup_shader_compile,
             },
         );
+        let limits = device.limits();
+        let max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
+        let max_buffer_size = limits.max_buffer_size;
         let mut r = Renderer {
             efb_view: targets.efb_view,
             efb_msaa: targets.efb_msaa,
@@ -736,6 +742,8 @@ impl Renderer {
             depth_view: targets.depth_view,
             efb: targets.efb,
             device,
+            max_storage_buffer_binding_size,
+            max_buffer_size,
             queue: submit::Ordered::new(queue),
             uniform_layout,
             texture_layout,

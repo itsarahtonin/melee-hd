@@ -107,9 +107,12 @@ pub struct CameraBoxes {
     /// The array's block in the scene's heap, 0 where the model doesn't know it.
     pub addr: u32,
     /// What each box holds in playback's camera while it's followed apart from this one, by
-    /// box (under Slippi's rules, [`CameraState::followed`]): empty when it isn't. A box reset
-    /// ([`reset_box`]) is reset here too.
+    /// box (under Slippi's rules, [`CameraState::followed`]): kept sized to `boxes.len()` after
+    /// `Camera_Init` so starting/stopping or restoring snapshots across the follow boundary never
+    /// allocates on the heap. Canonicalized to `Eased::default()` when `following` is false.
     pub followed: Vec<Eased>,
+    /// Whether `followed` currently mirrors playback's camera boxes.
+    pub following: bool,
 }
 
 /// What a camera update moves of a camera box: the extents it eases toward their targets
@@ -249,7 +252,9 @@ impl CameraBoxes {
         x.ext.h = x.target_ext.h.clone();
         x.ext.v = x.target_ext.v;
         let ext = x.ext.clone();
-        if let Some(f) = self.followed.get_mut(b.0 as usize) {
+        if self.following
+            && let Some(f) = self.followed.get_mut(b.0 as usize)
+        {
             f.ext = ext;
         }
     }
@@ -681,9 +686,12 @@ impl CameraState {
         let n = n.max(0) as u32;
         // The boxes' array, a block of the scene's heap.
         let addr = crate::hsd::heap::mem_alloc(n * 0x6C);
+        self.followed = None;
         let b = &mut self.boxes;
         b.addr = addr;
         b.boxes = vec![CmSubject::default(); n as usize];
+        b.followed = vec![Eased::default(); n as usize];
+        b.following = false;
         for i in 0..n.saturating_sub(1) {
             b.boxes[i as usize].prev = Some(CameraBoxId(i + 1));
         }
@@ -775,7 +783,9 @@ impl CameraState {
         s.unread_54 = Vec3::ZERO;
         s.unread_60 = Vec3::ZERO;
         let reset = Eased::of(s);
-        if let Some(f) = boxes.followed.get_mut(b.0 as usize) {
+        if boxes.following
+            && let Some(f) = boxes.followed.get_mut(b.0 as usize)
+        {
             *f = reset;
         }
     }
@@ -1852,14 +1862,20 @@ impl CameraState {
     pub fn start_following(&mut self) {
         self.followed = Some(Course::of(&self.cam));
         let b = &mut self.boxes;
-        b.followed.clear();
-        b.followed.extend(b.boxes.iter().map(Eased::of));
+        b.following = true;
+        if b.followed.len() != b.boxes.len() {
+            b.followed.resize(b.boxes.len(), Eased::default());
+        }
+        for (dst, src) in b.followed.iter_mut().zip(&b.boxes) {
+            *dst = Eased::of(src);
+        }
     }
 
     /// Stops following playback's camera: it holds what this one holds.
     pub fn stop_following(&mut self) {
         self.followed = None;
-        self.boxes.followed.clear();
+        self.boxes.following = false;
+        self.boxes.followed.fill(Eased::default());
     }
 }
 
@@ -4162,5 +4178,42 @@ mod playback_camera_tests {
         v.camera.cam.quake_frames_left[QUAKE_LOOP as usize] = 1;
         assert_eq!(tick(&mut v, PAUSE, 0), (false, false, 0));
         assert_eq!(tick(&mut v, STANDARD, 1), (false, false, 0));
+    }
+
+    #[test]
+    fn camera_followed_restore_does_not_allocate_across_follow_boundary() {
+        let mut cam = CameraState::default();
+        cam.init(16);
+        let init_ptr = cam.boxes.followed.as_ptr();
+        let init_cap = cam.boxes.followed.capacity();
+        assert_eq!(cam.boxes.followed.len(), 16);
+        assert!(!cam.boxes.following);
+
+        // Starting and stopping following reuses the pre-allocated buffer in place.
+        cam.start_following();
+        assert_eq!(cam.boxes.followed.as_ptr(), init_ptr);
+        assert_eq!(cam.boxes.followed.capacity(), init_cap);
+        assert!(cam.boxes.following);
+        let followed_snap = cam.clone();
+
+        cam.stop_following();
+        assert_eq!(cam.boxes.followed.as_ptr(), init_ptr);
+        assert_eq!(cam.boxes.followed.capacity(), init_cap);
+        assert!(!cam.boxes.following);
+        let mut stopped_snap = cam.clone();
+        let stopped_ptr = stopped_snap.boxes.followed.as_ptr();
+        let stopped_cap = stopped_snap.boxes.followed.capacity();
+        assert_eq!(stopped_cap, 16);
+
+        // Restoring a followed snapshot into a stopped clone (and back) must not reallocate.
+        stopped_snap.clone_from(&followed_snap);
+        assert_eq!(stopped_snap.boxes.followed.as_ptr(), stopped_ptr);
+        assert_eq!(stopped_snap.boxes.followed.capacity(), stopped_cap);
+        assert!(stopped_snap.boxes.following);
+
+        stopped_snap.clone_from(&cam);
+        assert_eq!(stopped_snap.boxes.followed.as_ptr(), stopped_ptr);
+        assert_eq!(stopped_snap.boxes.followed.capacity(), stopped_cap);
+        assert!(!stopped_snap.boxes.following);
     }
 }

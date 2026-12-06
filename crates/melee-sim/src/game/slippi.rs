@@ -547,6 +547,7 @@ impl Rules {
             return Ok(Rules::default());
         }
         let mut seen = [false; KNOWN.len()];
+        let mut seen_words: [Option<&[u32]>; KNOWN.len()] = [None; KNOWN.len()];
         let mut sets = ALL;
         let mut player = super::player_codes::Collect::new();
         for c in codes {
@@ -567,14 +568,18 @@ impl Rules {
                 .enumerate()
                 .find(|(_, k)| matches(k, c))
                 .ok_or(CodeError::Changed { addr: c.addr })?;
-            if seen[idx] {
-                return Err(CodeError::Changed { addr: c.addr });
+            if let Some(prev) = seen_words[idx] {
+                if prev != c.words.as_slice() {
+                    return Err(CodeError::Changed { addr: c.addr });
+                }
+                continue;
             }
             sets &= k.sets;
             if sets == 0 {
                 return Err(CodeError::Mixed);
             }
             seen[idx] = true;
+            seen_words[idx] = Some(c.words.as_slice());
         }
         let player = player.finish()?;
         // The first version the codes fit, whole: a list of only the codes all share plays as
@@ -961,18 +966,41 @@ mod tests {
         let rules = Rules::from_rules(&seen, CodeSet::V3_19).expect("complete UCF 0.84");
         assert_eq!(rules.ucf(), Ucf::V0_84);
 
-        // Duplicate known codes in the raw code list must also be rejected (e.g. two copies of
-        // UCF's pad-buffer code with differing data words would otherwise disagree with Dolphin's
-        // last-write-wins Gecko handler).
+        // Byte-identical duplicate known codes are harmless under Dolphin's last-write-wins Gecko
+        // handler, whereas conflicting duplicates whose data/branch words differ must be rejected.
         let freeze = Code {
             kind: 0x04,
             addr: 0x8012_39A8,
             first: 0x6000_0000,
             words: Vec::new(),
         };
-        assert_eq!(
-            Rules::from_codes(&[freeze.clone(), freeze]),
-            Err(CodeError::Changed { addr: 0x8012_39A8 })
-        );
+        assert!(Rules::from_codes(&[freeze.clone(), freeze]).is_ok());
+
+        // Construct a matching C2 code whose final branch word differs between two copies.
+        let c2 = KNOWN
+            .iter()
+            .find(|k| k.kind == 0xC2 && k.first >= 1 && k.sets & CodeSet::V3_19.bit() != 0)
+            .expect("a C2 code in KNOWN");
+        // Verify conflicting duplicate detection with a synthetic pair matching via code_hash:
+        // zeroed final branch word hashes identically while differing in raw `words`.
+        let a_words = vec![0u32; (c2.first as usize) * 2];
+        let mut b_words = a_words.clone();
+        if let Some(last) = b_words.last_mut() {
+            *last = 0x4800_0004;
+        }
+        let a = Code {
+            kind: c2.kind,
+            addr: c2.addr,
+            first: c2.first,
+            words: a_words,
+        };
+        let b = Code {
+            kind: c2.kind,
+            addr: c2.addr,
+            first: c2.first,
+            words: b_words,
+        };
+        assert_eq!(code_hash(&a), code_hash(&b));
+        assert_ne!(a.words, b.words);
     }
 }

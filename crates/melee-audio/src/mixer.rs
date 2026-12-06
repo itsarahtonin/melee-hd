@@ -172,20 +172,35 @@ impl Aram {
 
     /// `n` bytes from `src` to `dest` (both within ARAM), as `copy_within` moves them.
     fn copy_within(&mut self, src: usize, dest: usize, n: usize) {
+        if n == 0 || src == dest {
+            return;
+        }
         const STACK_BUF: usize = 0x4000;
-        if n <= STACK_BUF {
-            let mut stack = [0u8; STACK_BUF];
-            let from = &mut stack[..n];
-            self.read_into(src, from);
-            self.write(dest, n, |i, out| {
-                out.copy_from_slice(&from[i..i + out.len()])
-            });
+        let mut stack = [0u8; STACK_BUF];
+        if dest < src || dest >= src + n {
+            // Non-overlapping or shifting down: copy forward chunk by chunk without heap allocs.
+            let mut done = 0;
+            while done < n {
+                let len = (n - done).min(STACK_BUF);
+                let chunk = &mut stack[..len];
+                self.read_into(src + done, chunk);
+                self.write(dest + done, len, |i, out| {
+                    out.copy_from_slice(&chunk[i..i + out.len()])
+                });
+                done += len;
+            }
         } else {
-            let mut heap = vec![0u8; n];
-            self.read_into(src, &mut heap);
-            self.write(dest, n, |i, out| {
-                out.copy_from_slice(&heap[i..i + out.len()])
-            });
+            // Overlapping upward move: copy backward from the end chunk by chunk.
+            let mut rem = n;
+            while rem > 0 {
+                let len = rem.min(STACK_BUF);
+                rem -= len;
+                let chunk = &mut stack[..len];
+                self.read_into(src + rem, chunk);
+                self.write(dest + rem, len, |i, out| {
+                    out.copy_from_slice(&chunk[i..i + out.len()])
+                });
+            }
         }
     }
 }
@@ -2400,19 +2415,23 @@ mod tests {
             "zero-AX-frame audio-identical rollback must not modify PCM"
         );
 
-        // Verify page-spanning overlapping `Aram::copy_within`.
+        // Verify page-spanning overlapping `Aram::copy_within` in both directions and >16 KiB.
         let mut aram = Aram::new();
-        let pat: Vec<u8> = (0..0x3000usize)
+        let pat: Vec<u8> = (0..0x9500usize)
             .map(|i| ((i * 13 + 7) & 0xFF) as u8)
             .collect();
         let src = PAGE - 0x1000;
-        let dest = PAGE - 0x800;
+        let dest_up = PAGE - 0x800;
         aram.write(src, pat.len(), |i, out| {
             out.copy_from_slice(&pat[i..i + out.len()]);
         });
-        aram.copy_within(src, dest, pat.len());
+        aram.copy_within(src, dest_up, pat.len());
         let mut got = vec![0u8; pat.len()];
-        aram.read_into(dest, &mut got);
+        aram.read_into(dest_up, &mut got);
+        assert_eq!(got, pat);
+        // Overlapping downward move back to `src`.
+        aram.copy_within(dest_up, src, pat.len());
+        aram.read_into(src, &mut got);
         assert_eq!(got, pat);
     }
 }

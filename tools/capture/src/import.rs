@@ -937,7 +937,8 @@ impl Importer<'_> {
             first: id(self, "cm_804D6460"),
             last: id(self, "cm_804D6468"),
             addr: base,
-            followed: Vec::new(),
+            followed: vec![Default::default(); n as usize],
+            following: false,
         };
         let cam = Camera::import(&mem, sym("game_camera"), self);
         let copy = self.u32(sym("cm_804D6464"));
