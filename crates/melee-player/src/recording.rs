@@ -182,19 +182,50 @@ impl SaveJob {
     }
 }
 
-fn push_failed(failed: &Mutex<Vec<SaveJob>>, job: SaveJob) {
-    let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
-    if list.len() >= MAX_FAILED_JOBS {
-        list.remove(0);
+fn recover_evicted(job: SaveJob) {
+    match job.try_run_recovery() {
+        Ok(Some(path)) => eprintln!(
+            "failed replay queue full; recovered oldest replay to {}",
+            path.display()
+        ),
+        Ok(None) => {}
+        Err(e) => eprintln!(
+            "failed replay queue full; oldest replay lost (recovery fallback failed: {e})"
+        ),
     }
-    list.push(job);
 }
 
-fn retry_failed_jobs(failed: &Mutex<Vec<SaveJob>>, recovery_fallback: bool) {
+fn push_failed(failed: &Mutex<Vec<SaveJob>>, job: SaveJob) {
+    let evicted = {
+        let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
+        let evicted = if list.len() >= MAX_FAILED_JOBS {
+            Some(list.remove(0))
+        } else {
+            None
+        };
+        list.push(job);
+        evicted
+    };
+    if let Some(old) = evicted {
+        recover_evicted(old);
+    }
+}
+
+fn retry_failed_jobs(
+    failed: &Mutex<Vec<SaveJob>>,
+    pending: Option<&Arc<(Mutex<usize>, Condvar)>>,
+    recovery_fallback: bool,
+) {
+    // Keep recovery work counted as pending BEFORE taking jobs from `failed` so a concurrent
+    // `ReplayDrain::wait` never observes `pending == 0 && failed.is_empty()` mid-write.
+    let _guard = pending.map(PendingGuard::new);
     let jobs = {
         let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut *list)
     };
+    if jobs.is_empty() {
+        return;
+    }
     let mut still_failed = Vec::new();
     for job in jobs {
         match job.try_run() {
@@ -223,14 +254,18 @@ fn retry_failed_jobs(failed: &Mutex<Vec<SaveJob>>, recovery_fallback: bool) {
             }
         }
     }
+    let mut evicted = Vec::new();
     if !still_failed.is_empty() {
         let mut list = failed.lock().unwrap_or_else(|p| p.into_inner());
         for job in still_failed {
             if list.len() >= MAX_FAILED_JOBS {
-                list.remove(0);
+                evicted.push(list.remove(0));
             }
             list.push(job);
         }
+    }
+    for old in evicted {
+        recover_evicted(old);
     }
 }
 
@@ -294,7 +329,7 @@ impl ReplayDrain {
         }
         drop(count);
         if let Some(failed) = self.failed.upgrade() {
-            retry_failed_jobs(&failed, true);
+            retry_failed_jobs(&failed, None, true);
         }
         drained
     }
@@ -383,23 +418,24 @@ impl BackgroundSaver {
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel::<(SaveJob, PendingGuard)>();
             let failed = Arc::clone(&self.failed);
+            let pending = Arc::clone(&self.pending);
             match std::thread::Builder::new()
                 .name("replay saver".into())
                 .spawn(move || {
                     while let Ok((job, _guard)) = rx.recv() {
-                        retry_failed_jobs(&failed, false);
+                        retry_failed_jobs(&failed, Some(&pending), false);
                         if let Some(job) = job.run_with_retries() {
                             push_failed(&failed, job);
                         }
                     }
-                    retry_failed_jobs(&failed, true);
+                    retry_failed_jobs(&failed, Some(&pending), true);
                 }) {
                 Ok(handle) => {
                     self.tx = Some(tx);
                     self.thread = Some(handle);
                 }
                 Err(_) => {
-                    retry_failed_jobs(&self.failed, false);
+                    retry_failed_jobs(&self.failed, Some(&self.pending), false);
                     if let Some(job) = job.run_with_retries() {
                         push_failed(&self.failed, job);
                     }
@@ -410,7 +446,7 @@ impl BackgroundSaver {
         if let Some(tx) = &self.tx
             && let Err(mpsc::SendError((job, _guard))) = tx.send((job, guard))
         {
-            retry_failed_jobs(&self.failed, false);
+            retry_failed_jobs(&self.failed, Some(&self.pending), false);
             if let Some(job) = job.run_with_retries() {
                 push_failed(&self.failed, job);
             }
@@ -420,11 +456,14 @@ impl BackgroundSaver {
     /// Drains all queued replay saves, retries any retained failed saves (with recovery fallback),
     /// and waits for the background thread to finish.
     pub fn finish(&mut self) {
+        // Hold a pending guard across worker shutdown and final recovery so a concurrent
+        // `ReplayDrain::wait` never sees `pending == 0 && failed.is_empty()` mid-recovery.
+        let _shutdown_guard = PendingGuard::new(&self.pending);
         self.tx = None;
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        retry_failed_jobs(&self.failed, true);
+        retry_failed_jobs(&self.failed, Some(&self.pending), true);
     }
 }
 
@@ -712,6 +751,65 @@ mod tests {
         let parsed = melee_slippi::Replay::parse_playback(&std::fs::read(&saved).unwrap()).unwrap();
         assert!(!parsed.frames.is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_queue_eviction_recovers_oldest_to_temp_dir() {
+        let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench/fox-fox-fd.slp");
+        let slp_bytes = std::fs::read(&bench).expect("bench replay");
+        let raw = melee_slippi::replay::raw_events(&slp_bytes)
+            .expect("raw events")
+            .to_vec();
+        let root =
+            std::env::temp_dir().join(format!("melee-hd-bg-saver-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let blocker = root.join("blocked-dir");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // Unique timestamp unlikely to collide with other recovery files.
+        let oldest_local = [2099, 1, 2, 3, 4, 5];
+        let recovered_path = std::env::temp_dir()
+            .join("melee-hd-unsaved-replays")
+            .join("Game_20990102T030405.slp");
+        let _ = std::fs::remove_file(&recovered_path);
+
+        let failed: Mutex<Vec<SaveJob>> = Mutex::new(Vec::new());
+        for i in 0..=MAX_FAILED_JOBS {
+            let local = if i == 0 {
+                oldest_local
+            } else {
+                [2099, 1, 2, 3, 5, i as u32]
+            };
+            let job = SaveJob::Raw {
+                recording: Recording {
+                    dir: blocker.clone(),
+                    compress: false,
+                    started,
+                    local,
+                },
+                raw: raw.clone(),
+                meta: Metadata {
+                    start_at: started,
+                    last_frame: 100,
+                    characters: [const { Vec::new() }; 4],
+                    played_on: "melee-hd".into(),
+                    unlocks: None,
+                    playback_note: None,
+                },
+            };
+            push_failed(&failed, job);
+        }
+        assert_eq!(failed.lock().unwrap().len(), MAX_FAILED_JOBS);
+        assert!(
+            recovered_path.is_file(),
+            "evicted oldest failed job must recover to {}",
+            recovered_path.display()
+        );
+        let _ = std::fs::remove_file(&recovered_path);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
