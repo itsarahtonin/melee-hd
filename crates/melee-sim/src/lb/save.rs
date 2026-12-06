@@ -301,18 +301,25 @@ pub fn alarm_card_probes(now: u64) -> (u64, [bool; 2]) {
 
 thread_local! {
     static LENT: RefCell<Option<CardDevice>> = const { RefCell::new(None) };
+    /// True while a card operation is mutating `LENT` inside [`with_device`]. If an unwind occurs
+    /// while `false`, the lent card image is still consistent and can be restored on unwind.
+    static IN_CARD_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with a copy of the lent card device in its place (a probe's run), the device put
 /// back as it was after.
 pub fn with_card_copy<R>(f: impl FnOnce() -> R) -> R {
-    struct Guard(Option<CardDevice>);
+    struct Guard(Option<CardDevice>, bool);
     impl Drop for Guard {
         fn drop(&mut self) {
             LENT.with(|l| *l.borrow_mut() = self.0.take());
+            IN_CARD_OP.with(|f| f.set(self.1));
         }
     }
-    let _guard = Guard(LENT.with(|l| l.borrow().clone()));
+    let _guard = Guard(
+        LENT.with(|l| l.borrow().clone()),
+        IN_CARD_OP.with(|f| f.get()),
+    );
     f()
 }
 
@@ -324,6 +331,7 @@ impl CardLent {
     pub fn take(dev: &mut Option<CardDevice>) -> CardLent {
         let lent = LENT.with(|l| l.borrow().is_none()) && dev.is_some();
         if lent {
+            IN_CARD_OP.with(|f| f.set(false));
             LENT.with(|l| *l.borrow_mut() = dev.take());
         }
         CardLent(lent)
@@ -331,7 +339,21 @@ impl CardLent {
 
     pub fn give_back(self, dev: &mut Option<CardDevice>) {
         if self.0 {
+            IN_CARD_OP.with(|f| f.set(false));
             *dev = LENT.with(|l| l.borrow_mut().take());
+        }
+        std::mem::forget(self);
+    }
+
+    /// Returns the lent card device to `dev` during unwind only if no card operation was
+    /// interrupted mid-mutation, preserving the last consistent card image for exit persistence.
+    pub fn give_back_on_unwind(self, dev: &mut Option<CardDevice>) {
+        if self.0 {
+            let interrupted = IN_CARD_OP.with(|f| f.replace(false));
+            let taken = LENT.with(|l| l.borrow_mut().take());
+            if !interrupted {
+                *dev = taken;
+            }
         }
         std::mem::forget(self);
     }
@@ -340,6 +362,7 @@ impl CardLent {
 impl Drop for CardLent {
     fn drop(&mut self) {
         if self.0 {
+            IN_CARD_OP.with(|f| f.set(false));
             LENT.with(|l| l.borrow_mut().take());
         }
     }
@@ -382,7 +405,10 @@ fn with_device<R>(f: impl FnOnce(&mut CardDevice) -> R) -> R {
         let dev = l
             .as_mut()
             .expect("a card task without the console's card device (a session lends it)");
-        f(dev)
+        let prev = IN_CARD_OP.with(|flag| flag.replace(true));
+        let out = f(dev);
+        IN_CARD_OP.with(|flag| flag.set(prev));
+        out
     })
 }
 
@@ -1542,5 +1568,46 @@ mod tests {
 
         lent.give_back(&mut dev);
         assert_eq!(dev.unwrap().work_area, 0x8010_0000);
+    }
+
+    #[test]
+    fn give_back_on_unwind_preserves_consistent_card_and_discards_interrupted_op() {
+        // Normal simulation panic outside `with_device`: last consistent card image is preserved.
+        let mut dev = Some(CardDevice {
+            work_area: 0x8012_3400,
+            ..CardDevice::default()
+        });
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let lent = CardLent::take(&mut dev);
+            with_device(|d| d.work_area = 0x8012_5600);
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                panic!("simulated gameplay panic");
+            }))
+            .unwrap_err();
+            lent.give_back_on_unwind(&mut dev);
+            std::panic::resume_unwind(payload);
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(dev.as_ref().map(|d| d.work_area), Some(0x8012_5600));
+        assert!(LENT.with(|l| l.borrow().is_none()));
+        assert!(!IN_CARD_OP.with(|f| f.get()));
+
+        // Panic inside `with_device`: card op was interrupted mid-mutation, so card is discarded.
+        let panicked_in_op = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let lent = CardLent::take(&mut dev);
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_device(|d| {
+                    d.work_area = 0x8099_9900;
+                    panic!("interrupted card mutation");
+                });
+            }))
+            .unwrap_err();
+            lent.give_back_on_unwind(&mut dev);
+            std::panic::resume_unwind(payload);
+        }));
+        assert!(panicked_in_op.is_err());
+        assert!(dev.is_none());
+        assert!(LENT.with(|l| l.borrow().is_none()));
+        assert!(!IN_CARD_OP.with(|f| f.get()));
     }
 }

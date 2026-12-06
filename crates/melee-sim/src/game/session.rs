@@ -783,23 +783,39 @@ impl Session {
         g.audio.console = true;
         g.audio.power_on = self.setup.power_on;
         g.audio.mono = self.setup.sram_flags & SRAM_STEREO == 0;
+        self.with_card(|s| {
+            let lent = s.game.lend_model();
+            let mut r = Running {
+                game: &mut s.game,
+                data: &s.data,
+            };
+            let progressive = s.setup.sram_flags & SRAM_PROGRESSIVE != 0;
+            let develop = s.setup.develop;
+            r.boot_main(
+                &bank,
+                [card_in, card_b_in],
+                (s.setup.dtv, progressive),
+                develop,
+                console,
+            );
+            lent.give_back(&mut s.game.objs.heap);
+        });
+    }
+
+    /// Lends `self.card` for the duration of `f`, returning it on unwind as well if no card
+    /// operation was interrupted mid-mutation so exit persistence never loses a consistent card.
+    fn with_card<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let card = CardLent::take(&mut self.card);
-        let lent = self.game.lend_model();
-        let mut r = Running {
-            game: &mut self.game,
-            data: &self.data,
-        };
-        let progressive = self.setup.sram_flags & SRAM_PROGRESSIVE != 0;
-        let develop = self.setup.develop;
-        r.boot_main(
-            &bank,
-            [card_in, card_b_in],
-            (self.setup.dtv, progressive),
-            develop,
-            console,
-        );
-        lent.give_back(&mut self.game.objs.heap);
-        card.give_back(&mut self.card);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            Ok(out) => {
+                card.give_back(&mut self.card);
+                out
+            }
+            Err(p) => {
+                card.give_back_on_unwind(&mut self.card);
+                std::panic::resume_unwind(p);
+            }
+        }
     }
 
     /// One engine tick of the running scene, its polls taking the controllers' next reads from
@@ -815,31 +831,34 @@ impl Session {
             }
             self.hand_back();
         }
-        let card = CardLent::take(&mut self.card);
-        if self.game.scene.ending != 0 {
-            self.enter_next_scene(console);
-        }
-        if self.aside.is_some() {
-            // The scene entered is a live match's: its first tick is the match's.
-            card.give_back(&mut self.card);
-            return self.live_tick(console);
-        }
-        if console.can_read_disc() {
-            self.ensure_image_preload_reads(console);
-        }
-        let lent = self.game.lend_model();
-        let mut r = Running {
-            game: &mut self.game,
-            data: &self.data,
-        };
-        let (t, render) = with_feed(console, |read| {
-            scene::step_session_tick(&mut r, read, false)
+        let stepped = self.with_card(|s| {
+            if s.game.scene.ending != 0 {
+                s.enter_next_scene(console);
+            }
+            if s.aside.is_some() {
+                return None;
+            }
+            if console.can_read_disc() {
+                s.ensure_image_preload_reads(console);
+            }
+            let lent = s.game.lend_model();
+            let mut r = Running {
+                game: &mut s.game,
+                data: &s.data,
+            };
+            let (t, render) = with_feed(console, |read| {
+                scene::step_session_tick(&mut r, read, false)
+            });
+            // The pad alarm's card probes in the tick, which nothing in it looked at since, as
+            // the alarm's handler left them (`lb_8001C600`, `lbSnap_8001D2BC`).
+            r.card_alarm_probes();
+            lent.give_back(&mut s.game.objs.heap);
+            Some((t, render))
         });
-        // The pad alarm's card probes in the tick, which nothing in it looked at since, as
-        // the alarm's handler left them (`lb_8001C600`, `lbSnap_8001D2BC`).
-        r.card_alarm_probes();
-        lent.give_back(&mut self.game.objs.heap);
-        card.give_back(&mut self.card);
+        let Some((t, render)) = stepped else {
+            // The scene entered is a live match's: its first tick is the match's.
+            return self.live_tick(console);
+        };
         // A song a scene started mid-scene (the sound test's): its reads come after the tick.
         self.read_song(console);
         if console.can_read_disc() {
@@ -2723,17 +2742,18 @@ impl Session {
     /// timeline queues takes the controllers' next read ([`super::vs_match::Match::step_live_tick`]),
     /// the pad alarm's handler probing the console's card slots.
     fn live_tick(&mut self, console: &mut dyn Console) -> (Frame, bool) {
-        let card = CardLent::take(&mut self.card);
-        let lent = self.game.lend_model();
-        let mut r = Running {
-            game: &mut self.game,
-            data: &self.data,
-        };
-        let (t, render) = with_feed(console, |read| {
-            scene::step_session_tick(&mut r, read, false)
+        let (t, render) = self.with_card(|s| {
+            let lent = s.game.lend_model();
+            let mut r = Running {
+                game: &mut s.game,
+                data: &s.data,
+            };
+            let out = with_feed(console, |read| {
+                scene::step_session_tick(&mut r, read, false)
+            });
+            lent.give_back(&mut s.game.objs.heap);
+            out
         });
-        lent.give_back(&mut self.game.objs.heap);
-        card.give_back(&mut self.card);
         let out = Frame {
             events: std::mem::take(&mut self.game.events),
             pads: t.pads,
@@ -2862,30 +2882,30 @@ impl Session {
         if self.aside.is_some() {
             // A live match's, as playback's match renders ([`super::vs_match::Match::render`]);
             // the pass's wait can take the pad alarm.
-            let card = CardLent::take(&mut self.card);
-            let lent = self.game.lend_model();
-            scene::render_screen(&mut Running {
-                game: &mut self.game,
-                data: &self.data,
+            self.with_card(|s| {
+                let lent = s.game.lend_model();
+                scene::render_screen(&mut Running {
+                    game: &mut s.game,
+                    data: &s.data,
+                });
+                lent.give_back(&mut s.game.objs.heap);
             });
-            lent.give_back(&mut self.game.objs.heap);
-            card.give_back(&mut self.card);
             return std::mem::take(&mut self.game.objs.display.draws);
         }
         // The pass's wait can take the pad alarm, whose handler probes the card.
-        let card = CardLent::take(&mut self.card);
-        let lent = self.game.lend_model();
-        let mut r = Running {
-            game: &mut self.game,
-            data: &self.data,
-        };
-        // The pass's wait starts a save a process marked (`lb_8001CC84`).
-        r.card_writer_kick_due();
-        r.game.audio.render_start(r.data);
-        r.card_writer_take();
-        scene::render_screen(&mut r);
-        lent.give_back(&mut self.game.objs.heap);
-        card.give_back(&mut self.card);
+        self.with_card(|s| {
+            let lent = s.game.lend_model();
+            let mut r = Running {
+                game: &mut s.game,
+                data: &s.data,
+            };
+            // The pass's wait starts a save a process marked (`lb_8001CC84`).
+            r.card_writer_kick_due();
+            r.game.audio.render_start(r.data);
+            r.card_writer_take();
+            scene::render_screen(&mut r);
+            lent.give_back(&mut s.game.objs.heap);
+        });
         std::mem::take(&mut self.game.objs.display.draws)
     }
 }

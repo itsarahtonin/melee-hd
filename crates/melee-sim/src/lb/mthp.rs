@@ -164,8 +164,9 @@ pub struct MoviePlayer {
     /// 0x144: the movie has ended; 0x148: the sprite draws it.
     pub ended: i32,
     pub draw: i32,
-    /// Each slot's frame: its place in the file and its read's size.
-    pub ring: Vec<(u32, u32)>,
+    /// Each slot's frame: its place in the file and its read's size (fixed inline ring of
+    /// [`SLOTS`] entries so opening a movie or restoring a snapshot never heap-allocates).
+    pub ring: [(u32, u32); SLOTS as usize],
     /// The frame the planes hold (its place in the file and its record's size), for the
     /// presentation: the planes' bytes are what decoding it makes.
     pub planes: Option<(u32, u32)>,
@@ -483,7 +484,8 @@ impl Audio {
         m.ring_table = buf;
         m.unused_ring = 0;
         let mut at = buf + (m.slots * 4).next_multiple_of(32);
-        m.ring = vec![(0, 0); m.slots as usize];
+        assert_eq!(m.slots, SLOTS);
+        m.ring = [(0, 0); SLOTS as usize];
         if m.waits_for_reads != 0 && m.fills_ring != 0 {
             let mut size = m.header.first_frame_size();
             m.file_offset = m.header.first_frame();

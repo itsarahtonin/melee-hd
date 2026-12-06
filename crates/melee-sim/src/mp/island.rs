@@ -95,6 +95,13 @@ impl Clone for Islands {
             spare,
             addrs,
         } = other;
+        // Avoid allocating unused headroom when populated entries already fit, but when growth is
+        // unavoidable grow straight to the source's pre-reserved capacity in one allocation so
+        // long-lived copy targets (such as `paced::Shown::copy`) do not reallocate repeatedly.
+        if self.arena.capacity() < arena.len() {
+            self.arena
+                .reserve_exact(arena.capacity() - self.arena.len());
+        }
         self.arena.clone_from(arena);
         self.floors = *floors;
         self.ceilings = *ceilings;
@@ -105,6 +112,10 @@ impl Clone for Islands {
         self.dead_floors = *dead_floors;
         self.dead_ceilings = *dead_ceilings;
         self.spare = *spare;
+        if self.addrs.capacity() < addrs.len() {
+            self.addrs
+                .reserve_exact(addrs.capacity() - self.addrs.len());
+        }
         self.addrs.clone_from(addrs);
     }
 }
