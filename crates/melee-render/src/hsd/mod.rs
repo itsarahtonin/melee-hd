@@ -247,11 +247,13 @@ impl ArchiveBaseCache {
 /// Bounded cache of decoded immutable `HSD_VtxDescList` records keyed by
 /// `(archive.serial(), offset)`, with a 1-slot front cache for back-to-back
 /// `setup_array_desc` / `setup_vtx_desc` calls on the same shape.
+type VtxDescSpan = Option<(u32, u16)>;
+
 #[derive(Default)]
 pub(crate) struct VtxDescCache {
-    map: rustc_hash::FxHashMap<(u64, u32), (u32, u16)>,
+    map: rustc_hash::FxHashMap<(u64, u32), VtxDescSpan>,
     attrs: Vec<VtxAttr>,
-    last: Option<((u64, u32), (u32, u16))>,
+    last: Option<((u64, u32), VtxDescSpan)>,
     /// Start index of a transient uncached decode (when `start`/`len` overflowed `u32`/`u16`)
     /// so the next lookup truncates it instead of leaking `attrs`.
     transient_start: Option<usize>,
@@ -277,14 +279,19 @@ pub(crate) fn for_each_vtx_desc(
         let desc_type = u32::from_be_bytes(rec[4..8].try_into().unwrap());
         let array_offset = if desc_type != crate::gx::enums::GX_DIRECT {
             let ptr_off = u32::try_from(off + 0x14).ok()?;
-            data.ptr(DataRef {
+            match data.ptr(DataRef {
                 archive: verts.archive,
                 offset: ptr_off,
-            })
-            .map(|p| {
-                debug_assert_eq!(p.archive, verts.archive);
-                p.offset
-            })
+            }) {
+                Some(p) => {
+                    debug_assert_eq!(p.archive, verts.archive);
+                    if (p.offset as usize) >= bytes.len() {
+                        return None;
+                    }
+                    Some(p.offset)
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -312,29 +319,43 @@ impl VtxDescCache {
             self.attrs.truncate(start);
         }
         let key = (data.get(verts.archive).serial(), verts.offset);
-        if let Some((k, (start, len))) = self.last
+        if let Some((k, cached)) = self.last
             && k == key
         {
-            return Some((start as usize, len as usize));
+            return cached.map(|(s, l)| (s as usize, l as usize));
         }
-        if let Some(&(start, len)) = self.map.get(&key) {
-            self.last = Some((key, (start, len)));
-            return Some((start as usize, len as usize));
-        }
-        if self.map.len() >= MAX_VTX_DESCS {
-            self.map.clear();
-            self.attrs.clear();
-            self.last = None;
+        if let Some(&cached) = self.map.get(&key) {
+            self.last = Some((key, cached));
+            return cached.map(|(s, l)| (s as usize, l as usize));
         }
         let start = self.attrs.len();
         if for_each_vtx_desc(data, verts, |a| self.attrs.push(a)).is_none() {
             self.attrs.truncate(start);
+            if self.map.len() < MAX_VTX_DESCS {
+                self.map.insert(key, None);
+                self.last = Some((key, None));
+            }
             return None;
         }
         let len = self.attrs.len() - start;
+        if self.map.len() >= MAX_VTX_DESCS {
+            self.map.clear();
+            self.last = None;
+            if start > 0 {
+                self.attrs.copy_within(start.., 0);
+                self.attrs.truncate(len);
+            }
+            if let Ok(l) = u16::try_from(len) {
+                self.map.insert(key, Some((0, l)));
+                self.last = Some((key, Some((0, l))));
+            } else {
+                self.transient_start = Some(0);
+            }
+            return Some((0, len));
+        }
         if let (Ok(s), Ok(l)) = (u32::try_from(start), u16::try_from(len)) {
-            self.map.insert(key, (s, l));
-            self.last = Some((key, (s, l)));
+            self.map.insert(key, Some((s, l)));
+            self.last = Some((key, Some((s, l))));
         } else {
             self.transient_start = Some(start);
         }
@@ -814,9 +835,9 @@ mod vtx_desc_cache_tests {
         assert_eq!(cache.slice(s2)[0].stride, 24);
         assert_eq!(cache.slice(s2)[0].array_offset, Some(0x40));
 
-        // Filling past MAX_VTX_DESCS clears on the next miss and stays bounded.
+        // Filling past MAX_VTX_DESCS clears on the next valid miss and stays bounded.
         for i in 0..MAX_VTX_DESCS {
-            cache.map.insert((u64::MAX, i as u32), (0, 0));
+            cache.map.insert((u64::MAX, i as u32), Some((0, 0)));
         }
         let mut a3 = Archives::default();
         let id3 = a3.add(make_vtx_archive(16, 0x38));
@@ -880,8 +901,52 @@ mod vtx_desc_cache_tests {
                 )
                 .is_none()
         );
+        // 3. Indexed descriptor whose array relocation target lies outside the archive data block.
+        let id_oob_target = archives.add(make_vtx_archive(12, 0xFFFF_F000));
+        assert!(
+            cache
+                .get_or_decode(
+                    &archives,
+                    DataRef {
+                        archive: id_oob_target,
+                        offset: 0
+                    }
+                )
+                .is_none()
+        );
+        // All malformed keys are negative-cached without retaining partial attrs.
         assert!(cache.attrs.is_empty());
-        assert!(cache.map.is_empty());
+        assert_eq!(cache.map.len(), 3);
+        assert!(cache.map.values().all(Option::is_none));
+        // Repeated lookup hits the negative cache cleanly.
+        assert!(
+            cache
+                .get_or_decode(
+                    &archives,
+                    DataRef {
+                        archive: id_unterm,
+                        offset: 0
+                    }
+                )
+                .is_none()
+        );
+        // A failing decode against a full cache must not evict valid entries.
+        for i in 0..MAX_VTX_DESCS {
+            cache.map.insert((u64::MAX, i as u32), Some((0, 0)));
+        }
+        let id_partial2 = archives.add(make_raw_dat(&partial));
+        assert!(
+            cache
+                .get_or_decode(
+                    &archives,
+                    DataRef {
+                        archive: id_partial2,
+                        offset: 0
+                    }
+                )
+                .is_none()
+        );
+        assert!(cache.map.len() >= MAX_VTX_DESCS);
     }
 
     #[test]

@@ -807,7 +807,7 @@ impl<'a> Ctx<'a> {
                                 },
                             )
                         });
-                        ab + off
+                        ab.checked_add(off).unwrap_or(0)
                     }
                     None => 0,
                 };
@@ -1237,7 +1237,7 @@ impl<'a> Ctx<'a> {
                                 },
                             )
                         });
-                        ab + off
+                        ab.checked_add(off).unwrap_or(0)
                     }
                     None => 0,
                 };
