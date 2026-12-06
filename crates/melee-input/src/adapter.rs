@@ -181,9 +181,10 @@ impl Phob {
     fn step(&mut self, now: Instant) -> (f32, f32) {
         let elapsed_ms = if let Some(last) = self.last {
             let ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
+            let avg_ms = ms.clamp(0.5, 16.0);
             self.interval = Some(match self.interval {
-                Some(avg) => avg + (ms - avg) / 32.0,
-                None => ms,
+                Some(avg) => avg + (avg_ms - avg) / 32.0,
+                None => avg_ms,
             });
             ms.clamp(0.0, 1000.0) as f32
         } else {
@@ -242,6 +243,21 @@ impl Shared {
                 if let Some(phob) = &mut self.phob[i] {
                     phob.reset();
                 }
+            }
+            // X, Y and Start held alone for three seconds take the origin again, as on the
+            // console. Commit the origin change right before processing so raw axes and PhobGCC
+            // outputs share one coherent origin on the same report.
+            if button == X | Y | START_BUTTON {
+                match port.combo {
+                    None => port.combo = Some(now),
+                    Some(t) if now.saturating_duration_since(t) >= Duration::from_secs(3) => {
+                        port.origin = raw;
+                        port.combo = None;
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                port.combo = None;
             }
             let origin = port.origin;
             if let Some(phob) = &mut self.phob[i] {
@@ -595,20 +611,6 @@ impl Adapter {
                     origin: raw,
                     combo: None,
                 };
-            }
-            // X, Y and Start held alone for three seconds take the origin again, as on the
-            // console.
-            if button == X | Y | START_BUTTON {
-                match port.combo {
-                    None => port.combo = Some(Instant::now()),
-                    Some(t) if t.elapsed() >= Duration::from_secs(3) => {
-                        port.origin = raw;
-                        port.combo = None;
-                    }
-                    Some(_) => {}
-                }
-            } else {
-                port.combo = None;
             }
             let base = status(button, raw, port.origin);
             out[i] = Some(base);
