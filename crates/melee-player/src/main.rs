@@ -4354,9 +4354,13 @@ impl App {
             return false;
         };
         let prev_active = p.take_active();
-        let loaded = p
-            .poll()
-            .or_else(|| p.comm.settings.queue_mode().then(|| p.poll()).flatten());
+        let loaded = p.poll_candidate().or_else(|| {
+            p.comm
+                .settings
+                .queue_mode()
+                .then(|| p.poll_candidate())
+                .flatten()
+        });
         let Some(loaded) = loaded else {
             p.restore_active(prev_active);
             s.cli = Some(p);

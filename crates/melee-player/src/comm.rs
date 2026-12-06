@@ -839,10 +839,13 @@ impl Comm {
     /// again at the next look). Once loaded it's no longer new.
     #[cfg(test)]
     pub fn load_game(&mut self) -> Option<Replay> {
-        self.load_game_live().map(|(r, _)| r)
+        match self.load_game_live() {
+            LoadOutcome::Loaded(pair) => Some(pair.0),
+            LoadOutcome::Pending | LoadOutcome::TerminalFailed => None,
+        }
     }
 
-    fn load_game_live(&mut self) -> Option<(Replay, Option<LiveParser>)> {
+    fn load_game_live(&mut self) -> LoadOutcome {
         const IO_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
         let path = self.replay_path().to_owned();
         let now = Instant::now();
@@ -864,12 +867,14 @@ impl Comm {
                 match &cache.kind {
                     // An unchanged rejected file stays cached until its size, mtime, or file
                     // identity changes (avoiding periodic re-reads of large corrupt replays).
-                    BootCacheKind::Failed => return None,
-                    BootCacheKind::Io { retry_at } if now < *retry_at => return None,
+                    BootCacheKind::Failed => return LoadOutcome::TerminalFailed,
+                    BootCacheKind::Io { retry_at } if now < *retry_at => {
+                        return LoadOutcome::Pending;
+                    }
                     BootCacheKind::Io { .. } => {}
                     BootCacheKind::Deferred { since, .. } => {
                         if now.saturating_duration_since(*since) <= PATIENCE {
-                            return None;
+                            return LoadOutcome::Pending;
                         }
                         if let Some(BootCache {
                             stamp,
@@ -895,7 +900,7 @@ impl Comm {
                         last_id_check: now,
                         kind: BootCacheKind::Failed,
                     });
-                    return None;
+                    return LoadOutcome::TerminalFailed;
                 }
             }
         } else {
@@ -921,7 +926,7 @@ impl Comm {
                     } else {
                         self.defer_wait = None;
                     }
-                    return None;
+                    return LoadOutcome::Pending;
                 }
                 Err(LiveReadError::Failed { stamp }) => {
                     let mut check_now = now;
@@ -934,10 +939,11 @@ impl Comm {
                             last_id_check: now,
                             kind: BootCacheKind::Failed,
                         });
+                        return LoadOutcome::TerminalFailed;
                     } else {
                         self.defer_wait = None;
+                        return LoadOutcome::Pending;
                     }
-                    return None;
                 }
                 Err(LiveReadError::Io) => {
                     // Use path metadata (never reopening) so Windows sharing violations or Unix
@@ -953,26 +959,26 @@ impl Comm {
                         } else {
                             BootCacheKind::Failed
                         };
+                        let terminal = matches!(kind, BootCacheKind::Failed);
                         self.defer_wait = Some(BootCache {
                             path,
                             stamp: s,
                             last_id_check: now,
                             kind,
                         });
+                        return if terminal {
+                            LoadOutcome::TerminalFailed
+                        } else {
+                            LoadOutcome::Pending
+                        };
                     } else {
                         self.defer_wait = None;
+                        return LoadOutcome::Pending;
                     }
-                    return None;
                 }
             }
         };
-        self.previous_replay = path.clone();
-        self.previous_command = self.settings.command_id.clone();
-        if self.settings.queue_mode()
-            && let Some(w) = self.settings.queue.front()
-        {
-            self.previous_index = Some(w.index);
-        }
+        self.mark_current_seen(&path);
         let watch = match self.settings.queue.front() {
             Some(w) if self.settings.queue_mode() => w.clone(),
             _ => Watch {
@@ -983,20 +989,25 @@ impl Comm {
                 ..Watch::default()
             },
         };
-        if self.settings.output_overlay_files {
-            // Beside the program, in a `Slippi` folder that must exist already, as the playback
-            // Dolphin writes them.
-            if let Some(dir) = std::env::current_exe()
-                .ok()
-                .and_then(|e| e.parent().map(|d| d.join("Slippi")))
-            {
-                let _ = std::fs::write(dir.join("out-station.txt"), &watch.game_station);
-                let _ = std::fs::write(dir.join("out-time.txt"), &watch.game_start_at);
-            }
-        }
         self.current = watch;
-        Some((replay, parser))
+        LoadOutcome::Loaded(Box::new((replay, parser)))
     }
+
+    fn mark_current_seen(&mut self, path: &str) {
+        self.previous_replay = path.to_owned();
+        self.previous_command = self.settings.command_id.clone();
+        if self.settings.queue_mode()
+            && let Some(w) = self.settings.queue.front()
+        {
+            self.previous_index = Some(w.index);
+        }
+    }
+}
+
+enum LoadOutcome {
+    Loaded(Box<(Replay, Option<LiveParser>)>),
+    Pending,
+    TerminalFailed,
 }
 
 /// A replay file, `.slp` or `.slpz`.
@@ -1267,7 +1278,7 @@ impl Player {
     /// the candidate replay fails.
     pub(crate) fn take_active(&mut self) -> ActiveState {
         ActiveState {
-            current: self.comm.current.clone(),
+            current: std::mem::take(&mut self.comm.current),
             printing: self.printing,
             hard_ffw: self.hard_ffw,
             latest: self.latest,
@@ -1313,34 +1324,72 @@ impl Player {
         self.metadata_last_stat = prev.metadata_last_stat;
     }
 
-    /// The playback scene's look for a replay (`prepareIsFileReady`): the next replay the comm
-    /// file names, loaded, its lines printed; else the queue moves on.
-    pub fn poll(&mut self) -> Option<Loaded> {
-        if !self.comm.is_new_replay() {
-            self.comm.next_replay(&mut *self.out);
-            return None;
+    /// Polls for the next playable candidate replay without publishing `--cout` headers or stream
+    /// overlay files yet; callers that boot a session must invoke [`Player::commit_start`] once
+    /// boot succeeds so rejected candidates never leak to external consumers. In queue mode,
+    /// permanently unreadable entries (`TerminalFailed`) are skipped so later queued replays are
+    /// not stranded.
+    pub fn poll_candidate(&mut self) -> Option<Loaded> {
+        loop {
+            if !self.comm.is_new_replay() {
+                self.comm.next_replay(&mut *self.out);
+                return None;
+            }
+            let (replay, parser) = match self.comm.load_game_live() {
+                LoadOutcome::Loaded(pair) => *pair,
+                LoadOutcome::Pending => return None,
+                LoadOutcome::TerminalFailed => {
+                    if self.comm.settings.queue_mode() {
+                        let bad = self.comm.replay_path().to_owned();
+                        eprintln!("skipping unreadable queued replay {bad}");
+                        self.comm.mark_current_seen(&bad);
+                        self.comm.next_replay(&mut *self.out);
+                        continue;
+                    }
+                    return None;
+                }
+            };
+            self.live_parser = parser;
+            self.live_replaced = false;
+            self.live_failed_stat = None;
+            self.live_too_large_len = None;
+            self.live_wait = None;
+            self.ready_for = None;
+            self.last_consumed = None;
+            self.timed_out_at = None;
+            self.live_mirror = self.comm.settings.mirror();
+            self.boot_fp = Some(crate::session::replay_fp(&replay));
+            self.boot_unlocks = replay.unlocks;
+            self.started_live = replay.raw_live;
+            self.metadata_grace_since = None;
+            self.metadata_timed_out = false;
+            self.metadata_last_stat = None;
+            let watch = self.comm.current.clone();
+            self.latest = latest_index(&replay);
+            // `resetPlayback`, then the game's start (`prepareGameInfo`): reset fast-forward for
+            // each new replay; mirror mode starts fast-forwarding.
+            self.hard_ffw = self.comm.settings.mirror();
+            return Some(Loaded { replay, watch });
         }
-        let (replay, parser) = self.comm.load_game_live()?;
-        self.live_parser = parser;
-        self.live_replaced = false;
-        self.live_failed_stat = None;
-        self.live_too_large_len = None;
-        self.live_wait = None;
-        self.ready_for = None;
-        self.last_consumed = None;
-        self.timed_out_at = None;
-        self.live_mirror = self.comm.settings.mirror();
-        self.boot_fp = Some(crate::session::replay_fp(&replay));
-        self.boot_unlocks = replay.unlocks;
-        self.started_live = replay.raw_live;
-        self.metadata_grace_since = None;
-        self.metadata_timed_out = false;
-        self.metadata_last_stat = None;
-        let watch = self.comm.current.clone();
-        self.latest = latest_index(&replay);
+    }
+
+    /// Publishes stream overlay files (`Slippi/out-station.txt`, `out-time.txt`) and `--cout`
+    /// playback headers for a candidate replay after match boot succeeds.
+    pub fn commit_start(&mut self, watch: &Watch, lras: bool) {
+        if self.comm.settings.output_overlay_files {
+            // Beside the program, in a `Slippi` folder that must exist already, as the playback
+            // Dolphin writes them.
+            if let Some(dir) = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|d| d.join("Slippi")))
+            {
+                let _ = std::fs::write(dir.join("out-station.txt"), &watch.game_station);
+                let _ = std::fs::write(dir.join("out-time.txt"), &watch.game_start_at);
+            }
+        }
         if self.cout {
             line(&mut *self.out, &format!("[FILE_PATH] {}", watch.path));
-            if matches!(game_end_method(&replay), 0 | 7) {
+            if lras {
                 line(&mut *self.out, "[LRAS]");
             }
             line(
@@ -1353,10 +1402,20 @@ impl Player {
                 &format!("[PLAYBACK_END_FRAME] {}", watch.end_frame),
             );
         }
-        // `resetPlayback`, then the game's start (`prepareGameInfo`): reset fast-forward for each
-        // new replay; mirror mode starts fast-forwarding.
-        self.hard_ffw = self.comm.settings.mirror();
-        Some(Loaded { replay, watch })
+    }
+
+    /// Whether `replay` ended via LRAS (used by [`Player::commit_start`]).
+    pub fn is_lras(replay: &Replay) -> bool {
+        matches!(game_end_method(replay), 0 | 7)
+    }
+
+    /// The playback scene's look for a replay (`prepareIsFileReady`): the next replay the comm
+    /// file names, loaded, its lines printed; else the queue moves on.
+    #[cfg(test)]
+    pub fn poll(&mut self) -> Option<Loaded> {
+        let loaded = self.poll_candidate()?;
+        self.commit_start(&loaded.watch, Self::is_lras(&loaded.replay));
+        Some(loaded)
     }
 
     /// Whether the answer to a read of frame `index` ends the replay: it's past the end frame,
@@ -3195,5 +3254,43 @@ mod tests {
             !p.comm.is_new_replay(),
             "rejected candidate B must stay marked as seen so it is not retried in a loop"
         );
+    }
+
+    #[test]
+    fn poll_candidate_defers_cout_until_commit_and_skips_corrupt_queue_entry() {
+        let mut f = File::new("candidate-and-queue");
+        let a_raw = f.replay("a.slp");
+        let c_raw = f.replay("c.slp");
+        let bad_path = f.dir.join("bad.slp");
+        std::fs::write(&bad_path, b"not a valid slippi replay").unwrap();
+        let bad_raw = bad_path.display().to_string();
+
+        let (a_str, bad_str, c_str) = (json_str(&a_raw), json_str(&bad_raw), json_str(&c_raw));
+        f.write(&format!(
+            r#"{{"mode":"queue","queue":[{{"path":"{a_str}"}},{{"path":"{bad_str}"}},{{"path":"{c_str}"}}]}}"#
+        ));
+
+        let lines = Lines::default();
+        let mut p = Player::new(f.comm(), true, Box::new(lines.clone()));
+        let loaded_a = p.poll_candidate().expect("queue entry A loads");
+        assert!(
+            lines.take().is_empty(),
+            "poll_candidate must not print --cout headers before match boot commits"
+        );
+        p.commit_start(&loaded_a.watch, Player::is_lras(&loaded_a.replay));
+        assert!(lines.take().contains(&format!("[FILE_PATH] {a_raw}")));
+
+        // After A finishes, advance queue: corrupt B is skipped immediately and valid C loads.
+        assert!(p.poll_candidate().is_none()); // pops A
+        let loaded_c = p
+            .poll_candidate()
+            .expect("corrupt queue entry B must be skipped so valid C loads");
+        assert_eq!(loaded_c.watch.path, c_raw);
+        assert!(
+            lines.take().is_empty(),
+            "skipped corrupt entry and uncommitted C must emit no --cout headers"
+        );
+        p.commit_start(&loaded_c.watch, Player::is_lras(&loaded_c.replay));
+        assert!(lines.take().contains(&format!("[FILE_PATH] {c_raw}")));
     }
 }

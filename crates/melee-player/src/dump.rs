@@ -1030,8 +1030,83 @@ pub struct Dump {
     failed: bool,
 }
 
+/// Normalizes `path` against the current directory and canonicalizes its deepest existing ancestor
+/// so two paths referring to the same destination (including `..`, `.`, and symlinked parent dirs)
+/// resolve to comparable paths even before the file exists.
+fn resolve_dest(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut norm = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&norm) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = norm.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for name in tail.into_iter().rev() {
+                base.push(name);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    norm
+}
+
+/// Whether two dump destinations refer to the same file path (including existing filesystem
+/// aliases and platform case-folding).
+fn paths_coincide(a: &Path, b: &Path) -> bool {
+    let ra = resolve_dest(a);
+    let rb = resolve_dest(b);
+    if ra == rb {
+        return true;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if ra
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&rb.to_string_lossy())
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if let (Ok(ma), Ok(mb)) = (std::fs::metadata(&ra), std::fs::metadata(&rb)) {
+        use std::os::unix::fs::MetadataExt as _;
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return true;
+        }
+    }
+    false
+}
+
 impl Dump {
     pub fn new(config: Config) -> Result<Dump, String> {
+        if let (Some(video), Some(audio)) = (&config.frames, &config.audio)
+            && paths_coincide(video, audio)
+        {
+            return Err(format!(
+                "video dump {} and audio dump {} resolve to the same file",
+                video.display(),
+                audio.display()
+            ));
+        }
         let wav = match &config.audio {
             Some(p) => Some(Wav::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
             None => None,
@@ -1417,6 +1492,33 @@ mod tests {
         assert_eq!(raw.len(), 44 + 8);
         assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 36 + 8);
         assert_eq!(u32::from_le_bytes(raw[40..44].try_into().unwrap()), 8);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dump_rejects_coincident_video_and_audio_destinations_without_truncating() {
+        let d = scratch("coincident-dest");
+        let audio = d.join("same.wav");
+        std::fs::write(&audio, b"keep-me").unwrap();
+        let aliased = d.join(".").join("sub").join("..").join("same.wav");
+        let cfg = Config {
+            frames: Some(aliased),
+            audio: Some(audio.clone()),
+            format: "avi".to_owned(),
+            codec: String::new(),
+            ffv1: false,
+            bitrate_kbps: 2500,
+            scale: None,
+        };
+        let err = Dump::new(cfg)
+            .err()
+            .expect("coincident destinations must be rejected");
+        assert!(err.contains("same file"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read(&audio).unwrap(),
+            b"keep-me",
+            "rejected coincident dump must not truncate existing file"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

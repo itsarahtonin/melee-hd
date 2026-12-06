@@ -61,7 +61,7 @@ pub fn first_replay(
 ) -> Option<Loaded> {
     let mut said = !say;
     loop {
-        if let Some(l) = player.poll() {
+        if let Some(l) = player.poll_candidate() {
             return Some(l);
         }
         if !said {
@@ -83,11 +83,14 @@ pub fn first_replay(
 pub fn session_for(
     args: &Args,
     loaded: Loaded,
-    player: Player,
+    mut player: Player,
 ) -> Result<Session, (String, Box<Player>)> {
-    let path = loaded.watch.path.clone();
+    let watch = loaded.watch;
+    let lras = Player::is_lras(&loaded.replay);
+    let path = watch.path.clone();
     match Session::start_with(args, Some((loaded.replay, path))) {
         Ok(mut s) => {
+            player.commit_start(&watch, lras);
             s.cli = Some(Box::new(player));
             Ok(s)
         }
