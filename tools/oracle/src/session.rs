@@ -389,16 +389,18 @@ impl PadIndex {
             h ^ (h >> 33)
         }
         let mut buckets: Vec<u32> = vec![0; 64];
-        let mut unique_keys: Vec<PadKey> = Vec::new();
+        // Intern directly into the final `(PadKey, start, end)` records so flattening never holds
+        // two copies of every 44-byte `PadKey` on high-cardinality recordings.
+        let mut keys: Vec<(PadKey, u32, u32)> = Vec::new();
         let mut runs: Vec<(u32, u32, u32)> = Vec::new();
         for (i, pad) in reads[..capped_len].iter().enumerate() {
             let key = pad_key(pad);
-            if unique_keys.len() * 2 >= buckets.len() {
+            if keys.len() * 2 >= buckets.len() {
                 let new_cap = buckets.len() * 2;
                 let mask = new_cap - 1;
                 let mut next = vec![0u32; new_cap];
-                for (id, existing) in unique_keys.iter().enumerate() {
-                    let mut slot = hash_key(existing) as usize & mask;
+                for (id, existing) in keys.iter().enumerate() {
+                    let mut slot = hash_key(&existing.0) as usize & mask;
                     while next[slot] != 0 {
                         slot = (slot + 1) & mask;
                     }
@@ -411,13 +413,13 @@ impl PadIndex {
             let key_id = loop {
                 let entry = buckets[slot];
                 if entry == 0 {
-                    let id = unique_keys.len() as u32;
-                    unique_keys.push(key);
+                    let id = keys.len() as u32;
+                    keys.push((key, 0, 0));
                     buckets[slot] = id + 1;
                     break id;
                 }
                 let id = entry - 1;
-                if unique_keys[id as usize] == key {
+                if keys[id as usize].0 == key {
                     break id;
                 }
                 slot = (slot + 1) & mask;
@@ -445,12 +447,11 @@ impl PadIndex {
             last_run.2 = max_read as u32;
         }
         runs.sort_unstable();
-        let mut keys: Vec<(PadKey, u32, u32)> = Vec::with_capacity(unique_keys.len());
         let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
         let mut prev_id: Option<u32> = None;
         for (key_id, lo, hi) in runs {
+            let entry = &mut keys[key_id as usize];
             if prev_id == Some(key_id) {
-                let entry = keys.last_mut().expect("existing key");
                 let prev = ranges.last_mut().expect("existing range");
                 if prev.1.saturating_add(1) >= lo {
                     prev.1 = prev.1.max(hi);
@@ -461,7 +462,8 @@ impl PadIndex {
             } else {
                 let start = ranges.len() as u32;
                 ranges.push((lo, hi));
-                keys.push((unique_keys[key_id as usize], start, ranges.len() as u32));
+                entry.1 = start;
+                entry.2 = ranges.len() as u32;
                 prev_id = Some(key_id);
             }
         }

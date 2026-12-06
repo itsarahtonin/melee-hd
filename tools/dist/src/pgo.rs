@@ -626,19 +626,38 @@ mod tests {
                 .unwrap()
                 .contains("sha256")
         );
-        // Standard NIST SHA-256 test vectors ("", "abc").
+        // Standard NIST SHA-256 test vectors ("", "abc", 448-bit two-block padding boundary,
+        // exact 64-byte block, and multi-read >64 KiB file).
         let dir = scratch("sha256");
-        let empty = dir.join("empty");
-        std::fs::write(&empty, b"").unwrap();
-        assert_eq!(
-            sha256_file(&empty).unwrap(),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        let check_sha = |name: &str, bytes: &[u8], expected: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(sha256_file(&p).unwrap(), expected, "{name}");
+        };
+        check_sha(
+            "empty",
+            b"",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         );
-        let abc = dir.join("abc");
-        std::fs::write(&abc, b"abc").unwrap();
-        assert_eq!(
-            sha256_file(&abc).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        check_sha(
+            "abc",
+            b"abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        );
+        check_sha(
+            "448bit",
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        );
+        check_sha(
+            "64bytes",
+            &[b'a'; 64],
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+        );
+        check_sha(
+            "100k_a",
+            &vec![b'a'; 100_000],
+            "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee",
         );
         let _ = std::fs::remove_dir_all(&dir);
         assert!(Record::parse("commit = x\n").is_err());

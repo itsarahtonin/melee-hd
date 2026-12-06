@@ -831,10 +831,26 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
             let text = std::fs::read_to_string(&record_path)
                 .map_err(|e| format!("{}: {e}", record_path.display()))?;
             let record = pgo::Record::parse(&text)?;
-            let profile = dir.join(&profile_name);
-            if !profile.is_file() {
-                return Err(format!("no profile at {}", profile.display()));
+            let src_profile = dir.join(&profile_name);
+            if !src_profile.is_file() {
+                return Err(format!("no profile at {}", src_profile.display()));
             }
+            // In unlocked fallback mode (read-only directory where `.pgo.lock` could not be
+            // created), stage a private copy under `target/pgo/` before verifying its digest so a
+            // concurrent producer cannot replace the profile underneath rustc invocations.
+            let profile = if shared_pgo_lock.is_none() {
+                let staged = base.join(format!("use-{profile_name}"));
+                std::fs::copy(&src_profile, &staged).map_err(|e| {
+                    format!(
+                        "staging {} -> {}: {e}",
+                        src_profile.display(),
+                        staged.display()
+                    )
+                })?;
+                staged
+            } else {
+                src_profile
+            };
             let sha256 = record
                 .sha256
                 .as_ref()
