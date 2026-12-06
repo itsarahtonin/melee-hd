@@ -89,6 +89,13 @@ fn fs_copy(i: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(textureLoad(frame, c, 0).rgb, 1.0);
 }
 
+/// Solid black pixel for preset bracket passes so Metal executes vertex/fragment stage boundaries
+/// when recording timestamp queries.
+@fragment
+fn fs_black() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
 // The CRT's gamma: the frame's values light the screen as their power.
 const GAMMA: f32 = 2.2;
 // The beam's width (a Gaussian's sigma, in lines) for black and for full brightness.

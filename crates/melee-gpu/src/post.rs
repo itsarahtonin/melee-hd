@@ -147,6 +147,7 @@ pub struct Post {
     sharpen_mid: wgpu::RenderPipeline,
     crt: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
+    clear_mid: wgpu::RenderPipeline,
     mid: Option<MidTexture>,
     /// With a screen filter: the picture filtered down, sharpened, and drawn by the preset.
     screen_mids: [Option<MidTexture>; 3],
@@ -291,6 +292,36 @@ impl Post {
                 cache,
             })
         };
+        let empty_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post clear"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let clear_mid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fs_black"),
+            layout: Some(&empty_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_black"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: MID_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache,
+        });
         Post {
             down: pipeline("fs_down", format),
             down_mid: pipeline("fs_down", MID_FORMAT),
@@ -300,6 +331,7 @@ impl Post {
             sharpen_mid: pipeline("fs_sharpen", MID_FORMAT),
             crt: pipeline("fs_crt", format),
             copy: pipeline("fs_copy", format),
+            clear_mid,
             layout,
             sampler,
             params: [params(), params(), params()],
@@ -741,13 +773,19 @@ impl Post {
             clear_pass(
                 encoder,
                 &out_view,
+                &self.clear_mid,
                 time.as_ref().map(PassTime::begin_writes),
             );
             if !self
                 .preset
                 .draw(encoder, &source_tex, &out_view, MID_FORMAT, w, h)
             {
-                clear_pass(encoder, &out_view, time.as_ref().map(PassTime::end_writes));
+                clear_pass(
+                    encoder,
+                    &out_view,
+                    &self.clear_mid,
+                    time.as_ref().map(PassTime::end_writes),
+                );
                 return false;
             }
             self.set_params(queue, 2, [1.0; 2], [x, y], [w as f32, h as f32], 0.0);
@@ -917,13 +955,17 @@ fn pass_into(
     pass.draw(0..3, 0..1);
 }
 
-/// A pass that only clears `view` to black, writing `timestamp_writes`.
+/// A pass that clears `view` to black, writing `timestamp_writes`. When timestamps are requested,
+/// draws a 1x1 black pixel so Apple Metal executes vertex/fragment stage boundaries and populates
+/// the counter sample buffer.
 fn clear_pass(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
+    clear_mid: &wgpu::RenderPipeline,
     timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let timed = timestamp_writes.is_some();
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("preset"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,
@@ -937,6 +979,11 @@ fn clear_pass(
         timestamp_writes,
         ..Default::default()
     });
+    if timed {
+        pass.set_scissor_rect(0, 0, 1, 1);
+        pass.set_pipeline(clear_mid);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 /// An RGBA8 texture's pixels, read back.

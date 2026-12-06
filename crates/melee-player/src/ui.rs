@@ -259,8 +259,9 @@ impl Painter {
         let mut buffers = self
             .renderer
             .update_buffers(device, queue, &mut encoder, &jobs, &screen);
-        // The overlay's pass is timed with the frame it's drawn over; the panel's alone aren't.
-        let time = if self.clear {
+        // The overlay's pass is timed with the frame it's drawn over; the panel's alone and empty
+        // overlay passes aren't (on Metal a drawless pass writes no stage-boundary timestamps).
+        let time = if self.clear || jobs.is_empty() {
             None
         } else {
             gpu.timer

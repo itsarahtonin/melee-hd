@@ -530,14 +530,14 @@ impl GpuTimer {
 }
 
 /// A frame's time from its passes' stages and their timestamps (start and end, a pass's pair);
-/// none if a timestamp is missing or out of order.
+/// none if a timestamp is missing, a Metal counter error sentinel (`u64::MAX`), or out of order.
 fn frame_of(passes: &[Stage], ticks: &[u64], period: f64) -> Option<FrameGpu> {
     let d = |t: u64| Duration::from_secs_f64(t as f64 * period * 1e-9);
     let mut f = FrameGpu::default();
     let (mut first, mut last) = (u64::MAX, 0);
     for (stage, t) in passes.iter().zip(ticks.as_chunks::<2>().0) {
         let [start, end] = *t;
-        if start == 0 || end < start {
+        if start == 0 || start == u64::MAX || end == u64::MAX || end < start {
             return None;
         }
         f.stages[*stage as usize] += d(end - start);
@@ -553,6 +553,52 @@ fn frame_of(passes: &[Stage], ticks: &[u64], period: f64) -> Option<FrameGpu> {
 mod tests {
     use super::*;
 
+    /// Minimal pipeline that draws one fullscreen triangle so Apple Metal executes vertex and
+    /// fragment stages and records `StartOfVertex` / `EndOfFragment` timestamps.
+    fn dummy_draw_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu time test"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n\
+                 let q = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
+                 return vec4<f32>(q * 2.0 - 1.0, 0.0, 1.0);\n\
+                 }\n\
+                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }\n"
+                    .into(),
+            ),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gpu time test"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gpu time test"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
     #[test]
     fn a_frame_sums_its_passes_by_stage() {
         let passes = [Stage::Scene, Stage::EfbCopy, Stage::Scene, Stage::Xfb];
@@ -565,8 +611,10 @@ mod tests {
         assert_eq!(f.passes, [2, 1, 1, 0, 0]);
         assert_eq!(f.busy(), ns(950));
         assert_eq!(f.span, ns(1000));
-        // A missing or backwards timestamp: no frame.
+        // A missing, error-sentinel, or backwards timestamp: no frame.
         assert!(frame_of(&passes[..1], &[0, 10], 1.0).is_none());
+        assert!(frame_of(&passes[..1], &[u64::MAX, u64::MAX], 1.0).is_none());
+        assert!(frame_of(&passes[..1], &[10, u64::MAX], 1.0).is_none());
         assert!(frame_of(&passes[..1], &[20, 10], 1.0).is_none());
     }
 
@@ -596,10 +644,11 @@ mod tests {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
+        let pipeline = dummy_draw_pipeline(&device);
         let run_pass = |time: &Option<PassTime>| {
             let mut encoder = device.create_command_encoder(&Default::default());
             {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("test"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &view,
@@ -613,6 +662,8 @@ mod tests {
                     timestamp_writes: writes(time),
                     ..Default::default()
                 });
+                pass.set_pipeline(&pipeline);
+                pass.draw(0..3, 0..1);
             }
             queue.submit([encoder.finish()]);
         };
@@ -673,10 +724,11 @@ mod tests {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
+        let pipeline = dummy_draw_pipeline(&device);
         let mut encoder = device.create_command_encoder(&Default::default());
         let present = timer.pass(Stage::Present);
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("present"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
@@ -690,6 +742,8 @@ mod tests {
                 timestamp_writes: writes(&present),
                 ..Default::default()
             });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
         }
         let resolved = timer.end_frame_into(&mut encoder);
         assert!(resolved.has_work());
@@ -726,13 +780,10 @@ mod tests {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
-        // Simulate an unshown warm-up render frame (2 scene passes), then discard it.
-        let mut unshown = timer.begin_render_slot();
-        let mut enc = device.create_command_encoder(&Default::default());
-        for _ in 0..2 {
-            let p = unshown.pass(Stage::Scene);
-            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("unshown scene"),
+        let pipeline = dummy_draw_pipeline(&device);
+        let draw_pass = |enc: &mut wgpu::CommandEncoder, label: &str, p: &Option<PassTime>| {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -742,9 +793,18 @@ mod tests {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                timestamp_writes: writes(&p),
+                timestamp_writes: writes(p),
                 ..Default::default()
             });
+            rp.set_pipeline(&pipeline);
+            rp.draw(0..3, 0..1);
+        };
+        // Simulate an unshown warm-up render frame (2 scene passes), then discard it.
+        let mut unshown = timer.begin_render_slot();
+        let mut enc = device.create_command_encoder(&Default::default());
+        for _ in 0..2 {
+            let p = unshown.pass(Stage::Scene);
+            draw_pass(&mut enc, "unshown scene", &p);
         }
         queue.submit([enc.finish()]);
         unshown.finish();
@@ -755,20 +815,7 @@ mod tests {
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let p = shown.pass(Stage::Scene);
-            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shown scene"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: writes(&p),
-                ..Default::default()
-            });
+            draw_pass(&mut enc, "shown scene", &p);
         }
         queue.submit([enc.finish()]);
         shown.finish();
@@ -776,20 +823,7 @@ mod tests {
         let mut present_enc = device.create_command_encoder(&Default::default());
         {
             let p = timer.pass(Stage::Present);
-            let _rp = present_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("present"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: writes(&p),
-                ..Default::default()
-            });
+            draw_pass(&mut present_enc, "present", &p);
         }
         let resolved = timer.end_frame_into(&mut present_enc);
         queue.submit([present_enc.finish()]);
@@ -810,20 +844,7 @@ mod tests {
         let mut enc = device.create_command_encoder(&Default::default());
         for _ in 0..2 {
             let p = older.pass(Stage::Scene);
-            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("older unshown"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: writes(&p),
-                ..Default::default()
-            });
+            draw_pass(&mut enc, "older unshown", &p);
         }
         queue.submit([enc.finish()]);
         older.finish();
@@ -832,20 +853,7 @@ mod tests {
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let p = newest.pass(Stage::Scene);
-            let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("newest shown"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: writes(&p),
-                ..Default::default()
-            });
+            draw_pass(&mut enc, "newest shown", &p);
         }
         queue.submit([enc.finish()]);
         newest.finish();
@@ -855,20 +863,7 @@ mod tests {
         let mut present_enc = device.create_command_encoder(&Default::default());
         {
             let p = timer.pass(Stage::Present);
-            let _rp = present_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("present 2"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: writes(&p),
-                ..Default::default()
-            });
+            draw_pass(&mut present_enc, "present 2", &p);
         }
         let resolved = timer.end_frame_into(&mut present_enc);
         queue.submit([present_enc.finish()]);
