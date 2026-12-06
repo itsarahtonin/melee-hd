@@ -326,6 +326,9 @@ struct InFlight {
     paced: bool,
     /// The window's number for its present, which the presentation feedback names it by.
     number: u64,
+    /// Completion timestamp once the GPU callback arrives, buffered so out-of-order wakeups still
+    /// drive pacing updates in submission order.
+    done_at: Option<Instant>,
 }
 
 /// A latency log row, waiting for its frame's GPU time and, where the system says, the time it
@@ -1677,7 +1680,7 @@ impl App {
         } else {
             let drew = !f.draws.is_empty() && plan.render && !self.panel_pauses();
             if drew {
-                if let Some((mut times, shown)) = self.draw_frame(&f.draws, start, None) {
+                if let Some((mut times, shown)) = self.draw_frame_timed(&f.draws, start, None) {
                     times.target = plan.target.map(|t| t.saturating_duration_since(start));
                     id = Some(self.watch(&shown, start, plan.target, false));
                     frame = Some(times);
@@ -1746,6 +1749,7 @@ impl App {
             target,
             paced,
             number: shown.number,
+            done_at: None,
         });
         id
     }
@@ -1760,13 +1764,30 @@ impl App {
             done.clear();
         }
         for (id, at) in done.drain(..) {
-            let Some(i) = self.inflight.iter().position(|f| f.id == id) else {
-                continue;
-            };
-            // Remove only the matched frame so out-of-order callback wakeups between the
-            // polling worker and queue-submit threads never discard earlier valid samples
-            // (`inflight` is independently capped at 64 entries).
-            let f = self.inflight.remove(i).expect("the frame");
+            if let Some(f) = self.inflight.iter_mut().find(|f| f.id == id) {
+                f.done_at = Some(at);
+            }
+        }
+        // Drain completed frames strictly in submission order so out-of-order callback wakeups
+        // never reorder `Lead::met`/`missed` streaks or `OnScreen::drained` verdicts; skip a
+        // stalled head only once 4 later frames have already completed ahead of it.
+        while let Some(front) = self.inflight.front() {
+            if front.done_at.is_none() {
+                let completed_after = self
+                    .inflight
+                    .iter()
+                    .skip(1)
+                    .filter(|f| f.done_at.is_some())
+                    .count();
+                if completed_after >= 4 {
+                    self.inflight.pop_front();
+                    continue;
+                }
+                break;
+            }
+            let f = self.inflight.pop_front().expect("the frame");
+            let id = f.id;
+            let at = f.done_at.expect("completed");
             let shown = match (self.waits, self.grid, f.target) {
                 (true, Some(g), Some(t)) => jit::shown_at(g, t, at),
                 (true, Some(g), None) => g.at_or_after(at + jit::LATCH),
@@ -1829,7 +1850,7 @@ impl App {
         for &d in &displayed {
             // Watched only (`MELEE_PRESENT_FEEDBACK=watch`): the rows' times alone.
             if d.exact && steers {
-                if !d.duplicate_commit {
+                if d.steers_pacing {
                     self.vrr.add(d.at);
                     if let Some(p) = &mut self.pacer {
                         p.displayed(d.at);
@@ -2047,13 +2068,14 @@ impl App {
                 .draws(draw_mode, t)
                 .and_then(|(draws, blend)| match paced.shown() {
                     Some(shown) => {
-                        Some(self.draw_frame_of(&rest.with(shown), draws, now, Some(blend)))
+                        Some(self.draw_frame_of(&rest.with(shown), draws, now, Some(blend), true))
                     }
                     // No tick beside the frames: the session as the latest tick left it.
                     None => {
                         let s = self.session.take()?;
                         self.session_lent = true;
-                        let drawn = self.draw_frame_of(&Scene::of(&s), draws, now, Some(blend));
+                        let drawn =
+                            self.draw_frame_of(&Scene::of(&s), draws, now, Some(blend), true);
                         self.session = Some(s);
                         self.session_lent = false;
                         Some(drawn)
@@ -2180,17 +2202,38 @@ impl App {
         }
     }
 
-    /// Draws and presents a frame, between two ticks with a blend: when its stages finished,
-    /// from `start` (its tick's start, or the frame's), and how it was presented.
+    /// Draws and presents an untimed frame (held/step/rewind/seek), without registering a GPU
+    /// completion timing callback.
     fn draw_frame(
         &mut self,
         draws: &[melee_sim::hsd::display::Draw],
         start: Instant,
         blend: Option<Blend<'_>>,
     ) -> Option<(latency::FrameTimes, present::Presented)> {
+        self.draw_frame_inner(draws, start, blend, false)
+    }
+
+    /// Draws and presents a timed gameplay frame, registering a GPU completion timing callback
+    /// right after its final queue submission.
+    fn draw_frame_timed(
+        &mut self,
+        draws: &[melee_sim::hsd::display::Draw],
+        start: Instant,
+        blend: Option<Blend<'_>>,
+    ) -> Option<(latency::FrameTimes, present::Presented)> {
+        self.draw_frame_inner(draws, start, blend, true)
+    }
+
+    fn draw_frame_inner(
+        &mut self,
+        draws: &[melee_sim::hsd::display::Draw],
+        start: Instant,
+        blend: Option<Blend<'_>>,
+        timed: bool,
+    ) -> Option<(latency::FrameTimes, present::Presented)> {
         let session = self.session.take().expect("a match");
         self.session_lent = true;
-        let drawn = self.draw_frame_of(&Scene::of(&session), draws, start, blend);
+        let drawn = self.draw_frame_of(&Scene::of(&session), draws, start, blend, timed);
         self.session = Some(session);
         self.session_lent = false;
         drawn
@@ -2410,6 +2453,7 @@ impl App {
         draws: &[melee_sim::hsd::display::Draw],
         start: Instant,
         blend: Option<Blend<'_>>,
+        timed: bool,
     ) -> Option<(latency::FrameTimes, present::Presented)> {
         let entered = Instant::now();
         self.sync_surface_format();
@@ -2592,12 +2636,13 @@ impl App {
             || (note_painter.is_some() && (note.is_some() || options))
             || panel_out.is_some()
             || probe.is_some();
-        let gpu_done = self
-            .gpu_done
-            .get_or_insert_with(|| present::GpuDone::new(&gpu.device, &gpu.queue));
+        let gpu_done = timed.then(|| {
+            self.gpu_done
+                .get_or_insert_with(|| present::GpuDone::new(&gpu.device, &gpu.queue))
+        });
         let presented = if has_over {
             let scale = shown.window.scale_factor() as f32;
-            shown.present(gpu, &frame, scan, Some(gpu_done), |view, w, h| {
+            shown.present(gpu, &frame, scan, gpu_done, |view, w, h| {
                 let mut sub = None;
                 if let (Some(p), Some(text)) = (overlay, &overlay_text) {
                     sub = Some(latency::overlay(
@@ -2638,7 +2683,7 @@ impl App {
                 sub
             })
         } else {
-            shown.present_frame(gpu, &frame, scan, Some(gpu_done))
+            shown.present_frame(gpu, &frame, scan, gpu_done)
         };
         if let (Some(out), Some(f)) = (panel_out, self.front.as_mut())
             && let Some(pw) = &mut f.window
@@ -3260,7 +3305,10 @@ impl App {
         if let Some(snd) = self.session.as_mut().and_then(|s| s.sound.as_mut()) {
             snd.configure();
             self.audio_dirty_during_load = false;
-        } else if self.loading.is_some() {
+        } else if self.loading.is_some()
+            || self.booting.is_some()
+            || self.pending_replay_boot.is_some()
+        {
             self.audio_dirty_during_load = true;
         }
     }
@@ -3620,7 +3668,10 @@ impl App {
             if let Some(snd) = self.session.as_mut().and_then(|sess| sess.sound.as_mut()) {
                 snd.configure();
                 self.audio_dirty_during_load = false;
-            } else if self.loading.is_some() {
+            } else if self.loading.is_some()
+                || self.booting.is_some()
+                || self.pending_replay_boot.is_some()
+            {
                 self.audio_dirty_during_load = true;
             }
             self.last_live_audio = Some((
@@ -5405,16 +5456,28 @@ impl ApplicationHandler for App {
             return;
         }
         if self.booting.is_some() || self.pending_replay_boot.is_some() || self.first.is_some() {
-            // Keep controller navigation responsive if Settings is open (for example while a
-            // replay boot is loading or queued in the Recordings tab so Back to Melee works).
+            // Keep controller navigation and egui repaint deadlines (such as Rebind sampling and
+            // timeouts) responsive while Settings is open during a replay boot.
+            let mut wait_until = Instant::now() + Duration::from_millis(10);
             if self.front.as_ref().is_some_and(|f| f.panel.open) {
                 self.poll_pads(event_loop);
+                let now = Instant::now();
+                if let Some(w) = self.front.as_mut().and_then(|f| f.window.as_mut())
+                    && let Some(t) = w.repaint_at
+                {
+                    if t <= now {
+                        w.repaint_at = None;
+                        if let Some(s) = &self.shown {
+                            s.window.request_redraw();
+                        }
+                    } else {
+                        wait_until = wait_until.min(t);
+                    }
+                }
             }
             // The window stays black while the console powers on, or a command line's match
             // waits for its first frames, with a meter when that's slow.
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(10),
-            ));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
             return;
         }
         // The panel: woken by events, when egui asked for its next frame, and to read the

@@ -332,10 +332,9 @@ pub struct Displayed {
     /// `at` is the refresh it showed at, read as it came, not worked out from a later one: the
     /// only times [`Vrr`] takes.
     pub exact: bool,
-    /// True when this record attributes a second present number to a compositor commit timestamp
-    /// already emitted on an earlier poll; skipped by the VRR estimator so one refresh is never
-    /// double-counted.
-    pub duplicate_commit: bool,
+    /// False for split-poll duplicate-commit attributions and pre-monitor-move callbacks, which
+    /// still attribute latency log rows without polluting the VRR estimator or pacer phase.
+    pub steers_pacing: bool,
 }
 
 /// Displayed times kept for the answer: a few seconds of frames.

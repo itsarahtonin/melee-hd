@@ -95,8 +95,28 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-fn opt_ms(d: Option<Duration>) -> String {
-    d.map_or(String::new(), |d| format!("{:.3}", ms(d)))
+struct OptMs(Option<Duration>);
+
+impl std::fmt::Display for OptMs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(d) = self.0 {
+            write!(f, "{:.3}", ms(d))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct OptVal<T>(Option<T>);
+
+impl<T: std::fmt::Display> std::fmt::Display for OptVal<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(v) = &self.0 {
+            write!(f, "{v}")
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Log {
@@ -124,38 +144,39 @@ impl Log {
         let start = *self.start.get_or_insert(at);
         let f = t.frame;
         let a = t.audio;
-        let row = format!(
+        if let Err(e) = writeln!(
+            self.out,
             "{},{:.3},{:.3},{},{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.rows.len(),
             ms(at.saturating_duration_since(start)),
             ms(t.late),
-            opt_ms(t.ages.adapter),
-            opt_ms(t.ages.keyboard),
-            opt_ms(t.ages.gamepad),
-            t.adapter_reports.map_or(String::new(), |n| n.to_string()),
+            OptMs(t.ages.adapter),
+            OptMs(t.ages.keyboard),
+            OptMs(t.ages.gamepad),
+            OptVal(t.adapter_reports),
             ms(t.sim),
             u8::from(f.is_some()),
-            opt_ms(f.map(|f| f.rendered)),
-            opt_ms(f.map(|f| f.acquire)),
-            opt_ms(f.map(|f| f.presented)),
-            opt_ms(f.and_then(|f| f.ready)),
-            opt_ms(f.and_then(|f| f.target)),
-            opt_ms(f.and_then(|f| f.shown)),
-            f.and_then(|f| f.missed)
-                .map_or(String::new(), |m| u8::from(m).to_string()),
-            opt_ms(a.map(|a| a.ring)),
-            opt_ms(a.map(|a| a.device)),
-            opt_ms(a.map(|a| a.total())),
-            a.map_or(String::new(), |a| a.callback_frames.to_string()),
-            a.map_or(String::new(), |a| a.underruns.to_string()),
-            a.map_or(String::new(), |a| a.skips.to_string()),
-            opt_ms(t.length),
-            t.samples.map_or(String::new(), |n| n.to_string()),
-            opt_ms(a.map(|a| a.dry)),
-            f.filter(|f| f.shown.is_some())
-                .map_or(String::new(), |f| u8::from(f.measured).to_string()),
-        );
-        if let Err(e) = writeln!(self.out, "{row}") {
+            OptMs(f.map(|f| f.rendered)),
+            OptMs(f.map(|f| f.acquire)),
+            OptMs(f.map(|f| f.presented)),
+            OptMs(f.and_then(|f| f.ready)),
+            OptMs(f.and_then(|f| f.target)),
+            OptMs(f.and_then(|f| f.shown)),
+            OptVal(f.and_then(|f| f.missed).map(u8::from)),
+            OptMs(a.map(|a| a.ring)),
+            OptMs(a.map(|a| a.device)),
+            OptMs(a.map(|a| a.total())),
+            OptVal(a.map(|a| a.callback_frames)),
+            OptVal(a.map(|a| a.underruns)),
+            OptVal(a.map(|a| a.skips)),
+            OptMs(t.length),
+            OptVal(t.samples),
+            OptMs(a.map(|a| a.dry)),
+            OptVal(
+                f.filter(|f| f.shown.is_some())
+                    .map(|f| u8::from(f.measured))
+            ),
+        ) {
             eprintln!("{}: {e}", self.path);
         }
         self.rows.push(t);

@@ -82,7 +82,8 @@ impl State {
         // Update the output refresh grid before retirement filtering so swapchain recovery never
         // starves the grid, while gating against `grid_reset_through` so stale callbacks queued
         // before a monitor move cannot restore the previous monitor's phase.
-        if number > self.grid_reset_through {
+        let post_reset = number > self.grid_reset_through;
+        if post_reset {
             if refresh == 0 {
                 self.grid = None;
             } else if vsync {
@@ -106,6 +107,7 @@ impl State {
                 && last.number == prev_num
             {
                 last.number = number;
+                last.steers_pacing &= post_reset;
             } else {
                 // Previous number was already drained by an earlier poll: emit the higher number
                 // so the newer present still receives its exact display timestamp without
@@ -114,7 +116,7 @@ impl State {
                     number,
                     at,
                     exact: true,
-                    duplicate_commit: true,
+                    steers_pacing: false,
                 });
             }
             return;
@@ -124,7 +126,7 @@ impl State {
             number,
             at,
             exact: true,
-            duplicate_commit: false,
+            steers_pacing: post_reset,
         });
     }
 }
@@ -313,20 +315,22 @@ mod tests {
         s.record_presented(2, (100, 0, 500), t0, 16_666_667, true);
         assert_eq!(s.shown.len(), 1);
         assert_eq!(s.shown[0].number, 2);
-        assert!(!s.shown[0].duplicate_commit);
+        assert!(s.shown[0].steers_pacing);
 
         // Drain between duplicate callbacks: a higher number for the same commit still emits
-        // for attribution but is marked `duplicate_commit` so VRR does not double-count it.
+        // for attribution but clears `steers_pacing` so VRR does not double-count it.
         s.shown.clear();
         s.record_presented(3, (100, 0, 500), t0, 16_666_667, true);
         assert_eq!(s.shown.len(), 1);
         assert_eq!(s.shown[0].number, 3);
-        assert!(s.shown[0].duplicate_commit);
+        assert!(!s.shown[0].steers_pacing);
         // Older/equal duplicate after drain is suppressed.
         s.record_presented(2, (100, 0, 500), t0, 16_666_667, true);
         assert_eq!(s.shown.len(), 1);
 
-        // Monitor move clears grid and gates stale callbacks <= grid_reset_through.
+        // Monitor move clears grid and gates stale callbacks <= grid_reset_through out of both
+        // grid rebuild and VRR/pacer steering while preserving attribution.
+        s.shown.clear();
         s.grid = None;
         s.grid_reset_through = 5;
         s.record_presented(5, (100, 0, 700), t0, 16_666_667, true);
@@ -334,8 +338,11 @@ mod tests {
             s.grid.is_none(),
             "stale pre-move callback must not restore old grid"
         );
+        assert_eq!(s.shown.len(), 1);
+        assert!(!s.shown[0].steers_pacing);
         s.record_presented(6, (100, 0, 900), t0, 8_333_333, true);
         assert_eq!(s.grid.unwrap().period, Duration::from_nanos(8_333_333));
+        assert!(s.shown[1].steers_pacing);
 
         // Retiring through 7 skips frame emission for 7 while still allowing grid refresh (> 5).
         s.retired_through = 7;
