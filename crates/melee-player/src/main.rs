@@ -332,11 +332,10 @@ struct InFlight {
 }
 
 /// An `InFlight` frame whose display feedback arrived ahead of its `gpu-done` callback (or whose
-/// stalled head was skipped past 4 newer completions), retaining any deferred [`jit::OnScreen`]
-/// attribution until the GPU timestamp arrives or expires.
+/// stalled head was skipped past 4 newer completions), retained so a late GPU callback still feeds
+/// `frame_lead`/`jit` accounting and marks any matching entry in `pending_displays`.
 struct LateInFlight {
     frame: InFlight,
-    deferred: Option<(jit::DeferredSent, Instant, Duration)>,
 }
 
 /// A latency log row, waiting for its frame's GPU time and, where the system says, the time it
@@ -568,10 +567,9 @@ struct App {
     /// Bounded tail of `InFlight` frames whose latency log row was retired on OS display feedback
     /// before the GPU callback arrived, so late callbacks still feed `frame_lead`/`jit` accounting.
     late_inflight: VecDeque<LateInFlight>,
-    /// Display feedback notifications queued behind an earlier unresolved `late_inflight` frame so
-    /// later frames are never attributed out of order or double-counted before the earlier frame's
-    /// GPU status resolves.
-    queued_displays: VecDeque<(jit::DeferredSent, Instant, Duration)>,
+    /// Present-ordered queue of display notifications waiting for their own or an earlier late GPU
+    /// callback to arrive (or expire) so verdicts always emit in present order.
+    pending_displays: jit::PendingDisplays,
     /// With Interpolate or Extrapolate: a frame's lead before its refresh.
     frame_lead: jit::Lead,
     /// The frames meant for refreshes, matched to when they reached the screen where the
@@ -1838,32 +1836,19 @@ impl App {
         missed.unwrap_or(false)
     }
 
-    /// Resolves any queued display notifications whose present number precedes all remaining
-    /// unresolved `late_inflight` deferred entries so verdicts always emit in present order.
-    fn drain_queued_displays(&mut self) {
-        let block_at = self
-            .late_inflight
-            .iter()
-            .filter(|e| e.deferred.is_some())
-            .map(|e| e.frame.number)
-            .min();
-        while self
-            .queued_displays
-            .front()
-            .is_some_and(|(ds, _, _)| block_at.is_none_or(|b| ds.number() < b))
-        {
-            let (ds, d_at, period) = self.queued_displays.pop_front().expect("queued display");
-            let number = ds.number();
-            let gpu_missed = ds.gpu_missed().unwrap_or(false);
-            if let Some(v) = self
-                .on_screen
-                .resolve_deferred(ds, d_at, period, gpu_missed)
-            {
-                if matches!(v, jit::Verdict::Late { .. }) {
-                    self.live.mark_missed(number);
-                }
-                self.measured(v);
+    /// Emits ready verdicts from `pending_displays` strictly in present order.
+    fn drain_pending_displays(&mut self, now: Instant) {
+        let mut pending = std::mem::take(&mut self.pending_displays);
+        let mut ready = Vec::new();
+        pending.drain(&mut self.on_screen, now, |number, v| {
+            ready.push((number, v));
+        });
+        self.pending_displays = pending;
+        for (number, v) in ready {
+            if matches!(v, jit::Verdict::Late { .. }) {
+                self.live.mark_missed(number);
             }
+            self.measured(v);
         }
     }
 
@@ -1878,16 +1863,14 @@ impl App {
         }
         if keep_for_late {
             let evicted = if self.late_inflight.len() >= 8 {
-                self.late_inflight.pop_front().is_some()
+                self.late_inflight.pop_front()
             } else {
-                false
+                None
             };
-            self.late_inflight.push_back(LateInFlight {
-                frame: f,
-                deferred: None,
-            });
-            if evicted {
-                self.drain_queued_displays();
+            self.late_inflight.push_back(LateInFlight { frame: f });
+            if let Some(old) = evicted {
+                self.pending_displays.mark_unknown(old.frame.number);
+                self.drain_pending_displays(Instant::now());
             }
         }
     }
@@ -1916,18 +1899,10 @@ impl App {
             for e in matched_late {
                 let number = e.frame.number;
                 let gpu_missed = self.finish_inflight(e.frame, false);
-                if let Some((sent, d_at, period)) = e.deferred
-                    && let Some(v) = self
-                        .on_screen
-                        .resolve_deferred(sent, d_at, period, gpu_missed)
-                {
-                    if matches!(v, jit::Verdict::Late { .. }) {
-                        self.live.mark_missed(number);
-                    }
-                    self.measured(v);
-                }
+                self.pending_displays
+                    .mark_gpu(number, jit::DeferredGpu::from_missed(gpu_missed));
             }
-            self.drain_queued_displays();
+            self.drain_pending_displays(Instant::now());
         }
     }
 
@@ -2000,24 +1975,22 @@ impl App {
                 // until the GPU timestamp arrives (or expires) rather than assuming the GPU met
                 // its deadline and mis-blaming the display.
                 if let Some(g) = self.grid {
-                    if let Some(late) = self
-                        .late_inflight
-                        .iter_mut()
-                        .find(|e| e.frame.number == d.number)
-                    {
-                        if let Some(sent) = self.on_screen.defer_displayed(d.number) {
-                            late.deferred = Some((sent, d.at, g.period));
-                        }
-                    } else if self
+                    let awaiting_gpu = self
                         .late_inflight
                         .iter()
-                        .any(|e| e.deferred.is_some() && e.frame.number < d.number)
-                    {
+                        .any(|e| e.frame.number == d.number);
+                    if awaiting_gpu || !self.pending_displays.is_empty() {
                         if let Some(sent) = self.on_screen.defer_displayed(d.number) {
-                            if self.queued_displays.len() >= 16 {
-                                self.queued_displays.pop_front();
-                            }
-                            self.queued_displays.push_back((sent, d.at, g.period));
+                            let gpu = if awaiting_gpu {
+                                None
+                            } else {
+                                Some(jit::DeferredGpu::from_missed(
+                                    sent.gpu_missed().unwrap_or(false),
+                                ))
+                            };
+                            let now = Instant::now();
+                            self.pending_displays.push(sent, d.at, g.period, gpu, now);
+                            self.drain_pending_displays(now);
                         }
                     } else if let Some(v) = self.on_screen.displayed(d.number, d.at, g.period) {
                         if matches!(v, jit::Verdict::Late { .. }) {
@@ -2037,6 +2010,9 @@ impl App {
         }
         displayed.clear();
         self.displayed_buf = displayed;
+        if !self.pending_displays.is_empty() {
+            self.drain_pending_displays(Instant::now());
+        }
         if self.vrr.answer() != self.vrr_said {
             self.vrr_said = self.vrr.answer();
             eprintln!("display: {}", self.vrr.describe());
@@ -2318,7 +2294,7 @@ impl App {
         self.policy = None;
         self.inflight.clear();
         self.late_inflight.clear();
-        self.queued_displays.clear();
+        self.pending_displays.clear();
     }
 
     /// Starts drawing frames as `mode` says, from the next tick.
@@ -6143,7 +6119,7 @@ fn run(
         gpu_done: None,
         inflight: VecDeque::new(),
         late_inflight: VecDeque::new(),
-        queued_displays: VecDeque::new(),
+        pending_displays: jit::PendingDisplays::default(),
         frame_lead: jit::Lead::new(args.jit_margin, Duration::from_secs_f64(0.5 / TICK_RATE)),
         on_screen: jit::OnScreen::default(),
         rows: VecDeque::new(),

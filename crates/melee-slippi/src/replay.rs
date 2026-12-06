@@ -334,6 +334,24 @@ pub struct FileId {
     file_index: u64,
 }
 
+/// Returns the OS-level identity from path `Metadata` without opening the file, when the platform
+/// exposes it (`dev` + `ino` on Unix; `None` on Windows, where a handle is required).
+pub fn metadata_file_id(meta: &std::fs::Metadata) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
 /// Returns the OS-level identity of an opened file handle, when available on this platform.
 pub fn file_id(file: &std::fs::File) -> Option<FileId> {
     #[cfg(unix)]
@@ -543,6 +561,7 @@ impl LiveParser {
                     && !replay.sheik_start[port]
             });
         if raw_end.is_none()
+            && !parser.stopped
             && (!parser.split.is_empty()
                 || unresolved_sheik
                 || (parser.sizes[usize::from(event::GECKO_LIST)].is_some()

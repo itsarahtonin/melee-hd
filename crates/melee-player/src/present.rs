@@ -117,33 +117,19 @@ impl EmergencySaver {
         }
         if !taken_replays.is_empty() {
             let (tx, rx) = mpsc::channel();
-            let taken = std::sync::Arc::new(std::sync::Mutex::new(Some(taken_replays)));
-            let taken_thread = taken.clone();
             match std::thread::Builder::new()
                 .name("watchdog replay save".into())
                 .spawn(move || {
-                    if let Some(list) = taken_thread
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    {
-                        for r in list {
-                            r.save();
-                        }
+                    for r in taken_replays {
+                        r.save();
                     }
                     let _ = tx.send(());
                 }) {
                 Ok(_) => waiters.push(rx),
                 Err(e) => {
+                    // Never run disk I/O synchronously on the watchdog thread: a stalled volume
+                    // could block past `deadline` and prevent hang termination.
                     eprintln!("watchdog live replay save could not spawn helper thread: {e}");
-                    if let Some(list) = taken.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        for r in list {
-                            if Instant::now() >= deadline {
-                                break;
-                            }
-                            r.save();
-                        }
-                    }
                 }
             }
         }

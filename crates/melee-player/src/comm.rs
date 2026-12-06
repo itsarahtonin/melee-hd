@@ -492,11 +492,19 @@ struct DeferWait {
     since: Instant,
 }
 
+/// How often Windows re-opens `comm.json` to check its `FileId` when `(len, mtime)` is unchanged,
+/// avoiding a per-frame `open()` (and AV filter-driver scan) on 60 Hz playback ticks while still
+/// catching same-length, same-mtime atomic replacements promptly.
+const COMM_ID_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The comm file as the playback Dolphin follows it (`SlippiReplayComm`).
 pub struct Comm {
     path: PathBuf,
     /// When the file was last read (none: read it at the next look).
     read_at: Option<(u64, SystemTime, Option<melee_slippi::replay::FileId>)>,
+    /// When `comm.json` was last opened to verify its OS `FileId` (used on Windows, where path
+    /// `metadata()` does not return `FileId`).
+    last_open: Option<Instant>,
     pub settings: Settings,
     previous_replay: String,
     previous_command: String,
@@ -517,6 +525,7 @@ impl Comm {
         Comm {
             path: path.into(),
             read_at: None,
+            last_open: None,
             settings: Settings::default(),
             previous_replay: String::new(),
             previous_command: String::new(),
@@ -533,18 +542,88 @@ impl Comm {
     }
 
     /// Reads the file again if its size, modified time, or OS file identity changed (`loadFile`).
-    /// A file missing or that can't be read is read again at every look. Opens with `open_regular`
-    /// and reads from the same handle (capped at 16 MiB) so a Unix FIFO cannot block playback, an
-    /// oversized file cannot trigger an unbounded allocation, and an atomic replacement with the
-    /// same length and modified time is still detected.
+    /// Uses a cheap path `metadata()` check on every frame (which already carries `dev`/`ino` on
+    /// Unix, and avoids opening the file 60 times/sec on Windows unless `(len, mtime)` changed or
+    /// [`COMM_ID_RECHECK`] elapsed). When opened, reads from that same `open_regular` handle
+    /// (capped at 16 MiB) so a Unix FIFO cannot block playback and transient open/read errors (such
+    /// as a Windows sharing violation) preserve the current settings and queue instead of wiping
+    /// them.
     pub fn load(&mut self) {
+        self.load_at(Instant::now());
+    }
+
+    fn load_at(&mut self, now: Instant) {
         use std::io::Read as _;
         /// Maximum comm JSON file size accepted (plenty for large Slippi playback queues).
         const MAX_COMM_BYTES: u64 = 16 << 20;
+        let reset_missing = |this: &mut Self| {
+            this.read_at = None;
+            this.last_open = None;
+            let (r, queued) = this.settings.read("");
+            if queued {
+                this.queue_was_empty = false;
+            }
+            if let Err(e) = r
+                && this.said.as_ref() != Some(&e)
+            {
+                eprintln!("the comm file {} can't be read: {e}", this.path.display());
+                this.said = Some(e);
+            }
+        };
+        let note_transient = |this: &mut Self, err: &std::io::Error| {
+            this.read_at = None;
+            this.last_open = None;
+            let e = err.to_string();
+            if this.said.as_ref() != Some(&e) {
+                eprintln!("the comm file {} can't be read: {e}", this.path.display());
+                this.said = Some(e);
+            }
+        };
+        match std::fs::metadata(&self.path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    self.read_at = None;
+                    self.last_open = None;
+                    self.settings.reset();
+                    let e = "not a regular file".to_owned();
+                    if self.said.as_ref() != Some(&e) {
+                        eprintln!("the comm file {} can't be read: {e}", self.path.display());
+                        self.said = Some(e);
+                    }
+                    return;
+                }
+                if let (Ok(modified), Some((prev_len, prev_mod, prev_id))) =
+                    (meta.modified(), self.read_at)
+                    && meta.len() == prev_len
+                    && modified == prev_mod
+                {
+                    let stat_id = melee_slippi::replay::metadata_file_id(&meta);
+                    if stat_id.is_some() && stat_id == prev_id {
+                        return;
+                    }
+                    if stat_id.is_none()
+                        && self
+                            .last_open
+                            .is_some_and(|t| now.saturating_duration_since(t) < COMM_ID_RECHECK)
+                    {
+                        return;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                reset_missing(self);
+                return;
+            }
+            Err(e) => {
+                note_transient(self, &e);
+                return;
+            }
+        }
         let file = match crate::recordings::open_regular(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 self.read_at = None;
+                self.last_open = None;
                 self.settings.reset();
                 let e = "not a regular file".to_owned();
                 if self.said.as_ref() != Some(&e) {
@@ -553,28 +632,23 @@ impl Comm {
                 }
                 return;
             }
-            Err(_) => {
-                self.read_at = None;
-                let (r, queued) = self.settings.read("");
-                if queued {
-                    self.queue_was_empty = false;
-                }
-                if let Err(e) = r
-                    && self.said.as_ref() != Some(&e)
-                {
-                    eprintln!("the comm file {} can't be read: {e}", self.path.display());
-                    self.said = Some(e);
-                }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                reset_missing(self);
+                return;
+            }
+            Err(e) => {
+                note_transient(self, &e);
                 return;
             }
         };
         let meta = match file.metadata() {
             Ok(m) => m,
-            Err(_) => {
-                self.read_at = None;
+            Err(e) => {
+                note_transient(self, &e);
                 return;
             }
         };
+        self.last_open = Some(now);
         let stamp = meta
             .modified()
             .ok()
@@ -611,9 +685,9 @@ impl Comm {
                 self.read_at = stamp;
                 String::from_utf8_lossy(&buf).into_owned()
             }
-            Err(_) => {
-                self.read_at = None;
-                String::new()
+            Err(e) => {
+                note_transient(self, &e);
+                return;
             }
         };
         let (r, queued) = self.settings.read(&text);
@@ -2585,6 +2659,9 @@ mod tests {
         write_comm_same_mtime(&comm_path, &json4a);
         let _ = player.poll().expect("case 4a loads");
         write_comm_same_mtime(&comm_path, &json4b);
+        // Simulate the periodic FileId recheck interval having elapsed on Windows (on Unix `stat`
+        // detects the new inode immediately).
+        player.comm.last_open = None;
         let loaded4 = player
             .poll()
             .expect("atomic same-len same-mtime comm replacement must reload via file_id");
@@ -2605,6 +2682,79 @@ mod tests {
         );
         assert!(replay4.game_ended);
         assert!(replay4.frames.get(&-122).is_some_and(|f| !f.complete));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comm_load_preserves_queue_on_transient_error_and_rechecks_after_interval() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-comm-recheck-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let comm_path = dir.join("comm.json");
+        let fixed_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_same_mtime = |json: &str| {
+            let tmp = dir.join("comm.tmp");
+            std::fs::write(&tmp, json).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&tmp)
+                .unwrap()
+                .set_modified(fixed_time)
+                .unwrap();
+            std::fs::rename(&tmp, &comm_path).unwrap();
+        };
+        let q1 = r#"{"mode":"queue","queue":[{"path":"a.slp"},{"path":"b.slp"}],"commandId":"1"}"#;
+        let q2 = r#"{"mode":"queue","queue":[{"path":"c.slp"},{"path":"d.slp"}],"commandId":"2"}"#;
+        assert_eq!(q1.len(), q2.len());
+        write_same_mtime(q1);
+
+        let t0 = Instant::now();
+        let mut comm = Comm::new(&comm_path);
+        comm.load_at(t0);
+        assert_eq!(comm.settings.queue.len(), 2);
+        assert_eq!(comm.settings.command_id, "1");
+        // Advance queue to the second entry.
+        comm.settings.queue.pop_front();
+        assert_eq!(comm.settings.queue.front().unwrap().path, "b.slp");
+
+        // On Windows, a transient sharing violation on open must preserve the active queue rather
+        // than calling `settings.read("")` and restarting from entry 0.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&comm_path)
+                .unwrap();
+            comm.load_at(t0 + COMM_ID_RECHECK);
+            assert_eq!(comm.settings.mode, "queue");
+            assert_eq!(comm.settings.command_id, "1");
+            assert_eq!(comm.settings.queue.len(), 1);
+            assert_eq!(comm.settings.queue.front().unwrap().path, "b.slp");
+        }
+
+        // After replacing atomically with identical len & mtime, `load_at(t0 + COMM_ID_RECHECK)`
+        // must detect the new file identity and reload `q2`.
+        write_same_mtime(q2);
+        comm.load_at(t0 + COMM_ID_RECHECK * 2);
+        assert_eq!(comm.settings.command_id, "2");
+        assert_eq!(comm.settings.queue.front().unwrap().path, "c.slp");
+
+        // Deleting the file (`NotFound`) still resets settings (leaving `queue` intact, matching
+        // `a_file_that_cant_be_read_resets_the_settings_but_not_the_queue`).
+        std::fs::remove_file(&comm_path).unwrap();
+        comm.load_at(t0 + COMM_ID_RECHECK * 3);
+        assert_eq!(comm.settings.mode, "normal");
+        assert_eq!(comm.settings.command_id, "");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
