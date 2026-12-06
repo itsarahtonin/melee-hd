@@ -60,9 +60,17 @@ impl Clone for Archives {
 
 /// Whether archives holding the same data share one block of it ([`share_data`]).
 static SHARE_DATA: AtomicBool = AtomicBool::new(false);
+/// Per-fingerprint bucket with a monotonic generation counter so re-locking on a dedup miss can
+/// insert in O(1) whenever no concurrent writer modified the bucket while unlocked.
+#[derive(Default)]
+struct SharedBucket {
+    generation: u64,
+    entries: Vec<Weak<Vec<u8>>>,
+}
+
 /// Shared data blocks bucketed by `(len, fingerprint)` as long as an archive holds them.
 struct SharedBlocks {
-    map: HashMap<(usize, u64), Vec<Weak<Vec<u8>>>>,
+    map: HashMap<(usize, u64), SharedBucket>,
     sweep_at: usize,
 }
 
@@ -78,9 +86,9 @@ impl SharedBlocks {
 
     fn maybe_sweep(&mut self) {
         if self.map.len() > self.sweep_at {
-            self.map.retain(|_, list| {
-                list.retain(|w| w.strong_count() > 0);
-                !list.is_empty()
+            self.map.retain(|_, bucket| {
+                bucket.entries.retain(|w| w.strong_count() > 0);
+                !bucket.entries.is_empty()
             });
             self.sweep_at = (self.map.len().saturating_mul(2)).max(Self::INITIAL_SWEEP_AT);
         }
@@ -129,37 +137,53 @@ fn share_or_insert<T: AsRef<[u8]>>(
 ) -> Arc<Vec<u8>> {
     let slice = input.as_ref();
     let key = (slice.len(), fingerprint(slice));
-    // Phase 1: snapshot candidate Arcs under the lock, then compare payloads unlocked.
-    let mut checked: Vec<Arc<Vec<u8>>> = {
+    // Phase 1: snapshot candidate Arcs and bucket generation under the lock, then compare
+    // payloads unlocked.
+    let (mut seen_gen, mut checked): (u64, Vec<Arc<Vec<u8>>>) = {
         let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
         shared.maybe_sweep();
         shared
             .map
             .get_mut(&key)
             .map(|bucket| {
-                bucket.retain(|w| w.strong_count() > 0);
-                bucket.iter().filter_map(Weak::upgrade).collect()
+                bucket.entries.retain(|w| w.strong_count() > 0);
+                (
+                    bucket.generation,
+                    bucket.entries.iter().filter_map(Weak::upgrade).collect(),
+                )
             })
-            .unwrap_or_default()
+            .unwrap_or((0, Vec::new()))
     };
     if let Some(found) = checked.iter().find(|a| a.as_slice() == slice) {
         return Arc::clone(found);
     }
     // Prepare the owned buffer outside the lock.
     let candidate = into_arc(input);
+    let mut checked_ptrs: std::collections::HashSet<usize> = std::collections::HashSet::new();
     loop {
         let newcomers: Vec<Arc<Vec<u8>>> = {
             let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
             let bucket = shared.map.entry(key).or_default();
-            bucket.retain(|w| w.strong_count() > 0);
+            if bucket.generation == seen_gen {
+                // Common uncontended path: no other writer touched this bucket while unlocked.
+                bucket.generation = bucket.generation.wrapping_add(1);
+                bucket.entries.push(Arc::downgrade(&candidate));
+                return candidate;
+            }
+            bucket.entries.retain(|w| w.strong_count() > 0);
+            if checked_ptrs.is_empty() {
+                checked_ptrs.extend(checked.iter().map(|a| Arc::as_ptr(a) as usize));
+            }
             let mut unseen = Vec::new();
-            for arc in bucket.iter().filter_map(Weak::upgrade) {
-                if !checked.iter().any(|seen| Arc::ptr_eq(seen, &arc)) {
+            for arc in bucket.entries.iter().filter_map(Weak::upgrade) {
+                if !checked_ptrs.contains(&(Arc::as_ptr(&arc) as usize)) {
                     unseen.push(arc);
                 }
             }
+            seen_gen = bucket.generation;
             if unseen.is_empty() {
-                bucket.push(Arc::downgrade(&candidate));
+                bucket.generation = bucket.generation.wrapping_add(1);
+                bucket.entries.push(Arc::downgrade(&candidate));
                 return candidate;
             }
             unseen
@@ -170,7 +194,10 @@ fn share_or_insert<T: AsRef<[u8]>>(
         {
             return Arc::clone(found);
         }
-        checked.extend(newcomers);
+        for arc in newcomers {
+            checked_ptrs.insert(Arc::as_ptr(&arc) as usize);
+            checked.push(arc);
+        }
     }
 }
 
