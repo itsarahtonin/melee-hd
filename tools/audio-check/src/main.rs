@@ -136,24 +136,24 @@ fn write_wav(path: &str, s: &[Sample]) -> std::io::Result<()> {
 /// in strictly `O(|ours| + |theirs|)` time via KMP: prefers the earliest full-length match, else
 /// the longest zero-mismatch suffix/prefix tail overlap.
 fn find_exact_overlap(ours: &[Sample], theirs: &[Sample], min_overlap: usize) -> Option<usize> {
-    if ours.is_empty() || theirs.len() < min_overlap {
+    if ours.is_empty() || theirs.len() < min_overlap || ours.len() > u32::MAX as usize {
         return None;
     }
-    let mut pi = vec![0usize; ours.len()];
+    let mut pi = vec![0u32; ours.len()];
     let mut k = 0usize;
     for i in 1..ours.len() {
         while k > 0 && ours[k] != ours[i] {
-            k = pi[k - 1];
+            k = pi[k - 1] as usize;
         }
         if ours[k] == ours[i] {
             k += 1;
         }
-        pi[i] = k;
+        pi[i] = k as u32;
     }
     let mut q = 0usize;
     for (i, &s) in theirs.iter().enumerate() {
         while q > 0 && ours[q] != s {
-            q = pi[q - 1];
+            q = pi[q - 1] as usize;
         }
         if ours[q] == s {
             q += 1;
@@ -183,9 +183,10 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     if start > last {
         return None;
     }
-    // Linear-time exact search first: any zero-mismatch overlap of at least `min_overlap` beats
-    // every mismatching candidate without risking quadratic rescans on periodic/constant signals.
-    if let Some(offset) = find_exact_overlap(ours, theirs, min_overlap) {
+    // Linear-time exact search first: any zero-mismatch overlap covering both `min_overlap` and
+    // the first active window `start + N` beats every mismatching candidate without matching on
+    // trailing silence or risking quadratic rescans on periodic/constant signals.
+    if let Some(offset) = find_exact_overlap(ours, theirs, min_overlap.max(start + N)) {
         return Some((offset, "exactly"));
     }
     // No zero-mismatch match exists anywhere in `0..=max_offset`. Rank up to `MAX_MISMATCH_SCANS`
@@ -729,5 +730,20 @@ mod tests {
         let mut ours_mid_const = vec![[1000i16, 1000]; 16_384];
         ours_mid_const[8192] = [1001, 1001];
         assert_eq!(compare(&ours_mid_const, &theirs_long_const, 1.0), Ok(false));
+
+        // A clip that is >90% leading silence followed by audible audio must not align onto
+        // trailing silence in `theirs` without covering its active window (`start + N`).
+        let mut mostly_silent = vec![[0i16; 2]; 18_500];
+        for i in 0..1500 {
+            let v = (((i * 29) % 800) as i16 - 400) * 20;
+            mostly_silent.push([v, -v]);
+        }
+        let mut ref_with_silent_tail = mostly_silent.clone();
+        ref_with_silent_tail[19_900][0] = ref_with_silent_tail[19_900][0].wrapping_add(10);
+        ref_with_silent_tail.extend(std::iter::repeat_n([0i16; 2], 18_200));
+        assert_eq!(
+            align(&mostly_silent, &ref_with_silent_tail),
+            Some((0, "exactly"))
+        );
     }
 }

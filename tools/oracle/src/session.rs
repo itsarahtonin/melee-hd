@@ -207,6 +207,10 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
     let n = rec.reads.len() as u64;
     let mut reader = crate::trace::Reader::open(trace_path);
     let mut image = Image::default();
+    // Bound total retained candidate indices across all ticks so an ambiguous neutral recording
+    // cannot exhaust memory (~64 MiB max for `u32` candidates).
+    const MAX_TOTAL_CANDIDATES: usize = 16_000_000;
+    let mut total_candidates = 0usize;
     let mut ends: Vec<Vec<u32>> = Vec::new();
     // How often the alarm fired between each tick's end and the one before's.
     let mut fired: Vec<u64> = Vec::new();
@@ -275,7 +279,18 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                         t.number
                     ));
                 }
-                now.extend((1..=most).filter(|&r| matching(r)).map(|r| r as u32));
+                for r in 1..=most {
+                    if matching(r) {
+                        total_candidates += 1;
+                        if total_candidates > MAX_TOTAL_CANDIDATES {
+                            return Err(format!(
+                                "trace tick {}: alignment exceeded {MAX_TOTAL_CANDIDATES} total candidate reads (trace is too ambiguous to align)",
+                                t.number
+                            ));
+                        }
+                        now.push(r as u32);
+                    }
+                }
                 most
             }
             Some((before, before_period)) => {
@@ -307,7 +322,18 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                 }
                 let prev = ends.last().expect("the tick before's reads");
                 if f == 0 && extra == 0 {
-                    now.extend(prev.iter().copied().filter(|&r| matching(u64::from(r))));
+                    for &r in prev {
+                        if matching(u64::from(r)) {
+                            total_candidates += 1;
+                            if total_candidates > MAX_TOTAL_CANDIDATES {
+                                return Err(format!(
+                                    "trace tick {}: alignment exceeded {MAX_TOTAL_CANDIDATES} total candidate reads (trace is too ambiguous to align)",
+                                    t.number
+                                ));
+                            }
+                            now.push(r);
+                        }
+                    }
                 } else {
                     let mut next = 0u64;
                     for &r in prev {
@@ -321,6 +347,13 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                             .min(max_read);
                         for j in lo.max(next)..=hi {
                             if matching(j) {
+                                total_candidates += 1;
+                                if total_candidates > MAX_TOTAL_CANDIDATES {
+                                    return Err(format!(
+                                        "trace tick {}: alignment exceeded {MAX_TOTAL_CANDIDATES} total candidate reads (trace is too ambiguous to align)",
+                                        t.number
+                                    ));
+                                }
                                 now.push(j as u32);
                             }
                         }

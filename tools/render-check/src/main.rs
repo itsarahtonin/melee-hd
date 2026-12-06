@@ -474,30 +474,15 @@ fn compare(args: &[String]) -> ExitCode {
     let wanted = reference.len() - skip;
     let from = first.saturating_sub(search) + skip as u32;
     let last = first + search + reference.len() as u32 - 1;
-    let mut drawn: Vec<(u32, native::Drawn)> = Vec::new();
-    native::play(&args[1], &args[2], from, last, skip as u32, |n, d| {
-        drawn.push((n, d));
-        true
-    });
-    let best = (0..drawn.len())
-        .filter(|&i| i + wanted <= drawn.len())
-        .map(|i| {
-            let (dist, matched) = native::distance(&drawn[i].1.events, &reference[skip]);
-            (i, dist, matched)
-        })
-        .filter(|x| x.2 > 0)
-        .min_by(|a, b| a.1.total_cmp(&b.1));
-    let Some((start, apart, _)) = best else {
-        println!("no native frame lines up with the log's first");
-        return ExitCode::FAILURE;
-    };
-    println!(
-        "the log's first frame is native frame {} ({apart:.3} apart)",
-        drawn[start].0 - skip as u32
-    );
+    // Only the first `align_candidates` frames (`<= 2 * search + 1`) can start a `wanted`-frame
+    // match within `from..=last`; buffer just that alignment window, then stream-compare and drop
+    // each subsequent frame immediately instead of retaining every image in memory.
+    let align_candidates = ((last.saturating_sub(from) + 1) as usize)
+        .saturating_sub(wanted)
+        .saturating_add(1);
     let results = results::Results::from_env();
     let mut failed = false;
-    for (i, (n, d)) in drawn.into_iter().skip(start).take(wanted).enumerate() {
+    let mut compare_frame = |i: usize, n: u32, d: native::Drawn| {
         let k = skip + i;
         let theirs = &reference[k];
         println!(
@@ -660,8 +645,79 @@ fn compare(args: &[String]) -> ExitCode {
                 failed = true;
             }
         }
+    };
+
+    let mut window: Vec<(u32, native::Drawn)> = Vec::new();
+    let mut aligned = false;
+    let mut no_match = false;
+    let mut compared = 0usize;
+    native::play(&args[1], &args[2], from, last, skip as u32, |n, d| {
+        if aligned {
+            if compared < wanted {
+                compare_frame(compared, n, d);
+                compared += 1;
+            }
+            return compared < wanted;
+        }
+        window.push((n, d));
+        if window.len() < align_candidates {
+            return true;
+        }
+        let best = (0..window.len())
+            .map(|i| {
+                let (dist, matched) = native::distance(&window[i].1.events, &reference[skip]);
+                (i, dist, matched)
+            })
+            .filter(|x| x.2 > 0)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((start, apart, _)) = best else {
+            no_match = true;
+            window.clear();
+            return false;
+        };
+        println!(
+            "the log's first frame is native frame {} ({apart:.3} apart)",
+            window[start].0 - skip as u32
+        );
+        aligned = true;
+        for (fn_n, fn_d) in window.drain(start..).take(wanted) {
+            compare_frame(compared, fn_n, fn_d);
+            compared += 1;
+        }
+        window.clear();
+        window.shrink_to_fit();
+        compared < wanted
+    });
+    if no_match {
+        println!("no native frame lines up with the log's first");
+        return ExitCode::FAILURE;
     }
-    if failed {
+    if !aligned {
+        let best = (0..window.len())
+            .filter(|&i| i + wanted <= window.len())
+            .map(|i| {
+                let (dist, matched) = native::distance(&window[i].1.events, &reference[skip]);
+                (i, dist, matched)
+            })
+            .filter(|x| x.2 > 0)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((start, apart, _)) = best else {
+            println!("no native frame lines up with the log's first");
+            return ExitCode::FAILURE;
+        };
+        println!(
+            "the log's first frame is native frame {} ({apart:.3} apart)",
+            window[start].0 - skip as u32
+        );
+        for (fn_n, fn_d) in window.drain(start..).take(wanted) {
+            compare_frame(compared, fn_n, fn_d);
+            compared += 1;
+        }
+    }
+    if failed || compared < wanted {
+        if compared < wanted {
+            println!("only {compared} of {wanted} frames were drawn before playback ended");
+        }
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

@@ -142,12 +142,25 @@ fn rules_name(r: &Rules) -> String {
     r.short_name()
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Finish {
+    /// Reached the replay's last recorded frame.
+    End,
+    /// Match ended before the replay's last frame.
+    MatchEnd,
+    /// Stopped early due to `--ticks`.
+    Partial,
+    /// Failed to start, panicked, or hit the tick cap.
+    Stopped,
+}
+
 /// What happened to one replay.
 struct Outcome {
     own: String,
     last: i32,
     /// "end", "match end at frame N" or "stop at frame N (tick T): MESSAGE".
     result: String,
+    finish: Finish,
     /// The stop's message alone, for the summary.
     stop: Option<String>,
     desync: Option<i32>,
@@ -233,6 +246,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
         own,
         last: FIRST_FRAME,
         result: format!("not started: {why}"),
+        finish: Finish::Stopped,
         stop: Some(why),
         desync: None,
         checked: 0,
@@ -319,7 +333,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
     let mut desync = None;
     let mut checked = 0u32;
     let mut sampled = FIRST_FRAME - 1;
-    let (result, stop) = loop {
+    let (result, finish, stop) = loop {
         let step = catch_play(|| {
             let (mut f, render) = m.step_replay_tick(&mut device);
             let now = frame(&m);
@@ -344,23 +358,32 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
                 let ended = f.ended;
                 m.recycle(f);
                 if now >= last {
-                    break ("end".to_owned(), None);
+                    break ("end".to_owned(), Finish::End, None);
                 }
                 if ended {
-                    break (format!("match end at frame {now}"), None);
+                    break (format!("match end at frame {now}"), Finish::MatchEnd, None);
                 }
                 if o.ticks.is_some_and(|t| ticks >= t) {
-                    break (format!("ran {ticks} ticks to frame {now}"), None);
+                    break (
+                        format!("ran {ticks} ticks to frame {now}"),
+                        Finish::Partial,
+                        None,
+                    );
                 }
                 if ticks > cap {
                     let why = format!("ran {ticks} ticks without reaching frame {last}");
-                    break (format!("stop at frame {now}: {why}"), Some(why));
+                    break (
+                        format!("stop at frame {now}: {why}"),
+                        Finish::Stopped,
+                        Some(why),
+                    );
                 }
             }
             Err(p) => {
                 let why = panic_text(&p);
                 break (
                     format!("stop at frame {} (tick {ticks}): {why}", frame(&m)),
+                    Finish::Stopped,
                     Some(why),
                 );
             }
@@ -370,6 +393,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
         own: own_name,
         last,
         result,
+        finish,
         stop,
         desync,
         checked,
@@ -456,23 +480,46 @@ pub fn main(args: &[String]) {
         }
     });
     let results = results.into_inner().unwrap();
-    let ended = results
+    let full_end = results
         .iter()
-        .filter(|(_, r)| {
-            r.result == "end" || r.result.starts_with("match end") || r.result.starts_with("ran ")
-        })
+        .filter(|(_, r)| r.finish == Finish::End)
+        .count();
+    let match_end = results
+        .iter()
+        .filter(|(_, r)| r.finish == Finish::MatchEnd)
+        .count();
+    let partial = results
+        .iter()
+        .filter(|(_, r)| r.finish == Finish::Partial)
+        .count();
+    let stopped = results
+        .iter()
+        .filter(|(_, r)| r.finish == Finish::Stopped)
         .count();
     let in_sync = results
         .iter()
-        .filter(|(_, r)| r.same_rules && r.stop.is_none() && r.desync.is_none() && r.checked > 0)
+        .filter(|(_, r)| {
+            r.same_rules && r.finish == Finish::End && r.desync.is_none() && r.checked > 0
+        })
+        .count();
+    let partial_in_sync = results
+        .iter()
+        .filter(|(_, r)| {
+            r.same_rules
+                && matches!(r.finish, Finish::MatchEnd | Finish::Partial)
+                && r.desync.is_none()
+                && r.checked > 0
+        })
         .count();
     let desynced = results
         .iter()
-        .filter(|(_, r)| r.same_rules && r.stop.is_none() && r.desync.is_some())
+        .filter(|(_, r)| r.same_rules && r.finish != Finish::Stopped && r.desync.is_some())
         .count();
     let unchecked = results
         .iter()
-        .filter(|(_, r)| r.same_rules && r.stop.is_none() && r.desync.is_none() && r.checked == 0)
+        .filter(|(_, r)| {
+            r.same_rules && r.finish != Finish::Stopped && r.desync.is_none() && r.checked == 0
+        })
         .count();
     let same = results.iter().filter(|(_, r)| r.same_rules).count();
     let mut stops: BTreeMap<String, Vec<&Path>> = BTreeMap::new();
@@ -483,10 +530,9 @@ pub fn main(args: &[String]) {
     }
     println!();
     println!(
-        "# {} replays in {:.0} s: {ended} ran to their ends, {} stopped; of the {same} run under their own rules, {in_sync} stayed in sync, {desynced} desynced, {unchecked} unchecked",
+        "# {} replays in {:.0} s: {full_end} reached last frame, {match_end} ended early, {partial} partial (--ticks), {stopped} stopped; of the {same} under their own rules, {in_sync} full in sync, {partial_in_sync} partial/early in sync, {desynced} desynced, {unchecked} unchecked",
         results.len(),
         t.elapsed().as_secs_f64(),
-        results.len() - ended,
     );
     for (why, which) in &stops {
         println!("# {} x {why}", which.len());
