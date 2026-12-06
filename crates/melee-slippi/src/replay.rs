@@ -1459,10 +1459,7 @@ impl Replay {
         for t in &mut self.ucf_toggles {
             *t = if has_ucf { r.u32() } else { 0 };
         }
-        debug_assert_eq!(
-            r.at,
-            Self::game_start_nametags_offset(self.version[0]).min(r.data.len())
-        );
+        debug_assert_eq!(r.at, Self::game_start_nametags_offset(self.version[0]));
         for tag in &mut self.nametags {
             for h in tag.iter_mut() {
                 *h = r.u16();

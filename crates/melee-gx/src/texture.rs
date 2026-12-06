@@ -40,6 +40,19 @@ pub fn palette_entries(format: u32) -> Option<u32> {
     }
 }
 
+/// Maximum width or height the GameCube GX hardware supports (10-bit `SETIMAGE0` field + 1).
+pub const MAX_DIM: u32 = 1024;
+
+/// Bytes a `width` by `height` image of `format` takes, returning `None` for unknown formats or
+/// sizes that overflow `usize`.
+pub fn checked_level_size(format: u32, width: u32, height: u32) -> Option<usize> {
+    let (bw, bh, bytes) = block(format)?;
+    let w = u64::from(width.div_ceil(bw));
+    let h = u64::from(height.div_ceil(bh));
+    let total = w.checked_mul(h)?.checked_mul(u64::from(bytes))?;
+    usize::try_from(total).ok()
+}
+
 /// Bytes a `width` by `height` image of `format` takes.
 pub fn level_size(format: u32, width: u32, height: u32) -> u32 {
     match block(format) {
@@ -89,6 +102,29 @@ impl Image {
             h = (h / 2).max(1);
         }
         total
+    }
+
+    /// Checked byte size across mip levels, rejecting zero or out-of-range GX dimensions
+    /// (`> MAX_DIM`), unknown formats, and arithmetic overflow.
+    pub fn checked_size(&self) -> Option<usize> {
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_DIM
+            || self.height > MAX_DIM
+            || self.levels == 0
+        {
+            return None;
+        }
+        let (mut w, mut h, mut total) = (self.width, self.height, 0usize);
+        for _ in 0..self.levels.min(11) {
+            total = total.checked_add(checked_level_size(self.format, w, h)?)?;
+            if w == 1 && h == 1 {
+                break;
+            }
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        Some(total)
     }
 }
 
@@ -686,5 +722,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn checked_size_rejects_overflow_and_out_of_range_dims() {
+        let mk = |w, h, format, levels| Image {
+            address: 0,
+            width: w,
+            height: h,
+            format,
+            levels,
+        };
+        // 65535x65535 RGBA8 would wrap u32 arithmetic to 0 bytes; must be rejected cleanly.
+        assert_eq!(mk(65535, 65535, 6, 1).checked_size(), None);
+        assert_eq!(mk(MAX_DIM + 1, 8, 6, 1).checked_size(), None);
+        assert_eq!(mk(0, 8, 6, 1).checked_size(), None);
+        assert_eq!(mk(8, 8, 99, 1).checked_size(), None);
+        assert_eq!(mk(8, 8, 6, 0).checked_size(), None);
+        assert_eq!(mk(64, 64, 6, 1).checked_size(), Some(64 * 64 * 4));
+        assert_eq!(
+            mk(MAX_DIM, MAX_DIM, 6, 1).checked_size(),
+            Some(1024 * 1024 * 4)
+        );
     }
 }
