@@ -49,8 +49,8 @@ pub struct Log {
 
 impl Log {
     /// Starts a log from the GPU's registers, XF memory (matrices then registers) and texture
-    /// memory.
-    pub fn new(bp: &[u32; 256], cp: &[u32; 256], xf: &[u32], tmem: &[u8]) -> Self {
+    /// memory. Prefer [`Log::from_state`] externally so pending `BP_MASK` state is preserved.
+    pub(crate) fn new(bp: &[u32; 256], cp: &[u32; 256], xf: &[u32], tmem: &[u8]) -> Self {
         Log {
             bp: bp.to_vec(),
             cp: cp.to_vec(),
@@ -67,15 +67,35 @@ impl Log {
         }
     }
 
-    /// Starts a log from a live [`crate::State`], preserving any pending one-shot `BP_MASK` at
-    /// the capture boundary by emitting an explicit `BP_MASK` FIFO write before frame 0's commands.
+    /// Starts a log from a live [`crate::State`], preserving both TEV color and konst register
+    /// banks on BP `0xE0..=0xE7` (since `State::load` restores only the last-written bank per
+    /// address) and any pending one-shot `BP_MASK` at the capture boundary.
     pub fn from_state(state: &crate::State) -> Self {
         let mut log = Self::new(&state.bp, &state.cp, &state.xf, &state.tmem);
-        let mask = state.bp_mask() & 0x00FF_FFFF;
-        if mask != 0x00FF_FFFF {
-            let word = ((crate::BP_MASK as u32) << 24) | mask;
+        let mut write_bp = |reg: usize, val: u32| {
+            let word = ((reg as u32) << 24) | (val & 0x00FF_FFFF);
             let b = word.to_be_bytes();
             log.fifo(&[0x61, b[0], b[1], b[2], b[3]]);
+        };
+        for reg in crate::TEV_COLOR..crate::TEV_COLOR + 8 {
+            let i = (reg - crate::TEV_COLOR) / 2;
+            let bp_val = state.bp[reg] & 0x00FF_FFFF;
+            let bp_is_konst = bp_val & (1 << 23) != 0;
+            let other = match (reg.is_multiple_of(2), bp_is_konst) {
+                (true, true) => state.color_ra[i],
+                (false, true) => state.color_bg[i],
+                (true, false) => state.konst_ra[i],
+                (false, false) => state.konst_bg[i],
+            };
+            if other != 0 {
+                let type_bit = if bp_is_konst { 0 } else { 1 << 23 };
+                write_bp(reg, type_bit | (other & 0x7F_F7FF));
+                write_bp(reg, bp_val);
+            }
+        }
+        let mask = state.bp_mask() & 0x00FF_FFFF;
+        if mask != 0x00FF_FFFF {
+            write_bp(crate::BP_MASK, mask);
         }
         log
     }
@@ -510,12 +530,16 @@ mod tests {
         let unmasked = Log::from_state(&s);
         assert!(unmasked.current.fifo.is_empty());
 
-        // Pending BP_MASK (0x0000_00FF) on a live State must emit a single 5-byte
-        // `0x61 FE 00 00 FF` write before frame 0's commands so a masked write to BP reg 0x40
-        // preserves its upper bits.
+        // Pending BP_MASK (0x0000_00FF) AND both TEV color/konst banks on BP 0xE0 must survive
+        // capture and replay into a fresh State.
         let mut s = crate::State::load(&[0x00AB_CDEF; 256], &[0; 256], &[0; 0x1058], &[]);
         let mut out = Vec::new();
+        // Write color bank (bit 23 = 0) then konst bank (bit 23 = 1) on BP 0xE0.
+        s.feed(&NoMem, &[0x61, 0xE0, 0x00, 0x12, 0x34], &mut out, false);
+        s.feed(&NoMem, &[0x61, 0xE0, 0x80, 0x56, 0x78], &mut out, false);
         s.feed(&NoMem, &[0x61, 0xFE, 0x00, 0x00, 0xFF], &mut out, false);
+        assert_eq!(s.color_ra[0], 0x0000_1234);
+        assert_eq!(s.konst_ra[0], 0x0000_5678);
         assert_eq!(s.bp_mask(), 0x0000_00FF);
         let mut log = Log::from_state(&s);
         log.fifo(&[0x61, 0x40, 0x12, 0x34, 0x56]);
@@ -525,14 +549,13 @@ mod tests {
             .expect("save DFF");
         let decoded = File::read(&encoded).expect("valid DFF");
         assert_eq!(decoded.frames.len(), 1);
-        assert_eq!(
-            &decoded.frames[0].fifo[..5],
-            &[0x61, 0xFE, 0x00, 0x00, 0xFF]
-        );
-        // Replaying into a fresh State verifies BP reg 0x40 keeps 0xAB_CD from initial state and
-        // takes only 0x56 from the masked write.
+        // Replaying into a fresh State verifies both TEV banks on 0xE0 and the masked BP 0x40
+        // write match the live capture state.
         let mut replay = crate::State::load(&decoded.bp, &decoded.cp, &decoded.xf, &decoded.tmem);
         replay.feed(&NoMem, &decoded.frames[0].fifo, &mut out, false);
+        assert_eq!(replay.color_ra[0], 0x0000_1234);
+        assert_eq!(replay.konst_ra[0], 0x0000_5678);
+        assert_eq!(replay.bp[0xE0], s.bp[0xE0]);
         assert_eq!(replay.bp[0x40], 0x00AB_CD56);
     }
 }
