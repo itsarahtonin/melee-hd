@@ -512,12 +512,18 @@ pub enum CodeError {
     /// A replay of a modified game: a stage kind past `stage_id_map`'s
     /// (`lb::audio::ground_kind`).
     ModdedStage { kind: u16 },
+    /// A stage kind whose ground kind has no ported stage entry (`gr::registry::try_stage`).
+    UnsupportedStage { kind: u16 },
     /// A malformed replay: an occupied slot names a controller port past port 4 (`slot` 0..4,
     /// `port` raw 1-based field value `> 4`).
     InvalidPort { slot: u8, port: u8 },
     /// A malformed replay: an occupied team-match slot names a team outside retail's three teams
     /// (`0..3`).
     InvalidTeam { slot: u8, team: u8 },
+    /// A malformed replay: an occupied slot names a spawn selector outside `-1..=4`.
+    InvalidSpawn { slot: u8, spawn: i8 },
+    /// A malformed replay: a human slot names a nametag index past `0x78` (`NO_NAMETAG`).
+    InvalidNametag { slot: u8, nametag: u8 },
 }
 
 impl std::fmt::Display for CodeError {
@@ -543,11 +549,20 @@ impl std::fmt::Display for CodeError {
                 f,
                 "recorded on a modified Melee: its stage (kind {kind}) isn't one of the game's"
             ),
+            CodeError::UnsupportedStage { kind } => {
+                write!(f, "stage kind {kind} isn't supported for playback")
+            }
             CodeError::InvalidPort { slot, port } => {
                 write!(f, "invalid controller port ({port}) for slot {}", slot + 1)
             }
             CodeError::InvalidTeam { slot, team } => {
                 write!(f, "invalid team ({team}) for slot {}", slot + 1)
+            }
+            CodeError::InvalidSpawn { slot, spawn } => {
+                write!(f, "invalid spawn point ({spawn}) for slot {}", slot + 1)
+            }
+            CodeError::InvalidNametag { slot, nametag } => {
+                write!(f, "invalid nametag ({nametag}) for slot {}", slot + 1)
             }
         }
     }

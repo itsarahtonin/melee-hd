@@ -156,9 +156,73 @@ pub struct Clear {
     pub step: i32,
 }
 
+/// Fixed-capacity stack buffer for formatting `%d` and Shift-JIS clear-screen strings without
+/// per-tick heap allocations.
+struct IntBuf {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl IntBuf {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, s: &[u8]) {
+        self.bytes[self.len..self.len + s.len()].copy_from_slice(s);
+        self.len += s.len();
+    }
+
+    fn push_int(&mut self, v: i32) {
+        if v < 0 {
+            self.push(b"-");
+        }
+        let mut x = v.unsigned_abs();
+        let mut digits = [0u8; 10];
+        let mut n = 0usize;
+        loop {
+            digits[n] = b'0' + (x % 10) as u8;
+            n += 1;
+            x /= 10;
+            if x == 0 {
+                break;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            self.bytes[self.len] = digits[n];
+            self.len += 1;
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 /// The string `vsnprintf` makes of `%d`.
-fn int(v: i32) -> Vec<u8> {
-    v.to_string().into_bytes()
+fn int_buf(v: i32) -> IntBuf {
+    let mut b = IntBuf::new();
+    b.push_int(v);
+    b
+}
+
+fn prefix_int_buf(prefix: &[u8], v: i32) -> IntBuf {
+    let mut b = IntBuf::new();
+    b.push(prefix);
+    b.push_int(v);
+    b
+}
+
+fn times_buf(a: i32, b_val: i32) -> IntBuf {
+    let mut b = IntBuf::new();
+    b.push_int(a);
+    b.push(TIMES);
+    b.push_int(b_val);
+    b
 }
 
 /// `－`, `＋` and `Ｘ` in the font's Shift JIS.
@@ -380,11 +444,13 @@ impl Running<'_> {
     /// Writes `v` into the points' entry `i`, a negative one after a minus.
     fn clear_points(&mut self, t: TextId, i: i32, v: i32) {
         let s = if v < 0 {
-            [MINUS, &int(v.wrapping_neg())].concat()
+            prefix_int_buf(MINUS, v.wrapping_neg())
         } else {
-            int(v)
+            int_buf(v)
         };
-        self.game.sis.replace_string(self.data, t, i, Some(&s));
+        self.game
+            .sis
+            .replace_string(self.data, t, i, Some(s.as_bytes()));
     }
 
     /// The list's rows from bonus `from`, `fn_8017F47C`: each row's name and its points
@@ -471,21 +537,14 @@ impl Running<'_> {
                 self.clear_mut().time_bonus_shown = time_bonus;
             } else if time_frames < 0x3C {
                 self.game.sis.text_mut(t).default_kerning = 1;
-                let v = [
-                    int(time_bonus / multiplier),
-                    TIMES.to_vec(),
-                    int(multiplier),
-                ]
-                .concat();
-                let s = self.game.sis.add_string(t, 0.0, 0.0, Some(&v));
+                let v = times_buf(time_bonus / multiplier, multiplier);
+                let s = self.game.sis.add_string(t, 0.0, 0.0, Some(v.as_bytes()));
                 self.game
                     .sis
                     .set_scale(data, t, s, reg(0.089_999_996), reg(0.065));
             } else {
-                let s = self
-                    .game
-                    .sis
-                    .add_string(t, 0.0, 0.0, Some(&int(time_bonus)));
+                let v = int_buf(time_bonus);
+                let s = self.game.sis.add_string(t, 0.0, 0.0, Some(v.as_bytes()));
                 self.game.sis.set_scale(data, t, s, reg(0.1), reg(0.065));
                 self.clear_mut().time_bonus_shown = time_bonus;
             }
@@ -503,19 +562,12 @@ impl Running<'_> {
             );
             if damage_frames < 0x3C {
                 self.game.sis.text_mut(t).default_kerning = 1;
-                let v = [
-                    int(damage_bonus / multiplier),
-                    TIMES.to_vec(),
-                    int(multiplier),
-                ]
-                .concat();
-                let s = self.game.sis.add_string(t, 0.0, 0.0, Some(&v));
+                let v = times_buf(damage_bonus / multiplier, multiplier);
+                let s = self.game.sis.add_string(t, 0.0, 0.0, Some(v.as_bytes()));
                 self.game.sis.set_scale(data, t, s, reg(0.1), reg(0.065));
             } else {
-                let s = self
-                    .game
-                    .sis
-                    .add_string(t, 0.0, 0.0, Some(&int(damage_bonus)));
+                let v = int_buf(damage_bonus);
+                let s = self.game.sis.add_string(t, 0.0, 0.0, Some(v.as_bytes()));
                 self.game.sis.set_scale(data, t, s, reg(0.1), reg(0.065));
                 self.clear_mut().damage_bonus_shown = damage_bonus;
             }
@@ -566,7 +618,8 @@ impl Running<'_> {
             let t = self.clear_value_text(self.clear().texts[5]);
             self.clear_mut().texts[5] = Some(t);
             let v = self.clear().score_shown;
-            let s = self.game.sis.add_string(t, 0.0, 0.0, Some(&int(v)));
+            let buf = int_buf(v);
+            let s = self.game.sis.add_string(t, 0.0, 0.0, Some(buf.as_bytes()));
             self.game.sis.set_scale(data, t, s, reg(0.1), reg(0.08));
             self.clear_mut().score_drawn = v;
         }
@@ -604,7 +657,8 @@ impl Running<'_> {
             let t = self.create_text_buffer(0, 0);
             self.clear_mut().texts[4] = Some(t);
             let v = self.clear().bonus_total;
-            let s = self.game.sis.add_string(t, 0.0, 0.0, Some(&int(v)));
+            let buf = int_buf(v);
+            let s = self.game.sis.add_string(t, 0.0, 0.0, Some(buf.as_bytes()));
             self.game.sis.set_scale(data, t, s, reg(0.1), reg(0.065));
             self.clear_mut().bonus_total_shown = v;
         }
@@ -623,7 +677,13 @@ impl Running<'_> {
             c.damage_bonus.wrapping_add(c.time_bonus),
             c.bonus_total,
         );
-        let plus = |v: i32| [PLUS, b" ", &int(v)].concat();
+        let plus = |v: i32| {
+            let mut b = IntBuf::new();
+            b.push(PLUS);
+            b.push(b" ");
+            b.push_int(v);
+            b
+        };
         let s = if frames < 0xC {
             plus(match_points)
         } else if frames < 0x20 {
@@ -631,9 +691,9 @@ impl Running<'_> {
         } else if total >= 0 {
             plus(total)
         } else {
-            int(total)
+            int_buf(total)
         };
-        let s = self.game.sis.add_string(t, 0.0, 0.0, Some(&s));
+        let s = self.game.sis.add_string(t, 0.0, 0.0, Some(s.as_bytes()));
         let (scx, scy) = (fp::fmuls(reg(0.1), sx), fp::fmuls(reg(0.065), sy));
         self.game.sis.set_scale(data, t, s, scx, scy);
         let p = crate::lb::joint::world_position(&mut self.game.objs, data, Some(j), None);
@@ -1092,5 +1152,25 @@ impl Running<'_> {
         let s = &self.game.vs.start;
         let (score, kind, cont) = (s.score as i32, i32::from(s.run_kind), s.allows_continue);
         self.clear_setup(score, 0, kind, cont);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_int_formatting_matches_to_string_for_extremes() {
+        for v in [i32::MIN, -100_000, -1, 0, 1, 42, 999_999, i32::MAX] {
+            assert_eq!(int_buf(v).as_bytes(), v.to_string().as_bytes());
+        }
+        assert_eq!(
+            prefix_int_buf(MINUS, 500).as_bytes(),
+            [MINUS, b"500"].concat().as_slice()
+        );
+        assert_eq!(
+            times_buf(120, 10).as_bytes(),
+            [b"120".as_slice(), TIMES, b"10"].concat().as_slice()
+        );
     }
 }

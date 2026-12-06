@@ -440,9 +440,14 @@ impl Stage {
     }
 }
 
+/// The ported stage numbered `grkind` (`stage_datas[grkind]`), or `None` if it isn't ported.
+pub fn try_stage(grkind: GrKind) -> Option<&'static Stage> {
+    STAGES.get(grkind.index()).and_then(Option::as_ref)
+}
+
 /// The ported stage numbered `grkind` (`stage_datas[grkind]`); stops if it isn't ported.
 pub fn stage(grkind: GrKind) -> &'static Stage {
-    match STAGES.get(grkind.index()).and_then(Option::as_ref) {
+    match try_stage(grkind) {
         Some(s) => s,
         None => {
             let grkind = grkind.id();

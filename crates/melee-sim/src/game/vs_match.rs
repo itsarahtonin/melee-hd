@@ -433,11 +433,31 @@ pub fn retail_kinds(start: &StartMeleeData) -> Result<(), CodeError> {
                     team: p.team,
                 });
             }
+            if !(-1..=4).contains(&p.spawn_pos) {
+                return Err(CodeError::InvalidSpawn {
+                    slot: slot as u8,
+                    spawn: p.spawn_pos,
+                });
+            }
+            if p.slot_type == PlayerKind::Human
+                && usize::from(p.nametag) > super::gm::main_lib::NAMETAG_COUNT
+            {
+                return Err(CodeError::InvalidNametag {
+                    slot: slot as u8,
+                    nametag: p.nametag,
+                });
+            }
         }
     }
     let stage = start.rules.stkind;
     if usize::from(stage.raw()) >= crate::lb::audio::STAGE_KINDS {
         return Err(CodeError::ModdedStage {
+            kind: (stage).raw(),
+        });
+    }
+    let grkind = crate::lb::audio::ground_kind(i32::from(stage.raw()));
+    if super::gr::registry::try_stage(GrKind::from_raw(grkind as i32)).is_none() {
+        return Err(CodeError::UnsupportedStage {
             kind: (stage).raw(),
         });
     }
@@ -2025,6 +2045,41 @@ mod tests {
         ok_team.info[0x08] = 1;
         ok_team.info[ckind(0) + 0x09] = 2;
         assert_eq!(Settings::from_replay(&ok_team).err(), None);
+        // Unported retail stage kind 21 (`Gr_Kind_Unk26`) must be rejected cleanly instead of
+        // panicking inside `gr::registry::stage`.
+        assert_eq!(stage(21), Some(CodeError::UnsupportedStage { kind: 21 }));
+        // Invalid spawn points (< -1 or > 4) and out-of-range human nametag indices (> 0x78) must
+        // be refused before match setup indexes fixed tables.
+        let mut bad_spawn_neg = retail.clone();
+        bad_spawn_neg.info[ckind(0) + 0x05] = (-2i8) as u8;
+        assert_eq!(
+            Settings::from_replay(&bad_spawn_neg).err(),
+            Some(CodeError::InvalidSpawn { slot: 0, spawn: -2 })
+        );
+        let mut bad_spawn_hi = retail.clone();
+        bad_spawn_hi.info[ckind(0) + 0x05] = 5;
+        assert_eq!(
+            Settings::from_replay(&bad_spawn_hi).err(),
+            Some(CodeError::InvalidSpawn { slot: 0, spawn: 5 })
+        );
+        let mut ok_spawn = retail.clone();
+        ok_spawn.info[ckind(0) + 0x05] = 4;
+        assert_eq!(Settings::from_replay(&ok_spawn).err(), None);
+        let mut bad_tag = retail.clone();
+        bad_tag.info[ckind(0) + 0x01] = 0; // Human
+        bad_tag.info[ckind(0) + 0x0A] = 0x79;
+        bad_tag.nametags[0][0] = 0x8260; // non-empty Shift-JIS tag survives empty-tag rewrite
+        assert_eq!(
+            Settings::from_replay(&bad_tag).err(),
+            Some(CodeError::InvalidNametag {
+                slot: 0,
+                nametag: 0x79
+            })
+        );
+        let mut ok_tag = retail.clone();
+        ok_tag.info[ckind(0) + 0x01] = 0;
+        ok_tag.info[ckind(0) + 0x0A] = 0x78; // NO_NAMETAG
+        assert_eq!(Settings::from_replay(&ok_tag).err(), None);
     }
 
     #[test]
