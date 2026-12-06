@@ -158,8 +158,9 @@ pub fn check_calls_in(
 }
 
 /// [`check_calls_in`] across a set of capture folders: checks `SSBM_DISC` and missing-folder
-/// availability first (honoring `MELEE_CHECKS_REQUIRE_DATA`), skips folders that do not hold
-/// `func`'s calls, and fails when `min_compared > 0` yet none of the folders contain `func`.
+/// availability first (honoring `MELEE_CHECKS_REQUIRE_DATA`), skips existing folders that do not
+/// hold `func`'s calls (enumerating each directory only once), and fails when `min_compared > 0`
+/// yet none of the existing folders contain `func`.
 pub fn check_calls_in_dirs(
     dirs: &[String],
     func: &str,
@@ -168,26 +169,32 @@ pub fn check_calls_in_dirs(
     setup: &Setup,
     ours: &Ours,
 ) {
-    if disc_index().is_none() {
+    let Some(index) = disc_index() else {
         melee_local_data::skip!("SSBM_DISC is unset: skipping {func}'s saved calls");
         return;
-    }
-    if dirs.is_empty() {
-        melee_local_data::skip!("no capture folders for {func}: skipping");
+    };
+    let existing: Vec<&String> = dirs
+        .iter()
+        .filter(|d| std::path::Path::new(d.as_str()).is_dir())
+        .collect();
+    if existing.is_empty() {
+        melee_local_data::skip!("no capture folders exist for {func}: skipping");
         return;
     }
+    quiet_unported_panics();
     let mut matched = 0usize;
-    for d in dirs {
-        if saved_calls(d, func).is_empty() {
+    for d in &existing {
+        let paths = saved_calls(d, func);
+        if paths.is_empty() {
             continue;
         }
         matched += 1;
-        check_calls_in(d, func, min_compared, prepare, setup, ours);
+        run_checks_with_paths(index, func, &paths, min_compared, &[], prepare, setup, ours);
     }
     assert!(
         min_compared == 0 || matched > 0,
-        "{func}: no saved calls across {} capture folders",
-        dirs.len()
+        "{func}: no saved calls across {} existing capture folders",
+        existing.len()
     );
 }
 
@@ -267,9 +274,32 @@ fn run_checks(
         }
         return Vec::new();
     }
+    run_checks_with_paths(
+        index,
+        func,
+        &paths,
+        min_compared,
+        stubs,
+        prepare,
+        setup,
+        ours,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_checks_with_paths(
+    index: &DiscIndex,
+    func: &str,
+    paths: &[PathBuf],
+    min_compared: usize,
+    stubs: &[Stub],
+    prepare: &Prepare,
+    setup: &Setup,
+    ours: &Ours,
+) -> Vec<Report> {
     let mut reports = Vec::new();
     for mode in MODES {
-        let report = run_calls(&paths, index, mode, stubs, prepare, setup, ours);
+        let report = run_calls(paths, index, mode, stubs, prepare, setup, ours);
         if let Err(e) = summarize(func, mode, paths.len(), &report, min_compared) {
             panic!("{e}");
         }
@@ -1302,5 +1332,34 @@ mod tests {
         assert!(handle_empty_calls(&dir_str, "fn_test", 0).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_calls_in_dirs_skips_when_all_dirs_missing() {
+        let missing = [
+            std::env::temp_dir()
+                .join(format!("melee-hd-leaf-missing-a-{}", std::process::id()))
+                .to_string_lossy()
+                .into_owned(),
+            std::env::temp_dir()
+                .join(format!("melee-hd-leaf-missing-b-{}", std::process::id()))
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let res = std::panic::catch_unwind(|| {
+            check_calls_in_dirs(
+                &missing,
+                "fn_missing_test",
+                1,
+                &|_, _| {},
+                &Setup::default(),
+                &|_, _, _| Ret::Nothing,
+            );
+        });
+        if melee_local_data::data_required() {
+            assert!(res.is_err());
+        } else {
+            assert!(res.is_ok(), "missing capture dirs must skip cleanly");
+        }
     }
 }

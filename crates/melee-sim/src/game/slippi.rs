@@ -512,6 +512,12 @@ pub enum CodeError {
     /// A replay of a modified game: a stage kind past `stage_id_map`'s
     /// (`lb::audio::ground_kind`).
     ModdedStage { kind: u16 },
+    /// A malformed replay: an occupied slot names a controller port past port 4 (`slot` 0..4,
+    /// `port` raw 1-based field value `> 4`).
+    InvalidPort { slot: u8, port: u8 },
+    /// A malformed replay: an occupied team-match slot names a team outside retail's three teams
+    /// (`0..3`).
+    InvalidTeam { slot: u8, team: u8 },
 }
 
 impl std::fmt::Display for CodeError {
@@ -537,6 +543,12 @@ impl std::fmt::Display for CodeError {
                 f,
                 "recorded on a modified Melee: its stage (kind {kind}) isn't one of the game's"
             ),
+            CodeError::InvalidPort { slot, port } => {
+                write!(f, "invalid controller port ({port}) for slot {}", slot + 1)
+            }
+            CodeError::InvalidTeam { slot, team } => {
+                write!(f, "invalid team ({team}) for slot {}", slot + 1)
+            }
         }
     }
 }

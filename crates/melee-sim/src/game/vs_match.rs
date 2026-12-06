@@ -408,6 +408,7 @@ impl Settings {
 /// kind but the none (33), which only an empty slot (slot type 3) holds. The player's
 /// Recordings tab marks such a replay unplayable by the same rule, from its game start.
 pub fn retail_kinds(start: &StartMeleeData) -> Result<(), CodeError> {
+    let teams = start.rules.is_teams != 0;
     for (slot, p) in start.players.iter().enumerate() {
         let kind = p.ckind.raw() as u8;
         if kind > CharacterKind::NONE
@@ -418,6 +419,20 @@ pub fn retail_kinds(start: &StartMeleeData) -> Result<(), CodeError> {
                 slot: slot as u8,
                 kind,
             });
+        }
+        if p.slot_type != PlayerKind::None {
+            if p.slot > 4 {
+                return Err(CodeError::InvalidPort {
+                    slot: slot as u8,
+                    port: p.slot,
+                });
+            }
+            if teams && p.team >= 3 {
+                return Err(CodeError::InvalidTeam {
+                    slot: slot as u8,
+                    team: p.team,
+                });
+            }
         }
     }
     let stage = start.rules.stkind;
@@ -1983,6 +1998,33 @@ mod tests {
             CodeError::ModdedCharacter { slot: 0, kind: 49 }.to_string(),
             "recorded on a modified Melee: port 1's character (kind 49) isn't one of the game's"
         );
+        // Invalid controller port (`slot > 4`) and invalid team (`team >= 3` in teams mode) must
+        // be refused before match setup indexes fixed-size port/team tables.
+        let mut bad_port = retail.clone();
+        bad_port.info[ckind(0) + 0x04] = 5;
+        assert_eq!(
+            Settings::from_replay(&bad_port).err(),
+            Some(CodeError::InvalidPort { slot: 0, port: 5 })
+        );
+        let mut max_ok_port = retail.clone();
+        max_ok_port.info[ckind(0) + 0x04] = 4;
+        assert_eq!(Settings::from_replay(&max_ok_port).err(), None);
+        let mut bad_team = retail.clone();
+        bad_team.info[0x08] = 1; // is_teams
+        bad_team.info[ckind(0) + 0x09] = 3;
+        assert_eq!(
+            Settings::from_replay(&bad_team).err(),
+            Some(CodeError::InvalidTeam { slot: 0, team: 3 })
+        );
+        // Non-team matches ignore `team`, and team indices 0..=2 are accepted in teams mode.
+        let mut ok_non_team = retail.clone();
+        ok_non_team.info[0x08] = 0;
+        ok_non_team.info[ckind(0) + 0x09] = 3;
+        assert_eq!(Settings::from_replay(&ok_non_team).err(), None);
+        let mut ok_team = retail.clone();
+        ok_team.info[0x08] = 1;
+        ok_team.info[ckind(0) + 0x09] = 2;
+        assert_eq!(Settings::from_replay(&ok_team).err(), None);
     }
 
     #[test]
