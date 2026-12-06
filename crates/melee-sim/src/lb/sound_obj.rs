@@ -262,9 +262,11 @@ impl Running<'_> {
         let grew = crate::game::leftovers::pool_grew();
         let at = self.game.sound_objs.addr(s.0);
         self.game.sound_objs[s.0].leftover = if grew {
-            crate::game::leftovers::bytes_known(self.data, at, 4)
-                .filter(|(_, k)| k.iter().all(|&k| k))
-                .map(|(b, _)| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            let mut b = [0u8; 4];
+            let mut k = [true; 4];
+            (crate::game::leftovers::bytes_known_into(self.data, at, &mut b, &mut k)
+                && k.iter().all(|&k| k))
+            .then(|| u32::from_be_bytes(b))
         } else {
             None
         };

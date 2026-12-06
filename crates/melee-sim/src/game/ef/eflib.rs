@@ -424,7 +424,9 @@ fn new_effect(r: &mut Running) -> Option<EffectId> {
     if crate::game::leftovers::pool_grew() {
         let ef = &mut r.game.ef.effects[e.0];
         *ef = Effect::default();
-        if let Some((b, k)) = crate::game::leftovers::bytes_known(r.data, addr + 0x14, 0x18) {
+        let mut b = [0u8; 0x18];
+        let mut k = [true; 0x18];
+        if crate::game::leftovers::bytes_known_into(r.data, addr + 0x14, &mut b, &mut k) {
             let word = |i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap());
             let known = |i: usize| k[i..i + 4].iter().all(|&k| k);
             ef.left.user_data = if known(0) {

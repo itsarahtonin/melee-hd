@@ -717,13 +717,14 @@ impl<K: Kinds> Geometry<K> {
     pub fn joint_stamp(&mut self, data: &Archives, joint: u16, copies_reach_memory: bool) -> i16 {
         if self.render_stamps.contains(&joint) && !copies_reach_memory {
             let at = self.joints_addr + 0x34 * u32::from(joint) + 0xC;
-            let (b, known) = crate::hsd::heap::with(|h| h.image.pre_copy_bytes(data, at, 2))
-                .unwrap_or_else(|| (vec![0; 2], vec![false; 2]));
+            let mut b = [0u8; 2];
+            let mut known = [false; 2];
+            crate::hsd::heap::with(|h| h.image.pre_copy_bytes_into(data, at, &mut b, &mut known));
             assert!(
                 known.iter().all(|&k| k),
                 "Ground_UpdateMapColl reads joint {joint}'s stamp, the bytes before the GPU's copy unknown",
             );
-            self.joints[joint as usize].stamp = i16::from_be_bytes([b[0], b[1]]);
+            self.joints[joint as usize].stamp = i16::from_be_bytes(b);
             self.render_stamps.retain(|&k| k != joint);
         }
         assert!(

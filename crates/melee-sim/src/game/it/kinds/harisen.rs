@@ -169,8 +169,12 @@ fn landing_word_set(r: &Running, gobj: GObjId) -> bool {
     });
     if pixels.iter().any(|&p| p) && !r.game.copies_reach_memory() {
         let at = r.game.items.addr(slot) + XD4C;
-        let (before, known) = crate::hsd::heap::with(|h| h.image.pre_copy_bytes(r.data, at, 4))
-            .unwrap_or_else(|| (vec![0; 4], vec![false; 4]));
+        let mut before = [0u8; 4];
+        let mut known = [false; 4];
+        crate::hsd::heap::with(|h| {
+            h.image
+                .pre_copy_bytes_into(r.data, at, &mut before, &mut known)
+        });
         let ours = item(r.game, gobj).ammo.to_be_bytes();
         let mut word = [0; 4];
         for (i, w) in word.iter_mut().enumerate() {

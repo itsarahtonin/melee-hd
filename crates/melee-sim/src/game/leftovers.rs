@@ -74,7 +74,7 @@ pub fn import<T: Mirror>(data: &Archives, addr: u32, fresh: bool) -> Option<T> {
         // The GPU's pixels: the image's fill (docs/engine.md, "Uninitialized values").
         let fill = h.image.render_fill;
         let len = T::SIZE as usize;
-        const STACK: usize = 2048;
+        const STACK: usize = 10240;
         if len <= STACK {
             let mut bytes = [0u8; STACK];
             let mut known = [true; STACK];
@@ -157,15 +157,27 @@ pub fn bytes(data: &Archives, addr: u32, len: u32) -> Option<Vec<u8>> {
             let mut b = h.image.leftover_bytes(data, addr, len).0;
             // The GPU's pixels: the image's fill (docs/engine.md, "Uninitialized values").
             let fill = h.image.render_fill;
-            for (b, rt) in b.iter_mut().zip(h.image.render_target(addr, len)) {
-                if rt {
-                    *b = fill;
-                }
-            }
+            h.image.apply_render_target(addr, &mut b, fill);
             b
         })
     })
     .flatten()
+}
+
+/// Fills caller-provided buffers with the bytes the image knows at `[addr, addr + out.len())` and
+/// whether each is known, returning `false` outside a heap-image session or when `addr == 0`.
+pub fn bytes_known_into(data: &Archives, addr: u32, out: &mut [u8], known: &mut [bool]) -> bool {
+    if !heap::image_on() || addr == 0 {
+        return false;
+    }
+    heap::with(|h| {
+        if !h.image.on {
+            return false;
+        }
+        h.image.leftover_bytes_into(data, addr, out, known);
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// The bytes the image knows at `[addr, addr + len)` and which it knows (an unknown byte and

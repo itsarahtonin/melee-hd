@@ -1466,15 +1466,30 @@ impl Image {
         }
     }
 
+    /// Fills caller-provided buffers with what `[lo, lo + out.len())` held before the GPU's
+    /// copies there (`Image::before`), avoiding per-call heap allocations for small reads.
+    pub fn pre_copy_bytes_into(
+        &self,
+        data: &Archives,
+        lo: u32,
+        out: &mut [u8],
+        known: &mut [bool],
+    ) {
+        debug_assert_eq!(out.len(), known.len());
+        out.fill(0);
+        known.fill(true);
+        if self.on {
+            read(&self.before, data, lo, out, known);
+        }
+    }
+
     /// What `[lo, lo + len)` held before the GPU's copies there, where the image holds one
     /// ([`Image::before`]): the bytes, and whether each is known. Dolphin with its copies kept
     /// on the GPU (Slippi's) leaves memory so (docs/engine.md, "The GPU's pixels").
     pub fn pre_copy_bytes(&self, data: &Archives, lo: u32, len: u32) -> (Vec<u8>, Vec<bool>) {
         let mut out = vec![0; len as usize];
         let mut known = vec![true; len as usize];
-        if self.on {
-            read(&self.before, data, lo, &mut out, &mut known);
-        }
+        self.pre_copy_bytes_into(data, lo, &mut out, &mut known);
         (out, known)
     }
 
