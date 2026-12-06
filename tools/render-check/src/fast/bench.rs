@@ -80,6 +80,10 @@ pub fn measure(
     }
     let mut out = Vec::with_capacity(to.saturating_sub(from).min(4096) as usize);
     let mut perf = Perf::from_env();
+    if from == 0 {
+        r.warm();
+        perf.send("enable");
+    }
     native::drive(disc, replay, to, Cosmetic::default(), |t| {
         let s = r.frame(t, true, false);
         let start = Instant::now();

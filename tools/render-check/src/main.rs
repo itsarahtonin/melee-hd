@@ -474,9 +474,11 @@ fn compare(args: &[String]) -> ExitCode {
     let wanted = reference.len() - skip;
     let from = first.saturating_sub(search) + skip as u32;
     let last = first + search + reference.len() as u32 - 1;
-    // Only the first `align_candidates` frames (`<= 2 * search + 1`) can start a `wanted`-frame
-    // match within `from..=last`; buffer just that alignment window, then stream-compare and drop
-    // each subsequent frame immediately instead of retaining every image in memory.
+    // For long comparisons (`wanted > 64`), buffer only the `<= 2 * search + 1` alignment window
+    // then stream-compare and drop each subsequent frame immediately instead of retaining gigabytes
+    // of RGBA frames. For short clips (`wanted <= 64`), buffer the full small window so an early
+    // replay EOF never selects an infeasible start offset.
+    let stream_compare = wanted > 64;
     let align_candidates = ((last.saturating_sub(from) + 1) as usize)
         .saturating_sub(wanted)
         .saturating_add(1);
@@ -660,7 +662,7 @@ fn compare(args: &[String]) -> ExitCode {
             return compared < wanted;
         }
         window.push((n, d));
-        if window.len() < align_candidates {
+        if !stream_compare || window.len() < align_candidates {
             return true;
         }
         let best = (0..window.len())

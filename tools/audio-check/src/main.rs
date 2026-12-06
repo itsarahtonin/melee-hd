@@ -171,23 +171,24 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     let start = ours
         .iter()
         .position(|s| s[0].unsigned_abs().max(s[1].unsigned_abs()) > 64)?;
-    let w = ours.get(start..start + N)?;
     // `compare` requires at least 90% of `ours` to overlap `theirs[offset..]`; restrict candidate
     // offsets to that valid window so a matching snippet near the tail cannot mask a valid match.
     let min_overlap = (ours.len() * 9).div_ceil(10).max(1);
     let max_offset = theirs.len().checked_sub(min_overlap)?;
+    // Linear-time exact search first (also covering short clips with < N samples after `start`):
+    // any zero-mismatch overlap covering both `min_overlap` and the active window beats every
+    // mismatching candidate without matching on trailing silence or risking quadratic rescans.
+    let active_end = start.saturating_add(N).min(ours.len());
+    if let Some(offset) = find_exact_overlap(ours, theirs, min_overlap.max(active_end)) {
+        return Some((offset, "exactly"));
+    }
+    let w = ours.get(start..start + N)?;
     let last = theirs
         .len()
         .checked_sub(N)?
         .min(start.saturating_add(max_offset));
     if start > last {
         return None;
-    }
-    // Linear-time exact search first: any zero-mismatch overlap covering both `min_overlap` and
-    // the first active window `start + N` beats every mismatching candidate without matching on
-    // trailing silence or risking quadratic rescans on periodic/constant signals.
-    if let Some(offset) = find_exact_overlap(ours, theirs, min_overlap.max(start + N)) {
-        return Some((offset, "exactly"));
     }
     // No zero-mismatch match exists anywhere in `0..=max_offset`. Rank up to `MAX_MISMATCH_SCANS`
     // prefix-window hits by fewest mismatches then longest overlap, then stop so periodic signals
@@ -745,5 +746,13 @@ mod tests {
             align(&mostly_silent, &ref_with_silent_tail),
             Some((0, "exactly"))
         );
+
+        // Short identical clips with fewer than 1,024 samples after the first audible sample still
+        // align via linear-time exact matching.
+        let mut short_ours = vec![[0i16; 2]; 200];
+        short_ours.extend((0..300).map(|i| [(i * 50) as i16, -(i * 50) as i16]));
+        let mut short_theirs = vec![[0i16; 2]; 40];
+        short_theirs.extend_from_slice(&short_ours);
+        assert_eq!(align(&short_ours, &short_theirs), Some((40, "exactly")));
     }
 }

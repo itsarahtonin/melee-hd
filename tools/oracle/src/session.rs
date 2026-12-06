@@ -127,10 +127,98 @@ fn scene_of(image: &Image) -> (u8, u8, u32) {
 /// is the last read. So the read each tick ended on is constrained to a range, and to the reads
 /// the newest poll equals; the constraints run forward over the trace and then back, and leave
 /// each tick the reads it can have ended on. Where the controllers sit still that may be
-/// several; once they change, one.
+/// Sorted, disjoint, coalesced inclusive read-index ranges `(lo, hi)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadRanges(Vec<(u32, u32)>);
+
+impl ReadRanges {
+    fn push(&mut self, r: u32) -> bool {
+        if let Some(last) = self.0.last_mut()
+            && last.1.checked_add(1) == Some(r)
+        {
+            last.1 = r;
+            return false;
+        }
+        self.0.push((r, r));
+        true
+    }
+
+    fn push_range(&mut self, lo: u32, hi: u32) -> bool {
+        if let Some(last) = self.0.last_mut()
+            && last.1.saturating_add(1) >= lo
+        {
+            last.1 = last.1.max(hi);
+            return false;
+        }
+        self.0.push((lo, hi));
+        true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn count(&self) -> u64 {
+        self.0
+            .iter()
+            .map(|&(a, b)| u64::from(b) - u64::from(a) + 1)
+            .sum()
+    }
+
+    pub fn exact(&self) -> Option<u32> {
+        match self.0.as_slice() {
+            &[(a, b)] if a == b => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn first(&self) -> Option<u32> {
+        self.0.first().map(|&(a, _)| a)
+    }
+
+    pub fn last(&self) -> Option<u32> {
+        self.0.last().map(|&(_, b)| b)
+    }
+
+    pub fn contains(&self, r: u32) -> bool {
+        let i = self.0.partition_point(|&(_, hi)| hi < r);
+        self.0
+            .get(i)
+            .is_some_and(|&(lo, hi)| (lo..=hi).contains(&r))
+    }
+
+    /// Trims `self` to reads `r` for which `later` has at least one read in
+    /// `[r + min_step, r + max_step]`.
+    fn trim_by_later(&mut self, later: &ReadRanges, min_step: u32, max_step: u32) {
+        let mut kept = ReadRanges::default();
+        for &(a, b) in &self.0 {
+            let need_lo = a.saturating_add(min_step);
+            let need_hi = b.saturating_add(max_step);
+            let mut idx = later.0.partition_point(|&(_, j_hi)| j_hi < need_lo);
+            while let Some(&(j_lo, j_hi)) = later.0.get(idx) {
+                if j_lo > need_hi {
+                    break;
+                }
+                if j_hi >= min_step {
+                    let r_lo = a.max(j_lo.saturating_sub(max_step));
+                    let r_hi = b.min(j_hi - min_step);
+                    if r_lo <= r_hi {
+                        kept.push_range(r_lo, r_hi);
+                    }
+                }
+                idx += 1;
+            }
+        }
+        *self = kept;
+    }
+}
+
+/// The alignment of a trace's ticks with a recording's reads. While the inputs stay the same
+/// (a menu waiting, or neutral sticks held), a tick's newest poll matches a run of reads, so
+/// each tick's candidate ends are stored as coalesced inclusive ranges ([`ReadRanges`]).
 pub struct Plan {
     /// For each trace tick, the reads it can have ended on (the newest it took), in order.
-    pub ends: Vec<Vec<u32>>,
+    pub ends: Vec<ReadRanges>,
     /// Where each scene the trace runs starts: its first tick, game mode, state and frame
     /// function.
     pub scenes: Vec<(u32, u8, u8, u32)>,
@@ -139,10 +227,7 @@ pub struct Plan {
 impl Plan {
     /// The read tick `t` ended on, if the alignment knows it.
     pub fn exact(&self, t: u32) -> Option<u32> {
-        match self.ends.get(t as usize).map(Vec::as_slice) {
-            Some(&[r]) => Some(r),
-            _ => None,
-        }
+        self.ends.get(t as usize).and_then(ReadRanges::exact)
     }
 
     /// The stretches of ticks whose reads the alignment leaves open, first and last tick.
@@ -150,7 +235,7 @@ impl Plan {
         let mut out: Vec<(u32, u32)> = Vec::new();
         for (t, e) in self.ends.iter().enumerate() {
             let t = t as u32;
-            if e.len() > 1 {
+            if e.count() > 1 {
                 match out.last_mut() {
                     Some(last) if last.1 + 1 == t => last.1 = t,
                     _ => out.push((t, t)),
@@ -188,13 +273,13 @@ impl Plan {
     /// The reads tick `t` can have ended on, for a report.
     fn describe(&self, t: u32) -> String {
         let e = &self.ends[t as usize];
-        match e.as_slice() {
-            [r] => format!("read {r}"),
-            _ => format!(
+        match e.exact() {
+            Some(r) => format!("read {r}"),
+            None => format!(
                 "one of {} reads from {} to {}",
-                e.len(),
-                e[0],
-                e.last().unwrap()
+                e.count(),
+                e.first().unwrap_or(0),
+                e.last().unwrap_or(0)
             ),
         }
     }
@@ -207,11 +292,11 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
     let n = rec.reads.len() as u64;
     let mut reader = crate::trace::Reader::open(trace_path);
     let mut image = Image::default();
-    // Bound total retained candidate indices across all ticks so an ambiguous neutral recording
-    // cannot exhaust memory (~64 MiB max for `u32` candidates).
-    const MAX_TOTAL_CANDIDATES: usize = 16_000_000;
-    let mut total_candidates = 0usize;
-    let mut ends: Vec<Vec<u32>> = Vec::new();
+    // Bound total retained range segments across all ticks as an OOM backstop (~32 MiB max for
+    // `(u32, u32)` ranges). Contiguous neutral stretches coalesce into a single 8-byte range.
+    const MAX_TOTAL_RANGES: usize = 4_000_000;
+    let mut total_ranges = 0usize;
+    let mut ends: Vec<ReadRanges> = Vec::new();
     // How often the alarm fired between each tick's end and the one before's.
     let mut fired: Vec<u64> = Vec::new();
     // How many reads past the alarm's each tick may have taken: the trophy screens' code
@@ -261,7 +346,7 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
         // Past the recording's end ssbm-rs's playback reports its last read, for a second.
         let matching = |r: u64| rec.reads[r.min(n - 1) as usize] == newest;
         // The reads the tick can have ended on, given the tick before's.
-        let mut now = Vec::new();
+        let mut now = ReadRanges::default();
         let mut changed = false;
         let f = match last_alarm {
             None => {
@@ -280,15 +365,14 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                     ));
                 }
                 for r in 1..=most {
-                    if matching(r) {
-                        total_candidates += 1;
-                        if total_candidates > MAX_TOTAL_CANDIDATES {
+                    if matching(r) && now.push(r as u32) {
+                        total_ranges += 1;
+                        if total_ranges > MAX_TOTAL_RANGES {
                             return Err(format!(
-                                "trace tick {}: alignment exceeded {MAX_TOTAL_CANDIDATES} total candidate reads (trace is too ambiguous to align)",
+                                "trace tick {}: alignment exceeded {MAX_TOTAL_RANGES} candidate read ranges (trace is too ambiguous to align)",
                                 t.number
                             ));
                         }
-                        now.push(r as u32);
                     }
                 }
                 most
@@ -322,39 +406,40 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                 }
                 let prev = ends.last().expect("the tick before's reads");
                 if f == 0 && extra == 0 {
-                    for &r in prev {
-                        if matching(u64::from(r)) {
-                            total_candidates += 1;
-                            if total_candidates > MAX_TOTAL_CANDIDATES {
-                                return Err(format!(
-                                    "trace tick {}: alignment exceeded {MAX_TOTAL_CANDIDATES} total candidate reads (trace is too ambiguous to align)",
-                                    t.number
-                                ));
+                    for &(a, b) in &prev.0 {
+                        for r in a..=b {
+                            if matching(u64::from(r)) && now.push(r) {
+                                total_ranges += 1;
+                                if total_ranges > MAX_TOTAL_RANGES {
+                                    return Err(format!(
+                                        "trace tick {}: alignment exceeded {MAX_TOTAL_RANGES} candidate read ranges (trace is too ambiguous to align)",
+                                        t.number
+                                    ));
+                                }
                             }
-                            now.push(r);
                         }
                     }
                 } else {
                     let mut next = 0u64;
-                    for &r in prev {
-                        let lo = u64::from(r).saturating_add(u64::from(f > 0 && !changed));
+                    let step = u64::from(f > 0 && !changed);
+                    for &(a, b) in &prev.0 {
+                        let lo = u64::from(a).saturating_add(step);
                         if lo > max_read {
                             continue;
                         }
-                        let hi = u64::from(r)
+                        let hi = u64::from(b)
                             .saturating_add(f)
                             .saturating_add(extra)
                             .min(max_read);
                         for j in lo.max(next)..=hi {
-                            if matching(j) {
-                                total_candidates += 1;
-                                if total_candidates > MAX_TOTAL_CANDIDATES {
+                            if matching(j) && now.push(j as u32) {
+                                total_ranges += 1;
+                                if total_ranges > MAX_TOTAL_RANGES {
                                     return Err(format!(
-                                        "trace tick {}: alignment exceeded {MAX_TOTAL_CANDIDATES} total candidate reads (trace is too ambiguous to align)",
+                                        "trace tick {}: alignment exceeded {MAX_TOTAL_RANGES} candidate read ranges (trace is too ambiguous to align)",
                                         t.number
                                     ));
                                 }
-                                now.push(j as u32);
                             }
                         }
                         next = next.max(hi.saturating_add(1));
@@ -366,8 +451,8 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
         if now.is_empty() {
             let (lo, hi) = match ends.last() {
                 Some(prev) => (
-                    u64::from(prev[0]) + u64::from(f > 0),
-                    u64::from(*prev.last().unwrap()) + f + extra,
+                    u64::from(prev.first().unwrap()) + u64::from(f > 0),
+                    u64::from(prev.last().unwrap()) + f + extra,
                 ),
                 None => (1, f),
             };
@@ -393,12 +478,9 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
         let extra = extras[t] as u32;
         let (before, after) = ends.split_at_mut(t);
         let later = &after[0];
-        let loose = loose[t];
-        before[t - 1].retain(|&r| {
-            let lo = if f == 0 || loose { r } else { r + 1 };
-            let k = later.partition_point(|&j| j < lo);
-            k < later.len() && later[k] <= r + f + extra
-        });
+        let min_step = u32::from(f > 0 && !loose[t]);
+        let max_step = f.saturating_add(extra);
+        before[t - 1].trim_by_later(later, min_step, max_step);
     }
     Ok(Plan { ends, scenes })
 }
@@ -1044,7 +1126,7 @@ pub fn session(args: &[&str]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let last = plan.ends.last().map_or(0, |e| *e.last().unwrap());
+    let last = plan.ends.last().and_then(ReadRanges::last).unwrap_or(0);
     println!(
         "the trace's {} ticks take the recording's reads up to read {last}, each tick's newest poll a read it can have taken; the read each tick ended on is known {}",
         plan.ends.len(),
@@ -1625,7 +1707,7 @@ impl Run<'_> {
             }
             // The reads melee-hd's tick took, against the ones the trace's can have taken.
             let took = (console.next as u32).saturating_sub(1);
-            if !self.plan.ends[t as usize].contains(&took) {
+            if !self.plan.ends[t as usize].contains(took) {
                 diffs.push(format!(
                     "session reads: melee-hd's tick ended on read {took}, the trace's on {}",
                     self.plan.describe(t)
@@ -2032,7 +2114,7 @@ impl Run<'_> {
         let mut check_reads = |check_tick: u32, next_read: usize| {
             if let Some(can) = self.plan.ends.get(check_tick as usize) {
                 let took = (next_read as u32).saturating_sub(1);
-                if can.contains(&took) {
+                if can.contains(took) {
                     agree += 1;
                 } else {
                     parted += 1;
@@ -2578,4 +2660,52 @@ pub fn pull_arg(arg: Option<&&str>, flag: &str) -> (u64, Option<u64>) {
                 .unwrap_or_else(|_| panic!("{flag} FIELD[,FIELD]"))
         });
     (f.next().unwrap(), f.next())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_ranges_coalesce_and_trim_match_dense_candidates() {
+        let mut neutral = ReadRanges::default();
+        for r in 1..=100_000u32 {
+            neutral.push(r);
+        }
+        assert_eq!(
+            neutral.0.len(),
+            1,
+            "contiguous stretch must coalesce to 1 range"
+        );
+        assert_eq!(neutral.count(), 100_000);
+        assert!(neutral.contains(1) && neutral.contains(50_000) && neutral.contains(100_000));
+        assert!(!neutral.contains(0) && !neutral.contains(100_001));
+
+        // Verify `trim_by_later` matches naive set filtering across gaps and step bounds.
+        let before_vals: Vec<u32> = vec![1, 2, 3, 4, 10, 11, 12, 20, 25, 26];
+        let later_vals: Vec<u32> = vec![5, 6, 12, 13, 14, 21, 30];
+        let mut before = ReadRanges::default();
+        for &v in &before_vals {
+            before.push(v);
+        }
+        let mut later = ReadRanges::default();
+        for &v in &later_vals {
+            later.push(v);
+        }
+        for (min_step, max_step) in [(0, 0), (1, 2), (1, 3), (0, 4)] {
+            let mut got = before.clone();
+            got.trim_by_later(&later, min_step, max_step);
+            let want: Vec<u32> = before_vals
+                .iter()
+                .copied()
+                .filter(|&r| {
+                    later_vals
+                        .iter()
+                        .any(|&j| j >= r + min_step && j <= r + max_step)
+                })
+                .collect();
+            let got_vec: Vec<u32> = got.0.iter().flat_map(|&(a, b)| a..=b).collect();
+            assert_eq!(got_vec, want, "min_step={min_step} max_step={max_step}");
+        }
+    }
 }

@@ -73,9 +73,14 @@ impl Results {
             m.kind, m.what, m.native, m.psnr, m.off8, m.off32, m.within, m.block
         );
         let path = self.path("tsv");
-        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-        text.push_str(&line);
-        let _ = std::fs::write(&path, text);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+        }
         let name = |kind: &str| {
             self.dir
                 .join(format!("{}~{}~{kind}.png", self.id, tag(m.what)))

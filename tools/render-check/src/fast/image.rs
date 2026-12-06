@@ -309,12 +309,6 @@ impl Sums {
     }
 }
 
-/// Each block's difference: the ΔE₀₀ between the two frames' mean colors over it (in linear
-/// light, as the eye averages them from far enough away), the smallest with the other frame's
-/// block where it is or a pixel off in any direction. Sub-pixel shifts move color within a
-/// block, or a line across a block's edge, and leave this small; a region drawn in another
-/// color, a draw missing or moved by pixels don't. Blocks of [`BLOCK`] of the console's pixels,
-/// row by row.
 /// Block top-left coordinates along an axis of length `len` for step `side`, adding a final
 /// clamped block when `len` isn't a multiple of `side` so edge strips (e.g. 854 px widescreen) are
 /// always checked.
@@ -326,12 +320,34 @@ fn block_starts(len: usize, side: usize) -> Vec<usize> {
     starts
 }
 
+/// Each block's difference: the ΔE₀₀ between the two frames' mean colors over it (in linear
+/// light, as the eye averages them from far enough away), the smallest with the other frame's
+/// block where it is or a pixel off in any direction. Sub-pixel shifts move color within a
+/// block, or a line across a block's edge, and leave this small; a region drawn in another
+/// color, a draw missing or moved by pixels don't. Blocks of [`BLOCK`] of the console's pixels,
+/// row by row.
+#[cfg(test)]
 pub fn block_differences(a: &[u8], b: &[u8], w: u32, h: u32, scale: u32) -> Vec<f32> {
     if w == 0 || h == 0 {
         return Vec::new();
     }
     let lin = linear_table();
-    let (sa, sb) = (Sums::new(a, w, &lin), Sums::new(b, w, &lin));
+    let sa = Sums::new(a, w, &lin);
+    block_differences_with_sums(&sa, &lin, b, w, h, scale)
+}
+
+fn block_differences_with_sums(
+    sa: &Sums,
+    lin: &[f64; 256],
+    b: &[u8],
+    w: u32,
+    h: u32,
+    scale: u32,
+) -> Vec<f32> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let sb = Sums::new(b, w, lin);
     let side = (BLOCK * scale.max(1)) as usize;
     let (w, h) = (w as usize, h as usize);
     let xs = block_starts(w, side);
@@ -410,12 +426,26 @@ impl Block {
 }
 
 /// Each block's differences between `a` and `b`, with their spreads: the most they differ
-/// between `a` and each of `spreads`.
-pub fn blocks(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32) -> Vec<Block> {
+/// between `a` and each of `spreads`, reusing `b`'s already-computed `shift_tolerant` map and
+/// building `a`'s integral sums once.
+fn blocks_with_tolerant(
+    a: &[u8],
+    b: &[u8],
+    b_tolerant: &[f32],
+    spreads: &[&[u8]],
+    w: u32,
+    h: u32,
+    scale: u32,
+) -> Vec<Block> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let lin = linear_table();
+    let sa = Sums::new(a, w, &lin);
     let pixels = |x: &[u8]| block_means(&shift_tolerant(a, x, w, &delta_e(a, x)), w, h, scale);
-    let mut out: Vec<Block> = block_differences(a, b, w, h, scale)
+    let mut out: Vec<Block> = block_differences_with_sums(&sa, &lin, b, w, h, scale)
         .into_iter()
-        .zip(pixels(b))
+        .zip(block_means(b_tolerant, w, h, scale))
         .map(|(m, p)| Block {
             mean: f64::from(m),
             pixels: f64::from(p),
@@ -423,7 +453,7 @@ pub fn blocks(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32)
         })
         .collect();
     for s in spreads {
-        let means = block_differences(a, s, w, h, scale);
+        let means = block_differences_with_sums(&sa, &lin, s, w, h, scale);
         for ((o, m), p) in out.iter_mut().zip(means).zip(pixels(s)) {
             o.mean_spread = o.mean_spread.max(f64::from(m));
             o.pixels_spread = o.pixels_spread.max(f64::from(p));
@@ -442,7 +472,7 @@ pub fn compare(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32
     let share = |v: &[f32], limit: f64| {
         100.0 * v.iter().filter(|&&d| f64::from(d) > limit).count() as f64 / n
     };
-    let all = blocks(a, b, spreads, w, h, scale);
+    let all = blocks_with_tolerant(a, b, &tolerant, spreads, w, h, scale);
     let scale = scale.max(1);
     let side = (BLOCK * scale) as usize;
     let xs = block_starts(w as usize, side);
@@ -481,7 +511,7 @@ pub fn compare(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32
 pub fn heatmap(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32) -> Vec<u8> {
     let de = delta_e(a, b);
     let tolerant = shift_tolerant(a, b, w, &de);
-    let all = blocks(a, b, spreads, w, h, scale);
+    let all = blocks_with_tolerant(a, b, &tolerant, spreads, w, h, scale);
     let side = (BLOCK * scale.max(1)) as usize;
     let xs = block_starts(w as usize, side);
     let ys = block_starts(h as usize, side);
