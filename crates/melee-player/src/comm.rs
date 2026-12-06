@@ -533,8 +533,11 @@ impl Comm {
     }
 
     /// Reads the file again if its modified time changed (`loadFile`). A file missing or that
-    /// can't be read is read again at every look.
+    /// can't be read is read again at every look. Uses the capped regular-file reader so a Unix
+    /// FIFO cannot block playback and an oversized file cannot trigger an unbounded allocation.
     pub fn load(&mut self) {
+        /// Maximum comm JSON file size accepted (plenty for large Slippi playback queues).
+        const MAX_COMM_BYTES: u64 = 16 << 20;
         let modified = std::fs::metadata(&self.path)
             .and_then(|m| m.modified())
             .ok();
@@ -542,9 +545,31 @@ impl Comm {
             return;
         }
         self.read_at = modified;
-        let text = std::fs::read(&self.path)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
+        let text = match crate::recordings::read_regular_capped(&self.path, MAX_COMM_BYTES) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(crate::recordings::ReadCappedError::NotRegular) => {
+                self.settings.reset();
+                let e = "not a regular file".to_owned();
+                if self.said.as_ref() != Some(&e) {
+                    eprintln!("the comm file {} can't be read: {e}", self.path.display());
+                    self.said = Some(e);
+                }
+                return;
+            }
+            Err(crate::recordings::ReadCappedError::TooLarge(_)) => {
+                self.settings.reset();
+                let e = "comm file exceeds size limit".to_owned();
+                if self.said.as_ref() != Some(&e) {
+                    eprintln!("the comm file {} can't be read: {e}", self.path.display());
+                    self.said = Some(e);
+                }
+                return;
+            }
+            Err(crate::recordings::ReadCappedError::Io(_)) => {
+                self.read_at = None;
+                String::new()
+            }
+        };
         let (r, queued) = self.settings.read(&text);
         if queued {
             self.queue_was_empty = false;
@@ -1037,8 +1062,8 @@ impl Player {
                 }
                 Err(_) => return RefreshOutcome::RetryableIo,
             };
-            match parser.extend_file_capped_guarded(
-                Arc::make_mut(replay),
+            match parser.extend_arc_capped_guarded(
+                replay,
                 &mut file,
                 crate::recordings::MAX_REPLAY_BYTES,
                 self.last_consumed,
@@ -1147,19 +1172,22 @@ impl Player {
         }
     }
 
-    /// Whether the active live replay finalized its `raw` length (`!replay.raw_live`) while
-    /// trailing UBJSON metadata is still pending and within its bounded [`METADATA_GRACE`] window.
+    /// Whether the active live replay has ended or finalized its `raw` length (`replay.game_ended`
+    /// or `!replay.raw_live`) while trailing UBJSON metadata has not yet been parsed/skipped and is
+    /// within its bounded [`METADATA_GRACE`] window. Covers both 2-write finalization (raw length
+    /// patched before metadata completes) and 3-write finalization (`GAME_END` appended before raw
+    /// length is patched and metadata is written).
     fn awaiting_metadata(&mut self, replay: &Replay, now: Instant) -> bool {
         if !self.live_mirror
             || !self.started_live
-            || replay.raw_live
+            || (!replay.game_ended && replay.raw_live)
             || self.live_replaced
             || self.live_too_large_len.is_some()
             || self.metadata_timed_out
             || !self
                 .live_parser
                 .as_ref()
-                .is_some_and(LiveParser::metadata_pending)
+                .is_some_and(|p| !p.metadata_done())
         {
             self.metadata_grace_since = None;
             return false;
@@ -2393,6 +2421,71 @@ mod tests {
             "missing EOF metadata must salvage cleanly once METADATA_GRACE expires"
         );
         assert!(!player.timed_out());
+
+        // Case 3: 3-write finalization (GAME_END first while raw_len is still 0, then raw_len
+        // patch, then metadata) stays in METADATA_GRACE AND does not deep-clone a shared Arc when
+        // a poll has no committable changes.
+        let slp3 = dir.join("three-write.slp");
+        let mut bytes3 = make_live();
+        std::fs::write(&slp3, &bytes3).unwrap();
+        let json3 = format!(
+            r#"{{"mode":"mirror","replay":"{}","commandId":"m3"}}"#,
+            slp3.display().to_string().replace('\\', "\\\\")
+        );
+        std::fs::write(&comm_path, json3).unwrap();
+        let loaded3 = player.poll().expect("third live replay loads");
+        let mut replay3 = Arc::new(loaded3.replay);
+
+        // Write 1: GAME_END appended while raw_len stays 0 (`raw_live == true`, `game_ended == true`).
+        bytes3.push(melee_slippi::replay::event::GAME_END);
+        bytes3.push(2);
+        std::fs::write(&slp3, &bytes3).unwrap();
+        let t2 = Instant::now();
+        assert!(
+            !player.poll_wait(&mut replay3, -122, t2),
+            "GAME_END before raw_len patch must still wait within METADATA_GRACE"
+        );
+        assert!(replay3.game_ended && replay3.raw_live);
+
+        // Write 2: raw_len patched + incomplete metadata tail. Hold a second Arc reference and
+        // verify a subsequent incomplete-metadata growth does NOT deep-clone `replay3`.
+        let raw_len3 = (bytes3.len() - 15) as u32;
+        bytes3[11..15].copy_from_slice(&raw_len3.to_be_bytes());
+        bytes3.extend_from_slice(b"U\x08metadata{");
+        std::fs::write(&slp3, &bytes3).unwrap();
+        assert!(!player.poll_wait(
+            &mut replay3,
+            -122,
+            t2 + std::time::Duration::from_millis(10)
+        ));
+        assert!(!replay3.raw_live);
+
+        let shared_ref = Arc::clone(&replay3);
+        bytes3.extend_from_slice(b"U\x07players{}");
+        std::fs::write(&slp3, &bytes3).unwrap();
+        assert!(!player.poll_wait(
+            &mut replay3,
+            -122,
+            t2 + std::time::Duration::from_millis(20)
+        ));
+        assert!(
+            Arc::ptr_eq(&replay3, &shared_ref),
+            "no-op incomplete metadata poll must not deep-clone shared Arc<Replay>"
+        );
+        drop(shared_ref);
+
+        // Write 3: complete metadata -> parsed & completes immediately.
+        bytes3.extend_from_slice(b"U\x08playedOnSU\x08melee-hd}}");
+        std::fs::write(&slp3, &bytes3).unwrap();
+        assert!(
+            player.poll_wait(
+                &mut replay3,
+                -122,
+                t2 + std::time::Duration::from_millis(30)
+            ),
+            "3-write EOF metadata completion must finish immediately"
+        );
+        assert_eq!(replay3.played_on.as_deref(), Some("melee-hd"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

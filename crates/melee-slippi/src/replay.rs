@@ -44,6 +44,8 @@ const MIN_FREE_FRAMES: usize = 4096;
 const LIVE_CHUNK_BYTES: usize = 1 << 20;
 /// Maximum trailing UBJSON metadata suffix accepted by [`LiveParser::extend_file`].
 const MAX_LIVE_METADATA_BYTES: u64 = 16 << 20;
+/// Maximum bytes staged in memory for a single atomic live append call.
+const MAX_LIVE_STAGE_BYTES: usize = 256 << 20;
 /// Minimum mandatory `GAME_START` payload bytes (4-byte version + 78 u32 game info header words).
 const MIN_GAME_START_BYTES: usize = 4 + GAME_INFO_HEADER_WORDS * 4;
 /// Minimum mandatory `PRE_FRAME` payload bytes (frame, port, follower, seed, anim, pos/facing,
@@ -392,21 +394,24 @@ fn normalized_prefix(bytes: &[u8], raw_offset: usize) -> Vec<u8> {
     prefix
 }
 
-/// Carried dry-run parser state for atomic multi-chunk validation in
-/// [`LiveParser::extend_file_capped_guarded`].
-struct ValidateState {
-    split_buf: Vec<u8>,
-    new_keys: std::collections::HashSet<i32>,
-    extra_event_bytes: usize,
+type PendingMeta = Option<Option<(Option<melee_sim::game::gm::Unlocks>, Option<String>)>>;
+
+struct PreparedExtend {
+    file_len: u64,
+    resolved_raw_end: Option<usize>,
+    pending_meta: PendingMeta,
+    staged: Vec<u8>,
+    reused_buf: bool,
+    valid_len: usize,
+    hit_unknown: bool,
+    will_close_live: bool,
+    will_apply_meta: bool,
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
+impl PreparedExtend {
+    fn needs_replay_mut(&self) -> bool {
+        self.valid_len > 0 || self.will_close_live || self.will_apply_meta
     }
-    hash
 }
 
 impl LiveParser {
@@ -521,6 +526,11 @@ impl LiveParser {
         self.raw_end.is_some() && !self.metadata_parsed
     }
 
+    /// Whether trailing UBJSON metadata has already been parsed or skipped.
+    pub fn metadata_done(&self) -> bool {
+        self.metadata_parsed
+    }
+
     /// Reads and parses only newly appended event bytes from `file` into `replay`, and parses
     /// trailing UBJSON metadata once the file finalizes. Validates appended events before mutating
     /// `replay` so a malformed append never leaves the active replay half-mutated.
@@ -556,6 +566,44 @@ impl LiveParser {
         consumed_through: Option<i32>,
         boot_locked: bool,
     ) -> Result<bool, LiveError> {
+        let prepared =
+            self.prepare_extend(replay, file, max_bytes, consumed_through, boot_locked)?;
+        if !prepared.needs_replay_mut() {
+            self.apply_noop(prepared);
+            return Ok(false);
+        }
+        self.commit_extend(replay, prepared)
+    }
+
+    /// Like [`LiveParser::extend_file_capped_guarded`], operating on an `Arc<Replay>` so polls
+    /// that read and dry-run without committing any change never trigger `Arc::make_mut` to
+    /// deep-clone the replay's frame map when another reader (such as background keyframes) shares
+    /// the `Arc`.
+    pub fn extend_arc_capped_guarded(
+        &mut self,
+        replay: &mut std::sync::Arc<Replay>,
+        file: &mut std::fs::File,
+        max_bytes: u64,
+        consumed_through: Option<i32>,
+        boot_locked: bool,
+    ) -> Result<bool, LiveError> {
+        let prepared =
+            self.prepare_extend(replay, file, max_bytes, consumed_through, boot_locked)?;
+        if !prepared.needs_replay_mut() {
+            self.apply_noop(prepared);
+            return Ok(false);
+        }
+        self.commit_extend(std::sync::Arc::make_mut(replay), prepared)
+    }
+
+    fn prepare_extend(
+        &mut self,
+        replay_ref: &Replay,
+        file: &mut std::fs::File,
+        max_bytes: u64,
+        consumed_through: Option<i32>,
+        boot_locked: bool,
+    ) -> Result<PreparedExtend, LiveError> {
         // Verify OS file identity first so atomic-rename / unlink+recreate replacements at the
         // same path always fall back to `LiveError::Reset` and full consumed-prefix verification.
         let current_id = file_id(file);
@@ -637,12 +685,12 @@ impl LiveParser {
                     crate::metadata::parse_unlocks_and_played_on(&meta_buf)
                 {
                     if boot_locked {
-                        if unlocks.is_some() && unlocks != replay.unlocks {
+                        if unlocks.is_some() && unlocks != replay_ref.unlocks {
                             return Err(LiveError::Reset);
                         }
                         if played_on.as_deref() == Some("ssbm-rs")
-                            && replay.played_on.as_deref() != Some("ssbm-rs")
-                            && !replay.gecko_codes.is_empty()
+                            && replay_ref.played_on.as_deref() != Some("ssbm-rs")
+                            && !replay_ref.gecko_codes.is_empty()
                         {
                             return Err(LiveError::Reset);
                         }
@@ -652,19 +700,33 @@ impl LiveParser {
             }
         }
 
-        let mut progressed = false;
+        // Read the entire bounded append into memory ONCE and dry-run it before committing, so
+        // there is never a fallible second disk read that could fail mid-commit. Small appends
+        // (<= LIVE_CHUNK_BYTES) reuse `self.buf`; rare larger appends use a temporary snapshot
+        // buffer so `self.buf` stays bounded at `LIVE_CHUNK_BYTES`.
         let limit = resolved_raw_end.map_or(file_len, |e| (e as u64).min(file_len));
         let start_offset = self.file_offset();
+        let mut reused_buf = false;
+        let mut staged: Vec<u8> = Vec::new();
+        let mut valid_len = 0usize;
+        let mut hit_unknown = false;
         if !self.stopped && limit > start_offset {
-            if limit - start_offset <= LIVE_CHUNK_BYTES as u64 {
-                // Fast path: entire append fits in a single chunk (one read, atomic dry-run + commit).
-                let to_read =
-                    usize::try_from(limit - start_offset).expect("LIVE_CHUNK_BYTES fits in usize");
-                self.buf.resize(to_read, 0);
+            let to_read = usize::try_from(limit - start_offset)
+                .ok()
+                .filter(|&n| n <= MAX_LIVE_STAGE_BYTES)
+                .ok_or(LiveError::Replay(ReplayError::TooLarge))?;
+            if to_read <= LIVE_CHUNK_BYTES {
+                reused_buf = true;
+                staged = std::mem::take(&mut self.buf);
+                staged.resize(to_read, 0);
+            } else {
+                staged.resize(to_read, 0);
+            }
+            let read_and_validate: Result<(usize, bool), LiveError> = (|| {
                 file.seek(SeekFrom::Start(start_offset))?;
                 let mut filled = 0;
                 while filled < to_read {
-                    let n = file.read(&mut self.buf[filled..])?;
+                    let n = file.read(&mut staged[filled..])?;
                     if n == 0 {
                         break;
                     }
@@ -674,108 +736,94 @@ impl LiveParser {
                     if file.metadata()?.len() < start_offset {
                         return Err(LiveError::Reset);
                     }
-                } else {
-                    let before = self.raw_at;
-                    let data = std::mem::take(&mut self.buf);
-                    let valid =
-                        self.validate_raw(&data[..filled], replay, consumed_through, boot_locked);
-                    let res: Result<(usize, bool), LiveError> =
-                        valid.and_then(|(valid_len, hit_unknown)| {
-                            self.consume_raw(replay, &data[..valid_len])?;
-                            self.update_tail_checkpoint(&data[..valid_len]);
-                            Ok((valid_len, hit_unknown))
-                        });
-                    self.buf = data;
-                    let (_valid_len, hit_unknown) = res?;
-                    progressed |= self.raw_at > before;
-                    if hit_unknown {
-                        self.stopped = true;
-                    }
+                    return Ok((0, false));
                 }
-            } else {
-                // Multi-chunk append (> 1 MiB): dry-run EVERY chunk with carried parser/frame-limit
-                // state before mutating `replay` or `self`, so a boot-locked or consumed-frame
-                // violation in a later chunk never leaves earlier chunks committed.
-                let mut state = ValidateState {
-                    split_buf: self.split.clone(),
-                    new_keys: std::collections::HashSet::new(),
-                    extra_event_bytes: 0,
-                };
-                let mut plan: Vec<(u64, usize, u64)> = Vec::new();
-                let mut scan_offset = start_offset;
-                let mut hit_unknown = false;
-                let mut data = std::mem::take(&mut self.buf);
-                let scan_res: Result<(), LiveError> = (|| {
-                    while scan_offset < limit {
-                        let remaining = limit - scan_offset;
-                        let to_read = usize::try_from(remaining.min(LIVE_CHUNK_BYTES as u64))
-                            .expect("LIVE_CHUNK_BYTES fits in usize");
-                        data.resize(to_read, 0);
-                        file.seek(SeekFrom::Start(scan_offset))?;
-                        let mut filled = 0;
-                        while filled < to_read {
-                            let n = file.read(&mut data[filled..])?;
-                            if n == 0 {
-                                break;
-                            }
-                            filled += n;
-                        }
-                        if filled == 0 {
-                            if file.metadata()?.len() < scan_offset {
-                                return Err(LiveError::Reset);
-                            }
-                            break;
-                        }
-                        let (valid_len, unknown) = self.validate_raw_with_state(
-                            &data[..filled],
-                            replay,
-                            consumed_through,
-                            boot_locked,
-                            &mut state,
-                        )?;
-                        if valid_len > 0 {
-                            plan.push((scan_offset, valid_len, fnv1a_64(&data[..valid_len])));
-                            scan_offset += valid_len as u64;
-                        }
-                        if unknown {
-                            hit_unknown = true;
-                            break;
-                        }
-                        if valid_len == 0 {
-                            break;
-                        }
+                self.validate_raw(&staged[..filled], replay_ref, consumed_through, boot_locked)
+            })();
+            match read_and_validate {
+                Ok((vlen, unknown)) => {
+                    valid_len = vlen;
+                    hit_unknown = unknown;
+                }
+                Err(err) => {
+                    if reused_buf {
+                        self.buf = staged;
                     }
-                    Ok(())
-                })();
-                if let Err(err) = scan_res {
-                    self.buf = data;
                     return Err(err);
                 }
-                let commit_res: Result<(), LiveError> = (|| {
-                    for (chunk_offset, valid_len, expected_hash) in plan {
-                        data.resize(valid_len, 0);
-                        file.seek(SeekFrom::Start(chunk_offset))?;
-                        file.read_exact(&mut data[..valid_len])
-                            .map_err(|e| match e.kind() {
-                                std::io::ErrorKind::UnexpectedEof => LiveError::Reset,
-                                _ => LiveError::Io(e),
-                            })?;
-                        if fnv1a_64(&data[..valid_len]) != expected_hash {
-                            return Err(LiveError::Reset);
-                        }
-                        let before = self.raw_at;
-                        self.consume_raw(replay, &data[..valid_len])?;
-                        self.update_tail_checkpoint(&data[..valid_len]);
-                        progressed |= self.raw_at > before;
-                    }
-                    Ok(())
-                })();
-                self.buf = data;
-                commit_res?;
-                if hit_unknown {
-                    self.stopped = true;
-                }
             }
+        }
+
+        let will_stop = self.stopped || hit_unknown;
+        let will_close_live = resolved_raw_end.is_some_and(|raw_end| {
+            replay_ref.raw_live
+                && file_len >= raw_end as u64
+                && (will_stop || start_offset + valid_len as u64 >= raw_end as u64)
+        });
+        let will_apply_meta = resolved_raw_end.is_some()
+            && matches!(
+                pending_meta,
+                Some(Some((Some(_), _))) | Some(Some((_, Some(_))))
+            );
+
+        Ok(PreparedExtend {
+            file_len,
+            resolved_raw_end,
+            pending_meta,
+            staged,
+            reused_buf,
+            valid_len,
+            hit_unknown,
+            will_close_live,
+            will_apply_meta,
+        })
+    }
+
+    fn apply_noop(&mut self, prepared: PreparedExtend) {
+        if prepared.reused_buf {
+            self.buf = prepared.staged;
+        }
+        self.raw_end = prepared.resolved_raw_end;
+        if prepared.hit_unknown {
+            self.stopped = true;
+        }
+        if prepared.resolved_raw_end.is_some() && prepared.pending_meta.is_some() {
+            self.metadata_parsed = true;
+        }
+    }
+
+    fn commit_extend(
+        &mut self,
+        replay: &mut Replay,
+        prepared: PreparedExtend,
+    ) -> Result<bool, LiveError> {
+        let mut progressed = false;
+        let PreparedExtend {
+            file_len,
+            resolved_raw_end,
+            pending_meta,
+            staged,
+            reused_buf,
+            valid_len,
+            hit_unknown,
+            ..
+        } = prepared;
+        if valid_len > 0 {
+            let before = self.raw_at;
+            let res = self.consume_raw(replay, &staged[..valid_len]);
+            if res.is_ok() {
+                self.update_tail_checkpoint(&staged[..valid_len]);
+            }
+            if reused_buf {
+                self.buf = staged;
+            }
+            res?;
+            progressed |= self.raw_at > before;
+        } else if reused_buf {
+            self.buf = staged;
+        }
+        if hit_unknown {
+            self.stopped = true;
         }
         self.raw_end = resolved_raw_end;
 
@@ -839,28 +887,14 @@ impl LiveParser {
         consumed_through: Option<i32>,
         boot_locked: bool,
     ) -> Result<(usize, bool), LiveError> {
-        let mut state = ValidateState {
-            split_buf: self.split.clone(),
-            new_keys: std::collections::HashSet::new(),
-            extra_event_bytes: 0,
-        };
-        self.validate_raw_with_state(chunk, replay, consumed_through, boot_locked, &mut state)
-    }
-
-    fn validate_raw_with_state(
-        &self,
-        chunk: &[u8],
-        replay: &Replay,
-        consumed_through: Option<i32>,
-        boot_locked: bool,
-        state: &mut ValidateState,
-    ) -> Result<(usize, bool), LiveError> {
         let mut at = 0;
         let mut hit_unknown = false;
+        let mut split_buf = self.split.clone();
+        let mut new_keys: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        let mut extra_event_bytes = 0usize;
         let mut check_event = |cmd: u8, payload: &[u8]| -> Result<(), LiveError> {
-            state.extra_event_bytes = state
-                .extra_event_bytes
-                .saturating_add(1usize.saturating_add(payload.len()));
+            extra_event_bytes =
+                extra_event_bytes.saturating_add(1usize.saturating_add(payload.len()));
             match cmd {
                 event::GAME_START | event::GECKO_LIST if boot_locked => {
                     return Err(LiveError::Reset);
@@ -876,11 +910,10 @@ impl LiveParser {
                         if consumed_through.is_some_and(|max| frame <= max) {
                             return Err(LiveError::Reset);
                         }
-                        let limit =
-                            frame_limit(self.event_bytes.saturating_add(state.extra_event_bytes));
+                        let limit = frame_limit(self.event_bytes.saturating_add(extra_event_bytes));
                         if !replay.frames.contains_key(&frame)
-                            && state.new_keys.insert(frame)
-                            && replay.frames.len() + state.new_keys.len() > limit
+                            && new_keys.insert(frame)
+                            && replay.frames.len() + new_keys.len() > limit
                         {
                             return Err(LiveError::Replay(ReplayError::TooLarge));
                         }
@@ -911,14 +944,14 @@ impl LiveParser {
                 if block > SPLIT_MESSAGE_DATA_LEN {
                     return Err(LiveError::Replay(ReplayError::Truncated));
                 }
-                if state.split_buf.len().saturating_add(block) > MAX_SPLIT_MESSAGE_BYTES {
+                if split_buf.len().saturating_add(block) > MAX_SPLIT_MESSAGE_BYTES {
                     return Err(LiveError::Replay(ReplayError::TooLarge));
                 }
-                state.split_buf.extend_from_slice(&payload[..block]);
+                split_buf.extend_from_slice(&payload[..block]);
                 if payload[SPLIT_MESSAGE_DATA_LEN + 3] != 0 {
                     let inner_cmd = payload[SPLIT_MESSAGE_DATA_LEN + 2];
-                    check_event(inner_cmd, &state.split_buf)?;
-                    state.split_buf.clear();
+                    check_event(inner_cmd, &split_buf)?;
+                    split_buf.clear();
                 }
                 continue;
             }
