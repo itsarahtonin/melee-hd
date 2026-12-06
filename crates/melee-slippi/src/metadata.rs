@@ -98,22 +98,21 @@ pub(crate) fn parse_unlocks_and_played_on(
     let mut out = (None, None);
     let mut seen_metadata = false;
     r.depth += 1;
-    loop {
-        if r.data.get(r.at) == Some(&b'}') {
-            break;
-        }
-        r.step()?;
-        let k = r.key_bytes()?;
+    let mut header = r.object_header()?;
+    while let Some((k, fixed_ty)) = r.next_object_entry(&mut header)? {
+        let m = match fixed_ty {
+            Some(t) => t,
+            None => r.byte()?,
+        };
         if !seen_metadata && k == b"metadata" {
             seen_metadata = true;
-            if r.data.get(r.at) == Some(&b'{') {
-                r.at += 1;
+            if m == b'{' {
                 out = r.parse_metadata_object()?;
             } else {
-                r.skip_value()?;
+                r.skip_value_of(m)?;
             }
         } else {
-            r.skip_value()?;
+            r.skip_value_of(m)?;
         }
     }
     Some(out)
@@ -125,6 +124,12 @@ const MAX_UBJSON_DEPTH: usize = 64;
 const MAX_UBJSON_STEPS: usize = 256_000;
 /// Maximum byte length retained for the optional `playedOn` label.
 const MAX_PLAYED_ON_BYTES: usize = 4096;
+
+enum ObjectHeader {
+    Delimited,
+    Counted(usize),
+    TypedCounted(u8, usize),
+}
 
 struct Ubjson<'a> {
     data: &'a [u8],
@@ -183,6 +188,63 @@ impl<'a> Ubjson<'a> {
         self.take(n)
     }
 
+    fn object_header(&mut self) -> Option<ObjectHeader> {
+        if self.data.get(self.at) == Some(&b'$') {
+            self.at += 1;
+            let t = self.byte()?;
+            if self.byte()? != b'#' {
+                return None;
+            }
+            let n = self.len()?;
+            // Every object entry carries at least a 2-byte key length prefix.
+            if n > self.data.len() - self.at {
+                return None;
+            }
+            Some(ObjectHeader::TypedCounted(t, n))
+        } else if self.data.get(self.at) == Some(&b'#') {
+            self.at += 1;
+            let n = self.len()?;
+            if n > self.data.len() - self.at {
+                return None;
+            }
+            Some(ObjectHeader::Counted(n))
+        } else {
+            Some(ObjectHeader::Delimited)
+        }
+    }
+
+    fn next_object_entry(
+        &mut self,
+        header: &mut ObjectHeader,
+    ) -> Option<Option<(&'a [u8], Option<u8>)>> {
+        match header {
+            ObjectHeader::Delimited => {
+                if self.data.get(self.at) == Some(&b'}') {
+                    self.at += 1;
+                    return Some(None);
+                }
+                self.step()?;
+                Some(Some((self.key_bytes()?, None)))
+            }
+            ObjectHeader::Counted(rem) => {
+                if *rem == 0 {
+                    return Some(None);
+                }
+                *rem -= 1;
+                self.step()?;
+                Some(Some((self.key_bytes()?, None)))
+            }
+            ObjectHeader::TypedCounted(ty, rem) => {
+                if *rem == 0 {
+                    return Some(None);
+                }
+                *rem -= 1;
+                self.step()?;
+                Some(Some((self.key_bytes()?, Some(*ty))))
+            }
+        }
+    }
+
     fn parse_metadata_object(&mut self) -> Option<(Option<Unlocks>, Option<String>)> {
         if self.depth >= MAX_UBJSON_DEPTH {
             return None;
@@ -192,24 +254,21 @@ impl<'a> Ubjson<'a> {
         let mut seen_unlocks = false;
         let mut played_on = None;
         let mut seen_played_on = false;
-        loop {
-            if self.data.get(self.at) == Some(&b'}') {
-                self.at += 1;
-                break;
-            }
-            self.step()?;
-            let k = self.key_bytes()?;
+        let mut header = self.object_header()?;
+        while let Some((k, fixed_ty)) = self.next_object_entry(&mut header)? {
+            let m = match fixed_ty {
+                Some(t) => t,
+                None => self.byte()?,
+            };
             if !seen_unlocks && k == UNLOCKS.as_bytes() {
                 seen_unlocks = true;
-                if self.data.get(self.at) == Some(&b'{') {
-                    self.at += 1;
+                if m == b'{' {
                     unlocks = self.parse_unlocks_object()?;
                 } else {
-                    self.skip_value()?;
+                    self.skip_value_of(m)?;
                 }
             } else if !seen_played_on && k == b"playedOn" {
                 seen_played_on = true;
-                let m = self.byte()?;
                 if matches!(m, b'S' | b'H') {
                     let bytes = self.key_bytes()?;
                     if bytes.len() <= MAX_PLAYED_ON_BYTES {
@@ -219,7 +278,7 @@ impl<'a> Ubjson<'a> {
                     self.skip_value_of(m)?;
                 }
             } else {
-                self.skip_value()?;
+                self.skip_value_of(m)?;
             }
         }
         self.depth -= 1;
@@ -240,14 +299,12 @@ impl<'a> Ubjson<'a> {
         let mut old_bits = 0u16;
         let mut seen_scalar = [false; 6];
         let mut seen_old = [false; OLD_CODES.len()];
-        loop {
-            if self.data.get(self.at) == Some(&b'}') {
-                self.at += 1;
-                break;
-            }
-            self.step()?;
-            let k = self.key_bytes()?;
-            let m = self.byte()?;
+        let mut header = self.object_header()?;
+        while let Some((k, fixed_ty)) = self.next_object_entry(&mut header)? {
+            let m = match fixed_ty {
+                Some(t) => t,
+                None => self.byte()?,
+            };
             let as_int = |r: &mut Self, m: u8| -> Option<Option<i64>> {
                 if matches!(m, b'i' | b'U' | b'I' | b'l' | b'L') {
                     Some(Some(r.int(m)?))
@@ -336,42 +393,11 @@ impl<'a> Ubjson<'a> {
                     return None;
                 }
                 self.depth += 1;
-                if self.data.get(self.at) == Some(&b'$') {
-                    self.at += 1;
-                    let t = self.byte()?;
-                    if self.byte()? != b'#' {
-                        return None;
-                    }
-                    let n = self.len()?;
-                    // Every object entry carries at least a 2-byte key length prefix.
-                    if n > self.data.len() - self.at {
-                        return None;
-                    }
-                    for _ in 0..n {
-                        self.step()?;
-                        let _ = self.key_bytes()?;
-                        self.skip_value_of(t)?;
-                    }
-                } else if self.data.get(self.at) == Some(&b'#') {
-                    self.at += 1;
-                    let n = self.len()?;
-                    if n > self.data.len() - self.at {
-                        return None;
-                    }
-                    for _ in 0..n {
-                        self.step()?;
-                        let _ = self.key_bytes()?;
-                        self.skip_value()?;
-                    }
-                } else {
-                    loop {
-                        if self.data.get(self.at) == Some(&b'}') {
-                            self.at += 1;
-                            break;
-                        }
-                        self.step()?;
-                        let _ = self.key_bytes()?;
-                        self.skip_value()?;
+                let mut header = self.object_header()?;
+                while let Some((_, fixed_ty)) = self.next_object_entry(&mut header)? {
+                    match fixed_ty {
+                        Some(t) => self.skip_value_of(t)?,
+                        None => self.skip_value()?,
                     }
                 }
                 self.depth -= 1;
@@ -543,5 +569,40 @@ mod tests {
         o.extend_from_slice(b"}}");
 
         assert_eq!(played_on(&o).as_deref(), Some("ssbm-rs"));
+
+        // Counted root, `metadata`, and typed-counted `unlocks` objects parse directly.
+        let mut c = vec![b'{', b'#', b'U', 1];
+        key(&mut c, "metadata");
+        c.extend_from_slice(&[b'{', b'#', b'U', 2]);
+        key(&mut c, UNLOCKS);
+        c.extend_from_slice(&[b'{', b'$', b'U', b'#', b'U', 6]);
+        for (name, val) in [
+            (CHARACTERS, 3u8),
+            (STAGES, 5),
+            (LANGUAGE, 1),
+            (RECORDS, 7),
+            (TROPHY_11A, 1),
+            (CODES, 9),
+        ] {
+            key(&mut c, name);
+            c.push(val);
+        }
+        key(&mut c, "playedOn");
+        c.push(b'S');
+        key(&mut c, "ssbm-rs");
+        let (u, p) = parse_unlocks_and_played_on(&c).expect("counted objects parse");
+        assert_eq!(p.as_deref(), Some("ssbm-rs"));
+        let u = u.expect("typed-counted unlocks");
+        assert_eq!(
+            (
+                u.characters,
+                u.stages,
+                u.language,
+                u.records,
+                u.trophy_11a,
+                u.codes
+            ),
+            (3, 5, 1, 7, 1, 9)
+        );
     }
 }

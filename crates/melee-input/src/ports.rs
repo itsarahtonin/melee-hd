@@ -310,11 +310,20 @@ impl Config {
             }
         }
         let old = pick.and_then(|p| self.chosen(p)).and_then(|c| c.port);
+        // Only swap the displaced device into `pick`'s old port when moving `pick` actually
+        // vacates that port (e.g., if the auto-following keyboard shared P1 with Pad A, moving
+        // the keyboard to P2 does not vacate P1, so Pad B must not collide with Pad A on P1).
+        let vacated = old.filter(|&p| {
+            !self
+                .ports
+                .iter()
+                .any(|c| Some(&c.device) != pick && c.port == Some(p))
+        });
         for c in &mut self.ports {
             if Some(&c.device) == pick {
                 c.port = Some(port);
             } else if c.port == Some(port) {
-                c.port = if pick.is_some() { old } else { None };
+                c.port = if pick.is_some() { vacated } else { None };
             }
         }
     }
@@ -892,5 +901,37 @@ mod tests {
         }
         assert!(bad.restore_line("box-options", "keyboard socd=sideways"));
         assert_eq!(bad, Config::default());
+    }
+
+    /// Moving the auto-following keyboard from P1 (shared with Pad A) to P2 must not move Pad B
+    /// onto P1 where Pad A still sits.
+    #[test]
+    fn moving_shared_keyboard_does_not_stack_two_pads_on_one_port() {
+        let mut config = Config::default();
+        let mut ports = Ports::default();
+        let a = pad(1);
+        let b = pad(2);
+        let k = DeviceId::Keyboard;
+        let present = [a.clone(), b.clone(), k.clone()];
+        let assigned = ports.assign(&present, &config);
+        assert_eq!(assigned, [Some(0), Some(1), Some(0)]);
+        let devices: Vec<DeviceInfo> = present
+            .iter()
+            .zip(assigned)
+            .map(|(id, port)| DeviceInfo {
+                id: id.clone(),
+                name: id.key(),
+                connected: true,
+                port,
+            })
+            .collect();
+
+        config.choose(&devices, 1, Some(&k));
+        let after = ports.assign(&present, &config);
+        assert_eq!(
+            after,
+            [Some(0), None, Some(1)],
+            "Pad A stays on P1, Keyboard moves to P2, and displaced Pad B becomes unassigned"
+        );
     }
 }

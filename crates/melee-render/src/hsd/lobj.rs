@@ -85,12 +85,33 @@ impl LightState {
     /// objects made for the view, then loaded.
     ///
     /// [`Draw::Lights`]: melee_sim::hsd::display::Draw::Lights
-    pub fn setup_init(&mut self, gx: &mut Gx, objs: &Objects, set: &LightSet) {
+    ///
+    /// When `view_substituted` is true (blended or unshaken camera views), each specular light's
+    /// view-space `lvec` is recomputed in `set.view_mtx` so specular half-vectors match the
+    /// substituted view; unmodified views keep `a.lvec` verbatim for bit-exact parity.
+    pub fn setup_init(
+        &mut self,
+        gx: &mut Gx,
+        objs: &Objects,
+        set: &LightSet,
+        view_substituted: bool,
+    ) {
         self.set = *set;
         let vmtx = set.view_mtx;
         for a in set.active.iter().flatten() {
             let o = &objs.lobjs[a.lobj];
             let ty = o.flags & lobj::TYPE_MASK;
+            let lvec = if view_substituted && a.spec_id != 0 {
+                match ty {
+                    lobj::POINT | lobj::SPOT => {
+                        wobj_pos(objs, o.position).map_or(a.lvec, |p| vmtx.transform(p))
+                    }
+                    lobj::INFINITE => vmtx.rotate(light_vector(objs, a.lobj)).sdk_normalize(),
+                    _ => a.lvec,
+                }
+            } else {
+                a.lvec
+            };
             // The objects start as the light's memory has them, not as the renderer last
             // left this slot: a slot a scene freed and another took is a new light.
             let g = self.lights.entry(a.lobj).or_default();
@@ -102,7 +123,7 @@ impl LightState {
                 shininess: a.shininess,
                 spec_id: a.spec_id,
                 id: a.id,
-                lvec: a.lvec,
+                lvec,
             };
             match ty {
                 lobj::INFINITE => setup_infinite(gx, objs, a.lobj, &vmtx, g),
@@ -354,7 +375,7 @@ mod tests {
             a.spec = lobj::GxLight::default();
         }
         let (mut state, mut gx) = (LightState::default(), Gx::new());
-        state.setup_init(&mut gx, &objs, &set);
+        state.setup_init(&mut gx, &objs, &set, false);
         let mut checked = 0;
         for a in set.active.iter().flatten() {
             let o = &objs.lobjs[a.lobj];
@@ -452,5 +473,64 @@ mod tests {
             },
             ambient(),
         ]);
+    }
+
+    /// Substituting the camera view matrix on blended or unshaken frames must also recompute
+    /// specular `lvec` in the substituted view (matching `display::lobj_setup_init` at that view).
+    #[test]
+    fn substituted_view_recomputes_specular_lvec() {
+        let data = Archives::default();
+        let mut objs = Objects::default();
+        let c = cobj::alloc(&mut objs);
+        let view_a = Mtx34 {
+            m: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, -200.0],
+            ],
+        };
+        let view_b = Mtx34 {
+            m: [
+                [0.0, 0.0, 1.0, 25.0],
+                [0.0, 1.0, 0.0, -10.0],
+                [-1.0, 0.0, 0.0, -180.0],
+            ],
+        };
+        let inf = lobj::alloc(&mut objs.lobjs);
+        lobj::set_flags(
+            &mut objs.lobjs,
+            Some(inf),
+            u32::from(lobj::INFINITE | DIFF_SPEC),
+        );
+        lobj::set_color(&mut objs.lobjs, inf, [0xFF; 4]);
+        lobj::set_position(&mut objs, inf, Vec3::new(1.0, 2.0, 3.0));
+        lobj::add_current(&mut objs, Some(inf));
+
+        let pt = lobj::alloc(&mut objs.lobjs);
+        lobj::set_flags(
+            &mut objs.lobjs,
+            Some(pt),
+            u32::from(lobj::POINT | DIFF_SPEC),
+        );
+        lobj::set_color(&mut objs.lobjs, pt, [0xFF; 4]);
+        lobj::set_position(&mut objs, pt, Vec3::new(10.0, 20.0, -30.0));
+        lobj::add_current(&mut objs, Some(pt));
+
+        // Record light set in view A, then record reference in view B.
+        objs.cobjs[c].view_mtx = view_a;
+        display::lobj_setup_init(&mut objs, &data, c);
+        let mut set_a = *objs.display.light_sets.last().unwrap();
+
+        objs.cobjs[c].view_mtx = view_b;
+        display::lobj_setup_init(&mut objs, &data, c);
+        let want_inf = objs.lobjs[inf].lvec;
+        let want_pt = objs.lobjs[pt].lvec;
+
+        // Substitute view B into the light set recorded in view A.
+        set_a.view_mtx = view_b;
+        let (mut state, mut gx) = (LightState::default(), Gx::new());
+        state.setup_init(&mut gx, &objs, &set_a, true);
+        assert_eq!(state.lights[&inf].lvec, want_inf);
+        assert_eq!(state.lights[&pt].lvec, want_pt);
     }
 }

@@ -223,7 +223,7 @@ impl Ctx<'_> {
             | None => None,
         };
         let Some(img) = img else {
-            self.hsd.note("a magnifier bubble without an image".into());
+            self.hsd.note_once("a magnifier bubble without an image");
             return;
         };
         self.copy_from_efb(&img, 0, 0, true);

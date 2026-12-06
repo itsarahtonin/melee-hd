@@ -584,14 +584,18 @@ impl Ctx<'_> {
         let mut set = self.game.objs.display.light_sets[usize::from(n)];
         // Lights set up in the current camera's view take its view as drawn: blended, or
         // without the shake.
+        let mut view_substituted = false;
         if (self.blend.is_some() || self.hsd.unshake.is_some())
             && let (Some(recorded), Some(v)) = (self.hsd.camera_recorded, self.hsd.camera)
             && set.view_mtx == recorded
         {
             set.view_mtx = v.view_mtx;
+            view_substituted = true;
         }
         let objs = &self.game.objs;
-        self.hsd.lights.setup_init(self.gx, objs, &set);
+        self.hsd
+            .lights
+            .setup_init(self.gx, objs, &set, view_substituted);
     }
 
     /// `HSD_StartRender`: the pixel format and field mode for the pass.
