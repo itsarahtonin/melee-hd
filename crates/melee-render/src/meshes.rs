@@ -80,10 +80,19 @@ pub struct Stats {
     pub unnamed: u64,
 }
 
+/// Maximum entries kept in [`Meshes::verts_cache`] before clearing.
+const MAX_VERTS_CACHE: usize = 4096;
+
+/// Decoded `setupArrayDesc` vertex-array slots for a `verts` descriptor table.
+type NamedArrays = [Option<(DataRef, u8)>; 12];
+
 /// The meshes kept, by key.
 #[derive(Default)]
 pub struct Meshes {
     entries: FxHashMap<Key, Entry>,
+    /// Cached decoded vertex-array descriptors keyed by `(archive.serial(), verts.offset)` so
+    /// warm named mesh hits avoid re-walking DAT vertex descriptors every frame.
+    verts_cache: FxHashMap<(u64, u32), NamedArrays>,
     /// The entries' bytes.
     bytes: usize,
     /// The budget they're kept to ([`BUDGET`]).
@@ -308,7 +317,7 @@ impl Meshes {
             .map_or(1, |n| n.get())
             .min(8);
         let chunk = todo.len().div_ceil(threads).max(1);
-        let decoded: Vec<Option<Parts>> = std::thread::scope(|scope| {
+        let decoded: Vec<Option<Option<Parts>>> = std::thread::scope(|scope| {
             let jobs: Vec<_> = todo
                 .chunks(chunk)
                 .map(|some| {
@@ -316,9 +325,16 @@ impl Meshes {
                         some.iter()
                             .map(|(_, cp, list, arrays)| {
                                 let mem = Arrays { data, arrays };
-                                Mesh::decode(cp, list, &mem).map(|m| {
-                                    m.split(part).into_iter().map(Arc::new).collect::<Parts>()
-                                })
+                                match Mesh::decode(cp, list, &mem) {
+                                    // A 16-bit index * 8-bit stride can exceed Arrays::SPAN (4 MiB)
+                                    // and alias into an adjacent synthetic bank. Skip prewarming
+                                    // so live drawing decodes it against real Space addresses.
+                                    Some(m) if m.reach.iter().any(|&r| r > Arrays::SPAN) => None,
+                                    Some(m) => Some(Some(
+                                        m.split(part).into_iter().map(Arc::new).collect::<Parts>(),
+                                    )),
+                                    None => Some(None),
+                                }
                             })
                             .collect::<Vec<_>>()
                     })
@@ -328,8 +344,12 @@ impl Meshes {
                 .flat_map(|j| j.join().expect("a mesh decoded"))
                 .collect()
         });
-        let n = todo.len();
+        let mut n = 0;
         for ((key, _, list, _), mesh) in todo.into_iter().zip(decoded) {
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            n += 1;
             let bytes = mesh
                 .as_ref()
                 .map_or(0, |p| p.iter().map(|m| m.bytes()).sum())
@@ -391,7 +411,7 @@ impl Meshes {
         size: u32,
         mem: &dyn Memory,
     ) -> Option<Parts> {
-        let Some(key) = Self::key_named(space, data, state, list, verts, size) else {
+        let Some(key) = self.key_named_cached(space, data, state, list, verts, size) else {
             self.stats.unnamed += 1;
             return self.get(space, data, state, phys, size, mem);
         };
@@ -558,22 +578,9 @@ impl Meshes {
         ))
     }
 
-    /// The key of shape list `list` with the arrays of vertex descriptions `verts`, if each
-    /// array the descriptor indexes is one of theirs, and no copy from the EFB lies over the
-    /// list.
-    fn key_named(
-        space: &Space,
-        data: &Archives,
-        state: &State,
-        list: DataRef,
-        verts: DataRef,
-        size: u32,
-    ) -> Option<Key> {
+    /// Decodes `setupArrayDesc`'s vertex-array table (`verts`) into indexed slots.
+    fn decode_named_arrays(data: &Archives, verts: DataRef) -> Option<NamedArrays> {
         use crate::gx::enums::{GX_DIRECT, GX_VA_NBT, GX_VA_NRM, GX_VA_NULL, GX_VA_POS};
-        if space.overlaid() && space.locate(space.addr(data, list), size)?.1 {
-            return None;
-        }
-        // `setupArrayDesc`'s arrays.
         let mut named = [None; 12];
         let mut d = verts;
         loop {
@@ -589,6 +596,16 @@ impl Meshes {
             }
             d = d.at(0x18);
         }
+        Some(named)
+    }
+
+    fn key_from_named_arrays(
+        space: &Space,
+        state: &State,
+        list: DataRef,
+        size: u32,
+        named: &NamedArrays,
+    ) -> Option<Key> {
         let cp = &state.cp;
         let kinds = kinds(cp);
         let mut arrays = [None; 12];
@@ -604,6 +621,51 @@ impl Meshes {
             format: format_key(cp),
             arrays,
         })
+    }
+
+    /// Cached [`Self::key_named`] reusing decoded DAT vertex descriptors across frames.
+    fn key_named_cached(
+        &mut self,
+        space: &Space,
+        data: &Archives,
+        state: &State,
+        list: DataRef,
+        verts: DataRef,
+        size: u32,
+    ) -> Option<Key> {
+        if space.overlaid() && space.locate(space.addr(data, list), size)?.1 {
+            return None;
+        }
+        let vkey = (data.get(verts.archive).serial(), verts.offset);
+        let named = if let Some(&cached) = self.verts_cache.get(&vkey) {
+            cached
+        } else {
+            let decoded = Self::decode_named_arrays(data, verts)?;
+            if self.verts_cache.len() >= MAX_VERTS_CACHE {
+                self.verts_cache.clear();
+            }
+            self.verts_cache.insert(vkey, decoded);
+            decoded
+        };
+        Self::key_from_named_arrays(space, state, list, size, &named)
+    }
+
+    /// The key of shape list `list` with the arrays of vertex descriptions `verts`, if each
+    /// array the descriptor indexes is one of theirs, and no copy from the EFB lies over the
+    /// list.
+    fn key_named(
+        space: &Space,
+        data: &Archives,
+        state: &State,
+        list: DataRef,
+        verts: DataRef,
+        size: u32,
+    ) -> Option<Key> {
+        if space.overlaid() && space.locate(space.addr(data, list), size)?.1 {
+            return None;
+        }
+        let named = Self::decode_named_arrays(data, verts)?;
+        Self::key_from_named_arrays(space, state, list, size, &named)
     }
 
     fn clear_named_status(
