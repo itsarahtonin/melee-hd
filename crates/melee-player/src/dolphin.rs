@@ -192,13 +192,46 @@ pub fn play(
     // recompiled from scratch on every queue entry.
     let mut prev_renderer: Option<melee_gpu::Renderer> = None;
     loop {
-        // Before the first replay, wait as long as it takes; after one, a replay's end with
-        // nothing new (two looks: a queue moves on at the first) ends the run.
-        let mut looks = 0;
-        let loaded = first_replay(&mut player, played == 0, || {
-            looks += 1;
-            played == 0 || looks < 2
-        });
+        // Before the first replay, wait as long as it takes; after one, distinguish an idle/empty
+        // queue (popping the finished entry on the first idle poll and stopping on the second) from
+        // a pending next replay (IO retry backoff or mid-write file), which waits up to `PATIENCE`
+        // so hidden mode never exits early with remaining queued replays unplayed.
+        let mut idle_looks = 0u32;
+        let mut pending_since: Option<std::time::Instant> = None;
+        let mut said = played > 0;
+        let loaded = loop {
+            match player.poll_status() {
+                comm::PollOutcome::Loaded(l) => break Some(*l),
+                comm::PollOutcome::Idle => {
+                    pending_since = None;
+                    idle_looks += 1;
+                    if played > 0 && idle_looks >= 2 {
+                        break None;
+                    }
+                }
+                comm::PollOutcome::Pending => {
+                    if played > 0 {
+                        let start = *pending_since.get_or_insert_with(std::time::Instant::now);
+                        if start.elapsed() > comm::PATIENCE + std::time::Duration::from_secs(1) {
+                            if player.comm.settings.queue_mode() {
+                                player.skip_pending_queue_entry();
+                                pending_since = None;
+                                continue;
+                            }
+                            break None;
+                        }
+                    }
+                }
+            }
+            if !said {
+                eprintln!(
+                    "waiting for the comm file {} to name a replay that can be read",
+                    player.comm.path().display()
+                );
+                said = true;
+            }
+            std::thread::sleep(LOOK);
+        };
         let Some(loaded) = loaded else {
             drop(prev_renderer);
             if let Some((g, _)) = gpu {
@@ -208,7 +241,17 @@ pub fn play(
         };
         let watch = loaded.watch.clone();
         eprintln!("playing the replay {} (hidden)", watch.path);
-        let mut session = session_for(&args, loaded, player).map_err(|(e, _)| e)?;
+        let mut session = match session_for(&args, loaded, player) {
+            Ok(s) => s,
+            Err((e, p)) => {
+                if p.comm.settings.queue_mode() {
+                    eprintln!("{e}");
+                    player = *p;
+                    continue;
+                }
+                return Err(e);
+            }
+        };
         played += 1;
         let mut frames = crate::session::make_match_frames(&session.dol, args.aspect, &args);
         let mut renderer = gpu.map(|(g, scale)| {

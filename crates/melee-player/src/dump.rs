@@ -207,6 +207,10 @@ impl Wav {
         })
     }
 
+    fn file_id(&self) -> Option<melee_slippi::replay::FileId> {
+        melee_slippi::replay::file_id(&self.file)
+    }
+
     pub fn write(&mut self, samples: &[[i16; 2]]) -> std::io::Result<()> {
         let n = u32::try_from(samples.len().saturating_mul(4)).map_err(|_| {
             std::io::Error::new(
@@ -1030,70 +1034,77 @@ pub struct Dump {
     failed: bool,
 }
 
-/// Normalizes `path` against the current directory and canonicalizes its deepest existing ancestor
-/// so two paths referring to the same destination (including `..`, `.`, and symlinked parent dirs)
-/// resolve to comparable paths even before the file exists.
+/// Resolves `path` using filesystem semantics before folding `..` so symlinked directories and
+/// dangling symlinks map to the same physical target the OS opens.
 fn resolve_dest(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let mut norm = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                norm.pop();
-            }
-            other => norm.push(other.as_os_str()),
-        }
-    }
-    if let Ok(canon) = std::fs::canonicalize(&norm) {
-        return canon;
-    }
-    let mut tail = Vec::new();
-    let mut cur = norm.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(mut base) = std::fs::canonicalize(parent) {
-            for name in tail.into_iter().rev() {
-                base.push(name);
-            }
-            return base;
-        }
-        cur = parent;
-    }
-    norm
+    resolve_dest_depth(path, 0)
 }
 
-/// Whether two dump destinations refer to the same file path (including existing filesystem
-/// aliases and platform case-folding).
-fn paths_coincide(a: &Path, b: &Path) -> bool {
-    let ra = resolve_dest(a);
-    let rb = resolve_dest(b);
-    if ra == rb {
-        return true;
+fn resolve_dest_depth(path: &Path, depth: u8) -> PathBuf {
+    let mut cur = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir()
+            .and_then(std::fs::canonicalize)
+            .or_else(|_| std::env::current_dir())
+            .unwrap_or_default()
+    };
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                // Canonicalize any existing prefix (including symlinks) BEFORE stepping to its
+                // physical parent so `link/../file` resolves through `link`'s target, not lexically.
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                cur.pop();
+            }
+            std::path::Component::Normal(name) => {
+                cur.push(name);
+                if depth < 16
+                    && std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                    } else if let Ok(target) = std::fs::read_link(&cur) {
+                        let base = cur.parent().map(Path::to_path_buf).unwrap_or_default();
+                        let next = if target.is_absolute() {
+                            target
+                        } else {
+                            base.join(target)
+                        };
+                        cur = resolve_dest_depth(&next, depth + 1);
+                    }
+                }
+            }
+        }
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    if ra
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&rb.to_string_lossy())
+    std::fs::canonicalize(&cur).unwrap_or(cur)
+}
+
+/// Cross-platform file identity (`(dev, ino)` on Unix; `(volume_serial, file_index)` on Windows
+/// via non-truncating read open) for an existing path.
+fn path_file_id(path: &Path) -> Option<melee_slippi::replay::FileId> {
+    let meta = std::fs::metadata(path).ok()?;
+    if let Some(id) = melee_slippi::replay::metadata_file_id(&meta) {
+        return Some(id);
+    }
+    let file = File::open(path).ok()?;
+    melee_slippi::replay::file_id(&file)
+}
+
+/// Whether two dump destinations already coincide before either file is opened (resolved target
+/// equality, or matching on-disk file identity across hard links / mount / case-insensitive dirs).
+fn paths_coincide(a: &Path, b: &Path) -> bool {
+    if let (Some(ia), Some(ib)) = (path_file_id(a), path_file_id(b))
+        && ia == ib
     {
         return true;
     }
-    #[cfg(unix)]
-    if let (Ok(ma), Ok(mb)) = (std::fs::metadata(&ra), std::fs::metadata(&rb)) {
-        use std::os::unix::fs::MetadataExt as _;
-        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
-            return true;
-        }
-    }
-    false
+    resolve_dest(a) == resolve_dest(b)
 }
 
 impl Dump {
@@ -1107,10 +1118,31 @@ impl Dump {
                 audio.display()
             ));
         }
+        let audio_existed = config
+            .audio
+            .as_ref()
+            .is_some_and(|p| std::fs::metadata(p).is_ok());
         let wav = match &config.audio {
             Some(p) => Some(Wav::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
             None => None,
         };
+        // Re-check file identity once the WAV exists on disk: catches dangling symlinks and
+        // case-insensitive destination directories without rejecting distinct names on
+        // case-sensitive volumes.
+        if let (Some(video), Some(audio), Some(w)) = (&config.frames, &config.audio, &wav)
+            && let (Some(wid), Some(vid)) = (w.file_id(), path_file_id(video))
+            && wid == vid
+        {
+            drop(wav);
+            if !audio_existed {
+                let _ = std::fs::remove_file(audio);
+            }
+            return Err(format!(
+                "video dump {} and audio dump {} resolve to the same file",
+                video.display(),
+                audio.display()
+            ));
+        }
         if let Some(p) = &config.audio {
             eprintln!("dumping audio to {}", p.display());
         }
@@ -1143,6 +1175,15 @@ impl Dump {
             && !self.failed
         {
             if self.video.is_none() {
+                if let Some(wid) = self.wav.as_ref().and_then(Wav::file_id)
+                    && path_file_id(path) == Some(wid)
+                {
+                    self.failed = true;
+                    return Err(format!(
+                        "video dump {} resolves to the same file as the open audio dump",
+                        path.display()
+                    ));
+                }
                 self.video = Some(Video::create(&self.config, path, size).inspect_err(|_| {
                     self.failed = true;
                 })?);
@@ -1519,6 +1560,60 @@ mod tests {
             b"keep-me",
             "rejected coincident dump must not truncate existing file"
         );
+
+        // Hard-linked aliases must be rejected on both Windows and Unix without truncating.
+        let hard = d.join("hardlink.avi");
+        std::fs::hard_link(&audio, &hard).unwrap();
+        let cfg_hard = Config {
+            frames: Some(hard),
+            audio: Some(audio.clone()),
+            format: "avi".to_owned(),
+            codec: String::new(),
+            ffv1: false,
+            bitrate_kbps: 2500,
+            scale: None,
+        };
+        assert!(Dump::new(cfg_hard).is_err());
+        assert_eq!(std::fs::read(&audio).unwrap(), b"keep-me");
+
+        // Unix symlink + `..` traversal (`link -> other/sub`, `link/../out.wav` == `other/out.wav`)
+        // and dangling symlink (`dangling.wav -> fresh.avi`) must both be caught.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let other_sub = d.join("other").join("sub");
+            std::fs::create_dir_all(&other_sub).unwrap();
+            let link = d.join("link");
+            symlink(&other_sub, &link).unwrap();
+            let via_link = link.join("..").join("out.wav");
+            let direct = d.join("other").join("out.wav");
+            assert!(
+                paths_coincide(&via_link, &direct),
+                "symlink + `..` must resolve physically before folding"
+            );
+
+            let target = d.join("fresh.avi");
+            let dangling = d.join("dangling.wav");
+            symlink(&target, &dangling).unwrap();
+            let cfg_dangling = Config {
+                frames: Some(target.clone()),
+                audio: Some(dangling),
+                format: "avi".to_owned(),
+                codec: String::new(),
+                ffv1: false,
+                bitrate_kbps: 2500,
+                scale: None,
+            };
+            assert!(
+                Dump::new(cfg_dangling).is_err(),
+                "dangling symlink pointing at video destination must be rejected"
+            );
+            assert!(
+                !target.exists(),
+                "rejected dangling symlink must not leave target behind"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

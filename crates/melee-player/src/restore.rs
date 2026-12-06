@@ -87,7 +87,13 @@ fn verified_cache() -> &'static Mutex<HashSet<VerifiedKey>> {
 
 fn write_stamp_for(rvz: &Path, (len, secs, nanos): (u64, u64, u32), crc32: u32) {
     let stamp = format!("{len} {secs} {nanos} {crc32:08X}\n");
-    let _ = crate::pipelines::write_cache_atomic(&stamp_for(rvz), stamp.as_bytes());
+    let stamp_path = stamp_for(rvz);
+    if let Err(e) = crate::pipelines::write_cache_atomic(&stamp_path, stamp.as_bytes()) {
+        eprintln!(
+            "restore: couldn't write verification stamp {}: {e}",
+            stamp_path.display()
+        );
+    }
     verified_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -203,21 +209,38 @@ pub fn playable(path: &str) -> PathBuf {
     restored(Path::new(path)).unwrap_or_else(|| PathBuf::from(path))
 }
 
-/// An NKit image the player said yes to restoring, not restored yet.
+/// An NKit image the player said yes to restoring (or an unstamped cached RVZ needing background
+/// verification before opening), not finished yet.
 #[derive(Clone, Debug)]
 pub struct Pending {
     nkit: PathBuf,
     out: PathBuf,
     crc32: u32,
+    /// When true, `out` already exists in the cache without a matching `.ok` stamp; [`Pending::run`]
+    /// verifies it on the background worker under `CHECKING` before falling back to a full restore.
+    verify_existing: bool,
+}
+
+/// Fast synchronous check for an already-stamped cached RVZ (never performs a full CRC32 scan on
+/// the UI thread).
+fn restored_stamped_in(cache: &Path, path: &Path) -> Option<PathBuf> {
+    let header = Header::of(path).ok().flatten()?;
+    let rvz = rvz_in(cache, header.crc32);
+    if rvz.is_file()
+        && stamp_matches(&rvz, header.crc32)
+        && melee_data::disc::Disc::open(&rvz).is_ok()
+    {
+        Some(rvz)
+    } else {
+        None
+    }
 }
 
 /// For the NKit image of Melee at `path` ([`melee_data::disc::DiscError::NKit`]): nothing to do
-/// when restored before, else the question, and on a yes the restore to run ([`Pending::run`]).
-/// Why it can't be played (none when the player said no).
+/// when restored and stamped before, a background verification job when an unstamped cached RVZ
+/// already exists, else the question, and on a yes the restore to run ([`Pending::run`]). Why it
+/// can't be played (none when the player said no).
 pub fn prepare(path: &Path, file: &str) -> Result<Option<Pending>, Option<String>> {
-    if restored(path).is_some() {
-        return Ok(None);
-    }
     let header = match Header::of(path) {
         Ok(Some(h)) => h,
         Ok(None) => return Ok(None),
@@ -226,13 +249,26 @@ pub fn prepare(path: &Path, file: &str) -> Result<Option<Pending>, Option<String
     let Some(cache) = crate::pipelines::dir() else {
         return Err(Some(refusal(&"melee-hd has no cache folder to keep it in")));
     };
+    if restored_stamped_in(&cache, path).is_some() {
+        return Ok(None);
+    }
+    let out = rvz_in(&cache, header.crc32);
+    if out.is_file() {
+        return Ok(Some(Pending {
+            nkit: path.to_path_buf(),
+            out,
+            crc32: header.crc32,
+            verify_existing: true,
+        }));
+    }
     if !crate::dialogs::confirm(&question(file), crate::text::Text::NkitRestore.get()) {
         return Err(None);
     }
     Ok(Some(Pending {
         nkit: path.to_path_buf(),
-        out: rvz_in(&cache, header.crc32),
+        out,
         crc32: header.crc32,
+        verify_existing: false,
     }))
 }
 
@@ -245,13 +281,24 @@ impl Pending {
         )
     }
 
-    /// Restores the image, telling `tell` the meter's words and how far it has come
-    /// ([`meter`]), and stopping cleanly (nothing left in the cache) when `tell` breaks. Why it
-    /// didn't restore: none when it was cancelled.
+    /// Restores the image (or verifies an unstamped cached RVZ first), telling `tell` the meter's
+    /// words and how far it has come ([`meter`]), and stopping cleanly (nothing left in the cache)
+    /// when `tell` breaks. Why it didn't restore: none when it was cancelled.
     pub fn run(
         &self,
         mut tell: impl FnMut(crate::text::Text, f32) -> ControlFlow<()>,
     ) -> Result<(), Option<String>> {
+        if self.verify_existing {
+            if tell(CHECKING, 0.0).is_break() {
+                return Err(None);
+            }
+            if let Some(cache) = self.out.parent().and_then(Path::parent)
+                && restored_in(cache, &self.nkit).is_some()
+            {
+                let _ = tell(CHECKING, 1.0);
+                return Ok(());
+            }
+        }
         eprintln!("{RESTORING}");
         let start = std::time::Instant::now();
         let result = std::fs::create_dir_all(self.out.parent().expect("discs/"))
@@ -430,6 +477,7 @@ mod tests {
             nkit: dir.join("missing.nkit.iso"),
             out: discs.join("x.rvz"),
             crc32: 0,
+            verify_existing: false,
         }
         .run(|_, _| ControlFlow::Continue(()));
         assert!(matches!(missing, Err(Some(_))), "{missing:?}");
@@ -441,6 +489,7 @@ mod tests {
             nkit: PathBuf::from(nkit),
             out: discs.join("GALE01-2-test.rvz"),
             crc32: 0,
+            verify_existing: false,
         };
         let soon = std::time::Duration::from_secs(1);
         for (stage, at) in [(RESTORING, 0.0), (RESTORING, 0.3), (CHECKING, 0.9)] {

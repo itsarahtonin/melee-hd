@@ -1056,10 +1056,21 @@ fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveRea
     // Only trust the stamp when pre- and post-read handle metadata agree and match the read byte
     // count, eliminating read/stat races with concurrent writers.
     let stamp = pre.filter(|p| Some(*p) == post && p.len == sr.bytes.len() as u64);
+    if sr.bytes.is_empty() {
+        // An empty file may have just been created by a live writer before flushing its header;
+        // defer through `PATIENCE` before treating it as a terminal failure.
+        return Err(LiveReadError::Deferred {
+            bytes: sr.bytes,
+            stamp,
+        });
+    }
     if melee_slippi::slpz::is_slpz(&sr.bytes) {
         Replay::parse_playback(&sr.bytes)
             .map(|r| (r, None))
-            .map_err(|_| LiveReadError::Failed { stamp })
+            .map_err(|_| LiveReadError::Deferred {
+                bytes: sr.bytes,
+                stamp,
+            })
     } else {
         match LiveParser::start(&sr.bytes) {
             Ok((r, mut p)) => {
@@ -1067,6 +1078,11 @@ fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveRea
                 Ok((r, Some(p)))
             }
             Err(melee_slippi::replay::ReplayError::Truncated) => Err(LiveReadError::Deferred {
+                bytes: sr.bytes,
+                stamp,
+            }),
+            // A short prefix starting with UBJSON `{` may still be mid-header write.
+            Err(_) if sr.bytes[0] == b'{' && sr.bytes.len() < 32 => Err(LiveReadError::Deferred {
                 bytes: sr.bytes,
                 stamp,
             }),
@@ -1232,6 +1248,14 @@ pub(crate) struct ActiveState {
     metadata_last_stat: Option<(u64, Option<SystemTime>)>,
 }
 
+/// Outcome of [`Player::poll_status`]: distinguishes an idle/exhausted comm file from a new
+/// candidate replay that is temporarily pending (IO retry backoff or mid-write deferred file).
+pub enum PollOutcome {
+    Loaded(Box<Loaded>),
+    Pending,
+    Idle,
+}
+
 /// A replay the comm file named, loaded.
 pub struct Loaded {
     pub replay: Replay,
@@ -1324,20 +1348,19 @@ impl Player {
         self.metadata_last_stat = prev.metadata_last_stat;
     }
 
-    /// Polls for the next playable candidate replay without publishing `--cout` headers or stream
-    /// overlay files yet; callers that boot a session must invoke [`Player::commit_start`] once
-    /// boot succeeds so rejected candidates never leak to external consumers. In queue mode,
-    /// permanently unreadable entries (`TerminalFailed`) are skipped so later queued replays are
-    /// not stranded.
-    pub fn poll_candidate(&mut self) -> Option<Loaded> {
+    /// Polls for the next playable candidate replay, distinguishing an idle/exhausted comm file
+    /// ([`PollOutcome::Idle`]) from a queued/named entry that is temporarily waiting on disk I/O
+    /// or mid-write growth ([`PollOutcome::Pending`]). In queue mode, permanently unreadable
+    /// entries (`TerminalFailed`) are skipped so later queued replays are not stranded.
+    pub fn poll_status(&mut self) -> PollOutcome {
         loop {
             if !self.comm.is_new_replay() {
                 self.comm.next_replay(&mut *self.out);
-                return None;
+                return PollOutcome::Idle;
             }
             let (replay, parser) = match self.comm.load_game_live() {
                 LoadOutcome::Loaded(pair) => *pair,
-                LoadOutcome::Pending => return None,
+                LoadOutcome::Pending => return PollOutcome::Pending,
                 LoadOutcome::TerminalFailed => {
                     if self.comm.settings.queue_mode() {
                         let bad = self.comm.replay_path().to_owned();
@@ -1346,7 +1369,7 @@ impl Player {
                         self.comm.next_replay(&mut *self.out);
                         continue;
                     }
-                    return None;
+                    return PollOutcome::Pending;
                 }
             };
             self.live_parser = parser;
@@ -1369,7 +1392,26 @@ impl Player {
             // `resetPlayback`, then the game's start (`prepareGameInfo`): reset fast-forward for
             // each new replay; mirror mode starts fast-forwarding.
             self.hard_ffw = self.comm.settings.mirror();
-            return Some(Loaded { replay, watch });
+            return PollOutcome::Loaded(Box::new(Loaded { replay, watch }));
+        }
+    }
+
+    /// Marks the currently stuck queue entry as seen and advances past it (used by hidden-mode
+    /// queue playback after a pending entry exceeds its retry budget).
+    pub(crate) fn skip_pending_queue_entry(&mut self) {
+        let stuck = self.comm.replay_path().to_owned();
+        eprintln!("timed out waiting for queued replay {stuck}; skipping");
+        self.comm.mark_current_seen(&stuck);
+        self.comm.next_replay(&mut *self.out);
+    }
+
+    /// Polls for the next playable candidate replay without publishing `--cout` headers or stream
+    /// overlay files yet; callers that boot a session must invoke [`Player::commit_start`] once
+    /// boot succeeds so rejected candidates never leak to external consumers.
+    pub fn poll_candidate(&mut self) -> Option<Loaded> {
+        match self.poll_status() {
+            PollOutcome::Loaded(loaded) => Some(*loaded),
+            PollOutcome::Pending | PollOutcome::Idle => None,
         }
     }
 
@@ -3292,5 +3334,30 @@ mod tests {
         );
         p.commit_start(&loaded_c.watch, Player::is_lras(&loaded_c.replay));
         assert!(lines.take().contains(&format!("[FILE_PATH] {c_raw}")));
+    }
+
+    #[test]
+    fn empty_or_partial_header_queue_entry_stays_pending_until_completed() {
+        let mut f = File::new("pending-empty");
+        let growing = f.dir.join("growing.slp");
+        std::fs::write(&growing, b"").unwrap();
+        let growing_raw = growing.display().to_string();
+        let growing_str = json_str(&growing_raw);
+        f.write(&format!(
+            r#"{{"mode":"queue","queue":[{{"path":"{growing_str}"}}]}}"#
+        ));
+
+        let mut p = Player::new(f.comm(), false, Box::new(Lines::default()));
+        // 0-byte newly created file must remain Pending, not skipped as TerminalFailed.
+        assert!(matches!(p.poll_status(), PollOutcome::Pending));
+        // Incomplete `{` UBJSON prefix must also remain Pending.
+        std::fs::write(&growing, b"{U\x03raw").unwrap();
+        assert!(matches!(p.poll_status(), PollOutcome::Pending));
+        // Once the full replay lands, it loads cleanly without having been dropped from the queue.
+        std::fs::copy(bench("fox-fox-fd"), &growing).unwrap();
+        match p.poll_status() {
+            PollOutcome::Loaded(loaded) => assert_eq!(loaded.watch.path, growing_raw),
+            _ => panic!("completed replay must load cleanly after pending header write"),
+        }
     }
 }
