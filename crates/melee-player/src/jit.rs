@@ -580,6 +580,37 @@ impl OnScreen {
         })
     }
 
+    /// Records present `number`'s GPU completion status on its queued `Sent` entry without
+    /// advancing `self.drained`, returning a [`DeferredGpuMiss`] if a paced GPU miss must emit
+    /// later in present order once older unresolved display notifications have drained.
+    pub fn ready_deferred(
+        &mut self,
+        number: u64,
+        late: Option<Duration>,
+    ) -> Option<DeferredGpuMiss> {
+        let s = self.sent.iter_mut().find(|s| s.number == number)?;
+        s.missed = Some(late.is_some());
+        let by = late.filter(|_| s.paced && number > self.drained)?;
+        Some(DeferredGpuMiss {
+            number,
+            by,
+            newest: self.newest,
+        })
+    }
+
+    /// Resolves a previously deferred [`DeferredGpuMiss`] in present order.
+    pub fn resolve_gpu_miss(&mut self, g: DeferredGpuMiss) -> Option<Verdict> {
+        if g.number <= self.drained {
+            return None;
+        }
+        self.drained = self.drained.max(g.newest);
+        Some(Verdict::Late {
+            by: g.by,
+            paced: true,
+            blame: false,
+        })
+    }
+
     /// Removes present `number` (and any older unshown presents) from the queue so display
     /// attribution can wait until a delayed GPU callback resolves whether the GPU missed instead
     /// of prematurely blaming the display. Captures `self.newest` at notification time so later
@@ -659,6 +690,15 @@ impl OnScreen {
     }
 }
 
+/// A paced GPU-miss verdict deferred behind an older unresolved display notification so a newer
+/// GPU miss cannot advance `OnScreen::drained` and suppress the older display verdict.
+#[derive(Clone, Copy, Debug)]
+pub struct DeferredGpuMiss {
+    number: u64,
+    by: Duration,
+    newest: u64,
+}
+
 /// GPU completion outcome for a deferred display notification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeferredGpu {
@@ -691,12 +731,28 @@ struct PendingDisplay {
     deadline: Instant,
 }
 
-/// Present-ordered queue of deferred display notifications so batched late GPU callbacks never
-/// emit verdicts out of order and missing callbacks expire cleanly without stalling or blaming the
-/// display.
+enum PendingEntry {
+    Display(PendingDisplay),
+    GpuMiss(DeferredGpuMiss),
+}
+
+impl PendingEntry {
+    /// Orders a `GpuMiss` ahead of a `Display` for the same present number so a GPU miss verdict
+    /// drains its own display just like the synchronous `ready()` -> `displayed()` path.
+    fn order_key(&self) -> (u64, u8) {
+        match self {
+            Self::GpuMiss(g) => (g.number, 0),
+            Self::Display(p) => (p.sent.number(), 1),
+        }
+    }
+}
+
+/// Present-ordered queue of deferred display notifications and GPU-miss verdicts so batched late
+/// callbacks never emit verdicts out of order, newer GPU misses never suppress older unresolved
+/// display verdicts, and missing callbacks expire cleanly without stalling or blaming the display.
 #[derive(Default)]
 pub struct PendingDisplays {
-    entries: VecDeque<PendingDisplay>,
+    entries: VecDeque<PendingEntry>,
 }
 
 impl PendingDisplays {
@@ -708,6 +764,27 @@ impl PendingDisplays {
         self.entries.clear();
     }
 
+    /// Whether an unresolved display notification with present number `< number` is waiting ahead
+    /// of `number`.
+    pub fn has_older_unresolved(&self, number: u64) -> bool {
+        self.entries.iter().any(|e| {
+            matches!(
+                e,
+                PendingEntry::Display(p) if p.gpu.is_none() && p.sent.number() < number
+            )
+        })
+    }
+
+    fn insert_ordered(&mut self, entry: PendingEntry) {
+        let key = entry.order_key();
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.order_key() > key)
+            .unwrap_or(self.entries.len());
+        self.entries.insert(pos, entry);
+    }
+
     pub fn push(
         &mut self,
         sent: DeferredSent,
@@ -716,23 +793,35 @@ impl PendingDisplays {
         gpu: Option<DeferredGpu>,
         now: Instant,
     ) {
-        self.entries.push_back(PendingDisplay {
+        self.insert_ordered(PendingEntry::Display(PendingDisplay {
             sent,
             at,
             period,
             gpu,
             deadline: now + PENDING_DISPLAY_TIMEOUT,
-        });
+        }));
+    }
+
+    pub fn push_gpu_miss(&mut self, g: DeferredGpuMiss) {
+        self.insert_ordered(PendingEntry::GpuMiss(g));
     }
 
     pub fn mark_gpu(&mut self, number: u64, gpu: DeferredGpu) {
-        if let Some(p) = self.entries.iter_mut().find(|p| p.sent.number() == number) {
+        if let Some(PendingEntry::Display(p)) = self
+            .entries
+            .iter_mut()
+            .find(|e| matches!(e, PendingEntry::Display(p) if p.sent.number() == number))
+        {
             p.gpu = Some(gpu);
         }
     }
 
     pub fn mark_unknown(&mut self, number: u64) {
-        if let Some(p) = self.entries.iter_mut().find(|p| p.sent.number() == number) {
+        if let Some(PendingEntry::Display(p)) = self
+            .entries
+            .iter_mut()
+            .find(|e| matches!(e, PendingEntry::Display(p) if p.sent.number() == number))
+        {
             p.gpu.get_or_insert(DeferredGpu::Unknown);
         }
     }
@@ -744,22 +833,40 @@ impl PendingDisplays {
         mut on_verdict: impl FnMut(u64, Verdict),
     ) {
         loop {
-            let len = self.entries.len();
+            let display_count = self
+                .entries
+                .iter()
+                .filter(|e| matches!(e, PendingEntry::Display(_)))
+                .count();
             let Some(front) = self.entries.front_mut() else {
                 break;
             };
-            if front.gpu.is_none() {
-                if now >= front.deadline || len > PENDING_DISPLAY_MAX_BEHIND + 1 {
-                    front.gpu = Some(DeferredGpu::Unknown);
-                } else {
-                    break;
+            match front {
+                PendingEntry::GpuMiss(_) => {
+                    let Some(PendingEntry::GpuMiss(g)) = self.entries.pop_front() else {
+                        unreachable!()
+                    };
+                    if let Some(v) = on_screen.resolve_gpu_miss(g) {
+                        on_verdict(g.number, v);
+                    }
                 }
-            }
-            let p = self.entries.pop_front().expect("pending display");
-            let number = p.sent.number();
-            let gpu = p.gpu.unwrap_or(DeferredGpu::Unknown);
-            if let Some(v) = on_screen.resolve_deferred(p.sent, p.at, p.period, gpu) {
-                on_verdict(number, v);
+                PendingEntry::Display(p) => {
+                    if p.gpu.is_none() {
+                        if now >= p.deadline || display_count > PENDING_DISPLAY_MAX_BEHIND + 1 {
+                            p.gpu = Some(DeferredGpu::Unknown);
+                        } else {
+                            break;
+                        }
+                    }
+                    let Some(PendingEntry::Display(p)) = self.entries.pop_front() else {
+                        unreachable!()
+                    };
+                    let number = p.sent.number();
+                    let gpu = p.gpu.unwrap_or(DeferredGpu::Unknown);
+                    if let Some(v) = on_screen.resolve_deferred(p.sent, p.at, p.period, gpu) {
+                        on_verdict(number, v);
+                    }
+                }
             }
         }
     }
@@ -2365,5 +2472,48 @@ mod tests {
             )
         ));
         assert_eq!(emitted[1], (11, Verdict::OnTime { paced: true }));
+    }
+
+    #[test]
+    fn newer_paced_gpu_miss_does_not_suppress_older_unresolved_display_verdict() {
+        let t0 = Instant::now();
+        let period = ms(1000.0 / 60.0);
+        let mut on_screen = OnScreen::default();
+        let mut pending = PendingDisplays::default();
+
+        // Present 40 reaches the screen before its GPU callback arrives.
+        on_screen.sent(40, t0, true);
+        let d40 = on_screen.defer_displayed(40).unwrap();
+        pending.push(d40, t0, period, None, t0);
+
+        // Present 41 is sent and its GPU callback finishes late while 40 is still unresolved.
+        on_screen.sent(41, t0 + period, true);
+        assert!(pending.has_older_unresolved(41));
+        let g41 = on_screen
+            .ready_deferred(41, Some(period))
+            .expect("paced GPU miss");
+        pending.push_gpu_miss(g41);
+
+        // Nothing drains yet because 40 is still unresolved at the head.
+        let mut emitted = Vec::new();
+        pending.drain(&mut on_screen, t0 + period, |n, v| emitted.push((n, v)));
+        assert!(emitted.is_empty());
+
+        // When 40's GPU callback arrives, 40 emits FIRST, followed by 41's GPU miss SECOND.
+        pending.mark_gpu(40, DeferredGpu::Met);
+        pending.drain(&mut on_screen, t0 + period, |n, v| emitted.push((n, v)));
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0], (40, Verdict::OnTime { paced: true }));
+        assert_eq!(
+            emitted[1],
+            (
+                41,
+                Verdict::Late {
+                    by: period,
+                    paced: true,
+                    blame: false,
+                }
+            )
+        );
     }
 }

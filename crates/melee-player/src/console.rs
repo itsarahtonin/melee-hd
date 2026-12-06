@@ -159,16 +159,16 @@ pub fn flush_std() {
     let _ = std::io::stderr().flush();
 }
 
-/// Reports a fatal GPU hang from the watchdog thread: prints and flushes to the console or log,
-/// and shows a message box where safe from a background thread (macOS AppKit dialogs require the
-/// main thread, which may be wedged inside the driver).
-pub fn fatal_from_watchdog(text: &str) {
-    eprintln!("{text}");
-    flush_std();
+/// Shows the fatal GPU-hang dialog when the player has no attached console (e.g. a double-clicked
+/// Windows release) and it is safe to show from a background thread (macOS AppKit dialogs require
+/// the main thread, which may be wedged inside the driver). Does no disk or stdio I/O.
+pub fn watchdog_error_box(text: &str) {
     #[cfg(not(target_os = "macos"))]
     if QUIET.load(Relaxed) {
         crate::settings::error_box(text);
     }
+    #[cfg(target_os = "macos")]
+    let _ = text;
 }
 
 #[cfg(all(windows, not(debug_assertions)))]

@@ -157,29 +157,47 @@ pub fn start_watchdog(gpu: &Gpu, saver: Arc<EmergencySaver>) -> Option<melee_gpu
     let timeout = melee_gpu::lost::hang_timeout()?;
     let desc = describe(&gpu.adapter);
     Some(melee_gpu::lost::Watchdog::start(timeout, move |hang| {
-        eprintln!(
+        // Run stderr logging and stdio flushing on a bounded helper thread (concurrent with
+        // `saver.save_all()`) so a stalled disk log volume in a double-clicked Windows release can
+        // never block the watchdog thread before saving or reaching `terminate_after_hang()`.
+        let msg = format!(
             "the GPU ({desc}) stopped responding in {} ({:.1} s)",
             hang.op.name(),
             hang.waited.as_secs_f64()
         );
+        let gpu_lost = crate::text::Text::GpuLost.get().to_owned();
+        let gpu_lost_log = gpu_lost.clone();
+        let (log_tx, log_rx) = mpsc::channel();
+        let log_spawned = std::thread::Builder::new()
+            .name("watchdog log".into())
+            .spawn(move || {
+                eprintln!("{msg}");
+                eprintln!("{gpu_lost_log}");
+                crate::console::flush_std();
+                let _ = log_tx.send(());
+            })
+            .is_ok();
         saver.save_all();
-        crate::console::fatal_from_watchdog(crate::text::Text::GpuLost.get());
+        if log_spawned {
+            let _ = log_rx.recv_timeout(Duration::from_millis(500));
+        }
+        crate::console::watchdog_error_box(&gpu_lost);
         terminate_after_hang();
     }))
 }
 
 /// Exits with code 1 without running C++ / GPU driver `atexit` or `DllMain` teardown handlers,
-/// which can deadlock or crash against a thread wedged inside the graphics driver.
+/// which can deadlock or crash against a thread wedged inside the graphics driver, and without
+/// blocking on stdio/log-file flushes on the watchdog deadline thread.
 fn terminate_after_hang() -> ! {
-    crate::console::flush_std();
     #[cfg(unix)]
     {
-        // SAFETY: immediate process exit after explicitly flushing all Rust files and stdio.
+        // SAFETY: immediate process exit after bounded recording/log helper waits.
         unsafe { libc::_exit(1) };
     }
     #[cfg(windows)]
     {
-        // SAFETY: immediate process termination with exit code 1 after flushing files and stdio.
+        // SAFETY: immediate process termination with exit code 1 after bounded helper waits.
         unsafe {
             windows_sys::Win32::System::Threading::TerminateProcess(
                 windows_sys::Win32::System::Threading::GetCurrentProcess(),

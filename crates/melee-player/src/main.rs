@@ -570,6 +570,8 @@ struct App {
     /// Present-ordered queue of display notifications waiting for their own or an earlier late GPU
     /// callback to arrive (or expire) so verdicts always emit in present order.
     pending_displays: jit::PendingDisplays,
+    /// Reusable scratch buffer for draining ready verdicts without per-drain heap allocation.
+    ready_verdicts: Vec<(u64, jit::Verdict)>,
     /// With Interpolate or Extrapolate: a frame's lead before its refresh.
     frame_lead: jit::Lead,
     /// The frames meant for refreshes, matched to when they reached the screen where the
@@ -1814,12 +1816,17 @@ impl App {
         };
         let missed = late.map(|l| l.is_some());
         // A paced frame that missed: the frames queued behind it are passed over now, as one
-        // frame a tick's are, measured or not.
-        if in_order
-            && let Some(l) = late
-            && let Some(v) = self.on_screen.ready(f.number, l)
-        {
-            self.measured(v);
+        // frame a tick's are, measured or not. If an older display verdict is still unresolved in
+        // `pending_displays`, defer the paced GPU-miss verdict into `pending_displays` so it
+        // cannot advance `drained` and suppress the older display verdict.
+        if in_order && let Some(l) = late {
+            if self.pending_displays.has_older_unresolved(f.number) {
+                if let Some(g) = self.on_screen.ready_deferred(f.number, l) {
+                    self.pending_displays.push_gpu_miss(g);
+                }
+            } else if let Some(v) = self.on_screen.ready(f.number, l) {
+                self.measured(v);
+            }
         }
         if let Some(r) = self.rows.iter_mut().find(|r| r.id == Some(id)) {
             let from = r.tick.at.unwrap_or(f.start);
@@ -1839,17 +1846,19 @@ impl App {
     /// Emits ready verdicts from `pending_displays` strictly in present order.
     fn drain_pending_displays(&mut self, now: Instant) {
         let mut pending = std::mem::take(&mut self.pending_displays);
-        let mut ready = Vec::new();
+        let mut ready = std::mem::take(&mut self.ready_verdicts);
+        ready.clear();
         pending.drain(&mut self.on_screen, now, |number, v| {
             ready.push((number, v));
         });
         self.pending_displays = pending;
-        for (number, v) in ready {
+        for (number, v) in ready.drain(..) {
             if matches!(v, jit::Verdict::Late { .. }) {
                 self.live.mark_missed(number);
             }
             self.measured(v);
         }
+        self.ready_verdicts = ready;
     }
 
     /// Retires an `InFlight` frame's latency log row so later rows never block 500 ms on it while
@@ -6120,6 +6129,7 @@ fn run(
         inflight: VecDeque::new(),
         late_inflight: VecDeque::new(),
         pending_displays: jit::PendingDisplays::default(),
+        ready_verdicts: Vec::new(),
         frame_lead: jit::Lead::new(args.jit_margin, Duration::from_secs_f64(0.5 / TICK_RATE)),
         on_screen: jit::OnScreen::default(),
         rows: VecDeque::new(),
