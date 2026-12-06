@@ -511,8 +511,10 @@ impl GpuTimer {
     /// a [`FrameResolve`] token whose [`FrameResolve::map`] must be called immediately after
     /// submitting `encoder`.
     pub fn end_frame_into(&self, encoder: &mut wgpu::CommandEncoder) -> FrameResolve {
-        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Declare `resolved` BEFORE acquiring `Inner`'s mutex so Rust's reverse drop order always
+        // drops the `MutexGuard` before `FrameResolve::drop` if encoding ever unwinds.
         let mut resolved = FrameResolve::empty(self.clone());
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if inner.defer_resolve {
             encode_ready_deferred(&mut inner, encoder, &mut resolved);
         }
@@ -1172,11 +1174,15 @@ mod tests {
         });
         let view = target.create_view(&Default::default());
         let pipeline = dummy_draw_pipeline(&device);
+        // Submit each frame's render passes and wait for GPU completion before encoding its
+        // separate resolve encoder so immediate-resolve (`defer_resolve = false`) also reads valid
+        // counter samples on Metal, while still exercising `FrameResolve` drop cleanup and
+        // `RESOLVING` FIFO ordering across all backends.
         let encode_frame = |n_passes: usize| {
-            let mut enc = device.create_command_encoder(&Default::default());
+            let mut render_enc = device.create_command_encoder(&Default::default());
             for _ in 0..n_passes {
                 let p = timer.pass(Stage::Present);
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut rp = render_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("fifo present"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &view,
@@ -1193,8 +1199,11 @@ mod tests {
                 rp.set_pipeline(&pipeline);
                 rp.draw(0..3, 0..1);
             }
-            let resolved = timer.end_frame_into(&mut enc);
-            (enc.finish(), resolved)
+            queue.submit([render_enc.finish()]);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let mut resolve_enc = device.create_command_encoder(&Default::default());
+            let resolved = timer.end_frame_into(&mut resolve_enc);
+            (resolve_enc.finish(), resolved)
         };
 
         // Dropping an unmapped `FrameResolve` must leave `pending` empty and all slots reusable.
@@ -1203,6 +1212,28 @@ mod tests {
         drop(abandoned);
         {
             let inner = timer.0.lock().unwrap();
+            assert!(inner.pending.is_empty());
+        }
+
+        // Unwinding while `resolved` is armed and `inner` is locked must not deadlock
+        // `FrameResolve::drop`, and must still clean up `pending` and free the slot.
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut resolved = FrameResolve::empty(timer.clone());
+            let mut inner = timer.0.lock().unwrap();
+            let slot = inner.take_free().expect("free slot");
+            inner.slots[slot].passes.push(Stage::Present);
+            let frame = PendingFrame {
+                render: None,
+                present: Some(slot),
+            };
+            inner.pending.push_back(frame);
+            resolved.push_frame(frame);
+            resolved.push_map(slot, 16);
+            panic!("simulated encode unwind");
+        }));
+        assert!(unwind_res.is_err());
+        {
+            let inner = timer.0.lock().unwrap_or_else(|e| e.into_inner());
             assert!(inner.pending.is_empty());
         }
 

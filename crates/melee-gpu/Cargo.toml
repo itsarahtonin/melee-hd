@@ -21,11 +21,12 @@ rustc-hash = "2"
 # the cc crate) and naga. Off for the tools that don't show the present.
 librashader-runtime-wgpu = { version = "0.12.1", optional = true }
 librashader-presets = { version = "0.12.1", optional = true }
+librashader-pack = { version = "0.12.1", optional = true }
 librashader-common = { version = "0.12.1", optional = true, features = ["wgpu"] }
 librashader-runtime = { version = "0.12.1", optional = true }
 
 [features]
-presets = ["dep:librashader-runtime-wgpu", "dep:librashader-presets", "dep:librashader-common", "dep:librashader-runtime"]
+presets = ["dep:librashader-runtime-wgpu", "dep:librashader-presets", "dep:librashader-pack", "dep:librashader-common", "dep:librashader-runtime"]
 
 [dev-dependencies]
 # The built-in crt-royale's files checked against slang-shaders' git blob ids (royale.rs).

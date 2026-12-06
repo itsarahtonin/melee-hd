@@ -592,6 +592,7 @@ pub struct ListsHeld {
     queue: Arc<Queue>,
     id: u64,
     active: bool,
+    paused_allowance: usize,
 }
 
 impl ListsHeld {
@@ -616,34 +617,44 @@ impl ListsHeld {
             queue,
             id,
             active: true,
+            paused_allowance: 0,
         }
     }
 
     /// Temporarily releases this hold so queued warming jobs can make progress while the holder
-    /// is idle (for example while replay draw-ahead waits paused). Safe to call repeatedly.
+    /// is idle (for example while replay draw-ahead waits paused). Preserves any remaining
+    /// [`ListsHeld::after`] allowance for [`resume`](Self::resume). Safe to call repeatedly.
     pub fn pause(&mut self) {
         if !self.active {
             return;
         }
-        self.queue
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let mut jobs = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        self.paused_allowance = jobs
             .holds
-            .retain(|&(id, _)| id != self.id);
+            .iter()
+            .find(|&&(id, _)| id == self.id)
+            .map_or(0, |&(_, n)| n);
+        jobs.holds.retain(|&(id, _)| id != self.id);
+        drop(jobs);
         self.queue.cond.notify_all();
         self.active = false;
     }
 
-    /// Re-engages a previously [`pause`](Self::pause)d hold. Safe to call repeatedly.
+    /// Re-engages a previously [`pause`](Self::pause)d hold, restoring its remaining allowance.
+    /// Safe to call repeatedly.
     pub fn resume(&mut self) {
         if self.active {
             return;
         }
+        let allowance = self.paused_allowance;
         let mut jobs = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let id = jobs.next_hold_id;
         jobs.next_hold_id = jobs.next_hold_id.wrapping_add(1);
-        jobs.holds.push((id, 0));
+        jobs.holds.push((id, allowance));
+        drop(jobs);
+        if allowance > 0 {
+            self.queue.cond.notify_all();
+        }
         self.id = id;
         self.active = true;
     }
@@ -2257,7 +2268,8 @@ mod tests {
         assert!(queue.jobs.lock().unwrap().next().is_none());
         drop(held);
 
-        // Pausing a hold lets queued warming jobs run; resuming re-engages the hold.
+        // Pausing a hold lets queued warming jobs run; resuming re-engages the hold and
+        // preserves any remaining `ListsHeld::after` allowance.
         let mut paused = ListsHeld::new(queue.clone());
         assert!(queue.jobs.lock().unwrap().next().is_none());
         paused.pause();
@@ -2268,6 +2280,22 @@ mod tests {
         queue.jobs.lock().unwrap().warming.push_back(job(4, 4));
         assert!(queue.jobs.lock().unwrap().next().is_none());
         drop(paused);
+        assert!(queue.jobs.lock().unwrap().next().is_some());
+
+        let mut after_hold = ListsHeld::after(queue.clone(), 1);
+        after_hold.pause();
+        after_hold.resume();
+        queue.jobs.lock().unwrap().warming.push_back(job(5, 5));
+        queue.jobs.lock().unwrap().warming.push_back(job(6, 6));
+        assert!(
+            queue.jobs.lock().unwrap().next().is_some(),
+            "resumed ListsHeld::after must preserve its remaining allowance"
+        );
+        assert!(
+            queue.jobs.lock().unwrap().next().is_none(),
+            "resumed ListsHeld::after must resume holding after spending its allowance"
+        );
+        drop(after_hold);
         assert!(queue.jobs.lock().unwrap().next().is_some());
     }
 

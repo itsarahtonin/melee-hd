@@ -494,10 +494,13 @@ mod chain {
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
         }
-        // Preflight every shader pass and LUT texture path before acquiring `ERROR_SCOPE` so a
-        // non-regular file (e.g. a FIFO on Linux) or oversized asset cannot block librashader
-        // under the global lock.
+        // Preflight every shader pass and LUT texture path, then load/preprocess all files and
+        // decode LUT images into an in-memory `ShaderPresetPack` BEFORE acquiring `ERROR_SCOPE` so
+        // non-regular files (e.g. FIFOs), oversized images, or slow storage never block GPU error
+        // scopes and cannot race a TOCTOU swap.
         const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_LUT_PIXELS: u64 = 16 * 1024 * 1024;
+        let max_dim = device.limits().max_texture_dimension_2d;
         for asset in parsed
             .passes
             .iter()
@@ -518,6 +521,36 @@ mod chain {
                     asset.display()
                 ));
             }
+        }
+        for tex in &parsed.textures {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("cancelled".to_owned());
+            }
+            if let Ok(file) = std::fs::File::open(&tex.path) {
+                let mut reader = std::io::BufReader::new(file);
+                let mut dec = png::Decoder::new(&mut reader);
+                if let Ok(info) = dec.read_header_info() {
+                    let pixels = u64::from(info.width).saturating_mul(u64::from(info.height));
+                    if info.width > max_dim || info.height > max_dim || pixels > MAX_LUT_PIXELS {
+                        return Err(format!(
+                            "preset LUT dimensions {}x{} exceed limit: {}",
+                            info.width,
+                            info.height,
+                            tex.path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        let pack = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            librashader_pack::ShaderPresetPack::load_from_preset::<
+                librashader_runtime_wgpu::error::FilterChainError,
+            >(parsed)
+            .map_err(|e| message(&e))
+        }))
+        .map_err(|_| "the shader compiler stopped".to_owned())??;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
         }
         let _scope_guard = ERROR_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
         if cancelled.load(Ordering::Acquire) {
@@ -548,8 +581,8 @@ mod chain {
                 label: Some("librashader load cmd"),
             });
             let chain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                FilterChainWgpu::load_from_preset_deferred(
-                    parsed,
+                FilterChainWgpu::load_from_pack_deferred(
+                    pack,
                     device,
                     queue,
                     &mut cmd,

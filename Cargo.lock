@@ -2058,6 +2058,7 @@ version = "0.2.1"
 dependencies = [
  "bytemuck",
  "librashader-common",
+ "librashader-pack",
  "librashader-presets",
  "librashader-runtime",
  "librashader-runtime-wgpu",
