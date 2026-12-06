@@ -544,7 +544,24 @@ impl Space {
         (start, residency)
     }
 
+    /// Like [`Self::dynamic`], also returning the last copied `(width, height, format)` recorded
+    /// on `what` under a single lock acquisition.
+    pub fn dynamic_with_dims(&self, what: Dynamic, size: u32) -> (u32, Option<(u16, u16, u32)>) {
+        {
+            let ranges = self.ranges.read().unwrap();
+            if let Some(d) = ranges.dynamic.iter().find(|d| d.what == what)
+                && d.size >= size
+            {
+                d.used.store(ranges.frame, Ordering::Relaxed);
+                return (d.start, d.copied_dims);
+            }
+        }
+        let (start, _) = self.dynamic_residency(what, size);
+        (start, None)
+    }
+
     /// Last `(width, height, format)` copied into `what`, if recorded.
+    #[cfg(test)]
     pub fn dynamic_dims(&self, what: Dynamic) -> Option<(u16, u16, u32)> {
         let ranges = self.ranges.read().unwrap();
         ranges

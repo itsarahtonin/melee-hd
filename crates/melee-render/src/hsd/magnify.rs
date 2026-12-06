@@ -380,10 +380,10 @@ impl Ctx<'_> {
                 0,
             ))
         };
-        let ptr = self.space.dynamic(Dynamic::Screen(n), alloc_size);
+        let (ptr, copied_dims) = self.space.dynamic_with_dims(Dynamic::Screen(n), alloc_size);
         let (width, height) = if !for_copy
             && n != pokemon_stadium::SCREEN_TEXT
-            && let Some((cw, ch, cf)) = self.space.dynamic_dims(Dynamic::Screen(n))
+            && let Some((cw, ch, cf)) = copied_dims
             && cf == format
         {
             (cw, ch)
