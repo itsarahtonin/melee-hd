@@ -848,22 +848,8 @@ impl<'a> Ctx<'a> {
         let bank = objs.particles.banks[usize::from(p.bank)]
             .as_ref()
             .expect("a particle from a bank that isn't loaded");
-        let group = bank.tex_group(data, u32::from(p.tex_group)).filter(|g| {
-            (g.offset as usize)
-                .checked_add(0x18)
-                .is_some_and(|end| end <= data.get(g.archive).data().len())
-        });
-        let entry = |i: u32| {
-            let g = group?;
-            let off = (g.offset as usize)
-                .checked_add(0x18)?
-                .checked_add(4usize.checked_mul(i as usize)?)?;
-            if off.checked_add(4)? > data.get(g.archive).data().len() {
-                return None;
-            }
-            let w = data.u32(g.at(0x18 + 4 * i));
-            (w != 0).then(|| bank.tex.at(w))
-        };
+        let group = bank.checked_tex_group(data, u32::from(p.tex_group));
+        let entry = |i: u32| group.and_then(|g| bank.checked_tex_group_entry(data, g, i));
         let (fmt, width, height) = group.map_or((0, 0, 0), |g| {
             (data.u32(g.at(4)), data.u32(g.at(0xC)), data.u32(g.at(0x10)))
         });
@@ -873,9 +859,9 @@ impl<'a> Ctx<'a> {
         {
             let num = data.u32(g);
             let tlut = if p.pal_num != 0xFF {
-                entry(num + u32::from(p.pal_num))
+                num.checked_add(u32::from(p.pal_num)).and_then(entry)
             } else if kind & COM_TLUT == 0 {
-                entry(num + u32::from(p.pose_num))
+                num.checked_add(u32::from(p.pose_num)).and_then(entry)
             } else {
                 entry(num)
             };

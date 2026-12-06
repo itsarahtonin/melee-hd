@@ -242,9 +242,66 @@ impl Bank {
         (w != 0).then(|| self.tex.at(w))
     }
 
+    /// Bounds-checked `psTexGroupArray[bank][g]` lookup whose returned group header (`0x18` bytes)
+    /// lies completely within the archive. Returns `None` on out-of-bounds or truncated tables
+    /// instead of panicking on malformed data, while matching [`Bank::tex_group`] on valid data.
+    pub fn checked_tex_group(&self, data: &Archives, g: u32) -> Option<DataRef> {
+        let bytes = data.get(self.tex.archive).data();
+        let base = self.tex.offset as usize;
+        if base.checked_add(4)? > bytes.len() {
+            return None;
+        }
+        let count = data.u32(self.tex);
+        if g >= count {
+            return None;
+        }
+        let entry_off = base
+            .checked_add(4)?
+            .checked_add(4usize.checked_mul(g as usize)?)?;
+        if entry_off.checked_add(4)? > bytes.len() {
+            return None;
+        }
+        let w = data.u32(self.tex.at(4 + 4 * g));
+        if w == 0 {
+            return None;
+        }
+        let grp_off = (self.tex.offset as usize).checked_add(w as usize)?;
+        if grp_off.checked_add(0x18)? > bytes.len() {
+            return None;
+        }
+        Some(self.tex.at(w))
+    }
+
+    /// Bounds-checked entry `index` inside a validated texture group `g` (from
+    /// [`Bank::checked_tex_group`]), returning its archive reference (`bank.tex.at(word)`) when
+    /// non-zero and in bounds.
+    pub fn checked_tex_group_entry(
+        &self,
+        data: &Archives,
+        g: DataRef,
+        index: u32,
+    ) -> Option<DataRef> {
+        let bytes = data.get(g.archive).data();
+        let off = (g.offset as usize)
+            .checked_add(0x18)?
+            .checked_add(4usize.checked_mul(index as usize)?)?;
+        if off.checked_add(4)? > bytes.len() {
+            return None;
+        }
+        let w = data.u32(g.at(0x18 + 4 * index));
+        if w == 0 {
+            return None;
+        }
+        let target = (self.tex.offset as usize).checked_add(w as usize)?;
+        if target > bytes.len() {
+            return None;
+        }
+        Some(self.tex.at(w))
+    }
+
     /// The palette flag of a command list's texture group, 0 without one.
     fn palflag(&self, data: &Archives, g: u16) -> u16 {
-        self.tex_group(data, u32::from(g))
+        self.checked_tex_group(data, u32::from(g))
             .map_or(0, |t| data.u16(t.at(0x16)))
     }
 }
@@ -997,11 +1054,21 @@ fn point_jobj(objs: &Objects, index: usize) -> Option<JObjId> {
 fn enable_texture(objs: &mut Objects, data: &Archives, pp: ParticleId) {
     let o = &objs.particles[pp];
     let b = bank_of(objs, o.bank);
-    if let Some(tg) = b.tex_group(data, u32::from(o.tex_group)) {
-        let at = tg.at(0x18 + 4 * u32::from(o.pose_num));
-        // The load relocates the table's non-null entries, so only null stays null.
-        if data.get(at.archive).is_pointer(at.offset) || data.u32(at) != 0 {
-            objs.particles[pp].kind |= DISP_TEXTURE;
+    if let Some(tg) = b.checked_tex_group(data, u32::from(o.tex_group)) {
+        let bytes = data.get(tg.archive).data();
+        if let Some(off) = (tg.offset as usize)
+            .checked_add(0x18)
+            .and_then(|o0| o0.checked_add(4 * usize::from(o.pose_num)))
+            .and_then(|o1| o1.checked_add(4).filter(|&end| end <= bytes.len()))
+        {
+            let at = DataRef {
+                archive: tg.archive,
+                offset: (off - 4) as u32,
+            };
+            // The load relocates the table's non-null entries, so only null stays null.
+            if data.get(at.archive).is_pointer(at.offset) || data.u32(at) != 0 {
+                objs.particles[pp].kind |= DISP_TEXTURE;
+            }
         }
     }
 }
