@@ -653,10 +653,12 @@ fn new_ground(game: &mut Game, data: &Archives, gobj: GObjId, init_stage_data: b
         // Where the block held the GPU's pixels (the results screen's images under a later
         // match's stage), which the comparer leaves out while they hold the image's fill
         // (docs/engine.md, "Uninitialized values").
-        let rt = crate::game::leftovers::render_target_runs(addr, GROUND_SIZE);
-        if !rt.is_empty() {
-            game.gr.render_leftovers.insert(id.0, rt);
-        }
+        crate::game::leftovers::set_render_target_runs(
+            &mut game.gr.render_leftovers,
+            id.0,
+            addr,
+            GROUND_SIZE,
+        );
     }
     game.world
         .init_user_data(gobj, USER_DATA_GROUND, UserData::Ground(id));

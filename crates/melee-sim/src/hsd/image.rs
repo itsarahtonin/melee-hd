@@ -1251,15 +1251,16 @@ impl Image {
         });
     }
 
-    /// The contiguous runs of `[lo, lo + len)` whose effective source is `Src::RenderTarget`,
-    /// returned as `(start_off, end_off)` pairs without allocating a `Vec<bool>` mask. Returns an
-    /// empty `Vec` (zero heap allocations) when no render-target bytes survive overlay precedence.
-    pub fn render_target_runs(&self, lo: u32, len: u32) -> Vec<(u32, u32)> {
+    /// Populates `out` with the contiguous runs of `[lo, lo + len)` whose effective source is
+    /// `Src::RenderTarget`, reusing `out`'s existing capacity without allocating a `Vec<bool>`
+    /// mask. Leaves `out` empty (zero heap allocations) when no render-target bytes survive
+    /// overlay precedence.
+    pub fn render_target_runs_into(&self, lo: u32, len: u32, out: &mut Vec<(u32, u32)>) {
+        out.clear();
         if !self.has_render_target(lo, len) {
-            return Vec::new();
+            return;
         }
         self.with_render_target_bits(lo, len, |bits| {
-            let mut out = Vec::new();
             let mut run_start: Option<u32> = None;
             for i in 0..len as usize {
                 let is_rt = (bits[i >> 6] >> (i & 63)) & 1 != 0;
@@ -1275,8 +1276,16 @@ impl Image {
             if let Some(start) = run_start {
                 out.push((start, len));
             }
-            out
-        })
+        });
+    }
+
+    /// The contiguous runs of `[lo, lo + len)` whose effective source is `Src::RenderTarget`,
+    /// returned as `(start_off, end_off)` pairs without allocating a `Vec<bool>` mask. Returns an
+    /// empty `Vec` (zero heap allocations) when no render-target bytes survive overlay precedence.
+    pub fn render_target_runs(&self, lo: u32, len: u32) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        self.render_target_runs_into(lo, len, &mut out);
+        out
     }
 
     /// The runs of `[lo, lo + len)` a new object's block holds unknown, as

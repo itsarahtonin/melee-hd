@@ -21,22 +21,32 @@ const P_LINK_FIGHTER: u8 = 8;
 const PURIN: i32 = 15;
 
 impl Running<'_> {
-    /// The fighters' GObjs in their process link's order, with each one's fighter: `gobj`'s
-    /// is `f` (its user data is being removed).
-    fn fighters_with(&self, gobj: GObjId, f: FighterId) -> Vec<(GObjId, FighterId)> {
-        let w = &self.game.world;
-        let mut out = Vec::new();
-        let mut cur = w.first_in(P_LINK_FIGHTER);
+    /// Walks the fighters' process link (`P_LINK_FIGHTER`) in place without allocating a `Vec`,
+    /// reading each node's `next` link before invoking `visit(g, id)` (`gobj` resolves to `f`
+    /// since its user data is being removed).
+    fn for_each_fighter_with(
+        &mut self,
+        gobj: GObjId,
+        f: FighterId,
+        mut visit: impl FnMut(
+            &mut crate::game::state::Game,
+            GObjId,
+            FighterId,
+        ) -> std::ops::ControlFlow<()>,
+    ) {
+        let mut cur = self.game.world.first_in(P_LINK_FIGHTER);
         while let Some(g) = cur {
+            let next = self.game.world.gobj(g).next;
             let id = if g == gobj {
                 f
             } else {
                 self.game.fighter_id(g)
             };
-            out.push((g, id));
-            cur = w.gobj(g).next;
+            if visit(self.game, g, id).is_break() {
+                break;
+            }
+            cur = next;
         }
-        out
     }
 
     /// Frees a fighter's user data, `Fighter_Unload_8006DABC`, while its GObj still holds it
@@ -120,27 +130,28 @@ impl Running<'_> {
     /// Every other fighter thrown by this one forgets its thrower, `ftColl_8007B8E8`.
     #[doc(alias = "ftColl_8007B8E8")]
     fn forget_thrower(&mut self, gobj: GObjId, f: FighterId) {
-        for (g, id) in self.fighters_with(gobj, f) {
-            if g == gobj {
-                continue;
+        self.for_each_fighter_with(gobj, f, |game, g, id| {
+            if g != gobj {
+                let hit = &mut game.fighters[id.0].thrown_hitbox;
+                if hit.owner == HitOwner::Thrower(gobj) {
+                    hit.owner = HitOwner::default();
+                }
             }
-            let hit = &mut self.game.fighters[id.0].thrown_hitbox;
-            if hit.owner == HitOwner::Thrower(gobj) {
-                hit.owner = HitOwner::default();
-            }
-        }
+            std::ops::ControlFlow::Continue(())
+        });
     }
 
     /// Every fighter grabbing this one (`x2094`) lets go of it, `ftColl_800765AC`: itself
     /// included.
     #[doc(alias = "ftColl_800765AC")]
     fn forget_grabber(&mut self, gobj: GObjId, f: FighterId) {
-        for (_, id) in self.fighters_with(gobj, f) {
-            let fp = &mut self.game.fighters[id.0];
+        self.for_each_fighter_with(gobj, f, |game, _, id| {
+            let fp = &mut game.fighters[id.0];
             if fp.combo_victim == Some(gobj) {
                 fp.combo_victim = None;
             }
-        }
+            std::ops::ControlFlow::Continue(())
+        });
     }
 
     /// The fighter's shared flag (`ft_8045993C[x61C].x6_b0`) cleared unless another fighter
@@ -151,12 +162,18 @@ impl Running<'_> {
         if slot_word == -1 {
             return;
         }
-        for (_, id) in self.fighters_with(gobj, f) {
-            if id != f && self.game.fighters[id.0].slot_word == slot_word {
-                return;
+        let mut shared = false;
+        self.for_each_fighter_with(gobj, f, |game, _, id| {
+            if id != f && game.fighters[id.0].slot_word == slot_word {
+                shared = true;
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
             }
+        });
+        if !shared {
+            self.game.ft.data.slot_words[slot_word as usize].flags &= !0x80;
         }
-        self.game.ft.data.slot_words[slot_word as usize].flags &= !0x80;
     }
 
     /// The unload's `HSD_ObjFree`s: the two animation buffers, the parts table, the DObj

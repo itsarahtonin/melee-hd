@@ -101,15 +101,12 @@ pub fn alloc(game: &mut Game, data: &melee_data::archive::Archives) -> ItemLinkI
         // Where the block held the GPU's pixels, which the comparer leaves out while they
         // hold the image's fill (docs/engine.md, "Uninitialized values"; allstar-clear, tick
         // 12249: Link's hookshot over a rest area's shadow's image).
-        let rt = crate::game::leftovers::render_target_runs(
+        crate::game::leftovers::set_render_target_runs(
+            &mut game.it.link_render_leftovers,
+            l.0,
             addr,
             <ItemLink as crate::game::mirror::Mirror>::SIZE,
         );
-        if rt.is_empty() {
-            game.it.link_render_leftovers.remove(&l.0);
-        } else {
-            game.it.link_render_leftovers.insert(l.0, rt);
-        }
     } else if fresh || !crate::hsd::heap::image_on() {
         game.it.link_render_leftovers.remove(&l.0);
     }

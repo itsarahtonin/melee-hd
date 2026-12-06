@@ -120,6 +120,41 @@ pub fn import<T: Mirror>(data: &Archives, addr: u32, fresh: bool) -> Option<T> {
     .flatten()
 }
 
+/// Populates `out` with the runs of `[addr, addr + len)` a new object's block holds from a
+/// render target, reusing `out`'s existing capacity.
+pub fn render_target_runs_into(addr: u32, len: u32, out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    if !heap::image_on() || addr == 0 {
+        return;
+    }
+    heap::with(|h| h.image.render_target_runs_into(addr, len, out));
+}
+
+/// Updates `map[slot]` with the render-target runs of `[addr, addr + len)`, reusing any existing
+/// entry's `Vec` capacity in place and removing the key only when no runs survive.
+pub fn set_render_target_runs(
+    map: &mut std::collections::BTreeMap<u32, Vec<(u32, u32)>>,
+    slot: u32,
+    addr: u32,
+    len: u32,
+) {
+    if !heap::image_on() || addr == 0 {
+        map.remove(&slot);
+        return;
+    }
+    if let Some(existing) = map.get_mut(&slot) {
+        render_target_runs_into(addr, len, existing);
+        if existing.is_empty() {
+            map.remove(&slot);
+        }
+    } else {
+        let rt = render_target_runs(addr, len);
+        if !rt.is_empty() {
+            map.insert(slot, rt);
+        }
+    }
+}
+
 /// The runs of `[addr, addr + len)` a new object's block holds from a render target (the
 /// GPU's pixels, [`crate::hsd::image::Src::RenderTarget`]), as offsets into the block, in a
 /// session; [`import`] gave the object the image's fill there.

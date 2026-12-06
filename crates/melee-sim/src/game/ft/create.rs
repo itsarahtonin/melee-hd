@@ -178,15 +178,12 @@ impl Running<'_> {
             self.game.fighters[f.0] = left;
             // Where the block held the GPU's pixels, which the comparer leaves out while they
             // hold the image's fill (docs/engine.md, "Uninitialized values").
-            let rt = crate::game::leftovers::render_target_runs(
+            crate::game::leftovers::set_render_target_runs(
+                &mut self.game.ft.render_leftovers,
+                f.0,
                 address,
                 <Fighter as crate::game::mirror::Mirror>::SIZE,
             );
-            if rt.is_empty() {
-                self.game.ft.render_leftovers.remove(&f.0);
-            } else {
-                self.game.ft.render_leftovers.insert(f.0, rt);
-            }
         } else if fresh || !crate::hsd::heap::image_on() {
             self.game.ft.render_leftovers.remove(&f.0);
         }

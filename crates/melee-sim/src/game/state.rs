@@ -332,7 +332,7 @@ pub struct Game {
     /// Fighters' copies of their character's attributes (`Fighter::dat_attrs`): the
     /// `fighter_dat_attrs_alloc_data` block's big-endian bytes, whose layout each character
     /// defines.
-    pub fighter_attrs: Pool<Vec<u8>, { pool_kind(Kind::FighterAttrs) }>,
+    pub fighter_attrs: crate::hsd::pool::RecyclingPool<Vec<u8>, { pool_kind(Kind::FighterAttrs) }>,
     /// Fighters' lists of their models' DObjs (`DObjList::data`): the main model's (up to
     /// 124) and the second model's (up to 32), the first `count` of each meaningful.
     pub fighter_dobj_lists: Pool<Vec<Option<crate::hsd::dobj::DObjId>>>,

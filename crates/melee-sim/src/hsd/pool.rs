@@ -1305,6 +1305,122 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
     }
 }
 
+/// A [`Pool`] whose inner elements own heap buffers (such as `Vec<u8>`), retaining elements
+/// truncated by rollback [`Clone::clone_from`] in non-state `spares` so replaying pool growth
+/// after a rollback reuses existing heap allocations without changing modeled slot order or
+/// [`StateEq`] hashes/diffs.
+#[derive(Debug)]
+pub struct RecyclingPool<T, const K: u8 = 0> {
+    pool: Pool<T, K>,
+    spares: Vec<T>,
+}
+
+impl<T, const K: u8> Default for RecyclingPool<T, K> {
+    fn default() -> Self {
+        Self {
+            pool: Pool::default(),
+            spares: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone, const K: u8> Clone for RecyclingPool<T, K> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            spares: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn clone_from(&mut self, other: &Self) {
+        let keep = other.pool.store.len();
+        if self.pool.store.len() > keep {
+            self.spares.extend(self.pool.store.drain(keep..));
+        }
+        self.pool.clone_from(&other.pool);
+    }
+}
+
+impl<T, const K: u8> std::ops::Deref for RecyclingPool<T, K> {
+    type Target = Pool<T, K>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.pool
+    }
+}
+
+impl<T, const K: u8> std::ops::Index<u32> for RecyclingPool<T, K> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, slot: u32) -> &T {
+        &self.pool[slot]
+    }
+}
+
+impl<T, const K: u8> std::ops::IndexMut<u32> for RecyclingPool<T, K> {
+    #[inline]
+    fn index_mut(&mut self, slot: u32) -> &mut T {
+        &mut self.pool[slot]
+    }
+}
+
+impl<T, const K: u8> RecyclingPool<T, K> {
+    pub fn alloc(&mut self, value: T) -> u32 {
+        self.pool.alloc(value)
+    }
+
+    /// Reuses either a free pool slot's storage or a rollback-harvested spare via `reuse`,
+    /// calling `make` only when neither is available.
+    pub fn alloc_reuse(&mut self, mut reuse: impl FnMut(&mut T), make: impl FnOnce() -> T) -> u32 {
+        self.pool.check_limit();
+        let addr = Pool::<T, K>::model_alloc();
+        let slot = match self.pool.take(addr) {
+            Some(slot) => {
+                let idx = (slot - self.pool.base) as usize;
+                reuse(&mut self.pool.store[idx]);
+                slot
+            }
+            None => {
+                let value = if let Some(mut spare) = self.spares.pop() {
+                    reuse(&mut spare);
+                    spare
+                } else {
+                    make()
+                };
+                self.pool.push(value)
+            }
+        };
+        self.pool.count_alloc(slot, addr);
+        slot
+    }
+
+    pub fn free(&mut self, slot: u32) {
+        self.pool.free(slot);
+    }
+
+    pub fn retire(&mut self) {
+        self.pool.retire();
+    }
+}
+
+impl<T: StateEq, const K: u8> StateEq for RecyclingPool<T, K> {
+    fn state_diff(&self, other: &Self) -> Option<Diff> {
+        self.pool.state_diff(&other.pool)
+    }
+
+    fn state_diffs(&self, other: &Self, out: &mut Vec<Diff>) {
+        self.pool.state_diffs(&other.pool, out);
+    }
+
+    fn state_hash(&self, h: &mut StateHasher) {
+        self.pool.state_hash(h);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Pool;
@@ -1701,5 +1817,35 @@ mod tests {
         assert_eq!(dst[1].as_ptr(), ptr_8);
         assert!(dst[0].capacity() >= src[0].len());
         assert!(dst[1].capacity() >= src[1].len());
+    }
+
+    #[test]
+    fn recycling_pool_reuses_truncated_buffers_across_rollback_growth() {
+        let mut live: super::RecyclingPool<Vec<u8>> = super::RecyclingPool::default();
+        let s0 = live.alloc(vec![1u8; 64]);
+        let snap = live.clone();
+        // Grow live with a new slot, capture its buffer pointer, then roll back via `clone_from`.
+        let s1 = live.alloc_reuse(
+            |b| {
+                b.resize(128, 0);
+                b.fill(0);
+            },
+            || vec![0u8; 128],
+        );
+        assert_eq!(s1, s0 + 1);
+        let ptr_before = live[s1].as_ptr();
+        live.clone_from(&snap);
+        assert_eq!(live.len(), 1);
+        // Replaying the growth must pop the harvested spare buffer with zero reallocation.
+        let s1_replayed = live.alloc_reuse(
+            |b| {
+                b.resize(128, 0);
+                b.fill(0);
+            },
+            || panic!("expected rollback spare reuse without allocating"),
+        );
+        assert_eq!(s1_replayed, s1);
+        assert_eq!(live[s1_replayed].as_ptr(), ptr_before);
+        assert!(live[s1_replayed].iter().all(|&b| b == 0));
     }
 }

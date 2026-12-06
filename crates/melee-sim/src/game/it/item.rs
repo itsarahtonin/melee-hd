@@ -685,15 +685,12 @@ pub fn create(r: &mut Running, spawn: &SpawnItem) -> Option<GObjId> {
         r.game.items[id.0] = left;
         // Where the block held the GPU's pixels, which the comparer leaves out while they
         // hold the image's fill (docs/engine.md, "Uninitialized values").
-        let rt = crate::game::leftovers::render_target_runs(
+        crate::game::leftovers::set_render_target_runs(
+            &mut r.game.it.render_leftovers,
+            id.0,
             addr,
             <crate::game::structs::Item as crate::game::mirror::Mirror>::SIZE,
         );
-        if rt.is_empty() {
-            r.game.it.render_leftovers.remove(&id.0);
-        } else {
-            r.game.it.render_leftovers.insert(id.0, rt);
-        }
     } else if fresh || !crate::hsd::heap::image_on() {
         r.game.it.render_leftovers.remove(&id.0);
     }

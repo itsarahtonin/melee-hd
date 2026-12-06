@@ -325,11 +325,15 @@ impl Running<'_> {
         });
         // The block holds what the heap's last owner left there, but its alpha.
         let fresh = crate::game::leftovers::pool_grew();
-        g.bgflash.render_leftovers = if fresh {
-            crate::game::leftovers::render_target_runs(addr, 0x84)
+        if fresh {
+            crate::game::leftovers::render_target_runs_into(
+                addr,
+                0x84,
+                &mut g.bgflash.render_leftovers,
+            );
         } else {
-            Vec::new()
-        };
+            g.bgflash.render_leftovers.clear();
+        }
         if let Some(left) =
             crate::game::leftovers::import::<BgFlashUserData>(self.data, addr, fresh)
         {
