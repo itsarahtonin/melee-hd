@@ -218,9 +218,9 @@ pub fn raw_events(file: &[u8]) -> Result<&[u8], ReplayError> {
     if file.first() == Some(&event::PAYLOAD_SIZES) {
         return Ok(file);
     }
-    let (start, end) = crate::metadata::parse_raw_header(file).ok_or(ReplayError::NotSlippi)?;
-    let end = end.map_or(file.len(), |e| e.min(file.len()));
-    Ok(&file[start..end])
+    let header = crate::metadata::parse_raw_header(file).ok_or(ReplayError::NotSlippi)?;
+    let end = header.raw_end.map_or(file.len(), |e| e.min(file.len()));
+    Ok(&file[header.raw_offset..end])
 }
 
 /// Walks a raw event stream in order, joining split messages in a single scratch buffer without
@@ -418,6 +418,10 @@ const HEADER_PREFIX_LEN: usize = 1024;
 pub struct LiveParser {
     raw_offset: usize,
     raw_end: Option<usize>,
+    /// `(offset, ubjson_marker, byte_width)` of the `raw` length field in the UBJSON header, or
+    /// `None` for bare raw event streams without a UBJSON wrapper.
+    raw_len_field: Option<(usize, u8, usize)>,
+    trailing_header: crate::metadata::ObjectHeader,
     raw_at: usize,
     event_bytes: usize,
     sizes: [Option<usize>; 256],
@@ -433,13 +437,15 @@ pub struct LiveParser {
     buf: Vec<u8>,
 }
 
-/// Normalizes a `.slp` file prefix for replacement detection by zeroing the 4-byte UBJSON raw
-/// length field (`11..15`), which legitimately transitions from 0 to the final length when a live
-/// recording finishes.
-fn normalized_prefix(bytes: &[u8], raw_offset: usize) -> Vec<u8> {
+/// Normalizes a `.slp` file prefix for replacement detection by zeroing any slice of the UBJSON
+/// `raw` length field that overlaps the fingerprinted prefix, since that length legitimately
+/// transitions from 0 to the final length when a live recording finishes.
+fn normalized_prefix(bytes: &[u8], raw_len_field: Option<(usize, u8, usize)>) -> Vec<u8> {
     let mut prefix = bytes[..bytes.len().min(HEADER_PREFIX_LEN)].to_vec();
-    if raw_offset == 15 && prefix.len() >= 15 {
-        prefix[11..15].fill(0);
+    if let Some((offset, _, width)) = raw_len_field {
+        let lo = offset.min(prefix.len());
+        let hi = offset.saturating_add(width).min(prefix.len());
+        prefix[lo..hi].fill(0);
     }
     prefix
 }
@@ -469,11 +475,25 @@ impl LiveParser {
     /// Parses the initial bytes of an uncompressed `.slp` file and returns the replay along with
     /// an incremental parser positioned at the first incomplete trailing event.
     pub fn start(file: &[u8]) -> Result<(Replay, Self), ReplayError> {
-        let (raw_offset, raw_end) = if file.first() == Some(&event::PAYLOAD_SIZES) {
-            (0usize, None)
-        } else {
-            crate::metadata::parse_raw_header(file).ok_or(ReplayError::NotSlippi)?
-        };
+        let (raw_offset, raw_end, raw_len_field, trailing_header, leading_meta) =
+            if file.first() == Some(&event::PAYLOAD_SIZES) {
+                (
+                    0usize,
+                    None,
+                    None,
+                    crate::metadata::ObjectHeader::Delimited,
+                    None,
+                )
+            } else {
+                let h = crate::metadata::parse_raw_header(file).ok_or(ReplayError::NotSlippi)?;
+                (
+                    h.raw_offset,
+                    h.raw_end,
+                    Some((h.len_offset, h.len_marker, h.len_width)),
+                    h.trailing_header,
+                    h.leading_meta,
+                )
+            };
         let end = raw_end.map_or(file.len(), |e| e.min(file.len()));
         let raw = &file[raw_offset..end];
         if raw.first() != Some(&event::PAYLOAD_SIZES) || raw.len() < 2 {
@@ -490,6 +510,8 @@ impl LiveParser {
         let mut parser = Self {
             raw_offset,
             raw_end,
+            raw_len_field,
+            trailing_header,
             raw_at: 0,
             event_bytes: 0,
             sizes,
@@ -497,7 +519,7 @@ impl LiveParser {
             has_game_start: false,
             first_post_seen: [false; 4],
             file_id: None,
-            header_prefix: normalized_prefix(file, raw_offset),
+            header_prefix: normalized_prefix(file, raw_len_field),
             tail_offset: 0,
             tail_check: Vec::new(),
             metadata_parsed: false,
@@ -507,9 +529,14 @@ impl LiveParser {
         let mut replay = Replay {
             header: vec![0; GAME_INFO_HEADER_WORDS],
             language: 1,
-            raw_live: raw_offset == 15 && raw_end.is_none(),
+            raw_live: raw_len_field.is_some() && raw_end.is_none(),
             ..Replay::default()
         };
+        if let Some((unlocks, played_on)) = leading_meta {
+            replay.unlocks = unlocks;
+            replay.played_on = played_on;
+            parser.metadata_parsed = true;
+        }
         let (valid_len, hit_unknown, _) =
             parser
                 .validate_raw(raw, &replay, None, false)
@@ -557,12 +584,18 @@ impl LiveParser {
         {
             return Err(ReplayError::Truncated);
         }
-        if let Some(raw_end) = raw_end {
+        if let Some(raw_end) = raw_end
+            && !parser.metadata_parsed
+        {
             let tail_len = file.len().saturating_sub(raw_end);
             if tail_len as u64 > MAX_LIVE_METADATA_BYTES {
                 parser.metadata_parsed = true;
-            } else if let Some((unlocks, played_on)) =
-                crate::metadata::parse_unlocks_and_played_on(file)
+            } else if raw_end <= file.len()
+                && let Some((unlocks, played_on)) =
+                    crate::metadata::parse_trailing_unlocks_and_played_on(
+                        &file[raw_end..],
+                        parser.trailing_header,
+                    )
             {
                 replay.unlocks = unlocks;
                 replay.played_on = played_on;
@@ -693,14 +726,26 @@ impl LiveParser {
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut prefix[..prefix_len])?;
         let mut resolved_raw_end = self.raw_end;
-        if self.raw_offset == 15 && resolved_raw_end.is_none() && prefix_len >= 15 {
-            let len = u32::from_be_bytes(prefix[11..15].try_into().unwrap()) as usize;
-            if len != 0 {
-                resolved_raw_end = Some(15usize.saturating_add(len));
+        if let Some((len_offset, len_marker, len_width)) = self.raw_len_field {
+            if resolved_raw_end.is_none() {
+                let len_end = len_offset.saturating_add(len_width);
+                let mut len_bytes = [0u8; 8];
+                if len_end <= prefix_len {
+                    len_bytes[..len_width].copy_from_slice(&prefix[len_offset..len_end]);
+                } else if (len_end as u64) <= file_len && len_width <= len_bytes.len() {
+                    file.seek(SeekFrom::Start(len_offset as u64))?;
+                    file.read_exact(&mut len_bytes[..len_width])?;
+                }
+                if let Some(len) =
+                    crate::metadata::decode_ubjson_len(len_marker, &len_bytes[..len_width])
+                    && len != 0
+                {
+                    resolved_raw_end = Some(self.raw_offset.saturating_add(len));
+                }
             }
-        }
-        if self.raw_offset == 15 && prefix_len >= 15 {
-            prefix[11..15].fill(0);
+            let lo = len_offset.min(prefix_len);
+            let hi = len_offset.saturating_add(len_width).min(prefix_len);
+            prefix[lo..hi].fill(0);
         }
         if prefix[..prefix_len] != self.header_prefix[..] {
             return Err(LiveError::Reset);
@@ -723,9 +768,18 @@ impl LiveParser {
         let mut pending_meta: Option<
             Option<(Option<melee_sim::game::gm::Unlocks>, Option<String>)>,
         > = None;
+        let tail_needed = !matches!(
+            self.trailing_header,
+            crate::metadata::ObjectHeader::Counted(0)
+                | crate::metadata::ObjectHeader::TypedCounted(_, 0)
+        );
         if let Some(raw_end) = resolved_raw_end
             && !self.metadata_parsed
-            && file_len > raw_end as u64
+            && (if tail_needed {
+                file_len > raw_end as u64
+            } else {
+                file_len >= raw_end as u64
+            })
         {
             let tail_u64 = file_len - raw_end as u64;
             if tail_u64 > MAX_LIVE_METADATA_BYTES {
@@ -733,21 +787,24 @@ impl LiveParser {
                 pending_meta = Some(None);
             } else {
                 let tail_len = usize::try_from(tail_u64).map_err(|_| LiveError::Reset)?;
-                let mut meta_buf = Vec::with_capacity(tail_len.saturating_add(1));
-                meta_buf.push(b'{');
-                meta_buf.resize(tail_len + 1, 0);
-                file.seek(SeekFrom::Start(raw_end as u64))?;
-                let mut filled = 0;
-                while filled < tail_len {
-                    let n = file.read(&mut meta_buf[1 + filled..])?;
-                    if n == 0 {
-                        break;
+                let mut meta_buf = vec![0u8; tail_len];
+                if tail_len > 0 {
+                    file.seek(SeekFrom::Start(raw_end as u64))?;
+                    let mut filled = 0;
+                    while filled < tail_len {
+                        let n = file.read(&mut meta_buf[filled..])?;
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
                     }
-                    filled += n;
+                    meta_buf.truncate(filled);
                 }
-                meta_buf.truncate(1 + filled);
                 if let Some((unlocks, played_on)) =
-                    crate::metadata::parse_unlocks_and_played_on(&meta_buf)
+                    crate::metadata::parse_trailing_unlocks_and_played_on(
+                        &meta_buf,
+                        self.trailing_header,
+                    )
                 {
                     if boot_locked {
                         if unlocks.is_some() && unlocks != replay_ref.unlocks {
@@ -1221,11 +1278,13 @@ impl Replay {
 
     fn parse_inner(file: &[u8], keep_events: bool) -> Result<Self, ReplayError> {
         let file = &*crate::slpz::slp(file)?;
-        let raw = raw_events(file)?;
-        let raw_live = file.len() >= 15
-            && file[0] == b'{'
-            && &file[3..6] == b"raw"
-            && u32::from_be_bytes(file[11..15].try_into().unwrap()) == 0;
+        let (raw, raw_live) = if file.first() == Some(&event::PAYLOAD_SIZES) {
+            (file, false)
+        } else {
+            let header = crate::metadata::parse_raw_header(file).ok_or(ReplayError::NotSlippi)?;
+            let end = header.raw_end.map_or(file.len(), |e| e.min(file.len()));
+            (&file[header.raw_offset..end], header.raw_end.is_none())
+        };
         let mut replay = Replay {
             header: vec![0; GAME_INFO_HEADER_WORDS],
             language: 1,
@@ -2804,5 +2863,78 @@ mod tests {
         let (live, _parser) = LiveParser::start(&slp).unwrap();
         assert_eq!(live.played_on.as_deref(), Some("ssbm-rs"));
         assert!(!live.raw_live);
+    }
+
+    /// A live counted-root `.slp` (`{#U\x02` with `raw` first and `metadata` second, starting with
+    /// `raw` length 0 at an offset != 15) must report `raw_live = true` on both `Replay::parse`
+    /// and `LiveParser::start`, and finalize smoothly without `LiveError::Reset` when the writer
+    /// patches the length and appends `metadata`.
+    #[test]
+    fn counted_ubjson_root_live_growth_and_finalization() {
+        use std::io::Write;
+
+        let mut raw_head = Vec::new();
+        raw_head.push(event::PAYLOAD_SIZES);
+        raw_head.push(1 + 2 * 3);
+        raw_head.push(event::GAME_START);
+        raw_head.extend_from_slice(&0x180u16.to_be_bytes());
+        raw_head.push(event::GAME_END);
+        raw_head.extend_from_slice(&2u16.to_be_bytes());
+        raw_head.push(event::GAME_START);
+        let mut gs = vec![0u8; 0x180];
+        gs[0] = 3;
+        gs[1] = 16;
+        gs[2] = 0;
+        raw_head.extend_from_slice(&gs);
+        let raw_tail = [event::GAME_END, 2, 0];
+
+        // Counted root `{#U\x02` with `raw` length initially 0 (offset 14..18, raw_offset = 18 != 15).
+        let mut live_bytes = vec![b'{', b'#', b'U', 2, b'U', 3];
+        live_bytes.extend_from_slice(b"raw");
+        live_bytes.extend_from_slice(b"[$U#l");
+        let len_offset = live_bytes.len();
+        live_bytes.extend_from_slice(&0u32.to_be_bytes());
+        live_bytes.extend_from_slice(&raw_head);
+
+        // Both Replay::parse and LiveParser::start report raw_live = true.
+        assert!(Replay::parse(&live_bytes).unwrap().raw_live);
+        let (mut replay, mut parser) = LiveParser::start(&live_bytes).unwrap();
+        assert!(replay.raw_live);
+
+        let dir =
+            std::env::temp_dir().join(format!("melee-slippi-counted-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("counted-live.slp");
+        std::fs::write(&path, &live_bytes).unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        parser.bind_file(&f);
+
+        // Append GAME_END, patch the raw length field in place, and append counted trailing metadata
+        // (no closing `}` in a counted root).
+        let total_raw = (raw_head.len() + raw_tail.len()) as u32;
+        let mut finalized = live_bytes;
+        finalized[len_offset..len_offset + 4].copy_from_slice(&total_raw.to_be_bytes());
+        finalized.extend_from_slice(&raw_tail);
+        finalized.extend_from_slice(&[b'U', 8]);
+        finalized.extend_from_slice(b"metadata");
+        finalized.extend_from_slice(&[b'{', b'U', 8]);
+        finalized.extend_from_slice(b"playedOn");
+        finalized.extend_from_slice(&[b'S', b'U', 7]);
+        finalized.extend_from_slice(b"dolphin");
+        finalized.push(b'}');
+
+        let mut wf = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        wf.write_all(&finalized).unwrap();
+        wf.flush().unwrap();
+
+        let progressed = parser.extend_file(&mut replay, &mut f).unwrap();
+        assert!(progressed);
+        assert!(!replay.raw_live);
+        assert!(replay.game_ended);
+        assert_eq!(replay.played_on.as_deref(), Some("dolphin"));
+        assert!(parser.metadata_done());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

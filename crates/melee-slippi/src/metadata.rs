@@ -84,18 +84,40 @@ pub fn unlocks_and_played_on(file: &[u8]) -> (Option<Unlocks>, Option<String>) {
     parse_unlocks_and_played_on(file).unwrap_or((None, None))
 }
 
+/// Located `raw` byte-array header inside a `.slp` UBJSON root object.
+pub(crate) struct RawHeader {
+    pub raw_offset: usize,
+    pub raw_end: Option<usize>,
+    /// File offset, UBJSON integer marker (`i`/`U`/`I`/`l`/`L`), and byte width of the `raw`
+    /// array's length field so live finalization can detect length patching regardless of root
+    /// layout or key ordering.
+    pub len_offset: usize,
+    pub len_marker: u8,
+    pub len_width: usize,
+    /// Remaining root-object framing right after the `raw` byte array.
+    pub trailing_header: ObjectHeader,
+    /// Metadata (`unlocks`, `played_on`) if a `metadata` entry appeared before `raw`.
+    pub leading_meta: Option<(Option<Unlocks>, Option<String>)>,
+}
+
+/// Decodes a non-negative UBJSON integer length of type `marker` from `bytes`.
+pub(crate) fn decode_ubjson_len(marker: u8, bytes: &[u8]) -> Option<usize> {
+    let mut r = Ubjson::new(bytes);
+    usize::try_from(r.int(marker)?).ok()
+}
+
 /// Locates the `raw` byte-array payload inside a `.slp` UBJSON root object, supporting both
 /// standard delimited roots (`{...}`) and counted/typed-counted roots (`{#...}` / `{$...#...}`).
-/// Returns `Some((raw_offset, raw_end))` where `raw_end` is `None` for an in-progress live replay
-/// whose recorded byte length is 0, or `None` if the file does not start with a valid UBJSON root
-/// containing a `[$U#...` `raw` entry within the parser's step budget.
-pub(crate) fn parse_raw_header(file: &[u8]) -> Option<(usize, Option<usize>)> {
+/// Returns `None` if the file does not start with a valid UBJSON root containing a `[$U#...`
+/// `raw` entry within the parser's step budget.
+pub(crate) fn parse_raw_header(file: &[u8]) -> Option<RawHeader> {
     let mut r = Ubjson::new(file);
     if r.byte()? != b'{' {
         return None;
     }
     r.depth += 1;
     let mut header = r.object_header()?;
+    let mut leading_meta = None;
     while let Some((k, fixed_ty)) = r.next_object_entry(&mut header)? {
         let m = match fixed_ty {
             Some(t) => t,
@@ -105,14 +127,64 @@ pub(crate) fn parse_raw_header(file: &[u8]) -> Option<(usize, Option<usize>)> {
             if m != b'[' || r.byte()? != b'$' || r.byte()? != b'U' || r.byte()? != b'#' {
                 return None;
             }
-            let len = r.len()?;
+            let len_marker = r.byte()?;
+            let len_offset = r.at;
+            let len = usize::try_from(r.int(len_marker)?).ok()?;
+            let len_width = r.at - len_offset;
             let start = r.at;
             let end = (len != 0).then(|| start.saturating_add(len));
-            return Some((start, end));
+            return Some(RawHeader {
+                raw_offset: start,
+                raw_end: end,
+                len_offset,
+                len_marker,
+                len_width,
+                trailing_header: header,
+                leading_meta,
+            });
         }
-        r.skip_value_of(m)?;
+        if leading_meta.is_none() && k == b"metadata" {
+            if m == b'{' {
+                leading_meta = Some(r.parse_metadata_object()?);
+            } else {
+                leading_meta = Some((None, None));
+                r.skip_value_of(m)?;
+            }
+        } else {
+            r.skip_value_of(m)?;
+        }
     }
     None
+}
+
+/// Parses optional trailing root entries right after `raw` (using the `trailing_header` saved by
+/// [`parse_raw_header`]), returning `None` when the trailing root object is still incomplete or
+/// exceeds the parser's step budget.
+pub(crate) fn parse_trailing_unlocks_and_played_on(
+    tail: &[u8],
+    mut header: ObjectHeader,
+) -> Option<(Option<Unlocks>, Option<String>)> {
+    let mut r = Ubjson::new(tail);
+    let mut out = (None, None);
+    let mut seen_metadata = false;
+    r.depth += 1;
+    while let Some((k, fixed_ty)) = r.next_object_entry(&mut header)? {
+        let m = match fixed_ty {
+            Some(t) => t,
+            None => r.byte()?,
+        };
+        if !seen_metadata && k == b"metadata" {
+            seen_metadata = true;
+            if m == b'{' {
+                out = r.parse_metadata_object()?;
+            } else {
+                r.skip_value_of(m)?;
+            }
+        } else {
+            r.skip_value_of(m)?;
+        }
+    }
+    Some(out)
 }
 
 /// Like [`unlocks_and_played_on`], returning `None` when the buffer does not yet hold a complete
@@ -156,7 +228,8 @@ const MAX_UBJSON_STEPS: usize = 256_000;
 /// Maximum byte length retained for the optional `playedOn` label.
 const MAX_PLAYED_ON_BYTES: usize = 4096;
 
-enum ObjectHeader {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectHeader {
     Delimited,
     Counted(usize),
     TypedCounted(u8, usize),
