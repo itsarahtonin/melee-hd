@@ -1317,6 +1317,44 @@ pub fn anim_all(
     aobj::invoke_end_callbacks(&objs.aobjs);
 }
 
+/// Stack-allocated ancestor path for rejecting cyclic joint descriptor trees without heap
+/// allocation on engine ticks.
+const MAX_JOBJ_LOAD_DEPTH: usize = 512;
+
+struct Ancestors {
+    nodes: [DataRef; MAX_JOBJ_LOAD_DEPTH],
+    len: usize,
+}
+
+impl Ancestors {
+    fn new() -> Self {
+        Self {
+            nodes: [DataRef {
+                archive: melee_data::archive::ArchiveId(0),
+                offset: 0,
+            }; MAX_JOBJ_LOAD_DEPTH],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, node: DataRef) {
+        assert!(
+            !self.nodes[..self.len].contains(&node),
+            "cyclic joint descriptor {node:?}"
+        );
+        assert!(
+            self.len < MAX_JOBJ_LOAD_DEPTH,
+            "joint descriptor depth exceeds {MAX_JOBJ_LOAD_DEPTH}"
+        );
+        self.nodes[self.len] = node;
+        self.len += 1;
+    }
+
+    fn pop(&mut self) {
+        self.len -= 1;
+    }
+}
+
 /// A joint and its siblings and descendants from their descriptors: `JObjLoadJointSub`,
 /// inlined into `JObjLoad`.
 fn load_sub(
@@ -1324,14 +1362,17 @@ fn load_sub(
     data: &Archives,
     joint: Option<DataRef>,
     parent: Option<JObjId>,
+    ancestors: &mut Ancestors,
 ) -> Option<JObjId> {
     let joint = joint?;
     assert!(
         data.ptr(joint).is_none(),
         "joint {joint:?} names a class, which isn't supported"
     );
+    ancestors.push(joint);
     let j = alloc(objs);
-    load(objs, data, j, joint, parent);
+    load(objs, data, j, joint, parent, ancestors);
+    ancestors.pop();
     Some(j)
 }
 
@@ -1340,12 +1381,20 @@ fn load_sub(
 /// contents taken as none.
 #[doc(alias = "JObjLoad")]
 #[doc(alias = "ftParts_IntpJObjLoad")]
-fn load(objs: &mut Objects, data: &Archives, j: JObjId, joint: DataRef, parent: Option<JObjId>) {
-    load_as(objs, data, j, joint, parent, joint, true);
+fn load(
+    objs: &mut Objects,
+    data: &Archives,
+    j: JObjId,
+    joint: DataRef,
+    parent: Option<JObjId>,
+    ancestors: &mut Ancestors,
+) {
+    load_as(objs, data, j, joint, parent, joint, true, Some(ancestors));
 }
 
 /// `JObjLoad` from a copy of `joint` whose child and next are null when `links` is false,
 /// filed in the ID table under `key` (the copy's address).
+#[allow(clippy::too_many_arguments)]
 fn load_as(
     objs: &mut Objects,
     data: &Archives,
@@ -1354,14 +1403,29 @@ fn load_as(
     parent: Option<JObjId>,
     key: DataRef,
     links: bool,
+    mut ancestors: Option<&mut Ancestors>,
 ) {
     let flags = data.u32(joint.at(4));
     if flags & INSTANCE == 0 && links {
-        let child = load_sub(objs, data, data.ptr(joint.at(8)), Some(j));
+        let child = load_sub(
+            objs,
+            data,
+            data.ptr(joint.at(8)),
+            Some(j),
+            ancestors
+                .as_deref_mut()
+                .expect("ancestors when loading links"),
+        );
         objs.jobjs[j].child = child;
     }
     let next = if links {
-        load_sub(objs, data, data.ptr(joint.at(0xC)), parent)
+        load_sub(
+            objs,
+            data,
+            data.ptr(joint.at(0xC)),
+            parent,
+            ancestors.expect("ancestors when loading links"),
+        )
     } else {
         None
     };
@@ -1422,7 +1486,7 @@ pub fn load_joint_copy(
         "joint {joint:?} names a class, which isn't supported"
     );
     let j = alloc(objs);
-    load_as(objs, data, j, joint, None, key, false);
+    load_as(objs, data, j, joint, None, key, false, None);
     if objs.jobjs[j].flags & INSTANCE == 0 {
         resolve_refs(objs, data, Some(j), Some(joint));
     } else {
@@ -1434,7 +1498,8 @@ pub fn load_joint_copy(
 /// Loads a joint tree and resolves its references, `HSD_JObjLoadJoint`.
 #[doc(alias = "HSD_JObjLoadJoint")]
 pub fn load_joint(objs: &mut Objects, data: &Archives, joint: Option<DataRef>) -> Option<JObjId> {
-    let j = load_sub(objs, data, joint, None);
+    let mut ancestors = Ancestors::new();
+    let j = load_sub(objs, data, joint, None, &mut ancestors);
     resolve_refs_all(objs, data, j, joint);
     j
 }

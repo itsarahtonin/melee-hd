@@ -567,6 +567,9 @@ impl Rules {
                 .enumerate()
                 .find(|(_, k)| matches(k, c))
                 .ok_or(CodeError::Changed { addr: c.addr })?;
+            if seen[idx] {
+                return Err(CodeError::Changed { addr: c.addr });
+            }
             sets &= k.sets;
             if sets == 0 {
                 return Err(CodeError::Mixed);
@@ -957,5 +960,19 @@ mod tests {
         seen[*ucf_indices.last().unwrap()] = true;
         let rules = Rules::from_rules(&seen, CodeSet::V3_19).expect("complete UCF 0.84");
         assert_eq!(rules.ucf(), Ucf::V0_84);
+
+        // Duplicate known codes in the raw code list must also be rejected (e.g. two copies of
+        // UCF's pad-buffer code with differing data words would otherwise disagree with Dolphin's
+        // last-write-wins Gecko handler).
+        let freeze = Code {
+            kind: 0x04,
+            addr: 0x8012_39A8,
+            first: 0x6000_0000,
+            words: Vec::new(),
+        };
+        assert_eq!(
+            Rules::from_codes(&[freeze.clone(), freeze]),
+            Err(CodeError::Changed { addr: 0x8012_39A8 })
+        );
     }
 }

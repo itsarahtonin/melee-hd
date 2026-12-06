@@ -1834,9 +1834,9 @@ impl Specializer {
 
     /// Takes the pipelines the threads have made since.
     pub(crate) fn collect(&mut self) {
-        let Some(w) = &self.workers else { return };
-        let made: Vec<WorkResult> = w.made.try_iter().collect();
-        for m in made {
+        loop {
+            let next = self.workers.as_ref().and_then(|w| w.made.try_recv().ok());
+            let Some(m) = next else { break };
             self.note_result(m);
         }
     }

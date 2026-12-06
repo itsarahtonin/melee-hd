@@ -1337,6 +1337,16 @@ impl Renderer {
                 vertices: Vertices::cpu_mesh(),
             }
         } else {
+            let max_binding = self.device.limits().max_storage_buffer_binding_size;
+            let max_buffer = self.device.limits().max_buffer_size;
+            let next_vbytes =
+                (self.vertices.len().saturating_add(d.words.len()) as u64).saturating_mul(4);
+            let next_ibytes =
+                (self.indices.len().saturating_add(d.indices.len()) as u64).saturating_mul(4);
+            if !self.commands.is_empty() && (next_vbytes > max_binding || next_ibytes > max_buffer)
+            {
+                self.flush_unresolved();
+            }
             let first = self.indices.len() as u32;
             let base = self.vertices.len() as u32;
             self.vertices

@@ -104,24 +104,35 @@ impl Ctx<'_> {
         let addrs = allocated.map(|(a, _)| a);
         let res = allocated.map(|(_, r)| r);
         let archive = self.data.get(m.file);
+        let fail_key = (m.file, archive.serial(), m.at);
         let movie_key = (m.file, archive.serial(), m.at, res);
         if self.hsd.movie != Some(movie_key) {
+            if self.hsd.still_failed == Some(fail_key) {
+                return;
+            }
             let bytes = archive.data();
-            let end = (m.at as usize + m.len as usize).min(bytes.len());
-            match melee_sim::thp::decode_frame_into(
-                &bytes[m.at as usize..end],
-                m.width,
-                m.height,
-                &mut self.hsd.movie_planes,
-            ) {
+            let start = m.at as usize;
+            let end = start.saturating_add(m.len as usize).min(bytes.len());
+            let decoded = bytes.get(start..end).ok_or(()).and_then(|slice| {
+                melee_sim::thp::decode_frame_into(
+                    slice,
+                    m.width,
+                    m.height,
+                    &mut self.hsd.movie_planes,
+                )
+                .map_err(|_| ())
+            });
+            match decoded {
                 Ok(()) => {
                     let p = &self.hsd.movie_planes;
                     for (at, plane) in addrs.iter().zip([&p.y, &p.u, &p.v]) {
                         self.space.write(*at, plane);
                     }
                     self.hsd.movie = Some(movie_key);
+                    self.hsd.still_failed = None;
                 }
-                Err(_) => {
+                Err(()) => {
+                    self.hsd.still_failed = Some(fail_key);
                     self.hsd.note_once("a movie frame that doesn't decode");
                     return;
                 }
@@ -159,7 +170,7 @@ impl Ctx<'_> {
         let addrs = allocated.map(|(a, _)| a);
         let res = allocated.map(|(_, r)| r);
         let archive = self.data.get(s.file);
-        let still_key = (s.file, archive.serial());
+        let still_key = (s.file, archive.serial(), u32::MAX);
         let movie_key = (s.file, archive.serial(), u32::MAX, res);
         if self.hsd.movie != Some(movie_key) {
             if self.hsd.still_failed == Some(still_key) {
