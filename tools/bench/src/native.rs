@@ -366,6 +366,12 @@ pub fn main(args: &[String]) {
                 }
             };
             let frames = i64::from(b.last) - i64::from(FIRST_FRAME) + 1;
+            #[derive(Clone, Copy, Eq, PartialEq)]
+            enum SyncOutcome {
+                InSync,
+                Desynced,
+                Unchecked,
+            }
             let mut speeds = Vec::new();
             let mut sync = Vec::new();
             let mut partial = None;
@@ -390,7 +396,13 @@ pub fn main(args: &[String]) {
                     break;
                 }
                 speeds.push(r.fps);
-                sync.push(r.desync.is_none() && r.checked > 0);
+                sync.push(if r.desync.is_some() {
+                    SyncOutcome::Desynced
+                } else if r.checked == 0 {
+                    SyncOutcome::Unchecked
+                } else {
+                    SyncOutcome::InSync
+                });
             }
             if let Some(r) = partial {
                 // Not a result: how far it got.
@@ -416,13 +428,16 @@ pub fn main(args: &[String]) {
                 sorted[mid]
             };
             let all: Vec<String> = speeds.iter().map(|s| format!("{s:.0}")).collect();
-            let in_sync = if sync.iter().all(|&s| s) {
-                "yes".to_owned()
-            } else {
-                format!(
-                    "no ({} of {runs} runs differ)",
-                    sync.iter().filter(|&&s| !s).count()
-                )
+            let desynced = sync.iter().filter(|&&s| s == SyncOutcome::Desynced).count();
+            let unchecked = sync
+                .iter()
+                .filter(|&&s| s == SyncOutcome::Unchecked)
+                .count();
+            let in_sync = match (desynced, unchecked) {
+                (0, 0) => "yes".to_owned(),
+                (0, u) => format!("unchecked ({u} of {runs} runs unchecked)"),
+                (d, 0) => format!("no ({d} of {runs} runs differ)"),
+                (d, u) => format!("no ({d} of {runs} runs differ, {u} unchecked)"),
             };
             println!(
                 "| {} | {frames} | {} | {median:.0} | {in_sync} |",

@@ -132,6 +132,39 @@ fn write_wav(path: &str, s: &[Sample]) -> std::io::Result<()> {
 
 /// Where `ours[0]` falls in `theirs`: the first stretch of ours that isn't silent, found
 /// exactly if it can be, else by the best normalized stereo cross-correlation.
+/// Finds the best zero-mismatch overlap of `ours` inside `theirs` with overlap `>= min_overlap`
+/// in strictly `O(|ours| + |theirs|)` time via KMP: prefers the earliest full-length match, else
+/// the longest zero-mismatch suffix/prefix tail overlap.
+fn find_exact_overlap(ours: &[Sample], theirs: &[Sample], min_overlap: usize) -> Option<usize> {
+    if ours.is_empty() || theirs.len() < min_overlap {
+        return None;
+    }
+    let mut pi = vec![0usize; ours.len()];
+    let mut k = 0usize;
+    for i in 1..ours.len() {
+        while k > 0 && ours[k] != ours[i] {
+            k = pi[k - 1];
+        }
+        if ours[k] == ours[i] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let mut q = 0usize;
+    for (i, &s) in theirs.iter().enumerate() {
+        while q > 0 && ours[q] != s {
+            q = pi[q - 1];
+        }
+        if ours[q] == s {
+            q += 1;
+            if q == ours.len() {
+                return Some(i + 1 - ours.len());
+            }
+        }
+    }
+    (q >= min_overlap).then(|| theirs.len() - q)
+}
+
 fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     const N: usize = 1024;
 
@@ -150,39 +183,32 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     if start > last {
         return None;
     }
-    // If one or more eligible offsets match the initial N-sample window exactly, rank ties so any
-    // mismatch-free overlap always beats any mismatching candidate, then by fewest mismatches and
-    // longest overlap. Cap full mismatch-count rescans on pathological periodic/constant signals
-    // while still checking every prefix hit for a 0-mismatch exact match via an O(1) tail precheck.
+    // Linear-time exact search first: any zero-mismatch overlap of at least `min_overlap` beats
+    // every mismatching candidate without risking quadratic rescans on periodic/constant signals.
+    if let Some(offset) = find_exact_overlap(ours, theirs, min_overlap) {
+        return Some((offset, "exactly"));
+    }
+    // No zero-mismatch match exists anywhere in `0..=max_offset`. Rank up to `MAX_MISMATCH_SCANS`
+    // prefix-window hits by fewest mismatches then longest overlap, then stop so periodic signals
+    // with mid-stream mismatches remain strictly linear-time.
     const MAX_MISMATCH_SCANS: usize = 64;
-    type ExactRank = (bool, std::cmp::Reverse<usize>, usize);
+    type ExactRank = (std::cmp::Reverse<usize>, usize);
     let mut best_exact: Option<(ExactRank, usize)> = None;
     let mut mismatch_scans = 0usize;
     for o in start..=last {
-        if theirs[o..o + N] == *w {
+        if theirs[o + N - 1] == w[N - 1] && theirs[o..o + N] == *w {
             let offset = o - start;
             let overlap = ours.len().min(theirs.len().saturating_sub(offset));
             let a = &ours[..overlap];
             let b = &theirs[offset..offset + overlap];
-            let exact = a[overlap - 1] == b[overlap - 1] && a == b;
-            let mismatches = if exact {
-                0
-            } else if best_exact.is_some_and(|((zero, _, _), _)| zero)
-                || mismatch_scans >= MAX_MISMATCH_SCANS
-            {
-                // Already found a 0-mismatch candidate or hit the diagnostic rescan cap: skip the
-                // full mismatch count while still letting any later exact match win.
-                continue;
-            } else {
-                mismatch_scans += 1;
-                a.iter().zip(b).filter(|(x, y)| x != y).count()
-            };
-            let rank = (mismatches == 0, std::cmp::Reverse(mismatches), overlap);
+            let mismatches = a.iter().zip(b).filter(|(x, y)| x != y).count();
+            let rank = (std::cmp::Reverse(mismatches), overlap);
             if best_exact.is_none_or(|(best_rank, _)| rank > best_rank) {
                 best_exact = Some((rank, offset));
-                if mismatches == 0 && overlap == ours.len() {
-                    break;
-                }
+            }
+            mismatch_scans += 1;
+            if mismatch_scans >= MAX_MISMATCH_SCANS {
+                break;
             }
         }
     }
@@ -698,5 +724,10 @@ mod tests {
             compare(&ours_long_const, &theirs_long_const, 1.0),
             Ok(false)
         );
+        // Mid-stream mismatch on a constant signal (matching both prefix and tail) must also stay
+        // strictly linear-time and fail cleanly.
+        let mut ours_mid_const = vec![[1000i16, 1000]; 16_384];
+        ours_mid_const[8192] = [1001, 1001];
+        assert_eq!(compare(&ours_mid_const, &theirs_long_const, 1.0), Ok(false));
     }
 }

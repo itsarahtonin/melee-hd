@@ -151,6 +151,7 @@ struct Outcome {
     /// The stop's message alone, for the summary.
     stop: Option<String>,
     desync: Option<i32>,
+    checked: u32,
     same_rules: bool,
     secs: f64,
 }
@@ -170,10 +171,13 @@ impl Files {
     fn load(&mut self, name: &str) -> DiscFile {
         let cell = {
             let mut map = self.cache.lock().unwrap();
-            Arc::clone(
-                map.entry(name.to_owned())
-                    .or_insert_with(|| Arc::new(OnceLock::new())),
-            )
+            if let Some(existing) = map.get(name) {
+                Arc::clone(existing)
+            } else {
+                let cell = Arc::new(OnceLock::new());
+                map.insert(name.to_owned(), Arc::clone(&cell));
+                cell
+            }
         };
         let (entrynum, bytes) = cell.get_or_init(|| {
             let entrynum = self
@@ -231,6 +235,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
         result: format!("not started: {why}"),
         stop: Some(why),
         desync: None,
+        checked: 0,
         same_rules: false,
         secs: t.elapsed().as_secs_f64(),
     };
@@ -312,6 +317,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
     let cap = 2 * (last - FIRST_FRAME + 1) as u64 + 2000;
     let mut ticks = 0u64;
     let mut desync = None;
+    let mut checked = 0u32;
     let mut sampled = FIRST_FRAME - 1;
     let (result, stop) = loop {
         let step = catch_play(|| {
@@ -328,8 +334,11 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
                 ticks += 1;
                 if let Some(got) = sample {
                     sampled = now;
-                    if desync.is_none() && want.get(&now).is_some_and(|w| !same(&got, w)) {
-                        desync = Some(now);
+                    if let Some(w) = want.get(&now) {
+                        checked += 1;
+                        if desync.is_none() && !same(&got, w) {
+                            desync = Some(now);
+                        }
                     }
                 }
                 let ended = f.ended;
@@ -363,6 +372,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
         result,
         stop,
         desync,
+        checked,
         same_rules,
         secs: t.elapsed().as_secs_f64(),
     }
@@ -454,7 +464,15 @@ pub fn main(args: &[String]) {
         .count();
     let in_sync = results
         .iter()
-        .filter(|(_, r)| r.same_rules && r.stop.is_none() && r.desync.is_none())
+        .filter(|(_, r)| r.same_rules && r.stop.is_none() && r.desync.is_none() && r.checked > 0)
+        .count();
+    let desynced = results
+        .iter()
+        .filter(|(_, r)| r.same_rules && r.stop.is_none() && r.desync.is_some())
+        .count();
+    let unchecked = results
+        .iter()
+        .filter(|(_, r)| r.same_rules && r.stop.is_none() && r.desync.is_none() && r.checked == 0)
         .count();
     let same = results.iter().filter(|(_, r)| r.same_rules).count();
     let mut stops: BTreeMap<String, Vec<&Path>> = BTreeMap::new();
@@ -465,7 +483,7 @@ pub fn main(args: &[String]) {
     }
     println!();
     println!(
-        "# {} replays in {:.0} s: {ended} ran to their ends, {} stopped; {in_sync} of the {same} run under their own rules stayed in sync",
+        "# {} replays in {:.0} s: {ended} ran to their ends, {} stopped; of the {same} run under their own rules, {in_sync} stayed in sync, {desynced} desynced, {unchecked} unchecked",
         results.len(),
         t.elapsed().as_secs_f64(),
         results.len() - ended,

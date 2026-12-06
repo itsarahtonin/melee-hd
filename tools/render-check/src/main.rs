@@ -691,9 +691,9 @@ pub fn downsample(w: u32, h: u32, rgb: &[u8], fx: u32, fy: u32) -> Vec<u8> {
 }
 
 /// The side of the scaled checks' blocks in a frame `h` pixels high: 16 of the console's
-/// pixels.
+/// pixels (at least 1 for any non-empty height).
 pub fn block_side(h: u32) -> u32 {
-    16 * h / 480
+    if h == 0 { 0 } else { (16 * h / 480).max(1) }
 }
 
 /// Each block's mean difference of two RGB images `w` wide, in blocks `side` pixels square
@@ -702,7 +702,10 @@ pub fn block_side(h: u32) -> u32 {
 /// resolution and the dither pattern differ pixel by pixel both ways and average out over a
 /// block; a region drawn wrong doesn't.
 pub fn block_means(a: &[u8], b: &[u8], w: u32, side: u32) -> Vec<f64> {
-    let h = (a.len() / 3) as u32 / w;
+    if w == 0 || side == 0 {
+        return Vec::new();
+    }
+    let h = (a.len().min(b.len()) / 3) as u32 / w;
     let px = f64::from(side * side);
     let mut out = Vec::with_capacity(((w / side) * (h / side)) as usize);
     for by in (0..h / side).map(|y| y * side) {
@@ -727,7 +730,13 @@ pub fn block_means(a: &[u8], b: &[u8], w: u32, side: u32) -> Vec<f64> {
 
 /// The largest of [`block_means`], and the block's top left corner (the first, if several).
 fn worst_block(a: &[u8], b: &[u8], w: u32, side: u32) -> (f64, u32, u32) {
+    if w == 0 || side == 0 {
+        return (0.0, 0, 0);
+    }
     let cols = w / side;
+    if cols == 0 {
+        return (0.0, 0, 0);
+    }
     let mut worst = (0f64, 0, 0);
     for (i, &mean) in (0u32..).zip(&block_means(a, b, w, side)) {
         if mean > worst.0 {
@@ -791,10 +800,11 @@ fn scaled(args: &[String]) -> ExitCode {
         let side = block_side(h);
         let (block, bx, by) = worst_block(&ours, &theirs, w, side);
         let ok = within_scaled(psnr, block);
+        let console_coord = |c: u32| c.saturating_mul(16).checked_div(side).unwrap_or(0);
         println!(
             "  scaled {name}: PSNR {psnr:.2} dB, {off8:.3}% off by 8, {off32:.3}% off by 32, worst block {block:.2} levels at ({}, {}): {}",
-            bx / (side / 16),
-            by / (side / 16),
+            console_coord(bx),
+            console_coord(by),
             if ok {
                 "within tolerance"
             } else {
@@ -1002,4 +1012,25 @@ fn main() -> ExitCode {
         .unwrap()
         .join()
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_side_and_worst_block_handle_small_and_empty_heights() {
+        assert_eq!(block_side(0), 0);
+        assert_eq!(block_side(16), 1);
+        assert_eq!(block_side(240), 8);
+        assert_eq!(block_side(480), 16);
+
+        let a = vec![0u8; 32 * 16 * 3];
+        let mut b = a.clone();
+        b[0] = 60;
+        assert_eq!(block_means(&a, &b, 32, 0), Vec::<f64>::new());
+        assert_eq!(worst_block(&a, &b, 32, 0), (0.0, 0, 0));
+        let side = block_side(16);
+        assert_eq!(worst_block(&a, &b, 32, side), (60.0, 0, 0));
+    }
 }

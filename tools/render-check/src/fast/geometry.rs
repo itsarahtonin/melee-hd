@@ -435,39 +435,36 @@ pub fn vertex_error(
             return none;
         }
         // Off screen, a vertex k half-diagonals from the middle turns its edges' parts on
-        // screen k times less than it moves: the tolerance grows with it.
+        // screen k times less than it moves: the tolerance grows with it. Subtract in f64 so huge
+        // finite coordinates cannot overflow f32 subtraction to infinity.
         let half = f64::from(vp.wd).hypot(f64::from(vp.ht));
         let half = if half.is_finite() { half.max(1.0) } else { 1.0 };
         let ox = if a[0].is_finite() && vp.x_orig.is_finite() {
-            f64::from(a[0] - vp.x_orig)
+            f64::from(a[0]) - f64::from(vp.x_orig)
         } else {
             0.0
         };
         let oy = if a[1].is_finite() && vp.y_orig.is_finite() {
-            f64::from(a[1] - vp.y_orig)
+            f64::from(a[1]) - f64::from(vp.y_orig)
         } else {
             0.0
         };
         let from_middle = ox.hypot(oy);
-        let k = if from_middle.is_finite() {
-            (from_middle / half).max(1.0)
-        } else {
-            1.0
-        };
+        let k = (from_middle / half).max(1.0);
         let dx = if a[0].is_finite() {
-            f64::from(a[0] - b[0])
+            f64::from(a[0]) - f64::from(b[0])
         } else {
             0.0
         };
         let dy = if a[1].is_finite() {
-            f64::from(a[1] - b[1])
+            f64::from(a[1]) - f64::from(b[1])
         } else {
             0.0
         };
         let px = dx.hypot(dy);
         let px_ratio = px / (f64::from(POSITION_PX) * k);
         let (depth, ratio) = if a[2].is_finite() {
-            let depth = f64::from((a[2] - b[2]).abs());
+            let depth = (f64::from(a[2]) - f64::from(b[2])).abs();
             (depth, px_ratio.max(depth / (f64::from(DEPTH) * k)))
         } else {
             (0.0, px_ratio)
@@ -947,6 +944,14 @@ mod tests {
         let y_shifted = [a[0], a[1] + 132.0 / 240.0, a[2], a[3]];
         let e_inf_x = vertex_error(a, y_shifted, &inf_x_vp, &inf_x_vp);
         assert!(e_inf_x.ratio > 1.0 && e_inf_x.px > 100.0, "{e_inf_x:?}");
+        // Huge finite off-screen coordinates whose f32 difference from x_orig would overflow must
+        // widen tolerance cleanly in f64 rather than falling back to k = 1.
+        let mut huge_vp = v;
+        huge_vp.x_orig = -3.0e38;
+        let huge_a = [1.0e36, 0.0, -0.5, 1.0];
+        let huge_b = [1.0e36 + 1.0e30, 0.0, -0.5, 1.0];
+        let e_huge = vertex_error(huge_a, huge_b, &huge_vp, &huge_vp);
+        assert!(e_huge.ratio.is_finite() && e_huge.ratio < 1.0, "{e_huge:?}");
     }
 
     #[test]

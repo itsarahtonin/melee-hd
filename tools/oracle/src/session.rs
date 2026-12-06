@@ -247,6 +247,13 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                 t.number
             ));
         };
+        let max_read = n.saturating_add(120).min(u64::from(u32::MAX));
+        if period == 0 {
+            return Err(format!(
+                "trace tick {}: the pad alarm's period is 0",
+                t.number
+            ));
+        }
         // Past the recording's end ssbm-rs's playback reports its last read, for a second.
         let matching = |r: u64| rec.reads[r.min(n - 1) as usize] == newest;
         // The reads the tick can have ended on, given the tick before's.
@@ -262,7 +269,7 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                 }
                 // Read 0 is the boot's; at most every alarm read since the time base started.
                 let most = alarm / PERIOD;
-                if most > n.saturating_add(120) {
+                if most > max_read {
                     return Err(format!(
                         "trace tick {}: pad alarm at read {most}, past the recording's {n} reads (power-on mismatch?)",
                         t.number
@@ -280,7 +287,9 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                             t.number
                         ));
                     }
-                    (alarm - before).div_ceil(period.min(before_period)) + 1
+                    (alarm - before)
+                        .div_ceil(period.min(before_period))
+                        .saturating_add(1)
                 } else {
                     if alarm < before || (alarm - before) % period != 0 {
                         return Err(format!(
@@ -290,20 +299,32 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                     }
                     (alarm - before) / period
                 };
+                if f > max_read {
+                    return Err(format!(
+                        "trace tick {}: pad alarm jumped {f} reads, past the recording's {n} reads",
+                        t.number
+                    ));
+                }
                 let prev = ends.last().expect("the tick before's reads");
                 if f == 0 && extra == 0 {
                     now.extend(prev.iter().copied().filter(|&r| matching(u64::from(r))));
                 } else {
                     let mut next = 0u64;
                     for &r in prev {
-                        let lo = u64::from(r) + u64::from(f > 0 && !changed);
-                        let hi = u64::from(r) + f + extra;
+                        let lo = u64::from(r).saturating_add(u64::from(f > 0 && !changed));
+                        if lo > max_read {
+                            continue;
+                        }
+                        let hi = u64::from(r)
+                            .saturating_add(f)
+                            .saturating_add(extra)
+                            .min(max_read);
                         for j in lo.max(next)..=hi {
                             if matching(j) {
                                 now.push(j as u32);
                             }
                         }
-                        next = next.max(hi + 1);
+                        next = next.max(hi.saturating_add(1));
                     }
                 }
                 f
