@@ -411,25 +411,26 @@ pub fn vertex_error(
     }
     if in_front(reference) && in_front(test) {
         let (a, b) = (vp.screen(reference), vp_test.screen(test));
-        // Reject mismatched non-finite projected coordinates (e.g. a NaN viewport depth range)
-        // before combining error ratios with `f64::max`, which would otherwise ignore NaN.
-        if a.iter().any(|v| !v.is_finite()) || b.iter().any(|v| !v.is_finite()) {
-            let same_non_finite_class = a.iter().zip(b.iter()).all(|(&x, &y)| {
-                if x.is_nan() && y.is_nan() {
-                    true
-                } else if x.is_infinite() || y.is_infinite() {
-                    x == y
-                } else {
-                    x.is_finite() && y.is_finite() && x.to_bits() == y.to_bits()
-                }
-            });
-            if same_non_finite_class {
-                return none;
+        // Reject mismatched non-finite projected coordinates (e.g. a NaN viewport depth range on
+        // only one side) before combining error ratios with `f64::max`, while still applying the
+        // normal x/y pixel tolerance when both sides share the same non-finite depth class.
+        let same_class = |x: f32, y: f32| {
+            if x.is_nan() && y.is_nan() {
+                true
+            } else if x.is_infinite() || y.is_infinite() {
+                x == y
+            } else {
+                x.is_finite() && y.is_finite()
             }
+        };
+        if !same_class(a[0], b[0]) || !same_class(a[1], b[1]) || !same_class(a[2], b[2]) {
             return VertexError {
                 ratio: f64::INFINITY,
                 ..none
             };
+        }
+        if !a[0].is_finite() || !a[1].is_finite() {
+            return none;
         }
         // Off screen, a vertex k half-diagonals from the middle turns its edges' parts on
         // screen k times less than it moves: the tolerance grows with it.
@@ -437,8 +438,13 @@ pub fn vertex_error(
         let from_middle = f64::from(a[0] - vp.x_orig).hypot(f64::from(a[1] - vp.y_orig));
         let k = (from_middle / half).max(1.0);
         let px = f64::from(a[0] - b[0]).hypot(f64::from(a[1] - b[1]));
-        let depth = f64::from((a[2] - b[2]).abs());
-        let ratio = (px / (f64::from(POSITION_PX) * k)).max(depth / (f64::from(DEPTH) * k));
+        let px_ratio = px / (f64::from(POSITION_PX) * k);
+        let (depth, ratio) = if a[2].is_finite() {
+            let depth = f64::from((a[2] - b[2]).abs());
+            (depth, px_ratio.max(depth / (f64::from(DEPTH) * k)))
+        } else {
+            (0.0, px_ratio)
+        };
         return VertexError {
             ratio,
             px,
@@ -901,6 +907,13 @@ mod tests {
         nan_depth_vp.z_range = f32::NAN;
         let e_vp = vertex_error(a, a, &v, &nan_depth_vp);
         assert!(!e_vp.ratio.is_finite() || e_vp.ratio > 1.0, "{e_vp:?}");
+        // When both viewports share the same NaN z_range, normal x/y pixel tolerance still applies.
+        let slightly_shifted = [a[0] + 0.1 / 320.0, a[1], a[2], a[3]];
+        let e_shared = vertex_error(a, slightly_shifted, &nan_depth_vp, &nan_depth_vp);
+        assert!(e_shared.ratio > 0.0 && e_shared.ratio < 1.0, "{e_shared:?}");
+        let far_shifted = [a[0] + 5.0 / 320.0, a[1], a[2], a[3]];
+        let e_shared_far = vertex_error(a, far_shifted, &nan_depth_vp, &nan_depth_vp);
+        assert!(e_shared_far.ratio > 1.0, "{e_shared_far:?}");
     }
 
     #[test]

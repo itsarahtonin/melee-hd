@@ -1232,7 +1232,14 @@ pub fn trace_heap(trace_path: &str) -> ExitCode {
     while let Some(t) = reader.tick() {
         let had_mem = image.seen;
         image.apply(&t);
-        if had_mem && is_first_tick(&image) {
+        if image.seen && is_first_tick(&image) {
+            if !had_mem {
+                eprintln!(
+                    "{trace_path}: no boot memory before first tick {}",
+                    t.number
+                );
+                return ExitCode::FAILURE;
+            }
             println!("first tick {}", t.number);
             matched = Some(t);
             break;

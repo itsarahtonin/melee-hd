@@ -166,9 +166,15 @@ struct Files {
 
 impl Files {
     fn load(&mut self, name: &str) -> DiscFile {
-        if let Some((entrynum, bytes)) = self.cache.lock().unwrap().get(name) {
+        let cached = self
+            .cache
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|(entrynum, bytes)| (*entrynum, Arc::clone(bytes)));
+        if let Some((entrynum, bytes)) = cached {
             return DiscFile {
-                entrynum: *entrynum,
+                entrynum,
                 bytes: bytes.to_vec(),
             };
         }

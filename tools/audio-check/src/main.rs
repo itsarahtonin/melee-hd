@@ -497,7 +497,7 @@ fn compare(ours: &[Sample], theirs: &[Sample], window: f64) -> Result<bool, Stri
         ),
         (None, false) => println!("sample-exact"),
     }
-    Ok(first_diff.is_none())
+    Ok(first_diff.is_none() && !truncated)
 }
 
 fn main() -> ExitCode {
@@ -669,5 +669,13 @@ mod tests {
             align(&right_only, &right_noisy),
             Some((250, "by cross-correlation"))
         );
+
+        // A trailing sample mismatch on equal-length streams must not pass by shifting to a
+        // truncated overlap that drops the mismatching final frame.
+        let theirs_const = vec![[1000i16, 1000]; 4096];
+        let mut ours_const = theirs_const.clone();
+        *ours_const.last_mut().unwrap() = [1001, 1001];
+        assert_eq!(compare(&ours_const, &theirs_const, 1.0), Ok(false));
+        assert_eq!(compare(&theirs_const, &theirs_const, 1.0), Ok(true));
     }
 }
