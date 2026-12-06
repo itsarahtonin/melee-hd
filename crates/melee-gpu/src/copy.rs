@@ -400,11 +400,27 @@ impl Footprints {
     /// Retires the footprint at `address` if it still belongs to copy number `copy` (used when an
     /// unmaterialized GPU copy ages out so dead destinations do not accumulate).
     pub fn remove_if_copy(&mut self, address: u32, copy: u64) {
+        if self.remove_if_copy_deferred(address, copy) {
+            self.recompute_bounds();
+        }
+    }
+
+    /// Like [`Footprints::remove_if_copy`], but defers bounds recomputation so callers inside a
+    /// batch `retain` loop can call [`Footprints::finish_removals`] once afterward.
+    pub fn remove_if_copy_deferred(&mut self, address: u32, copy: u64) -> bool {
         if self.entries.get(&address).is_some_and(|e| e.1 == copy) {
             self.entries.remove(&address);
             self.checked.remove(&address);
-            self.recompute_bounds();
+            true
+        } else {
+            false
         }
+    }
+
+    /// Recomputes the physical-range envelope after one or more [`Footprints::remove_if_copy_deferred`]
+    /// calls returned `true`.
+    pub fn finish_removals(&mut self) {
+        self.recompute_bounds();
     }
 
     /// Forgets the copies that reach into `start..end` (wrapping modulo `PHYS_SPACE`).

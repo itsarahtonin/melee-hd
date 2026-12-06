@@ -38,11 +38,16 @@ const MAX_SPARE_PACKETS: usize = 512;
 const MAX_SPARE_DELTA: usize = 4096;
 const MAX_SPARE_TMEM: usize = 256;
 
+/// Residency budget for texture source snapshots retained on the render thread (`Held`).
+const HELD_MEMORY_BUDGET: usize = 32 << 20;
+
 enum Packet {
     /// The state's changes, in the batch's `delta`.
     Changes(Changes),
     /// Memory a texture reads, by its address, and its hash (`hash_bytes`).
     Memory(u32, Arc<[u8]>, u64),
+    /// Evicts a single cached source snapshot `(address, length)` when over `HELD_MEMORY_BUDGET`.
+    EvictMemory(u32, u32),
     /// Bytes of a vertex array, from its address: the transform threads fetch draws'
     /// vertices from them.
     Array(u32, Arc<[u8]>),
@@ -228,8 +233,16 @@ pub struct Threaded {
     hashes: FxHashMap<(u32, u32), u64>,
     /// Hashes of ranges the host holds as they are, which never change.
     stable: FxHashMap<(u32, u32), u64>,
-    /// What the render thread holds of each range, by hash.
-    held: FxHashMap<(u32, u32), u64>,
+    /// What the render thread holds of each range: `(hash, last_use_seq)`.
+    held: FxHashMap<(u32, u32), (u64, u64)>,
+    /// LRU eviction order of `held` entries (`(range, seq)`), compacted periodically.
+    held_order: VecDeque<((u32, u32), u64)>,
+    /// Total source snapshot bytes currently tracked in `held`.
+    held_bytes: usize,
+    /// Monotonic sequence counter for `held` LRU ordering.
+    held_seq: u64,
+    /// Maximum source snapshot bytes retained in `held` before emitting `Packet::EvictMemory`.
+    held_budget: usize,
     /// How much of each vertex array, by its address, the transform threads hold.
     arrays: FxHashMap<u32, u32>,
     done: Arc<Done>,
@@ -394,6 +407,10 @@ impl Threaded {
             hashes: FxHashMap::default(),
             stable: FxHashMap::default(),
             held: FxHashMap::default(),
+            held_order: VecDeque::new(),
+            held_bytes: 0,
+            held_seq: 0,
+            held_budget: HELD_MEMORY_BUDGET,
             arrays: FxHashMap::default(),
             done,
             frames,
@@ -515,6 +532,18 @@ impl Threaded {
     #[cfg(test)]
     pub(crate) fn held_count(&self) -> usize {
         self.held.len()
+    }
+
+    /// Total source snapshot bytes currently tracked in `held` (tests).
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.held_bytes
+    }
+
+    /// Overrides the source snapshot residency budget (tests).
+    #[cfg(test)]
+    pub(crate) fn set_held_budget(&mut self, bytes: usize) {
+        self.held_budget = bytes;
     }
 
     /// Makes the renderer's EFB `scale` times the console's tall and `width` wide, between
@@ -653,7 +682,15 @@ impl Sink for Threaded {
             |&(a, len): &(u32, u32)| !crate::phys_ranges_overlap(a, u64::from(len), start, flen);
         self.stable.retain(|k, _| keep(k));
         self.hashes.retain(|k, _| keep(k));
-        self.held.retain(|k, _| keep(k));
+        let held_bytes = &mut self.held_bytes;
+        self.held.retain(|&k, _| {
+            if keep(&k) {
+                true
+            } else {
+                *held_bytes = held_bytes.saturating_sub(k.1 as usize);
+                false
+            }
+        });
         self.arrays
             .retain(|&a, len| !crate::phys_ranges_overlap(a, u64::from(*len), start, flen));
         self.footprints.forget(start, end);
@@ -729,19 +766,24 @@ impl Sink for Threaded {
             // and retire their footprints so dead destinations do not accumulate.
             let frames = self.frames;
             let footprints = &mut self.footprints;
+            let mut retired_footprints = false;
             self.gpu_copies.retain(|&addr, c| {
                 if crate::textures::copy_expired(c.last_used, frames) {
-                    footprints.remove_if_copy(addr, c.copy);
+                    retired_footprints |= footprints.remove_if_copy_deferred(addr, c.copy);
                     false
                 } else {
                     true
                 }
             });
+            if retired_footprints {
+                footprints.finish_removals();
+            }
             let request = copy::request(state, value);
             if self.keep_before
-                && request
-                    .as_ref()
-                    .is_none_or(|r| self.copies_to_memory.contains(&r.format))
+                && request.as_ref().is_none_or(|r| {
+                    self.copies_to_memory.contains(&r.format)
+                        || self.on_cpu.contains_key(&r.footprint.address)
+                })
             {
                 let (start, end) = f.span();
                 let start = start & crate::PHYS_MASK;
@@ -934,9 +976,62 @@ impl Threaded {
             .retain(|_, &mut (fp, copy)| !gone.takes_footprint(&fp, copy));
     }
 
+    fn record_held(&mut self, range: (u32, u32), hash: u64, bytes: impl FnOnce() -> Arc<[u8]>) {
+        self.held_seq = self.held_seq.wrapping_add(1);
+        let seq = self.held_seq;
+        self.held_order.push_back((range, seq));
+        match self.held.get_mut(&range) {
+            Some(entry) => {
+                entry.1 = seq;
+                if entry.0 != hash {
+                    entry.0 = hash;
+                    self.batch
+                        .packets
+                        .push(Packet::Memory(range.0, bytes(), hash));
+                }
+            }
+            None => {
+                self.held.insert(range, (hash, seq));
+                self.held_bytes = self.held_bytes.saturating_add(range.1 as usize);
+                self.batch
+                    .packets
+                    .push(Packet::Memory(range.0, bytes(), hash));
+            }
+        }
+    }
+
+    fn evict_held(&mut self, protect_from_seq: u64) {
+        while self.held_bytes > self.held_budget {
+            let Some((old_range, old_seq)) = self.held_order.pop_front() else {
+                break;
+            };
+            if old_seq >= protect_from_seq {
+                self.held_order.push_front((old_range, old_seq));
+                break;
+            }
+            if self
+                .held
+                .get(&old_range)
+                .is_some_and(|&(_, seq)| seq == old_seq)
+            {
+                self.held.remove(&old_range);
+                self.held_bytes = self.held_bytes.saturating_sub(old_range.1 as usize);
+                self.batch
+                    .packets
+                    .push(Packet::EvictMemory(old_range.0, old_range.1));
+            }
+        }
+        if self.held_order.len() > self.held.len().saturating_mul(4).max(256) {
+            let held = &self.held;
+            self.held_order
+                .retain(|(range, seq)| held.get(range).is_some_and(|&(_, s)| s == *seq));
+        }
+    }
+
     /// Sends the render thread the memory the draw's textures read, where it doesn't hold it.
     pub(crate) fn send_textures(&mut self, state: &State, mem: &dyn Memory) {
         let mut seen = 0u8;
+        let draw_start_seq = self.held_seq.wrapping_add(1);
         for map in texture_maps(state) {
             let bit = 1u8 << map;
             if seen & bit != 0 {
@@ -992,13 +1087,18 @@ impl Threaded {
                         ));
                     }
                 }
+                let mut retired_footprints = false;
                 for (addr, expired, entry) in overlapping {
                     self.gpu_copies.remove(&addr);
                     if expired {
-                        self.footprints.remove_if_copy(addr, entry.1);
+                        retired_footprints |=
+                            self.footprints.remove_if_copy_deferred(addr, entry.1);
                     } else {
                         self.on_cpu.insert(addr, entry);
                     }
+                }
+                if retired_footprints {
+                    self.footprints.finish_removals();
                 }
             }
             // Bytes the host holds as they are never change: hashed once, sent when the render
@@ -1008,14 +1108,16 @@ impl Threaded {
                     .stable
                     .entry(range)
                     .or_insert_with(|| hash_bytes(bytes));
-                if self.held.insert(range, hash) != Some(hash) {
-                    self.batch
-                        .packets
-                        .push(Packet::Memory(range.0, bytes.into(), hash));
-                }
+                self.record_held(range, hash, || bytes.into());
                 continue;
             }
-            if self.hashes.contains_key(&range) {
+            if let Some(&hash) = self.hashes.get(&range)
+                && let Some(entry) = self.held.get_mut(&range)
+                && entry.0 == hash
+            {
+                self.held_seq = self.held_seq.wrapping_add(1);
+                entry.1 = self.held_seq;
+                self.held_order.push_back((range, self.held_seq));
                 continue;
             }
             let len = range.1 as usize;
@@ -1023,14 +1125,10 @@ impl Threaded {
             mem.read(range.0, &mut self.texture_scratch[..len]);
             let hash = hash_bytes(&self.texture_scratch[..len]);
             self.hashes.insert(range, hash);
-            if self.held.insert(range, hash) != Some(hash) {
-                self.batch.packets.push(Packet::Memory(
-                    range.0,
-                    Arc::from(&self.texture_scratch[..len]),
-                    hash,
-                ));
-            }
+            let snapshot = Arc::from(&self.texture_scratch[..len]);
+            self.record_held(range, hash, || snapshot);
         }
+        self.evict_held(draw_start_seq);
     }
 }
 
@@ -1214,6 +1312,11 @@ fn run(
                     let key = (*at, bytes.len() as u32);
                     memory.0.insert(key, bytes.clone());
                     renderer.hold(key, *hash);
+                }
+                Packet::EvictMemory(at, len) => {
+                    let key = (*at, *len);
+                    memory.0.remove(&key);
+                    renderer.forget_held(key);
                 }
                 Packet::Array(..) => {}
                 Packet::Draw {

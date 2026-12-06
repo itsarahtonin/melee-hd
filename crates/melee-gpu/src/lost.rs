@@ -231,8 +231,11 @@ thread_local! {
 }
 
 /// RAII guard for a blocking GPU call on the current thread ([`guard`]).
+///
+/// `!Send` because `Drop` decrements the calling thread's TLS depth.
 pub struct Guard {
     active: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for Guard {
@@ -275,7 +278,10 @@ pub fn guard(op: Op) -> Guard {
             true
         })
         .unwrap_or(false);
-    let g = Guard { active };
+    let g = Guard {
+        active,
+        _not_send: std::marker::PhantomData,
+    };
     let want = op as u8 + 1;
     if HANG_NEXT.load(Ordering::Relaxed) == want
         && HANG_NEXT
@@ -751,5 +757,23 @@ mod tests {
         assert!(watch.lost());
         assert!(watch.ignored() > 0, "no error let go");
         assert_eq!(watch.why().as_deref(), Some("Destroyed: lost on purpose"));
+    }
+
+    #[test]
+    fn guard_is_not_send() {
+        // Compile-time proof that `Guard` is `!Send` (its Drop mutates TLS on the owning thread):
+        // if `Guard` implemented `Send`, the inherent/trait ambiguity below would fail to compile.
+        trait NotSendFallback {
+            const IS_SEND: bool = false;
+        }
+        impl<T> NotSendFallback for T {}
+        struct Check<T>(std::marker::PhantomData<T>);
+        impl<T: Send> Check<T> {
+            const IS_SEND: bool = true;
+        }
+        const {
+            assert!(Check::<u32>::IS_SEND);
+            assert!(!Check::<Guard>::IS_SEND);
+        }
     }
 }

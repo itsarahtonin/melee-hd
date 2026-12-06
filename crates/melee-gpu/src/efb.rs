@@ -393,7 +393,7 @@ impl Renderer {
         // scaled or padded instead of allocating and copying the full scaled image (up to ~32 MiB
         // at 4K) into a temporary Vec.
         let unscaled_exact = self.scale == 1 && self.width == EFB_WIDTH && row == width * 4;
-        match lost::wait(&self.device).then(|| slice.get_mapped_range()) {
+        let out = match lost::wait(&self.device).then(|| slice.get_mapped_range()) {
             Some(Ok(d)) => {
                 let out = if unscaled_exact {
                     d.to_vec()
@@ -412,9 +412,17 @@ impl Renderer {
                 };
                 drop(d);
                 buffer.unmap();
-                out
+                Some(out)
             }
-            _ => vec![0; (EFB_WIDTH * EFB_HEIGHT * 4) as usize],
+            _ => None,
+        };
+        if let Some(out) = out {
+            out
+        } else {
+            // Drop the cached staging buffer on wait/map failure so a pending or failed mapping
+            // can never be reused by a subsequent `copy_texture_to_buffer`.
+            self.efb_readback = None;
+            vec![0; (EFB_WIDTH * EFB_HEIGHT * 4) as usize]
         }
     }
 
@@ -439,11 +447,18 @@ impl Renderer {
 
     /// An RGBA8 texture's pixels, read back.
     pub(crate) fn read_texture(&self, texture: &wgpu::Texture, width: u32, height: u32) -> Vec<u8> {
+        const SHRINK_THRESHOLD: u64 = 4 << 20;
         let row = width * 4;
         let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let size = u64::from(padded * height);
         let mut cached = self.texture_readback.borrow_mut();
-        if cached.as_ref().is_none_or(|(s, _)| *s != size) {
+        // Reuse any cached buffer at least `size` bytes so alternating XFB (640x480), depth
+        // (640x528), and copy readbacks don't thrash staging allocations, shrinking only if a
+        // one-off large readback (> 4 MiB) is more than 4x larger than the current request.
+        let needs_alloc = cached.as_ref().is_none_or(|(s, _)| {
+            *s < size || (*s > SHRINK_THRESHOLD && *s > size.saturating_mul(4))
+        });
+        if needs_alloc {
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("frame readback"),
                 size,
@@ -468,10 +483,12 @@ impl Renderer {
         );
         self.queue.submit(encoder);
         self.queue.drain();
-        let slice = buffer.slice(..);
+        let slice = buffer.slice(..size);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        // A lost device reads zeros (`lost`).
+        // A lost device reads zeros (`lost`). Evict the cached buffer on failure so a pending or
+        // broken mapping is never reused by a later readback.
         let Some(Ok(data)) = lost::wait(&self.device).then(|| slice.get_mapped_range()) else {
+            *cached = None;
             return vec![0; (row * height) as usize];
         };
         let mut rgba = Vec::with_capacity((row * height) as usize);

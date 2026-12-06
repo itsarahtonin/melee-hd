@@ -239,3 +239,85 @@ fn send_textures_skips_read_for_live_packed_gpu_copy() {
     );
     let _ = t.into_renderer();
 }
+
+/// With `keep_before` opted in, a GPU-supported format copy to an address previously demoted into
+/// `on_cpu` (without `copies_to_memory`) still snapshots pre-copy backing bytes into
+/// `Written::before`.
+#[test]
+fn on_cpu_demoted_copy_captures_before_snapshot_when_opted_in() {
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    r.pending_clear = PendingClear {
+        color: Some([0x20, 0x90, 0xD0, 0xFF]),
+        depth: Some(0x80_0000),
+    };
+    let addr = 0x0004_0000;
+    let (s, v) = copy_state(4, 16, 16, addr, 4 * 32);
+    let fp = crate::copy::footprint(&s, v).expect("copy footprint");
+    r.on_cpu.insert(addr, (fp, 0));
+    let mut t = Threaded::spawn_synced(r);
+    t.set_keep_before(true);
+    let ram = Ram(RefCell::new(vec![0x5A; 0x20_0000]));
+    // Format 4 (RGB565) is normally GPU-only, but `on_cpu` demotes it to CPU writeback.
+    t.copy(&s, v, &ram);
+    let (end_s, _) = copy_state(4, 16, 16, 0, 4 * 32);
+    t.copy(&end_s, 1 << 14 | 0x52 << 24, &ram);
+    let written = t.take_written();
+    assert!(
+        !written.is_empty(),
+        "on_cpu-demoted copy must emit Written rows"
+    );
+    for w in &written {
+        assert_eq!(
+            w.before.as_deref(),
+            Some(vec![0x5A; w.bytes.len()].as_slice()),
+            "opt-in keep_before must snapshot pre-copy bytes for on_cpu-demoted copies"
+        );
+    }
+    let _ = t.into_renderer();
+}
+
+/// Threaded texture source snapshots evict oldest entries when exceeding `held_budget` while
+/// keeping textures sampled by the current draw resident.
+#[test]
+fn threaded_held_memory_respects_budget_and_evicts_oldest() {
+    use melee_gx::texture::{SETIMAGE0, SETIMAGE3, reg};
+
+    let Some(r) = crate::testing::renderer() else {
+        return;
+    };
+    let mut t = Threaded::spawn_synced(r);
+    // Each 16x16 RGBA8 texture is 1024 bytes; budget of 2048 bytes holds at most 2 snapshots.
+    t.set_held_budget(2048);
+
+    struct ViewRam(Vec<u8>);
+    impl Memory for ViewRam {
+        fn read(&self, phys: u32, out: &mut [u8]) {
+            let at = phys as usize;
+            out.copy_from_slice(&self.0[at..at + out.len()]);
+        }
+        fn view(&self, phys: u32, len: usize) -> Option<&[u8]> {
+            let at = phys as usize;
+            self.0.get(at..at + len)
+        }
+    }
+    let ram = ViewRam(vec![0x77; 0x10_000]);
+    let mut s = State::new();
+    s.bp[0x28] = 1 << 6; // TREF0: enable map 0 on stage 0
+    s.bp[reg(SETIMAGE0, 0)] = 15 | (15 << 10) | (6 << 20); // 16x16 RGBA8 = 1024 bytes
+    s.track_changes();
+
+    for k in 0..4u32 {
+        s.bp[reg(SETIMAGE3, 0)] = (0x1000 + k * 0x1000) >> 5;
+        t.send_textures(&s, &ram);
+    }
+    assert!(
+        t.held_bytes() <= 2048,
+        "held source bytes ({}) must stay within 2048-byte budget",
+        t.held_bytes()
+    );
+    assert_eq!(t.held_count(), 2);
+    t.send_now();
+    let _ = t.into_renderer();
+}

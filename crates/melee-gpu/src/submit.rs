@@ -102,7 +102,9 @@ impl Ordered {
             return;
         }
         const MAX_SPARE_BUFS: usize = 8;
-        const MAX_SPARE_BYTES: usize = 256 << 10;
+        // Large enough to recycle full-frame uniform, vertex, and index uploads (4-player frames
+        // exceed 256 KiB of uniforms) while still dropping one-off pathological bursts.
+        const MAX_SPARE_BYTES: usize = 8 << 20;
         const MAX_SPARE_WORDS: usize = MAX_SPARE_BYTES / 4;
         let (tx, rx) = mpsc::channel::<Op>();
         let (spare_tx, spare) = mpsc::sync_channel(MAX_SPARE_BUFS);
@@ -361,5 +363,34 @@ mod tests {
         // cannot trigger a double-panic abort.
         ordered.drain_no_panic();
         drop(ordered);
+    }
+
+    #[test]
+    fn spare_pool_recycles_full_frame_uniform_buffers_and_caps_bursts() {
+        let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Plain)
+        else {
+            return;
+        };
+        let mut ordered = Ordered::new(queue);
+        ordered.start();
+        let size = 512 * 1024;
+        let dst = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size as u64,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut bytes = vec![1u8; size];
+        ordered.write_bytes(&dst, 0, &mut bytes);
+        ordered.drain();
+        // Second upload swaps in the recycled 512 KiB spare rather than starting at capacity 0.
+        bytes.resize(size, 2);
+        ordered.write_bytes(&dst, 0, &mut bytes);
+        assert!(
+            bytes.capacity() >= size,
+            "expected 512 KiB uniform buffer to recycle through spare pool, got cap {}",
+            bytes.capacity()
+        );
+        ordered.drain();
     }
 }

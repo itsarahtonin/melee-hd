@@ -487,6 +487,12 @@ impl Renderer {
         }
     }
 
+    /// Drops a single evicted source-snapshot hash entry when the threaded residency budget evicts
+    /// its backing bytes (`Packet::EvictMemory`).
+    pub(crate) fn forget_held(&mut self, range: (u32, u32)) {
+        self.held_hashes.remove(&range);
+    }
+
     pub(crate) fn add_texture(&mut self, width: u32, height: u32, levels: &[Vec<u8>]) -> u32 {
         let decoded = levels.iter().map(|l| l.len() as u64).sum::<u64>().max(1);
         let mip_count = levels.len() as u32;
@@ -1211,6 +1217,7 @@ impl Renderer {
                 let frame = self.frame;
                 let textures = &mut self.textures;
                 let footprints = &mut self.footprints;
+                let mut retired_footprints = false;
                 self.gpu_copies.retain(|&addr, c| {
                     let used =
                         c.id.and_then(|id| textures.get(id as usize).and_then(Option::as_ref))
@@ -1227,12 +1234,15 @@ impl Renderer {
                         if let Some((s, _)) = c.scaled {
                             textures[s as usize].take();
                         }
-                        footprints.remove_if_copy(addr, c.copy);
+                        retired_footprints |= footprints.remove_if_copy_deferred(addr, c.copy);
                         false
                     } else {
                         true
                     }
                 });
+                if retired_footprints {
+                    footprints.finish_removals();
+                }
                 let textures = &self.textures;
                 self.bind_groups
                     .retain(|ids, _| ids.iter().all(|&id| textures[id as usize].is_some()));
