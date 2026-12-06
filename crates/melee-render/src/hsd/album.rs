@@ -20,14 +20,15 @@ impl Ctx<'_> {
             AlbumTexels::Data(t) => self.hsd.archive_bases.addr(self.space, data, t),
             AlbumTexels::Buffer(b) => self.decoded_image(b)?,
         };
+        let desc = super::read_image_desc_fields(data, d)?;
         Some(Image {
             ptr,
             width: a.width,
             height: a.height,
-            format: data.u32(d.at(8)),
-            mipmap: data.u32(d.at(0xC)) != 0,
-            min_lod: data.f32(d.at(0x10)),
-            max_lod: data.f32(d.at(0x14)),
+            format: desc.format,
+            mipmap: desc.mipmap,
+            min_lod: desc.min_lod,
+            max_lod: desc.max_lod,
         })
     }
 

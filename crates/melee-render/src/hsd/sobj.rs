@@ -283,13 +283,13 @@ impl Ctx<'_> {
         };
         let mut texobj = TexObj::default();
         let mut tlutobj = TlutObj::default();
-        match tx.tlut {
-            Some(t) => {
-                let lut = data
-                    .ptr(t)
+        match tx.tlut.and_then(|t| super::read_tlut_desc(data, t)) {
+            Some(td) => {
+                let lut = td
+                    .lut
                     .map_or(0, |p| self.hsd.archive_bases.addr(self.space, data, p));
                 self.gx
-                    .init_tlut_obj(&mut tlutobj, lut, data.u32(t.at(4)), data.u16(t.at(0xC)));
+                    .init_tlut_obj(&mut tlutobj, lut, td.format, td.n_entries);
                 self.gx.init_tex_obj_ci(
                     &mut texobj,
                     image,
@@ -299,7 +299,7 @@ impl Ctx<'_> {
                     tx.wrap_s,
                     tx.wrap_t,
                     tx.mipmap,
-                    data.u32(t.at(8)),
+                    td.tlut_name,
                 );
             }
             None => self.gx.init_tex_obj(

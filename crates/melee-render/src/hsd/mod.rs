@@ -307,8 +307,19 @@ pub(crate) fn for_each_vtx_desc(
     }
 }
 
+/// Bounds-checked scalar fields of an `HSD_ImageDesc` (independent of its texel pointer, so
+/// overrides such as `album_image` can replace the texels while reusing the checked fields).
+pub(crate) struct CheckedImageDescFields {
+    pub width: u16,
+    pub height: u16,
+    pub format: u32,
+    pub mipmap: bool,
+    pub min_lod: f32,
+    pub max_lod: f32,
+}
+
 /// Bounds-checked fields of an `HSD_ImageDesc`, shared between GPU texture warm-up (`gpu::prep`)
-/// and live `TObj` drawing (`hsd::draw`).
+/// and live `TObj` drawing (`hsd::draw`, `hsd::magnify`).
 pub(crate) struct CheckedImageDesc {
     pub ptr: DataRef,
     pub width: u16,
@@ -319,19 +330,18 @@ pub(crate) struct CheckedImageDesc {
     pub max_lod: f32,
 }
 
-/// Reads an `HSD_ImageDesc` with archive bounds checks so neither texture warm-up nor live drawing
-/// panics on truncated descriptors. Non-mipmapped descriptors with only `0x10` bytes remaining default
-/// their unused LOD floats to `0.0`.
-pub(crate) fn read_image_desc(
+/// Reads an `HSD_ImageDesc`'s scalar fields with archive bounds checks so neither texture warm-up
+/// nor live drawing panics on truncated descriptors. Non-mipmapped descriptors with only `0x10`
+/// bytes remaining default their unused LOD floats to `0.0`.
+pub(crate) fn read_image_desc_fields(
     data: &melee_data::archive::Archives,
     d: DataRef,
-) -> Option<CheckedImageDesc> {
+) -> Option<CheckedImageDescFields> {
     let len = data.get(d.archive).data().len();
     let off = d.offset as usize;
     if off.checked_add(0x10)? > len {
         return None;
     }
-    let ptr = data.ptr(d)?;
     let width = data.u16(d.at(4));
     let height = data.u16(d.at(6));
     let format = data.u32(d.at(8));
@@ -345,8 +355,7 @@ pub(crate) fn read_image_desc(
     } else {
         (0.0, 0.0)
     };
-    Some(CheckedImageDesc {
-        ptr,
+    Some(CheckedImageDescFields {
         width,
         height,
         format,
@@ -356,10 +365,29 @@ pub(crate) fn read_image_desc(
     })
 }
 
+/// Reads an `HSD_ImageDesc` (including its relocated texel pointer) with archive bounds checks.
+pub(crate) fn read_image_desc(
+    data: &melee_data::archive::Archives,
+    d: DataRef,
+) -> Option<CheckedImageDesc> {
+    let f = read_image_desc_fields(data, d)?;
+    let ptr = data.ptr(d)?;
+    Some(CheckedImageDesc {
+        ptr,
+        width: f.width,
+        height: f.height,
+        format: f.format,
+        mipmap: f.mipmap,
+        min_lod: f.min_lod,
+        max_lod: f.max_lod,
+    })
+}
+
 /// Bounds-checked fields of an `HSD_TlutDesc`, shared between GPU texture warm-up and live drawing.
 pub(crate) struct CheckedTlutDesc {
     pub lut: Option<DataRef>,
     pub format: u32,
+    pub tlut_name: u32,
     pub n_entries: u16,
 }
 
@@ -375,6 +403,7 @@ pub(crate) fn read_tlut_desc(
     Some(CheckedTlutDesc {
         lut: data.ptr(t),
         format: data.u32(t.at(4)),
+        tlut_name: data.u32(t.at(8)),
         n_entries: data.u16(t.at(0xC)),
     })
 }

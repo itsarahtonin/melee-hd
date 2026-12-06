@@ -203,12 +203,12 @@ impl Ctx<'_> {
         let img = match p.idesc.0 {
             Some(ImageRef::Data(d)) => {
                 let data = self.data;
-                data.ptr(d).map(|ptr| Image {
-                    ptr: self.hsd.archive_bases.addr(self.space, data, ptr),
-                    width: data.u16(d.at(4)),
-                    height: data.u16(d.at(6)),
-                    format: data.u32(d.at(8)),
-                    mipmap: data.u32(d.at(0xC)) != 0,
+                super::read_image_desc(data, d).map(|desc| Image {
+                    ptr: self.hsd.archive_bases.addr(self.space, data, desc.ptr),
+                    width: desc.width,
+                    height: desc.height,
+                    format: desc.format,
+                    mipmap: desc.mipmap,
                     min_lod: 0.0,
                     max_lod: 0.0,
                 })
