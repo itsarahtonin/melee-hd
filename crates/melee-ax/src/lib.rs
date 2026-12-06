@@ -60,7 +60,6 @@ const AUXB_R: usize = 7;
 const AUXB_S: usize = 8;
 
 /// The microcode's state between command lists.
-#[derive(Clone)]
 pub struct Ax {
     crc: u32,
     /// The polyphase resampler's coefficients, when there are any (else it's linear).
@@ -69,6 +68,27 @@ pub struct Ax {
     compressor_pos: u32,
     /// Reusable buffer for command lists exceeding the 64-word inline stack array.
     heap_list: Vec<u16>,
+}
+
+impl Clone for Ax {
+    fn clone(&self) -> Self {
+        Self {
+            crc: self.crc,
+            coeffs: self.coeffs.clone(),
+            buffers: self.buffers,
+            compressor_pos: self.compressor_pos,
+            // Scratch buffer is not architectural DSP state; do not allocate on clones/restores.
+            heap_list: Vec::new(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.crc = source.crc;
+        self.coeffs.clone_from(&source.coeffs);
+        self.buffers = source.buffers;
+        self.compressor_pos = source.compressor_pos;
+        self.heap_list.clear();
+    }
 }
 
 fn be16(b: &[u8], at: usize) -> u16 {
@@ -936,5 +956,16 @@ mod tests {
             wrap_bus.mem[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
         }
         ax.run(&mut wrap_bus, 0, words.len() as u16);
+
+        // 7. Cloning `Ax` after running a >64-word command list must not allocate/copy `heap_list`.
+        let mut long_bus = CountingBus {
+            mem: vec![0u8; 0x200],
+            aram_reads: std::cell::Cell::new(0),
+        };
+        long_bus.mem[0..2].copy_from_slice(&0x000Fu16.to_be_bytes());
+        ax.run(&mut long_bus, 0, 70);
+        assert!(ax.heap_list.capacity() >= 70);
+        let cloned = ax.clone();
+        assert_eq!(cloned.heap_list.capacity(), 0);
     }
 }
