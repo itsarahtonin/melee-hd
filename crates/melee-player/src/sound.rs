@@ -533,9 +533,21 @@ pub fn power_on(setup: Setup, play: bool) -> Result<(Session, Option<Sound>), St
 }
 
 /// Starts the match, with its sound played on the output device when `play`.
+#[cfg(test)]
 pub fn start(
     settings: &Settings,
     play: bool,
+    load: &mut dyn FnMut(&str) -> DiscFile,
+) -> Result<(Match, Option<Sound>), String> {
+    start_cancellable(settings, play, None, load)
+}
+
+/// Starts the match, with its sound played on the output device when `play`, aborting before
+/// opening host audio if `cancel` is signalled.
+pub fn start_cancellable(
+    settings: &Settings,
+    play: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     load: &mut dyn FnMut(&str) -> DiscFile,
 ) -> Result<(Match, Option<Sound>), String> {
     let mut mixer = Mixer::new();
@@ -544,6 +556,9 @@ pub fn start(
     let mut m = Match::start_from(settings, load, &mut |game, _| {
         mixer.start(&mut game.audio, None);
     });
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err("cancelled".to_owned());
+    }
     if m.game.audio.clock.is_none() {
         eprintln!("no audio timeline: the match runs silent");
         m.game.audio.mix = None;

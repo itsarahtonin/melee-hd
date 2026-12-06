@@ -56,12 +56,18 @@ struct State {
     shown: Vec<Displayed>,
     /// The latest refresh phase and output period from the same valid vsync event.
     grid: Option<Grid>,
-    /// Present numbers `<= retired_through` predate a swapchain reconfigure/outdated recovery and
-    /// are ignored if their `wp_presentation_feedback` later fires on a newer commit.
+    /// Last present number registered via `presenting()`.
+    last_presenting: u64,
+    /// Present numbers `<= grid_reset_through` predate a monitor/refresh change and must not
+    /// repopulate `grid` from stale queued callbacks.
+    grid_reset_through: u64,
+    /// Present numbers `<= retired_through` predate a swapchain recreate (`Lost`) and are ignored
+    /// for frame attribution if their `wp_presentation_feedback` later fires on a newer commit.
     retired_through: u64,
-    /// Raw compositor timestamp `(tv_sec_hi, tv_sec_lo, tv_nsec)` of the last recorded commit,
-    /// used to coalesce duplicate feedback callbacks attached to the same `wl_surface.commit`.
-    last_commit_stamp: Option<(u32, u32, u32)>,
+    /// Raw compositor timestamp `(tv_sec_hi, tv_sec_lo, tv_nsec)` and highest present number
+    /// emitted for the last recorded commit, used to coalesce duplicate callbacks attached to the
+    /// same `wl_surface.commit` (including across separate `poll_into` dispatches).
+    last_commit: Option<((u32, u32, u32), u64)>,
 }
 
 impl State {
@@ -73,24 +79,45 @@ impl State {
         refresh: u32,
         vsync: bool,
     ) {
+        // Update the output refresh grid before retirement filtering so swapchain recovery never
+        // starves the grid, while gating against `grid_reset_through` so stale callbacks queued
+        // before a monitor move cannot restore the previous monitor's phase.
+        if number > self.grid_reset_through {
+            if refresh == 0 {
+                self.grid = None;
+            } else if vsync {
+                self.grid = Some(Grid {
+                    phase: at,
+                    period: Duration::from_nanos(u64::from(refresh)),
+                });
+            }
+        }
         if number <= self.retired_through {
             return;
         }
-        if refresh == 0 {
-            self.grid = None;
-        } else if vsync {
-            self.grid = Some(Grid {
-                phase: at,
-                period: Duration::from_nanos(u64::from(refresh)),
-            });
-        }
-        if self.last_commit_stamp == Some(stamp) {
-            if let Some(last) = self.shown.last_mut() {
-                last.number = last.number.max(number);
+        if let Some((prev_stamp, prev_num)) = self.last_commit
+            && prev_stamp == stamp
+        {
+            if number <= prev_num {
+                return;
+            }
+            self.last_commit = Some((stamp, number));
+            if let Some(last) = self.shown.last_mut()
+                && last.number == prev_num
+            {
+                last.number = number;
+            } else {
+                // Previous number was already drained by an earlier poll: emit the higher number
+                // so the newer present still receives its exact display timestamp.
+                self.shown.push(Displayed {
+                    number,
+                    at,
+                    exact: true,
+                });
             }
             return;
         }
-        self.last_commit_stamp = Some(stamp);
+        self.last_commit = Some((stamp, number));
         self.shown.push(Displayed {
             number,
             at,
@@ -141,6 +168,7 @@ impl Presentation {
 
     /// The window's present `n` comes next: its feedback is asked for.
     pub fn presenting(&mut self, n: u64) {
+        self.state.last_presenting = self.state.last_presenting.max(n);
         let qh = self.queue.handle();
         let _ = self.presentation.feedback(&self.surface, &qh, n);
         let _ = self.conn.flush();
@@ -152,18 +180,21 @@ impl Presentation {
         out.append(&mut self.state.shown);
     }
 
-    /// Clears the cached refresh grid after a monitor or refresh-rate change.
+    /// Clears the cached refresh grid after a monitor or refresh-rate change and ignores
+    /// pre-change presents when rebuilding it so old monitor timings cannot repopulate the grid.
     pub fn reset_grid(&mut self) {
         self.state.grid = None;
+        self.state.grid_reset_through = self
+            .state
+            .grid_reset_through
+            .max(self.state.last_presenting);
     }
 
     /// Retires pending feedback requests up through `up_to` after swapchain reconfiguration or
-    /// `Outdated`/`Lost` recovery so an uncommitted prior request cannot label a later commit.
+    /// `Lost` recovery so an uncommitted prior request cannot label a later commit. Already-
+    /// delivered `shown` completions are kept so valid latency records are not discarded.
     pub fn retire_pending(&mut self, up_to: u64) {
         self.state.retired_through = self.state.retired_through.max(up_to);
-        self.state
-            .shown
-            .retain(|d| d.number > self.state.retired_through);
     }
 
     /// The output's refreshes, from the latest frame shown at one.
@@ -271,21 +302,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicate_commit_feedback_coalesces_to_newest_and_retired_ids_are_dropped() {
+    fn duplicate_commit_feedback_coalesces_across_polls_and_reset_grid_gates_stale_callbacks() {
         let mut s = State::default();
         let t0 = Instant::now();
-        // Uncommitted present 1 and replacement present 2 share one commit timestamp.
+        // Same-poll duplicate commit coalesces to newest number.
         s.record_presented(1, (100, 0, 500), t0, 16_666_667, true);
         s.record_presented(2, (100, 0, 500), t0, 16_666_667, true);
         assert_eq!(s.shown.len(), 1);
         assert_eq!(s.shown[0].number, 2);
 
-        // Retiring through 3 suppresses late callbacks from <= 3.
-        s.retired_through = 3;
-        s.record_presented(3, (100, 0, 900), t0, 16_666_667, true);
+        // Drain between duplicate callbacks: a higher number for the same commit still emits.
+        s.shown.clear();
+        s.record_presented(3, (100, 0, 500), t0, 16_666_667, true);
         assert_eq!(s.shown.len(), 1);
-        s.record_presented(4, (100, 0, 900), t0, 16_666_667, true);
-        assert_eq!(s.shown.len(), 2);
-        assert_eq!(s.shown[1].number, 4);
+        assert_eq!(s.shown[0].number, 3);
+        // Older/equal duplicate after drain is suppressed.
+        s.record_presented(2, (100, 0, 500), t0, 16_666_667, true);
+        assert_eq!(s.shown.len(), 1);
+
+        // Monitor move clears grid and gates stale callbacks <= grid_reset_through.
+        s.grid = None;
+        s.grid_reset_through = 5;
+        s.record_presented(5, (100, 0, 700), t0, 16_666_667, true);
+        assert!(
+            s.grid.is_none(),
+            "stale pre-move callback must not restore old grid"
+        );
+        s.record_presented(6, (100, 0, 900), t0, 8_333_333, true);
+        assert_eq!(s.grid.unwrap().period, Duration::from_nanos(8_333_333));
+
+        // Retiring through 7 skips frame emission for 7 while still allowing grid refresh (> 5).
+        s.retired_through = 7;
+        let before_len = s.shown.len();
+        s.record_presented(7, (100, 1, 100), t0, 6_944_444, true);
+        assert_eq!(s.shown.len(), before_len);
+        assert_eq!(s.grid.unwrap().period, Duration::from_nanos(6_944_444));
     }
 }

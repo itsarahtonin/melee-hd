@@ -30,7 +30,7 @@
 //! Drawing ahead writes nothing: the second match is a match's own session ([`second_match`]
 //! refuses a console's, which would record a session, and turns off whatever records), muted.
 
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::Args;
@@ -59,18 +59,56 @@ pub fn ticks() -> u32 {
         .unwrap_or(TICKS)
 }
 
-/// The replay's place, as the drawing ahead keeps ahead of it: the time since its first frame, at
-/// Melee's 60 ticks a second (the window plays a replay at that pace from its first frame).
+/// The replay's actual playback position and pause state, updated by the player loop so pausing,
+/// seeking, or changing playback speed never causes draw-ahead to drift on wall-clock time.
+#[derive(Default)]
+struct PaceState {
+    playing: Option<u32>,
+    paused: bool,
+    cancelled: bool,
+}
+
 #[derive(Default)]
 struct Pace {
-    started: OnceLock<Instant>,
+    state: Mutex<PaceState>,
+    wake: Condvar,
 }
 
 impl Pace {
-    /// The tick the replay is at, none before its first frame.
-    fn playing(&self) -> Option<u32> {
-        let t = self.started.get()?;
-        Some((t.elapsed().as_secs_f64() * crate::TICK_RATE) as u32)
+    fn start(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.playing.is_none() {
+            s.playing = Some(0);
+            self.wake.notify_all();
+        }
+    }
+
+    fn set(&self, tick: u32, paused: bool) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.playing != Some(tick) || s.paused != paused {
+            s.playing = Some(tick);
+            s.paused = paused;
+            self.wake.notify_all();
+        }
+    }
+
+    fn cancel(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.cancelled = true;
+        self.wake.notify_all();
+    }
+
+    fn snapshot(&self) -> (Option<u32>, bool) {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (s.playing, s.paused)
+    }
+
+    /// Waits while `step_at` still says [`Step::Wait`] and the thread is not cancelled.
+    fn wait_while_far_ahead(&self, tick: u32, catching: bool) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !s.cancelled && step_at(tick, s.playing, s.paused, catching) == Step::Wait {
+            s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -85,13 +123,22 @@ enum Step {
     Wait,
 }
 
-/// The drawing ahead's next step at `tick`, the replay at `playing`, `catching` up already.
-fn step_at(tick: u32, playing: Option<u32>, catching: bool) -> Step {
+/// The drawing ahead's next step at `tick`, the replay at `playing` (with `paused`), `catching`
+/// up already.
+fn step_at(tick: u32, playing: Option<u32>, paused: bool, catching: bool) -> Step {
     let Some(at) = playing else {
         return Step::Draw;
     };
     let lead = tick.saturating_sub(at);
-    if tick < at + MIN_LEAD || (catching && lead < LEAD) {
+    if paused {
+        if tick < at {
+            Step::Catch
+        } else if lead > MAX_LEAD {
+            Step::Wait
+        } else {
+            Step::Draw
+        }
+    } else if tick < at.saturating_add(MIN_LEAD) || (catching && lead < LEAD) {
         Step::Catch
     } else if lead > MAX_LEAD {
         Step::Wait
@@ -124,12 +171,18 @@ impl Ahead {
     pub fn take(&self) -> Take {
         match self.own.try_recv() {
             Ok(r) => {
-                let _ = self.pace.started.set(Instant::now());
+                self.pace.start();
                 Take::Ready(Box::new(r))
             }
             Err(mpsc::TryRecvError::Empty) => Take::Waiting,
             Err(mpsc::TryRecvError::Disconnected) => Take::Failed,
         }
+    }
+
+    /// Updates the replay's current playback tick and pause state so draw-ahead stays aligned with
+    /// real playback instead of drifting with wall-clock time.
+    pub fn set_playback(&self, tick: u32, paused: bool) {
+        self.pace.set(tick, paused);
     }
 
     /// The meter at `now`, once the wait has lasted [`crate::progress::SHOW_AFTER`]: a spinner,
@@ -154,6 +207,7 @@ impl Ahead {
 impl Drop for Ahead {
     fn drop(&mut self) {
         self.progress.cancel();
+        self.pace.cancel();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -223,25 +277,40 @@ pub fn start(
                         crate::pipelines::warm_with(own_ref, None, loaded);
                     }
                     let start = Instant::now();
-                    let (made, of) =
-                        own_ref.finish_specialized_within(crate::pipelines::SAVED_LIST_WAIT);
+                    let deadline = start + crate::pipelines::SAVED_LIST_WAIT;
+                    let (mut made, mut of) = (0, 0);
+                    while !p.cancelled() {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let slice = remaining.min(Duration::from_millis(50));
+                        (made, of) = own_ref.finish_specialized_within(slice);
+                        if made == of {
+                            break;
+                        }
+                    }
                     if of > 0 {
                         eprintln!(
                             "specialized pipelines: {made} of {of} made in {:.0} ms before the first frame",
                             start.elapsed().as_secs_f64() * 1000.0
                         );
                     }
-                    if made == of || !draws {
+                    if p.cancelled() || made == of || !draws {
                         return (None, None);
                     }
                 }
+                if p.cancelled() {
+                    return (None, None);
+                }
                 ahead.draw_ahead();
                 let start = Instant::now();
+                let cancel = p.cancel_flag();
                 // A panic drawing ahead (the second match's) leaves the window's match to make its
                 // own pipelines: the renderer is given back whatever happens.
                 let opened = second.and_then(|a| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        Drawer::new(&a, seeded, own_ref, ahead, (one_thread, fast))
+                        Drawer::new(&a, seeded, own_ref, ahead, (one_thread, fast), &cancel)
                     }))
                     .unwrap_or_else(|p| Err(crate::panic_text(&p)))
                 });
@@ -305,7 +374,8 @@ pub fn start(
             let mut catching = false;
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 while d.tick < lookahead && !p.cancelled() {
-                    let step = step_at(d.tick, paced.playing(), catching);
+                    let (playing, paused) = paced.snapshot();
+                    let step = step_at(d.tick, playing, paused, catching);
                     catching = step == Step::Catch;
                     let goes_on = match step {
                         Step::Draw => d.step(true),
@@ -314,7 +384,7 @@ pub fn start(
                             d.step(false)
                         }
                         Step::Wait => {
-                            std::thread::sleep(Duration::from_millis(20));
+                            paced.wait_while_far_ahead(d.tick, catching);
                             true
                         }
                     };
@@ -365,11 +435,12 @@ impl Drawer {
         own: &mut melee_gpu::Renderer,
         mut renderer: melee_gpu::Renderer,
         (one_thread, fast): (bool, bool),
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Drawer, String> {
         // A match's own session: never a power-on, which would record a session of its own.
         let session = match seeded {
             Some(s) if s.is_match() => s,
-            _ => crate::Session::start(args)?,
+            _ => crate::Session::start_cancellable(args, cancel)?,
         };
         if fast {
             renderer.share_transforms(own);
@@ -467,17 +538,33 @@ mod tests {
 
     /// The drawing ahead keeps ahead of the replay: it draws before the replay starts and while
     /// it's at least a second ahead; nearer, it plays without drawing until it's two seconds
-    /// ahead; past twenty, it waits.
+    /// ahead; past twenty, it waits. When paused, it stays aligned with the real playhead instead
+    /// of drifting into `Catch` on wall-clock time.
     #[test]
     fn the_drawing_ahead_keeps_ahead_of_the_replay() {
-        assert_eq!(step_at(500, None, false), Step::Draw);
-        assert_eq!(step_at(500, Some(100), false), Step::Draw);
-        assert_eq!(step_at(150, Some(100), false), Step::Catch);
-        assert_eq!(step_at(50, Some(100), false), Step::Catch);
-        assert_eq!(step_at(100 + LEAD - 1, Some(100), true), Step::Catch);
-        assert_eq!(step_at(100 + LEAD, Some(100), true), Step::Draw);
-        assert_eq!(step_at(100 + MIN_LEAD + 1, Some(100), false), Step::Draw);
-        assert_eq!(step_at(100 + MAX_LEAD + 1, Some(100), false), Step::Wait);
+        assert_eq!(step_at(500, None, false, false), Step::Draw);
+        assert_eq!(step_at(500, Some(100), false, false), Step::Draw);
+        assert_eq!(step_at(150, Some(100), false, false), Step::Catch);
+        assert_eq!(step_at(50, Some(100), false, false), Step::Catch);
+        assert_eq!(step_at(100 + LEAD - 1, Some(100), false, true), Step::Catch);
+        assert_eq!(step_at(100 + LEAD, Some(100), false, true), Step::Draw);
+        assert_eq!(
+            step_at(100 + MIN_LEAD + 1, Some(100), false, false),
+            Step::Draw
+        );
+        assert_eq!(
+            step_at(100 + MAX_LEAD + 1, Some(100), false, false),
+            Step::Wait
+        );
+        // Paused at tick 100: ticks at or ahead of 100 draw up to MAX_LEAD, then wait (never Catch).
+        assert_eq!(step_at(100, Some(100), true, false), Step::Draw);
+        assert_eq!(step_at(120, Some(100), true, false), Step::Draw);
+        assert_eq!(
+            step_at(100 + MAX_LEAD + 1, Some(100), true, false),
+            Step::Wait
+        );
+        // Paused after seeking ahead to 500: ticks behind the playhead catch up without drawing.
+        assert_eq!(step_at(120, Some(500), true, false), Step::Catch);
     }
 
     #[test]

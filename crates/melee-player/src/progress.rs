@@ -50,7 +50,7 @@ struct Shared {
     what: Mutex<String>,
     /// The fraction done, as an `f32`'s bits; [`UNKNOWN`] when the job can't tell.
     fraction: AtomicU64,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
 }
 
 /// [`Shared::fraction`] for a job that can't tell how far it has come.
@@ -96,12 +96,19 @@ impl Progress {
 
     /// Asks the job to stop.
     pub fn cancel(&self) {
-        self.0.cancel.store(true, Relaxed);
+        self.0
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether the job was asked to stop.
     pub fn cancelled(&self) -> bool {
-        self.0.cancel.load(Relaxed)
+        self.0.cancel.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Shared atomic cancellation flag tied to [`Progress::cancel`].
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0.cancel)
     }
 }
 

@@ -464,6 +464,9 @@ struct App {
     /// Cancelled background replay boot jobs kept until their threads finish so repeated
     /// cancellations cannot stack unboundedly or escape shutdown joins.
     retired_boots: Vec<BootJob>,
+    /// A replay boot queued while two cancelled boots are still winding down, launched
+    /// non-blockingly in `about_to_wait` once a retired boot finishes.
+    pending_replay_boot: Option<std::path::PathBuf>,
     /// When that power-on started, for its meter.
     boot_started: Instant,
     /// The renderer for the console that power-on makes, made as it starts so its pipelines are
@@ -1612,6 +1615,7 @@ impl App {
         if self.max_ticks.is_some_and(|n| self.ticks >= n) {
             session.ended = true;
         }
+        self.sync_ahead_playback();
         if tick != self.jit.tick() {
             // A game sped up (Lightning Melee) runs its engine ticks more often: Melee's clock
             // follows from the next tick, and the frames between ticks too.
@@ -1713,10 +1717,11 @@ impl App {
         paced: bool,
     ) -> u64 {
         let device = &self.gpu.device;
+        let queue = &self.gpu.queue;
         let g = self
             .gpu_done
-            .get_or_insert_with(|| present::GpuDone::new(device));
-        let id = g.watch(shown.submission.clone());
+            .get_or_insert_with(|| present::GpuDone::new(device, queue));
+        let id = g.watch();
         if let Some(t) = target {
             self.on_screen.sent(shown.number, t, paced);
         }
@@ -2891,6 +2896,7 @@ impl App {
 
     /// Signals cancellation and joins the active boot thread plus any retired cancelled boots.
     fn join_all_boots(&mut self) {
+        self.pending_replay_boot = None;
         if let Some(job) = self.booting.take() {
             job.cancel();
             let _ = job.join();
@@ -2900,6 +2906,17 @@ impl App {
         }
         for job in self.retired_boots.drain(..) {
             let _ = job.join();
+        }
+    }
+
+    /// Synchronizes the background draw-ahead thread with the replay's real playback tick and
+    /// pause state so pausing, seeking, or speed changes never drift on wall-clock time.
+    fn sync_ahead_playback(&self) {
+        if let Some(ahead) = &self.ahead {
+            let paused = self.panel_pauses()
+                || self.viewer.as_ref().is_some_and(|v| !v.plays())
+                || self.ended();
+            ahead.set_playback(self.ticks.min(u64::from(u32::MAX)) as u32, paused);
         }
     }
 
@@ -2981,6 +2998,7 @@ impl App {
     fn power_off(&mut self) {
         self.drain_loading();
         self.join_all_boots();
+        self.ahead = None;
         self.next_renderer = None;
         self.drop_viewer();
         self.paced.clear();
@@ -3039,6 +3057,7 @@ impl App {
         if self.panel_was_paused {
             self.live.reset_pacing_gap();
         }
+        self.sync_ahead_playback();
         if let Some(s) = &self.shown {
             s.window.request_redraw();
         }
@@ -3141,6 +3160,7 @@ impl App {
             // Through a scene's load the frame held shows again, not the panel over it.
             self.show_again();
         }
+        self.sync_ahead_playback();
         self.sync_cursor(Instant::now());
     }
 
@@ -3781,6 +3801,15 @@ impl App {
         if self.booting.is_some() {
             return;
         }
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        if self.pending_replay_boot.is_some() {
+            self.replay = Some(name);
+            self.pending_replay_boot = Some(path);
+            return;
+        }
         if self.replay.is_some() {
             self.drain_loading();
             self.drop_session();
@@ -3799,13 +3828,32 @@ impl App {
                 self.set_aside();
             }
         }
-        let name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
+        self.replay = Some(name);
+        if let Some(f) = &mut self.front {
+            f.panel.halted = false;
+            f.panel.stop = None;
+            f.panel.message = None;
+        }
+        self.reap_retired_boots();
+        self.boot_started = Instant::now();
+        // Bound concurrent cancelled replay loaders without blocking the UI thread: if two
+        // cancelled boots are still winding down, queue this replay and launch it in
+        // `about_to_wait` once a retired boot finishes.
+        if self.retired_boots.len() >= 2 {
+            for job in &self.retired_boots {
+                job.cancel();
+            }
+            self.pending_replay_boot = Some(path);
+            return;
+        }
+        self.spawn_replay_boot(path);
+    }
+
+    /// Spawns the background thread that loads `path` for the currently active `self.replay`.
+    fn spawn_replay_boot(&mut self, path: std::path::PathBuf) {
         eprintln!("playing the replay {}", path.display());
         let mut args = self.args.clone();
-        args.replay = Some(path.clone());
+        args.replay = Some(path);
         args.power_on = false;
         args.inputs = None;
         // Melee's output device plays the replay's sound (`sound::hand_over`) when Melee is set
@@ -3819,21 +3867,6 @@ impl App {
         {
             args.mute = true;
         }
-        self.replay = Some(name);
-        if let Some(f) = &mut self.front {
-            f.panel.halted = false;
-            f.panel.stop = None;
-            f.panel.message = None;
-        }
-        self.reap_retired_boots();
-        // Bound concurrent cancelled replay loaders: if two cancelled boots are still winding
-        // down, wait for the oldest one before launching another heavy disc/archive load.
-        while self.retired_boots.len() >= 2 {
-            let oldest = self.retired_boots.remove(0);
-            oldest.cancel();
-            let _ = oldest.join();
-        }
-        self.boot_started = Instant::now();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_worker = std::sync::Arc::clone(&cancel);
         let handle = std::thread::Builder::new()
@@ -3843,6 +3876,12 @@ impl App {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     Session::start_cancellable(&args, &cancel_worker)
                 })) {
+                    Ok(Ok(s)) if cancel_worker.load(std::sync::atomic::Ordering::Acquire) => {
+                        // Drop the cancelled session on the worker thread so audio/resource
+                        // teardown never blocks the UI thread during `reap_retired_boots`.
+                        drop(s);
+                        Err(("cancelled".to_owned(), None))
+                    }
                     Ok(r) => r.map_err(|e| (e, None)),
                     Err(p) => Err((panic_text(&p), report::take_last())),
                 }
@@ -3890,6 +3929,7 @@ impl App {
 
     /// Ends the session playing (a replay's) and lets its renderer go.
     fn drop_session(&mut self) {
+        self.ahead = None;
         self.drop_viewer();
         self.paced.clear();
         self.pending = None;
@@ -3936,6 +3976,7 @@ impl App {
         }
         // A replay still loading is cancelled and retained until its thread finishes so it never
         // detaches or escapes shutdown joins.
+        self.pending_replay_boot = None;
         if let Some(job) = self.booting.take() {
             job.cancel();
             self.retired_boots.push(job);
@@ -4264,6 +4305,7 @@ impl App {
         if !plays {
             self.show_still_if_unchanged();
         }
+        self.sync_ahead_playback();
         if let Some(s) = &self.shown {
             s.window.request_redraw();
         }
@@ -4445,6 +4487,7 @@ impl App {
                 viewer::RewindStep::Busy => return Some(ControlFlow::Poll),
                 viewer::RewindStep::Frame(f) => {
                     self.ticks -= 1;
+                    self.sync_ahead_playback();
                     if !f.draws.is_empty() {
                         self.draw_frame(&f.draws, now, None);
                     }
@@ -4533,6 +4576,7 @@ impl App {
                         self.viewer_sound();
                         self.show_still_if_unchanged();
                     }
+                    self.sync_ahead_playback();
                     if let Some(s) = &self.shown {
                         s.window.request_redraw();
                     }
@@ -4541,6 +4585,7 @@ impl App {
             }
             if Instant::now() >= until {
                 // A long seek shows how far it's got.
+                self.sync_ahead_playback();
                 self.show_still_if_unchanged();
                 return false;
             }
@@ -4556,12 +4601,13 @@ impl App {
             return f.ahead.view(now);
         }
         let paneled = self.front.as_ref().is_some_and(|f| f.panel.open);
-        (self.booting.is_some() && !paneled && progress::shown(self.boot_started, now)).then(|| {
-            progress::View {
-                what: text::Text::StartingMelee.get().to_owned(),
-                fraction: None,
-                cancelable: false,
-            }
+        ((self.booting.is_some() || self.pending_replay_boot.is_some())
+            && !paneled
+            && progress::shown(self.boot_started, now))
+        .then(|| progress::View {
+            what: text::Text::StartingMelee.get().to_owned(),
+            fraction: None,
+            cancelable: false,
         })
     }
 
@@ -5035,6 +5081,12 @@ impl ApplicationHandler for App {
         // being made (on a cold first run they take longer than the boot): its first frames are
         // built on the CPU meanwhile rather than wait (`melee_gpu::Renderer::cpu_frame`).
         self.reap_retired_boots();
+        if self.booting.is_none()
+            && self.retired_boots.len() < 2
+            && let Some(path) = self.pending_replay_boot.take()
+        {
+            self.spawn_replay_boot(path);
+        }
         if self.booting.as_ref().is_some_and(BootJob::is_finished) {
             let r = (self.booting.take().expect("the power-on").join())
                 .unwrap_or_else(|p| Err((format!("Melee stopped: {}", panic_text(&p)), None)));
@@ -5080,6 +5132,7 @@ impl ApplicationHandler for App {
                 self.start_script();
                 self.start_clock();
                 self.start_pacing(self.args.high_refresh);
+                self.sync_ahead_playback();
             }
             Some(ahead::Take::Failed) => {
                 eprintln!(
@@ -5278,6 +5331,7 @@ impl ApplicationHandler for App {
             v.show_bar();
             eprintln!("the replay ended: it stays on its last frame");
             self.viewer_hold(true);
+            self.sync_ahead_playback();
             self.show_still_if_unchanged();
         }
         if self.viewer.as_ref().is_some_and(|v| v.finished) && !paneled {
@@ -5325,7 +5379,7 @@ impl ApplicationHandler for App {
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + progress::FRAME));
             return;
         }
-        if self.booting.is_some() || self.first.is_some() {
+        if self.booting.is_some() || self.pending_replay_boot.is_some() || self.first.is_some() {
             // The window stays black while the console powers on, or a command line's match
             // waits for its first frames, with a meter when that's slow.
             event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -5786,6 +5840,7 @@ fn run(
         early_window,
         booting: None,
         retired_boots: Vec::new(),
+        pending_replay_boot: None,
         boot_started: Instant::now(),
         next_renderer: None,
         first: None,

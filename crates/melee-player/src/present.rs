@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use melee_render::frame::GAME_ASPECT;
@@ -1558,7 +1558,6 @@ impl Shown {
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface_retry_at = None;
-                self.feedback.retire_pending(self.presents);
                 let size = self.window.inner_size();
                 if size.width == 0 || size.height == 0 {
                     return None;
@@ -1720,22 +1719,21 @@ impl Shown {
         self.blit.encode(gpu, &mut encoder, shown, &view, w, h);
         let now = Instant::now();
         let notice = (self.blit.notice(now)).or_else(|| start_notice(now).map(str::to_owned));
-        let submission = if scan.is_none() && notice.is_none() && over.is_none() {
+        if scan.is_none() && notice.is_none() && over.is_none() {
             self.notice = None;
             let resolved = gpu.timer.as_ref().map(|t| t.end_frame_into(&mut encoder));
-            let submission = {
+            {
                 let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-                gpu.queue.submit([encoder.finish()])
-            };
+                gpu.queue.submit([encoder.finish()]);
+            }
             if let Some(r) = resolved {
                 r.map();
             }
-            submission
         } else {
-            let mut submission = Some({
+            {
                 let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-                gpu.queue.submit([encoder.finish()])
-            });
+                gpu.queue.submit([encoder.finish()]);
+            }
             if let Some((scan, meta)) = scan {
                 let [x, y, vw, vh] = picture(w, h).map(|v| v.round() as u32);
                 let blit = &self.blit;
@@ -1743,7 +1741,6 @@ impl Shown {
                     blit.draw(gpu, shown, ring, w, h);
                 };
                 scan.record(gpu, &out.texture, self.copyable, fill, [x, y, vw, vh], meta);
-                submission = None;
             }
             match notice {
                 Some(line) => {
@@ -1754,206 +1751,186 @@ impl Shown {
                         p.clear = false;
                         p
                     });
-                    submission = Some(draw_notice(painter, gpu, &line, &view, w, h, scale));
+                    let _ = draw_notice(painter, gpu, &line, &view, w, h, scale);
                 }
                 None => self.notice = None,
             }
-            if let Some(over) = over
-                && let Some(sub) = over(&view, w, h)
-            {
-                submission = Some(sub);
+            if let Some(over) = over {
+                let _ = over(&view, w, h);
             }
             gpu.end_frame();
-            submission.unwrap_or_else(|| {
-                let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
-                gpu.queue.submit(std::iter::empty())
-            })
-        };
+        }
         let number = self.queue_present(gpu, out);
         Some(Presented {
             acquire,
             acquired,
             presented: Instant::now(),
-            submission,
             number,
         })
     }
 }
 
 /// A frame shown: how long the swap chain's next image took to come, when it came, when the
-/// present call returned, the submission the GPU finishes the frame with, and the window's
-/// number for the present, which the feedback names it by ([`Shown::displayed`]).
+/// present call returned, and the window's number for the present, which the feedback names it
+/// by ([`Shown::displayed`]).
 pub struct Presented {
     pub acquire: Duration,
     pub acquired: Instant,
     pub presented: Instant,
-    pub submission: wgpu::SubmissionIndex,
     pub number: u64,
 }
 
-/// When the GPU finishes frames: a thread waits for each frame's last submission and notes the
-/// time, which the just-in-time tick takes as the frame being ready for its refresh. It starts
-/// waiting only after the frame is presented (wgpu's present takes a lock a wait holds). On GL
-/// there's no thread: a thread touching the device waits on GL's one context lock, which a
-/// pipeline compiling on the drawing thread holds for seconds and wgpu gives up on after one
-/// (`melee_gpu::needs::serial`), so [`GpuDone::finished`] asks without waiting instead, each time
-/// it's called, and a frame is done when it's first found so.
+/// When the GPU finishes frames: each watched frame registers a `Queue::on_submitted_work_done`
+/// completion callback, and on non-serial backends a background worker drives callbacks with
+/// non-blocking `Device::poll(PollType::Poll)` (avoiding `PollType::Wait`'s `snatchable_lock`
+/// read-lock stall against `Queue::present` and DX12's per-probe Win32 event creation) while
+/// holding one watchdog guard per oldest outstanding submission. On GL (`melee_gpu::needs::serial`)
+/// there is no worker thread; [`GpuDone::finished_into`] polls non-blockingly on the caller thread.
 pub struct GpuDone {
-    send: Option<mpsc::Sender<(u64, wgpu::SubmissionIndex)>>,
+    queue: wgpu::Queue,
+    tell: mpsc::Sender<(u64, Instant)>,
     done: mpsc::Receiver<(u64, Instant)>,
+    completed_id: Arc<AtomicU64>,
+    wake: Arc<(Mutex<GpuDoneWake>, Condvar)>,
     next: u64,
-    stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// On GL: the device, and the frames watched not yet found done, oldest first.
-    asked: Option<(wgpu::Device, Mutex<Watched>)>,
+    /// On GL (`needs::serial`): the device polled non-blockingly inside `finished_into`.
+    serial_device: Option<wgpu::Device>,
 }
 
-/// Frames watched and not yet found done, by their numbers, oldest first.
-type Watched = std::collections::VecDeque<(u64, wgpu::SubmissionIndex)>;
+#[derive(Default)]
+struct GpuDoneWake {
+    pending: VecDeque<u64>,
+    stop: bool,
+}
 
 impl GpuDone {
-    pub fn new(device: &wgpu::Device) -> GpuDone {
-        let (send, frames) = mpsc::channel::<(u64, wgpu::SubmissionIndex)>();
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> GpuDone {
         let (tell, done) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let completed_id = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new((Mutex::new(GpuDoneWake::default()), Condvar::new()));
         if melee_gpu::needs::serial(device) {
             return GpuDone {
-                send: None,
+                queue: queue.clone(),
+                tell,
                 done,
+                completed_id,
+                wake,
                 next: 0,
-                stop,
                 thread: None,
-                asked: Some((device.clone(), Mutex::default())),
+                serial_device: Some(device.clone()),
             };
         }
         let device = device.clone();
-        let stopping = stop.clone();
+        let completed = Arc::clone(&completed_id);
+        let wake_worker = Arc::clone(&wake);
         let thread = std::thread::Builder::new()
             .name("gpu-done".into())
             .spawn(move || {
-                // Poll non-blockingly (`timeout: Some(Duration::ZERO)`) on a short bounded cadence
-                // rather than blocking inside `Device::poll(PollType::Wait)`: wgpu-core holds
-                // `device.snatchable_lock.read()` across the fence wait while `Queue::present`
-                // needs `snatchable_lock.write()`, which would stall present N+1 behind frame N on
-                // Vulkan, DX12, and Metal.
-                const POLL_CADENCE: Duration = Duration::from_micros(500);
-                let mut pending = VecDeque::<(u64, wgpu::SubmissionIndex)>::new();
+                // Drive `on_submitted_work_done` callbacks with non-blocking `PollType::Poll`:
+                // skips `raw().wait(...)` completely (no Win32 event creation on DX12 and no
+                // blocking hold of wgpu-core's `snatchable_lock.read()` against `Queue::present`).
+                const POLL_CADENCE: Duration = Duration::from_micros(200);
+                let mut state = wake_worker.0.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if stopping.load(Ordering::Acquire) {
+                    while state.pending.is_empty() && !state.stop {
+                        state = wake_worker.1.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if state.stop {
                         return;
                     }
-                    if pending.is_empty() {
-                        match frames.recv() {
-                            Ok(item) => pending.push_back(item),
-                            Err(_) => return,
-                        }
-                    }
-                    while let Ok(item) = frames.try_recv() {
-                        pending.push_back(item);
-                    }
+                    let oldest_id = *state.pending.front().expect("non-empty pending");
+                    drop(state);
                     // Hold one outer watchdog guard for the oldest outstanding submission across
-                    // zero-timeout retries so a wedged GPU still trips the watchdog while
-                    // releasing wgpu's snatch lock between polls.
+                    // poll retries so a wedged GPU still trips the watchdog while releasing wgpu's
+                    // snatch lock between polls.
                     let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::DevicePoll);
-                    let mut head_done = false;
-                    while !head_done {
-                        if stopping.load(Ordering::Acquire) {
+                    loop {
+                        if completed.load(Ordering::Acquire) >= oldest_id {
+                            break;
+                        }
+                        match melee_gpu::lost::poll(&device, wgpu::PollType::Poll) {
+                            Ok(_) => {}
+                            Err(melee_gpu::lost::Failed::Lost) => return,
+                            Err(melee_gpu::lost::Failed::Poll(_)) => break,
+                        }
+                        if completed.load(Ordering::Acquire) >= oldest_id {
+                            break;
+                        }
+                        let guard = wake_worker.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.stop {
                             return;
                         }
-                        let Some(&(id, ref index)) = pending.front() else {
-                            break;
-                        };
-                        let waited = melee_gpu::lost::poll(
-                            &device,
-                            wgpu::PollType::Wait {
-                                submission_index: Some(index.clone()),
-                                timeout: Some(Duration::ZERO),
-                            },
-                        );
-                        match waited {
-                            Ok(_) => {
-                                pending.pop_front();
-                                if tell.send((id, Instant::now())).is_err() {
-                                    return;
-                                }
-                                head_done = true;
-                            }
-                            // A lost device ends the thread: no frame finishes on it.
-                            Err(melee_gpu::lost::Failed::Lost) => return,
-                            Err(melee_gpu::lost::Failed::Poll(wgpu::PollError::Timeout)) => {
-                                while let Ok(item) = frames.try_recv() {
-                                    pending.push_back(item);
-                                }
-                                std::thread::sleep(POLL_CADENCE);
-                            }
-                            Err(melee_gpu::lost::Failed::Poll(_)) => {
-                                pending.pop_front();
-                                head_done = true;
-                            }
+                        let (guard, _) = wake_worker
+                            .1
+                            .wait_timeout(guard, POLL_CADENCE)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if guard.stop {
+                            return;
                         }
+                    }
+                    state = wake_worker.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let done_up_to = completed.load(Ordering::Acquire).max(oldest_id);
+                    while state.pending.front().is_some_and(|&id| id <= done_up_to) {
+                        state.pending.pop_front();
                     }
                 }
             })
             .expect("the GPU timing thread");
         GpuDone {
-            send: Some(send),
+            queue: queue.clone(),
+            tell,
             done,
+            completed_id,
+            wake,
             next: 0,
-            stop,
             thread: Some(thread),
-            asked: None,
+            serial_device: None,
         }
     }
 
-    /// Notes when the GPU finishes `submission`: the frame's number, for
+    /// Notes when the GPU finishes all work submitted up to this frame: the frame's number, for
     /// [`GpuDone::finished_into`].
-    pub fn watch(&mut self, submission: wgpu::SubmissionIndex) -> u64 {
+    pub fn watch(&mut self) -> u64 {
         self.next += 1;
-        if let Some(s) = &self.send {
-            let _ = s.send((self.next, submission));
-        } else if let Some((_, frames)) = &self.asked {
-            frames
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back((self.next, submission));
+        let id = self.next;
+        let tell = self.tell.clone();
+        let completed = Arc::clone(&self.completed_id);
+        let wake = Arc::clone(&self.wake);
+        self.queue.on_submitted_work_done(move || {
+            let now = Instant::now();
+            completed.fetch_max(id, Ordering::Release);
+            let _ = tell.send((id, now));
+            wake.1.notify_one();
+        });
+        if self.thread.is_some() {
+            let mut state = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending.push_back(id);
+            drop(state);
+            self.wake.1.notify_one();
         }
-        self.next
+        id
     }
 
     /// Drains the frames finished since the last call into `out`, reusing its allocation.
     pub fn finished_into(&self, out: &mut Vec<(u64, Instant)>) {
         out.clear();
-        let Some((device, frames)) = &self.asked else {
-            out.extend(self.done.try_iter());
-            return;
-        };
-        // The GPU finishes submissions in order: the first not done ends the search.
-        let mut frames = frames.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some((id, index)) = frames.front() {
-            let finished = melee_gpu::lost::poll(
-                device,
-                wgpu::PollType::Wait {
-                    submission_index: Some(index.clone()),
-                    timeout: Some(Duration::ZERO),
-                },
-            )
-            .is_ok();
-            if !finished {
-                break;
-            }
-            out.push((*id, Instant::now()));
-            frames.pop_front();
+        if let Some(device) = &self.serial_device {
+            let _ = melee_gpu::lost::poll(device, wgpu::PollType::Poll);
         }
+        out.extend(self.done.try_iter());
     }
 }
 
 impl Drop for GpuDone {
     fn drop(&mut self) {
-        // The thread ends with its channel. It's waited for (a second at most, its wait's
-        // timeout) because it holds the device, whose last reference mustn't drop while the
-        // process exits: on Linux NVIDIA's driver crashes there.
-        self.stop.store(true, Ordering::Release);
-        self.send = None;
+        // Wake and join the worker thread before dropping the device: on Linux NVIDIA's driver
+        // crashes if the last device reference drops while the process exits.
+        {
+            let mut state = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.stop = true;
+        }
+        self.wake.1.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

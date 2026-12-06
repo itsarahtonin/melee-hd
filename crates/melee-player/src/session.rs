@@ -643,6 +643,7 @@ impl Session {
         Ok(s)
     }
 
+    #[cfg(test)]
     pub(crate) fn start(a: &Args) -> Result<Session, String> {
         Session::start_with_disc_arg(a, None)
     }
@@ -768,7 +769,13 @@ impl Session {
         if cancelled() {
             return Err("cancelled".into());
         }
-        let mut s = Session::begin(&disc, &settings, replay, a.bench.is_none() && !a.mute)?;
+        let mut s = Session::begin_inner(
+            &disc,
+            &settings,
+            replay,
+            a.bench.is_none() && !a.mute,
+            cancel,
+        )?;
         s.set_aspect(a.aspect);
         Ok(s)
     }
@@ -782,24 +789,55 @@ impl Session {
 
     /// Starts the match `settings` set from `disc`, with its sound mixed (and played when
     /// `play`), driven by `replay` if there is one.
+    #[cfg(test)]
     pub(crate) fn begin(
         disc: &Disc,
         settings: &Settings,
         replay: Option<Replay>,
         play: bool,
     ) -> Result<Session, String> {
-        let mut load = |name: &str| DiscFile {
-            entrynum: disc
-                .entrynum(name)
-                .unwrap_or_else(|e| panic!("{name}: {e}")),
-            bytes: disc
-                .read_file(name)
-                .unwrap_or_else(|e| panic!("{name}: {e}")),
+        Session::begin_inner(disc, settings, replay, play, None)
+    }
+
+    fn begin_inner(
+        disc: &Disc,
+        settings: &Settings,
+        replay: Option<Replay>,
+        play: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Session, String> {
+        const CANCEL_SENTINEL: &str = "__melee_hd_boot_cancelled__";
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        let mut load = |name: &str| {
+            if cancelled() {
+                panic!("{CANCEL_SENTINEL}");
+            }
+            DiscFile {
+                entrynum: disc
+                    .entrynum(name)
+                    .unwrap_or_else(|e| panic!("{name}: {e}")),
+                bytes: disc
+                    .read_file(name)
+                    .unwrap_or_else(|e| panic!("{name}: {e}")),
+            }
         };
         let (m, sound) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            sound::start(settings, play, &mut load)
+            if cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            sound::start_cancellable(settings, play, cancel, &mut load)
         }))
-        .map_err(|p| format!("the match couldn't start: {}", panic_text(&p)))??;
+        .map_err(|p| {
+            let msg = panic_text(&p);
+            if msg == CANCEL_SENTINEL {
+                "cancelled".to_owned()
+            } else {
+                format!("the match couldn't start: {msg}")
+            }
+        })??;
         let modified_disc = matches!(disc.is_retail(), Ok(false));
         if modified_disc {
             eprintln!(
