@@ -791,8 +791,9 @@ fn motors(playing: &[(DeviceId, Option<u8>)], on: [bool; 4]) -> [bool; 4] {
 
 /// Chooses the ordinal (`nth`) for a newly connected gamepad with backend id `raw_id`: if this
 /// backend id previously belonged to the same device kind in this session and that ordinal is not
-/// currently held by another connected pad, reclaim it so unplugging two identical controllers and
-/// reconnecting the second one first preserves its bindings and port.
+/// currently held by another connected pad, reclaim it; otherwise avoid ordinals reserved by other
+/// session-seen backend ids so plugging in a new same-kind controller while an earlier one is
+/// unplugged never steals the unplugged controller's bindings or remembered port.
 fn assign_pad_ordinal(
     raw_id: usize,
     device: &impl Fn(u8) -> DeviceId,
@@ -800,6 +801,8 @@ fn assign_pad_ordinal(
     seen: &[(usize, DeviceId)],
 ) -> u8 {
     let in_use = |n: u8| connected.iter().any(|p| p.device == device(n));
+    let reserved_by_other =
+        |n: u8| in_use(n) || seen.iter().any(|(k, d)| *k != raw_id && *d == device(n));
     if let Some((_, prev)) = seen.iter().find(|(k, _)| *k == raw_id) {
         let prev_nth = match prev {
             DeviceId::Gamepad { nth, .. } | DeviceId::Box { nth, .. } => Some(*nth),
@@ -812,7 +815,10 @@ fn assign_pad_ordinal(
             return n;
         }
     }
-    (0..=u8::MAX).find(|&n| !in_use(n)).unwrap_or(0)
+    (0..=u8::MAX)
+        .find(|&n| !reserved_by_other(n))
+        .or_else(|| (0..=u8::MAX).find(|&n| !in_use(n)))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1380,5 +1386,50 @@ mod tests {
 
         // Reconnecting pad 10 still gets ordinal 0.
         assert_eq!(assign_pad_ordinal(10, &device, &[], &seen), 0);
+    }
+
+    #[test]
+    fn newly_seen_controller_does_not_steal_unplugged_controllers_ordinal_or_port() {
+        let uuid = [0x99; 16];
+        let device = |nth| DeviceId::Gamepad { uuid, nth };
+        let mut seen: Vec<(usize, DeviceId)> = Vec::new();
+        let mut cfg = Config::default();
+        let mut ports = Ports::default();
+
+        // Connect pad A (backend id 1 -> ordinal 0) and give it an explicit port assignment (P2).
+        let n_a = assign_pad_ordinal(1, &device, &[], &seen);
+        assert_eq!(n_a, 0);
+        let dev_a = device(n_a);
+        seen.push((1, dev_a.clone()));
+        cfg.ports.push(ports::Chosen {
+            device: dev_a.clone(),
+            port: Some(1),
+            name: "Pad A".to_owned(),
+        });
+        assert_eq!(
+            ports.assign(std::slice::from_ref(&dev_a), &cfg),
+            vec![Some(1)]
+        );
+
+        // Unplug A and connect a newly seen same-kind pad B (backend id 2). B must receive
+        // ordinal 1 (not steal A's ordinal 0 or A's explicit P2 binding), while `Ports::assign`
+        // auto-assigns B a free port (P1).
+        let n_b = assign_pad_ordinal(2, &device, &[], &seen);
+        assert_eq!(n_b, 1);
+        let dev_b = device(n_b);
+        seen.push((2, dev_b.clone()));
+        assert_eq!(
+            ports.assign(std::slice::from_ref(&dev_b), &cfg),
+            vec![Some(0)]
+        );
+
+        // Reconnect A while B is still active: A reclaims ordinal 0 and its explicit P2 binding,
+        // and B keeps ordinal 1 on P1.
+        let n_a_again = assign_pad_ordinal(1, &device, &[], &seen);
+        assert_eq!(n_a_again, 0);
+        assert_eq!(
+            ports.assign(&[dev_b.clone(), dev_a.clone()], &cfg),
+            vec![Some(0), Some(1)]
+        );
     }
 }
