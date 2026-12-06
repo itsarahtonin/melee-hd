@@ -374,22 +374,53 @@ struct PadIndex {
 impl PadIndex {
     fn build(reads: &[PadData], max_read: u64, max_runs: usize) -> Result<Self, String> {
         let capped_len = (reads.len() as u64).min(max_read.saturating_add(1)) as usize;
-        // Intern each distinct `PadKey` once and record compact 12-byte `(key_id, lo, hi)` runs so
-        // recordings with many alternating runs of few inputs avoid duplicating 44-byte keys.
-        let mut key_to_id: std::collections::HashMap<PadKey, u32> =
-            std::collections::HashMap::new();
+        // Intern each distinct `PadKey` once into `unique_keys`, indexed by a compact 4-byte-per-
+        // slot open-addressed table (`0` = empty, `id + 1` = index in `unique_keys`) so high-
+        // cardinality recordings never store each 44-byte key twice while alternating recordings
+        // still keep compact 12-byte `(key_id, lo, hi)` runs.
+        fn hash_key(k: &PadKey) -> u64 {
+            let mut h = 0xcbf29ce484222325u64;
+            for p in k {
+                for &b in p {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            h ^ (h >> 33)
+        }
+        let mut buckets: Vec<u32> = vec![0; 64];
         let mut unique_keys: Vec<PadKey> = Vec::new();
         let mut runs: Vec<(u32, u32, u32)> = Vec::new();
         for (i, pad) in reads[..capped_len].iter().enumerate() {
             let key = pad_key(pad);
-            let key_id = match key_to_id.get(&key) {
-                Some(&id) => id,
-                None => {
+            if unique_keys.len() * 2 >= buckets.len() {
+                let new_cap = buckets.len() * 2;
+                let mask = new_cap - 1;
+                let mut next = vec![0u32; new_cap];
+                for (id, existing) in unique_keys.iter().enumerate() {
+                    let mut slot = hash_key(existing) as usize & mask;
+                    while next[slot] != 0 {
+                        slot = (slot + 1) & mask;
+                    }
+                    next[slot] = id as u32 + 1;
+                }
+                buckets = next;
+            }
+            let mask = buckets.len() - 1;
+            let mut slot = hash_key(&key) as usize & mask;
+            let key_id = loop {
+                let entry = buckets[slot];
+                if entry == 0 {
                     let id = unique_keys.len() as u32;
                     unique_keys.push(key);
-                    key_to_id.insert(key, id);
-                    id
+                    buckets[slot] = id + 1;
+                    break id;
                 }
+                let id = entry - 1;
+                if unique_keys[id as usize] == key {
+                    break id;
+                }
+                slot = (slot + 1) & mask;
             };
             let idx = i as u32;
             if let Some(last) = runs.last_mut()
@@ -406,7 +437,7 @@ impl PadIndex {
                 runs.push((key_id, idx, idx));
             }
         }
-        drop(key_to_id);
+        drop(buckets);
         // Extend the final read across the 120-read post-EOF repeat window.
         if let Some(last_run) = runs.last_mut()
             && (reads.len() as u64) <= max_read

@@ -174,18 +174,25 @@ pub struct Record {
     pub rustc: String,
     pub target: String,
     pub metadata: String,
+    /// Optional SHA-256 hex digest of the paired `.profdata` file so an interrupted publish
+    /// cannot silently pair a new profile with an older record.
+    pub sha256: Option<String>,
 }
 
 impl Record {
     pub fn text(&self) -> String {
-        format!(
+        let mut out = format!(
             "# The PGO profile beside this file was made by `cargo run -p dist -- --pgo-profile` from this build;\n# `--pgo-use` builds with it only when the build is the same.\ncommit = {}\nrustc = {}\ntarget = {}\nmetadata = {}\n",
             self.commit, self.rustc, self.target, self.metadata
-        )
+        );
+        if let Some(digest) = &self.sha256 {
+            out.push_str(&format!("sha256 = {digest}\n"));
+        }
+        out
     }
 
     pub fn parse(text: &str) -> Result<Record, String> {
-        let get = |key: &str| {
+        let get_opt = |key: &str| {
             text.lines()
                 .filter(|l| !l.starts_with('#'))
                 .find_map(|l| {
@@ -193,13 +200,14 @@ impl Record {
                     (k.trim() == key).then(|| v.trim().to_owned())
                 })
                 .filter(|v| !v.is_empty())
-                .ok_or(format!("the profile's record has no {key}"))
         };
+        let get = |key: &str| get_opt(key).ok_or(format!("the profile's record has no {key}"));
         Ok(Record {
             commit: get("commit")?,
             rustc: get("rustc")?,
             target: get("target")?,
             metadata: get("metadata")?,
+            sha256: get_opt("sha256"),
         })
     }
 
@@ -211,11 +219,154 @@ impl Record {
             ("target", &self.target, &this.target),
             ("player crate's metadata", &self.metadata, &this.metadata),
         ];
-        fields.iter().find(|(_, a, b)| a != b).map(|(what, a, b)| {
+        if let Some(msg) = fields.iter().find(|(_, a, b)| a != b).map(|(what, a, b)| {
             format!(
                 "the profile was made from another build: its {what} is {a}, this build's {b}; PGO wouldn't apply, so this build stops (make the profile from this commit with `--pgo-profile`)"
             )
-        })
+        }) {
+            return Some(msg);
+        }
+        if let (Some(a), Some(b)) = (&self.sha256, &this.sha256)
+            && a != b
+        {
+            return Some(format!(
+                "the profile file doesn't match its record: record sha256 is {a}, file sha256 is {b}; re-run `--pgo-profile` to republish them together"
+            ));
+        }
+        None
+    }
+}
+
+/// Computes the lowercase hex SHA-256 digest of the file at `path` (FIPS 180-4, zero deps).
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finish_hex())
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (dst, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&k, &wi) in Self::K.iter().zip(&w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress(&mut self.state, chunk);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bits = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
     }
 }
 
@@ -440,6 +591,7 @@ mod tests {
             rustc: "rustc 1.98.1 (48a229cea 2026-09-01)".into(),
             target: "x86_64-unknown-linux-gnu".into(),
             metadata: "9f3a0c21bd7e44e1".into(),
+            sha256: Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()),
         };
         let back = Record::parse(&r.text()).unwrap();
         assert_eq!(back, r);
@@ -469,6 +621,26 @@ mod tests {
                 .unwrap()
                 .contains("metadata")
         );
+        assert!(
+            other(|o| o.sha256 = Some("0000".into()))
+                .unwrap()
+                .contains("sha256")
+        );
+        // Standard NIST SHA-256 test vectors ("", "abc").
+        let dir = scratch("sha256");
+        let empty = dir.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            sha256_file(&empty).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let abc = dir.join("abc");
+        std::fs::write(&abc, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&abc).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(Record::parse("commit = x\n").is_err());
     }
 

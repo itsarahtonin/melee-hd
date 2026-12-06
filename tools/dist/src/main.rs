@@ -708,21 +708,58 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
             Some(f)
         }
         pgo::Mode::Use(dir) => {
+            let record_path = dir.join(&record_name);
+            let profile_path = dir.join(&profile_name);
+            if !record_path.is_file() {
+                return Err(format!("no PGO record at {}", record_path.display()));
+            }
+            if !profile_path.is_file() {
+                return Err(format!("no profile at {}", profile_path.display()));
+            }
             let path = dir.join(".pgo.lock");
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            f.try_lock_shared().map_err(|_| {
-                format!(
-                    "another dist --pgo-profile build is updating {}",
-                    dir.display()
-                )
-            })?;
-            Some(f)
+            // Open an existing lock read-only first so read-only CI caches or shared mounts still
+            // take a shared lock without needing write permission; fall back to creating it when
+            // missing, or warn and continue unlocked if the directory itself is read-only.
+            let opened = match std::fs::File::open(&path) {
+                Ok(f) => Some(f),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&path)
+                    {
+                        Ok(f) => Some(f),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::PermissionDenied
+                                    | std::io::ErrorKind::ReadOnlyFilesystem
+                            ) =>
+                        {
+                            eprintln!(
+                                "dist: warning: {}: {err}; continuing --pgo-use without a shared lock",
+                                path.display()
+                            );
+                            None
+                        }
+                        Err(err) => return Err(format!("{}: {err}", path.display())),
+                    }
+                }
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            };
+            if let Some(f) = opened {
+                f.try_lock_shared().map_err(|_| {
+                    format!(
+                        "another dist --pgo-profile build is updating {}",
+                        dir.display()
+                    )
+                })?;
+                Some(f)
+            } else {
+                None
+            }
         }
         pgo::Mode::Full => None,
     };
@@ -754,16 +791,23 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
                 .expect("a mode that trains has llvm-profdata");
             let profile_tmp = out.join(format!(".{profile_name}.{}.tmp", std::process::id()));
             pgo::merge(profdata, &raw, &profile_tmp)?;
+            let sha256 = pgo::sha256_file(&profile_tmp).inspect_err(|_| {
+                let _ = std::fs::remove_file(&profile_tmp);
+            })?;
             let record = pgo::Record {
                 commit: head.clone(),
                 rustc: tc.rustc.clone(),
                 target: tc.host.clone(),
                 metadata,
+                sha256: Some(sha256),
             };
             let record_path = out.join(&record_name);
             let record_tmp = out.join(format!(".{record_name}.{}.tmp", std::process::id()));
-            std::fs::write(&record_tmp, record.text())
-                .map_err(|e| format!("{}: {e}", record_tmp.display()))?;
+            std::fs::write(&record_tmp, record.text()).map_err(|e| {
+                let _ = std::fs::remove_file(&profile_tmp);
+                let _ = std::fs::remove_file(&record_tmp);
+                format!("{}: {e}", record_tmp.display())
+            })?;
             std::fs::rename(&profile_tmp, &profile).map_err(|e| {
                 let _ = std::fs::remove_file(&profile_tmp);
                 let _ = std::fs::remove_file(&record_tmp);
@@ -791,12 +835,18 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
             if !profile.is_file() {
                 return Err(format!("no profile at {}", profile.display()));
             }
+            let sha256 = record
+                .sha256
+                .as_ref()
+                .map(|_| pgo::sha256_file(&profile))
+                .transpose()?;
             // All but the crate's metadata can be checked before building.
             let early = pgo::Record {
                 commit: head.clone(),
                 rustc: tc.rustc.clone(),
                 target: tc.host.clone(),
                 metadata: record.metadata.clone(),
+                sha256,
             };
             if let Some(why) = record.mismatch(&early) {
                 return Err(why);
@@ -817,6 +867,7 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
         rustc: tc.rustc,
         target: tc.host.clone(),
         metadata,
+        sha256: record.sha256.clone(),
     };
     if let Some(why) = record.mismatch(&this) {
         return Err(why);
