@@ -130,9 +130,11 @@ impl Running<'_> {
 
 impl Game {
     /// `gm_80166378` on a copy of the game's results, where no bonus match's tally can
-    /// run (the Slippi recorder's).
-    pub(crate) fn compile_results(&mut self) {
-        let mut r = std::mem::take(&mut self.vs.state.match_end);
+    /// run (the Slippi recorder's), without cloning the full `Game`.
+    pub(crate) fn compile_results(&self, outcome: u8, is_teams: u8) -> MatchEnd {
+        let mut r = self.vs.state.match_end.clone();
+        r.outcome = outcome;
+        r.is_teams = is_teams;
         self.fill_standings(&mut r);
         for i in 0..6 {
             if r.player_standings[i].pkind != PlayerKind::None {
@@ -141,7 +143,7 @@ impl Game {
             }
         }
         self.rank_results(&mut r);
-        self.vs.state.match_end = r;
+        r
     }
 
     /// `gm_80166378`'s standings before the scores: every player's fields from the player

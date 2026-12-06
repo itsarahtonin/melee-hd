@@ -204,6 +204,10 @@ pub trait Source {
     fn frame(&mut self, index: i32) -> Frame;
     /// Whether the replay has a player in `port` at frame `index` (a stock steal's answer).
     fn has_player(&mut self, index: i32, port: u8) -> bool;
+    /// Batched four-port presence query for frame `index` (avoids four repeated frame lookups).
+    fn players(&mut self, index: i32) -> [bool; 4] {
+        core::array::from_fn(|p| self.has_player(index, p as u8))
+    }
 }
 
 /// What a tick of a replay's match may ask the device, answered before it runs: the frame it
@@ -447,13 +451,10 @@ impl Playback {
             .as_ref()
             .expect("a replay's match")
             .frame_index;
-        let players = |source: &mut dyn Source, i| {
-            (i, core::array::from_fn(|p| source.has_player(i, p as u8)))
-        };
         Answers {
             index: next,
             frame: source.frame(next),
-            players: [players(source, now), players(source, next)],
+            players: [(now, source.players(now)), (next, source.players(next))],
         }
     }
 }

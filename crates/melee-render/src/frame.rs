@@ -783,7 +783,7 @@ impl Ctx<'_> {
                 self.hsd.motion.fighter_snapped = self.blend.is_some_and(|b| {
                     self.hsd
                         .rendering_fighter
-                        .is_some_and(|f| b.from.fighter_snapped_to_ledge(self.game, f))
+                        .is_some_and(|f| b.from.fighter_snapped(self.game, f))
                 });
                 1
             }

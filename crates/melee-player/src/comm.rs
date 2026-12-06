@@ -1352,6 +1352,10 @@ impl melee_sim::game::playback::Source for Feed<'_> {
     fn has_player(&mut self, index: i32, port: u8) -> bool {
         melee_slippi::Device(self.replay).has_player(index, port)
     }
+
+    fn players(&mut self, index: i32) -> [bool; 4] {
+        melee_slippi::Device(self.replay).players(index)
+    }
 }
 
 #[cfg(test)]

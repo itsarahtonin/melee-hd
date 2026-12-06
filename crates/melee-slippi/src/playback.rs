@@ -114,6 +114,13 @@ impl Source for Device<'_> {
             .get(&index)
             .is_some_and(|f| f.players[usize::from(port & 3)].is_some())
     }
+
+    fn players(&mut self, index: i32) -> [bool; 4] {
+        match self.0.frames.get(&index) {
+            Some(f) => core::array::from_fn(|p| f.players[p].is_some()),
+            None => [false; 4],
+        }
+    }
 }
 
 fn character(p: &PlayerFrame) -> CharacterFrame {

@@ -247,18 +247,48 @@ pub struct Capture {
     sis_texts: FxHashMap<(TextId, u16), SisText>,
     sis_drawn: FxHashMap<TextId, u16>,
     sis_rects: Vec<[f32; 4]>,
-    /// Per-fighter `(id, motion_id == CLIFF_CATCH)` state on tick A so entering `CLIFF_CATCH`
-    /// snaps cleanly to B's ledge pose even on a short same-facing ledge catch (< `JUMP`).
-    fighter_cliff_catch: Vec<(u32, bool)>,
+    /// Per-fighter `(id, snap_flags)` captured from this tick: bit 0 is `CLIFF_CATCH` and bit 1
+    /// is `held_in_model` (throw-bone attachment), so entering either pose snaps cleanly instead
+    /// of interpolating across short snaps (< `JUMP`).
+    fighter_snap_flags: Vec<(u32, u8)>,
+    /// True when this capture holds a predicted *future* tick (Extrapolate), so chronological
+    /// transitions run from live `game` (older) to `self` (newer).
+    future: bool,
     /// Whether it holds a tick.
     filled: bool,
     /// The display pass (`SceneLoop::frames_drawn`) this capture was filled from.
     pass: u32,
 }
 
+const SNAP_LEDGE: u8 = 1 << 0;
+const SNAP_THROW: u8 = 1 << 1;
+
+fn fighter_snap_bits(fp: &melee_sim::game::structs::Fighter) -> u8 {
+    let mut bits = 0;
+    if fp.motion_id == melee_sim::game::ft::co::ids::ms::CLIFF_CATCH {
+        bits |= SNAP_LEDGE;
+    }
+    if fp.held_in_model {
+        bits |= SNAP_THROW;
+    }
+    bits
+}
+
 impl Capture {
-    /// Keeps what blending needs of a tick's display pass: `draws` as `game` was left by it.
+    /// Keeps what blending needs of a tick's display pass (an older tick for Interpolate):
+    /// `draws` as `game` was left by it.
     pub fn fill(&mut self, game: &Game, draws: &[Draw]) {
+        self.fill_inner(game, draws, false);
+    }
+
+    /// Keeps what blending needs of a predicted *future* tick's display pass (for Extrapolate):
+    /// chronological snap transitions run from live `game` (older) to this capture (newer).
+    pub fn fill_future(&mut self, game: &Game, draws: &[Draw]) {
+        self.fill_inner(game, draws, true);
+    }
+
+    fn fill_inner(&mut self, game: &Game, draws: &[Draw], future: bool) {
+        self.future = future;
         self.pass = game.scene.frames_drawn;
         let objs = &game.objs;
         let jobj_base = objs.jobjs.pool.base();
@@ -295,14 +325,12 @@ impl Capture {
         self.sis_texts.clear();
         self.sis_drawn.clear();
         self.sis_rects.clear();
-        self.fighter_cliff_catch.clear();
-        self.fighter_cliff_catch
-            .extend(game.fighters.iter().map(|(id, fp)| {
-                (
-                    id,
-                    fp.motion_id == melee_sim::game::ft::co::ids::ms::CLIFF_CATCH,
-                )
-            }));
+        self.fighter_snap_flags.clear();
+        self.fighter_snap_flags.extend(
+            game.fighters
+                .iter()
+                .map(|(id, fp)| (id, fighter_snap_bits(fp))),
+        );
         let mut current = Mtx34::IDENTITY;
         let mut camera = NO_CAMERA;
         let mut camera_key: CameraKey = None;
@@ -520,24 +548,24 @@ impl Capture {
         self.cameras.iter().any(|(_, _, _, u)| u.is_some())
     }
 
-    /// Whether fighter `f` entered `CLIFF_CATCH` between tick A and `game` (tick B), so its
-    /// single-tick ledge snap should draw at B's pose without interpolating even when the snap
-    /// distance is below `JUMP`.
-    pub fn fighter_snapped_to_ledge(
-        &self,
-        game: &Game,
-        f: melee_sim::game::handles::FighterId,
-    ) -> bool {
-        let was_catch = self
-            .fighter_cliff_catch
-            .iter()
-            .find(|&&(id, _)| id == f.0)
-            .is_none_or(|&(_, caught)| caught);
-        let is_catch = game
-            .fighters
-            .get(f.0)
-            .is_some_and(|fp| fp.motion_id == melee_sim::game::ft::co::ids::ms::CLIFF_CATCH);
-        !was_catch && is_catch
+    /// Whether fighter `f` entered a single-tick pose snap (`CLIFF_CATCH` ledge catch or
+    /// `held_in_model` throw-bone attachment) in chronological order between the older and newer
+    /// ticks, so blending is suppressed even when the snap distance is below `JUMP`.
+    pub fn fighter_snapped(&self, game: &Game, f: melee_sim::game::handles::FighterId) -> bool {
+        let Some(fp) = game.fighters.get(f.0) else {
+            return false;
+        };
+        let live_bits = fighter_snap_bits(fp);
+        let Some(&(_, cap_bits)) = self.fighter_snap_flags.iter().find(|&&(id, _)| id == f.0)
+        else {
+            return false;
+        };
+        let (older, newer) = if self.future {
+            (live_bits, cap_bits)
+        } else {
+            (cap_bits, live_bits)
+        };
+        (newer & !older) != 0
     }
 
     fn joint(&mut self, objs: &Objects, j: JObjId) {
@@ -2783,6 +2811,62 @@ mod tests {
                 let got = b.joint_and_turn_cached(&game.objs, j, &mut cache);
                 assert_eq!(mtx_bits(&got.0), mtx_bits(&expected.0));
                 assert_eq!(got.1.to_bits(), expected.1.to_bits());
+            })
+            .expect("the test's thread")
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn fighter_snapped_respects_chronological_direction_for_ledge_and_throw() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                use melee_sim::game::ft::co::ids::ms;
+                use melee_sim::game::handles::FighterId;
+                use melee_sim::game::structs::Fighter;
+
+                let mut game = Game::default();
+                let id = game.fighters.alloc(Fighter::default());
+                let fid = FighterId(id);
+
+                // Interpolate (`fill`): older tick A (normal) -> newer live tick B (CLIFF_CATCH) snaps;
+                // exiting CLIFF_CATCH -> normal does NOT snap.
+                let mut cap = Capture::default();
+                cap.fill(&game, &[]);
+                game.fighters[id].motion_id = ms::CLIFF_CATCH;
+                assert!(cap.fighter_snapped(&game, fid));
+
+                cap.fill(&game, &[]);
+                game.fighters[id].motion_id = ms::FALL;
+                assert!(!cap.fighter_snapped(&game, fid));
+
+                // Extrapolate (`fill_future`): older live tick B (normal) -> newer predicted capture B+1
+                // (CLIFF_CATCH) snaps; exiting CLIFF_CATCH -> normal does NOT snap.
+                let mut pred = Game::default();
+                let pid = pred.fighters.alloc(Fighter::default());
+                assert_eq!(pid, id);
+                pred.fighters[id].motion_id = ms::CLIFF_CATCH;
+                cap.fill_future(&pred, &[]);
+                assert!(cap.fighter_snapped(&game, fid));
+
+                // Reverse: live is already CLIFF_CATCH, predicted exits -> must NOT snap.
+                game.fighters[id].motion_id = ms::CLIFF_CATCH;
+                pred.fighters[id].motion_id = ms::FALL;
+                cap.fill_future(&pred, &[]);
+                assert!(!cap.fighter_snapped(&game, fid));
+
+                // Throw attachment (`held_in_model`): false -> true snaps in both Interpolate and Extrapolate.
+                game.fighters[id].motion_id = ms::FALL;
+                game.fighters[id].held_in_model = false;
+                cap.fill(&game, &[]);
+                game.fighters[id].held_in_model = true;
+                assert!(cap.fighter_snapped(&game, fid));
+
+                game.fighters[id].held_in_model = false;
+                pred.fighters[id].held_in_model = true;
+                cap.fill_future(&pred, &[]);
+                assert!(cap.fighter_snapped(&game, fid));
             })
             .expect("the test's thread")
             .join()

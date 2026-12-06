@@ -682,31 +682,28 @@ impl Recorder {
         }
         let d = &g.display_phase;
         self.display_phase = d.first.map(|first| (d.differing, first));
-        // The results as they stand, on a copy (the codes fill the results' global, which the
-        // match doesn't read, from the controller's): each player's placement.
-        let mut copy = g.clone();
-        let r = &mut copy.vs.state.match_end;
-        r.outcome = method;
-        r.is_teams = g.vs.start.is_teams;
-        copy.compile_results();
-        let mut w = W::default();
-        w.u8(command::GAME_END);
-        w.u8(method);
-        // Who quit with L+R+A+Start.
-        w.u8(if method == 7 {
+        // The results as they stand, on a copy of `MatchEnd` alone (avoiding a full `Game` clone
+        // inside the final tick): each player's placement.
+        let match_end = g.compile_results(method, g.vs.start.is_teams);
+        let pauser = if method == 7 {
             g.vs.state.pauser as u8
         } else {
             0xFF
-        });
-        for p in &copy.vs.state.match_end.player_standings[..4] {
-            w.u8(if p.pkind == PlayerKind::None {
+        };
+        let mut event = [0u8; 7];
+        event[0] = command::GAME_END;
+        event[1] = method;
+        // Who quit with L+R+A+Start.
+        event[2] = pauser;
+        for (slot, p) in event[3..7].iter_mut().zip(&match_end.player_standings[..4]) {
+            *slot = if p.pkind == PlayerKind::None {
                 0xFF
             } else {
                 p.is_small_loser
-            });
+            };
         }
         self.frame_buf.clear();
-        self.raw.extend_from_slice(&w.0);
+        self.raw.extend_from_slice(&event);
         self.game_end_sent = true;
     }
 

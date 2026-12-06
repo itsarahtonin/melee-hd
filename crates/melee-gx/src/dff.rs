@@ -266,6 +266,16 @@ impl File {
                 .map(|b| u32::from_le_bytes(*b))
                 .collect())
         };
+        const MAX_DECODED_BYTES: usize = 512 * 1024 * 1024;
+        let max_copied = bytes.len().saturating_mul(4).min(MAX_DECODED_BYTES);
+        let mut copied: usize = 0;
+        let mut account = |len: usize| -> Result<(), String> {
+            copied = copied
+                .checked_add(len)
+                .filter(|&n| n <= max_copied)
+                .ok_or_else(|| "decoded FIFO log exceeds size budget".to_owned())?;
+            Ok(())
+        };
         if u32_at(0)? != FILE_ID {
             return Err("not a FIFO log".into());
         }
@@ -276,9 +286,14 @@ impl File {
         xf.extend(words(u64_at(48)?, u32_at(56)?)?);
         let frame_list = offset(u64_at(60)?)?;
         let count = usize::try_from(u32_at(68)?).map_err(|_| "truncated frame table".to_owned())?;
+        let max_frames = bytes.len().saturating_sub(frame_list) / FRAME_INFO_SIZE as usize;
+        if count > max_frames {
+            return Err("truncated frame table".to_owned());
+        }
         let tmem_len = usize::try_from(u32_at(84)?).map_err(|_| "truncated tmem".to_owned())?;
+        account(tmem_len)?;
         let tmem = slice(u64_at(76)?, tmem_len)?.to_vec();
-        let mut frames = Vec::new();
+        let mut frames = Vec::with_capacity(count);
         for i in 0..count {
             let info = i
                 .checked_mul(FRAME_INFO_SIZE as usize)
@@ -287,12 +302,17 @@ impl File {
             let fifo_len =
                 usize::try_from(u32_at(info.checked_add(8).ok_or("truncated frame info")?)?)
                     .map_err(|_| "truncated fifo".to_owned())?;
+            account(fifo_len)?;
             let fifo = slice(u64_at(info)?, fifo_len)?.to_vec();
             let table = offset(u64_at(info.checked_add(20).ok_or("truncated frame info")?)?)?;
             let update_count =
                 usize::try_from(u32_at(info.checked_add(28).ok_or("truncated frame info")?)?)
                     .map_err(|_| "truncated updates".to_owned())?;
-            let mut updates = Vec::new();
+            let max_updates = bytes.len().saturating_sub(table) / UPDATE_SIZE as usize;
+            if update_count > max_updates {
+                return Err("truncated updates".to_owned());
+            }
+            let mut updates = Vec::with_capacity(update_count);
             for k in 0..update_count {
                 let e = k
                     .checked_mul(UPDATE_SIZE as usize)
@@ -301,6 +321,7 @@ impl File {
                 let data_len =
                     usize::try_from(u32_at(e.checked_add(16).ok_or("truncated update")?)?)
                         .map_err(|_| "truncated update data".to_owned())?;
+                account(data_len)?;
                 updates.push(MemoryUpdate {
                     position: u32_at(e)?,
                     address: u32_at(e.checked_add(4).ok_or("truncated update")?)?,
@@ -335,5 +356,29 @@ mod tests {
         buf[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
         buf[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(File::read(&buf).is_err());
+    }
+
+    #[test]
+    fn overlapping_fifo_ranges_reject_memory_amplification() {
+        // 32 frame info entries all pointing at the same 4096-byte FIFO slice:
+        // total decoded bytes (128 KiB) >> 4x input size (~5.5 KiB).
+        let payload_offset: u64 = 96;
+        let payload_len: u32 = 4096;
+        let frame_list_offset: u64 = payload_offset + u64::from(payload_len);
+        let frame_count: u32 = 32;
+        let mut buf =
+            vec![0u8; frame_list_offset as usize + frame_count as usize * FRAME_INFO_SIZE as usize];
+        buf[0..4].copy_from_slice(&FILE_ID.to_le_bytes());
+        buf[60..68].copy_from_slice(&frame_list_offset.to_le_bytes());
+        buf[68..72].copy_from_slice(&frame_count.to_le_bytes());
+        for i in 0..frame_count as usize {
+            let info = frame_list_offset as usize + i * FRAME_INFO_SIZE as usize;
+            buf[info..info + 8].copy_from_slice(&payload_offset.to_le_bytes());
+            buf[info + 8..info + 12].copy_from_slice(&payload_len.to_le_bytes());
+        }
+        let Err(err) = File::read(&buf) else {
+            panic!("overlapping FIFO amplification must be rejected");
+        };
+        assert!(err.contains("size budget"), "unexpected error: {err}");
     }
 }

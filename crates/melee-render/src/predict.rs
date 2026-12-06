@@ -249,7 +249,7 @@ fn predict_into<S: Ahead>(
     if frame.draws.is_empty() {
         capture.clear();
     } else {
-        capture.fill(copy.game(), &frame.draws);
+        capture.fill_future(copy.game(), &frame.draws);
     }
     // Its sounds, rumble and events go nowhere.
     copy.recycle(frame);
