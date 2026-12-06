@@ -1287,9 +1287,11 @@ impl<'a> Ctx<'a> {
         };
         let vmtx = vmtx.map_or_else(|| self.hsd.view_mtx(), |m| self.hsd.unshaken(m));
         let vmtx = self.hsd.posed(vmtx);
-        self.hsd.motion.joints = self
-            .blend
-            .is_some_and(|b| self.hsd.motion.camera_blends && b.has_joint(self.objs(), j));
+        self.hsd.motion.joints = self.blend.is_some_and(|b| {
+            self.hsd.motion.camera_blends
+                && !self.hsd.motion.fighter_snapped
+                && b.has_joint(self.objs(), j)
+        });
         let pmtx = self.joint_position_mtx(j, &vmtx);
         self.hsd.motion.joints = false;
         if self.game.fighters[f.0].scale.z != 1.0 {
@@ -1312,9 +1314,11 @@ impl<'a> Ctx<'a> {
     pub fn specular_init(&mut self, j: JObjId, vmtx: Option<&Mtx34>) {
         let vmtx = vmtx.map_or_else(|| self.hsd.view_mtx(), |m| self.hsd.unshaken(m));
         let vmtx = self.hsd.posed(vmtx);
-        self.hsd.motion.joints = self
-            .blend
-            .is_some_and(|b| self.hsd.motion.camera_blends && b.has_joint(self.objs(), j));
+        self.hsd.motion.joints = self.blend.is_some_and(|b| {
+            self.hsd.motion.camera_blends
+                && !self.hsd.motion.fighter_snapped
+                && b.has_joint(self.objs(), j)
+        });
         let pmtx = self.joint_position_mtx(j, &vmtx);
         self.hsd.motion.joints = false;
         let objs = &self.game.objs;
@@ -1355,7 +1359,8 @@ impl<'a> Ctx<'a> {
         let unshake = self.hsd.no_screen_shake;
         let camera_blends = self.hsd.motion.camera_blends;
 
-        let joint_blends = camera_blends && b.has_joint(&self.game.objs, j);
+        let joint_blends =
+            camera_blends && !self.hsd.motion.fighter_snapped && b.has_joint(&self.game.objs, j);
         self.hsd.motion.joints = joint_blends;
 
         let shape_vmtx = |ctx: &mut Ctx<'_>, s: &Draw| -> Mtx34 {

@@ -337,19 +337,23 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
         if start > SLPZ_START {
             return Err("not a Slippi replay".to_owned());
         }
-        let meta_len = s.metadata.len().min(TAIL as usize);
-        let meta_end = s.metadata.start.saturating_add(meta_len);
-        if meta_end <= head.len() {
-            return summarize(
-                &head[s.payload_sizes.start..s.metadata.start],
-                &head[s.metadata.start..meta_end],
-            );
-        }
         let raw = if s.metadata.start <= head.len() {
             Cow::Borrowed(&head[s.payload_sizes.start..s.metadata.start])
         } else {
             Cow::Owned(read_at(&mut f, s.payload_sizes.start as u64, start as u64).map_err(e)?)
         };
+        let sizes_len = s.payload_sizes.len();
+        if raw.len() < start
+            || melee_slippi::slpz::validate_fixed_sections(&raw[..sizes_len], &raw[sizes_len..])
+                .is_none()
+        {
+            return Err("not a Slippi replay".to_owned());
+        }
+        let meta_len = s.metadata.len().min(TAIL as usize);
+        let meta_end = s.metadata.start.saturating_add(meta_len);
+        if meta_end <= head.len() {
+            return summarize(&raw, &head[s.metadata.start..meta_end]);
+        }
         let tail = read_at(&mut f, s.metadata.start as u64, meta_len as u64).map_err(e)?;
         return summarize(&raw, &tail);
     }

@@ -1053,9 +1053,20 @@ impl Player {
         }
         match read_replay_live(path) {
             Ok((r, parser)) => {
-                // On every full re-parse, verify match identity: reject both different header/seed
-                // and any replacement take whose already-consumed frames differ from what the
-                // active simulation and keyframes already played.
+                // On every full re-parse, verify full boot identity (version/FP mode, header,
+                // seed, UCF/PAL/Frozen PS/language, filtered Gecko codes, Sheik starts) plus
+                // consumed-frame prefix so a replacement take cannot splice new inputs into a
+                // match booted under different rules or code heaps. Optional trailing metadata
+                // (`unlocks`, `played_on`) arrives at EOF and is excluded from boot identity.
+                let boot_matches = r.version == replay.version
+                    && r.header == replay.header
+                    && r.random_seed == replay.random_seed
+                    && r.ucf_toggles == replay.ucf_toggles
+                    && r.is_pal == replay.is_pal
+                    && r.is_frozen_ps == replay.is_frozen_ps
+                    && r.language == replay.language
+                    && r.gecko_codes == replay.gecko_codes
+                    && r.sheik_start == replay.sheik_start;
                 let prefix_changed = match self.last_consumed {
                     Some(max_read) => replay
                         .frames
@@ -1064,10 +1075,7 @@ impl Player {
                         .any(|(&idx, old_f)| r.frames.get(&idx) != Some(old_f)),
                     None => false,
                 };
-                if r.header != replay.header
-                    || r.random_seed != replay.random_seed
-                    || prefix_changed
-                {
+                if !boot_matches || prefix_changed {
                     self.live_replaced = true;
                     self.live_parser = None;
                     self.live_failed_stat = None;
@@ -2095,6 +2103,56 @@ mod tests {
         assert!(
             !p4.timed_out(),
             "timed_out must clear once the stalled frame arrives"
+        );
+
+        // Replacing a live file with another take that preserves header, seed, and consumed
+        // frames but alters boot-relevant Gecko codes must also latch `live_replaced`.
+        let make_coded_take = |code_byte: u8| {
+            let mut raw = Vec::new();
+            raw.push(melee_slippi::replay::event::PAYLOAD_SIZES);
+            raw.push(1 + 4 * 3);
+            raw.push(melee_slippi::replay::event::GAME_START);
+            raw.extend_from_slice(&350u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::GECKO_LIST);
+            raw.extend_from_slice(&8u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::PRE_FRAME);
+            raw.extend_from_slice(&63u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::POST_FRAME);
+            raw.extend_from_slice(&52u16.to_be_bytes());
+            raw.push(melee_slippi::replay::event::GAME_START);
+            raw.resize(raw.len() + 350, 0);
+            raw.push(melee_slippi::replay::event::GECKO_LIST);
+            raw.extend_from_slice(&[code_byte, 0, 0, 0, 0, 0, 0, 1]);
+            raw.push(melee_slippi::replay::event::PRE_FRAME);
+            let pre_start = raw.len();
+            raw.resize(pre_start + 63, 0);
+            raw[pre_start..pre_start + 4].copy_from_slice(&(-123i32).to_be_bytes());
+            raw.push(melee_slippi::replay::event::POST_FRAME);
+            let post_start = raw.len();
+            raw.resize(post_start + 52, 0);
+            raw[post_start..post_start + 4].copy_from_slice(&(-123i32).to_be_bytes());
+            let mut file = b"{U\x03raw[$U#l".to_vec();
+            file.extend_from_slice(&0u32.to_be_bytes());
+            file.extend_from_slice(&raw);
+            file
+        };
+        let code_path = dir.join("coded.slp");
+        std::fs::write(&code_path, make_coded_take(0x04)).unwrap();
+        let (rc1, pc1) = read_replay_live(&code_path).ok().expect("coded take 1");
+        let mut rc_arc = Arc::new(rc1);
+        let mut p5 = Player::new(&comm_path, false, Box::new(Vec::new()));
+        p5.live_parser = pc1;
+        p5.note_consumed(-123);
+        let tmp_code = dir.join("coded2.slp");
+        std::fs::write(&tmp_code, make_coded_take(0x05)).unwrap();
+        std::fs::rename(&tmp_code, &code_path).unwrap();
+        assert_eq!(
+            p5.refresh_live(&mut rc_arc, &code_path),
+            RefreshOutcome::Idle
+        );
+        assert!(
+            p5.live_replaced,
+            "replacement take with altered Gecko codes must latch live_replaced"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -183,6 +183,26 @@ pub fn compress(slp: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(cursor.into_inner())
 }
 
+/// Validates a `.slpz`'s two fixed uncompressed sections (`payload_sizes` and `game_start`) for
+/// exact command tags and lengths so full decompression and summary readers agree on boundaries.
+pub fn validate_fixed_sections(
+    sizes_bytes: &[u8],
+    start_bytes: &[u8],
+) -> Option<[Option<u16>; 256]> {
+    if sizes_bytes.first() != Some(&EVENT_PAYLOADS) {
+        return None;
+    }
+    let (sizes, count) = payload_sizes(sizes_bytes)?;
+    if sizes_bytes.len() != 2 + count * 3 {
+        return None;
+    }
+    let start_size = usize::from(sizes[usize::from(GAME_START)]?);
+    if start_bytes.first() != Some(&GAME_START) || start_bytes.len() != 1 + start_size {
+        return None;
+    }
+    Some(sizes)
+}
+
 /// Decompresses a `.slpz` to the `.slp` it was made from.
 pub fn decompress(slpz: &[u8]) -> Result<Vec<u8>, Error> {
     use std::io::Read;
@@ -195,7 +215,8 @@ pub fn decompress(slpz: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::Decompression);
     }
     let sizes_bytes = &slpz[s.payload_sizes.clone()];
-    let (sizes, _) = payload_sizes(sizes_bytes).ok_or(Error::InvalidSlpz)?;
+    let start_bytes = &slpz[s.game_start.clone()];
+    let sizes = validate_fixed_sections(sizes_bytes, start_bytes).ok_or(Error::InvalidSlpz)?;
     let decoder =
         zstd::stream::read::Decoder::new(&slpz[s.events..]).map_err(|_| Error::Decompression)?;
     let initial = s
@@ -524,17 +545,43 @@ mod tests {
 
     #[test]
     fn huge_events_size_is_rejected_without_oom() {
-        let mut crafted = vec![0u8; HEADER + 8];
-        // version = 0, sizes = 24, start = 29, meta = 29, events = 29, events_size = u32::MAX
+        let mut crafted = vec![0u8; HEADER + 10];
+        // version = 0, sizes = 24..29, start = 29..31, meta = 31..31, events = 31, events_size = u32::MAX
         crafted[4..8].copy_from_slice(&24u32.to_be_bytes());
         crafted[8..12].copy_from_slice(&29u32.to_be_bytes());
-        crafted[12..16].copy_from_slice(&29u32.to_be_bytes());
-        crafted[16..20].copy_from_slice(&29u32.to_be_bytes());
+        crafted[12..16].copy_from_slice(&31u32.to_be_bytes());
+        crafted[16..20].copy_from_slice(&31u32.to_be_bytes());
         crafted[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
         crafted[24..29].copy_from_slice(&[EVENT_PAYLOADS, 4, GAME_START, 0, 1]);
+        crafted[29..31].copy_from_slice(&[GAME_START, 0]);
         assert_eq!(decompress(&crafted), Err(Error::Decompression));
         // Even below MAX_EVENTS_SIZE, a garbage payload fails without allocating events_size.
         crafted[20..24].copy_from_slice(&(200_000_000u32).to_be_bytes());
         assert_eq!(decompress(&crafted), Err(Error::Decompression));
+    }
+
+    #[test]
+    fn malformed_fixed_section_boundaries_are_rejected() {
+        // Empty `game_start` section must be rejected as InvalidSlpz even when offsets are ordered.
+        let mut empty_start = vec![0u8; HEADER + 8];
+        empty_start[4..8].copy_from_slice(&24u32.to_be_bytes());
+        empty_start[8..12].copy_from_slice(&29u32.to_be_bytes());
+        empty_start[12..16].copy_from_slice(&29u32.to_be_bytes());
+        empty_start[16..20].copy_from_slice(&29u32.to_be_bytes());
+        empty_start[20..24].copy_from_slice(&4u32.to_be_bytes());
+        empty_start[24..29].copy_from_slice(&[EVENT_PAYLOADS, 4, GAME_START, 0, 1]);
+        assert_eq!(decompress(&empty_start), Err(Error::InvalidSlpz));
+        assert!(validate_fixed_sections(&empty_start[24..29], &empty_start[29..29]).is_none());
+
+        // Trailing garbage inside `payload_sizes` section must also be rejected.
+        let mut extra_sizes = vec![0u8; HEADER + 11];
+        extra_sizes[4..8].copy_from_slice(&24u32.to_be_bytes());
+        extra_sizes[8..12].copy_from_slice(&30u32.to_be_bytes());
+        extra_sizes[12..16].copy_from_slice(&32u32.to_be_bytes());
+        extra_sizes[16..20].copy_from_slice(&32u32.to_be_bytes());
+        extra_sizes[20..24].copy_from_slice(&4u32.to_be_bytes());
+        extra_sizes[24..30].copy_from_slice(&[EVENT_PAYLOADS, 4, GAME_START, 0, 1, 0x99]);
+        extra_sizes[30..32].copy_from_slice(&[GAME_START, 0]);
+        assert_eq!(decompress(&extra_sizes), Err(Error::InvalidSlpz));
     }
 }

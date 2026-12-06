@@ -354,6 +354,9 @@ pub struct Motion {
     pub camera_blends: bool,
     /// The joints being drawn blend: A drew the shape too.
     pub joints: bool,
+    /// True while drawing a fighter that just entered `CLIFF_CATCH` on tick B, suppressing joint
+    /// blending for that fighter's single-tick ledge snap.
+    pub fighter_snapped: bool,
     /// Cameras whose view did not blend this frame (e.g. shadow camera cut on respawn/teleport),
     /// so shadow texture projection snaps to B instead of lerping across the cut.
     pub cut_cameras: Vec<melee_sim::hsd::cobj::CObjId>,
@@ -398,6 +401,7 @@ impl Motion {
         self.current_camera = None;
         self.camera_blends = false;
         self.joints = false;
+        self.fighter_snapped = false;
         self.cut_cameras.clear();
         self.reflection_mtx = None;
         self.shadow_mtxs.clear();

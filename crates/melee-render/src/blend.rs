@@ -247,6 +247,9 @@ pub struct Capture {
     sis_texts: FxHashMap<(TextId, u16), SisText>,
     sis_drawn: FxHashMap<TextId, u16>,
     sis_rects: Vec<[f32; 4]>,
+    /// Per-fighter `(id, motion_id == CLIFF_CATCH)` state on tick A so entering `CLIFF_CATCH`
+    /// snaps cleanly to B's ledge pose even on a short same-facing ledge catch (< `JUMP`).
+    fighter_cliff_catch: Vec<(u32, bool)>,
     /// Whether it holds a tick.
     filled: bool,
     /// The display pass (`SceneLoop::frames_drawn`) this capture was filled from.
@@ -292,6 +295,14 @@ impl Capture {
         self.sis_texts.clear();
         self.sis_drawn.clear();
         self.sis_rects.clear();
+        self.fighter_cliff_catch.clear();
+        self.fighter_cliff_catch
+            .extend(game.fighters.iter().map(|(id, fp)| {
+                (
+                    id,
+                    fp.motion_id == melee_sim::game::ft::co::ids::ms::CLIFF_CATCH,
+                )
+            }));
         let mut current = Mtx34::IDENTITY;
         let mut camera = NO_CAMERA;
         let mut camera_key: CameraKey = None;
@@ -507,6 +518,26 @@ impl Capture {
     /// Whether any camera captured from A had screen shake ([`Unshake`]).
     pub fn any_unshake(&self) -> bool {
         self.cameras.iter().any(|(_, _, _, u)| u.is_some())
+    }
+
+    /// Whether fighter `f` entered `CLIFF_CATCH` between tick A and `game` (tick B), so its
+    /// single-tick ledge snap should draw at B's pose without interpolating even when the snap
+    /// distance is below `JUMP`.
+    pub fn fighter_snapped_to_ledge(
+        &self,
+        game: &Game,
+        f: melee_sim::game::handles::FighterId,
+    ) -> bool {
+        let was_catch = self
+            .fighter_cliff_catch
+            .iter()
+            .find(|&&(id, _)| id == f.0)
+            .is_none_or(|&(_, caught)| caught);
+        let is_catch = game
+            .fighters
+            .get(f.0)
+            .is_some_and(|fp| fp.motion_id == melee_sim::game::ft::co::ids::ms::CLIFF_CATCH);
+        !was_catch && is_catch
     }
 
     fn joint(&mut self, objs: &Objects, j: JObjId) {
