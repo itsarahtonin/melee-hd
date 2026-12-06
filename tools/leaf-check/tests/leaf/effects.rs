@@ -28,7 +28,7 @@ use melee_local_data::ssbm_rs_local;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
-use leaf_check::calls::{Ret, check_calls, gobj_arg, spawned_diff};
+use leaf_check::calls::{Ret, gobj_arg, spawned_diff};
 use leaf_check::fp::{FpMode, set_fp_mode};
 use leaf_check::{MODES, Rand, disc_index, reference};
 use melee_capture::compare::Comparer;
@@ -110,25 +110,13 @@ fn decode(maps: &Maps, call: &Call, first: usize, i: usize, kind: ArgKind) -> Ar
 
 fn each_dir(func: &str, min: usize, ours: &leaf_check::calls::Ours) {
     let dirs = dirs();
-    if dirs.is_empty() {
-        melee_local_data::skip!(
-            "no effect calls in {}: skipping (see this file's docs to make them)",
-            calls_root().display()
-        );
-        return;
-    }
-    let mut matched = 0usize;
-    for d in &dirs {
-        if leaf_check::calls::saved_calls(d, func).is_empty() {
-            continue;
-        }
-        matched += 1;
-        check_calls(d, func, min, ours);
-    }
-    assert!(
-        min == 0 || matched > 0,
-        "{func}: no saved calls across {} effect capture dirs",
-        dirs.len()
+    leaf_check::calls::check_calls_in_dirs(
+        &dirs,
+        func,
+        min,
+        &|_, _| {},
+        &leaf_check::calls::Setup::default(),
+        ours,
     );
 }
 

@@ -850,13 +850,6 @@ fn arq_in_flight_both(m: &Mem) -> (Vec<melee_sim::audio::devcom::ArqDone>, Vec<(
     (done, slots)
 }
 
-/// The ARAM queue's transfers in flight, in the order they finish: the high-priority one
-/// under way and those queued behind it, then the low-priority ones. Each is told by its
-/// callback, and its buffer by which of `devComARQR`'s requests it is.
-fn arq_in_flight(m: &Mem) -> Vec<melee_sim::audio::devcom::ArqDone> {
-    arq_in_flight_both(m).0
-}
-
 /// `lbFile`'s `cancel`, the flag its synchronous loads wait on.
 const LB_FILE_CANCEL: u32 = 0x804D_63C8;
 
@@ -922,11 +915,17 @@ fn compare_devcom(m: &Mem, d: &DevCom, diffs: &mut Vec<String>) {
             }
         }
     }
-    let theirs = arq_in_flight(m);
-    if d.arq_done != theirs {
+    let (theirs_done, theirs_slots) = arq_in_flight_both(m);
+    if d.arq_done != theirs_done {
         diffs.push(format!(
-            "audio: ARAM transfers in flight: ours {:x?}, theirs {theirs:x?}",
+            "audio: ARAM transfers in flight: ours {:x?}, theirs {theirs_done:x?}",
             d.arq_done
+        ));
+    }
+    if d.arq_slots != theirs_slots {
+        diffs.push(format!(
+            "audio: ARAM transfer slots: ours {:x?}, theirs {theirs_slots:x?}",
+            d.arq_slots
         ));
     }
     let mut ours_roots = vec![d.free];

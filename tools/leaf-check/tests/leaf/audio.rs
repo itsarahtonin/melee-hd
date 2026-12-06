@@ -1402,33 +1402,32 @@ fn bank_calls() {
 /// banks it wants and the stage's send are what's compared.
 #[test]
 fn match_bank_choice() {
-    use leaf_check::calls::{Setup, check_calls_in, poke_u32};
-    for dir in bank_dirs() {
-        check_calls_in(
-            &dir,
-            "lbAudioAx_8002785C",
-            1,
-            // Nothing wanted is loading, so the inlined wait ends at once.
-            &|call, _| {
-                for i in 0..56 {
-                    poke_u32(call, 0x8043_38A4 + 4 * i, u32::MAX);
-                }
-            },
-            &Setup {
-                stubs: &[(0x8002_7168, None)],
-                gx: false,
-                replay: None,
-                original: &[],
-            },
-            &|g, _, _| {
-                if g.lb_choose_match_banks() {
-                    // Where the port starts the loads, which the reference's stand-in takes.
-                    melee_sim::game::code::stubs::log(0x8002_7168, &[]);
-                }
-                Ret::Nothing
-            },
-        );
-    }
+    use leaf_check::calls::{Setup, check_calls_in_dirs, poke_u32};
+    let dirs = bank_dirs();
+    check_calls_in_dirs(
+        &dirs,
+        "lbAudioAx_8002785C",
+        1,
+        // Nothing wanted is loading, so the inlined wait ends at once.
+        &|call, _| {
+            for i in 0..56 {
+                poke_u32(call, 0x8043_38A4 + 4 * i, u32::MAX);
+            }
+        },
+        &Setup {
+            stubs: &[(0x8002_7168, None)],
+            gx: false,
+            replay: None,
+            original: &[],
+        },
+        &|g, _, _| {
+            if g.lb_choose_match_banks() {
+                // Where the port starts the loads, which the reference's stand-in takes.
+                melee_sim::game::code::stubs::log(0x8002_7168, &[]);
+            }
+            Ret::Nothing
+        },
+    );
 }
 
 /// A loaded group dropped from the effect table and the audio heap

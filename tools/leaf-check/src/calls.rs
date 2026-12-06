@@ -157,6 +157,40 @@ pub fn check_calls_in(
     run_checks(dir, func, min_compared, &[], prepare, setup, ours);
 }
 
+/// [`check_calls_in`] across a set of capture folders: checks `SSBM_DISC` and missing-folder
+/// availability first (honoring `MELEE_CHECKS_REQUIRE_DATA`), skips folders that do not hold
+/// `func`'s calls, and fails when `min_compared > 0` yet none of the folders contain `func`.
+pub fn check_calls_in_dirs(
+    dirs: &[String],
+    func: &str,
+    min_compared: usize,
+    prepare: &Prepare,
+    setup: &Setup,
+    ours: &Ours,
+) {
+    if disc_index().is_none() {
+        melee_local_data::skip!("SSBM_DISC is unset: skipping {func}'s saved calls");
+        return;
+    }
+    if dirs.is_empty() {
+        melee_local_data::skip!("no capture folders for {func}: skipping");
+        return;
+    }
+    let mut matched = 0usize;
+    for d in dirs {
+        if saved_calls(d, func).is_empty() {
+            continue;
+        }
+        matched += 1;
+        check_calls_in(d, func, min_compared, prepare, setup, ours);
+    }
+    assert!(
+        min_compared == 0 || matched > 0,
+        "{func}: no saved calls across {} capture folders",
+        dirs.len()
+    );
+}
+
 /// A stand-in for an unported function, on both sides: its address and what it returns. The
 /// calls each side makes to stand-ins are compared, in order, with their arguments.
 pub type Stub = (u32, StubRet);

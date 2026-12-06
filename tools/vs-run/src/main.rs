@@ -33,7 +33,7 @@ const USAGE: &str =
 
 /// Selects the floating-point mode a replay ran in, matching `melee-player`'s `replay_fp`.
 fn replay_fp(replay: &Replay) -> FpMode {
-    if replay.gecko_codes.is_empty() || replay.played_on.as_deref() == Some("ssbm-rs") {
+    if replay.uses_hardware_fp() {
         FpMode::Hardware
     } else {
         FpMode::Slippi

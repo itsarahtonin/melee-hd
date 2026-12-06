@@ -46,30 +46,11 @@ fn each(
     ours: &leaf_check::calls::Ours,
 ) {
     let dirs = dirs();
-    if dirs.is_empty() {
-        eprintln!(
-            "no display calls in {}: skipping (see this file's docs to make them)",
-            ssbm_rs_local(CALLS)
-        );
-        return;
-    }
-    let mut matched = 0usize;
-    for d in &dirs {
-        if leaf_check::calls::saved_calls(d, func).is_empty() {
-            continue;
-        }
-        matched += 1;
-        let setup = Setup {
-            gx: true,
-            ..Setup::default()
-        };
-        check_calls_in(d, func, min, prepare, &setup, ours);
-    }
-    assert!(
-        min == 0 || matched > 0,
-        "{func}: no saved calls across {} display capture dirs",
-        dirs.len()
-    );
+    let setup = Setup {
+        gx: true,
+        ..Setup::default()
+    };
+    leaf_check::calls::check_calls_in_dirs(&dirs, func, min, prepare, &setup, ours);
 }
 
 /// A matrix argument: null, or 12 floats in memory.
