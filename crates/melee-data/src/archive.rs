@@ -121,26 +121,65 @@ pub fn share_data() {
     SHARE_DATA.store(true, Ordering::Relaxed);
 }
 
+/// Deduplicates an archive data block without holding the global mutex across full payload
+/// comparisons or buffer copies.
+fn share_or_insert<T: AsRef<[u8]>>(
+    input: T,
+    into_arc: impl FnOnce(T) -> Arc<Vec<u8>>,
+) -> Arc<Vec<u8>> {
+    let slice = input.as_ref();
+    let key = (slice.len(), fingerprint(slice));
+    // Phase 1: snapshot candidate Arcs under the lock, then compare payloads unlocked.
+    let mut checked: Vec<Arc<Vec<u8>>> = {
+        let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
+        shared.maybe_sweep();
+        shared
+            .map
+            .get_mut(&key)
+            .map(|bucket| {
+                bucket.retain(|w| w.strong_count() > 0);
+                bucket.iter().filter_map(Weak::upgrade).collect()
+            })
+            .unwrap_or_default()
+    };
+    if let Some(found) = checked.iter().find(|a| a.as_slice() == slice) {
+        return Arc::clone(found);
+    }
+    // Prepare the owned buffer outside the lock.
+    let candidate = into_arc(input);
+    loop {
+        let newcomers: Vec<Arc<Vec<u8>>> = {
+            let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
+            let bucket = shared.map.entry(key).or_default();
+            bucket.retain(|w| w.strong_count() > 0);
+            let mut unseen = Vec::new();
+            for arc in bucket.iter().filter_map(Weak::upgrade) {
+                if !checked.iter().any(|seen| Arc::ptr_eq(seen, &arc)) {
+                    unseen.push(arc);
+                }
+            }
+            if unseen.is_empty() {
+                bucket.push(Arc::downgrade(&candidate));
+                return candidate;
+            }
+            unseen
+        };
+        if let Some(found) = newcomers
+            .iter()
+            .find(|a| a.as_slice() == candidate.as_slice())
+        {
+            return Arc::clone(found);
+        }
+        checked.extend(newcomers);
+    }
+}
+
 /// `b` as an archive's data block.
 fn data_block(b: &[u8]) -> Arc<Vec<u8>> {
     if !SHARE_DATA.load(Ordering::Relaxed) {
         return Arc::new(b.to_vec());
     }
-    let key = (b.len(), fingerprint(b));
-    let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
-    shared.maybe_sweep();
-    let bucket = shared.map.entry(key).or_default();
-    bucket.retain(|w| w.strong_count() > 0);
-    if let Some(found) = bucket
-        .iter()
-        .filter_map(Weak::upgrade)
-        .find(|a| a.as_slice() == b)
-    {
-        return found;
-    }
-    let a = Arc::new(b.to_vec());
-    bucket.push(Arc::downgrade(&a));
-    a
+    share_or_insert(b, |b| Arc::new(b.to_vec()))
 }
 
 /// Owned `b` as an archive's data block without copying its buffer.
@@ -148,21 +187,7 @@ fn data_block_owned(b: Vec<u8>) -> Arc<Vec<u8>> {
     if !SHARE_DATA.load(Ordering::Relaxed) {
         return Arc::new(b);
     }
-    let key = (b.len(), fingerprint(&b));
-    let mut shared = shared_blocks().lock().unwrap_or_else(|p| p.into_inner());
-    shared.maybe_sweep();
-    let bucket = shared.map.entry(key).or_default();
-    bucket.retain(|w| w.strong_count() > 0);
-    if let Some(found) = bucket
-        .iter()
-        .filter_map(Weak::upgrade)
-        .find(|a| a.as_slice() == b.as_slice())
-    {
-        return found;
-    }
-    let a = Arc::new(b);
-    bucket.push(Arc::downgrade(&a));
-    a
+    share_or_insert(b, Arc::new)
 }
 
 impl Archives {
@@ -374,18 +399,13 @@ impl Archive {
                         return Err(ArchiveError::Truncated);
                     }
                     let remaining = MAX_SYMBOL_BYTES - total_sym_bytes;
-                    let s = if let Some(tail) = symbols.get(sym as usize..) {
-                        let limit = tail.len().min(remaining.saturating_add(1));
-                        match tail[..limit].iter().position(|&b| b == 0) {
-                            Some(len) => &tail[..len],
-                            None if tail.len() > remaining => {
-                                return Err(ArchiveError::Truncated);
-                            }
-                            None => tail,
-                        }
-                    } else {
-                        &[]
-                    };
+                    let tail = symbols.get(sym as usize..).ok_or(ArchiveError::Truncated)?;
+                    let limit = tail.len().min(remaining.saturating_add(1));
+                    let len = tail[..limit]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .ok_or(ArchiveError::Truncated)?;
+                    let s = &tail[..len];
                     total_sym_bytes = total_sym_bytes
                         .checked_add(s.len())
                         .filter(|&n| n <= MAX_SYMBOL_BYTES)
@@ -494,11 +514,17 @@ impl Archive {
 
     /// Whether the word at `offset` is a pointer.
     pub fn is_pointer(&self, offset: u32) -> bool {
-        let word = (offset / 4) as usize;
-        match self.pointer_words.get(word / 64) {
-            Some(bits) if offset.is_multiple_of(4) => bits >> (word % 64) & 1 != 0,
-            _ => self.relocs.binary_search(&offset).is_ok(),
+        if offset.is_multiple_of(4)
+            && (offset as usize)
+                .checked_add(4)
+                .is_some_and(|e| e <= self.data.len())
+        {
+            let word = (offset / 4) as usize;
+            if let Some(bits) = self.pointer_words.get(word / 64) {
+                return bits >> (word % 64) & 1 != 0;
+            }
         }
+        self.relocs.binary_search(&offset).is_ok()
     }
 
     /// The word at `offset` as a pointer: the offset it points at, or `None` for a null or
@@ -722,5 +748,44 @@ mod tests {
         dst.clone_from(&src);
         assert_eq!(dst.list.len(), 2);
         assert_eq!(dst.list.as_ptr(), ptr_before);
+    }
+
+    #[test]
+    fn is_pointer_agrees_with_relocs_when_data_len_not_multiple_of_four_and_symbols_are_strict() {
+        // 1. Non-4-multiple data length (8190) with a 4-aligned relocation at 8188 crossing the end.
+        let data_len = 8190usize;
+        let reloc = 8188u32;
+        let mut dat = vec![0u8; HEADER + data_len + 4];
+        let total = dat.len() as u32;
+        dat[0..4].copy_from_slice(&total.to_be_bytes());
+        dat[4..8].copy_from_slice(&(data_len as u32).to_be_bytes());
+        dat[8..12].copy_from_slice(&1u32.to_be_bytes());
+        dat[HEADER + data_len..HEADER + data_len + 4].copy_from_slice(&reloc.to_be_bytes());
+        let a = Archive::parse(&dat).expect("non-multiple-of-4 archive parses");
+        assert!(a.is_pointer(reloc));
+        assert_eq!(a.ptr(reloc), None);
+
+        // 2. Symbol table validation: past-end offset and unterminated string fail; empty NUL string passes.
+        let make_sym_dat = |sym_off: u32, sym_bytes: &[u8]| {
+            let mut buf = vec![0u8; HEADER + 4 + 8 + sym_bytes.len()];
+            let len = buf.len() as u32;
+            buf[0..4].copy_from_slice(&len.to_be_bytes());
+            buf[4..8].copy_from_slice(&4u32.to_be_bytes());
+            buf[12..16].copy_from_slice(&1u32.to_be_bytes());
+            buf[HEADER + 4..HEADER + 8].copy_from_slice(&0u32.to_be_bytes());
+            buf[HEADER + 8..HEADER + 12].copy_from_slice(&sym_off.to_be_bytes());
+            buf[HEADER + 12..].copy_from_slice(sym_bytes);
+            buf
+        };
+        assert!(matches!(
+            Archive::parse(&make_sym_dat(99, b"ok\0")),
+            Err(ArchiveError::Truncated)
+        ));
+        assert!(matches!(
+            Archive::parse(&make_sym_dat(0, b"unterminated")),
+            Err(ArchiveError::Truncated)
+        ));
+        let empty = Archive::parse(&make_sym_dat(0, b"\0")).expect("valid empty symbol");
+        assert_eq!(empty.publics().collect::<Vec<_>>(), vec![("", 0)]);
     }
 }

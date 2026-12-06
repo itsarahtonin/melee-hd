@@ -390,6 +390,7 @@ impl Walk<'_> {
         file: Option<&File>,
         edge: bool,
         len: u64,
+        cancel: &mut dyn FnMut() -> ControlFlow<()>,
     ) -> Result<(), NKitError> {
         let gap_end = self
             .src
@@ -443,10 +444,16 @@ impl Walk<'_> {
             }
             1 => self.push(Kind::Zero, size)?,
             _ => {
+                const CANCEL_RUN_STRIDE: u32 = 1024;
                 let mut left = size;
                 let mut run = 0;
                 let mut byte = 0u8;
+                let mut runs = 0u32;
                 while left > 0 {
+                    if runs.is_multiple_of(CANCEL_RUN_STRIDE) && cancel().is_break() {
+                        return Err(NKitError::Cancelled);
+                    }
+                    runs = runs.wrapping_add(1);
                     let w = self.gap_word(gap_end)?;
                     let mut count = w & 0x3FFF_FFFF;
                     let repeat = w >> 30 == 3;
@@ -542,7 +549,7 @@ impl Layout {
         let first = files[0].offset;
         if first > w.src && w.dst < header.size {
             let gap = first - w.src;
-            w.gap(&mut head, fst_at, Some(&files[0]), true, gap)?;
+            w.gap(&mut head, fst_at, Some(&files[0]), true, gap, cancel)?;
         }
         for (i, f) in files.iter().enumerate() {
             if i.is_multiple_of(64) && cancel().is_break() {
@@ -568,14 +575,14 @@ impl Layout {
             let next = if last { len } else { files[i + 1].offset };
             let gap = next.saturating_sub(w.src);
             if gap > 0 && w.dst < header.size {
-                w.gap(&mut head, fst_at, Some(f), last, gap)?;
+                w.gap(&mut head, fst_at, Some(f), last, gap, cancel)?;
             } else if f.size == 0 {
                 w.nulls = w.dst + DATA_NULLS;
             }
         }
         let gap = len.saturating_sub(w.src);
         if gap > 0 && w.dst < header.size {
-            w.gap(&mut head, fst_at, None, true, gap)?;
+            w.gap(&mut head, fst_at, None, true, gap, cancel)?;
         }
         if w.dst > header.size {
             return Err(NKitError::Damaged("gap encoding"));
@@ -1645,5 +1652,69 @@ mod tests {
         assert!(!stale.exists(), "stale unlocked part file should be swept");
         assert!(own.exists(), "same-PID part file must not be swept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_gap_walk_honors_cancellation_promptly() {
+        // Build a synthetic NKit image whose single trailing mixed gap contains 20,000 coalescing
+        // zero-fill run descriptors; cancel on the second poll inside `Walk::gap` and verify it
+        // returns `Cancelled` without scanning all 20,000 words.
+        let (_, base_nkit) = pair();
+        let mut img = base_nkit.clone();
+        // Replace trailing gap with a mixed gap (`kind = 2`) of 20,000 zero-fill runs of 0x8000 B.
+        // Instead of patching FST offsets manually, construct a direct `Walk` over an in-memory
+        // mixed-gap stream and invoke `Walk::gap` directly.
+        let run_count = 20_000usize;
+        let gap_out_size = (run_count as u64) * RUN;
+        let mut gap_bytes = Vec::with_capacity(4 + 4 * run_count);
+        gap_bytes.extend_from_slice(&(((gap_out_size as u32) & !3) | 2).to_be_bytes());
+        // run = 2 (fill), byte = 0 (zero), count = 1 (RUN bytes) -> coalesces into 1 Zero piece!
+        let fill_zero_word: u32 = (2u32 << 30) | (1u32 << 8);
+        for _ in 0..run_count {
+            gap_bytes.extend_from_slice(&fill_zero_word.to_be_bytes());
+        }
+        let gap_start = base_nkit.len() as u64;
+        img.extend_from_slice(&gap_bytes);
+        let img_len = img.len() as u64;
+        let mut disc = DiscReader::new_stream(Box::new(img), &DiscOptions::default()).unwrap();
+        let mut w = Walk {
+            image: Image {
+                disc: &mut disc,
+                len: img_len,
+            },
+            src: gap_start,
+            dst: 0,
+            limit: gap_out_size,
+            nulls: 0,
+            pieces: Vec::new(),
+        };
+        let mut head = [0u8; 64];
+        let mut checks = 0usize;
+        let err = w
+            .gap(
+                &mut head,
+                0,
+                None,
+                true,
+                gap_bytes.len() as u64,
+                &mut || {
+                    checks += 1;
+                    if checks >= 2 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, NKitError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(
+            w.src - gap_start < 16_384,
+            "mixed gap should cancel promptly after ~1024 runs, read {} bytes",
+            w.src - gap_start
+        );
     }
 }
