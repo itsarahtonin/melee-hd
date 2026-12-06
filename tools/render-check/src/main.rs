@@ -482,239 +482,261 @@ fn compare(args: &[String]) -> ExitCode {
     let align_candidates = ((last.saturating_sub(from) + 1) as usize)
         .saturating_sub(wanted)
         .saturating_add(1);
-    let results = results::Results::from_env();
+    let mut max_align_candidates = align_candidates;
     let mut failed = false;
-    let mut compare_frame = |i: usize, n: u32, d: native::Drawn| {
-        let k = skip + i;
-        let theirs = &reference[k];
-        println!(
-            "== frame {n} (replay frame {}) against the log's frame {k}",
-            d.replay_frame
-        );
-        for (what, count) in &d.notes {
-            println!("  not drawn exactly: {what} ({count})");
-        }
-        println!("  {} events, the log's {}", d.events.len(), theirs.len());
-        let (mut shown, mut same) = (0, 0);
-        let pairs = snap::align(&d.events, theirs);
-        let mut missing = Vec::new();
-        for (i, j) in pairs {
-            let (a, b) = match (i, j) {
-                (Some(i), Some(j)) => (&d.events[i], &theirs[j]),
-                (Some(i), None) => {
-                    missing.push(format!(
-                        "  extra {i}: {}",
-                        snap::event_summary(&d.events[i])
-                    ));
-                    continue;
-                }
-                (None, Some(j)) => {
-                    missing.push(format!(
-                        "  missing (log {j}): {}",
-                        snap::event_summary(&theirs[j])
-                    ));
-                    continue;
-                }
-                (None, None) => continue,
-            };
-            let i = i.unwrap_or(0);
-            let diffs = match (a, b) {
-                (Event::Draw(a), Event::Draw(b)) => snap::differences(a, b),
-                (Event::Copy(a), Event::Copy(b)) if snap::same_copy(a, b) => Vec::new(),
-                (Event::Copy(a), Event::Copy(b)) => vec![format!(
-                    "copy {:08X} {:X?} vs {:08X} {:X?}",
-                    a.value, a.regs, b.value, b.regs
-                )],
-                _ => vec!["a draw against a copy".to_owned()],
-            };
-            if diffs.is_empty() {
-                same += 1;
-            } else if shown < detail {
-                shown += 1;
-                match (a, b) {
-                    (Event::Draw(a), Event::Draw(b)) => {
-                        println!("  draw {i}: {}", snap::summary(a));
-                        println!("     log: {}", snap::summary(b));
+    let mut compared = 0usize;
+    for attempt in 0..2 {
+        let results = results::Results::from_env();
+        failed = false;
+        compared = 0;
+        let mut compare_frame = |i: usize, n: u32, d: native::Drawn| {
+            let k = skip + i;
+            let theirs = &reference[k];
+            println!(
+                "== frame {n} (replay frame {}) against the log's frame {k}",
+                d.replay_frame
+            );
+            for (what, count) in &d.notes {
+                println!("  not drawn exactly: {what} ({count})");
+            }
+            println!("  {} events, the log's {}", d.events.len(), theirs.len());
+            let (mut shown, mut same) = (0, 0);
+            let pairs = snap::align(&d.events, theirs);
+            let mut missing = Vec::new();
+            for (i, j) in pairs {
+                let (a, b) = match (i, j) {
+                    (Some(i), Some(j)) => (&d.events[i], &theirs[j]),
+                    (Some(i), None) => {
+                        missing.push(format!(
+                            "  extra {i}: {}",
+                            snap::event_summary(&d.events[i])
+                        ));
+                        continue;
                     }
-                    _ => println!("  event {i}:"),
-                }
-                for x in diffs {
-                    println!("     {x}");
+                    (None, Some(j)) => {
+                        missing.push(format!(
+                            "  missing (log {j}): {}",
+                            snap::event_summary(&theirs[j])
+                        ));
+                        continue;
+                    }
+                    (None, None) => continue,
+                };
+                let i = i.unwrap_or(0);
+                let diffs = match (a, b) {
+                    (Event::Draw(a), Event::Draw(b)) => snap::differences(a, b),
+                    (Event::Copy(a), Event::Copy(b)) if snap::same_copy(a, b) => Vec::new(),
+                    (Event::Copy(a), Event::Copy(b)) => vec![format!(
+                        "copy {:08X} {:X?} vs {:08X} {:X?}",
+                        a.value, a.regs, b.value, b.regs
+                    )],
+                    _ => vec!["a draw against a copy".to_owned()],
+                };
+                if diffs.is_empty() {
+                    same += 1;
+                } else if shown < detail {
+                    shown += 1;
+                    match (a, b) {
+                        (Event::Draw(a), Event::Draw(b)) => {
+                            println!("  draw {i}: {}", snap::summary(a));
+                            println!("     log: {}", snap::summary(b));
+                        }
+                        _ => println!("  event {i}:"),
+                    }
+                    for x in diffs {
+                        println!("     {x}");
+                    }
                 }
             }
-        }
-        if let Some(dir) = std::env::var_os("CHECK_COMMANDS_OUT") {
-            let dir = std::path::PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            for (name, events) in [("ours", &d.events), ("log", theirs)] {
-                let text: String = events
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| {
-                        let (summary, commands) = match e {
-                            Event::Draw(x) => (
-                                snap::summary(x),
-                                x.commands.join(
-                                    "
+            if let Some(dir) = std::env::var_os("CHECK_COMMANDS_OUT") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                for (name, events) in [("ours", &d.events), ("log", theirs)] {
+                    let text: String = events
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| {
+                            let (summary, commands) = match e {
+                                Event::Draw(x) => (
+                                    snap::summary(x),
+                                    x.commands.join(
+                                        "
   ",
+                                    ),
                                 ),
-                            ),
-                            Event::Copy(c) => (format!("COPY {:08X}", c.value), String::new()),
-                        };
-                        format!(
-                            "{i} {summary}
+                                Event::Copy(c) => (format!("COPY {:08X}", c.value), String::new()),
+                            };
+                            format!(
+                                "{i} {summary}
   {commands}
 "
-                        )
-                    })
-                    .collect();
-                let _ = std::fs::write(dir.join(format!("{name}_{k}.txt")), text);
-            }
-        }
-        if let Ok(k) = std::env::var("CHECK_EVENT") {
-            let k: usize = k.parse().expect("CHECK_EVENT=N");
-            println!("  ours {k}: {:#?}", d.events.get(k));
-        }
-        println!("  {} events unmatched", missing.len());
-        for m in missing.iter().take(detail) {
-            println!("{m}");
-        }
-        println!("  {same} events the same");
-        match &d.image {
-            Some(img) => {
-                let reference_png = ref_dir.join(format!("frame_{}.png", k + 1));
-                let rgb: Vec<u8> = img
-                    .rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|p| [p[0], p[1], p[2]])
-                    .collect();
-                if let Some(o) = &out {
-                    let _ = img.save_png(&o.join(format!("frame_{n}.png")));
+                            )
+                        })
+                        .collect();
+                    let _ = std::fs::write(dir.join(format!("{name}_{k}.txt")), text);
                 }
-                match load_png(&reference_png) {
-                    Some((w, h, theirs)) if (w, h) == (img.width, img.height) => {
-                        let (psnr, off8, off32, diff) = image_diff(&rgb, &theirs);
-                        let ok = within_tolerance(psnr, off32);
-                        failed |= !ok;
-                        println!(
-                            "  image: PSNR {psnr:.2} dB, {off8:.3}% off by 8, {off32:.3}% off by 32: {}",
-                            if ok {
-                                "within tolerance"
-                            } else {
-                                "OUT OF TOLERANCE"
+            }
+            if let Ok(k) = std::env::var("CHECK_EVENT") {
+                let k: usize = k.parse().expect("CHECK_EVENT=N");
+                println!("  ours {k}: {:#?}", d.events.get(k));
+            }
+            println!("  {} events unmatched", missing.len());
+            for m in missing.iter().take(detail) {
+                println!("{m}");
+            }
+            println!("  {same} events the same");
+            match &d.image {
+                Some(img) => {
+                    let reference_png = ref_dir.join(format!("frame_{}.png", k + 1));
+                    let rgb: Vec<u8> = img
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|p| [p[0], p[1], p[2]])
+                        .collect();
+                    if let Some(o) = &out {
+                        let _ = img.save_png(&o.join(format!("frame_{n}.png")));
+                    }
+                    match load_png(&reference_png) {
+                        Some((w, h, theirs)) if (w, h) == (img.width, img.height) => {
+                            let (psnr, off8, off32, diff) = image_diff(&rgb, &theirs);
+                            let ok = within_tolerance(psnr, off32);
+                            failed |= !ok;
+                            println!(
+                                "  image: PSNR {psnr:.2} dB, {off8:.3}% off by 8, {off32:.3}% off by 32: {}",
+                                if ok {
+                                    "within tolerance"
+                                } else {
+                                    "OUT OF TOLERANCE"
+                                }
+                            );
+                            if let Some(o) = &out {
+                                save_rgba(&o.join(format!("diff_{n}.png")), w, h, &diff);
                             }
-                        );
-                        if let Some(o) = &out {
-                            save_rgba(&o.join(format!("diff_{n}.png")), w, h, &diff);
+                            if let Some(r) = &results {
+                                let what = k.to_string();
+                                let m = results::Measure {
+                                    kind: "compare",
+                                    what: &what,
+                                    native: n,
+                                    psnr,
+                                    off8,
+                                    off32,
+                                    block: f64::NAN,
+                                    within: ok,
+                                };
+                                let img = |pixels| results::Rgb {
+                                    width: w,
+                                    height: h,
+                                    pixels,
+                                };
+                                r.record(&m, img(&rgb), img(&theirs), Some(&diff));
+                            }
                         }
-                        if let Some(r) = &results {
-                            let what = k.to_string();
-                            let m = results::Measure {
-                                kind: "compare",
-                                what: &what,
-                                native: n,
-                                psnr,
-                                off8,
-                                off32,
-                                block: f64::NAN,
-                                within: ok,
-                            };
-                            let img = |pixels| results::Rgb {
-                                width: w,
-                                height: h,
-                                pixels,
-                            };
-                            r.record(&m, img(&rgb), img(&theirs), Some(&diff));
+                        Some((w, h, _)) => {
+                            failed = true;
+                            println!(
+                                "  image: {}x{} against the reference's {w}x{h}",
+                                img.width, img.height
+                            );
                         }
-                    }
-                    Some((w, h, _)) => {
-                        failed = true;
-                        println!(
-                            "  image: {}x{} against the reference's {w}x{h}",
-                            img.width, img.height
-                        );
-                    }
-                    None => {
-                        failed = true;
-                        println!("  no reference image {}", reference_png.display());
+                        None => {
+                            failed = true;
+                            println!("  no reference image {}", reference_png.display());
+                        }
                     }
                 }
+                None => {
+                    println!("  no frame was copied to the XFB");
+                    failed = true;
+                }
             }
-            None => {
-                println!("  no frame was copied to the XFB");
-                failed = true;
-            }
-        }
-    };
+        };
 
-    let mut window: Vec<(u32, native::Drawn)> = Vec::new();
-    let mut aligned = false;
-    let mut no_match = false;
-    let mut compared = 0usize;
-    native::play(&args[1], &args[2], from, last, skip as u32, |n, d| {
-        if aligned {
-            if compared < wanted {
-                compare_frame(compared, n, d);
+        let mut window: Vec<(u32, native::Drawn)> = Vec::new();
+        let mut aligned = false;
+        let mut chosen_start: Option<usize> = None;
+        let mut no_match = false;
+        let mut emitted = 0usize;
+        native::play(&args[1], &args[2], from, last, skip as u32, |n, d| {
+            emitted += 1;
+            if aligned {
+                if compared < wanted {
+                    compare_frame(compared, n, d);
+                    compared += 1;
+                }
+                return compared < wanted;
+            }
+            window.push((n, d));
+            if !stream_compare || window.len() < max_align_candidates {
+                return true;
+            }
+            let best = (0..window.len())
+                .map(|i| {
+                    let (dist, matched) = native::distance(&window[i].1.events, &reference[skip]);
+                    (i, dist, matched)
+                })
+                .filter(|x| x.2 > 0)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((start, apart, _)) = best else {
+                no_match = true;
+                window.clear();
+                return false;
+            };
+            println!(
+                "the log's first frame is native frame {} ({apart:.3} apart)",
+                window[start].0 - skip as u32
+            );
+            aligned = true;
+            chosen_start = Some(start);
+            for (fn_n, fn_d) in window.drain(start..).take(wanted) {
+                compare_frame(compared, fn_n, fn_d);
                 compared += 1;
             }
-            return compared < wanted;
-        }
-        window.push((n, d));
-        if !stream_compare || window.len() < align_candidates {
-            return true;
-        }
-        let best = (0..window.len())
-            .map(|i| {
-                let (dist, matched) = native::distance(&window[i].1.events, &reference[skip]);
-                (i, dist, matched)
-            })
-            .filter(|x| x.2 > 0)
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        let Some((start, apart, _)) = best else {
-            no_match = true;
             window.clear();
-            return false;
-        };
-        println!(
-            "the log's first frame is native frame {} ({apart:.3} apart)",
-            window[start].0 - skip as u32
-        );
-        aligned = true;
-        for (fn_n, fn_d) in window.drain(start..).take(wanted) {
-            compare_frame(compared, fn_n, fn_d);
-            compared += 1;
-        }
-        window.clear();
-        window.shrink_to_fit();
-        compared < wanted
-    });
-    if no_match {
-        println!("no native frame lines up with the log's first");
-        return ExitCode::FAILURE;
-    }
-    if !aligned {
-        let best = (0..window.len())
-            .filter(|&i| i + wanted <= window.len())
-            .map(|i| {
-                let (dist, matched) = native::distance(&window[i].1.events, &reference[skip]);
-                (i, dist, matched)
-            })
-            .filter(|x| x.2 > 0)
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        let Some((start, apart, _)) = best else {
+            window.shrink_to_fit();
+            compared < wanted
+        });
+        if no_match {
             println!("no native frame lines up with the log's first");
             return ExitCode::FAILURE;
-        };
-        println!(
-            "the log's first frame is native frame {} ({apart:.3} apart)",
-            window[start].0 - skip as u32
-        );
-        for (fn_n, fn_d) in window.drain(start..).take(wanted) {
-            compare_frame(compared, fn_n, fn_d);
-            compared += 1;
         }
+        if !aligned {
+            let best = (0..window.len())
+                .filter(|&i| i + wanted <= window.len())
+                .map(|i| {
+                    let (dist, matched) = native::distance(&window[i].1.events, &reference[skip]);
+                    (i, dist, matched)
+                })
+                .filter(|x| x.2 > 0)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((start, apart, _)) = best else {
+                println!("no native frame lines up with the log's first");
+                return ExitCode::FAILURE;
+            };
+            println!(
+                "the log's first frame is native frame {} ({apart:.3} apart)",
+                window[start].0 - skip as u32
+            );
+            for (fn_n, fn_d) in window.drain(start..).take(wanted) {
+                compare_frame(compared, fn_n, fn_d);
+                compared += 1;
+            }
+        } else if attempt == 0
+            && compared < wanted
+            && emitted >= wanted
+            && chosen_start.is_some_and(|s| s > 0)
+        {
+            // Streaming committed before replay EOF; retry once restricted strictly to offsets
+            // that have at least `wanted` frames remaining before EOF.
+            let feasible = emitted - wanted + 1;
+            if feasible < max_align_candidates {
+                max_align_candidates = feasible;
+                continue;
+            }
+        }
+        break;
     }
     if failed || compared < wanted {
         if compared < wanted {

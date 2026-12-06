@@ -182,10 +182,11 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     if let Some(offset) = find_exact_overlap(ours, theirs, min_overlap.max(active_end)) {
         return Some((offset, "exactly"));
     }
-    let w = ours.get(start..start + N)?;
+    let win_len = N.min(ours.len() - start);
+    let w = &ours[start..start + win_len];
     let last = theirs
         .len()
-        .checked_sub(N)?
+        .checked_sub(win_len)?
         .min(start.saturating_add(max_offset));
     if start > last {
         return None;
@@ -198,7 +199,7 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     let mut best_exact: Option<(ExactRank, usize)> = None;
     let mut mismatch_scans = 0usize;
     for o in start..=last {
-        if theirs[o + N - 1] == w[N - 1] && theirs[o..o + N] == *w {
+        if theirs[o + win_len - 1] == w[win_len - 1] && theirs[o..o + win_len] == *w {
             let offset = o - start;
             let overlap = ours.len().min(theirs.len().saturating_sub(offset));
             let a = &ours[..overlap];
@@ -226,18 +227,18 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     }
 
     let mut energy = 0i64;
-    for &s in &theirs[start..start + N] {
+    for &s in &theirs[start..start + win_len] {
         energy += sample_sq(s);
     }
     let mut best: Option<(f64, usize)> = None;
     for o in start..=last {
         if o > start {
-            energy += sample_sq(theirs[o + N - 1]) - sample_sq(theirs[o - 1]);
+            energy += sample_sq(theirs[o + win_len - 1]) - sample_sq(theirs[o - 1]);
         }
         if energy == 0 {
             continue;
         }
-        let t = &theirs[o..o + N];
+        let t = &theirs[o..o + win_len];
         let mut dot = 0i64;
         for (&a, &b) in w.iter().zip(t) {
             dot += i64::from(a[0]) * i64::from(b[0]) + i64::from(a[1]) * i64::from(b[1]);
@@ -748,11 +749,19 @@ mod tests {
         );
 
         // Short identical clips with fewer than 1,024 samples after the first audible sample still
-        // align via linear-time exact matching.
+        // align via linear-time exact matching, and short clips with a difference still align via
+        // the available active window so they can be compared.
         let mut short_ours = vec![[0i16; 2]; 200];
         short_ours.extend((0..300).map(|i| [(i * 50) as i16, -(i * 50) as i16]));
         let mut short_theirs = vec![[0i16; 2]; 40];
         short_theirs.extend_from_slice(&short_ours);
         assert_eq!(align(&short_ours, &short_theirs), Some((40, "exactly")));
+
+        let mut short_diff = short_ours.clone();
+        short_diff[250][0] = short_diff[250][0].wrapping_add(100);
+        assert_eq!(
+            align(&short_diff, &short_theirs),
+            Some((40, "by cross-correlation"))
+        );
     }
 }

@@ -464,7 +464,23 @@ fn blocks_with_tolerant(
 
 /// Compares `b` with `a`, two RGB images `w` by `h` drawn at `scale` times the console's size,
 /// each block allowed what `spreads` (`a`'s frame shifted by sub-pixel amounts) say.
+#[cfg(test)]
 pub fn compare(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32) -> ImageReport {
+    compare_with_heatmap(a, b, spreads, w, h, scale, false).0
+}
+
+/// Like [`compare`], optionally returning the RGB heatmap painted from the same ΔE₀₀,
+/// shift-tolerant, and block-analysis pass so callers with `--out` do not run the image analysis
+/// twice per frame.
+pub fn compare_with_heatmap(
+    a: &[u8],
+    b: &[u8],
+    spreads: &[&[u8]],
+    w: u32,
+    h: u32,
+    scale: u32,
+    want_heatmap: bool,
+) -> (ImageReport, Option<Vec<u8>>) {
     assert_eq!(a.len(), b.len(), "the two frames' sizes differ");
     let de = delta_e(a, b);
     let tolerant = shift_tolerant(a, b, w, &de);
@@ -491,7 +507,7 @@ pub fn compare(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32
             }
         }
     }
-    ImageReport {
+    let report = ImageReport {
         width: w,
         height: h,
         identical: a == b,
@@ -502,51 +518,51 @@ pub fn compare(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32
         block: worst.0,
         block_at: worst.1,
         blocks_over: all.iter().filter(|b| b.excess() > 0.0).count(),
-    }
+    };
+    let heat = want_heatmap.then(|| {
+        let w_usize = w as usize;
+        let level = |d: f32| ((f64::from(d) / FAR).min(1.0) * 255.0) as u8;
+        let mut out = Vec::with_capacity(de.len() * 3);
+        for (&d, &t) in de.iter().zip(&tolerant) {
+            let (g, r) = (level(d) / 2, level(t));
+            out.extend_from_slice(&[g.max(r), g, g]);
+        }
+        if cols > 0 && side > 0 {
+            for (i, blk) in all.iter().enumerate() {
+                if blk.excess() <= 0.0 {
+                    continue;
+                }
+                let bx = xs[i % cols];
+                let by = ys[i / cols];
+                let paint = |out: &mut [u8], x: usize, y: usize| {
+                    let p = (y * w_usize + x) * 3;
+                    out[p] = 255;
+                    out[p + 1] = 0;
+                    out[p + 2] = 0;
+                };
+                for dx in 0..side {
+                    paint(&mut out, bx + dx, by);
+                    paint(&mut out, bx + dx, by + side - 1);
+                }
+                for dy in 0..side {
+                    paint(&mut out, bx, by + dy);
+                    paint(&mut out, bx + side - 1, by + dy);
+                }
+            }
+        }
+        out
+    });
+    (report, heat)
 }
 
 /// A heatmap for a person to look at: each pixel's plain ΔE₀₀ in gray, black at 0 and white at
 /// [`FAR`] and above, and its shift-tolerant difference in red over it; blocks over what
 /// they're allowed framed in red. RGB.
+#[cfg(test)]
 pub fn heatmap(a: &[u8], b: &[u8], spreads: &[&[u8]], w: u32, h: u32, scale: u32) -> Vec<u8> {
-    let de = delta_e(a, b);
-    let tolerant = shift_tolerant(a, b, w, &de);
-    let all = blocks_with_tolerant(a, b, &tolerant, spreads, w, h, scale);
-    let side = (BLOCK * scale.max(1)) as usize;
-    let xs = block_starts(w as usize, side);
-    let ys = block_starts(h as usize, side);
-    let cols = xs.len();
-    let w_usize = w as usize;
-    let level = |d: f32| ((f64::from(d) / FAR).min(1.0) * 255.0) as u8;
-    let mut out = Vec::with_capacity(de.len() * 3);
-    for (&d, &t) in de.iter().zip(&tolerant) {
-        let (g, r) = (level(d) / 2, level(t));
-        out.extend_from_slice(&[g.max(r), g, g]);
-    }
-    if cols > 0 && side > 0 {
-        for (i, blk) in all.iter().enumerate() {
-            if blk.excess() <= 0.0 {
-                continue;
-            }
-            let bx = xs[i % cols];
-            let by = ys[i / cols];
-            let paint = |out: &mut [u8], x: usize, y: usize| {
-                let p = (y * w_usize + x) * 3;
-                out[p] = 255;
-                out[p + 1] = 0;
-                out[p + 2] = 0;
-            };
-            for dx in 0..side {
-                paint(&mut out, bx + dx, by);
-                paint(&mut out, bx + dx, by + side - 1);
-            }
-            for dy in 0..side {
-                paint(&mut out, bx, by + dy);
-                paint(&mut out, bx + side - 1, by + dy);
-            }
-        }
-    }
-    out
+    compare_with_heatmap(a, b, spreads, w, h, scale, true)
+        .1
+        .expect("heatmap requested")
 }
 
 #[cfg(test)]

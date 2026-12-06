@@ -38,6 +38,8 @@ pub struct Exact {
     streamed: bool,
     /// F5 (streamed only on threads).
     fast: bool,
+    /// Whether this renderer copies RGB565 snapshots back to RAM (for Camera Mode feedback).
+    snapshots: bool,
 }
 
 impl Exact {
@@ -45,6 +47,7 @@ impl Exact {
         let device = renderer.device().clone();
         let gpu_transforms = renderer.gpu_transforms;
         let material_records = renderer.material_records;
+        let snapshots = renderer.copies_to_memory.contains(&4);
         let gpu = if threaded {
             Gpu::threaded(renderer)
         } else {
@@ -59,6 +62,7 @@ impl Exact {
             material_records,
             streamed: false,
             fast: false,
+            snapshots,
         }
     }
 
@@ -145,9 +149,15 @@ impl FrameRenderer for Exact {
         if !self.loaded {
             self.frames.space.load_dol(t.dol);
             self.loaded = true;
+            if self.snapshots
+                && let Some(sink) = t.snapshot
+            {
+                sink.borrow_mut().0 = true;
+            }
         }
+        let snapshot = self.snapshots && t.snapshot.is_some() && t.game.camera_mode.snap.image != 0;
         let start = Instant::now();
-        if self.streamed && draw {
+        if self.streamed && (draw || snapshot) {
             // Built and run at once: the build is the game thread's, until it hands the frame
             // over, and the submit the renderer's threads' time after that.
             let rec = geometry.then(|| Recorder::new(&[]));
@@ -159,6 +169,9 @@ impl FrameRenderer for Exact {
                 t.blend,
                 rec.as_ref().map(|r| r as &(dyn StreamObserver + Sync)),
             );
+            if snapshot {
+                crate::native::record_snapshot_if_copied(t, &self.frames.space);
+            }
             let (all, waited) = (start.elapsed(), self.gpu.waited());
             return Rendered {
                 image: images.into_iter().last(),
@@ -171,7 +184,7 @@ impl FrameRenderer for Exact {
         }
         let fifo = self.frames.frame_blended(t.game, t.data, t.draws, t.blend);
         let build = start.elapsed();
-        if !draw {
+        if !draw && !snapshot {
             self.gpu.follow(&self.frames.space, t.data, &fifo);
             return Rendered {
                 build,
@@ -185,6 +198,9 @@ impl FrameRenderer for Exact {
             &fifo,
             rec.as_ref().map(|r| r as &dyn Observer),
         );
+        if snapshot {
+            crate::native::record_snapshot_if_copied(t, &self.frames.space);
+        }
         let submit = start.elapsed() - build;
         Rendered {
             image: images.into_iter().last(),

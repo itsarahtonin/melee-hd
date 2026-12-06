@@ -2,6 +2,7 @@
 //! in melee-hd from power-on, compared with ssbm-rs's trace of the same recording after every
 //! engine tick.
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -187,6 +188,63 @@ impl ReadRanges {
             .is_some_and(|&(lo, hi)| (lo..=hi).contains(&r))
     }
 
+    /// Intersects `self` expanded by `[a + step, b + span]` (clamped to `max_read`) with
+    /// `matches`, pushing coalesced inclusive intervals into `out` while charging `limit` on
+    /// `total_ranges`. Runs in O(self.0.len() + emitted) with binary-search jumps over
+    /// non-overlapping stretches of `matches`, independent of any interval's numeric width.
+    #[allow(clippy::too_many_arguments)]
+    fn intersect_expanded(
+        &self,
+        step: u64,
+        span: u64,
+        max_read: u64,
+        matches: &ReadRanges,
+        out: &mut ReadRanges,
+        total_ranges: &mut usize,
+        limit: usize,
+    ) -> Result<(), ()> {
+        if self.0.is_empty() || matches.0.is_empty() {
+            return Ok(());
+        }
+        let mut next = 0u64;
+        let mut m_idx = 0usize;
+        for &(a, b) in &self.0 {
+            let lo = u64::from(a).saturating_add(step).max(next);
+            if lo > max_read {
+                break;
+            }
+            let hi = u64::from(b).saturating_add(span).min(max_read);
+            if lo > hi {
+                continue;
+            }
+            let lo32 = lo as u32;
+            let hi32 = hi as u32;
+            if m_idx < matches.0.len() && matches.0[m_idx].1 < lo32 {
+                m_idx += matches.0[m_idx..].partition_point(|&(_, m_hi)| m_hi < lo32);
+            }
+            while let Some(&(m_lo, m_hi)) = matches.0.get(m_idx) {
+                if m_lo > hi32 {
+                    break;
+                }
+                let r_lo = m_lo.max(lo32);
+                let r_hi = m_hi.min(hi32);
+                if r_lo <= r_hi && out.push_range(r_lo, r_hi) {
+                    *total_ranges += 1;
+                    if *total_ranges > limit {
+                        return Err(());
+                    }
+                }
+                if m_hi <= hi32 {
+                    m_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            next = hi.saturating_add(1);
+        }
+        Ok(())
+    }
+
     /// Trims `self` to reads `r` for which `later` has at least one read in
     /// `[r + min_step, r + max_step]`.
     fn trim_by_later(&mut self, later: &ReadRanges, min_step: u32, max_step: u32) {
@@ -285,11 +343,56 @@ impl Plan {
     }
 }
 
+type PadKey = [[u8; 11]; 4];
+
+fn pad_key(pads: &PadData) -> PadKey {
+    pads.map(|p| {
+        let [b0, b1] = p.button.to_le_bytes();
+        [
+            b0,
+            b1,
+            p.stick_x as u8,
+            p.stick_y as u8,
+            p.substick_x as u8,
+            p.substick_y as u8,
+            p.trigger_left,
+            p.trigger_right,
+            p.analog_a,
+            p.analog_b,
+            p.err as u8,
+        ]
+    })
+}
+
+/// Indexes every distinct `PadData` in `reads` (plus the 120-read tail where ssbm-rs repeats the
+/// final poll past EOF) into sorted coalesced [`ReadRanges`].
+fn index_reads(reads: &[PadData], max_read: u64) -> HashMap<PadKey, ReadRanges> {
+    let mut by_pad: HashMap<PadKey, ReadRanges> = HashMap::new();
+    let capped_len = (reads.len() as u64).min(max_read.saturating_add(1)) as usize;
+    for (i, pad) in reads[..capped_len].iter().enumerate() {
+        by_pad.entry(pad_key(pad)).or_default().push(i as u32);
+    }
+    if let Some(last) = reads.last()
+        && (reads.len() as u64) <= max_read
+    {
+        by_pad
+            .entry(pad_key(last))
+            .or_default()
+            .push_range(reads.len() as u32, max_read as u32);
+    }
+    by_pad
+}
+
 /// Aligns the trace's ticks with the recording's reads ([`Plan`]), or says where they part:
 /// a tick whose newest poll equals no read it can have taken, which refuses a recording that
 /// isn't the trace's.
 pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
+    if rec.reads.is_empty() {
+        return Err("recording has no pad reads".into());
+    }
     let n = rec.reads.len() as u64;
+    let max_read = n.saturating_add(120).min(u64::from(u32::MAX));
+    let reads_by_pad = index_reads(&rec.reads, max_read);
     let mut reader = crate::trace::Reader::open(trace_path);
     let mut image = Image::default();
     // Bound total retained range segments across all ticks as an OOM backstop (~32 MiB max for
@@ -336,18 +439,22 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                 t.number
             ));
         };
-        let max_read = n.saturating_add(120).min(u64::from(u32::MAX));
         if period == 0 {
             return Err(format!(
                 "trace tick {}: the pad alarm's period is 0",
                 t.number
             ));
         }
-        // Past the recording's end ssbm-rs's playback reports its last read, for a second.
-        let matching = |r: u64| rec.reads[r.min(n - 1) as usize] == newest;
+        let matches = reads_by_pad.get(&pad_key(&newest));
         // The reads the tick can have ended on, given the tick before's.
         let mut now = ReadRanges::default();
         let mut changed = false;
+        let overflow_err = || {
+            format!(
+                "trace tick {}: alignment exceeded {MAX_TOTAL_RANGES} candidate read ranges (trace is too ambiguous to align)",
+                t.number
+            )
+        };
         let f = match last_alarm {
             None => {
                 if period != PERIOD {
@@ -364,16 +471,20 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                         t.number
                     ));
                 }
-                for r in 1..=most {
-                    if matching(r) && now.push(r as u32) {
-                        total_ranges += 1;
-                        if total_ranges > MAX_TOTAL_RANGES {
-                            return Err(format!(
-                                "trace tick {}: alignment exceeded {MAX_TOTAL_RANGES} candidate read ranges (trace is too ambiguous to align)",
-                                t.number
-                            ));
-                        }
-                    }
+                if most >= 1
+                    && let Some(m) = matches
+                {
+                    let seed = ReadRanges(vec![(1, most as u32)]);
+                    seed.intersect_expanded(
+                        0,
+                        0,
+                        max_read,
+                        m,
+                        &mut now,
+                        &mut total_ranges,
+                        MAX_TOTAL_RANGES,
+                    )
+                    .map_err(|()| overflow_err())?;
                 }
                 most
             }
@@ -405,45 +516,22 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                     ));
                 }
                 let prev = ends.last().expect("the tick before's reads");
-                if f == 0 && extra == 0 {
-                    for &(a, b) in &prev.0 {
-                        for r in a..=b {
-                            if matching(u64::from(r)) && now.push(r) {
-                                total_ranges += 1;
-                                if total_ranges > MAX_TOTAL_RANGES {
-                                    return Err(format!(
-                                        "trace tick {}: alignment exceeded {MAX_TOTAL_RANGES} candidate read ranges (trace is too ambiguous to align)",
-                                        t.number
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let mut next = 0u64;
-                    let step = u64::from(f > 0 && !changed);
-                    for &(a, b) in &prev.0 {
-                        let lo = u64::from(a).saturating_add(step);
-                        if lo > max_read {
-                            continue;
-                        }
-                        let hi = u64::from(b)
-                            .saturating_add(f)
-                            .saturating_add(extra)
-                            .min(max_read);
-                        for j in lo.max(next)..=hi {
-                            if matching(j) && now.push(j as u32) {
-                                total_ranges += 1;
-                                if total_ranges > MAX_TOTAL_RANGES {
-                                    return Err(format!(
-                                        "trace tick {}: alignment exceeded {MAX_TOTAL_RANGES} candidate read ranges (trace is too ambiguous to align)",
-                                        t.number
-                                    ));
-                                }
-                            }
-                        }
-                        next = next.max(hi.saturating_add(1));
-                    }
+                if let Some(m) = matches {
+                    let (step, span) = if f == 0 && extra == 0 {
+                        (0, 0)
+                    } else {
+                        (u64::from(f > 0 && !changed), f.saturating_add(extra))
+                    };
+                    prev.intersect_expanded(
+                        step,
+                        span,
+                        max_read,
+                        m,
+                        &mut now,
+                        &mut total_ranges,
+                        MAX_TOTAL_RANGES,
+                    )
+                    .map_err(|()| overflow_err())?;
                 }
                 f
             }
@@ -2707,5 +2795,48 @@ mod tests {
             let got_vec: Vec<u32> = got.0.iter().flat_map(|&(a, b)| a..=b).collect();
             assert_eq!(got_vec, want, "min_step={min_step} max_step={max_step}");
         }
+
+        // Verify `intersect_expanded` matches dense per-read expansion bit-for-bit across gaps,
+        // overlapping expansions, and max_read clamping, and scales O(ticks) on 100k neutral ticks.
+        let prev = ReadRanges(vec![(1, 3), (6, 7), (15, 18)]);
+        let matches = ReadRanges(vec![(0, 2), (4, 5), (7, 10), (16, 25)]);
+        for (step, span, max_read) in [(0, 0, 25), (1, 2, 25), (1, 5, 20), (0, 3, 18)] {
+            let mut got = ReadRanges::default();
+            let mut total = 0;
+            prev.intersect_expanded(step, span, max_read, &matches, &mut got, &mut total, 1000)
+                .unwrap();
+            let mut want = Vec::new();
+            for j in 0..=max_read {
+                let reachable = prev
+                    .0
+                    .iter()
+                    .any(|&(a, b)| j >= u64::from(a) + step && j <= u64::from(b) + span);
+                if reachable && matches.contains(j as u32) {
+                    want.push(j as u32);
+                }
+            }
+            let got_vec: Vec<u32> = got.0.iter().flat_map(|&(a, b)| a..=b).collect();
+            assert_eq!(got_vec, want, "step={step} span={span} max_read={max_read}");
+        }
+
+        let all_neutral = ReadRanges(vec![(0, 300_000)]);
+        let mut cur = ReadRanges(vec![(1, 2)]);
+        let mut total = 0usize;
+        for _ in 0..100_000 {
+            let mut next = ReadRanges::default();
+            cur.intersect_expanded(
+                1,
+                2,
+                300_000,
+                &all_neutral,
+                &mut next,
+                &mut total,
+                1_000_000,
+            )
+            .unwrap();
+            cur = next;
+        }
+        assert_eq!(cur.0, vec![(100_001, 200_002)]);
+        assert_eq!(total, 100_000);
     }
 }

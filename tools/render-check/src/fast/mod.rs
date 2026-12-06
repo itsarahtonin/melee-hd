@@ -220,10 +220,12 @@ pub fn compare(
         .map(rgb)
         .collect();
     let spreads: Vec<&[u8]> = spreads.iter().map(Vec::as_slice).collect();
-    let image = if (a.width, a.height) == (b.width, b.height) {
-        image::compare(&ra, &rb, &spreads, a.width, a.height, scale)
+    let same_size = (a.width, a.height) == (b.width, b.height);
+    let want_heat = out.is_some() && same_size && a.width > 0 && a.height > 0;
+    let (image, heat) = if same_size {
+        image::compare_with_heatmap(&ra, &rb, &spreads, a.width, a.height, scale, want_heat)
     } else {
-        image::ImageReport::sizes_differ(b.width, b.height)
+        (image::ImageReport::sizes_differ(b.width, b.height), None)
     };
     if let Some((dir, n)) = out {
         save(
@@ -238,8 +240,7 @@ pub fn compare(
             b.height,
             &rb,
         );
-        if (a.width, a.height) == (b.width, b.height) && a.width > 0 && a.height > 0 {
-            let heat = image::heatmap(&ra, &rb, &spreads, a.width, a.height, scale);
+        if let Some(heat) = heat {
             save(
                 &dir.join(format!("frame_{n}_heat.png")),
                 a.width,
@@ -283,6 +284,10 @@ pub fn run(
     out: Option<&std::path::Path>,
     mut each: impl FnMut(u32, i32, &FrameReport, &[DisplayDraw]),
 ) {
+    assert!(
+        !replay.ends_with(".inputs") || !matches!(blending, Some(Blending::Extrapolate(_))),
+        "{replay}: --extrapolate is not supported for .inputs sessions"
+    );
     let Renderers {
         reference,
         mut spreads,
@@ -297,6 +302,7 @@ pub fn run(
             && at.iter().any(|&a| native::drawn_for(n, a, native::WARM_UP))
     };
     native::drive_predicting(disc, replay, last, Cosmetic::default(), &predict, |t| {
+        let wanted = at.contains(&t.n);
         let blend = match blending {
             None => None,
             Some(Blending::Interpolate(x)) => {
@@ -307,22 +313,35 @@ pub fn run(
                     t: x,
                 })
             }
-            Some(Blending::Extrapolate(x)) => t.predicted.map(|from| Blend { from, t: 1.0 - x }),
+            Some(Blending::Extrapolate(x)) => {
+                if wanted {
+                    assert!(
+                        t.predicted.is_some(),
+                        "{replay}: frame {} has no predicted frame for --extrapolate",
+                        t.n
+                    );
+                }
+                t.predicted.map(|from| Blend { from, t: 1.0 - x })
+            }
         };
-        let t = &native::Tick { blend, ..*t };
+        // Only the reference renderer feeds Camera Mode snapshots back into recorded sessions.
+        let t_ref = native::Tick { blend, ..*t };
+        let t_other = native::Tick {
+            snapshot: None,
+            ..t_ref
+        };
         let draw = at
             .iter()
             .any(|&a| native::drawn_for(t.n, a, native::WARM_UP));
-        let wanted = at.contains(&t.n);
-        let r = reference.frame(t, draw, wanted);
+        let r = reference.frame(&t_ref, draw, wanted);
         let shifted: Vec<Rendered> = spreads
             .iter_mut()
-            .map(|s| s.frame(t, draw, false))
+            .map(|s| s.frame(&t_other, draw, false))
             .collect();
         if wanted {
             test.aim(r.geometry.as_ref().expect("geometry"), t.draws);
         }
-        let s = test.frame(t, draw, wanted);
+        let s = test.frame(&t_other, draw, wanted);
         if wanted {
             let report = compare(&r, &s, &shifted, scale, out.map(|d| (d, t.n)));
             each(t.n, t.replay_frame, &report, t.draws);
@@ -424,6 +443,8 @@ pub fn cli(args: &[String]) -> ExitCode {
             n => at.push(n.parse::<u32>().expect("FRAME")),
         }
     }
+    at.sort_unstable();
+    at.dedup();
     let view = if scale == 1 {
         View::REFERENCE
     } else {

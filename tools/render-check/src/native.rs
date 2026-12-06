@@ -114,6 +114,7 @@ fn drive_session(
     disc_path: &str,
     inputs_path: &str,
     to: u32,
+    cosmetic: Cosmetic,
     mut each: impl FnMut(&Tick<'_>) -> bool,
 ) {
     use melee_sim::game::session::{Session, Setup};
@@ -147,6 +148,7 @@ fn drive_session(
     };
     let dol = disc.dol().unwrap_or_else(|e| panic!("main.dol: {e}"));
     let mut s = Session::new(setup);
+    s.game.cosmetic = cosmetic;
     s.boot(&mut console);
     let snap_sink = std::cell::RefCell::new((false, None::<Vec<u8>>));
     let (mut n, mut ticks) = (0u32, 0i32);
@@ -212,7 +214,7 @@ pub(crate) fn drive_predicting(
     mut each: impl FnMut(&Tick<'_>) -> bool,
 ) {
     if replay_path.ends_with(".inputs") {
-        drive_session(disc_path, replay_path, to, each);
+        drive_session(disc_path, replay_path, to, cosmetic, each);
         return;
     }
     // The float mode the replay was recorded in: the console's for the benchmark matches
@@ -317,6 +319,24 @@ pub fn notes(
     out
 }
 
+/// Reads back a rendered Camera Mode snapshot from `space` when `t` performed `Draw::SnapCopy`
+/// and feeds it into `t.snapshot` so recorded sessions receive the rendered GPU snapshot.
+pub(crate) fn record_snapshot_if_copied(t: &Tick<'_>, space: &melee_render::mem::Space) {
+    if t.draws
+        .iter()
+        .any(|d| matches!(d, melee_sim::hsd::display::Draw::SnapCopy))
+        && let Some(sink) = t.snapshot
+    {
+        use melee_sim::lb::snap_write::IMAGE_SIZE;
+        let at = space.dynamic(melee_render::mem::Dynamic::Snapshot, IMAGE_SIZE);
+        let mut pixels = vec![0; IMAGE_SIZE as usize];
+        space.read(t.data, at, &mut pixels);
+        let mut s = sink.borrow_mut();
+        s.0 = true;
+        s.1 = Some(pixels);
+    }
+}
+
 /// A frame's stream and its drawing: melee-render's frames and a GPU for them.
 struct Drawer {
     frames: Frames,
@@ -380,20 +400,8 @@ impl Drawer {
         let snapshot = self.snapshots && t.game.camera_mode.snap.image != 0;
         let images = if draw || snapshot {
             let images = self.gpu.run(&self.frames.space, t.data, &fifo, observer);
-            if snapshot
-                && t.draws
-                    .iter()
-                    .any(|d| matches!(d, melee_sim::hsd::display::Draw::SnapCopy))
-                && let Some(sink) = t.snapshot
-            {
-                use melee_sim::lb::snap_write::IMAGE_SIZE;
-                let space = &self.frames.space;
-                let at = space.dynamic(melee_render::mem::Dynamic::Snapshot, IMAGE_SIZE);
-                let mut pixels = vec![0; IMAGE_SIZE as usize];
-                space.read(t.data, at, &mut pixels);
-                let mut s = sink.borrow_mut();
-                s.0 = true;
-                s.1 = Some(pixels);
+            if snapshot {
+                record_snapshot_if_copied(t, &self.frames.space);
             }
             images
         } else {
