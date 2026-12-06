@@ -346,16 +346,17 @@ impl Recorder {
     }
 
     /// Reserves headroom in `raw` and `frame_buf` between ticks on the host side so long
-    /// four-player matches never trigger multi-MiB buffer reallocations inside game ticks.
+    /// four-player matches grow in bounded 4 MiB steps outside game ticks instead of triggering
+    /// doubling reallocations inside `flush`.
     pub fn ensure_room(&mut self) {
         const MIN_SPARE: usize = 64 * 1024;
         const GROW_CHUNK: usize = 4 * 1024 * 1024;
         if self.started && self.raw.capacity().saturating_sub(self.raw.len()) < MIN_SPARE {
-            self.raw.reserve(GROW_CHUNK);
+            self.raw.reserve_exact(GROW_CHUNK);
         }
         if self.frame_buf.capacity() < 4096 {
             self.frame_buf
-                .reserve(4096usize.saturating_sub(self.frame_buf.len()));
+                .reserve_exact(4096usize.saturating_sub(self.frame_buf.len()));
         }
     }
 
@@ -390,6 +391,12 @@ impl Recorder {
     /// The unlocks the match read, for the metadata: a Vanilla match's ([`Setup::unlocks`]).
     pub fn unlocks(&self) -> Option<&super::gm::Unlocks> {
         self.unlocks.as_ref()
+    }
+
+    /// Zero-allocation fingerprint of the fields that determine [`Recorder::playback_note`] so
+    /// periodic host mirror syncs only format a new `String` when the underlying state changes.
+    pub fn playback_note_key(&self) -> (Option<(u32, u32)>, bool) {
+        (self.display_phase, self.setup.unlocks_differ)
     }
 
     /// The note the metadata and the player's log carry when display-phase reads' outcomes

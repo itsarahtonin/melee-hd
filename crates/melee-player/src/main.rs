@@ -557,6 +557,9 @@ struct App {
     /// When the GPU finishes frames, and the frames it hasn't yet.
     gpu_done: Option<present::GpuDone>,
     inflight: VecDeque<InFlight>,
+    /// Bounded tail of `InFlight` frames whose latency log row was retired on OS display feedback
+    /// before the GPU callback arrived, so late callbacks still feed `frame_lead`/`jit` accounting.
+    late_inflight: VecDeque<InFlight>,
     /// With Interpolate or Extrapolate: a frame's lead before its refresh.
     frame_lead: jit::Lead,
     /// The frames meant for refreshes, matched to when they reached the screen where the
@@ -1743,7 +1746,7 @@ impl App {
         if self.inflight.len() >= 64
             && let Some(old) = self.inflight.pop_front()
         {
-            self.retire_inflight(old);
+            self.retire_inflight(old, false);
         }
         self.inflight.push_back(InFlight {
             id,
@@ -1756,9 +1759,10 @@ impl App {
         id
     }
 
-    /// Processes a completed `InFlight` frame in submission order: updates `frame_lead`, `jit`,
-    /// `on_screen`, and marks its latency log row complete.
-    fn finish_inflight(&mut self, f: InFlight) {
+    /// Records GPU completion timing (`frame_lead` / `jit.counts` / `jit.ready`) for `f` and
+    /// optionally updates `on_screen` (true for in-order completions before OS display feedback,
+    /// false for late callbacks arriving after `on_screen.displayed` already consumed `f.number`).
+    fn finish_inflight(&mut self, f: InFlight, update_on_screen: bool) {
         let id = f.id;
         let at = f.done_at.expect("completed");
         let shown = match (self.waits, self.grid, f.target) {
@@ -1789,7 +1793,8 @@ impl App {
         let missed = late.map(|l| l.is_some());
         // A paced frame that missed: the frames queued behind it are passed over now, as one
         // frame a tick's are, measured or not.
-        if let Some(l) = late
+        if update_on_screen
+            && let Some(l) = late
             && let Some(v) = self.on_screen.ready(f.number, l)
         {
             self.measured(v);
@@ -1808,30 +1813,51 @@ impl App {
         }
     }
 
-    /// Retires an `InFlight` frame whose GPU completion callback never arrived (proven past by 4
-    /// later GPU completions or a later displayed present): marks its latency log row `done` while
-    /// keeping `r.number` intact for OS display feedback so later rows never block 500 ms on it.
-    fn retire_inflight(&mut self, f: InFlight) {
+    /// Retires an `InFlight` frame's latency log row so later rows never block 500 ms on it while
+    /// preserving `r.number` for OS display feedback. When `keep_for_late` is true (display
+    /// feedback arrived slightly ahead of the `gpu-done` worker thread), keeps a bounded entry in
+    /// `late_inflight` so a late GPU callback still feeds `frame_lead` and `jit.counts`.
+    fn retire_inflight(&mut self, f: InFlight, keep_for_late: bool) {
         if let Some(r) = self.rows.iter_mut().find(|r| r.id == Some(f.id)) {
             r.done = true;
             r.queued = Instant::now();
         }
+        if keep_for_late {
+            if self.late_inflight.len() >= 8 {
+                self.late_inflight.pop_front();
+            }
+            self.late_inflight.push_back(f);
+        }
     }
 
-    /// Takes in the frames the GPU finished: their costs and missed refreshes, and their log
-    /// rows' times; writes the rows that are complete.
-    fn collect_done(&mut self) {
+    /// Drains newly completed GPU timestamps into `inflight` and `late_inflight`.
+    fn absorb_gpu_done(&mut self) {
         let mut done = std::mem::take(&mut self.done_buf);
         if let Some(g) = &self.gpu_done {
             g.finished_into(&mut done);
         } else {
             done.clear();
         }
+        let mut matched_late: Vec<InFlight> = Vec::new();
         for (id, at) in done.drain(..) {
             if let Some(f) = self.inflight.iter_mut().find(|f| f.id == id) {
                 f.done_at = Some(at);
+            } else if let Some(pos) = self.late_inflight.iter().position(|f| f.id == id) {
+                let mut f = self.late_inflight.remove(pos).expect("late inflight");
+                f.done_at = Some(at);
+                matched_late.push(f);
             }
         }
+        self.done_buf = done;
+        for f in matched_late {
+            self.finish_inflight(f, false);
+        }
+    }
+
+    /// Takes in the frames the GPU finished: their costs and missed refreshes, and their log
+    /// rows' times; writes the rows that are complete.
+    fn collect_done(&mut self) {
+        self.absorb_gpu_done();
         // Drain completed frames strictly in submission order so out-of-order callback wakeups
         // never reorder `Lead::met`/`missed` streaks or `OnScreen::drained` verdicts; skip a
         // stalled head only once 4 later frames have already completed ahead of it.
@@ -1845,15 +1871,14 @@ impl App {
                     .count();
                 if completed_after >= 4 {
                     let stale = self.inflight.pop_front().expect("stalled head");
-                    self.retire_inflight(stale);
+                    self.retire_inflight(stale, false);
                     continue;
                 }
                 break;
             }
             let f = self.inflight.pop_front().expect("the frame");
-            self.finish_inflight(f);
+            self.finish_inflight(f, true);
         }
-        self.done_buf = done;
         // When frames reached the screen, where the system says: the rows' shown times, and
         // the display's kind from the refreshes read as they came.
         let mut displayed = std::mem::take(&mut self.displayed_buf);
@@ -1865,17 +1890,23 @@ impl App {
             }
             None => (false, true),
         };
+        // Re-drain `gpu_done` right before display attribution so any GPU callback delivered while
+        // `drain_displayed` ran is attributed in order before `on_screen.displayed(d.number)`.
+        if !displayed.is_empty() {
+            self.absorb_gpu_done();
+        }
         for &d in &displayed {
             // A displayed present proves all earlier presents are past: flush any already-completed
             // `inflight` entries up to `d.number` in submission order BEFORE calling
             // `on_screen.displayed(d.number)` so GPU misses are never mis-blamed on the display,
-            // and retire any entry without a GPU callback so its log row won't block later rows.
+            // and retire any entry without a GPU callback while retaining a bounded late slot so
+            // a slightly delayed callback still feeds pacing/lead accounting.
             while self.inflight.front().is_some_and(|f| f.number <= d.number) {
                 let f = self.inflight.pop_front().expect("the frame");
                 if f.done_at.is_some() {
-                    self.finish_inflight(f);
+                    self.finish_inflight(f, true);
                 } else {
-                    self.retire_inflight(f);
+                    self.retire_inflight(f, true);
                 }
             }
             // Watched only (`MELEE_PRESENT_FEEDBACK=watch`): the rows' times alone.
@@ -2187,6 +2218,7 @@ impl App {
         self.on_screen = jit::OnScreen::default();
         self.policy = None;
         self.inflight.clear();
+        self.late_inflight.clear();
     }
 
     /// Starts drawing frames as `mode` says, from the next tick.
@@ -6010,6 +6042,7 @@ fn run(
         surface_format: None,
         gpu_done: None,
         inflight: VecDeque::new(),
+        late_inflight: VecDeque::new(),
         frame_lead: jit::Lead::new(args.jit_margin, Duration::from_secs_f64(0.5 / TICK_RATE)),
         on_screen: jit::OnScreen::default(),
         rows: VecDeque::new(),

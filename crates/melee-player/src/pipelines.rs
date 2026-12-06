@@ -508,10 +508,76 @@ fn lock_list_dir(dir: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+/// Pipeline keys stashed when a non-blocking lock attempt hits contention during a renderer
+/// switch, merged and written on the next uncontended [`save_lists`] or at [`save_driver_cache`].
+static PENDING_LISTS: std::sync::Mutex<SavedLists> = std::sync::Mutex::new(SavedLists {
+    keys: Vec::new(),
+    specialized: Vec::new(),
+});
+
+fn stash_pending(keys: Vec<[u32; 8]>, specialized: Vec<Vec<u32>>) {
+    let mut pending = PENDING_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_keys = std::mem::take(&mut pending.keys);
+    let prev_spec = std::mem::take(&mut pending.specialized);
+    pending.keys = merged(prev_keys, keys);
+    pending.specialized = merged(prev_spec, specialized);
+}
+
+fn persist_lists(keys: Vec<[u32; 8]>, specialized: Vec<Vec<u32>>) {
+    let Some(dir) = lists_dir() else {
+        return;
+    };
+    let Some(_lock) = lock_list_dir(&dir) else {
+        stash_pending(keys, specialized);
+        return;
+    };
+    let (pending_keys, pending_spec) = {
+        let mut pending = PENDING_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::take(&mut pending.keys),
+            std::mem::take(&mut pending.specialized),
+        )
+    };
+    let all_keys = merged(pending_keys, keys);
+    let all_spec = merged(pending_spec, specialized);
+    if !all_keys.is_empty() {
+        let on_disk = keys_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .map_or_else(Vec::new, |b| pipeline_list(&b));
+        let on_disk_len = on_disk.len();
+        let merged_keys = merged(on_disk, all_keys);
+        if merged_keys.len() > on_disk_len
+            && let Some(p) = keys_path()
+        {
+            let bytes: Vec<u8> = merged_keys
+                .iter()
+                .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
+                .collect();
+            let _ = write_cache_atomic(&p, &bytes);
+        }
+    }
+    if !all_spec.is_empty() {
+        let (_, mark) = melee_gpu::Renderer::specialized_key_format();
+        let on_disk_spec = specialized_keys();
+        let on_disk_spec_len = on_disk_spec.len();
+        let merged_spec = merged(on_disk_spec, all_spec);
+        if merged_spec.len() > on_disk_spec_len
+            && let Some(p) = specialized_path()
+        {
+            let specialized: Vec<u8> = std::iter::once(mark)
+                .chain(merged_spec.into_iter().flatten())
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let _ = write_cache_atomic(&p, &specialized);
+        }
+    }
+}
+
 /// Keeps the tiny pipeline key lists (`pipelines.bin`, `specialized-pipelines.bin`) without
 /// synchronously serializing the 20–100 MB driver cache (`driver-pipelines.bin`), marking the
 /// driver cache dirty whenever new pipelines were compiled so [`save_driver_cache`] writes it
-/// once at process exit.
+/// once at process exit. If the directory lock is contended, newly compiled keys are stashed
+/// in memory and persisted on the next uncontended save or at process exit.
 pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
     let stats = r.specialized_stats();
     if stats.made > 0 || stats.uber_made > 0 {
@@ -521,45 +587,20 @@ pub fn save_lists(r: &melee_gpu::Renderer) -> Option<String> {
     if let Some(s) = &summary {
         eprintln!("specialized shaders: {s}");
     }
-    let Some(dir) = lists_dir() else {
-        return summary;
-    };
-    let Some(_lock) = lock_list_dir(&dir) else {
-        return summary;
-    };
-    let on_disk = keys_path()
-        .and_then(|p| std::fs::read(p).ok())
-        .map_or_else(Vec::new, |b| pipeline_list(&b));
-    let on_disk_len = on_disk.len();
-    let merged_keys = merged(on_disk, r.pipeline_keys());
-    if merged_keys.len() > on_disk_len
-        && let Some(p) = keys_path()
-    {
-        let bytes: Vec<u8> = merged_keys
-            .iter()
-            .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
-            .collect();
-        let _ = write_cache_atomic(&p, &bytes);
-    }
-    let (_, mark) = melee_gpu::Renderer::specialized_key_format();
-    let on_disk_spec = specialized_keys();
-    let on_disk_spec_len = on_disk_spec.len();
-    let merged_spec = merged(on_disk_spec, r.specialized_keys());
-    if merged_spec.len() > on_disk_spec_len
-        && let Some(p) = specialized_path()
-    {
-        let specialized: Vec<u8> = std::iter::once(mark)
-            .chain(merged_spec.into_iter().flatten())
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let _ = write_cache_atomic(&p, &specialized);
-    }
+    persist_lists(r.pipeline_keys(), r.specialized_keys());
     summary
 }
 
 /// Writes `driver-pipelines.bin` once at process exit if any renderer compiled new pipelines
-/// during the run (or no driver cache exists on disk yet).
+/// during the run (or no driver cache exists on disk yet), and flushes any stashed pipeline keys.
 pub fn save_driver_cache(gpu: &Gpu) {
+    let has_pending = {
+        let pending = PENDING_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        !pending.keys.is_empty() || !pending.specialized.is_empty()
+    };
+    if has_pending {
+        persist_lists(Vec::new(), Vec::new());
+    }
     let Some(p) = driver_path() else { return };
     let dirty = DRIVER_CACHE_DIRTY.swap(false, Ordering::AcqRel);
     if !dirty && p.exists() {

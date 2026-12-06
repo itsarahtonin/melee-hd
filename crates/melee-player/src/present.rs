@@ -55,8 +55,9 @@ impl EmergencySaver {
     }
 
     /// Flushes every live session recording, saves every in-progress Slippi replay, and waits for
-    /// queued background replay saves under one unified 2-second deadline, running filesystem
-    /// writes off the watchdog thread so a stalled volume can never prevent process termination.
+    /// queued background replay saves under one unified 2-second deadline. Live replay saves and
+    /// session flushes run on separate helper threads so a stalled session volume can never starve
+    /// live `.slp` recovery.
     pub fn save_all(&self) {
         let deadline = Instant::now() + Duration::from_secs(2);
         let sessions = self
@@ -74,29 +75,41 @@ impl EmergencySaver {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        if !sessions.is_empty() || !replays.is_empty() {
-            let (done_tx, done_rx) = mpsc::channel();
+        let mut waiters: Vec<mpsc::Receiver<()>> = Vec::new();
+        if !replays.is_empty() {
+            let (tx, rx) = mpsc::channel();
             match std::thread::Builder::new()
-                .name("watchdog save".into())
+                .name("watchdog replay save".into())
+                .spawn(move || {
+                    for r in replays {
+                        r.save();
+                    }
+                    let _ = tx.send(());
+                }) {
+                Ok(_) => waiters.push(rx),
+                Err(e) => eprintln!("watchdog live replay save could not spawn helper thread: {e}"),
+            }
+        }
+        if !sessions.is_empty() {
+            let (tx, rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("watchdog session flush".into())
                 .spawn(move || {
                     for s in sessions {
                         s.flush();
                     }
-                    for r in replays {
-                        r.save();
-                    }
-                    let _ = done_tx.send(());
+                    let _ = tx.send(());
                 }) {
-                Ok(_) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if !left.is_zero() {
-                        let _ = done_rx.recv_timeout(left);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("watchdog emergency save could not spawn helper thread: {e}");
-                }
+                Ok(_) => waiters.push(rx),
+                Err(e) => eprintln!("watchdog session flush could not spawn helper thread: {e}"),
             }
+        }
+        for rx in waiters {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = rx.recv_timeout(left);
         }
         for d in drains {
             let left = deadline.saturating_duration_since(Instant::now());

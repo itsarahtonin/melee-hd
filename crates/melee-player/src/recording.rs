@@ -361,7 +361,7 @@ fn run_recovery_jobs(
 }
 
 fn retry_failed_jobs(state: &Arc<(Mutex<SaverState>, Condvar)>, recovery_fallback: bool) {
-    let (jobs, _pending_guard, _recovering_guard) = {
+    let (jobs, _pending_guard, _claim_guard) = {
         let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
         if guard.recovering || guard.failed.is_empty() {
             return;
@@ -369,7 +369,14 @@ fn retry_failed_jobs(state: &Arc<(Mutex<SaverState>, Condvar)>, recovery_fallbac
         let jobs = std::mem::take(&mut guard.failed);
         if recovery_fallback {
             guard.recovering = true;
-            (jobs, None, Some(RecoveringGuard(Arc::clone(state))))
+            (
+                jobs,
+                None,
+                Some(RecoveryClaim {
+                    state: Arc::clone(state),
+                    jobs: Vec::new(),
+                }),
+            )
         } else {
             guard.pending += 1;
             (jobs, Some(PendingGuard(Arc::clone(state))), None)
@@ -398,35 +405,30 @@ impl Drop for PendingGuard {
     }
 }
 
-struct RecoveringGuard(Arc<(Mutex<SaverState>, Condvar)>);
-
-impl Drop for RecoveringGuard {
-    fn drop(&mut self) {
-        let mut guard = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
-        guard.recovering = false;
-        self.0.1.notify_all();
-    }
-}
-
-struct RecoveryHandoff {
+/// Single-owner recovery claim guard: on drop, atomically restores any untaken jobs back into
+/// `SaverState::failed`, clears `SaverState::recovering`, and wakes all waiters under the same
+/// mutex lock so a failed helper-thread spawn can never create a drop-order race.
+struct RecoveryClaim {
     state: Arc<(Mutex<SaverState>, Condvar)>,
     jobs: Vec<SaveJob>,
 }
 
-impl RecoveryHandoff {
+impl RecoveryClaim {
     fn take(&mut self) -> Vec<SaveJob> {
         std::mem::take(&mut self.jobs)
     }
 }
 
-impl Drop for RecoveryHandoff {
+impl Drop for RecoveryClaim {
     fn drop(&mut self) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
         if !self.jobs.is_empty() {
-            let mut guard = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
             let mut restored = std::mem::take(&mut self.jobs);
             restored.append(&mut guard.failed);
             guard.failed = restored;
         }
+        guard.recovering = false;
+        self.state.1.notify_all();
     }
 }
 
@@ -477,8 +479,7 @@ impl ReplayDrain {
             let jobs = std::mem::take(&mut guard.failed);
             guard.recovering = true;
             drop(guard);
-            let recovering = RecoveringGuard(Arc::clone(&state));
-            let mut handoff = RecoveryHandoff {
+            let mut claim = RecoveryClaim {
                 state: Arc::clone(&state),
                 jobs,
             };
@@ -486,16 +487,15 @@ impl ReplayDrain {
             match std::thread::Builder::new()
                 .name("replay recovery".into())
                 .spawn(move || {
-                    let _guard = recovering;
-                    let jobs = handoff.take();
+                    let jobs = claim.take();
                     run_recovery_jobs(&state_clone, jobs, true);
                 }) {
                 Ok(_) => {
                     guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
                 }
                 Err(e) => {
-                    // `handoff` and `recovering` drop on spawn error, restoring `jobs` and
-                    // clearing `recovering` without blocking the watchdog thread.
+                    // `claim` drops on spawn error, atomically restoring `jobs`, clearing
+                    // `recovering`, and notifying waiters under one lock.
                     eprintln!("watchdog replay recovery could not spawn helper thread: {e}");
                     return false;
                 }
@@ -629,7 +629,8 @@ impl BackgroundSaver {
     }
 
     /// Drains all queued replay saves, runs or joins single-owner final recovery (with temp-dir
-    /// fallback), and waits until every in-flight write has finished before returning.
+    /// fallback), and waits until every in-flight write and any restored failed job has finished
+    /// before returning.
     pub fn finish(&mut self) {
         // Hold a pending guard across worker shutdown and final recovery handoff so a concurrent
         // `ReplayDrain::wait` never sees `pending == 0 && !recovering && failed.is_empty()`
@@ -642,10 +643,18 @@ impl BackgroundSaver {
         retry_failed_jobs(&self.state, true);
         drop(shutdown_guard);
         // If a concurrent `ReplayDrain::wait` helper already claimed final recovery before
-        // `finish()` ran, wait for that shared recovery operation to complete before returning.
-        let mut guard = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
-        while guard.pending > 0 || guard.recovering {
-            guard = self.state.1.wait(guard).unwrap_or_else(|p| p.into_inner());
+        // `finish()` ran, wait for it to finish; if its thread spawn failed and restored jobs back
+        // into `failed`, pick them up and recover them here before returning.
+        loop {
+            let mut guard = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+            while guard.pending > 0 || guard.recovering {
+                guard = self.state.1.wait(guard).unwrap_or_else(|p| p.into_inner());
+            }
+            if guard.failed.is_empty() {
+                return;
+            }
+            drop(guard);
+            retry_failed_jobs(&self.state, true);
         }
     }
 }
@@ -662,6 +671,7 @@ pub struct LiveReplay {
     recording: Recording,
     raw: Vec<u8>,
     meta: Metadata,
+    note_key: (Option<(u32, u32)>, bool),
 }
 
 /// Shared slot holding a session's in-progress [`LiveReplay`], updated incrementally each tick
@@ -671,15 +681,22 @@ pub struct LiveSlot(Arc<Mutex<Option<LiveReplay>>>);
 
 impl LiveSlot {
     /// Copies any newly recorded raw bytes and updates metadata in place from `r`, avoiding
-    /// per-sync `Metadata` / character `Vec` allocations.
+    /// per-sync `Metadata` / character `Vec` / `playback_note` allocations and matching the
+    /// recorder's 4 MiB headroom steps.
     pub fn sync(&self, recording: &Recording, r: &Recorder) {
         let Some(last_frame) = r.last_frame() else {
             return;
         };
         let raw = r.raw();
+        let target_cap = r.raw_capacity().max(raw.len());
+        let note_key = r.playback_note_key();
         let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_mut() {
             Some(live) if live.raw.len() <= raw.len() => {
+                if live.raw.capacity() < target_cap {
+                    live.raw
+                        .reserve_exact(target_cap.saturating_sub(live.raw.len()));
+                }
                 live.raw.extend_from_slice(&raw[live.raw.len()..]);
                 live.meta.last_frame = last_frame;
                 for (p, chars) in live.meta.characters.iter_mut().enumerate() {
@@ -687,18 +704,25 @@ impl LiveSlot {
                     chars.extend_from_slice(r.characters(p));
                 }
                 live.meta.unlocks = r.unlocks().copied();
-                let note = r.playback_note();
-                if live.meta.playback_note != note {
-                    live.meta.playback_note = note;
+                if live.note_key != note_key {
+                    live.note_key = note_key;
+                    live.meta.playback_note = r.playback_note();
                 }
             }
             _ => {
-                let mut raw_buf = Vec::with_capacity(r.raw_capacity().max(raw.len()));
+                let mut raw_buf = Vec::with_capacity(target_cap);
                 raw_buf.extend_from_slice(raw);
+                let mut meta = Metadata::of(r, recording.started);
+                for chars in &mut meta.characters {
+                    if chars.capacity() < 4 {
+                        chars.reserve_exact(4usize.saturating_sub(chars.len()));
+                    }
+                }
                 *guard = Some(LiveReplay {
                     recording: recording.clone(),
                     raw: raw_buf,
-                    meta: Metadata::of(r, recording.started),
+                    meta,
+                    note_key,
                 });
             }
         }
@@ -718,6 +742,7 @@ impl LiveSlot {
                     recording: recording.clone(),
                     raw: raw.to_vec(),
                     meta,
+                    note_key: (None, false),
                 });
             }
         }
@@ -995,6 +1020,65 @@ mod tests {
             recovered_path.display()
         );
         let _ = std::fs::remove_file(&recovered_path);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_claim_drop_restores_jobs_and_finish_recovers_after_release() {
+        let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/bench/fox-fox-fd.slp");
+        let slp_bytes = std::fs::read(&bench).expect("bench replay");
+        let raw = melee_slippi::replay::raw_events(&slp_bytes)
+            .expect("raw events")
+            .to_vec();
+        let root =
+            std::env::temp_dir().join(format!("melee-hd-bg-saver-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let local = [2098, 6, 7, 8, 9, 10];
+        let job = SaveJob::Raw {
+            recording: Recording {
+                dir: root.clone(),
+                compress: false,
+                started,
+                local,
+            },
+            raw,
+            meta: Metadata {
+                start_at: started,
+                last_frame: 100,
+                characters: [const { Vec::new() }; 4],
+                played_on: "melee-hd".into(),
+                unlocks: None,
+                playback_note: None,
+            },
+        };
+
+        let mut saver = BackgroundSaver::default();
+        // Simulate a concurrent drain that claimed recovery (setting `recovering = true` and
+        // taking `jobs`), then failed to spawn its helper thread while `finish()` was waiting.
+        let claim = {
+            let mut guard = saver.state.0.lock().unwrap();
+            guard.recovering = true;
+            RecoveryClaim {
+                state: Arc::clone(&saver.state),
+                jobs: vec![job],
+            }
+        };
+        let dropper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(claim);
+        });
+        saver.finish();
+        dropper.join().unwrap();
+        assert_eq!(saver.failed_count(), 0);
+        let saved = root.join("Game_20980607T080910.slp");
+        assert!(
+            saved.is_file(),
+            "finish() must recover jobs restored by a dropped RecoveryClaim at {}",
+            saved.display()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
