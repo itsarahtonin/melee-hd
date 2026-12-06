@@ -429,15 +429,42 @@ pub fn vertex_error(
                 ..none
             };
         }
-        if !a[0].is_finite() || !a[1].is_finite() {
+        // Compute error independently over each finite component so a shared non-finite axis (e.g.
+        // x_orig = +inf) never masks a finite error on the remaining axes.
+        if !a[0].is_finite() && !a[1].is_finite() && !a[2].is_finite() {
             return none;
         }
         // Off screen, a vertex k half-diagonals from the middle turns its edges' parts on
         // screen k times less than it moves: the tolerance grows with it.
-        let half = f64::from(vp.wd).hypot(f64::from(vp.ht)).max(1.0);
-        let from_middle = f64::from(a[0] - vp.x_orig).hypot(f64::from(a[1] - vp.y_orig));
-        let k = (from_middle / half).max(1.0);
-        let px = f64::from(a[0] - b[0]).hypot(f64::from(a[1] - b[1]));
+        let half = f64::from(vp.wd).hypot(f64::from(vp.ht));
+        let half = if half.is_finite() { half.max(1.0) } else { 1.0 };
+        let ox = if a[0].is_finite() && vp.x_orig.is_finite() {
+            f64::from(a[0] - vp.x_orig)
+        } else {
+            0.0
+        };
+        let oy = if a[1].is_finite() && vp.y_orig.is_finite() {
+            f64::from(a[1] - vp.y_orig)
+        } else {
+            0.0
+        };
+        let from_middle = ox.hypot(oy);
+        let k = if from_middle.is_finite() {
+            (from_middle / half).max(1.0)
+        } else {
+            1.0
+        };
+        let dx = if a[0].is_finite() {
+            f64::from(a[0] - b[0])
+        } else {
+            0.0
+        };
+        let dy = if a[1].is_finite() {
+            f64::from(a[1] - b[1])
+        } else {
+            0.0
+        };
+        let px = dx.hypot(dy);
         let px_ratio = px / (f64::from(POSITION_PX) * k);
         let (depth, ratio) = if a[2].is_finite() {
             let depth = f64::from((a[2] - b[2]).abs());
@@ -449,7 +476,7 @@ pub fn vertex_error(
             ratio,
             px,
             depth,
-            at: Some([a[0], a[1]]),
+            at: (a[0].is_finite() && a[1].is_finite()).then_some([a[0], a[1]]),
             ..none
         };
     }
@@ -914,6 +941,12 @@ mod tests {
         let far_shifted = [a[0] + 5.0 / 320.0, a[1], a[2], a[3]];
         let e_shared_far = vertex_error(a, far_shifted, &nan_depth_vp, &nan_depth_vp);
         assert!(e_shared_far.ratio > 1.0, "{e_shared_far:?}");
+        // Shared non-finite X (e.g. x_orig = +inf) must NOT hide a large finite Y difference.
+        let mut inf_x_vp = v;
+        inf_x_vp.x_orig = f32::INFINITY;
+        let y_shifted = [a[0], a[1] + 132.0 / 240.0, a[2], a[3]];
+        let e_inf_x = vertex_error(a, y_shifted, &inf_x_vp, &inf_x_vp);
+        assert!(e_inf_x.ratio > 1.0 && e_inf_x.px > 100.0, "{e_inf_x:?}");
     }
 
     #[test]

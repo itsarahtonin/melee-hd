@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use melee_data::disc::Disc;
@@ -155,8 +155,10 @@ struct Outcome {
     secs: f64,
 }
 
-/// Shared cache of disc files across worker jobs so N jobs hold one copy instead of N.
-type DiscCache = Arc<Mutex<HashMap<String, (i32, Arc<[u8]>)>>>;
+/// Shared cache of disc files across worker jobs with per-key `OnceLock` initialization so
+/// concurrent cold misses read each file from the disc once without holding the map lock during
+/// disk I/O or byte copies.
+type DiscCache = Arc<Mutex<HashMap<String, Arc<OnceLock<(i32, Arc<[u8]>)>>>>>;
 
 /// The disc's files, read once across all jobs.
 struct Files {
@@ -166,35 +168,27 @@ struct Files {
 
 impl Files {
     fn load(&mut self, name: &str) -> DiscFile {
-        let cached = self
-            .cache
-            .lock()
-            .unwrap()
-            .get(name)
-            .map(|(entrynum, bytes)| (*entrynum, Arc::clone(bytes)));
-        if let Some((entrynum, bytes)) = cached {
-            return DiscFile {
-                entrynum,
-                bytes: bytes.to_vec(),
-            };
-        }
-        let entrynum = self
-            .disc
-            .entrynum(name)
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let raw = self
-            .disc
-            .read_file(name)
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let shared: Arc<[u8]> = Arc::from(raw.as_slice());
-        self.cache
-            .lock()
-            .unwrap()
-            .entry(name.to_owned())
-            .or_insert((entrynum, shared));
+        let cell = {
+            let mut map = self.cache.lock().unwrap();
+            Arc::clone(
+                map.entry(name.to_owned())
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        let (entrynum, bytes) = cell.get_or_init(|| {
+            let entrynum = self
+                .disc
+                .entrynum(name)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let raw = self
+                .disc
+                .read_file(name)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            (entrynum, Arc::from(raw.into_boxed_slice()))
+        });
         DiscFile {
-            entrynum,
-            bytes: raw,
+            entrynum: *entrynum,
+            bytes: bytes.to_vec(),
         }
     }
 }

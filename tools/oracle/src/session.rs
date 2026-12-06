@@ -58,26 +58,34 @@ fn queued(image: &Image, at: u32) -> PadData {
     })
 }
 
-/// The newest poll in the pad library's queue (`HSD_PadLibData`), the last one written.
-fn newest_poll(image: &Image) -> PadData {
+/// The newest poll in the pad library's queue (`HSD_PadLibData`), the last one written; returns
+/// `None` if `HSD_PadLibData` has not been initialized yet (`qnum == 0`).
+fn newest_poll(image: &Image) -> Option<PadData> {
     let lib = sym("HSD_PadLibData");
     let qnum = u32::from(u8_at(image, lib));
+    if qnum == 0 {
+        return None;
+    }
     let qwrite = u32::from(u8_at(image, lib + 2));
     let newest = (qwrite + qnum - 1) % qnum;
-    queued(image, image.u32(lib + 8) + newest * 4 * PAD_STATUS_BYTES)
+    Some(queued(
+        image,
+        image.u32(lib + 8) + newest * 4 * PAD_STATUS_BYTES,
+    ))
 }
 
 /// When the pad alarm (`lb_804329F0`'s) fires next, on the time base from power-on (the
 /// trace's): its system time less the OS's offset and the console's clock at power-on, which
 /// the code's time base adds; and its period, 60 Hz's or a faster game's (`gm_SetGameSpeed`
-/// sets the alarm again, `lb_80019628`).
-fn next_alarm(image: &Image, power_on: u64) -> (u64, u64) {
+/// sets the alarm again, `lb_80019628`). Returns `None` if the subtraction underflows (e.g. a
+/// recording with a later `power_on` than the trace).
+fn next_alarm(image: &Image, power_on: u64) -> Option<(u64, u64)> {
     let alarm = sym("lb_804329F0") + 0x50;
     let period = u64_at(image, alarm + 0x18);
     let at = u64_at(image, alarm + 8)
-        .wrapping_sub(u64_at(image, SYSTEM_TIME_OFFSET))
-        .wrapping_sub(power_on);
-    (at, period)
+        .checked_sub(u64_at(image, SYSTEM_TIME_OFFSET))?
+        .checked_sub(power_on)?;
+    Some((at, period))
 }
 
 /// The scene the trace's memory is in: the game mode (`state_machine`'s current mode), its
@@ -226,9 +234,19 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
         {
             scenes.push((t.number, mode, state, on_frame));
         }
-        let (alarm, period) = next_alarm(&image, rec.power_on);
+        let Some((alarm, period)) = next_alarm(&image, rec.power_on) else {
+            return Err(format!(
+                "trace tick {}: pad alarm precedes recording power-on (mismatched recording?)",
+                t.number
+            ));
+        };
         let extra = direct_reads(mode);
-        let newest = newest_poll(&image);
+        let Some(newest) = newest_poll(&image) else {
+            return Err(format!(
+                "trace tick {}: HSD_PadLibData queue length is 0 (pad library not initialized)",
+                t.number
+            ));
+        };
         // Past the recording's end ssbm-rs's playback reports its last read, for a second.
         let matching = |r: u64| rec.reads[r.min(n - 1) as usize] == newest;
         // The reads the tick can have ended on, given the tick before's.
@@ -244,6 +262,12 @@ pub fn align(trace_path: &str, rec: &Recording) -> Result<Plan, String> {
                 }
                 // Read 0 is the boot's; at most every alarm read since the time base started.
                 let most = alarm / PERIOD;
+                if most > n.saturating_add(120) {
+                    return Err(format!(
+                        "trace tick {}: pad alarm at read {most}, past the recording's {n} reads (power-on mismatch?)",
+                        t.number
+                    ));
+                }
                 now.extend((1..=most).filter(|&r| matching(r)).map(|r| r as u32));
                 most
             }
@@ -1951,6 +1975,27 @@ impl Run<'_> {
         // The ticks the trace holds whose reads agree with it, and those that part, the first.
         let (mut agree, mut parted) = (0u32, 0u32);
         let mut first_parted = None;
+        let mut check_reads = |check_tick: u32, next_read: usize| {
+            if let Some(can) = self.plan.ends.get(check_tick as usize) {
+                let took = (next_read as u32).saturating_sub(1);
+                if can.contains(&took) {
+                    agree += 1;
+                } else {
+                    parted += 1;
+                    first_parted.get_or_insert_with(|| {
+                        format!(
+                            "tick {check_tick} ended on read {took}, the trace's on {}",
+                            self.plan.describe(check_tick)
+                        )
+                    });
+                }
+            }
+        };
+        // When the comparison loop broke on live-match handback, `tick` was already stepped so
+        // verify its pad-read count before advancing to `tick + 1`.
+        if !in_live {
+            check_reads(tick, console.next);
+        }
         loop {
             if s.in_live_match() {
                 if !live {
@@ -1977,20 +2022,7 @@ impl Run<'_> {
                 }
                 s.step_tick(console)
             }));
-            if let Some(can) = self.plan.ends.get(tick as usize) {
-                let took = (console.next as u32).saturating_sub(1);
-                if can.contains(&took) {
-                    agree += 1;
-                } else {
-                    parted += 1;
-                    first_parted.get_or_insert_with(|| {
-                        format!(
-                            "tick {tick} ended on read {took}, the trace's on {}",
-                            self.plan.describe(tick)
-                        )
-                    });
-                }
-            }
+            check_reads(tick, console.next);
             match stepped {
                 Ok((_, due)) => render_due = due,
                 Err(p) => {

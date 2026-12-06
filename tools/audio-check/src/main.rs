@@ -152,19 +152,31 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     }
     // If one or more eligible offsets match the initial N-sample window exactly, rank ties so any
     // mismatch-free overlap always beats any mismatching candidate, then by fewest mismatches and
-    // longest overlap.
+    // longest overlap. Cap full mismatch-count rescans on pathological periodic/constant signals
+    // while still checking every prefix hit for a 0-mismatch exact match via an O(1) tail precheck.
+    const MAX_MISMATCH_SCANS: usize = 64;
     type ExactRank = (bool, std::cmp::Reverse<usize>, usize);
     let mut best_exact: Option<(ExactRank, usize)> = None;
+    let mut mismatch_scans = 0usize;
     for o in start..=last {
         if theirs[o..o + N] == *w {
             let offset = o - start;
             let overlap = ours.len().min(theirs.len().saturating_sub(offset));
-            let matched = ours[..overlap]
-                .iter()
-                .zip(&theirs[offset..offset + overlap])
-                .filter(|(a, b)| a == b)
-                .count();
-            let mismatches = overlap - matched;
+            let a = &ours[..overlap];
+            let b = &theirs[offset..offset + overlap];
+            let exact = a[overlap - 1] == b[overlap - 1] && a == b;
+            let mismatches = if exact {
+                0
+            } else if best_exact.is_some_and(|((zero, _, _), _)| zero)
+                || mismatch_scans >= MAX_MISMATCH_SCANS
+            {
+                // Already found a 0-mismatch candidate or hit the diagnostic rescan cap: skip the
+                // full mismatch count while still letting any later exact match win.
+                continue;
+            } else {
+                mismatch_scans += 1;
+                a.iter().zip(b).filter(|(x, y)| x != y).count()
+            };
             let rank = (mismatches == 0, std::cmp::Reverse(mismatches), overlap);
             if best_exact.is_none_or(|(best_rank, _)| rank > best_rank) {
                 best_exact = Some((rank, offset));
@@ -491,7 +503,7 @@ fn compare(ours: &[Sample], theirs: &[Sample], window: f64) -> Result<bool, Stri
             theirs[offset + i]
         ),
         (None, true) => println!(
-            "overlap exact on {n} of {} samples ({} trailing samples uncompared because reference ended early)",
+            "FAILED: reference ended early ({n} of {} samples compared; {} trailing samples uncompared)",
             ours.len(),
             ours.len() - n
         ),
@@ -671,11 +683,20 @@ mod tests {
         );
 
         // A trailing sample mismatch on equal-length streams must not pass by shifting to a
-        // truncated overlap that drops the mismatching final frame.
+        // truncated overlap that drops the mismatching final frame, and long constant signals must
+        // fail quickly without quadratic rescanning.
         let theirs_const = vec![[1000i16, 1000]; 4096];
         let mut ours_const = theirs_const.clone();
         *ours_const.last_mut().unwrap() = [1001, 1001];
         assert_eq!(compare(&ours_const, &theirs_const, 1.0), Ok(false));
         assert_eq!(compare(&theirs_const, &theirs_const, 1.0), Ok(true));
+
+        let theirs_long_const = vec![[1000i16, 1000]; 32_768];
+        let mut ours_long_const = vec![[1000i16, 1000]; 16_384];
+        *ours_long_const.last_mut().unwrap() = [1001, 1001];
+        assert_eq!(
+            compare(&ours_long_const, &theirs_long_const, 1.0),
+            Ok(false)
+        );
     }
 }

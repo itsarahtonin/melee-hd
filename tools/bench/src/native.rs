@@ -381,6 +381,7 @@ pub fn main(args: &[String]) {
                     match (&r.stopped, r.desync) {
                         (Some(s), _) => format!("stopped: {s}"),
                         (None, Some(f)) => format!("OUT OF SYNC from frame {f}"),
+                        (None, None) if r.checked == 0 => "unchecked (0 frames)".into(),
                         (None, None) => "in sync".into(),
                     }
                 );
@@ -389,7 +390,7 @@ pub fn main(args: &[String]) {
                     break;
                 }
                 speeds.push(r.fps);
-                sync.push(r.desync.is_none());
+                sync.push(r.desync.is_none() && r.checked > 0);
             }
             if let Some(r) = partial {
                 // Not a result: how far it got.
