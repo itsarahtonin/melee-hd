@@ -461,67 +461,94 @@ mod chain {
 
     /// Parses image header dimensions for formats `librashader-pack` accepts (PNG, JPEG, BMP,
     /// TGA) without decoding pixel data so decompression bombs are rejected before allocation.
-    fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
-        use std::io::Read;
+    pub(super) fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+        use std::io::{Read, Seek, SeekFrom};
         let mut file = std::fs::File::open(path).ok()?;
         let mut head = [0u8; 32];
-        let n = file.read(&mut head).ok()?;
+        let mut n = 0;
+        while n < head.len() {
+            match file.read(&mut head[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
         if n >= 24 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
             let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
             let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
-            return Some((w, h));
+            return (w > 0 && h > 0).then_some((w, h));
         }
         if n >= 26 && &head[..2] == b"BM" {
             let dib_size = u32::from_le_bytes([head[14], head[15], head[16], head[17]]);
-            if dib_size == 12 {
-                let w = u32::from(u16::from_le_bytes([head[18], head[19]]));
-                let h = u32::from(u16::from_le_bytes([head[20], head[21]]));
-                return Some((w, h));
-            }
-            let w = i32::from_le_bytes([head[18], head[19], head[20], head[21]]).unsigned_abs();
-            let h = i32::from_le_bytes([head[22], head[23], head[24], head[25]]).unsigned_abs();
-            return Some((w, h));
+            let (w, h) = if dib_size == 12 {
+                (
+                    u32::from(u16::from_le_bytes([head[18], head[19]])),
+                    u32::from(u16::from_le_bytes([head[20], head[21]])),
+                )
+            } else {
+                (
+                    i32::from_le_bytes([head[18], head[19], head[20], head[21]]).unsigned_abs(),
+                    i32::from_le_bytes([head[22], head[23], head[24], head[25]]).unsigned_abs(),
+                )
+            };
+            return (w > 0 && h > 0).then_some((w, h));
         }
         if n >= 2 && head[0] == 0xFF && head[1] == 0xD8 {
-            // Scan JPEG markers up to 64 KiB for a Start Of Frame (SOF) segment.
-            use std::io::Seek;
-            let _ = file.seek(std::io::SeekFrom::Start(2));
-            let mut buf = Vec::new();
-            let _ = file.take(64 * 1024).read_to_end(&mut buf);
-            let mut i = 0;
-            while i + 3 < buf.len() {
-                if buf[i] != 0xFF {
-                    i += 1;
+            // Walk JPEG marker segments via seek so arbitrarily large EXIF/ICC APP segments before
+            // the Start Of Frame (SOF) never defeat dimension accounting.
+            const MAX_JPEG_SEGMENTS: usize = 4096;
+            const MAX_MARKER_FILL_BYTES: usize = 64 * 1024;
+            file.seek(SeekFrom::Start(2)).ok()?;
+            let mut fill_budget = MAX_MARKER_FILL_BYTES;
+            for _ in 0..MAX_JPEG_SEGMENTS {
+                let mut b = [0u8; 1];
+                // Advance to next 0xFF marker prefix.
+                loop {
+                    file.read_exact(&mut b).ok()?;
+                    if b[0] == 0xFF {
+                        break;
+                    }
+                    fill_budget = fill_budget.checked_sub(1)?;
+                }
+                // Consume any 0xFF fill bytes.
+                let marker = loop {
+                    file.read_exact(&mut b).ok()?;
+                    if b[0] != 0xFF {
+                        break b[0];
+                    }
+                    fill_budget = fill_budget.checked_sub(1)?;
+                };
+                if marker == 0x00 {
                     continue;
                 }
-                while i < buf.len() && buf[i] == 0xFF {
-                    i += 1;
-                }
-                if i >= buf.len() {
-                    break;
-                }
-                let marker = buf[i];
-                i += 1;
-                if matches!(marker, 0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7) {
+                if matches!(marker, 0xD8 | 0x01 | 0xD0..=0xD7) {
                     continue;
                 }
-                if i + 2 > buf.len() {
-                    break;
+                if marker == 0xD9 || marker == 0xDA {
+                    // EOI or Start Of Scan reached without seeing SOF.
+                    return None;
                 }
-                let seg_len = usize::from(u16::from_be_bytes([buf[i], buf[i + 1]]));
-                if seg_len < 2 || i + seg_len > buf.len() {
-                    break;
+                let mut len_bytes = [0u8; 2];
+                file.read_exact(&mut len_bytes).ok()?;
+                let seg_len = usize::from(u16::from_be_bytes(len_bytes));
+                if seg_len < 2 {
+                    return None;
                 }
                 if matches!(
                     marker,
                     0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-                ) && seg_len >= 7
-                {
-                    let h = u32::from(u16::from_be_bytes([buf[i + 3], buf[i + 4]]));
-                    let w = u32::from(u16::from_be_bytes([buf[i + 5], buf[i + 6]]));
-                    return Some((w, h));
+                ) {
+                    if seg_len < 7 {
+                        return None;
+                    }
+                    let mut sof = [0u8; 5];
+                    file.read_exact(&mut sof).ok()?;
+                    let h = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+                    let w = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+                    return (w > 0 && h > 0).then_some((w, h));
                 }
-                i += seg_len;
+                file.seek(SeekFrom::Current((seg_len - 2) as i64)).ok()?;
             }
             return None;
         }
@@ -532,9 +559,40 @@ mod chain {
         {
             let w = u32::from(u16::from_le_bytes([head[12], head[13]]));
             let h = u32::from(u16::from_le_bytes([head[14], head[15]]));
-            return Some((w, h));
+            return (w > 0 && h > 0).then_some((w, h));
         }
         None
+    }
+
+    pub(super) fn check_lut_dimensions(
+        path: &Path,
+        max_dim: u32,
+        max_lut_pixels: u64,
+        max_total_lut_pixels: u64,
+        total_lut_pixels: &mut u64,
+    ) -> Result<(), String> {
+        let Some((w, h)) = probe_image_dimensions(path) else {
+            return Err(format!(
+                "unsupported or unreadable preset LUT image: {}",
+                path.display()
+            ));
+        };
+        let pixels = u64::from(w).saturating_mul(u64::from(h));
+        if w > max_dim || h > max_dim || pixels > max_lut_pixels {
+            return Err(format!(
+                "preset LUT dimensions {w}x{h} exceed limit: {}",
+                path.display()
+            ));
+        }
+        *total_lut_pixels = total_lut_pixels.saturating_add(pixels);
+        if *total_lut_pixels > max_total_lut_pixels {
+            return Err(format!(
+                "preset total LUT pixels {} exceed limit {max_total_lut_pixels}: {}",
+                *total_lut_pixels,
+                path.display()
+            ));
+        }
+        Ok(())
     }
 
     /// The preset `source` compiled into a filter chain on `device` (a built-in one unpacked
@@ -606,20 +664,13 @@ mod chain {
             if cancelled.load(Ordering::Acquire) {
                 return Err("cancelled".to_owned());
             }
-            if let Some((w, h)) = probe_image_dimensions(&tex.path) {
-                let pixels = u64::from(w).saturating_mul(u64::from(h));
-                total_lut_pixels = total_lut_pixels.saturating_add(pixels);
-                if w > max_dim
-                    || h > max_dim
-                    || pixels > MAX_LUT_PIXELS
-                    || total_lut_pixels > MAX_TOTAL_LUT_PIXELS
-                {
-                    return Err(format!(
-                        "preset LUT dimensions {w}x{h} exceed limit: {}",
-                        tex.path.display()
-                    ));
-                }
-            }
+            check_lut_dimensions(
+                &tex.path,
+                max_dim,
+                MAX_LUT_PIXELS,
+                MAX_TOTAL_LUT_PIXELS,
+                &mut total_lut_pixels,
+            )?;
         }
         let pack = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             librashader_pack::ShaderPresetPack::load_from_preset::<
@@ -1156,6 +1207,97 @@ mod tests {
         let err = check_preset_includes(&dir.join("dag_0.slangp"), &stop)
             .expect_err("cancelled scan must fail");
         assert_eq!(err, "cancelled");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "presets")]
+    #[test]
+    fn lut_dimension_preflight_handles_large_jpeg_headers_aggregate_cap_and_unreadable_files() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-preset-lut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_png = |name: &str, w: u32, h: u32| {
+            let p = dir.join(name);
+            let mut b = vec![0u8; 24];
+            b[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            b[16..20].copy_from_slice(&w.to_be_bytes());
+            b[20..24].copy_from_slice(&h.to_be_bytes());
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+        let make_jpeg_after_app2 = |name: &str, app2_count: usize, w: u16, h: u16| {
+            let p = dir.join(name);
+            let mut b = vec![0xFF, 0xD8];
+            for _ in 0..app2_count {
+                b.extend_from_slice(&[0xFF, 0xE2, 0x9C, 0x42]); // APP2, len = 40002 bytes
+                b.resize(b.len() + 40_000, 0xAB);
+            }
+            b.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+
+        // 1. Valid JPEG with >70 KiB of APP2 metadata before oversized SOF0 is caught and rejected.
+        let huge_jpg = make_jpeg_after_app2("huge.jpg", 2, 65535, 65535);
+        assert_eq!(
+            chain::probe_image_dimensions(&huge_jpg),
+            Some((65535, 65535))
+        );
+        let mut total = 0;
+        let err = chain::check_lut_dimensions(
+            &huge_jpg,
+            8192,
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            &mut total,
+        )
+        .unwrap_err();
+        assert!(err.contains("dimensions 65535x65535 exceed limit"), "{err}");
+
+        // 2. Valid JPEG with >70 KiB of APP2 metadata before small SOF0 passes cleanly.
+        let small_jpg = make_jpeg_after_app2("small.jpg", 2, 64, 32);
+        assert_eq!(chain::probe_image_dimensions(&small_jpg), Some((64, 32)));
+        let mut total = 0;
+        chain::check_lut_dimensions(
+            &small_jpg,
+            8192,
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            &mut total,
+        )
+        .unwrap();
+        assert_eq!(total, 64 * 32);
+
+        // 3. Three 4096x4096 PNGs trip the 32M aggregate cap with a distinct error message.
+        let png = make_png("lut.png", 4096, 4096);
+        let mut total = 0;
+        chain::check_lut_dimensions(&png, 8192, 16 * 1024 * 1024, 32 * 1024 * 1024, &mut total)
+            .unwrap();
+        chain::check_lut_dimensions(&png, 8192, 16 * 1024 * 1024, 32 * 1024 * 1024, &mut total)
+            .unwrap();
+        let err =
+            chain::check_lut_dimensions(&png, 8192, 16 * 1024 * 1024, 32 * 1024 * 1024, &mut total)
+                .unwrap_err();
+        assert!(err.contains("total LUT pixels"), "{err}");
+
+        // 4. Unreadable/unsupported LUT fails closed instead of skipping pixel accounting.
+        let junk = dir.join("junk.bin");
+        std::fs::write(&junk, b"not an image header at all").unwrap();
+        let mut total = 0;
+        let err = chain::check_lut_dimensions(
+            &junk,
+            8192,
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            &mut total,
+        )
+        .unwrap_err();
+        assert!(err.contains("unsupported or unreadable"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

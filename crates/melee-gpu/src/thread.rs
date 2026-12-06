@@ -133,6 +133,7 @@ impl Packets {
         if self.delta.tmem.capacity() > MAX_SPARE_TMEM {
             self.delta.tmem.shrink_to(MAX_SPARE_TMEM);
         }
+        self.delta.bp_mask = None;
         self.delta.tev = None;
     }
 }
@@ -140,6 +141,7 @@ impl Packets {
 /// Where one change of the state is in its batch's `delta`.
 struct Changes {
     bp: std::ops::Range<usize>,
+    bp_mask: Option<u32>,
     cp: std::ops::Range<usize>,
     xf: std::ops::Range<usize>,
     tmem: std::ops::Range<usize>,
@@ -152,6 +154,9 @@ impl Changes {
     fn apply_registers(&self, delta: &Delta, state: &mut State) {
         for &(reg, v) in &delta.bp[self.bp.clone()] {
             state.bp[reg as usize] = v;
+        }
+        if let Some(mask) = self.bp_mask {
+            state.set_bp_mask(mask);
         }
         for &(reg, v) in &delta.cp[self.cp.clone()] {
             state.cp[reg as usize] = v;
@@ -459,6 +464,7 @@ impl Threaded {
                     data: Vec::with_capacity(self.batch.data.len().min(MAX_SPARE_DATA)),
                     delta: Delta {
                         bp: Vec::with_capacity(d.bp.len().min(MAX_SPARE_DELTA)),
+                        bp_mask: None,
                         cp: Vec::with_capacity(d.cp.len().min(MAX_SPARE_DELTA)),
                         xf: Vec::with_capacity(d.xf.len().min(MAX_SPARE_DELTA)),
                         tev: None,
@@ -616,12 +622,14 @@ impl Threaded {
         state.take_delta_into(d);
         let changes = Changes {
             bp: lens[0]..d.bp.len(),
+            bp_mask: d.bp_mask.take(),
             cp: lens[1]..d.cp.len(),
             xf: lens[2]..d.xf.len(),
             tmem: lens[3]..d.tmem.len(),
             tev: d.tev.take(),
         };
         if !(changes.bp.is_empty()
+            && changes.bp_mask.is_none()
             && changes.cp.is_empty()
             && changes.xf.is_empty()
             && changes.tmem.is_empty()

@@ -129,6 +129,8 @@ pub struct Written {
 #[derive(Default)]
 pub struct Delta {
     pub bp: Vec<(u8, u32)>,
+    /// The pending one-shot BP mask (`BP_MASK`), if it changed since the last delta.
+    pub bp_mask: Option<u32>,
     pub cp: Vec<(u8, u32)>,
     pub xf: Vec<(u16, u32)>,
     /// The TEV color and konst registers (color RA, color BG, konst RA, konst BG), if any changed.
@@ -139,6 +141,7 @@ pub struct Delta {
 impl Delta {
     pub fn is_empty(&self) -> bool {
         self.bp.is_empty()
+            && self.bp_mask.is_none()
             && self.cp.is_empty()
             && self.xf.is_empty()
             && self.tev.is_none()
@@ -152,6 +155,7 @@ struct Tracking {
     on: bool,
     bp: [u64; 4],
     bp_list: Vec<u8>,
+    bp_mask: bool,
     cp: [u64; 4],
     cp_list: Vec<u8>,
     xf: Vec<u64>,
@@ -307,6 +311,8 @@ pub struct State {
     fetched: Vec<u8>,
     /// Reusable scratch buffer for `textures_digest` when `Memory::view` returns `None`.
     tex_scratch: Vec<u8>,
+    /// Reusable scratch buffer for `run_list_charged` when `Memory::view` returns `None`.
+    list_scratch: Vec<u8>,
     layouts: vertex::LayoutCache,
 }
 
@@ -372,6 +378,7 @@ impl State {
             tracking: Default::default(),
             fetched: Vec::new(),
             tex_scratch: Vec::new(),
+            list_scratch: Vec::new(),
             layouts: vertex::LayoutCache::default(),
         }
     }
@@ -449,6 +456,7 @@ impl State {
         for addr in 0..XF_SIZE {
             t.xf(addr);
         }
+        t.bp_mask = true;
         t.tev = true;
         t.tmem.push((0, TMEM_SIZE as u32));
     }
@@ -480,6 +488,9 @@ impl State {
             .extend(t.cp_list.drain(..).map(|r| (r, self.cp[r as usize])));
         into.xf
             .extend(t.xf_list.drain(..).map(|a| (a, self.xf[a as usize])));
+        if std::mem::take(&mut t.bp_mask) {
+            into.bp_mask = Some(self.bp_mask);
+        }
         if std::mem::take(&mut t.tev) {
             into.tev = Some([self.color_ra, self.color_bg, self.konst_ra, self.konst_bg]);
         }
@@ -490,10 +501,18 @@ impl State {
         );
     }
 
+    /// Sets the pending one-shot BP register write mask (used when applying register deltas).
+    pub fn set_bp_mask(&mut self, mask: u32) {
+        self.bp_mask = mask;
+    }
+
     /// Makes the changes in `delta`, as another state took them.
     pub fn apply(&mut self, delta: &Delta) {
         for &(reg, v) in &delta.bp {
             self.bp[reg as usize] = v;
+        }
+        if let Some(mask) = delta.bp_mask {
+            self.bp_mask = mask;
         }
         for &(reg, v) in &delta.cp {
             self.cp[reg as usize] = v;
@@ -534,10 +553,17 @@ impl State {
         } else {
             (old & !self.bp_mask) | (value & self.bp_mask)
         };
+        let old_mask = self.bp_mask;
         if reg != BP_MASK {
             self.bp_mask = 0x00FF_FFFF;
         } else {
             self.bp_mask = value;
+        }
+        if old_mask != self.bp_mask {
+            let t = self.tracking.get_mut();
+            if t.on {
+                t.bp_mask = true;
+            }
         }
         self.bp[reg] = new;
         let trig = trigger(reg);
@@ -805,19 +831,21 @@ impl State {
         out: &mut Vec<Produced>,
         digests: bool,
     ) {
-        // The list where the host holds it, else read out.
-        let read;
+        // The list where the host holds it, else read out into a reusable scratch buffer.
+        let mut owned_scratch = None;
         let list = match mem.view(addr, size as usize) {
             Some(list) => list,
             None => {
-                let mut list = vec![0; size as usize];
+                let mut list = std::mem::take(&mut self.list_scratch);
+                list.resize(size as usize, 0);
                 mem.read(addr, &mut list);
-                read = list;
-                &read
+                owned_scratch = Some(list);
+                owned_scratch.as_deref().unwrap()
             }
         };
         // A display list holds whole commands; the FIFO's parse state is untouched.
-        // Restore depth and FIFO buffer via a drop guard so a caught panic never wedges `depth`.
+        // Restore depth, FIFO buffer, and list scratch via a drop guard so a caught panic never
+        // wedges `depth` or drops the reusable buffer.
         struct ListGuard<'a> {
             state: &'a mut State,
             saved: Vec<u8>,
@@ -837,6 +865,11 @@ impl State {
             list[used..].iter().all(|&b| b == 0),
             "display list at {addr:#010X} ends in the middle of a command"
         );
+        if let Some(scratch) = owned_scratch
+            && scratch.capacity() >= self.list_scratch.capacity()
+        {
+            self.list_scratch = scratch;
+        }
     }
 
     /// `LOAD_INDX_A`-`D`: XF words from arrays 12-15, as a matrix load by index.
@@ -1257,5 +1290,48 @@ mod tests {
             "view path must avoid scratch allocation"
         );
         assert!(!s_read.tex_scratch.is_empty());
+    }
+
+    #[test]
+    fn delta_preserves_pending_one_shot_bp_mask() {
+        let bp_cmd = |reg: u8, val: u32| -> [u8; 5] {
+            let word = (u32::from(reg) << 24) | (val & 0x00FF_FFFF);
+            let b = word.to_be_bytes();
+            [0x61, b[0], b[1], b[2], b[3]]
+        };
+        let mut src = State::new();
+        src.track_changes();
+        let mut dst = State::new();
+        let mut out = Vec::new();
+
+        // Set initial register 0x41 to 0xAA_BBCC and transfer.
+        src.feed(&NoMemory, &bp_cmd(0x41, 0x00AA_BBCC), &mut out, false);
+        dst.apply(&src.take_delta());
+
+        // Write BP_MASK = 0x0000_00FF and transfer delta BEFORE the masked write.
+        src.feed(
+            &NoMemory,
+            &bp_cmd(BP_MASK as u8, 0x0000_00FF),
+            &mut out,
+            false,
+        );
+        let d_mask = src.take_delta();
+        assert_eq!(d_mask.bp_mask, Some(0x0000_00FF));
+        dst.apply(&d_mask);
+
+        // Now feed identical masked BP write to both states; both must update only low 8 bits
+        // and reset the one-shot mask afterward.
+        let masked = bp_cmd(0x41, 0x0011_2233);
+        src.feed(&NoMemory, &masked, &mut out, false);
+        dst.feed(&NoMemory, &masked, &mut out, false);
+        assert_eq!(src.bp[0x41], 0x00AA_BB33);
+        assert_eq!(dst.bp[0x41], src.bp[0x41]);
+
+        // Subsequent unmasked write must replace all 24 bits on both.
+        let follow = bp_cmd(0x41, 0x0044_5566);
+        src.feed(&NoMemory, &follow, &mut out, false);
+        dst.feed(&NoMemory, &follow, &mut out, false);
+        assert_eq!(src.bp[0x41], 0x0044_5566);
+        assert_eq!(dst.bp[0x41], src.bp[0x41]);
     }
 }
