@@ -285,9 +285,45 @@ impl File {
         }
         let bp = words(u64_at(12)?, u32_at(20)?)?;
         let cp = words(u64_at(24)?, u32_at(32)?)?;
-        let mut xf = words(u64_at(36)?, u32_at(44)?)?;
-        xf.resize(0x1000, 0);
-        xf.extend(words(u64_at(48)?, u32_at(56)?)?);
+        let xf_mem_at = u64_at(36)?;
+        let xf_mem_n = usize::try_from(u32_at(44)?)
+            .map_err(|_| format!("truncated block at {xf_mem_at:#x}"))?;
+        let xf_mem_len = xf_mem_n
+            .checked_mul(4)
+            .ok_or_else(|| format!("truncated block at {xf_mem_at:#x}"))?;
+        let xf_reg_at = u64_at(48)?;
+        let xf_reg_n = usize::try_from(u32_at(56)?)
+            .map_err(|_| format!("truncated block at {xf_reg_at:#x}"))?;
+        let xf_reg_len = xf_reg_n
+            .checked_mul(4)
+            .ok_or_else(|| format!("truncated block at {xf_reg_at:#x}"))?;
+        let xf_base = xf_mem_n.max(0x1000);
+        let xf_total = xf_base
+            .checked_add(xf_reg_n)
+            .ok_or_else(|| "decoded FIFO log exceeds size budget".to_owned())?;
+        account(
+            xf_total
+                .checked_mul(4)
+                .ok_or_else(|| "decoded FIFO log exceeds size budget".to_owned())?,
+        )?;
+        let xf_mem_bytes = slice(xf_mem_at, xf_mem_len)?;
+        let xf_reg_bytes = slice(xf_reg_at, xf_reg_len)?;
+        let mut xf = Vec::with_capacity(xf_total);
+        xf.extend(
+            xf_mem_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b)),
+        );
+        xf.resize(xf_base, 0);
+        xf.extend(
+            xf_reg_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b)),
+        );
         let frame_list = offset(u64_at(60)?)?;
         let count = usize::try_from(u32_at(68)?).map_err(|_| "truncated frame table".to_owned())?;
         let max_frames = bytes.len().saturating_sub(frame_list) / FRAME_INFO_SIZE as usize;

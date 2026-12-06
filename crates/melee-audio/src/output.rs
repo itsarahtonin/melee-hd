@@ -1354,11 +1354,10 @@ fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
             ctl.recheck.store(false, Ordering::Relaxed);
             ctl.lost.store(false, Ordering::Relaxed);
             let options = ctl.options();
-            if first.is_none() {
-                ring.restart();
-            }
-            let opened = cpal_device(&host, &options)
-                .and_then(|(device, name)| open_cpal(&device, &ring, &ctl).map(|o| (o, name)));
+            let reopen = first.is_none();
+            let opened = cpal_device(&host, &options).and_then(|(device, name)| {
+                open_cpal(&device, &ring, &ctl, reopen).map(|o| (o, name))
+            });
             match opened {
                 Ok(((stream, rate, buffer), name)) => {
                     said = false;
@@ -1456,6 +1455,7 @@ fn open_cpal(
     device: &cpal::Device,
     ring: &Arc<Ring>,
     control: &Arc<Control>,
+    reopen: bool,
 ) -> Result<(cpal::Stream, u32, Option<u32>), String> {
     let supported = device
         .default_output_config()
@@ -1515,6 +1515,11 @@ fn open_cpal(
     };
     if control.stopping() {
         return Err("stopping".into());
+    }
+    // Discard any stale PCM (including `keep`-marked long-tick backlog queued while the
+    // replacement stream was opening) right before playback starts.
+    if reopen {
+        ring.restart();
     }
     stream
         .play()

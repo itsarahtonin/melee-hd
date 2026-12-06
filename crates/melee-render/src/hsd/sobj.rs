@@ -157,6 +157,9 @@ impl Ctx<'_> {
         let addrs = allocated.map(|(a, _)| a);
         let res = allocated.map(|(_, r)| r);
         if self.hsd.movie != Some((s.file, u32::MAX, res)) {
+            if self.hsd.still_failed == Some(s.file) {
+                return;
+            }
             // `decode_frame` takes a record: the frame from its fourth byte.
             let mut frame = vec![0u8; 4];
             frame.extend_from_slice(self.data.get(s.file).data());
@@ -172,8 +175,10 @@ impl Ctx<'_> {
                         self.space.write(*at, plane);
                     }
                     self.hsd.movie = Some((s.file, u32::MAX, res));
+                    self.hsd.still_failed = None;
                 }
                 Err(_) => {
+                    self.hsd.still_failed = Some(s.file);
                     self.hsd.note_once("a still that doesn't decode");
                     return;
                 }

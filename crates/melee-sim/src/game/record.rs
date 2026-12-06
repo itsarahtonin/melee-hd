@@ -339,7 +339,23 @@ impl Recorder {
         Recorder {
             setup,
             frame: FIRST_FRAME - 1,
+            lcancel: Vec::with_capacity(8),
+            characters: core::array::from_fn(|_| Vec::with_capacity(4)),
             ..Recorder::default()
+        }
+    }
+
+    /// Reserves headroom in `raw` and `frame_buf` between ticks on the host side so long
+    /// four-player matches never trigger multi-MiB buffer reallocations inside game ticks.
+    pub fn ensure_room(&mut self) {
+        const MIN_SPARE: usize = 64 * 1024;
+        const GROW_CHUNK: usize = 4 * 1024 * 1024;
+        if self.started && self.raw.capacity().saturating_sub(self.raw.len()) < MIN_SPARE {
+            self.raw.reserve(GROW_CHUNK);
+        }
+        if self.frame_buf.capacity() < 4096 {
+            self.frame_buf
+                .reserve(4096usize.saturating_sub(self.frame_buf.len()));
         }
     }
 

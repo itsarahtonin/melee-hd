@@ -281,9 +281,7 @@ unsafe fn keep(ring: &Arc<Ring>, control: &Arc<Control>, first: mpsc::Sender<Fir
             control.recheck.store(false, Ordering::Relaxed);
             watch.set_active(None);
             let options = control.options();
-            if first.is_none() {
-                ring.restart();
-            }
+            let reopen = first.is_none();
             match Device::open(&enumerator, &options) {
                 Ok(mut d) => {
                     said = false;
@@ -318,6 +316,11 @@ unsafe fn keep(ring: &Arc<Ring>, control: &Arc<Control>, first: mpsc::Sender<Fir
                             watch.set_active(None);
                             continue;
                         }
+                    }
+                    // Discard any stale PCM (including `keep`-marked long-tick backlog queued
+                    // while `Device::open` was running) right before playback starts.
+                    if reopen {
+                        ring.restart();
                     }
                     let started_at = std::time::Instant::now();
                     let play_res = d.play(ring, control, &watch, &enumerator, listening);

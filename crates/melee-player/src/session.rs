@@ -954,6 +954,9 @@ impl Session {
         if let Some(snd) = &mut self.sound {
             snd.begin_tick();
         }
+        if let Some(rec) = self.game_mut().recorder.as_deref_mut() {
+            rec.ensure_room();
+        }
         let f = match (&mut self.run, &mut self.console) {
             (power::Run::Console(s), Some(p)) => {
                 let f = if let Some(snd) = &mut self.sound {
