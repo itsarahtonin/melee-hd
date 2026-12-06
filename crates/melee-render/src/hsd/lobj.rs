@@ -104,7 +104,8 @@ impl LightState {
             let lvec = if view_substituted && a.spec_id != 0 {
                 match ty {
                     lobj::POINT | lobj::SPOT => {
-                        wobj_pos(objs, o.position).map_or(a.lvec, |p| vmtx.transform(p))
+                        let p = wobj_pos(objs, o.position).unwrap_or(a.spec_src);
+                        vmtx.transform(p)
                     }
                     lobj::INFINITE => vmtx.rotate(light_vector(objs, a.lobj)).sdk_normalize(),
                     _ => a.lvec,
@@ -516,15 +517,28 @@ mod tests {
         lobj::set_position(&mut objs, pt, Vec3::new(10.0, 20.0, -30.0));
         lobj::add_current(&mut objs, Some(pt));
 
-        // Record light set in view A, then record reference in view B.
+        let posless = lobj::alloc(&mut objs.lobjs);
+        lobj::set_flags(
+            &mut objs.lobjs,
+            Some(posless),
+            u32::from(lobj::POINT | DIFF_SPEC),
+        );
+        lobj::set_color(&mut objs.lobjs, posless, [0xFF; 4]);
+        let prior_lvec = Vec3::new(4.0, -5.0, 6.0);
+        objs.lobjs[posless].lvec = prior_lvec;
+        lobj::add_current(&mut objs, Some(posless));
+
+        // Record light set in view A, then restore prior `lvec` and record reference in view B.
         objs.cobjs[c].view_mtx = view_a;
         display::lobj_setup_init(&mut objs, &data, c);
         let mut set_a = *objs.display.light_sets.last().unwrap();
 
+        objs.lobjs[posless].lvec = prior_lvec;
         objs.cobjs[c].view_mtx = view_b;
         display::lobj_setup_init(&mut objs, &data, c);
         let want_inf = objs.lobjs[inf].lvec;
         let want_pt = objs.lobjs[pt].lvec;
+        let want_posless = objs.lobjs[posless].lvec;
 
         // Substitute view B into the light set recorded in view A.
         set_a.view_mtx = view_b;
@@ -532,5 +546,6 @@ mod tests {
         state.setup_init(&mut gx, &objs, &set_a, true);
         assert_eq!(state.lights[&inf].lvec, want_inf);
         assert_eq!(state.lights[&pt].lvec, want_pt);
+        assert_eq!(state.lights[&posless].lvec, want_posless);
     }
 }

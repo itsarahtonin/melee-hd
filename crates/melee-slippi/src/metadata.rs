@@ -84,6 +84,37 @@ pub fn unlocks_and_played_on(file: &[u8]) -> (Option<Unlocks>, Option<String>) {
     parse_unlocks_and_played_on(file).unwrap_or((None, None))
 }
 
+/// Locates the `raw` byte-array payload inside a `.slp` UBJSON root object, supporting both
+/// standard delimited roots (`{...}`) and counted/typed-counted roots (`{#...}` / `{$...#...}`).
+/// Returns `Some((raw_offset, raw_end))` where `raw_end` is `None` for an in-progress live replay
+/// whose recorded byte length is 0, or `None` if the file does not start with a valid UBJSON root
+/// containing a `[$U#...` `raw` entry within the parser's step budget.
+pub(crate) fn parse_raw_header(file: &[u8]) -> Option<(usize, Option<usize>)> {
+    let mut r = Ubjson::new(file);
+    if r.byte()? != b'{' {
+        return None;
+    }
+    r.depth += 1;
+    let mut header = r.object_header()?;
+    while let Some((k, fixed_ty)) = r.next_object_entry(&mut header)? {
+        let m = match fixed_ty {
+            Some(t) => t,
+            None => r.byte()?,
+        };
+        if k == b"raw" {
+            if m != b'[' || r.byte()? != b'$' || r.byte()? != b'U' || r.byte()? != b'#' {
+                return None;
+            }
+            let len = r.len()?;
+            let start = r.at;
+            let end = (len != 0).then(|| start.saturating_add(len));
+            return Some((start, end));
+        }
+        r.skip_value_of(m)?;
+    }
+    None
+}
+
 /// Like [`unlocks_and_played_on`], returning `None` when the buffer does not yet hold a complete
 /// top-level UBJSON object (e.g. a live `.slp` whose trailing metadata is still being written) or
 /// exceeds the parser's depth/step budget, and `Some((None, None))` when the top-level object is

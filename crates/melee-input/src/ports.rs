@@ -310,6 +310,9 @@ impl Config {
             }
         }
         let old = pick.and_then(|p| self.chosen(p)).and_then(|c| c.port);
+        if old == Some(port) {
+            return;
+        }
         // Only swap the displaced device into `pick`'s old port when moving `pick` actually
         // vacates that port (e.g., if the auto-following keyboard shared P1 with Pad A, moving
         // the keyboard to P2 does not vacate P1, so Pad B must not collide with Pad A on P1).
@@ -933,5 +936,34 @@ mod tests {
             [Some(0), None, Some(1)],
             "Pad A stays on P1, Keyboard moves to P2, and displaced Pad B becomes unassigned"
         );
+    }
+
+    /// Re-picking a device on the port it already occupies must not unassign another device
+    /// currently sharing that port (e.g., clicking Pad A or Keyboard again in P1's dropdown).
+    #[test]
+    fn repicking_device_on_shared_port_keeps_colocated_device() {
+        let mut config = Config::default();
+        let mut ports = Ports::default();
+        let a = pad(1);
+        let k = DeviceId::Keyboard;
+        let present = [a.clone(), k.clone()];
+        let assigned = ports.assign(&present, &config);
+        assert_eq!(assigned, [Some(0), Some(0)]);
+        let devices: Vec<DeviceInfo> = present
+            .iter()
+            .zip(assigned)
+            .map(|(id, port)| DeviceInfo {
+                id: id.clone(),
+                name: id.key(),
+                connected: true,
+                port,
+            })
+            .collect();
+
+        config.choose(&devices, 0, Some(&a));
+        assert_eq!(ports.assign(&present, &config), [Some(0), Some(0)]);
+
+        config.choose(&devices, 0, Some(&k));
+        assert_eq!(ports.assign(&present, &config), [Some(0), Some(0)]);
     }
 }

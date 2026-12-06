@@ -94,12 +94,15 @@ fn supported() -> bool {
 fn available() -> bool {
     let mut w = WIDE.load(Ordering::Relaxed);
     if w == UNDECIDED {
-        w = if supported() && std::env::var_os("GEKKO_SCALAR_LANES").is_none() {
+        let detected = if supported() && std::env::var_os("GEKKO_SCALAR_LANES").is_none() {
             ON
         } else {
             OFF
         };
-        WIDE.store(w, Ordering::Relaxed);
+        w = match WIDE.compare_exchange(UNDECIDED, detected, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => detected,
+            Err(existing) => existing,
+        };
     }
     w == ON && !crate::portable_fma()
 }

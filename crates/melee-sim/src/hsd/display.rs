@@ -332,6 +332,10 @@ pub struct ActiveLight {
     pub shininess: f32,
     /// A specular light's position or direction in view space.
     pub lvec: crate::vec::Vec3,
+    /// Pre-transform input vector for specular `POINT`/`SPOT` lights (either the light's position
+    /// WObj or its prior `lvec` when positionless), so render-time view substitution can transform
+    /// into a blended or unshaken view without altering simulation state.
+    pub spec_src: crate::vec::Vec3,
     /// The light's GX objects as the setup loaded them (`lightobj`, `spec_lightobj`): what
     /// the setup doesn't write (a point light's direction, a specular object's half vector
     /// before a joint sets it) is what the light's memory held, which a reused slot's renderer
@@ -855,8 +859,8 @@ fn fighter_material(objs: &mut Objects, data: &Archives, m: MObjId) {
     lobj::set_flags(&mut objs.lobjs, fm.light, 1 << 4);
     lobj::replace_current(objs, fm.lights);
     lobj::add_current(objs, fm.light);
-    setup_lights(objs, data, c);
-    push_light_set(objs, c, true);
+    let spec_srcs = setup_lights(objs, data, c);
+    push_light_set(objs, c, true, &spec_srcs);
 }
 
 /// The rest of what `TObjSetupMtx` changes as it loads a material's texture matrices for
@@ -1123,13 +1127,18 @@ fn lobj_setup_specular_init(objs: &mut Objects, j: JObjId, vmtx: Option<Mtx34>) 
 /// GX object state (its color, specular position and shininess) as it would load.
 #[doc(alias = "HSD_LObjSetupInit")]
 pub fn lobj_setup_init(objs: &mut Objects, data: &Archives, c: CObjId) {
-    setup_lights(objs, data, c);
-    push_light_set(objs, c, false);
+    let spec_srcs = setup_lights(objs, data, c);
+    push_light_set(objs, c, false, &spec_srcs);
 }
 
 /// Names the lights [`setup_lights`] just set up for what follows ([`Draw::Lights`]), or
 /// for what follows the next material's render mode ([`Draw::LightsAfterRenderMode`]).
-fn push_light_set(objs: &mut Objects, c: CObjId, after_render_mode: bool) {
+fn push_light_set(
+    objs: &mut Objects,
+    c: CObjId,
+    after_render_mode: bool,
+    spec_srcs: &[Vec3; lobj::MAX_GXLIGHT],
+) {
     if objs.display.state_only {
         return;
     }
@@ -1143,7 +1152,7 @@ fn push_light_set(objs: &mut Objects, c: CObjId, after_render_mode: bool) {
         view_mtx: objs.cobjs[c].view_mtx,
         ..LightSet::default()
     };
-    for (slot, a) in set.active.iter_mut().zip(&l.active) {
+    for ((slot, a), &spec_src) in set.active.iter_mut().zip(&l.active).zip(spec_srcs) {
         *slot = a.map(|lobj| {
             let o = &l[lobj];
             ActiveLight {
@@ -1152,6 +1161,7 @@ fn push_light_set(objs: &mut Objects, c: CObjId, after_render_mode: bool) {
                 spec_id: o.spec_id,
                 shininess: o.shininess,
                 lvec: o.lvec,
+                spec_src,
                 light: o.light,
                 spec: o.spec,
             }
@@ -1167,8 +1177,10 @@ fn push_light_set(objs: &mut Objects, c: CObjId, after_render_mode: bool) {
     d.light_sets.push(set);
 }
 
-/// [`lobj_setup_init`]'s light setup.
-fn setup_lights(objs: &mut Objects, data: &Archives, c: CObjId) {
+/// [`lobj_setup_init`]'s light setup, returning each active slot's pre-transform specular input
+/// vector for render-time view substitution.
+fn setup_lights(objs: &mut Objects, data: &Archives, c: CObjId) -> [Vec3; lobj::MAX_GXLIGHT] {
+    let mut spec_srcs = [Vec3::new(0.0, 0.0, 0.0); lobj::MAX_GXLIGHT];
     let vmtx = objs.cobjs[c].view_mtx;
     let l = &mut objs.lobjs;
     l.lightmask_diffuse = 0;
@@ -1215,7 +1227,10 @@ fn setup_lights(objs: &mut Objects, data: &Archives, c: CObjId) {
             setup_diffuse(objs, l);
         } else if reflect == lobj::SPECULAR {
             let id = objs.lobjs[l].id;
-            setup_spec(objs, data, l, &vmtx, id);
+            let src = setup_spec(objs, data, l, &vmtx, id);
+            if let Some(slot) = objs.lobjs.active.iter().position(|&a| a == Some(l)) {
+                spec_srcs[slot] = src;
+            }
             num += 1;
         }
     }
@@ -1243,16 +1258,20 @@ fn setup_lights(objs: &mut Objects, data: &Archives, c: CObjId) {
         }
         let id = lobj::index_to_light_id(idx as u32);
         idx += 1;
-        setup_spec(objs, data, l, &vmtx, id);
+        let src = setup_spec(objs, data, l, &vmtx, id);
+        if let Some(slot) = objs.lobjs.active.iter().position(|&a| a == Some(l)) {
+            spec_srcs[slot] = src;
+        }
         num += 1;
     }
     for i in 0..max {
         let Some(l) = lobj::active_by_index(&objs.lobjs, i) else {
-            return;
+            return spec_srcs;
         };
         let (color, shininess) = (objs.lobjs[l].color, objs.lobjs[l].shininess);
         lobj_setup(objs, l, color, shininess);
     }
+    spec_srcs
 }
 
 /// The light's position in view space for its GX objects, `HSD_LObjGetPosition` and
@@ -1368,10 +1387,10 @@ fn setup_diffuse(objs: &mut Objects, l: LObjId) {
 /// `setup_spec_lightobj`: the light's specular slot, and with one, its shininess and its
 /// position (or direction) in view space.
 #[doc(alias = "setup_spec_lightobj")]
-fn setup_spec(objs: &mut Objects, data: &Archives, l: LObjId, vmtx: &Mtx34, spec_id: u32) {
+fn setup_spec(objs: &mut Objects, data: &Archives, l: LObjId, vmtx: &Mtx34, spec_id: u32) -> Vec3 {
     objs.lobjs[l].spec_id = spec_id;
     if spec_id == 0 {
-        return;
+        return Vec3::new(0.0, 0.0, 0.0);
     }
     objs.lobjs[l].shininess = 50.0;
     {
@@ -1379,15 +1398,15 @@ fn setup_spec(objs: &mut Objects, data: &Archives, l: LObjId, vmtx: &Mtx34, spec
         o.spec.color = o.color;
         spec_attn(o, 50.0);
     }
-    let lvec = match lobj::light_type(&objs.lobjs, l) {
+    let (lvec, spec_src) = match lobj::light_type(&objs.lobjs, l) {
         lobj::POINT | lobj::SPOT => {
             // Without a position WObj the original transforms the vector as it was.
             let p = lobj::position(objs, data, Some(l)).unwrap_or(objs.lobjs[l].lvec);
-            vmtx.transform(p)
+            (vmtx.transform(p), p)
         }
         lobj::INFINITE => {
             let v = lobj::light_vector(objs, data, Some(l)).expect("a light");
-            vmtx.rotate(v).sdk_normalize()
+            (vmtx.rotate(v).sdk_normalize(), v)
         }
         _ => panic!("a specular ambient light"),
     };
@@ -1395,6 +1414,7 @@ fn setup_spec(objs: &mut Objects, data: &Archives, l: LObjId, vmtx: &Mtx34, spec
     o.lvec = lvec;
     o.flags |= LOBJ_SPEC_DIRTY;
     objs.lobjs.lightmask_specular |= spec_id;
+    spec_src
 }
 
 /// A specular light's attenuation for `shininess`: `GXInitLightAttn` with `k0` half of it.

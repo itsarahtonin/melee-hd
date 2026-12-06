@@ -220,20 +220,23 @@ pub fn force_at(w: &Winds, at: Vec3) -> (Vec3, f32) {
     let mut cur = w.active;
     while let Some(c) = cur {
         let s = &w.entries[c as usize];
-        let phase = fp::fmuls(fp::frsp(f64::from(s.age)), reg(s.angle_step));
-        let wave = fp::fadd(1.0, reg(crate::math::cos(mem(phase))));
-        let k = fp::frsp(fp::fmul(fp::fmul(0.5, reg(s.scale)), wave));
         if s.kind == 1 {
             if reg(at.x) > reg(s.left)
                 && reg(at.x) < reg(s.right)
                 && reg(at.y) < reg(s.top)
                 && reg(at.y) > reg(s.bottom)
             {
+                let phase = fp::fmuls(fp::frsp(f64::from(s.age)), reg(s.angle_step));
+                let wave = fp::fadd(1.0, reg(crate::math::cos(mem(phase))));
+                let k = fp::frsp(fp::fmul(fp::fmul(0.5, reg(s.scale)), wave));
                 out.x = mem(fp::fmadds(reg(s.pos.x), k, reg(out.x)));
                 out.y = mem(fp::fmadds(reg(s.pos.y), k, reg(out.y)));
                 out.z = mem(fp::fmadds(reg(s.pos.z), k, reg(out.z)));
             }
         } else {
+            let phase = fp::fmuls(fp::frsp(f64::from(s.age)), reg(s.angle_step));
+            let wave = fp::fadd(1.0, reg(crate::math::cos(mem(phase))));
+            let k = fp::frsp(fp::fmul(fp::fmul(0.5, reg(s.scale)), wave));
             let mut d = Vec3::new(
                 mem(fp::fsubs(reg(at.x), reg(s.pos.x))),
                 mem(fp::fsubs(reg(at.y), reg(s.pos.y))),

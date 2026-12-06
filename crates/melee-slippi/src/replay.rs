@@ -218,18 +218,9 @@ pub fn raw_events(file: &[u8]) -> Result<&[u8], ReplayError> {
     if file.first() == Some(&event::PAYLOAD_SIZES) {
         return Ok(file);
     }
-    // UBJSON: {U\x03raw[$U#l followed by a big-endian length.
-    if file.len() < 15 || file[0] != b'{' || &file[3..6] != b"raw" {
-        return Err(ReplayError::NotSlippi);
-    }
-    let len = u32::from_be_bytes(file[11..15].try_into().unwrap()) as usize;
-    // A replay still being written records its length as 0 until it ends: all of it so far.
-    let end = if len == 0 {
-        file.len()
-    } else {
-        15usize.saturating_add(len).min(file.len())
-    };
-    Ok(&file[15..end])
+    let (start, end) = crate::metadata::parse_raw_header(file).ok_or(ReplayError::NotSlippi)?;
+    let end = end.map_or(file.len(), |e| e.min(file.len()));
+    Ok(&file[start..end])
 }
 
 /// Walks a raw event stream in order, joining split messages in a single scratch buffer without
@@ -481,12 +472,7 @@ impl LiveParser {
         let (raw_offset, raw_end) = if file.first() == Some(&event::PAYLOAD_SIZES) {
             (0usize, None)
         } else {
-            if file.len() < 15 || file[0] != b'{' || &file[3..6] != b"raw" {
-                return Err(ReplayError::NotSlippi);
-            }
-            let len = u32::from_be_bytes(file[11..15].try_into().unwrap()) as usize;
-            let raw_end = (len != 0).then(|| 15usize.saturating_add(len));
-            (15, raw_end)
+            crate::metadata::parse_raw_header(file).ok_or(ReplayError::NotSlippi)?
         };
         let end = raw_end.map_or(file.len(), |e| e.min(file.len()));
         let raw = &file[raw_offset..end];
@@ -2774,5 +2760,49 @@ mod tests {
             "complete prefix before the truncated tail must still be consumed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Full `.slp` files whose UBJSON root object uses counted `{#...}` framing (and optional
+    /// metadata before or after `raw`) must parse identically through `raw_events`, `Replay::parse`,
+    /// and `LiveParser::start`.
+    #[test]
+    fn counted_ubjson_root_parses_through_replay_and_live_loaders() {
+        let mut raw = Vec::new();
+        raw.push(event::PAYLOAD_SIZES);
+        raw.push(1 + 2 * 3);
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&0x180u16.to_be_bytes());
+        raw.push(event::GAME_END);
+        raw.extend_from_slice(&2u16.to_be_bytes());
+        raw.push(event::GAME_START);
+        let mut gs = vec![0u8; 0x180];
+        gs[0] = 3;
+        gs[1] = 16;
+        gs[2] = 0;
+        raw.extend_from_slice(&gs);
+        raw.push(event::GAME_END);
+        raw.extend_from_slice(&[2, 0]);
+
+        // Counted UBJSON root `{#U\x02` with `metadata` first, then `raw`.
+        let mut slp = vec![b'{', b'#', b'U', 2];
+        slp.extend_from_slice(&[b'U', 8]);
+        slp.extend_from_slice(b"metadata");
+        slp.extend_from_slice(&[b'{', b'#', b'U', 1, b'U', 8]);
+        slp.extend_from_slice(b"playedOn");
+        slp.extend_from_slice(&[b'S', b'U', 7]);
+        slp.extend_from_slice(b"ssbm-rs");
+        slp.extend_from_slice(&[b'U', 3]);
+        slp.extend_from_slice(b"raw");
+        slp.extend_from_slice(b"[$U#l");
+        slp.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        slp.extend_from_slice(&raw);
+
+        assert_eq!(raw_events(&slp).unwrap(), raw.as_slice());
+        let parsed = Replay::parse(&slp).unwrap();
+        assert_eq!(parsed.played_on.as_deref(), Some("ssbm-rs"));
+        assert!(!parsed.raw_live);
+        let (live, _parser) = LiveParser::start(&slp).unwrap();
+        assert_eq!(live.played_on.as_deref(), Some("ssbm-rs"));
+        assert!(!live.raw_live);
     }
 }
