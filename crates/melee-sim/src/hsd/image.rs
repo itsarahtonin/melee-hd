@@ -1116,20 +1116,27 @@ impl Image {
         k[0].then_some(b[0])
     }
 
-    /// Bytes `[lo, lo + len)` as a new object's block held them before its owner wrote it:
-    /// what the scenes left, with the allocators' writes since (its free list's link), not its
-    /// owner's claim on it.
-    pub fn leftover_bytes(&self, data: &Archives, lo: u32, len: u32) -> (Vec<u8>, Vec<bool>) {
-        let mut out = vec![0; len as usize];
-        let mut known = vec![true; len as usize];
+    /// Fills caller-provided buffers with `[lo, lo + out.len())` as a new object's block held
+    /// them before its owner wrote it, avoiding per-call heap allocations on hot gameplay imports.
+    pub fn leftover_bytes_into(
+        &self,
+        data: &Archives,
+        lo: u32,
+        out: &mut [u8],
+        known: &mut [bool],
+    ) {
+        debug_assert_eq!(out.len(), known.len());
+        out.fill(0);
+        known.fill(true);
+        let len = out.len() as u32;
         if self.on {
-            read(self.base(), data, lo, &mut out, &mut known);
-            read(&self.overlay, data, lo, &mut out, &mut known);
+            read(self.base(), data, lo, out, known);
+            read(&self.overlay, data, lo, out, known);
             let written = self
                 .live
                 .range(lo, lo + len)
                 .filter(|(_, s)| !s.src.is_unknown());
-            read_runs(written, data, lo, &mut out, &mut known);
+            read_runs(written, data, lo, out, known);
             if let Some((a, w)) = self.taken
                 && a == lo
                 && len >= 4
@@ -1138,7 +1145,87 @@ impl Image {
                 known[..4].fill(true);
             }
         }
+    }
+
+    /// Bytes `[lo, lo + len)` as a new object's block held them before its owner wrote it:
+    /// what the scenes left, with the allocators' writes since (its free list's link), not its
+    /// owner's claim on it.
+    pub fn leftover_bytes(&self, data: &Archives, lo: u32, len: u32) -> (Vec<u8>, Vec<bool>) {
+        let mut out = vec![0; len as usize];
+        let mut known = vec![true; len as usize];
+        self.leftover_bytes_into(data, lo, &mut out, &mut known);
         (out, known)
+    }
+
+    /// Whether any span overlapping `[lo, lo + len)` carries `Src::Unknown`.
+    fn has_unknown(&self, lo: u32, len: u32) -> bool {
+        if !self.on || len == 0 {
+            return false;
+        }
+        let hi = lo + len;
+        self.base().range(lo, hi).any(|(_, s)| s.src.is_unknown())
+            || self.overlay.range(lo, hi).any(|(_, s)| s.src.is_unknown())
+    }
+
+    /// Whether any span overlapping `[lo, lo + len)` carries `Src::RenderTarget`.
+    pub fn has_render_target(&self, lo: u32, len: u32) -> bool {
+        if !self.on || len == 0 {
+            return false;
+        }
+        let hi = lo + len;
+        self.base()
+            .range(lo, hi)
+            .any(|(_, s)| s.src.is_render_target())
+            || self
+                .overlay
+                .range(lo, hi)
+                .any(|(_, s)| s.src.is_render_target())
+            || self
+                .live
+                .range(lo, hi)
+                .any(|(_, s)| s.src.is_render_target())
+    }
+
+    /// Overwrites bytes in `out` (covering `[lo, lo + out.len())`) that originate from a render
+    /// target with `fill`, without heap allocation when no render-target spans overlap or when
+    /// `out.len() <= 2048`.
+    pub fn apply_render_target(&self, lo: u32, out: &mut [u8], fill: u8) {
+        let len = out.len() as u32;
+        if !self.has_render_target(lo, len) {
+            return;
+        }
+        const STACK: usize = 2048;
+        let mark_into = |rt: &mut [bool]| {
+            let hi = lo + len;
+            let mut mark = |runs: &mut dyn Iterator<Item = (u32, &Span)>| {
+                for (k, s) in runs {
+                    for a in k.max(lo)..s.end.min(hi) {
+                        rt[(a - lo) as usize] = s.src.is_render_target();
+                    }
+                }
+            };
+            mark(&mut self.base().range(lo, hi));
+            mark(&mut self.overlay.range(lo, hi));
+            mark(&mut self.live.range(lo, hi).filter(|(_, s)| !s.src.is_unknown()));
+        };
+        if out.len() <= STACK {
+            let mut rt = [false; STACK];
+            let rt = &mut rt[..out.len()];
+            mark_into(rt);
+            for (b, &is_rt) in out.iter_mut().zip(rt.iter()) {
+                if is_rt {
+                    *b = fill;
+                }
+            }
+        } else {
+            let mut rt = vec![false; out.len()];
+            mark_into(&mut rt);
+            for (b, is_rt) in out.iter_mut().zip(rt) {
+                if is_rt {
+                    *b = fill;
+                }
+            }
+        }
     }
 
     /// The runs of `[lo, lo + len)` a new object's block holds unknown, as
@@ -1199,6 +1286,9 @@ impl Image {
             return;
         }
         self.unlaid.retain(|u| u.at != at);
+        if !self.has_unknown(at, len) {
+            return;
+        }
         let runs = self.leftover_unknown(at, len);
         if !runs.is_empty() {
             self.unlaid.push(Unlaid { at, ty, runs });

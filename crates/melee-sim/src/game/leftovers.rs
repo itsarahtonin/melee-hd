@@ -65,7 +65,6 @@ pub fn import<T: Mirror>(data: &Archives, addr: u32, fresh: bool) -> Option<T> {
         if !h.image.on || !fresh || addr == 0 {
             return None;
         }
-        let (mut bytes, _) = h.image.leftover_bytes(data, addr, T::SIZE);
         // Where the image doesn't know the bytes: the comparer stops if the original's differ.
         let ty = std::any::type_name::<T>()
             .rsplit("::")
@@ -74,20 +73,34 @@ pub fn import<T: Mirror>(data: &Archives, addr: u32, fresh: bool) -> Option<T> {
         h.image.note_unlaid(addr, T::SIZE, ty);
         // The GPU's pixels: the image's fill (docs/engine.md, "Uninitialized values").
         let fill = h.image.render_fill;
-        for (b, rt) in bytes.iter_mut().zip(h.image.render_target(addr, T::SIZE)) {
-            if rt {
-                *b = fill;
-            }
+        let len = T::SIZE as usize;
+        const STACK: usize = 2048;
+        if len <= STACK {
+            let mut bytes = [0u8; STACK];
+            let mut known = [true; STACK];
+            let bytes = &mut bytes[..len];
+            let known = &mut known[..len];
+            h.image.leftover_bytes_into(data, addr, bytes, known);
+            h.image.apply_render_target(addr, bytes, fill);
+            let m = Mem { bytes, base: addr };
+            let mut cx = ImageCx {
+                image: &mut h.image,
+                data,
+            };
+            Some(T::import(&m, addr, &mut cx))
+        } else {
+            let (mut bytes, _) = h.image.leftover_bytes(data, addr, T::SIZE);
+            h.image.apply_render_target(addr, &mut bytes, fill);
+            let m = Mem {
+                bytes: &bytes,
+                base: addr,
+            };
+            let mut cx = ImageCx {
+                image: &mut h.image,
+                data,
+            };
+            Some(T::import(&m, addr, &mut cx))
         }
-        let m = Mem {
-            bytes: &bytes,
-            base: addr,
-        };
-        let mut cx = ImageCx {
-            image: &mut h.image,
-            data,
-        };
-        Some(T::import(&m, addr, &mut cx))
     })
     .flatten()
 }
@@ -100,6 +113,9 @@ pub fn render_target_runs(addr: u32, len: u32) -> Vec<(u32, u32)> {
         return Vec::new();
     }
     heap::with(|h| {
+        if !h.image.has_render_target(addr, len) {
+            return Vec::new();
+        }
         let rt = h.image.render_target(addr, len);
         let mut out = Vec::new();
         let mut i = 0;

@@ -1536,6 +1536,15 @@ impl Running<'_> {
         let list = self.names().auto_names.expect("the random names");
         let list_len = self.string_list_len(list) as i32;
         assert!(list_len > 0, "the random names list is empty");
+        let history = self.keys_data().auto_history;
+        let has_eligible = (0..list_len).any(|idx| {
+            !history.iter().any(|&h| idx == i32::from(h))
+                && !self.name_taken(self.string_list_at(list, idx as usize))
+        });
+        assert!(
+            has_eligible,
+            "no eligible automatic name remains outside history and saved names"
+        );
         let pick = loop {
             let pick = loop {
                 let p = self.game.objs.rng.below(list_len);
@@ -1553,7 +1562,7 @@ impl Running<'_> {
                 break pick;
             }
         };
-        let mut picked = [0u8; 16];
+        let mut picked = [0u8; 8];
         let name_len = {
             let src = self.string_list_at(list, pick as usize);
             let n = src.len().min(picked.len());
