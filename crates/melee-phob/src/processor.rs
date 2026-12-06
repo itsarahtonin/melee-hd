@@ -379,7 +379,8 @@ impl Processor {
         self.recent.push_back(input.sticks);
         let raw = input.sticks.map(|v| v as f32 / 256.0);
         let hw = input.buttons;
-        let pressed = hw & !self.held;
+        let prev_held = self.held;
+        let pressed = hw & !prev_held;
         self.held = hw;
 
         let passthrough_s8 = |k: usize| -> i8 {
@@ -464,16 +465,23 @@ impl Processor {
                 r: hw & R != 0,
             });
             if hw == D_DOWN {
-                let dt = if elapsed_ms.is_finite() {
-                    elapsed_ms.clamp(0.0, CAL_CANCEL_HOLD_MS)
+                // Start timing on the first Down-only report and accumulate only across
+                // consecutive Down-only reports so a fresh press after an idle gap cannot cancel
+                // calibration immediately.
+                if prev_held == D_DOWN {
+                    let dt = if elapsed_ms.is_finite() {
+                        elapsed_ms.clamp(0.0, CAL_CANCEL_HOLD_MS)
+                    } else {
+                        0.0
+                    };
+                    self.cal_cancel_ms += dt;
+                    if self.cal_cancel_ms >= CAL_CANCEL_HOLD_MS {
+                        self.cancel_calibration();
+                        self.suppress_buttons = hw;
+                        return NEUTRAL;
+                    }
                 } else {
-                    0.0
-                };
-                self.cal_cancel_ms += dt;
-                if self.cal_cancel_ms >= CAL_CANCEL_HOLD_MS {
-                    self.cancel_calibration();
-                    self.suppress_buttons = hw;
-                    return NEUTRAL;
+                    self.cal_cancel_ms = 0.0;
                 }
             } else {
                 self.cal_cancel_ms = 0.0;
@@ -974,7 +982,13 @@ mod tests {
             assert_eq!(p.process(&combo, 10.0), NEUTRAL);
         }
         assert!(p.calibration().is_some());
-        // Continuous 1000 ms hold on D-down alone cancels calibration while returning NEUTRAL.
+        // Continuous 1000 ms hold on D-down alone cancels calibration while returning NEUTRAL:
+        // first D-down report arms the timer, then 100 consecutive 10 ms reports hit 1000 ms.
+        assert_eq!(p.process(&held_down, 1000.0), NEUTRAL);
+        assert!(
+            p.calibration().is_some(),
+            "a fresh D-down press after a 1000 ms gap must not immediately cancel calibration"
+        );
         for _ in 0..99 {
             assert_eq!(p.process(&held_down, 10.0), NEUTRAL);
             assert!(p.calibration().is_some());
@@ -988,7 +1002,10 @@ mod tests {
         assert_eq!(p.process(&held_down, 10.0).buttons & D_DOWN, D_DOWN);
 
         // `process_with_dt` uses the wall-clock `elapsed_ms` rather than the rounded filter clock.
+        assert_eq!(p.process(&released, 10.0).buttons & D_DOWN, 0);
         p.calibrate(WhichStick::A);
+        // First D-down report arms timer; next 600 * 1.5 ms = 900 ms (< 1000 ms).
+        assert_eq!(p.process_with_dt(&held_down, 2.0, 1.5), NEUTRAL);
         for _ in 0..600 {
             assert_eq!(p.process_with_dt(&held_down, 2.0, 1.5), NEUTRAL);
         }

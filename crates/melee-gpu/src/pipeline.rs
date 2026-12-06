@@ -369,9 +369,10 @@ impl DrawPlan {
         // - Equality-including compares (`c & 2 != 0`: EQUAL, LEQUAL, GEQUAL, ALWAYS): depth-only
         //   pass first (preserving intra-draw self-occlusion), then `EQUAL` color pass.
         // - Strict compares (`LESS`, `GREATER`, `NEQUAL`): color pass first against the original
-        //   depth with writes disabled (so coplanar `z == stored_z` fragments are never painted),
-        //   then depth-only pass with the original compare and writes enabled (so alpha-failed
-        //   fragments still write depth).
+        //   depth with writes enabled (`..base`: coplanar `z == stored_z` fragments are rejected
+        //   while alpha-passing fragments immediately update depth for intra-draw occlusion), then
+        //   depth-only pass with the original compare and writes enabled (so alpha-failed
+        //   fragments still write depth for subsequent draws).
         let early = bits(state.bp[0x43], 6, 1) != 0;
         let two_passes = early
             && base.depth_write
@@ -402,10 +403,7 @@ impl DrawPlan {
             } else {
                 [
                     PassPlan {
-                        key: PipelineKey {
-                            depth_write: false,
-                            ..base
-                        },
+                        key: base,
                         mode: MODE_DRAW,
                     },
                     depth_only,
@@ -1022,7 +1020,7 @@ mod tests {
             } else if matches!(cmp, 1 | 4 | 5) {
                 assert_eq!(plan.passes()[0].mode, MODE_DRAW);
                 assert_eq!(plan.passes()[0].key.depth_compare, Some(cmp));
-                assert!(!plan.passes()[0].key.depth_write);
+                assert!(plan.passes()[0].key.depth_write);
                 assert_eq!(plan.passes()[1].mode, MODE_DEPTH_ONLY);
                 assert_eq!(plan.passes()[1].key.depth_compare, Some(cmp));
                 assert!(plan.passes()[1].key.depth_write);

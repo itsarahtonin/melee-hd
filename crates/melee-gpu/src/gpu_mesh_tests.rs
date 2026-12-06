@@ -802,4 +802,43 @@ fn strict_less_early_z_writes_depth_on_alpha_fail_and_rejects_coplanar() {
         &exact_px[right_px..right_px + 3],
         "fast LESS early-Z coplanar reject must match exact"
     );
+
+    // Single-command intra-draw occlusion: near alpha-passing red triangle followed by far
+    // alpha-passing yellow triangle in ONE GX_TRIANGLES command under strict LESS early-Z must
+    // keep the near red triangle on both Exact and Fast.
+    let mut single_cmd = Vec::new();
+    single_cmd.push(0x90);
+    single_cmd.extend(6u16.to_be_bytes());
+    for (z, rgba) in [(-0.75f32, [255u8, 0, 0, 255]), (-0.25, [255, 255, 0, 255])] {
+        for [x, y] in [[-0.5f32, -0.5], [0.5, -0.5], [0.0, 0.5]] {
+            single_cmd.extend(x.to_be_bytes());
+            single_cmd.extend(y.to_be_bytes());
+            single_cmd.extend(z.to_be_bytes());
+            single_cmd.extend(rgba);
+        }
+    }
+    single_cmd.resize(single_cmd.len().next_multiple_of(32), 0);
+    let single_mesh = Arc::new(Mesh::decode(&state.cp, &single_cmd, &mem).expect("decoded mesh"));
+
+    exact.clear_efb(&state);
+    draw_exact(&mut exact, &state, &single_cmd);
+    exact.flush();
+    let exact_intra = exact.read_efb();
+
+    fast.clear_efb(&state);
+    fast.draw_mesh(&state, &single_mesh, &mem);
+    fast.flush();
+    let fast_intra = fast.read_efb();
+
+    let center_px = ((240 * crate::EFB_WIDTH + 320) * 4) as usize;
+    assert_eq!(
+        &exact_intra[center_px..center_px + 3],
+        &[255, 0, 0],
+        "exact strict LESS early-Z must preserve intra-draw occlusion within one GX_TRIANGLES command"
+    );
+    assert_eq!(
+        &fast_intra[center_px..center_px + 3],
+        &[255, 0, 0],
+        "fast strict LESS early-Z must preserve intra-draw occlusion within one GX_TRIANGLES command"
+    );
 }

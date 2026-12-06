@@ -788,6 +788,7 @@ impl LiveParser {
         let mut reused_buf = false;
         let mut staged: Vec<u8> = Vec::new();
         let mut valid_len = 0usize;
+        let mut filled_len = 0usize;
         let mut hit_unknown = false;
         let mut mutates_replay = false;
         if !self.stopped && limit > start_offset {
@@ -802,7 +803,7 @@ impl LiveParser {
             } else {
                 staged.resize(to_read, 0);
             }
-            let read_and_validate: Result<(usize, bool, bool), LiveError> = (|| {
+            let read_and_validate: Result<(usize, usize, bool, bool), LiveError> = (|| {
                 file.seek(SeekFrom::Start(start_offset))?;
                 let mut filled = 0;
                 while filled < to_read {
@@ -816,13 +817,20 @@ impl LiveParser {
                     if file.metadata()?.len() < start_offset {
                         return Err(LiveError::Reset);
                     }
-                    return Ok((0, false, false));
+                    return Ok((0, 0, false, false));
                 }
-                self.validate_raw(&staged[..filled], replay_ref, consumed_through, boot_locked)
+                let (vlen, unknown, mutates) = self.validate_raw(
+                    &staged[..filled],
+                    replay_ref,
+                    consumed_through,
+                    boot_locked,
+                )?;
+                Ok((vlen, filled, unknown, mutates))
             })();
             match read_and_validate {
-                Ok((vlen, unknown, mutates)) => {
+                Ok((vlen, flen, unknown, mutates)) => {
                     valid_len = vlen;
+                    filled_len = flen;
                     hit_unknown = unknown;
                     mutates_replay = mutates;
                 }
@@ -835,7 +843,14 @@ impl LiveParser {
             }
         }
 
-        let will_stop = self.stopped || hit_unknown;
+        // If the finalized raw section is completely present on disk through `raw_end` yet the
+        // declared boundary lands mid-event (`valid_len < filled_len`), no future append can
+        // complete that trailing event: stop after the valid prefix and close the live stream.
+        let hit_truncated_end = resolved_raw_end.is_some_and(|raw_end| {
+            start_offset + filled_len as u64 >= raw_end as u64 && valid_len < filled_len
+        });
+        let hit_stop = hit_unknown || hit_truncated_end;
+        let will_stop = self.stopped || hit_stop;
         let will_close_live = resolved_raw_end.is_some_and(|raw_end| {
             replay_ref.raw_live
                 && file_len >= raw_end as u64
@@ -854,7 +869,7 @@ impl LiveParser {
             staged,
             reused_buf,
             valid_len,
-            hit_unknown,
+            hit_unknown: hit_stop,
             mutates_replay,
             will_close_live,
             will_apply_meta,
@@ -2690,6 +2705,74 @@ mod tests {
             Err(LiveError::Reset)
         ));
         assert!(!arc.sheik_start[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalized_stream_with_truncated_final_event_closes_live_preserving_prefix() {
+        let mut raw = Vec::new();
+        raw.push(event::PAYLOAD_SIZES);
+        raw.push(1 + 3 * 2);
+        raw.push(event::GAME_START);
+        raw.extend_from_slice(&(MIN_GAME_START_BYTES as u16).to_be_bytes());
+        raw.push(event::ITEM);
+        raw.extend_from_slice(&42u16.to_be_bytes());
+        raw.push(event::GAME_START);
+        let gs_start = raw.len();
+        raw.resize(gs_start + MIN_GAME_START_BYTES, 0);
+        raw[gs_start..gs_start + 4].copy_from_slice(&[3, 19, 0, 0]);
+        for port in 0..4 {
+            let pw = gs_start + 4 + (24 + 9 * port) * 4;
+            raw[pw..pw + 4].copy_from_slice(&(3u32 << 16).to_be_bytes());
+        }
+        let prefix_len = raw.len();
+
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(b"{U\x03raw[$U#l");
+        file_bytes.extend_from_slice(&0u32.to_be_bytes());
+        let raw_start = file_bytes.len();
+        file_bytes.extend_from_slice(&raw);
+
+        let dir = std::env::temp_dir().join(format!(
+            "melee-slippi-truncated-final-event-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.slp");
+        std::fs::write(&path, &file_bytes).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let (replay, mut parser) = LiveParser::start(&file_bytes).unwrap();
+        parser.bind_file(&f);
+        drop(f);
+        assert!(replay.raw_live);
+        let mut arc = std::sync::Arc::new(replay);
+
+        // Append one valid ITEM event followed by a 10-byte truncated ITEM event, then finalize
+        // the declared raw length to include the truncated tail.
+        file_bytes.push(event::ITEM);
+        file_bytes.resize(file_bytes.len() + 42, 0);
+        file_bytes.push(event::ITEM);
+        file_bytes.resize(file_bytes.len() + 10, 0);
+        let final_raw_len = (file_bytes.len() - raw_start) as u32;
+        file_bytes[raw_start - 4..raw_start].copy_from_slice(&final_raw_len.to_be_bytes());
+        file_bytes.push(b'}');
+        std::fs::write(&path, &file_bytes).unwrap();
+
+        let mut f = std::fs::File::open(&path).unwrap();
+        let progressed = parser
+            .extend_arc_capped_guarded(&mut arc, &mut f, 1024 * 1024, None, true)
+            .unwrap();
+        assert!(progressed);
+        assert!(
+            !arc.raw_live,
+            "finalized stream whose raw_end lands mid-event must close immediately"
+        );
+        assert_eq!(
+            parser.file_offset() as usize,
+            raw_start + prefix_len + 43,
+            "complete prefix before the truncated tail must still be consumed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

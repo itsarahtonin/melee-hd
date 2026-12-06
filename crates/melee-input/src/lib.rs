@@ -266,6 +266,10 @@ impl Inputs {
     /// the deadzone, as `Gilrs::next_event` applies them) unless its gamepad reads exact (a
     /// box, or "No deadzone, exact"), then into gilrs's state. The newest event's time, if any.
     fn pump(&mut self, ui: bool) -> Option<SystemTime> {
+        self.pump_with_config(ui, None)
+    }
+
+    fn pump_with_config(&mut self, ui: bool, config: Option<&Config>) -> Option<SystemTime> {
         use gilrs::Filter;
         use gilrs::ev::filter::{Jitter, axis_dpad_to_button, deadzone};
         let mut g = self.gilrs.take()?;
@@ -276,7 +280,7 @@ impl Inputs {
             if !self.pads.iter().any(|p| p.id == e.id) && !is_adapter(&g.gamepad(e.id)) {
                 self.connect(&g);
             }
-            let ev = match self.how_for(e.id) {
+            let ev = match self.how_for_with_config(e.id, config) {
                 How::Box(boxes::Report::HayBoxXInput) => {
                     // On Linux, `xpad` exposes Xbox 360 D-pad presses as ABS_HAT0X/Y axes while
                     // `XInput::of` reads DPad buttons; convert D-pad axes only, preserving raw sticks.
@@ -317,15 +321,15 @@ impl Inputs {
         newest
     }
 
-    /// How gilrs's gamepad `id` is read: a box read raw, or a standard gamepad (exact mode keeps
-    /// hat-to-D-pad-button conversion while bypassing jitter and deadzone filters).
-    fn how_for(&self, id: gilrs::GamepadId) -> How {
+    /// How gilrs's gamepad `id` is read under `config` (or `self.config` when `None`): a box read
+    /// raw, or a standard gamepad (exact mode keeps hat-to-D-pad-button conversion while bypassing
+    /// jitter and deadzone filters).
+    fn how_for_with_config(&self, id: gilrs::GamepadId, config: Option<&Config>) -> How {
+        let cfg = config.unwrap_or(&self.config);
         self.pads
             .iter()
             .find(|p| p.id == id)
-            .map_or(How::Pad { exact: false }, |p| {
-                how(&self.config, &p.device, p.model)
-            })
+            .map_or(How::Pad { exact: false }, |p| how(cfg, &p.device, p.model))
     }
 
     /// Takes in the gamepads connected now: a new one gets its identity (a box by its USB ids,
@@ -601,7 +605,7 @@ impl Inputs {
         let gc = self.adapter.as_ref().map_or([None; 4], |a| a.ports());
         self.taps.clear();
         self.ui_taps.clear();
-        self.pump(true);
+        self.pump_with_config(true, Some(config));
         self.fill_present(&gc);
         self.preview_devices(&self.present_scratch, config)
     }
@@ -649,16 +653,10 @@ impl Inputs {
     }
 
     /// What `device` holds pressed now (and, for a gamepad, any button it pressed since the
-    /// last look), for Rebind… to take the input the player presses under the applied config.
-    /// The keyboard's come from the window's key events instead.
-    pub fn active(&mut self, device: &DeviceId) -> Vec<Source> {
-        let cfg = self.config.clone();
-        self.active_with_config(device, &cfg)
-    }
-
-    /// Like [`Inputs::active`], decoding box-vs-gamepad reading mode using `config` (such as a
+    /// last look), for Rebind… to take the input the player presses under `config` (such as a
     /// Settings panel's draft config before Close/Apply) so toggling "Read as a box controller"
-    /// and rebinding immediately captures the matching [`Source`] kind.
+    /// and rebinding immediately filters events and captures the matching [`Source`] kind.
+    /// The keyboard's come from the window's key events instead.
     pub fn active_with_config(&mut self, device: &DeviceId, config: &Config) -> Vec<Source> {
         let mut out = Vec::new();
         let gc_held = |p: PadStatus, out: &mut Vec<Source>| {
@@ -678,7 +676,7 @@ impl Inputs {
                 }
             }
             DeviceId::Box { .. } | DeviceId::Gamepad { .. } => {
-                self.pump(true);
+                self.pump_with_config(true, Some(config));
                 let (Some(g), Some((pad, how))) =
                     (self.gilrs.as_ref(), self.pad_with_config(device, config))
                 else {
