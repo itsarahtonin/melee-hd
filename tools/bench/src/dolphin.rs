@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ssbm_slippi::replay::{Replay, event};
+use melee_slippi::replay::{Replay, event};
 
 #[cfg(target_os = "linux")]
 use crate::linux::{Hidden, Process, raise_thread_priority};

@@ -87,14 +87,14 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 /// Strips `//` line comments and nested `/* ... */` block comments from Rust source while
-/// preserving line numbers and string literals (so `#[doc(alias = "...")]` remains intact while
-/// commented-out aliases are ignored).
+/// preserving line numbers, normal/raw string literals, and char/byte literals (so `'"'`, `b'"'`,
+/// and `r#"..."#` never desync string tracking while commented-out `#[doc(alias = "...")]` lines
+/// are stripped).
 fn strip_comments_only(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
     let mut depth = 0usize;
-    let mut in_str = false;
     while i < b.len() {
         if depth > 0 {
             if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
@@ -109,36 +109,117 @@ fn strip_comments_only(src: &str) -> String {
                 }
                 i += 1;
             }
-        } else if in_str {
-            let ch = src[i..].chars().next().unwrap();
-            out.push(ch);
-            if b[i] == b'\\' && i + 1 < b.len() {
-                i += 1;
-                let esc = src[i..].chars().next().unwrap();
-                out.push(esc);
-                i += esc.len_utf8();
-            } else {
-                if b[i] == b'"' {
-                    in_str = false;
-                }
-                i += ch.len_utf8();
-            }
-        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
             i += 2;
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
             depth = 1;
             i += 2;
-        } else {
-            let ch = src[i..].chars().next().unwrap();
-            out.push(ch);
-            if b[i] == b'"' {
-                in_str = true;
-            }
-            i += ch.len_utf8();
+            continue;
         }
+        // Raw strings: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`.
+        let raw_start = if b[i] == b'r' {
+            Some(i + 1)
+        } else if (b[i] == b'b' || b[i] == b'c') && i + 1 < b.len() && b[i + 1] == b'r' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                let start = i;
+                i = j + 1;
+                while i < b.len() {
+                    if b[i] == b'"' && b[i + 1..].starts_with(&vec![b'#'; hashes]) {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    let ch = src[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+                out.push_str(&src[start..i]);
+                continue;
+            }
+        }
+        // Normal / byte / C string literal: `"..."`, `b"..."`, `c"..."`.
+        let str_quote = if b[i] == b'"' {
+            Some(i)
+        } else if (b[i] == b'b' || b[i] == b'c') && i + 1 < b.len() && b[i + 1] == b'"' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = str_quote {
+            let start = i;
+            i = q + 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    let esc = src[i..].chars().next().unwrap();
+                    i += esc.len_utf8();
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                    if ch == '"' {
+                        break;
+                    }
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        // Char or byte literal (`'x'`, `'\''`, `'"'`, `b'"'`, `'\u{...}'`), avoiding lifetimes (`'a`).
+        let char_quote = if b[i] == b'\'' {
+            Some(i)
+        } else if b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'\'' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = char_quote
+            && q + 1 < b.len()
+        {
+            if b[q + 1] == b'\\' {
+                let start = i;
+                let mut j = q + 2;
+                if j < b.len() {
+                    let esc = src[j..].chars().next().unwrap();
+                    j += esc.len_utf8();
+                }
+                while j < b.len() && b[j] != b'\'' && b[j] != b'\n' {
+                    let ch = src[j..].chars().next().unwrap();
+                    j += ch.len_utf8();
+                }
+                if j < b.len() && b[j] == b'\'' {
+                    i = j + 1;
+                    out.push_str(&src[start..i]);
+                    continue;
+                }
+            } else {
+                let ch = src[q + 1..].chars().next().unwrap();
+                let after = q + 1 + ch.len_utf8();
+                if ch != '\n' && after < b.len() && b[after] == b'\'' {
+                    let start = i;
+                    i = after + 1;
+                    out.push_str(&src[start..i]);
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -481,5 +562,28 @@ fn main() {
     }
     if check_mode && !problems.is_empty() {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_comments_only;
+
+    #[test]
+    fn strip_comments_only_handles_char_literals_and_raw_strings() {
+        let src = r####"
+let q = '"';
+let bq = b'"';
+// #[doc(alias = "commented_after_char_quote")]
+let raw = r#"not /* a comment */ // still string"#;
+/* #[doc(alias = "block_commented")] */
+#[doc(alias = "real_alias")]
+fn f<'a>(s: &'a str) -> &'a str { s }
+"####;
+        let stripped = strip_comments_only(src);
+        assert!(!stripped.contains("commented_after_char_quote"));
+        assert!(!stripped.contains("block_commented"));
+        assert!(stripped.contains("doc(alias = \"real_alias\")"));
+        assert!(stripped.contains("not /* a comment */ // still string"));
     }
 }

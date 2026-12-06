@@ -181,10 +181,13 @@ fn play(
         | Rules::Time { time_limit }
         | Rules::Coin { time_limit } => time_limit,
     };
-    let mut source = Script {
-        m,
-        last: 60 * limit as i32 + 600,
+    let last = if limit == 0 {
+        // Unlimited time (e.g. stamina): match `Match::fields()` cap and end on `ended`.
+        31_000
+    } else {
+        60 * limit as i32 + 600
     };
+    let mut source = Script { m, last };
     let frame = |s: &Sim| {
         s.game
             .playback
@@ -230,7 +233,13 @@ fn play(
                     }
                 }
                 let all_seen = !watch.is_empty() && seen.iter().all(Option::is_some);
-                if ended || all_seen || f > source.last {
+                if ended || all_seen {
+                    break;
+                }
+                if f > source.last {
+                    if record.is_some() {
+                        stopped = Some(format!("match did not end within {} frames", source.last));
+                    }
                     break;
                 }
             }
@@ -240,7 +249,9 @@ fn play(
             }
         }
     }
-    if let (Some(path), Some(rec)) = (record, sim.game.recorder.as_ref()) {
+    if stopped.is_none()
+        && let (Some(path), Some(rec)) = (record, sim.game.recorder.as_ref())
+    {
         let file = melee_slippi::write::recording(rec, started_at);
         std::fs::write(path, file).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }

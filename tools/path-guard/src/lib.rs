@@ -135,7 +135,10 @@ pub fn report(found: &[Finding]) -> Vec<String> {
 
 fn git(root: &Path) -> Command {
     let mut c = Command::new("git");
-    c.current_dir(root).stdin(Stdio::null());
+    c.current_dir(root)
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .stdin(Stdio::null());
     c
 }
 
@@ -442,6 +445,7 @@ mod tests {
         run(&["init", "-q"]);
         let cases = [
             ("win_upper.txt", concat!("C:\\USERS\\", "alice\\file.txt\n")),
+            ("win_mixed.txt", concat!("C:\\UsErS\\", "alice\\file.txt\n")),
             ("msys.txt", concat!("/c/users/", "bob/file.txt\n")),
             ("wsl.txt", concat!("/mnt/c/users/", "carol/file.txt\n")),
             ("utf8.txt", concat!("/Users/", "\u{00E9}lise/file.txt\n")),
@@ -467,7 +471,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for want in ["win_upper.txt", "msys.txt", "wsl.txt", "utf8.txt"] {
+        for want in [
+            "win_upper.txt",
+            "win_mixed.txt",
+            "msys.txt",
+            "wsl.txt",
+            "utf8.txt",
+        ] {
             assert!(
                 flagged.contains(&want),
                 "expected {want} to be flagged, got {flagged:?}"

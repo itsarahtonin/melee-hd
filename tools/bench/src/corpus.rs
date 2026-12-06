@@ -262,13 +262,9 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
         Ok(b) => b.into_owned(),
         Err(e) => return fail("-".into(), format!("decompressing it: {e}")),
     };
-    let (original, replay) = match (
-        ssbm_slippi::replay::Replay::parse(&bytes),
-        melee_slippi::Replay::parse(&bytes),
-    ) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) => return fail("-".into(), format!("parsing it: {e}")),
-        (_, Err(e)) => return fail("-".into(), format!("parsing it: {e}")),
+    let replay = match melee_slippi::Replay::parse(&bytes) {
+        Ok(b) => b,
+        Err(e) => return fail("-".into(), format!("parsing it: {e}")),
     };
     let mut start = melee_slippi::start(&replay);
     let own = Rules::from_codes(&parse_codes(&start.codes));
@@ -312,8 +308,8 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
     } else {
         FpMode::Hardware
     });
-    let want = post_frames(&original);
-    let last = replay_last_frame(&original);
+    let want = post_frames(&replay);
+    let last = replay_last_frame(&replay);
     let mut m = match catch_play(|| Match::start(&settings, &mut |name| files.load(name))) {
         Ok(m) => m,
         Err(p) => {

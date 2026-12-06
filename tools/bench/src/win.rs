@@ -58,6 +58,7 @@ const PROCESS_VM_READ: u32 = 0x10;
 const PROCESS_QUERY_INFORMATION: u32 = 0x400;
 const GENERIC_ALL: u32 = 0x1000_0000;
 const WAIT_OBJECT_0: u32 = 0;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
@@ -95,6 +96,7 @@ unsafe extern "system" {
         pi: *mut PROCESS_INFORMATION,
     ) -> BOOL;
     fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
+    fn ResumeThread(thread: HANDLE) -> u32;
     fn TerminateProcess(h: HANDLE, code: u32) -> BOOL;
     fn GetExitCodeProcess(h: HANDLE, code: *mut u32) -> BOOL;
     fn CloseHandle(h: HANDLE) -> BOOL;
@@ -181,7 +183,7 @@ impl Hidden {
                 null_mut(),
                 null_mut(),
                 0,
-                0,
+                CREATE_SUSPENDED,
                 null_mut(),
                 dir_w.as_ptr(),
                 &mut si,
@@ -192,19 +194,39 @@ impl Hidden {
                 CloseDesktop(desktop);
                 return Err(err);
             }
+            let abort = |job: HANDLE| -> std::io::Error {
+                let err = std::io::Error::last_os_error();
+                TerminateProcess(pi.hProcess, 1);
+                if !job.is_null() {
+                    CloseHandle(job);
+                }
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseDesktop(desktop);
+                err
+            };
             let job = CreateJobObjectW(null_mut(), std::ptr::null());
-            if !job.is_null() {
-                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-                    LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                    ..Default::default()
-                };
-                SetInformationJobObject(
-                    job,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                    (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
-                AssignProcessToJobObject(job, pi.hProcess);
+            if job.is_null() {
+                return Err(abort(null_mut()));
+            }
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+                LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                ..Default::default()
+            };
+            if SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                return Err(abort(job));
+            }
+            if AssignProcessToJobObject(job, pi.hProcess) == 0 {
+                return Err(abort(job));
+            }
+            if ResumeThread(pi.hThread) == u32::MAX {
+                return Err(abort(job));
             }
             Ok(Hidden {
                 process: pi.hProcess,

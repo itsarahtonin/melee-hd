@@ -685,6 +685,47 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
             .join(format!("melee-hd{EXE}"))
     };
     let (profile_name, record_name) = pgo::files(&tc.host);
+    // Also lock any external `--pgo-profile` / `--pgo-use` directory across publication and use so
+    // concurrent builds with different Cargo target directories cannot race on the profile/record
+    // pair (exclusive lock for writers, shared lock for readers).
+    let shared_pgo_lock = match mode {
+        pgo::Mode::Profile(dir) => {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = dir.join(".pgo.lock");
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            f.try_lock().map_err(|_| {
+                format!(
+                    "another dist --pgo-profile/--pgo-use is active in {}",
+                    dir.display()
+                )
+            })?;
+            Some(f)
+        }
+        pgo::Mode::Use(dir) => {
+            let path = dir.join(".pgo.lock");
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            f.try_lock_shared().map_err(|_| {
+                format!(
+                    "another dist --pgo-profile build is updating {}",
+                    dir.display()
+                )
+            })?;
+            Some(f)
+        }
+        pgo::Mode::Full => None,
+    };
     let (profile, record) = match mode {
         pgo::Mode::Full | pgo::Mode::Profile(_) => {
             let gen_dir = base.join("gen");
@@ -711,7 +752,8 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
             let profdata = profdata
                 .as_deref()
                 .expect("a mode that trains has llvm-profdata");
-            pgo::merge(profdata, &raw, &profile)?;
+            let profile_tmp = out.join(format!(".{profile_name}.{}.tmp", std::process::id()));
+            pgo::merge(profdata, &raw, &profile_tmp)?;
             let record = pgo::Record {
                 commit: head.clone(),
                 rustc: tc.rustc.clone(),
@@ -719,11 +761,22 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
                 metadata,
             };
             let record_path = out.join(&record_name);
-            std::fs::write(&record_path, record.text())
-                .map_err(|e| format!("{}: {e}", record_path.display()))?;
+            let record_tmp = out.join(format!(".{record_name}.{}.tmp", std::process::id()));
+            std::fs::write(&record_tmp, record.text())
+                .map_err(|e| format!("{}: {e}", record_tmp.display()))?;
+            std::fs::rename(&profile_tmp, &profile).map_err(|e| {
+                let _ = std::fs::remove_file(&profile_tmp);
+                let _ = std::fs::remove_file(&record_tmp);
+                format!("{}: {e}", profile.display())
+            })?;
+            std::fs::rename(&record_tmp, &record_path).map_err(|e| {
+                let _ = std::fs::remove_file(&record_tmp);
+                format!("{}: {e}", record_path.display())
+            })?;
             // The instrumented build is done with (the training's logs stay in target/pgo/train).
             let _ = std::fs::remove_dir_all(&gen_dir);
             if let pgo::Mode::Profile(_) = mode {
+                drop(shared_pgo_lock);
                 println!("{}\n{}", profile.display(), record_path.display());
                 return Ok(());
             }

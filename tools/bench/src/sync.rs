@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ssbm_slippi::replay::{Replay, event};
+use melee_slippi::replay::{Replay, event};
 
 /// A benchmark match's replay: `DIR/NAME.slp` when `dir` has it, else the repository's
 /// `data/bench/NAME.slp`.
@@ -64,11 +64,18 @@ pub fn replay_last_frame(replay: &Replay) -> i32 {
 }
 
 /// Each frame's fighters at the end of the frame, from the post-frame updates: leaders in 0
-/// to 3, followers (Nana) in 4 to 7.
+/// to 3, followers (Nana) in 4 to 7. Clears a frame's row whenever a replacement `FRAME_START`
+/// arrives for that frame (rollback), matching `melee-slippi` playback so discarded follower
+/// updates from rolled-back attempts cannot linger.
 pub fn post_frames(replay: &Replay) -> BTreeMap<i32, [Option<Fighter>; 8]> {
     let mut out: BTreeMap<i32, [Option<Fighter>; 8]> = BTreeMap::new();
     for e in &replay.events {
         let p = &e.payload;
+        if e.command == event::FRAME_START && p.len() >= 4 {
+            let frame = i32::from_be_bytes(p[0..4].try_into().unwrap());
+            out.insert(frame, [None; 8]);
+            continue;
+        }
         if e.command != event::POST_FRAME || p.len() < 0x21 {
             continue;
         }
@@ -125,5 +132,46 @@ pub fn traced_fighters(path: &Path) -> Option<Vec<u32>> {
         if !out.is_empty() {
             return Some(out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use melee_slippi::replay::Event;
+
+    #[test]
+    fn post_frames_clears_discarded_follower_on_replacement_frame_start() {
+        let mut replay = Replay::default();
+        let make_post = |frame: i32, port: u8, follower: u8, stocks: u8| {
+            let mut p = vec![0u8; 0x21];
+            p[0..4].copy_from_slice(&frame.to_be_bytes());
+            p[4] = port;
+            p[5] = follower;
+            p[0x20] = stocks;
+            Event {
+                command: event::POST_FRAME,
+                payload: p,
+            }
+        };
+        let make_start = |frame: i32| Event {
+            command: event::FRAME_START,
+            payload: frame.to_be_bytes().to_vec(),
+        };
+        // First attempt of frame 10 has both leader (port 0) and Nana (follower=1).
+        replay.events.push(make_start(10));
+        replay.events.push(make_post(10, 0, 0, 4));
+        replay.events.push(make_post(10, 0, 1, 4));
+        // Rollback replaces frame 10 with only the leader (Nana dead/absent).
+        replay.events.push(make_start(10));
+        replay.events.push(make_post(10, 0, 0, 3));
+
+        let frames = post_frames(&replay);
+        let row = frames.get(&10).expect("frame 10 present");
+        assert_eq!(row[0].map(|f| f.stocks), Some(3));
+        assert!(
+            row[4].is_none(),
+            "discarded rollback follower must not remain after replacement FRAME_START"
+        );
     }
 }

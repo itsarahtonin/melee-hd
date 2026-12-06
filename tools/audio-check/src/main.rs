@@ -175,12 +175,16 @@ fn align(ours: &[Sample], theirs: &[Sample]) -> Option<(usize, &'static str)> {
     // offsets to that valid window so a matching snippet near the tail cannot mask a valid match.
     let min_overlap = (ours.len() * 9).div_ceil(10).max(1);
     let max_offset = theirs.len().checked_sub(min_overlap)?;
-    // Active window guaranteed to fit inside `theirs` at offset 0 even when `theirs` is slightly
-    // shorter than `ours` (still >= 90% overlap).
-    let avail_after_start = ours
-        .len()
-        .saturating_sub(start)
-        .min(theirs.len().saturating_sub(start));
+    // Size the active search window to fit within `min_overlap` whenever `start < min_overlap` so
+    // valid offsets up to `max_offset` (including references slightly shorter than `ours`) are
+    // never excluded by an oversized window or exact-overlap requirement.
+    let avail_after_start = if start < min_overlap {
+        min_overlap - start
+    } else {
+        ours.len()
+            .saturating_sub(start)
+            .min(theirs.len().saturating_sub(start))
+    };
     if avail_after_start == 0 {
         return None;
     }
@@ -774,14 +778,24 @@ mod tests {
         );
 
         // Short clip where `theirs` is slightly shorter than `ours` (95% >= 90% overlap) still
-        // aligns at offset 0 even with a changed sample.
+        // aligns at offset 0 and at nonzero feasible offsets (e.g. 4 leading samples + 91 matching
+        // samples -> 91% >= 90% overlap) both exactly and with a changed sample.
         let mut ours_100: Vec<Sample> = (1..=100).map(|i| [i * 100, -i * 100]).collect();
         let theirs_95 = ours_100[..95].to_vec();
         assert_eq!(align(&ours_100, &theirs_95), Some((0, "exactly")));
+
+        let mut theirs_95_shifted = vec![[777, -777]; 4];
+        theirs_95_shifted.extend_from_slice(&ours_100[..91]);
+        assert_eq!(align(&ours_100, &theirs_95_shifted), Some((4, "exactly")));
+
         ours_100[40][0] = ours_100[40][0].wrapping_add(200);
         assert_eq!(
             align(&ours_100, &theirs_95),
             Some((0, "by cross-correlation"))
+        );
+        assert_eq!(
+            align(&ours_100, &theirs_95_shifted),
+            Some((4, "by cross-correlation"))
         );
     }
 }

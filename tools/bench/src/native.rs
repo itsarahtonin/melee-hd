@@ -28,15 +28,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::sync::{FIRST_FRAME, Fighter, post_frames, replay_last_frame, same};
+use crate::{counted, matches, median_us};
 use melee_data::disc::Disc;
 use melee_sim::game::state::Game;
 use melee_sim::game::vs_match::{DiscFile, Match, Settings};
 use melee_sim::gekko_fp::{self, FpMode, set_fp_mode};
 use melee_slippi::Device;
-use ssbm_slippi::replay::Replay;
-
-use crate::sync::{FIRST_FRAME, Fighter, post_frames, replay_last_frame, same};
-use crate::{counted, matches, median_us};
 
 /// The simulation recurses as the original does (joint trees): it runs on a deep stack.
 const STACK: usize = 512 << 20;
@@ -84,7 +82,6 @@ impl Bench {
     fn open(dir: &Path, name: &str) -> Result<Bench, String> {
         let path = crate::sync::replay_path(dir, name);
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let original = Replay::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let replay =
             melee_slippi::Replay::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut settings = Settings::from_replay(&melee_slippi::start(&replay))
@@ -93,8 +90,8 @@ impl Bench {
             settings.heap = None;
             settings.playback_heap = None;
         }
-        let want = post_frames(&original);
-        let last = replay_last_frame(&original);
+        let want = post_frames(&replay);
+        let last = replay_last_frame(&replay);
         if last < FIRST_FRAME {
             return Err(format!("invalid last frame {last} (< {FIRST_FRAME})"));
         }
@@ -1175,24 +1172,17 @@ mod tests {
         let mut failures = Vec::new();
         let mut checked = 0usize;
         for name in MATCHES {
-            let trace = crate::sync::start_trace_path(&dir, name);
-            if !trace.exists() {
-                melee_local_data::skip!(
-                    "no start trace of {name} ({}): skipping it",
-                    trace.display()
-                );
-                continue;
-            }
             checked += 1;
             let dir = dir.clone();
             failures.extend(on_sim_thread(move || rollback_allocations(&dir, name)));
         }
+        assert!(checked > 0, "expected at least one benchmark match");
         eprintln!("checked zero-allocation rollback across {checked} match(es)");
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// The match played to `TO`, its state at `FROM` restored and the ticks from there played
-    /// again: the restore and each tick or display pass that allocated.
+    /// again: the restore and each tick, display pass, or recycle that allocated.
     fn rollback_allocations(dir: &Path, name: &str) -> Vec<String> {
         let mut files = files();
         let b = Bench::open(dir, name).expect("a benchmark match");
@@ -1226,7 +1216,10 @@ mod tests {
                 }
                 f.draws = draws;
             }
-            m.recycle(f);
+            let ((), n, _) = counted(|| m.recycle(f));
+            if n != 0 {
+                failures.push(format!("{name}: tick {t}'s recycle made {n} allocations"));
+            }
         }
         failures
     }

@@ -282,7 +282,7 @@ pub fn run(
     r: Renderers<'_>,
     blending: Option<Blending>,
     out: Option<&std::path::Path>,
-    mut each: impl FnMut(u32, i32, &FrameReport, &[DisplayDraw]),
+    mut each: impl FnMut(u32, i32, &FrameReport, &[DisplayDraw], bool),
 ) {
     assert!(
         !replay.ends_with(".inputs") || !matches!(blending, Some(Blending::Extrapolate(_))),
@@ -303,6 +303,8 @@ pub fn run(
     };
     native::drive_predicting(disc, replay, last, Cosmetic::default(), &predict, |t| {
         let wanted = at.contains(&t.n);
+        let missing_pred =
+            wanted && matches!(blending, Some(Blending::Extrapolate(_))) && t.predicted.is_none();
         let blend = match blending {
             None => None,
             Some(Blending::Interpolate(x)) => {
@@ -314,9 +316,9 @@ pub fn run(
                 })
             }
             Some(Blending::Extrapolate(x)) => {
-                if wanted && t.predicted.is_none() {
+                if missing_pred {
                     eprintln!(
-                        "warning: {replay}: frame {} has no predicted frame for --extrapolate; comparing unblended",
+                        "error: {replay}: frame {} has no predicted frame for --extrapolate (untested)",
                         t.n
                     );
                 }
@@ -343,7 +345,7 @@ pub fn run(
         let s = test.frame(&t_other, draw, wanted);
         if wanted {
             let report = compare(&r, &s, &shifted, scale, out.map(|d| (d, t.n)));
-            each(t.n, t.replay_frame, &report, t.draws);
+            each(t.n, t.replay_frame, &report, t.draws, missing_pred);
             seen += 1;
         }
         t.n < last
@@ -520,13 +522,17 @@ pub fn cli(args: &[String]) -> ExitCode {
         },
         blending,
         out.as_deref(),
-        |n, replay_frame, report, draws| {
-            let ok = report.within();
+        |n, replay_frame, report, draws, missing_pred| {
+            let ok = report.within() && !missing_pred;
             failed += usize::from(!ok);
-            println!(
-                "== frame {n} (replay frame {replay_frame}): {}",
-                if ok { "PASS" } else { "FAIL" }
-            );
+            let verdict = if missing_pred {
+                "UNTESTED (missing prediction for --extrapolate)"
+            } else if ok {
+                "PASS"
+            } else {
+                "FAIL"
+            };
+            println!("== frame {n} (replay frame {replay_frame}): {verdict}");
             for l in report.geometry.lines(&|s| exact::describe(draws, s)) {
                 println!("  {l}");
             }
