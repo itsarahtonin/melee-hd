@@ -1223,19 +1223,24 @@ impl Renderer {
         let over_budget = self.decoded_bytes > TEXTURE_BUDGET
             && (self.decoded_bytes != self.evict_stalled_bytes || self.frame.is_multiple_of(8));
         if over_budget || self.frame.is_multiple_of(60) {
-            let entries: Vec<(usize, u64, u64)> = self
-                .textures
-                .iter()
-                .enumerate()
-                .skip(1)
-                .filter_map(|(i, e)| e.as_ref().map(|e| (i, e.last_used, e.decoded)))
-                .collect();
+            self.evict_entries.clear();
+            self.evict_entries.extend(
+                self.textures
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter_map(|(i, e)| e.as_ref().map(|e| (i, e.last_used, e.decoded))),
+            );
             // `evict()` runs after `self.frame += 1` at end of frame, so pass the just-finished
             // frame number to protect decoded textures drawn in the frame that just completed.
             // Note: GPU copy textures have `decoded == 0`, so `to_evict` never evicts them for
             // `TEXTURE_BUDGET` — only after `COPY_KEPT_FOR` unused frames, which `viewer::screens`
             // explicitly models as dropping the copy (never materializing it into `self.copies`).
-            let gone = to_evict(&entries, self.frame.saturating_sub(1), TEXTURE_BUDGET);
+            let gone = to_evict(
+                &self.evict_entries,
+                self.frame.saturating_sub(1),
+                TEXTURE_BUDGET,
+            );
             for &slot in &gone {
                 if let Some(entry) = self.textures[slot].take() {
                     self.decoded_bytes -= entry.decoded;

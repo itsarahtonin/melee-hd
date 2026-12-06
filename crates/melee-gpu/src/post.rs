@@ -622,9 +622,19 @@ impl Post {
         {
             return;
         }
-        let [x, y, vw, vh] = rect;
         let (fw, fh) = (frame.width() as f32, frame.height() as f32);
-        let mid_size = (vw.round().max(1.0) as u32, vh.round().max(1.0) as u32);
+        let (present_rect, mid_size) = if filters.sharpening.is_some() {
+            sharpen_rect(rect)
+        } else {
+            (
+                rect,
+                (
+                    rect[2].round().max(1.0) as u32,
+                    rect[3].round().max(1.0) as u32,
+                ),
+            )
+        };
+        let [x, y, vw, vh] = present_rect;
         let span = if filters.sharpening.is_some() {
             [fw / mid_size.0 as f32, fh / mid_size.1 as f32]
         } else {
@@ -662,7 +672,7 @@ impl Post {
         pass_into(
             encoder,
             view,
-            Some(rect),
+            Some(present_rect),
             pipeline,
             &source,
             gpu_time::writes(&time),
@@ -986,6 +996,19 @@ fn clear_pass(
     }
 }
 
+/// Snaps a viewport rectangle to integer pixel bounds so the sharpening intermediate texture and
+/// final present viewport cover the exact same pixel rows/columns without clamping an edge row.
+fn sharpen_rect(rect: [f32; 4]) -> ([f32; 4], (u32, u32)) {
+    let [x, y, vw, vh] = rect;
+    let x0 = x.round();
+    let y0 = y.round();
+    let x1 = (x + vw).round();
+    let y1 = (y + vh).round();
+    let w = (x1 - x0).max(1.0) as u32;
+    let h = (y1 - y0).max(1.0) as u32;
+    ([x0, y0, w as f32, h as f32], (w, h))
+}
+
 /// An RGBA8 texture's pixels, read back.
 pub fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
     let (width, height) = (texture.width(), texture.height());
@@ -1027,4 +1050,19 @@ pub fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Te
     drop(data);
     buffer.unmap();
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharpen_rect_matches_intermediate_and_viewport_on_fractional_bounds() {
+        // 1001x600 window displaying a centered 16:9 picture (563.0625 rows centered at y=18.46875):
+        // snapping both ends to integer pixel edges keeps intermediate height and viewport height
+        // identical (564) so `fs_sharpen` never clamps and duplicates the last edge row.
+        let (rect, size) = sharpen_rect([0.0, 18.46875, 1001.0, 563.0625]);
+        assert_eq!(size, (1001, 564));
+        assert_eq!(rect, [0.0, 18.0, 1001.0, 564.0]);
+    }
 }
