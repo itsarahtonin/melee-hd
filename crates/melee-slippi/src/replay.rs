@@ -577,6 +577,54 @@ impl LiveParser {
             }
         }
 
+        // Pre-validate trailing UBJSON metadata (if `raw_end` is finalized and metadata bytes are
+        // present) BEFORE consuming any raw events or flipping `replay.raw_live`, so conflicting
+        // boot-locked metadata returns `LiveError::Reset` without mutating `replay`.
+        let mut pending_meta: Option<
+            Option<(Option<melee_sim::game::gm::Unlocks>, Option<String>)>,
+        > = None;
+        if let Some(raw_end) = self.raw_end
+            && !self.metadata_parsed
+            && file_len > raw_end as u64
+        {
+            let tail_u64 = file_len - raw_end as u64;
+            if tail_u64 > MAX_LIVE_METADATA_BYTES {
+                // Metadata (`unlocks`/`played_on`) is optional: mark skipped after raw events.
+                pending_meta = Some(None);
+            } else {
+                let tail_len = usize::try_from(tail_u64).map_err(|_| LiveError::Reset)?;
+                let mut meta_buf = Vec::with_capacity(tail_len.saturating_add(1));
+                meta_buf.push(b'{');
+                meta_buf.resize(tail_len + 1, 0);
+                file.seek(SeekFrom::Start(raw_end as u64))?;
+                let mut filled = 0;
+                while filled < tail_len {
+                    let n = file.read(&mut meta_buf[1 + filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                meta_buf.truncate(1 + filled);
+                if let Some((unlocks, played_on)) =
+                    crate::metadata::parse_unlocks_and_played_on(&meta_buf)
+                {
+                    if boot_locked {
+                        if unlocks.is_some() && unlocks != replay.unlocks {
+                            return Err(LiveError::Reset);
+                        }
+                        if played_on.as_deref() == Some("ssbm-rs")
+                            && replay.played_on.as_deref() != Some("ssbm-rs")
+                            && !replay.gecko_codes.is_empty()
+                        {
+                            return Err(LiveError::Reset);
+                        }
+                    }
+                    pending_meta = Some(Some((unlocks, played_on)));
+                }
+            }
+        }
+
         let mut progressed = false;
         let limit = self.raw_end.map_or(file_len, |e| (e as u64).min(file_len));
         while !self.stopped && limit > self.file_offset() {
@@ -624,8 +672,8 @@ impl LiveParser {
         }
 
         // Once the file's raw length is finalized and either parsing consumed through `raw_end` or
-        // hit a terminal unknown command (`self.stopped`), mark the stream closed and parse the
-        // trailing UBJSON metadata suffix so `unlocks` and `played_on` match `Replay::parse_playback`.
+        // hit a terminal unknown command (`self.stopped`), mark the stream closed and apply the
+        // pre-validated trailing UBJSON metadata suffix.
         if let Some(raw_end) = self.raw_end {
             if replay.raw_live
                 && file_len >= raw_end as u64
@@ -634,52 +682,17 @@ impl LiveParser {
                 replay.raw_live = false;
                 progressed = true;
             }
-            if !self.metadata_parsed && file_len > raw_end as u64 {
-                let tail_u64 = file_len - raw_end as u64;
-                if tail_u64 > MAX_LIVE_METADATA_BYTES {
-                    // Metadata (`unlocks`/`played_on`) is optional: mark it skipped rather than
-                    // failing the poll so already-consumed events remain visible and callers do
-                    // not tear down `LiveParser` to re-read the entire oversized file.
-                    self.metadata_parsed = true;
-                    return Ok(progressed);
-                }
-                let tail_len = usize::try_from(tail_u64).map_err(|_| LiveError::Reset)?;
-                let mut meta_buf = Vec::with_capacity(tail_len.saturating_add(1));
-                meta_buf.push(b'{');
-                meta_buf.resize(tail_len + 1, 0);
-                file.seek(SeekFrom::Start(raw_end as u64))?;
-                let mut filled = 0;
-                while filled < tail_len {
-                    let n = file.read(&mut meta_buf[1 + filled..])?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
-                }
-                meta_buf.truncate(1 + filled);
-                if let Some((unlocks, played_on)) =
-                    crate::metadata::parse_unlocks_and_played_on(&meta_buf)
-                {
-                    if boot_locked {
-                        if unlocks.is_some() && unlocks != replay.unlocks {
-                            return Err(LiveError::Reset);
-                        }
-                        if played_on.as_deref() == Some("ssbm-rs")
-                            && replay.played_on.as_deref() != Some("ssbm-rs")
-                            && !replay.gecko_codes.is_empty()
-                        {
-                            return Err(LiveError::Reset);
-                        }
-                    }
+            if let Some(meta) = pending_meta {
+                if let Some((unlocks, played_on)) = meta {
                     if unlocks.is_some() {
                         replay.unlocks = unlocks;
                     }
                     if played_on.is_some() {
                         replay.played_on = played_on;
                     }
-                    self.metadata_parsed = true;
                     progressed = true;
                 }
+                self.metadata_parsed = true;
             }
         }
 

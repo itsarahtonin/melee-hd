@@ -349,6 +349,12 @@ impl Recorder {
         &self.raw
     }
 
+    /// Capacity reserved for the raw event buffer so host-side live mirrors can pre-reserve the
+    /// same size once rather than doubling mid-match.
+    pub fn raw_capacity(&self) -> usize {
+        self.raw.capacity()
+    }
+
     /// The last frame recorded, the metadata's `lastFrame`.
     pub fn last_frame(&self) -> Option<i32> {
         self.last_frame
@@ -502,6 +508,19 @@ impl Recorder {
             if at >= total {
                 break;
             }
+        }
+        // Pre-reserve enough raw event capacity once at match start to cover a full standard
+        // match (~10+ minutes of 2-player Melee at ~322 B/tick) without mid-match 4-8 MiB
+        // doubling reallocations inside game ticks.
+        const INITIAL_RAW_RESERVE: usize = 12 * 1024 * 1024;
+        const INITIAL_FRAME_RESERVE: usize = 4096;
+        if self.raw.capacity() < INITIAL_RAW_RESERVE {
+            self.raw
+                .reserve(INITIAL_RAW_RESERVE.saturating_sub(self.raw.len()));
+        }
+        if self.frame_buf.capacity() < INITIAL_FRAME_RESERVE {
+            self.frame_buf
+                .reserve(INITIAL_FRAME_RESERVE.saturating_sub(self.frame_buf.len()));
         }
         self.raw.extend_from_slice(&w.0);
         self.started = true;

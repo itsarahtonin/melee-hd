@@ -510,9 +510,11 @@ impl LiveSlot {
                 }
             }
             _ => {
+                let mut raw_buf = Vec::with_capacity(r.raw_capacity().max(raw.len()));
+                raw_buf.extend_from_slice(raw);
                 *guard = Some(LiveReplay {
                     recording: recording.clone(),
-                    raw: raw.to_vec(),
+                    raw: raw_buf,
                     meta: Metadata::of(r, recording.started),
                 });
             }
