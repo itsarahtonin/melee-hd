@@ -462,12 +462,19 @@ mod chain {
     /// Parses image header dimensions for formats `librashader-pack` accepts (PNG, JPEG, BMP,
     /// TGA) without decoding pixel data so decompression bombs are rejected before allocation.
     pub(super) fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
+        use std::io::{BufReader, Read, Seek, SeekFrom};
+        if !std::fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut reader = BufReader::new(file);
         let mut head = [0u8; 32];
         let mut n = 0;
         while n < head.len() {
-            match file.read(&mut head[n..]) {
+            match reader.read(&mut head[n..]) {
                 Ok(0) => break,
                 Ok(k) => n += k,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -495,17 +502,18 @@ mod chain {
             return (w > 0 && h > 0).then_some((w, h));
         }
         if n >= 2 && head[0] == 0xFF && head[1] == 0xD8 {
-            // Walk JPEG marker segments via seek so arbitrarily large EXIF/ICC APP segments before
-            // the Start Of Frame (SOF) never defeat dimension accounting.
+            // Walk JPEG marker segments via buffered reads and relative seeks so arbitrarily large
+            // EXIF/ICC APP segments before the Start Of Frame (SOF) never defeat dimension
+            // accounting or incur one syscall per fill byte.
             const MAX_JPEG_SEGMENTS: usize = 4096;
             const MAX_MARKER_FILL_BYTES: usize = 64 * 1024;
-            file.seek(SeekFrom::Start(2)).ok()?;
+            reader.seek(SeekFrom::Start(2)).ok()?;
             let mut fill_budget = MAX_MARKER_FILL_BYTES;
             for _ in 0..MAX_JPEG_SEGMENTS {
                 let mut b = [0u8; 1];
                 // Advance to next 0xFF marker prefix.
                 loop {
-                    file.read_exact(&mut b).ok()?;
+                    reader.read_exact(&mut b).ok()?;
                     if b[0] == 0xFF {
                         break;
                     }
@@ -513,7 +521,7 @@ mod chain {
                 }
                 // Consume any 0xFF fill bytes.
                 let marker = loop {
-                    file.read_exact(&mut b).ok()?;
+                    reader.read_exact(&mut b).ok()?;
                     if b[0] != 0xFF {
                         break b[0];
                     }
@@ -530,7 +538,7 @@ mod chain {
                     return None;
                 }
                 let mut len_bytes = [0u8; 2];
-                file.read_exact(&mut len_bytes).ok()?;
+                reader.read_exact(&mut len_bytes).ok()?;
                 let seg_len = usize::from(u16::from_be_bytes(len_bytes));
                 if seg_len < 2 {
                     return None;
@@ -543,12 +551,12 @@ mod chain {
                         return None;
                     }
                     let mut sof = [0u8; 5];
-                    file.read_exact(&mut sof).ok()?;
+                    reader.read_exact(&mut sof).ok()?;
                     let h = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
                     let w = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
                     return (w > 0 && h > 0).then_some((w, h));
                 }
-                file.seek(SeekFrom::Current((seg_len - 2) as i64)).ok()?;
+                reader.seek_relative((seg_len - 2) as i64).ok()?;
             }
             return None;
         }
@@ -679,6 +687,24 @@ mod chain {
             .map_err(|e| message(&e))
         }))
         .map_err(|_| "the shader compiler stopped".to_owned())??;
+        // Re-verify decoded RGBA LUT pixel counts before touching wgpu so a concurrent replacement
+        // between preflight and `load_from_preset` cannot upload an over-budget texture.
+        let mut decoded_total_pixels = 0u64;
+        for tex in &pack.textures {
+            let pixels = (tex.data.as_ref().len() / 4) as u64;
+            if pixels > MAX_LUT_PIXELS {
+                return Err(format!(
+                    "decoded preset LUT {} exceeds pixel limit ({pixels} > {MAX_LUT_PIXELS})",
+                    tex.meta.name
+                ));
+            }
+            decoded_total_pixels = decoded_total_pixels.saturating_add(pixels);
+            if decoded_total_pixels > MAX_TOTAL_LUT_PIXELS {
+                return Err(format!(
+                    "decoded preset total LUT pixels {decoded_total_pixels} exceed limit {MAX_TOTAL_LUT_PIXELS}"
+                ));
+            }
+        }
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
         }

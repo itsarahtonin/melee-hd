@@ -22,7 +22,9 @@ impl Ctx<'_> {
     }
 
     /// Image `n` of the trophy fall (`toy_fall::IMAGES`' index), in the images' space, once
-    /// the scene has made it.
+    /// the scene has made it. Always reserves at least the native-width buffer so toggling
+    /// between 73:60 and widescreen mid-sequence never reallocates the slot or drops its
+    /// retained feedback copy.
     fn toy_fall_image(&mut self, n: u8) -> Option<Image> {
         let f = *self.game.endings.toy_fall.images.get(usize::from(n))?;
         if f.width == 0 {
@@ -32,7 +34,8 @@ impl Ctx<'_> {
             Some(k) => super::magnify::narrowed(f.width, k),
             None => f.width,
         };
-        let size = crate::gx::get_tex_buffer_size(width, f.height, f.format, 0, 0);
+        let native_size = crate::gx::get_tex_buffer_size(f.width, f.height, f.format, 0, 0);
+        let size = crate::gx::get_tex_buffer_size(width, f.height, f.format, 0, 0).max(native_size);
         Some(Image {
             ptr: self.space.dynamic(Dynamic::ToyFall(n), size),
             width,
@@ -54,13 +57,29 @@ impl Ctx<'_> {
             Some(k) => super::magnify::widened_x(x, k),
             None => x,
         };
+        self.space
+            .set_dynamic_dims(Dynamic::ToyFall(n), img.width, img.height, img.format);
         self.copy_from_efb(&img, x, y, clear);
     }
 
     /// Where a sprite of the trophy fall's image `n` finds its pixels and its texture's width
-    /// (narrowed for frame copies in widescreen).
+    /// (the width last copied into that slot so live aspect-ratio switches keep sampling the
+    /// retained feedback copy cleanly).
     pub fn toy_fall_sprite_image(&mut self, n: u8) -> Option<(u32, u16)> {
-        self.toy_fall_image(n).map(|i| (i.ptr, i.width))
+        let f = *self.game.endings.toy_fall.images.get(usize::from(n))?;
+        if f.width == 0 {
+            return None;
+        }
+        let current_width = match self.toy_fall_frame_widening(n) {
+            Some(k) => super::magnify::narrowed(f.width, k),
+            None => f.width,
+        };
+        let native_size = crate::gx::get_tex_buffer_size(f.width, f.height, f.format, 0, 0);
+        let size = crate::gx::get_tex_buffer_size(current_width, f.height, f.format, 0, 0)
+            .max(native_size);
+        let (ptr, copied) = self.space.dynamic_with_dims(Dynamic::ToyFall(n), size);
+        let width = copied.map_or(current_width, |(w, _, _)| w);
+        Some((ptr, width))
     }
 
     /// Image `n` of Classic's horde intro (`intro_horde`'s index: color 0 to 2, depth 3 to
@@ -161,5 +180,34 @@ mod tests {
             assert_eq!(narrowed(490, k), want_w);
             assert_eq!(widened_x(60, k) + narrowed(490, k), widened_x(550, k));
         }
+    }
+
+    #[test]
+    fn toy_fall_dynamic_slot_retains_address_and_dims_across_aspect_switches() {
+        let space = crate::mem::Space::default();
+        let native_w = 490u16;
+        let wide_w = narrowed(native_w, (16.0 / 9.0) / GAME_ASPECT);
+        let h = 480u16;
+        let fmt = crate::gx::enums::GX_TF_RGBA8;
+        let native_size = crate::gx::get_tex_buffer_size(native_w, h, fmt, 0, 0);
+        let wide_size = crate::gx::get_tex_buffer_size(wide_w, h, fmt, 0, 0).max(native_size);
+
+        // Start in widescreen: reserving `max(wide, native)` keeps the slot stable when toggling
+        // back to 73:60, and `dynamic_with_dims` returns the last copied width (`wide_w`).
+        let p_wide = space.dynamic(crate::mem::Dynamic::ToyFall(4), wide_size);
+        space.set_dynamic_dims(crate::mem::Dynamic::ToyFall(4), wide_w, h, fmt);
+        let (p_after_toggle, dims) =
+            space.dynamic_with_dims(crate::mem::Dynamic::ToyFall(4), native_size);
+        assert_eq!(p_after_toggle, p_wide);
+        assert_eq!(dims, Some((wide_w, h, fmt)));
+
+        // After the next copy in 73:60, the address stays identical and dims update to `native_w`.
+        let p_native = space.dynamic(crate::mem::Dynamic::ToyFall(4), native_size);
+        assert_eq!(p_native, p_wide);
+        space.set_dynamic_dims(crate::mem::Dynamic::ToyFall(4), native_w, h, fmt);
+        let (p_back_wide, dims2) =
+            space.dynamic_with_dims(crate::mem::Dynamic::ToyFall(4), wide_size);
+        assert_eq!(p_back_wide, p_wide);
+        assert_eq!(dims2, Some((native_w, h, fmt)));
     }
 }
