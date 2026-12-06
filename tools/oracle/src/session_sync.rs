@@ -314,11 +314,26 @@ pub fn session_sync(args: &[&str]) -> ExitCode {
     }
     let (line, ok) = rb.summary(failure.as_deref(), tick);
     println!("{line}");
-    if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    if !ok {
+        return ExitCode::FAILURE;
     }
+    if failure.is_none()
+        && let Some(p) = rb.perturb
+        && !rb.perturbed
+    {
+        println!(
+            "--perturb {p} was never exercised ({} ticks checked, {tick} ticks played)",
+            rb.checked
+        );
+        return ExitCode::from(2);
+    }
+    if failure.is_none() && rollback > 0 && rb.checked == 0 {
+        println!(
+            "0 ticks checked (session ended or tick limit reached before rollback {rollback} after {tick} ticks)"
+        );
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 /// The rollback check of a session's straight run, tick by tick: what `session-sync` runs, and
@@ -358,6 +373,7 @@ pub(crate) struct Rollbacks {
     read_out: bool,
     /// `--perturb TICK`: the rollback after tick TICK starts from a state off by a bit.
     pub(crate) perturb: Option<u64>,
+    pub(crate) perturbed: bool,
     started: Instant,
 }
 
@@ -392,6 +408,7 @@ impl Rollbacks {
             shortcut_failed: false,
             read_out: false,
             perturb: None,
+            perturbed: false,
             started: Instant::now(),
         }
     }
@@ -462,6 +479,7 @@ impl Rollbacks {
         work.card.clone_from(&saved.card);
         self.work_next = saved.next;
         if self.perturb == Some(tick - 1) {
+            self.perturbed = true;
             let x = &mut work.game.fighters[0].cur_pos.x;
             *x = f32::from_bits(x.to_bits() ^ 1);
         }

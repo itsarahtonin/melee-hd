@@ -345,7 +345,9 @@ pub fn sync_test(args: &[&str]) -> ExitCode {
                 "--perturb {} was never exercised ({checked} ticks checked, {tick} ticks played)",
                 perturb.unwrap()
             );
-            ExitCode::FAILURE
+            // Distinct exit code (2) so callers inverting exit status for `--perturb` can tell a
+            // misconfigured canary apart from a detected perturbation (exit 1).
+            ExitCode::from(2)
         }
         None => {
             println!(

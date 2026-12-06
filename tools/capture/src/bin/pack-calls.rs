@@ -158,8 +158,110 @@ fn verify(
     Ok(())
 }
 
+/// Exclusive lock serializing concurrent `pack-calls` writers targeting the same pack file.
+struct PackLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl PackLock {
+    fn acquire(out: &Path) -> Result<Self, String> {
+        let path = out.with_extension("pack.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            loop {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                file.lock()
+                    .map_err(|e| format!("locking {}: {e}", path.display()))?;
+                let fd_meta = file
+                    .metadata()
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Ok(pm) = std::fs::metadata(&path)
+                    && pm.dev() == fd_meta.dev()
+                    && pm.ino() == fd_meta.ino()
+                {
+                    return Ok(Self {
+                        file: Some(file),
+                        path,
+                    });
+                }
+                let _ = file.unlock();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_READ: u32 = 0x1;
+                const FILE_SHARE_WRITE: u32 = 0x2;
+                opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            }
+            let file = opts
+                .open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            file.lock()
+                .map_err(|e| format!("locking {}: {e}", path.display()))?;
+            Ok(Self {
+                file: Some(file),
+                path,
+            })
+        }
+    }
+}
+
+impl Drop for PackLock {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&self.path);
+                let _ = f.unlock();
+                drop(f);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = f.unlock();
+                drop(f);
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Creates a unique, exclusively opened staging file beside `out`.
+fn create_stage_file(out: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = out.with_extension(format!("pack.tmp-{pid}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        }
+    }
+    Err(format!(
+        "could not allocate a unique staging file beside {}",
+        out.display()
+    ))
+}
+
 fn pack_dir(o: &Options, dir: &Path) -> Result<String, String> {
-    let files = call_files(dir);
     let out = match &o.to {
         Some(to) => to.join(format!(
             "{}.pack",
@@ -167,6 +269,15 @@ fn pack_dir(o: &Options, dir: &Path) -> Result<String, String> {
         )),
         None => dir.join(FILE_NAME),
     };
+    let _lock = if o.verify_only {
+        None
+    } else {
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        Some(PackLock::acquire(&out)?)
+    };
+    let files = call_files(dir);
     let on_disk: u64 = files
         .iter()
         .map(|f| f.metadata().map_or(0, |m| m.len()))
@@ -240,15 +351,23 @@ fn pack_dir(o: &Options, dir: &Path) -> Result<String, String> {
         w.add(name, &call);
     }
     let pages = w.pages();
-    let tmp = out.with_extension("pack.tmp");
+    let (tmp, stage_file) = create_stage_file(&out)?;
     {
-        let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        let mut file = std::io::BufWriter::new(file);
-        w.finish(&mut file)
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut file = std::io::BufWriter::new(stage_file);
+        if let Err(e) = w.finish(&mut file) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", tmp.display()));
+        }
     }
     let packed_in = t.elapsed().as_secs_f64();
-    let pack = Pack::open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let pack = match Pack::open(&tmp) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", tmp.display()));
+        }
+    };
     if let Err(e) = verify(dir, &calls, old.as_ref(), &pack) {
         drop(pack);
         let _ = std::fs::remove_file(&tmp);
@@ -256,7 +375,10 @@ fn pack_dir(o: &Options, dir: &Path) -> Result<String, String> {
     }
     drop(pack);
     drop(old);
-    std::fs::rename(&tmp, &out).map_err(|e| format!("{}: {e}", out.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", out.display()));
+    }
     let size = out.metadata().map_or(0, |m| m.len());
     Ok(format!(
         "{}: {} calls ({} from the previous pack), {:.1} MiB in files, {} distinct pages \

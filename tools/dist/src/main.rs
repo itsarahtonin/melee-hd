@@ -288,11 +288,18 @@ impl InstallLock {
         }
         #[cfg(not(unix))]
         {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
+            // Omit FILE_SHARE_DELETE on Windows so `Drop`'s `remove_file` cannot POSIX-delete
+            // `.dist.lock` while another installer holds an open handle to it.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_READ: u32 = 0x1;
+                const FILE_SHARE_WRITE: u32 = 0x2;
+                opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            }
+            let file = opts
                 .open(&path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             file.lock()
@@ -376,10 +383,13 @@ fn install_with(
     let shown = |p: &Path| p.display().to_string();
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", shown(out)))?;
     let _lock = InstallLock::acquire(out)?;
-    // Copies earlier runs moved aside, once they've closed.
+    // Copies earlier runs moved aside (once closed) and staging files orphaned by interrupted
+    // installs (safe to sweep while holding `InstallLock`).
     if let Ok(entries) = std::fs::read_dir(out) {
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with("melee-hd.old-") {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("melee-hd.old-") || s.starts_with("melee-hd.new-") {
                 let _ = std::fs::remove_file(e.path());
             }
         }
