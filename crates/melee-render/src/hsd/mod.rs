@@ -307,6 +307,78 @@ pub(crate) fn for_each_vtx_desc(
     }
 }
 
+/// Bounds-checked fields of an `HSD_ImageDesc`, shared between GPU texture warm-up (`gpu::prep`)
+/// and live `TObj` drawing (`hsd::draw`).
+pub(crate) struct CheckedImageDesc {
+    pub ptr: DataRef,
+    pub width: u16,
+    pub height: u16,
+    pub format: u32,
+    pub mipmap: bool,
+    pub min_lod: f32,
+    pub max_lod: f32,
+}
+
+/// Reads an `HSD_ImageDesc` with archive bounds checks so neither texture warm-up nor live drawing
+/// panics on truncated descriptors. Non-mipmapped descriptors with only `0x10` bytes remaining default
+/// their unused LOD floats to `0.0`.
+pub(crate) fn read_image_desc(
+    data: &melee_data::archive::Archives,
+    d: DataRef,
+) -> Option<CheckedImageDesc> {
+    let len = data.get(d.archive).data().len();
+    let off = d.offset as usize;
+    if off.checked_add(0x10)? > len {
+        return None;
+    }
+    let ptr = data.ptr(d)?;
+    let width = data.u16(d.at(4));
+    let height = data.u16(d.at(6));
+    let format = data.u32(d.at(8));
+    let mipmap = data.u32(d.at(0xC)) != 0;
+    let has_lod = off.checked_add(0x18).is_some_and(|end| end <= len);
+    if mipmap && !has_lod {
+        return None;
+    }
+    let (min_lod, max_lod) = if has_lod {
+        (data.f32(d.at(0x10)), data.f32(d.at(0x14)))
+    } else {
+        (0.0, 0.0)
+    };
+    Some(CheckedImageDesc {
+        ptr,
+        width,
+        height,
+        format,
+        mipmap,
+        min_lod,
+        max_lod,
+    })
+}
+
+/// Bounds-checked fields of an `HSD_TlutDesc`, shared between GPU texture warm-up and live drawing.
+pub(crate) struct CheckedTlutDesc {
+    pub lut: Option<DataRef>,
+    pub format: u32,
+    pub n_entries: u16,
+}
+
+/// Reads an `HSD_TlutDesc` with archive bounds checks (`0x10` bytes).
+pub(crate) fn read_tlut_desc(
+    data: &melee_data::archive::Archives,
+    t: DataRef,
+) -> Option<CheckedTlutDesc> {
+    let len = data.get(t.archive).data().len();
+    if (t.offset as usize).checked_add(0x10)? > len {
+        return None;
+    }
+    Some(CheckedTlutDesc {
+        lut: data.ptr(t),
+        format: data.u32(t.at(4)),
+        n_entries: data.u16(t.at(0xC)),
+    })
+}
+
 impl VtxDescCache {
     #[inline]
     pub(crate) fn get_or_decode(

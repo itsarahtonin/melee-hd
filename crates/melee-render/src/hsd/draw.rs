@@ -279,16 +279,16 @@ impl<'a> Ctx<'a> {
                     return Some(img);
                 }
                 let data = self.data;
-                let ptr = data.ptr(d)?;
-                let ptr = self.hsd.archive_bases.addr(self.space, data, ptr);
+                let desc = super::read_image_desc(data, d)?;
+                let ptr = self.hsd.archive_bases.addr(self.space, data, desc.ptr);
                 Some(Image {
                     ptr,
-                    width: data.u16(d.at(4)),
-                    height: data.u16(d.at(6)),
-                    format: data.u32(d.at(8)),
-                    mipmap: data.u32(d.at(0xC)) != 0,
-                    min_lod: data.f32(d.at(0x10)),
-                    max_lod: data.f32(d.at(0x14)),
+                    width: desc.width,
+                    height: desc.height,
+                    format: desc.format,
+                    mipmap: desc.mipmap,
+                    min_lod: desc.min_lod,
+                    max_lod: desc.max_lod,
                 })
             }
             Some(ImageRef::Shadow(s)) => {
@@ -471,12 +471,12 @@ impl<'a> Ctx<'a> {
                     } else {
                         o.tlut.get()
                     };
-                    let Some(tlut) = tlut else {
+                    let Some(tlut_desc) = tlut.and_then(|t| super::read_tlut_desc(data, t)) else {
                         self.hsd
-                            .note("a color-indexed texture without a palette".into());
+                            .note("a color-indexed texture without a valid palette".into());
                         continue;
                     };
-                    let n_entries = data.u16(tlut.at(0xC));
+                    let n_entries = tlut_desc.n_entries;
                     let name = if let Some(&(_, name)) =
                         tluts[..n_tluts].iter().find(|x| x.0 == n_entries)
                     {
@@ -490,11 +490,11 @@ impl<'a> Ctx<'a> {
                             tlut_name - 1
                         };
                         let mut tlutobj = TlutObj::default();
-                        let lut = data
-                            .ptr(tlut)
+                        let lut = tlut_desc
+                            .lut
                             .map_or(0, |p| self.hsd.archive_bases.addr(self.space, data, p));
                         self.gx
-                            .init_tlut_obj(&mut tlutobj, lut, data.u32(tlut.at(4)), n_entries);
+                            .init_tlut_obj(&mut tlutobj, lut, tlut_desc.format, n_entries);
                         self.gx.load_tlut(&tlutobj, name);
                         tluts[n_tluts] = (n_entries, name);
                         n_tluts += 1;

@@ -415,64 +415,72 @@ impl Frames {
             kept_bytes,
             kept_records: kept,
         };
-        pool.in_place_scope(|s| {
-            let worker_stopped_ref = &worker_stopped;
-            s.spawn(move |_| {
-                let mut panic_guard = WorkerPanicGuard(worker_stopped_ref, false);
-                while let Ok(piece) = worker.rx.recv() {
-                    match piece {
-                        Piece::Start => run.start(space),
-                        Piece::Bytes(bytes, more) => {
-                            if !more.is_empty() {
-                                worker.marks.extend_from_slice(&more);
+        let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.in_place_scope(|s| {
+                let worker_stopped_ref = &worker_stopped;
+                let worker_ref = &mut *worker;
+                s.spawn(move |_| {
+                    let mut panic_guard = WorkerPanicGuard(worker_stopped_ref, false);
+                    while let Ok(piece) = worker_ref.rx.recv() {
+                        match piece {
+                            Piece::Start => run.start(space),
+                            Piece::Bytes(bytes, more) => {
+                                if !more.is_empty() {
+                                    worker_ref.marks.extend_from_slice(&more);
+                                }
+                                run.piece(space, &bytes, &worker_ref.marks);
+                                let _ = worker_ref.spare_tx.send(bytes);
                             }
-                            run.piece(space, &bytes, &worker.marks);
-                            let _ = worker.spare_tx.send(bytes);
-                        }
-                        Piece::Records(mut r, more) => {
-                            if !more.is_empty() {
-                                worker.marks.extend_from_slice(&more);
+                            Piece::Records(mut r, more) => {
+                                if !more.is_empty() {
+                                    worker_ref.marks.extend_from_slice(&more);
+                                }
+                                run.records(space, &mut r, &worker_ref.marks);
+                                let _ = worker_ref.spare_records_tx.send(r);
                             }
-                            run.records(space, &mut r, &worker.marks);
-                            let _ = worker.spare_records_tx.send(r);
+                            Piece::End => break,
                         }
-                        Piece::End => break,
+                    }
+                    panic_guard.1 = true;
+                });
+                let _end = EndGuard(tx);
+                let mut pipe = Pipe {
+                    tx,
+                    spare_bytes_rx: drain.spare_bytes_rx,
+                    spare_records_rx: drain.spare_records_rx,
+                    spare_bytes: drain.kept_bytes,
+                    spare_records: drain.kept_records,
+                    worker_stopped: &worker_stopped,
+                    need_marks,
+                    marks: 0,
+                };
+                let mut last = build_rest(
+                    gx,
+                    hsd,
+                    space,
+                    marks,
+                    (game, data, draws, blend),
+                    Some(&mut pipe),
+                );
+                match gx.records.as_mut() {
+                    Some(r) => pipe.records(space, r, marks),
+                    None => {
+                        pipe.piece(space, &last, marks);
+                        last.clear();
+                        gx.fifo = last;
                     }
                 }
-                panic_guard.1 = true;
+                *handed_in = start.elapsed();
             });
-            let _end = EndGuard(tx);
-            let mut pipe = Pipe {
-                tx,
-                spare_bytes_rx: drain.spare_bytes_rx,
-                spare_records_rx: drain.spare_records_rx,
-                spare_bytes: drain.kept_bytes,
-                spare_records: drain.kept_records,
-                worker_stopped: &worker_stopped,
-                need_marks,
-                marks: 0,
-            };
-            let mut last = build_rest(
-                gx,
-                hsd,
-                space,
-                marks,
-                (game, data, draws, blend),
-                Some(&mut pipe),
-            );
-            match gx.records.as_mut() {
-                Some(r) => pipe.records(space, r, marks),
-                None => {
-                    pipe.piece(space, &last, marks);
-                    last.clear();
-                    gx.fifo = last;
-                }
-            }
-            *handed_in = start.elapsed();
-        });
-        // The scope waited for the stream's thread to run every piece; dropping `drain` reclaims
-        // spare buffers up to the caps and discards any burst overflow from the persistent channels.
+        }));
+        // The scope joined the worker before returning or unwinding; drain any undelivered pieces
+        // left in `worker.rx` (e.g. after a worker panic) and reclaim/trim spare buffers before
+        // resuming any unwind.
+        while worker.rx.try_recv().is_ok() {}
         drop(drain);
+        if let Err(payload) = scope_res {
+            std::panic::resume_unwind(payload);
+        }
         if let Some(mut r) = gx.records.take()
             && kept.len() < SPARE_RECORDS_CAP
         {

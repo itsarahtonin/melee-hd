@@ -248,19 +248,12 @@ fn prep(
     d: melee_data::archive::DataRef,
     tlut: Option<melee_data::archive::DataRef>,
 ) -> Option<melee_gpu::TexturePrep> {
-    let desc_bytes = data.get(d.archive).data();
-    let desc_off = d.offset as usize;
-    if desc_off.checked_add(0x10)? > desc_bytes.len() {
-        return None;
-    }
-    let (width, height) = (u32::from(data.u16(d.at(4))), u32::from(data.u16(d.at(6))));
-    let format = data.u32(d.at(8));
-    let levels = if data.u32(d.at(0xC)) != 0 {
-        if desc_off.checked_add(0x18)? > desc_bytes.len() {
-            return None;
-        }
+    let desc = crate::hsd::read_image_desc(data, d)?;
+    let (width, height) = (u32::from(desc.width), u32::from(desc.height));
+    let format = desc.format;
+    let levels = if desc.mipmap {
         // `GXInitTexObjLOD`'s largest level of detail, in sixteenths.
-        let max = (data.f32(d.at(0x14)).clamp(0.0, 10.0) * 16.0) as u32;
+        let max = (desc.max_lod.clamp(0.0, 10.0) * 16.0) as u32;
         max.div_ceil(16) + 1
     } else {
         1
@@ -273,7 +266,7 @@ fn prep(
         levels,
     };
     let size = image.checked_size()?;
-    let at = data.ptr(d)?;
+    let at = desc.ptr;
     let bytes = data
         .get(at.archive)
         .data()
@@ -283,17 +276,15 @@ fn prep(
         (None, _) => (0, Vec::new()),
         (Some(_), None) => return None,
         (Some(_), Some(t)) => {
-            if (t.offset as usize).checked_add(0x10)? > data.get(t.archive).data().len() {
-                return None;
-            }
-            let n = usize::from(data.u16(t.at(0xC)));
-            let lut = data.ptr(t)?;
+            let td = crate::hsd::read_tlut_desc(data, t)?;
+            let n = usize::from(td.n_entries);
+            let lut = td.lut?;
             let palette = data
                 .get(lut.archive)
                 .data()
                 .get(lut.offset as usize..)?
                 .get(..2 * n)?;
-            (data.u32(t.at(4)), palette.to_vec())
+            (td.format, palette.to_vec())
         }
     };
     Some(melee_gpu::TexturePrep {
