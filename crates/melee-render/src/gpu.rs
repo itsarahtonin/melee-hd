@@ -249,6 +249,9 @@ fn prep(
     tlut: Option<melee_data::archive::DataRef>,
 ) -> Option<melee_gpu::TexturePrep> {
     let (width, height) = (u32::from(data.u16(d.at(4))), u32::from(data.u16(d.at(6))));
+    if width == 0 || height == 0 {
+        return None;
+    }
     let format = data.u32(d.at(8));
     let levels = if data.u32(d.at(0xC)) != 0 {
         // `GXInitTexObjLOD`'s largest level of detail, in sixteenths.
@@ -1037,5 +1040,29 @@ mod tests {
             px1[0] < 40 && px1[1] > 200 && px1[2] < 40,
             "post-frame-0 resize_efb desynced persistent GX state: expected green, got {px1:?}"
         );
+    }
+
+    #[test]
+    fn prep_rejects_zero_dimension_image_descriptors() {
+        let mut archives = Archives::default();
+        for (w, h) in [(0u16, 0u16), (0, 8), (8, 0)] {
+            let mut body = vec![0u8; 0x40];
+            body[4..6].copy_from_slice(&w.to_be_bytes());
+            body[6..8].copy_from_slice(&h.to_be_bytes());
+            let mut file = vec![0u8; 0x20];
+            file.extend_from_slice(&body);
+            let len = file.len() as u32;
+            file[..4].copy_from_slice(&len.to_be_bytes());
+            file[4..8].copy_from_slice(&(body.len() as u32).to_be_bytes());
+            let id = archives.add(melee_data::archive::Archive::parse(&file).expect("valid DAT"));
+            let d = melee_data::archive::DataRef {
+                archive: id,
+                offset: 0,
+            };
+            assert!(
+                prep(&archives, d, None).is_none(),
+                "zero-dimension {w}x{h} image descriptor must return None instead of panicking"
+            );
+        }
     }
 }

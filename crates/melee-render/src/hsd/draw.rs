@@ -807,7 +807,10 @@ impl<'a> Ctx<'a> {
                                 },
                             )
                         });
-                        ab.checked_add(off).unwrap_or(0)
+                        let Some(addr) = ab.checked_add(off) else {
+                            return;
+                        };
+                        addr
                     }
                     None => 0,
                 };
@@ -1237,7 +1240,12 @@ impl<'a> Ctx<'a> {
                                 },
                             )
                         });
-                        ab.checked_add(off).unwrap_or(0)
+                        let Some(addr) = ab.checked_add(off) else {
+                            self.hsd.prev_array = None;
+                            self.gx.arrays_of = None;
+                            return false;
+                        };
+                        addr
                     }
                     None => 0,
                 };

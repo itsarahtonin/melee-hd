@@ -793,6 +793,20 @@ impl Space {
         self.patches.get(i).filter(|p| p.list == list).copied()
     }
 
+    fn apply_overlay(&self, phys: u32, out: &mut [u8]) {
+        if self.overlaid.load(Ordering::Acquire) {
+            let end = phys.saturating_add(out.len() as u32);
+            for (a, b) in self.overlay.lock().unwrap().iter() {
+                let b_end = a.saturating_add(b.len() as u32);
+                let (lo, hi) = ((*a).max(phys), b_end.min(end));
+                if lo < hi {
+                    out[(lo - phys) as usize..(hi - phys) as usize]
+                        .copy_from_slice(&b[(lo - a) as usize..(hi - a) as usize]);
+                }
+            }
+        }
+    }
+
     /// Reads what the GPU reads at a physical address: an archive's bytes (with the game's
     /// rewrites applied) or an image the presentation made; zeros elsewhere.
     pub fn read(&self, data: &Archives, phys: u32, out: &mut [u8]) {
@@ -806,6 +820,7 @@ impl Space {
                     out[..n].copy_from_slice(&bytes[at..at + n]);
                 }
             }
+            self.apply_overlay(phys, out);
             return;
         }
         if phys >= DYNAMIC_BASE {
@@ -834,15 +849,7 @@ impl Space {
         let at = (phys - start) as usize;
         let n = out.len().min(bytes.len() - at);
         out[..n].copy_from_slice(&bytes[at..at + n]);
-        if self.overlaid.load(Ordering::Acquire) {
-            for (a, b) in self.overlay.lock().unwrap().iter() {
-                let (lo, hi) = (*a.max(&phys), (*a + b.len() as u32).min(phys + n as u32));
-                if lo < hi {
-                    out[(lo - phys) as usize..(hi - phys) as usize]
-                        .copy_from_slice(&b[(lo - a) as usize..(hi - a) as usize]);
-                }
-            }
-        }
+        self.apply_overlay(phys, &mut out[..n]);
         // The game's rewrites of refracting shapes' display lists.
         if self.patched_archives.contains(&archive) {
             for p in &self.patches {
@@ -1232,5 +1239,21 @@ mod tests {
         // Growing past reserved size reallocates and clears stale dimensions.
         let _ = space.dynamic(Dynamic::Screen(1), 8192);
         assert_eq!(space.dynamic_dims(Dynamic::Screen(1)), None);
+    }
+
+    #[test]
+    fn dol_reads_reflect_overlay_writes() {
+        let mut space = Space::default();
+        space.dol.push((0x0000_1000, vec![0xAA; 64]));
+        let data = Archives::default();
+        let mut out = [0u8; 16];
+        space.read(&data, 0x0000_1000, &mut out);
+        assert_eq!(out, [0xAA; 16]);
+
+        space.write(0x0000_1004, &[0x11, 0x22, 0x33, 0x44]);
+        space.read(&data, 0x0000_1000, &mut out);
+        assert_eq!(&out[..4], &[0xAA; 4]);
+        assert_eq!(&out[4..8], &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&out[8..], &[0xAA; 8]);
     }
 }

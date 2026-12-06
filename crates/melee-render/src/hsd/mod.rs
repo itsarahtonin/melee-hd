@@ -284,8 +284,7 @@ pub(crate) fn for_each_vtx_desc(
                 offset: ptr_off,
             }) {
                 Some(p) => {
-                    debug_assert_eq!(p.archive, verts.archive);
-                    if (p.offset as usize) >= bytes.len() {
+                    if p.archive != verts.archive || (p.offset as usize) >= bytes.len() {
                         return None;
                     }
                     Some(p.offset)
@@ -333,8 +332,8 @@ impl VtxDescCache {
             self.attrs.truncate(start);
             if self.map.len() < MAX_VTX_DESCS {
                 self.map.insert(key, None);
-                self.last = Some((key, None));
             }
+            self.last = Some((key, None));
             return None;
         }
         let len = self.attrs.len() - start;

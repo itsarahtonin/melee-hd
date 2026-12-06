@@ -98,8 +98,50 @@ pub struct Frames {
     spare: Vec<Records>,
     /// Byte piece buffers kept between piped frames so steady-state frames avoid piece allocs.
     spare_bytes: Vec<Vec<u8>>,
-    /// The thread a piped frame's pieces run on ([`Frames::frame_piped`]), made at the first.
-    stream_thread: Option<rayon::ThreadPool>,
+    /// The thread and channels a piped frame's pieces run on ([`Frames::frame_piped`]), made at
+    /// the first piped frame and reused across frames so steady-state frames avoid per-frame
+    /// channel and marks-buffer allocations.
+    stream_pipe: Option<StreamPipe>,
+}
+
+struct StreamWorker {
+    rx: std::sync::mpsc::Receiver<Piece>,
+    spare_tx: std::sync::mpsc::Sender<Vec<u8>>,
+    spare_records_tx: std::sync::mpsc::Sender<Records>,
+    marks: Vec<(u32, u32)>,
+}
+
+struct StreamPipe {
+    pool: rayon::ThreadPool,
+    tx: std::sync::mpsc::Sender<Piece>,
+    spare_bytes_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    spare_records_rx: std::sync::mpsc::Receiver<Records>,
+    worker: StreamWorker,
+}
+
+impl StreamPipe {
+    fn new() -> Self {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .thread_name(|_| "stream".to_owned())
+            .build()
+            .expect("the stream's thread");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (spare_tx, spare_bytes_rx) = std::sync::mpsc::channel();
+        let (spare_records_tx, spare_records_rx) = std::sync::mpsc::channel();
+        Self {
+            pool,
+            tx,
+            spare_bytes_rx,
+            spare_records_rx,
+            worker: StreamWorker {
+                rx,
+                spare_tx,
+                spare_records_tx,
+                marks: Vec::new(),
+            },
+        }
+    }
 }
 
 impl Default for Frames {
@@ -154,7 +196,7 @@ impl Frames {
             records: false,
             spare: Vec::new(),
             spare_bytes: Vec::new(),
-            stream_thread: None,
+            stream_pipe: None,
         }
     }
 
@@ -309,54 +351,60 @@ impl Frames {
             handed_in,
             spare: kept,
             spare_bytes: kept_bytes,
-            stream_thread,
+            stream_pipe,
             ..
         } = self;
         let space: &Space = space;
         let Some(run) = piped else {
             return build_rest(gx, hsd, space, marks, (game, data, draws, blend), to);
         };
-        // The pieces run on a thread of their own while the rest are built: one kept from frame
-        // to frame (making a thread each frame cost about 0.1 ms, docs/fast-renderer.md).
-        let pool = stream_thread.get_or_insert_with(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .thread_name(|_| "stream".to_owned())
-                .build()
-                .expect("the stream's thread")
-        });
+        // The pieces run on a thread of their own while the rest are built: thread, channels, and
+        // worker marks buffer are kept from frame to frame (making a thread each frame cost about
+        // 0.1 ms, docs/fast-renderer.md).
+        let sp = stream_pipe.get_or_insert_with(StreamPipe::new);
+        while sp.worker.rx.try_recv().is_ok() {}
+        sp.worker.marks.clear();
         let need_marks = run.wants_marks();
-        let mut spare_bytes_rx_out = None;
-        let mut spare_records_rx_out = None;
+        let StreamPipe {
+            pool,
+            tx,
+            spare_bytes_rx,
+            spare_records_rx,
+            worker,
+        } = sp;
+        struct EndGuard<'a>(&'a std::sync::mpsc::Sender<Piece>);
+        impl Drop for EndGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.send(Piece::End);
+            }
+        }
         pool.in_place_scope(|s| {
-            let (tx, rx) = std::sync::mpsc::channel::<Piece>();
-            let (spare_tx, spare_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-            let (spare_records_tx, spare_records_rx) = std::sync::mpsc::channel::<Records>();
             s.spawn(move |_| {
-                let mut marks = Vec::new();
-                for piece in rx {
+                while let Ok(piece) = worker.rx.recv() {
                     match piece {
                         Piece::Start => run.start(space),
                         Piece::Bytes(bytes, more) => {
                             if !more.is_empty() {
-                                marks.extend_from_slice(&more);
+                                worker.marks.extend_from_slice(&more);
                             }
-                            run.piece(space, &bytes, &marks);
-                            let _ = spare_tx.send(bytes);
+                            run.piece(space, &bytes, &worker.marks);
+                            let _ = worker.spare_tx.send(bytes);
                         }
                         Piece::Records(mut r, more) => {
                             if !more.is_empty() {
-                                marks.extend_from_slice(&more);
+                                worker.marks.extend_from_slice(&more);
                             }
-                            run.records(space, &mut r, &marks);
-                            let _ = spare_records_tx.send(r);
+                            run.records(space, &mut r, &worker.marks);
+                            let _ = worker.spare_records_tx.send(r);
                         }
+                        Piece::End => break,
                     }
                 }
             });
+            let _end = EndGuard(tx);
             let mut pipe = Pipe {
                 tx,
-                spare_bytes_rx: spare_rx,
+                spare_bytes_rx,
                 spare_records_rx,
                 spare_bytes: kept_bytes,
                 spare_records: kept,
@@ -379,33 +427,22 @@ impl Frames {
                     gx.fifo = last;
                 }
             }
-            let Pipe {
-                spare_bytes_rx,
-                spare_records_rx,
-                ..
-            } = pipe;
-            spare_bytes_rx_out = Some(spare_bytes_rx);
-            spare_records_rx_out = Some(spare_records_rx);
             *handed_in = start.elapsed();
         });
         // The scope waited for the stream's thread to run every piece.
-        if let Some(spares) = spare_bytes_rx_out {
-            for mut b in spares.try_iter() {
-                if kept_bytes.len() >= SPARE_BYTES_CAP {
-                    break;
-                }
-                b.clear();
-                kept_bytes.push(b);
+        for mut b in spare_bytes_rx.try_iter() {
+            if kept_bytes.len() >= SPARE_BYTES_CAP {
+                break;
             }
+            b.clear();
+            kept_bytes.push(b);
         }
-        if let Some(spares) = spare_records_rx_out {
-            for mut r in spares.try_iter() {
-                if kept.len() >= SPARE_RECORDS_CAP {
-                    break;
-                }
-                r.clear();
-                kept.push(r);
+        for mut r in spare_records_rx.try_iter() {
+            if kept.len() >= SPARE_RECORDS_CAP {
+                break;
             }
+            r.clear();
+            kept.push(r);
         }
         if let Some(mut r) = gx.records.take()
             && kept.len() < SPARE_RECORDS_CAP
@@ -425,13 +462,15 @@ enum Piece {
     Bytes(Vec<u8>, Vec<(u32, u32)>),
     /// A piece's records, and the marks added since the last.
     Records(Records, Vec<(u32, u32)>),
+    /// End of this frame's pieces (leaves the channel alive for reuse on the next frame).
+    End,
 }
 
 /// Hands a piped frame's pieces to the thread that runs them.
 struct Pipe<'a> {
-    tx: std::sync::mpsc::Sender<Piece>,
-    spare_bytes_rx: std::sync::mpsc::Receiver<Vec<u8>>,
-    spare_records_rx: std::sync::mpsc::Receiver<Records>,
+    tx: &'a std::sync::mpsc::Sender<Piece>,
+    spare_bytes_rx: &'a std::sync::mpsc::Receiver<Vec<u8>>,
+    spare_records_rx: &'a std::sync::mpsc::Receiver<Records>,
     spare_bytes: &'a mut Vec<Vec<u8>>,
     spare_records: &'a mut Vec<Records>,
     need_marks: bool,
@@ -865,13 +904,15 @@ impl Ctx<'_> {
                 vmtx,
                 ..
             } => {
-                let n = draws[i..]
+                // Always consume the first shape (`1 + ...`) so a `NaN` in `vmtx` cannot produce
+                // a zero-length run and hang the outer draw loop.
+                let n = 1 + draws[i + 1..]
                     .iter()
                     .position(|d| {
                         !matches!(d, Draw::Shape { jobj: j, trsp: t, rendermode: r, vmtx: v, .. }
                             if j == jobj && t == trsp && r == rendermode && v == vmtx)
                     })
-                    .unwrap_or(draws.len() - i);
+                    .unwrap_or(draws.len() - i - 1);
                 self.joint_shapes(&draws[i..i + n]);
                 n
             }
@@ -1662,5 +1703,38 @@ mod tests {
             );
         }
         assert!(!byte_frames.spare_bytes.is_empty());
+    }
+
+    #[test]
+    fn nan_view_matrix_in_shape_draw_does_not_hang() {
+        let mut game = Game::default();
+        let data = Archives::default();
+        let jobj =
+            melee_sim::hsd::jobj::JObjId::new(game.objs.jobjs.pool.alloc(Default::default()));
+        let dobj =
+            melee_sim::hsd::dobj::DObjId::new(game.objs.dobjs.pool.alloc(Default::default()));
+        let pobj = melee_sim::hsd::pobj::PObjId::new(game.objs.pobjs.pool.alloc(
+            melee_sim::hsd::pobj::PObj {
+                next: None,
+                verts: melee_sim::hsd::pool::OptDataRef::NONE,
+                flags: 0,
+                n_display: 0,
+                display: melee_sim::hsd::pool::OptDataRef::NONE,
+                u: melee_sim::hsd::pobj::Binding::Skin(None),
+                class: Default::default(),
+            },
+        ));
+        let mut vmtx = melee_sim::mtx::Mtx34::IDENTITY;
+        vmtx.m[0][0] = f32::NAN;
+        let draws = [Draw::Shape {
+            jobj,
+            pobj,
+            dobj,
+            trsp: 0,
+            rendermode: 0,
+            vmtx: Some(vmtx),
+        }];
+        let mut frames = Frames::new();
+        let _ = frames.frame(&game, &data, &draws);
     }
 }
