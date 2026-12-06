@@ -213,6 +213,7 @@ pub fn sync_test(args: &[&str]) -> ExitCode {
         (Times::default(), Times::default(), Times::default());
     let mut tick = 0u64;
     let mut checked = 0u64;
+    let mut perturbed = false;
     let started = Instant::now();
     let (mut straight, mut comparing) = (Duration::ZERO, Duration::ZERO);
     let failure = loop {
@@ -253,6 +254,7 @@ pub fn sync_test(args: &[&str]) -> ExitCode {
             work.game.clone_from(&ring[(from % len as u64) as usize]);
             restores.push(t.elapsed());
             if perturb == Some(tick - 1) {
+                perturbed = true;
                 let x = &mut work.game.fighters[0].cur_pos.x;
                 *x = f32::from_bits(x.to_bits() ^ 1);
             }
@@ -335,6 +337,13 @@ pub fn sync_test(args: &[&str]) -> ExitCode {
         None if checked == 0 => {
             println!(
                 "0 ticks checked (replay ended or tick limit reached before rollback {rollback} after {tick} ticks)"
+            );
+            ExitCode::FAILURE
+        }
+        None if perturb.is_some() && !perturbed => {
+            println!(
+                "--perturb {} was never exercised ({checked} ticks checked, {tick} ticks played)",
+                perturb.unwrap()
             );
             ExitCode::FAILURE
         }

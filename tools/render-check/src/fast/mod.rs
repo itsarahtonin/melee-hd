@@ -446,6 +446,10 @@ pub fn cli(args: &[String]) -> ExitCode {
     }
     at.sort_unstable();
     at.dedup();
+    if at.is_empty() {
+        eprintln!("render-check fast: at least one FRAME is required");
+        return ExitCode::FAILURE;
+    }
     let view = if scale == 1 {
         View::REFERENCE
     } else {

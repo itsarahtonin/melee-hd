@@ -248,6 +248,121 @@ fn json_string(json: &str, key: &str) -> Option<String> {
     }
 }
 
+/// Exclusive lock file in `out` serializing concurrent `dist` publish/recovery steps, removed on
+/// drop so `out` contains only the installed binary when idle.
+struct InstallLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl InstallLock {
+    fn acquire(out: &Path) -> Result<Self, String> {
+        let path = out.join(".dist.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            loop {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                file.lock()
+                    .map_err(|e| format!("locking {}: {e}", path.display()))?;
+                let fd_meta = file
+                    .metadata()
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Ok(pm) = std::fs::metadata(&path)
+                    && pm.dev() == fd_meta.dev()
+                    && pm.ino() == fd_meta.ino()
+                {
+                    return Ok(Self {
+                        file: Some(file),
+                        path,
+                    });
+                }
+                let _ = file.unlock();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            file.lock()
+                .map_err(|e| format!("locking {}: {e}", path.display()))?;
+            Ok(Self {
+                file: Some(file),
+                path,
+            })
+        }
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&self.path);
+                let _ = f.unlock();
+                drop(f);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = f.unlock();
+                drop(f);
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Copies `built` into a fresh, exclusively created staging file in `out` (preserving file
+/// permissions such as Unix `+x`), returning its path.
+fn stage_copy(built: &Path, out: &Path) -> Result<PathBuf, String> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut src =
+        std::fs::File::open(built).map_err(|e| format!("opening {}: {e}", built.display()))?;
+    let perms = src
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", built.display()))?
+        .permissions();
+    for _ in 0..1024 {
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage = out.join(format!("melee-hd.new-{pid}-{seq}{EXE}"));
+        let mut dst = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("creating {}: {e}", stage.display())),
+        };
+        if let Err(e) = std::io::copy(&mut src, &mut dst)
+            .and_then(|_| dst.set_permissions(perms.clone()))
+            .and_then(|_| dst.sync_all())
+        {
+            drop(dst);
+            let _ = std::fs::remove_file(&stage);
+            return Err(format!("copying to {}: {e}", stage.display()));
+        }
+        return Ok(stage);
+    }
+    Err(format!(
+        "could not allocate a unique staging file in {}",
+        out.display()
+    ))
+}
+
 /// Copies the build to `out`, moving a copy that's still running aside.
 fn install(built: &Path, out: &Path) -> Result<PathBuf, String> {
     install_with(built, out, |from, to| std::fs::rename(from, to))
@@ -260,6 +375,7 @@ fn install_with(
 ) -> Result<PathBuf, String> {
     let shown = |p: &Path| p.display().to_string();
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", shown(out)))?;
+    let _lock = InstallLock::acquire(out)?;
     // Copies earlier runs moved aside, once they've closed.
     if let Ok(entries) = std::fs::read_dir(out) {
         for e in entries.flatten() {
@@ -269,8 +385,7 @@ fn install_with(
         }
     }
     let dest = out.join(format!("melee-hd{EXE}"));
-    let new = out.join(format!("melee-hd.new{EXE}"));
-    std::fs::copy(built, &new).map_err(|e| format!("copying to {}: {e}", shown(&new)))?;
+    let new = stage_copy(built, out)?;
     if let Err(e) = rename(&new, &dest) {
         if !dest.exists() {
             let _ = std::fs::remove_file(&new);
@@ -280,7 +395,7 @@ fn install_with(
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let aside = out.join(format!("melee-hd.old-{stamp}{EXE}"));
+        let aside = out.join(format!("melee-hd.old-{stamp}-{}{EXE}", std::process::id()));
         if let Err(e) = rename(&dest, &aside) {
             let _ = std::fs::remove_file(&new);
             return Err(format!(
@@ -1077,7 +1192,14 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(&built, "new").unwrap();
         let dest = out.join(format!("melee-hd{EXE}"));
-        let new = out.join(format!("melee-hd.new{EXE}"));
+        let has_staging = |dir: &Path| {
+            std::fs::read_dir(dir).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("melee-hd.new")
+            })
+        };
 
         // Initial rename fails when no destination exists: error is returned and temp file removed.
         let err = install_with(&built, &out, |_, _| {
@@ -1090,7 +1212,7 @@ mod tests {
         assert!(err.contains(&dest.display().to_string()), "{err}");
         assert!(err.contains("blocked"), "{err}");
         assert!(!dest.exists());
-        assert!(!new.exists());
+        assert!(!has_staging(&out));
 
         // Replacement retry rename fails after moving the existing copy aside: error is returned,
         // temp file is removed, and the previous working executable is restored.
@@ -1116,7 +1238,7 @@ mod tests {
         assert!(err.contains(&dest.display().to_string()), "{err}");
         assert!(err.contains("retry blocked"), "{err}");
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
-        assert!(!new.exists());
+        assert!(!has_staging(&out));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
