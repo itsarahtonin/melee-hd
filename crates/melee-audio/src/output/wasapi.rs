@@ -265,8 +265,15 @@ unsafe fn keep(ring: &Arc<Ring>, control: &Arc<Control>, first: mpsc::Sender<Fir
                 Ok(e) => e,
                 Err(e) => {
                     let e = format!("the device enumerator: {e}");
-                    first_device(first, ring, control, Err(e));
-                    return;
+                    match first.send(First::Failed(e.clone())) {
+                        Ok(()) => return,
+                        Err(_) if control.stopping() => return,
+                        Err(_) => {
+                            eprintln!("sound: WASAPI: {e}; trying cpal");
+                            super::run_cpal(ring, control, None);
+                            return;
+                        }
+                    }
                 }
             };
         let notify: IMMNotificationClient = Notify(control.clone()).into();

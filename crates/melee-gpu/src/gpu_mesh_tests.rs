@@ -841,4 +841,43 @@ fn strict_less_early_z_writes_depth_on_alpha_fail_and_rejects_coplanar() {
         &[255, 0, 0],
         "fast strict LESS early-Z must preserve intra-draw occlusion within one GX_TRIANGLES command"
     );
+
+    // Single-command alpha-fail-first occlusion: near alpha-failing green triangle (alpha = 0)
+    // followed by far alpha-passing yellow triangle (alpha = 255) in ONE GX_TRIANGLES command
+    // under strict LESS early-Z must write the nearer depth first and occlude the yellow triangle.
+    let mut alpha_fail_first = Vec::new();
+    alpha_fail_first.push(0x90);
+    alpha_fail_first.extend(6u16.to_be_bytes());
+    for (z, rgba) in [(-0.75f32, [0u8, 255, 0, 0]), (-0.25, [255, 255, 0, 255])] {
+        for [x, y] in [[-0.5f32, -0.5], [0.5, -0.5], [0.0, 0.5]] {
+            alpha_fail_first.extend(x.to_be_bytes());
+            alpha_fail_first.extend(y.to_be_bytes());
+            alpha_fail_first.extend(z.to_be_bytes());
+            alpha_fail_first.extend(rgba);
+        }
+    }
+    alpha_fail_first.resize(alpha_fail_first.len().next_multiple_of(32), 0);
+    let aff_mesh =
+        Arc::new(Mesh::decode(&state.cp, &alpha_fail_first, &mem).expect("decoded mesh"));
+
+    exact.clear_efb(&state);
+    draw_exact(&mut exact, &state, &alpha_fail_first);
+    exact.flush();
+    let exact_aff = exact.read_efb();
+
+    fast.clear_efb(&state);
+    fast.draw_mesh(&state, &aff_mesh, &mem);
+    fast.flush();
+    let fast_aff = fast.read_efb();
+
+    assert_eq!(
+        &exact_aff[center_px..center_px + 3],
+        &[0, 0, 0],
+        "exact strict LESS early-Z must let an earlier alpha-failing triangle occlude a later farther triangle in the same draw"
+    );
+    assert_eq!(
+        &fast_aff[center_px..center_px + 3],
+        &[0, 0, 0],
+        "fast strict LESS early-Z must let an earlier alpha-failing triangle occlude a later farther triangle in the same draw"
+    );
 }

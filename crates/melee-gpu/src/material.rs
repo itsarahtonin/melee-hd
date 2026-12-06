@@ -357,8 +357,16 @@ impl Renderer {
             }
         }
         let uniforms = self.material_uniforms(at, Data::of(state), levels);
+        let strict_per_tri = n == 2 && {
+            let r = self.materials.records[at as usize]
+                .as_ref()
+                .expect("a record");
+            r.passes[0].mode == crate::pipeline::MODE_DRAW
+                && r.passes[1].mode == crate::pipeline::MODE_DEPTH_ONLY
+        };
         for g in geometry {
             let bit = vertices_bit(g.vertices);
+            let mut resolved = [None; 2];
             for (k, uid) in uids.iter().enumerate().take(n) {
                 let mut p = self.materials.records[at as usize]
                     .as_ref()
@@ -379,7 +387,7 @@ impl Renderer {
                         .expect("a record")
                         .passes[k] = p;
                 }
-                self.push_command(Command {
+                resolved[k] = Some(Command {
                     pipeline: key,
                     tev: p.tev,
                     uniform: uniforms[k],
@@ -389,6 +397,23 @@ impl Renderer {
                     count: g.count,
                     scissor,
                 });
+            }
+            if strict_per_tri && g.count > 3 {
+                let [Some(c0), Some(c1)] = resolved else {
+                    unreachable!();
+                };
+                let end = g.first + g.count;
+                let mut first = g.first;
+                while first < end {
+                    let count = (end - first).min(3);
+                    self.push_command(Command { first, count, ..c0 });
+                    self.push_command(Command { first, count, ..c1 });
+                    first += count;
+                }
+            } else {
+                for c in resolved.into_iter().flatten() {
+                    self.push_command(c);
+                }
             }
         }
     }

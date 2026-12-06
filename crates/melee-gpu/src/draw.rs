@@ -64,6 +64,7 @@ pub(crate) struct Geometry {
     pub(crate) vertices: Vertices,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Command {
     pub(crate) pipeline: PipelineKey,
     /// The draw's specialized shader (`tev::Specializer`), or `tev::UBER`.
@@ -1567,12 +1568,38 @@ impl Renderer {
             let u = Self::uniforms_of(state, levels, [pass.mode, 0, 0, 0]);
             *slot = self.push_uniforms(&u);
         }
+        // On the strict early-Z fallback (`LESS`/`GREATER`/`NEQUAL` with alpha discard), emit
+        // color-then-depth per triangle so an earlier nearer alpha-failing triangle writes depth
+        // before a later farther alpha-passing triangle in the same draw tests depth.
+        let strict_per_tri = plan.two_passes
+            && plan.passes[0].mode == crate::pipeline::MODE_DRAW
+            && plan.passes[1].mode == crate::pipeline::MODE_DEPTH_ONLY;
         for g in geometry {
-            for (pass, &uniform) in plan.passes().iter().zip(&uniforms) {
+            let mut resolved = [None; 2];
+            for (slot, (pass, &uniform)) in
+                resolved.iter_mut().zip(plan.passes().iter().zip(&uniforms))
+            {
                 let c = call(pass.key, 0, uniform, g);
                 self.pipeline(c.pipeline);
                 let tev = self.specialized(state, c.pipeline, pass.mode);
-                self.push_command(Command { tev, ..c });
+                *slot = Some(Command { tev, ..c });
+            }
+            if strict_per_tri && g.count > 3 {
+                let [Some(c0), Some(c1)] = resolved else {
+                    unreachable!();
+                };
+                let end = g.first + g.count;
+                let mut first = g.first;
+                while first < end {
+                    let count = (end - first).min(3);
+                    self.push_command(Command { first, count, ..c0 });
+                    self.push_command(Command { first, count, ..c1 });
+                    first += count;
+                }
+            } else {
+                for c in resolved.into_iter().flatten() {
+                    self.push_command(c);
+                }
             }
         }
     }

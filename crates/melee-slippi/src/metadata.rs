@@ -336,14 +336,43 @@ impl<'a> Ubjson<'a> {
                     return None;
                 }
                 self.depth += 1;
-                loop {
-                    if self.data.get(self.at) == Some(&b'}') {
-                        self.at += 1;
-                        break;
+                if self.data.get(self.at) == Some(&b'$') {
+                    self.at += 1;
+                    let t = self.byte()?;
+                    if self.byte()? != b'#' {
+                        return None;
                     }
-                    self.step()?;
-                    let _ = self.key_bytes()?;
-                    self.skip_value()?;
+                    let n = self.len()?;
+                    // Every object entry carries at least a 2-byte key length prefix.
+                    if n > self.data.len() - self.at {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        self.step()?;
+                        let _ = self.key_bytes()?;
+                        self.skip_value_of(t)?;
+                    }
+                } else if self.data.get(self.at) == Some(&b'#') {
+                    self.at += 1;
+                    let n = self.len()?;
+                    if n > self.data.len() - self.at {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        self.step()?;
+                        let _ = self.key_bytes()?;
+                        self.skip_value()?;
+                    }
+                } else {
+                    loop {
+                        if self.data.get(self.at) == Some(&b'}') {
+                            self.at += 1;
+                            break;
+                        }
+                        self.step()?;
+                        let _ = self.key_bytes()?;
+                        self.skip_value()?;
+                    }
                 }
                 self.depth -= 1;
             }
@@ -352,7 +381,7 @@ impl<'a> Ubjson<'a> {
                     return None;
                 }
                 self.depth += 1;
-                // A typed array (`$` type `#` count), or values up to `]`.
+                // Typed counted (`$` type `#` count), count-only (`#` count), or values up to `]`.
                 if self.data.get(self.at) == Some(&b'$') {
                     self.at += 1;
                     let t = self.byte()?;
@@ -382,6 +411,16 @@ impl<'a> Ubjson<'a> {
                             self.step()?;
                             self.skip_value_of(t)?;
                         }
+                    }
+                } else if self.data.get(self.at) == Some(&b'#') {
+                    self.at += 1;
+                    let n = self.len()?;
+                    if n > self.data.len() - self.at {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        self.step()?;
+                        self.skip_value()?;
                     }
                 } else {
                     while self.data.get(self.at) != Some(&b']') {
@@ -470,5 +509,39 @@ mod tests {
         }
         wide.push(b'}');
         assert_eq!(parse_unlocks_and_played_on(&wide), None);
+    }
+
+    #[test]
+    fn skips_counted_arrays_and_optimized_objects_before_played_on() {
+        let mut o = vec![b'{'];
+        key(&mut o, "metadata");
+        o.push(b'{');
+        // Count-only array `[#<count> ...` (no closing `]`)
+        key(&mut o, "countedArr");
+        o.extend_from_slice(&[b'[', b'#', b'U', 3, b'T', b'U', 7, b'Z']);
+        // Count-only object `{#<count> ...` (no closing `}`)
+        key(&mut o, "countedObj");
+        o.extend_from_slice(&[b'{', b'#', b'U', 2]);
+        key(&mut o, "a");
+        o.push(b'F');
+        key(&mut o, "b");
+        o.extend_from_slice(&[b'U', 42]);
+        // Typed+counted object `{$U#<count> ...` (no value markers, no closing `}`)
+        key(&mut o, "typedObj");
+        o.extend_from_slice(&[b'{', b'$', b'U', b'#', b'U', 2]);
+        key(&mut o, "x");
+        o.push(1);
+        key(&mut o, "y");
+        o.push(2);
+        // Zero-byte typed+counted object `{$T#<count> ...` (keys still present, 0-byte values)
+        key(&mut o, "zeroObj");
+        o.extend_from_slice(&[b'{', b'$', b'T', b'#', b'U', 1]);
+        key(&mut o, "flag");
+        key(&mut o, "playedOn");
+        o.push(b'S');
+        key(&mut o, "ssbm-rs");
+        o.extend_from_slice(b"}}");
+
+        assert_eq!(played_on(&o).as_deref(), Some("ssbm-rs"));
     }
 }

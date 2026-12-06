@@ -919,6 +919,9 @@ struct Control {
     /// Fatal backend stream errors counted on the audio callback thread and logged on the owner.
     fatal_errors: AtomicU32,
     stop: AtomicBool,
+    /// Set by the output worker thread on exit (normal return or unwind) so callers can detect a
+    /// dead worker even after [`OPEN_WAIT`] timed out.
+    exited: AtomicBool,
     /// Devices opened, the first included.
     opened: AtomicU32,
     /// A test's stand-in for a device that goes away.
@@ -935,6 +938,7 @@ impl Control {
             recoverable_errors: AtomicU32::new(0),
             fatal_errors: AtomicU32::new(0),
             stop: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             opened: AtomicU32::new(0),
             #[cfg(test)]
             fail: AtomicBool::new(false),
@@ -1020,10 +1024,20 @@ impl Player {
         control: &Arc<Control>,
         run: impl FnOnce(mpsc::Sender<First>) + Send + 'static,
     ) -> Started {
+        struct ExitedGuard(Arc<Control>);
+        impl Drop for ExitedGuard {
+            fn drop(&mut self) {
+                self.0.exited.store(true, Ordering::Release);
+            }
+        }
         let (tx, rx) = mpsc::channel();
+        let exit_ctl = Arc::clone(control);
         let thread = std::thread::Builder::new()
             .name("audio-out".into())
-            .spawn(move || run(tx))
+            .spawn(move || {
+                let _exited = ExitedGuard(exit_ctl);
+                run(tx);
+            })
             .map_err(|e| format!("the audio thread: {e}"))?;
         let mut player = Player {
             control: control.clone(),
@@ -1141,7 +1155,8 @@ impl Output {
     /// Opens the output device the options name (else the default), and keeps one playing
     /// until it's dropped.
     /// A device that hasn't answered in [`OPEN_WAIT`] is no error: the output plays nothing
-    /// until it does ([`Output::waiting`]); on Windows, if WASAPI's then fails, cpal isn't tried.
+    /// until it does ([`Output::waiting`]); on Windows, if WASAPI later fails fatally before
+    /// opening a device, its worker falls back to cpal on the same thread.
     pub fn open_with(options: OutputOptions) -> Result<Output, String> {
         let ring = Arc::new(Ring::new());
         let exclusive = options.exclusive;
@@ -1286,6 +1301,12 @@ impl Output {
     pub fn opened(&self) -> u32 {
         self.control.opened.load(Ordering::Relaxed)
     }
+
+    /// Whether the output's worker thread is still alive. Returns `false` if the worker exited
+    /// unexpectedly or panicked after [`OPEN_WAIT`] timed out.
+    pub fn alive(&self) -> bool {
+        !self.control.exited.load(Ordering::Acquire)
+    }
 }
 
 /// An output with no device, whose callback the caller runs: the ring and the resampler as the
@@ -1357,96 +1378,102 @@ impl Simulated {
 fn spawn_cpal(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
     let (ring, ctl) = (ring.clone(), control.clone());
     Player::spawn(control, move |tx| {
-        let host = cpal::default_host();
-        let mut first = Some(tx);
-        let mut said = false;
-        while !ctl.stopping() {
-            ctl.recheck.store(false, Ordering::Relaxed);
-            ctl.lost.store(false, Ordering::Relaxed);
-            let options = ctl.options();
-            let reopen = first.is_none();
-            let opened = cpal_device(&host, &options).and_then(|(device, name, id)| {
-                open_cpal(&device, &ring, &ctl, reopen).map(|o| (o, name, id))
-            });
-            match opened {
-                Ok(((stream, rate, buffer), name, id)) => {
-                    said = false;
-                    ctl.opened.fetch_add(1, Ordering::Relaxed);
-                    let info = Info {
-                        rate,
-                        buffer,
-                        describe: format!(
-                            "cpal, shared, {}, on {name}",
-                            buffer.map_or("the device's buffer".into(), |n| format!(
-                                "{n}-sample buffers"
-                            ))
-                        ),
-                    };
-                    match first.take() {
-                        Some(tx) => {
-                            let _ = first_device(tx, &ring, &ctl, Ok(info));
-                        }
-                        None => eprintln!("sound: now {} Hz, {}", info.rate, info.describe),
+        run_cpal(&ring, &ctl, Some(tx));
+    })
+}
+
+/// Runs the cpal keep-alive loop on the current worker thread. When `first` is `None` (e.g.,
+/// late in-thread fallback from WASAPI after [`OPEN_WAIT`] timed out), the first opened stream
+/// restarts the ring so stale queued PCM is discarded and logs like a device switch.
+fn run_cpal(ring: &Arc<Ring>, ctl: &Arc<Control>, mut first: Option<mpsc::Sender<First>>) {
+    let host = cpal::default_host();
+    let mut said = false;
+    while !ctl.stopping() {
+        ctl.recheck.store(false, Ordering::Relaxed);
+        ctl.lost.store(false, Ordering::Relaxed);
+        let options = ctl.options();
+        let reopen = first.is_none();
+        let opened = cpal_device(&host, &options).and_then(|(device, name, id)| {
+            open_cpal(&device, ring, ctl, reopen).map(|o| (o, name, id))
+        });
+        match opened {
+            Ok(((stream, rate, buffer), name, id)) => {
+                said = false;
+                ctl.opened.fetch_add(1, Ordering::Relaxed);
+                let info = Info {
+                    rate,
+                    buffer,
+                    describe: format!(
+                        "cpal, shared, {}, on {name}",
+                        buffer.map_or("the device's buffer".into(), |n| format!(
+                            "{n}-sample buffers"
+                        ))
+                    ),
+                };
+                match first.take() {
+                    Some(tx) => {
+                        let _ = first_device(tx, ring, ctl, Ok(info));
                     }
-                    let mut looked = Instant::now();
-                    loop {
-                        std::thread::sleep(Duration::from_millis(20));
-                        if ctl.stopping() {
-                            break;
-                        }
-                        let rec = ctl.recoverable_errors.swap(0, Ordering::Relaxed);
-                        if rec > 0 {
-                            eprintln!("audio output: {rec} recoverable stream error(s)");
-                        }
-                        let fatal = ctl.fatal_errors.swap(0, Ordering::Relaxed);
-                        if fatal > 0 {
-                            eprintln!("audio output: {fatal} stream error(s)");
-                        }
-                        #[cfg(test)]
-                        if ctl.failed() {
-                            ctl.lost.store(true, Ordering::Relaxed);
-                        }
-                        if ctl.lost.load(Ordering::Relaxed) {
-                            eprintln!("sound: the device stopped; opening the output again");
-                            break;
-                        }
-                        let recheck = ctl.recheck.swap(false, Ordering::AcqRel);
-                        let look = recheck
-                            || (looked.elapsed() >= Duration::from_secs(1)
-                                && ctl.wants_device_poll(&name));
-                        if look {
-                            looked = Instant::now();
-                            let opts = ctl.options();
-                            let same = match cpal_device(&host, &opts) {
-                                Ok((_, wanted_name, wanted_id)) => match (&id, &wanted_id) {
-                                    (Some(a), Some(b)) => a == b,
-                                    _ => wanted_name == name,
-                                },
-                                Err(_) => false,
-                            };
-                            if !same {
-                                break;
-                            }
-                        }
-                    }
-                    drop(stream);
+                    None => eprintln!("sound: now {} Hz, {}", info.rate, info.describe),
                 }
-                Err(e) => {
-                    if let Some(tx) = first.take() {
-                        first_device_retrying(tx, &ctl, e);
-                        said = true;
-                        ctl.idle(Duration::from_secs(1));
-                        continue;
+                let mut looked = Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if ctl.stopping() {
+                        break;
                     }
-                    if !said {
-                        eprintln!("sound: no output ({e}); trying again as the devices change");
-                        said = true;
+                    let rec = ctl.recoverable_errors.swap(0, Ordering::Relaxed);
+                    if rec > 0 {
+                        eprintln!("audio output: {rec} recoverable stream error(s)");
                     }
+                    let fatal = ctl.fatal_errors.swap(0, Ordering::Relaxed);
+                    if fatal > 0 {
+                        eprintln!("audio output: {fatal} stream error(s)");
+                    }
+                    #[cfg(test)]
+                    if ctl.failed() {
+                        ctl.lost.store(true, Ordering::Relaxed);
+                    }
+                    if ctl.lost.load(Ordering::Relaxed) {
+                        eprintln!("sound: the device stopped; opening the output again");
+                        break;
+                    }
+                    let recheck = ctl.recheck.swap(false, Ordering::AcqRel);
+                    let look = recheck
+                        || (looked.elapsed() >= Duration::from_secs(1)
+                            && ctl.wants_device_poll(&name));
+                    if look {
+                        looked = Instant::now();
+                        let opts = ctl.options();
+                        let same = match cpal_device(&host, &opts) {
+                            Ok((_, wanted_name, wanted_id)) => match (&id, &wanted_id) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => wanted_name == name,
+                            },
+                            Err(_) => false,
+                        };
+                        if !same {
+                            break;
+                        }
+                    }
+                }
+                drop(stream);
+            }
+            Err(e) => {
+                if let Some(tx) = first.take() {
+                    first_device_retrying(tx, ctl, e);
+                    said = true;
                     ctl.idle(Duration::from_secs(1));
+                    continue;
                 }
+                if !said {
+                    eprintln!("sound: no output ({e}); trying again as the devices change");
+                    said = true;
+                }
+                ctl.idle(Duration::from_secs(1));
             }
         }
-    })
+    }
 }
 
 /// The device `options` name while it's there, else the default, its name, and its stable ID when
@@ -2653,6 +2680,41 @@ mod tests {
             after.iter().all(|s| s[0] <= 0.0),
             "old positive PCM leaked after discard completed: {:?}",
             after.iter().find(|s| s[0] > 0.0)
+        );
+    }
+
+    /// If a worker thread exits (or panics) after `OPEN_WAIT` timed out, `Output::alive()`
+    /// transitions to `false` so callers do not stay stuck on a dead audio worker.
+    #[test]
+    fn output_alive_reports_false_after_late_worker_exit() {
+        let ring = Arc::new(Ring::new());
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let out = Output::open_by(OutputOptions::default(), ring, move |_ring, control| {
+            Player::spawn(control, move |_tx| {
+                let (lock, cv) = &*worker_gate;
+                let mut release = lock.lock().unwrap();
+                while !*release {
+                    release = cv.wait(release).unwrap();
+                }
+            })
+        })
+        .expect("timed-out open returns a waiting Output");
+        assert!(out.waiting);
+        assert!(out.alive());
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while out.alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !out.alive(),
+            "Output::alive() must become false once the worker thread exits"
         );
     }
 }

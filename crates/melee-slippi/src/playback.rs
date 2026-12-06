@@ -75,11 +75,13 @@ pub fn playback_codes(source: &[u8]) -> Vec<u8> {
             0x06 => ((word(at + 4) as usize).saturating_add(7) & !7).saturating_add(8),
             _ => 8,
         };
-        let end = at.saturating_add(len).min(source.len());
+        let Some(end) = at.checked_add(len).filter(|&end| end <= source.len()) else {
+            break;
+        };
         if DENYLIST.binary_search(&address).is_err() {
             out.extend_from_slice(&source[at..end]);
         }
-        at = at.saturating_add(len);
+        at = end;
     }
     out.extend_from_slice(&[0xFF, 0, 0, 0, 0, 0, 0, 0]);
     out
@@ -187,5 +189,21 @@ mod tests {
         let mut dev = Device(&replay);
         assert_eq!(dev.frame(0), Frame::terminate());
         assert_eq!(dev.frame(5), Frame::terminate());
+    }
+
+    #[test]
+    fn playback_codes_omits_truncated_trailing_code_and_preserves_terminator() {
+        // A valid 04 write followed by a C2 code claiming 2 lines (24 bytes total) with only
+        // 12 bytes present: the truncated tail must be dropped so the FF 00.. terminator stays
+        // aligned and is not swallowed as code payload.
+        let mut source = list(&[(0x0400_1000, 1), (0xC200_2000, 2)]);
+        source.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+        let expected = list(&[(0x0400_1000, 1), (0xFF00_0000, 0)]);
+        assert_eq!(playback_codes(&source), expected);
+    }
+
+    #[test]
+    fn denylist_is_strictly_sorted_for_binary_search() {
+        assert!(DENYLIST.windows(2).all(|w| w[0] < w[1]));
     }
 }

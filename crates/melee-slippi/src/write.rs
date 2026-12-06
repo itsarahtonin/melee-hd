@@ -52,13 +52,29 @@ impl Metadata {
     }
 }
 
-/// A `.slp` file: `raw`, a raw event stream, and the metadata.
-pub fn slp(raw: &[u8], meta: &Metadata) -> Vec<u8> {
-    let mut o = Vec::with_capacity(raw.len() + 512);
+/// Maximum raw stream length representable in a `.slp` file's UBJSON signed 32-bit length (`l`).
+pub const MAX_RAW_LEN: usize = i32::MAX as usize;
+
+fn check_raw_len(len: usize) -> io::Result<i32> {
+    i32::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "raw replay stream length {len} exceeds UBJSON signed 32-bit limit ({MAX_RAW_LEN})"
+            ),
+        )
+    })
+}
+
+/// A `.slp` file: `raw`, a raw event stream, and the metadata. Returns [`io::ErrorKind::InvalidInput`]
+/// if `raw` exceeds [`MAX_RAW_LEN`] (the UBJSON signed 32-bit `l` container count limit).
+pub fn try_slp(raw: &[u8], meta: &Metadata) -> io::Result<Vec<u8>> {
+    let raw_len = check_raw_len(raw.len())?;
+    let mut o = Vec::with_capacity(raw.len().saturating_add(512));
     o.push(b'{');
     key(&mut o, "raw");
     o.extend_from_slice(b"[$U#l");
-    o.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    o.extend_from_slice(&raw_len.to_be_bytes());
     o.extend_from_slice(raw);
     key(&mut o, "metadata");
     o.push(b'{');
@@ -97,7 +113,14 @@ pub fn slp(raw: &[u8], meta: &Metadata) -> Vec<u8> {
         string(&mut o, n);
     }
     o.extend_from_slice(b"}}");
-    o
+    Ok(o)
+}
+
+/// A `.slp` file: `raw`, a raw event stream, and the metadata.
+///
+/// Panics if `raw.len()` exceeds [`MAX_RAW_LEN`]; use [`try_slp`] to handle oversized streams.
+pub fn slp(raw: &[u8], meta: &Metadata) -> Vec<u8> {
+    try_slp(raw, meta).expect("raw replay stream fits UBJSON signed 32-bit length")
 }
 
 /// A recorder's `.slp` file, its match started at `start_at`.
@@ -520,5 +543,15 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_len_limit_rejects_above_signed_i32_max() {
+        assert_eq!(check_raw_len(0).unwrap(), 0);
+        assert_eq!(check_raw_len(MAX_RAW_LEN).unwrap(), i32::MAX);
+        assert_eq!(
+            check_raw_len(MAX_RAW_LEN + 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }
