@@ -262,6 +262,23 @@ impl Ring {
     /// timeline seeks): the consumer discards pre-cutoff PCM and resets interpolation without
     /// dropping any new samples pushed after this call.
     fn discard_queued(&self) {
+        // Even/odd seqlock on `cutoff_gen`: an odd value marks a discard in progress so the
+        // real-time callback never observes cleared `keep` paired with the old generation, and
+        // serializes any concurrent callers so `cutoff_gen` cannot double-increment to even.
+        loop {
+            let g = self.cutoff_gen.load(Ordering::Acquire);
+            if g & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self
+                .cutoff_gen
+                .compare_exchange_weak(g, g.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
         let w = self.head(Ordering::Relaxed);
         self.cutoff.fetch_max(w, Ordering::Release);
         let _ = self
@@ -269,8 +286,8 @@ impl Ring {
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |k| {
                 (k <= w).then_some(0)
             });
-        // Bump `cutoff_gen` last (Release) so a consumer observing the new generation via its
-        // `cutoff_gen` seqlock snapshot also sees both the updated `cutoff` and cleared `keep`.
+        // Publish the completed even generation (Release) so a consumer observing it also sees
+        // both the updated `cutoff` and cleared `keep`.
         self.cutoff_gen.fetch_add(1, Ordering::Release);
     }
 
@@ -542,10 +559,17 @@ impl Resampler {
             let g = ring.cutoff_gen.load(Ordering::Acquire);
             let r = ring.tail.load(Ordering::Relaxed);
             let c = ring.cutoff.load(Ordering::Acquire);
-            // If a discard cutoff is still ahead of `tail` (e.g. published after `ring.restart()`
-            // and before constructing this replacement resampler), leave `cutoff_gen` behind so
-            // the first `fill()` advances past it.
-            if c > r { g.wrapping_sub(1) } else { g }
+            // If a discard is mid-flight (odd `g`) or its cutoff is still ahead of `tail`, leave
+            // `cutoff_gen` at an earlier even value so the first `fill()` after completion applies
+            // it.
+            let even = g & !1;
+            if g & 1 != 0 {
+                even
+            } else if c > r {
+                even.wrapping_sub(2)
+            } else {
+                even
+            }
         };
         Ok(Resampler {
             ring,
@@ -616,9 +640,9 @@ impl Resampler {
     fn fill(&mut self, frames: usize, mut put: impl FnMut([f32; 2])) {
         let ring = Arc::clone(&self.ring);
         if ring.restart_asked.swap(false, Ordering::Acquire) {
-            // Snapshot `cutoff_gen` before `ring.restart()` so a concurrent `discard_queued()`
-            // published after `restart()` remains pending for the cutoff check immediately below.
-            let pre_gen = ring.cutoff_gen.load(Ordering::Acquire);
+            // Snapshot the last completed even `cutoff_gen` before `ring.restart()` so a
+            // concurrent or in-progress `discard_queued()` remains pending for the check below.
+            let pre_gen = ring.cutoff_gen.load(Ordering::Acquire) & !1;
             ring.restart();
             self.cutoff_gen = pre_gen;
             if self.primed && self.last_out != [0.0; 2] {
@@ -636,23 +660,54 @@ impl Resampler {
         meters
             .callback_frames
             .store(frames as u32, Ordering::Relaxed);
-        // Snapshot `(cutoff_gen, head, keep)` consistently by bracketing `head`/`keep` with two
-        // Acquire loads of `cutoff_gen`: because `discard_queued` updates `cutoff`/`keep` before
-        // bumping `cutoff_gen` (Release) and any post-discard `push` advances `head` afterward, a
-        // matching `(g1 == g2)` snapshot can never pair a pre-discard `cutoff_gen` with a
-        // post-discard `head` and interpolate across an abandoned timeline boundary.
-        let (cutoff_gen, w, keep) = loop {
+        // Snapshot `(cutoff_gen, head, cutoff, keep)` consistently under the even/odd seqlock on
+        // `cutoff_gen`. Because `discard_queued` flips `cutoff_gen` odd before mutating `cutoff`
+        // and `keep` and flips it even afterward, an even matching `(g1 == g2)` snapshot can never
+        // observe half of a discard or pair a pre-discard generation with post-discard samples.
+        let mut snapshot = None;
+        for _ in 0..8 {
             let g1 = ring.cutoff_gen.load(Ordering::Acquire);
+            if g1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
             let w = ring.head(Ordering::Acquire);
+            let cutoff = ring.cutoff.load(Ordering::Acquire);
             let keep = ring.keep.load(Ordering::Acquire);
             let g2 = ring.cutoff_gen.load(Ordering::Acquire);
             if g1 == g2 {
-                break (g1, w, keep);
+                snapshot = Some((g1, w, cutoff, keep));
+                break;
             }
+        }
+        let Some((cutoff_gen, w, cutoff, keep)) = snapshot else {
+            // Bounded wait-free fallback if the producer is preempted mid-discard: ramp smoothly
+            // to silence without advancing `tail` or reading half-discarded state, and pick up the
+            // finished discard on the next callback.
+            if self.primed && self.last_out != [0.0; 2] {
+                self.fade_out_rem = self.fade_len;
+            }
+            self.primed = false;
+            self.frac = 0.0;
+            self.reset_filter();
+            self.skip_rem = 0;
+            self.need_fade_in = true;
+            for _ in 0..frames {
+                let s = if self.fade_out_rem > 0 {
+                    self.fade_out_rem -= 1;
+                    let k = self.fade_out_rem as f32 / self.fade_len as f32;
+                    [self.last_out[0] * k, self.last_out[1] * k]
+                } else {
+                    self.last_out = [0.0; 2];
+                    [0.0; 2]
+                };
+                put(s);
+            }
+            return;
         };
         let mut r = ring.tail.load(Ordering::Relaxed);
         if cutoff_gen != self.cutoff_gen {
-            let cutoff = ring.cutoff.load(Ordering::Acquire).min(w);
+            let cutoff = cutoff.min(w);
             self.cutoff_gen = cutoff_gen;
             if self.primed && self.last_out != [0.0; 2] {
                 self.fade_out_rem = self.fade_len;
@@ -2530,5 +2585,49 @@ mod tests {
         assert_eq!(ring.push(&tone(128, 0), false), 128);
         assert_eq!(ring.restarts(), gen1);
         assert_eq!(ring.head(Ordering::Relaxed), 64 + 128);
+    }
+
+    /// If a callback arrives while `discard_queued` is mid-flight (odd `cutoff_gen` after `keep`
+    /// was cleared), the seqlock takes its bounded silent fallback instead of running the
+    /// backlog-skip path on old long-tick PCM, and applies the cutoff once the discard finishes.
+    #[test]
+    fn mid_discard_odd_seqlock_avoids_skipping_into_old_long_tick_pcm() {
+        let ring = Arc::new(Ring::new());
+        let mut r = Resampler::new(ring.clone(), RATE);
+        // Queue a long-tick whole burst larger than `TOO_LONG` with constant +0.5 PCM.
+        let long_burst = vec![[16_384i16, 16_384i16]; TOO_LONG + TICK * 8];
+        let n = ring.push(&long_burst, true);
+        assert!(n > TOO_LONG + TICK * 4);
+        // Prime and emit one callback cleanly.
+        let mut primed = Vec::new();
+        r.fill(240, |s| primed.push(s));
+        assert!(primed.last().unwrap()[0] > 0.4);
+        let tail_before = ring.tail.load(Ordering::Relaxed);
+
+        // Simulate producer mid-discard: odd `cutoff_gen`, updated `cutoff`, cleared `keep`.
+        ring.cutoff_gen.store(1, Ordering::Release);
+        ring.cutoff.store(n, Ordering::Release);
+        ring.keep.store(0, Ordering::Release);
+
+        let mut mid = Vec::new();
+        r.fill(240, |s| mid.push(s));
+        // Must neither skip backlog nor advance `tail` into old PCM.
+        assert_eq!(ring.meters.skips.load(Ordering::Relaxed), 0);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), tail_before);
+        // After the short fade-out, the rest of the callback is silent.
+        assert_eq!(*mid.last().unwrap(), [0.0, 0.0]);
+
+        // Finish the discard (even `cutoff_gen = 2`) and push new timeline (-0.5).
+        ring.cutoff_gen.store(2, Ordering::Release);
+        let new_pcm = vec![[-16_384i16, -16_384i16]; TICK * 4];
+        ring.push(&new_pcm, false);
+        let mut after = Vec::new();
+        r.fill(240, |s| after.push(s));
+        assert!(ring.tail.load(Ordering::Relaxed) >= n);
+        assert!(
+            after.iter().all(|s| s[0] <= 0.0),
+            "old positive PCM leaked after discard completed: {:?}",
+            after.iter().find(|s| s[0] > 0.0)
+        );
     }
 }
