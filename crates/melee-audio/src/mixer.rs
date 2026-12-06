@@ -857,6 +857,40 @@ impl Mixer {
         n
     }
 
+    /// Advances the mixer's ARAM image, DSP voice decoders, depop sums, aux effects, pending
+    /// command list, and `last_out` through all frames logged in `audio.mix` without unpacking
+    /// output PCM into a caller buffer (for replay keyframe build-ahead). Keeps rollback seam and
+    /// rollback statistics untouched.
+    pub fn mix_discard(&mut self, audio: &mut Audio, data: &Archives) -> usize {
+        let Some(mut log) = audio.mix.take() else {
+            return 0;
+        };
+        self.prepare(audio, data);
+        let music = Music::of(&audio.synth.stream, self.music);
+        let stream = Music::stream(&audio.synth.stream);
+        let on: &Audio = audio;
+        let n = log.frames.len();
+        self.tick(
+            &log.frames,
+            &log.aram,
+            music.as_ref(),
+            stream.as_ref(),
+            None,
+            &mut |m, w| m.aram_write(on, data, w),
+        );
+        self.next_list = log.pending_list();
+        if n > 0 {
+            let mut last = [0i32; 1];
+            self.mem
+                .samples(OUTPUT + ((FRAME_SAMPLES - 1) * 4) as u32, &mut last);
+            self.last_out = [last[0] as i16, (last[0] >> 16) as i16];
+            self.seam = None;
+        }
+        log.clear();
+        audio.mix = Some(log);
+        n
+    }
+
     /// Mixes all completed frames logged so far except the latest one, appending their samples to
     /// `out` and draining them from `audio.mix`. Leaving the latest frame in the log preserves
     /// exact one-frame lookahead (`set_early`) and ARAM-write boundaries; any frame at or after a
@@ -2434,5 +2468,67 @@ mod tests {
         aram.copy_within(dest_up, src, pat.len());
         aram.read_into(src, &mut got);
         assert_eq!(got, pat);
+    }
+
+    #[test]
+    fn mix_discard_matches_mix_on_next_audible_block() {
+        let data = Archives::default();
+        let frames = game(&[(0, A, Cpu::On(sound(A, 0, 0x1_0000)))], 6);
+        let list_a = List {
+            mode: 0,
+            aux_a: false,
+            aux_b: false,
+        };
+        let mut ref_m = Mixer::new();
+        fill_varied(&mut ref_m, SOUNDS, 1);
+        let mut disc_m = ref_m.clone();
+
+        let mut ref_audio = Audio {
+            mix: Some(MixLog::default()),
+            ..Audio::default()
+        };
+        ref_audio.mix.as_mut().unwrap().reset_to(Some(list_a));
+        ref_audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[0..3]);
+        let mut disc_audio = Audio {
+            mix: Some(MixLog::default()),
+            ..Audio::default()
+        };
+        disc_audio.mix.as_mut().unwrap().reset_to(Some(list_a));
+        disc_audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[0..3]);
+
+        let mut discarded = Vec::new();
+        ref_m.mix(&mut ref_audio, &data, &mut discarded);
+        assert_eq!(disc_m.mix_discard(&mut disc_audio, &data), 3);
+        assert_eq!(disc_m.stats.rollback_frames, 0);
+        assert_eq!(disc_m.last_out, ref_m.last_out);
+
+        ref_audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[3..6]);
+        disc_audio
+            .mix
+            .as_mut()
+            .unwrap()
+            .frames
+            .extend_from_slice(&frames[3..6]);
+        let mut ref_out = Vec::new();
+        let mut disc_out = Vec::new();
+        ref_m.mix(&mut ref_audio, &data, &mut ref_out);
+        disc_m.mix(&mut disc_audio, &data, &mut disc_out);
+        assert!(!ref_out.is_empty());
+        assert_eq!(disc_out, ref_out);
     }
 }
