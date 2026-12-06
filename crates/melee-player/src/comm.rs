@@ -486,17 +486,80 @@ impl Settings {
     }
 }
 
-/// Cached outcome of pre-boot replay inspection for a given `(path, stat)` so unchanged deferred
+/// File identity and modification stamp captured from an opened replay handle so pre-boot caches
+/// catch same-length, same-mtime atomic replacements as well as in-place edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayStamp {
+    len: u64,
+    modified: SystemTime,
+    file_id: Option<melee_slippi::replay::FileId>,
+}
+
+impl ReplayStamp {
+    fn from_file(file: &std::fs::File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        let modified = meta.modified().ok()?;
+        let file_id = melee_slippi::replay::metadata_file_id(&meta)
+            .or_else(|| melee_slippi::replay::file_id(file));
+        Some(Self {
+            len: meta.len(),
+            modified,
+            file_id,
+        })
+    }
+
+    /// Checks whether `path` still refers to the same file at the same `(len, modified, file_id)`.
+    /// On Windows, where path `metadata()` lacks `FileId`, re-opens the handle at most every
+    /// [`COMM_ID_RECHECK`] (or immediately when `force_id_check` is true, e.g. before committing
+    /// deferred bytes after `PATIENCE`).
+    fn matches_path(
+        &self,
+        path: &Path,
+        now: Instant,
+        last_id_check: &mut Instant,
+        force_id_check: bool,
+    ) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        if meta.len() != self.len || modified != self.modified {
+            return false;
+        }
+        let path_id = melee_slippi::replay::metadata_file_id(&meta);
+        if path_id.is_some() {
+            return path_id == self.file_id;
+        }
+        if self.file_id.is_some()
+            && (force_id_check || now.saturating_duration_since(*last_id_check) >= COMM_ID_RECHECK)
+        {
+            *last_id_check = now;
+            let Ok(f) = std::fs::File::open(path) else {
+                return false;
+            };
+            let Some(cur) = Self::from_file(&f) else {
+                return false;
+            };
+            return cur == *self;
+        }
+        true
+    }
+}
+
+/// Cached outcome of pre-boot replay inspection for a given `(path, stamp)` so unchanged deferred
 /// or rejected replay files are not re-read and re-parsed on every poll (or twice in queue mode).
 enum BootCacheKind {
     Deferred { bytes: Vec<u8>, since: Instant },
-    Failed { retry_at: Instant },
+    Failed,
     Io { retry_at: Instant },
 }
 
 struct BootCache {
     path: String,
-    stat: (u64, Option<SystemTime>),
+    stamp: ReplayStamp,
+    last_id_check: Instant,
     kind: BootCacheKind,
 }
 
@@ -757,52 +820,57 @@ impl Comm {
 
     fn load_game_live(&mut self) -> Option<(Replay, Option<LiveParser>)> {
         const IO_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
-        const FAILED_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
         let path = self.replay_path().to_owned();
-        let stat = std::fs::metadata(&path)
-            .map(|m| (m.len(), m.modified().ok()))
-            .ok();
         let now = Instant::now();
-        let mut fallback_bytes: Option<Vec<u8>> = None;
-        if let Some(cur_stat) = stat
-            && let Some(cache) = &self.defer_wait
+        let mut fallback_bytes: Option<(Vec<u8>, ReplayStamp)> = None;
+        if let Some(cache) = &mut self.defer_wait
             && cache.path == path
-            && cache.stat == cur_stat
         {
-            match &cache.kind {
-                BootCacheKind::Failed { retry_at } | BootCacheKind::Io { retry_at }
-                    if now < *retry_at =>
-                {
-                    return None;
-                }
-                BootCacheKind::Failed { .. } | BootCacheKind::Io { .. } => {}
-                BootCacheKind::Deferred { since, .. } => {
-                    if now.saturating_duration_since(*since) <= PATIENCE {
-                        return None;
+            let force_check = matches!(
+                cache.kind,
+                BootCacheKind::Deferred { since, .. }
+                    if now.saturating_duration_since(since) > PATIENCE
+            );
+            if cache.stamp.matches_path(
+                Path::new(&path),
+                now,
+                &mut cache.last_id_check,
+                force_check,
+            ) {
+                match &cache.kind {
+                    // An unchanged rejected file stays cached until its size, mtime, or file
+                    // identity changes (avoiding periodic re-reads of large corrupt replays).
+                    BootCacheKind::Failed => return None,
+                    BootCacheKind::Io { retry_at } if now < *retry_at => return None,
+                    BootCacheKind::Io { .. } => {}
+                    BootCacheKind::Deferred { since, .. } => {
+                        if now.saturating_duration_since(*since) <= PATIENCE {
+                            return None;
+                        }
+                        if let Some(BootCache {
+                            stamp,
+                            kind: BootCacheKind::Deferred { bytes, .. },
+                            ..
+                        }) = self.defer_wait.take()
+                        {
+                            fallback_bytes = Some((bytes, stamp));
+                        }
                     }
-                    if let Some(BootCache {
-                        kind: BootCacheKind::Deferred { bytes, .. },
-                        ..
-                    }) = self.defer_wait.take()
-                    {
-                        fallback_bytes = Some(bytes);
-                    }
                 }
+            } else {
+                self.defer_wait = None;
             }
         }
-        let (replay, parser) = if let Some(bytes) = fallback_bytes {
+        let (replay, parser) = if let Some((bytes, stamp)) = fallback_bytes {
             match Replay::parse_playback(&bytes) {
                 Ok(r) => (r, None),
                 Err(_) => {
-                    if let Some(s) = stat {
-                        self.defer_wait = Some(BootCache {
-                            path,
-                            stat: s,
-                            kind: BootCacheKind::Failed {
-                                retry_at: now + FAILED_RETRY_BACKOFF,
-                            },
-                        });
-                    }
+                    self.defer_wait = Some(BootCache {
+                        path,
+                        stamp,
+                        last_id_check: now,
+                        kind: BootCacheKind::Failed,
+                    });
                     return None;
                 }
             }
@@ -812,19 +880,18 @@ impl Comm {
                     self.defer_wait = None;
                     loaded
                 }
-                Err(LiveReadError::Deferred(bytes)) => {
-                    // Cache ONLY under the pre-read `stat` (and only if the file remained
-                    // unchanged during the read) so concurrent writes never hide behind a
-                    // post-read stamp, and deleted files (`stat == None`) never play stale bytes.
-                    let after_stat = std::fs::metadata(&path)
-                        .map(|m| (m.len(), m.modified().ok()))
-                        .ok();
-                    if let Some(s) = stat
-                        && after_stat == Some(s)
+                Err(LiveReadError::Deferred { bytes, stamp }) => {
+                    // Cache ONLY when the opened handle's stamp is available and still matches
+                    // `path` after the read completes, so concurrent writes or atomic replacements
+                    // never pair truncated bytes with a newer file's identity.
+                    let mut check_now = now;
+                    if let Some(s) = stamp
+                        && s.matches_path(Path::new(&path), now, &mut check_now, true)
                     {
                         self.defer_wait = Some(BootCache {
                             path,
-                            stat: s,
+                            stamp: s,
+                            last_id_check: now,
                             kind: BootCacheKind::Deferred { bytes, since: now },
                         });
                     } else {
@@ -832,19 +899,16 @@ impl Comm {
                     }
                     return None;
                 }
-                Err(LiveReadError::Failed) => {
-                    let after_stat = std::fs::metadata(&path)
-                        .map(|m| (m.len(), m.modified().ok()))
-                        .ok();
-                    if let Some(s) = stat
-                        && after_stat == Some(s)
+                Err(LiveReadError::Failed { stamp }) => {
+                    let mut check_now = now;
+                    if let Some(s) = stamp
+                        && s.matches_path(Path::new(&path), now, &mut check_now, true)
                     {
                         self.defer_wait = Some(BootCache {
                             path,
-                            stat: s,
-                            kind: BootCacheKind::Failed {
-                                retry_at: now + FAILED_RETRY_BACKOFF,
-                            },
+                            stamp: s,
+                            last_id_check: now,
+                            kind: BootCacheKind::Failed,
                         });
                     } else {
                         self.defer_wait = None;
@@ -852,10 +916,13 @@ impl Comm {
                     return None;
                 }
                 Err(LiveReadError::Io) => {
-                    if let Some(s) = stat {
+                    if let Ok(f) = std::fs::File::open(&path)
+                        && let Some(s) = ReplayStamp::from_file(&f)
+                    {
                         self.defer_wait = Some(BootCache {
                             path,
-                            stat: s,
+                            stamp: s,
+                            last_id_check: now,
                             kind: BootCacheKind::Io {
                                 retry_at: now + IO_RETRY_BACKOFF,
                             },
@@ -909,8 +976,13 @@ pub fn read_replay(path: &Path) -> Result<Replay, String> {
 
 enum LiveReadError {
     Io,
-    Deferred(Vec<u8>),
-    Failed,
+    Deferred {
+        bytes: Vec<u8>,
+        stamp: Option<ReplayStamp>,
+    },
+    Failed {
+        stamp: Option<ReplayStamp>,
+    },
 }
 
 /// Reads a replay file and, when uncompressed `.slp`, returns an incremental [`LiveParser`] so
@@ -925,12 +997,18 @@ fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveRea
         Err(
             crate::recordings::ReadCappedError::NotRegular
             | crate::recordings::ReadCappedError::TooLarge(_),
-        ) => return Err(LiveReadError::Failed),
+        ) => {
+            let stamp = std::fs::File::open(path)
+                .ok()
+                .and_then(|f| ReplayStamp::from_file(&f));
+            return Err(LiveReadError::Failed { stamp });
+        }
     };
+    let stamp = ReplayStamp::from_file(&file).filter(|s| s.len == bytes.len() as u64);
     if melee_slippi::slpz::is_slpz(&bytes) {
         Replay::parse_playback(&bytes)
             .map(|r| (r, None))
-            .map_err(|_| LiveReadError::Failed)
+            .map_err(|_| LiveReadError::Failed { stamp })
     } else {
         match LiveParser::start(&bytes) {
             Ok((r, mut p)) => {
@@ -938,9 +1016,9 @@ fn read_replay_live(path: &Path) -> Result<(Replay, Option<LiveParser>), LiveRea
                 Ok((r, Some(p)))
             }
             Err(melee_slippi::replay::ReplayError::Truncated) => {
-                Err(LiveReadError::Deferred(bytes))
+                Err(LiveReadError::Deferred { bytes, stamp })
             }
-            Err(_) => Err(LiveReadError::Failed),
+            Err(_) => Err(LiveReadError::Failed { stamp }),
         }
     }
 }
@@ -1363,8 +1441,8 @@ impl Player {
                 RefreshOutcome::Progressed
             }
             Err(LiveReadError::Io) => RefreshOutcome::RetryableIo,
-            Err(LiveReadError::Deferred(_)) => RefreshOutcome::Idle,
-            Err(LiveReadError::Failed) => {
+            Err(LiveReadError::Deferred { .. }) => RefreshOutcome::Idle,
+            Err(LiveReadError::Failed { .. }) => {
                 self.live_failed_stat = stat;
                 RefreshOutcome::Idle
             }
@@ -2835,6 +2913,50 @@ mod tests {
         comm.load_at(t0 + COMM_ID_RECHECK * 3);
         assert_eq!(comm.settings.mode, "normal");
         assert_eq!(comm.settings.command_id, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_stamp_catches_same_len_same_mtime_atomic_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-replay-stamp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("game.slp");
+        let fixed_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_fixed = |bytes: &[u8]| {
+            let tmp = dir.join("game.tmp");
+            std::fs::write(&tmp, bytes).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&tmp)
+                .unwrap()
+                .set_modified(fixed_time)
+                .unwrap();
+            std::fs::rename(&tmp, &target).unwrap();
+        };
+
+        write_fixed(b"AAAA-replay-bytes");
+        let f1 = std::fs::File::open(&target).unwrap();
+        let stamp1 = ReplayStamp::from_file(&f1).expect("stamp1");
+        drop(f1);
+
+        let t0 = Instant::now();
+        let mut last_check = t0;
+        assert!(stamp1.matches_path(&target, t0, &mut last_check, true));
+
+        // Atomically replace with identical length and identical mtime.
+        write_fixed(b"BBBB-replay-bytes");
+        assert!(
+            !stamp1.matches_path(&target, t0, &mut last_check, true),
+            "force_id_check must catch same-len, same-mtime atomic replacement"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

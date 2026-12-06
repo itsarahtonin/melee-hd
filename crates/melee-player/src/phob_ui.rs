@@ -700,7 +700,8 @@ impl PhobPanel {
     /// Persists `name`'s locally dirty sections (`a`, `c`, `settings`, unioned with any pending
     /// local edits for `name`) under `.rename.lock`. Merges against any fresher on-disk profile so
     /// orthogonal updates from another instance are preserved, and refuses to resurrect a profile
-    /// whose on-disk file was externally renamed or deleted. Returns `(saved, cal_adopted)`.
+    /// whose on-disk file was externally renamed or deleted. Returns
+    /// `(saved, cal_adopted, settings_adopted)`.
     fn save_profile_merged(
         &mut self,
         name: &str,
@@ -708,16 +709,16 @@ impl PhobPanel {
         dirty_c: bool,
         dirty_settings: bool,
         nonblocking: bool,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let Some(local) = self.profiles.get(name).cloned() else {
-            return (false, false);
+            return (false, false, false);
         };
         let pend = self.pending_saves.get(name).copied();
         let da = dirty_a || pend.is_some_and(|p| p.a);
         let dc = dirty_c || pend.is_some_and(|p| p.c);
         let ds = dirty_settings || pend.is_some_and(|p| p.settings);
         let Ok(_lock) = self.acquire_disk_lock(nonblocking) else {
-            return (false, false);
+            return (false, false, false);
         };
         let disk_file = self.disk_file_for(name);
         let disk_path = self.folder.join(&disk_file);
@@ -741,7 +742,7 @@ impl PhobPanel {
                         "phob: profile {} disappeared on disk before save",
                         disk_path.display()
                     );
-                    return (false, false);
+                    return (false, false, false);
                 }
                 local.clone()
             }
@@ -750,13 +751,14 @@ impl PhobPanel {
                     "phob: couldn't read {} before save: {e}",
                     disk_path.display()
                 );
-                return (false, false);
+                return (false, false, false);
             }
         };
         if !self.write(&disk_file, &merged.to_text()) {
-            return (false, false);
+            return (false, false, false);
         }
         let cal_adopted = merged.a != local.a || merged.c != local.c;
+        let settings_adopted = merged.settings != local.settings;
         if let Some(stored) = self.profiles.get_mut(name) {
             *stored = merged;
         }
@@ -764,7 +766,7 @@ impl PhobPanel {
         if self.pending_saves.is_empty() {
             self.save_error = None;
         }
-        (true, cal_adopted)
+        (true, cal_adopted, settings_adopted)
     }
 
     #[cfg(test)]
@@ -1320,11 +1322,14 @@ impl PhobPanel {
             if !self.profiles.contains_key(&name) {
                 self.pending_saves.remove(&name);
             } else {
-                let (ok, cal_adopted) =
+                let (ok, cal_adopted, settings_adopted) =
                     self.save_profile_merged(&name, pend.a, pend.c, pend.settings, !force);
                 if ok {
                     if cal_adopted {
                         self.sync_calibrations_to_adapter(&name, None, adapter);
+                    }
+                    if settings_adopted {
+                        self.push(&name, adapter, true);
                     }
                 } else {
                     if let Some(entry) = self.pending_saves.get_mut(&name) {
@@ -2152,7 +2157,8 @@ impl PhobPanel {
                 );
                 self.push(name, adapter, true);
             } else {
-                let (ok, cal_adopted) = self.save_profile_merged(name, false, false, true, false);
+                let (ok, cal_adopted, _) =
+                    self.save_profile_merged(name, false, false, true, false);
                 if !ok {
                     self.mark_pending(name, false, false, true);
                     self.save_error = Some(Text::PhobSaveFailed);
@@ -3858,14 +3864,14 @@ mod tests {
         a.profiles.get_mut("Alpha").unwrap().a = Some(cal);
         assert_eq!(
             a.save_profile_merged("Alpha", true, false, false, false),
-            (true, false)
+            (true, false, false)
         );
 
         // Instance B edits only settings (still holding stale stick-A = None).
         b.profiles.get_mut("Alpha").unwrap().settings.x_snapback = 6;
         assert_eq!(
             b.save_profile_merged("Alpha", false, false, true, false),
-            (true, true)
+            (true, true, false)
         );
         assert_eq!(
             b.profiles.get("Alpha").unwrap().a,
@@ -3877,6 +3883,32 @@ mod tests {
         assert_eq!(alpha.settings.x_snapback, 6);
         assert_eq!(alpha.a, Some(cal));
 
+        // Instance A now saves a settings-only edit, then instance B flushes a deferred
+        // calibration-only edit with a live adapter: B must adopt A's settings and push them
+        // to the live processor in place.
+        a.profiles.get_mut("Alpha").unwrap().settings.y_snapback = 7;
+        assert_eq!(
+            a.save_profile_merged("Alpha", false, false, true, false),
+            (true, false, false)
+        );
+        let adapter = Adapter::disconnected();
+        b.ports[0] = Port {
+            on: true,
+            profile: "Alpha".into(),
+        };
+        adapter.set_phob(0, Some(b.profiles.get("Alpha").unwrap().clone()));
+        let mut cal_c = melee_phob::StickCal::default();
+        cal_c.points_y[0] = 0.25;
+        b.profiles.get_mut("Alpha").unwrap().c = Some(cal_c);
+        b.mark_pending("Alpha", false, true, false);
+        b.flush_pending_saves_now(Some(&adapter));
+        assert_eq!(b.profiles.get("Alpha").unwrap().settings.y_snapback, 7);
+        assert_eq!(
+            adapter.phob(0, |p| p.profile().settings.y_snapback),
+            Some(7),
+            "deferred calibration merge must push adopted settings to live processor"
+        );
+
         // If instance A renames Alpha away, instance B's save must refuse to resurrect Alpha.txt.
         assert_eq!(
             a.rename_profile("Alpha", "AlphaRenamed").unwrap(),
@@ -3885,7 +3917,7 @@ mod tests {
         b.profiles.get_mut("Alpha").unwrap().settings.x_snapback = 2;
         assert_eq!(
             b.save_profile_merged("Alpha", false, false, true, false),
-            (false, false)
+            (false, false, false)
         );
         assert!(!dir.join("Alpha.txt").exists());
 

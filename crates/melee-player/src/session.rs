@@ -1075,7 +1075,7 @@ impl Session {
 /// console's, and ssbm-rs's (`playedOn: ssbm-rs`, the benchmark matches in `data/bench`) were
 /// played in the console's though they record Slippi's codes.
 pub(crate) fn replay_fp(replay: &Replay) -> FpMode {
-    if replay.gecko_codes.is_empty() || replay.played_on.as_deref() == Some("ssbm-rs") {
+    if replay.uses_hardware_fp() {
         FpMode::Hardware
     } else {
         FpMode::Slippi

@@ -301,8 +301,10 @@ pub fn alarm_card_probes(now: u64) -> (u64, [bool; 2]) {
 
 thread_local! {
     static LENT: RefCell<Option<CardDevice>> = const { RefCell::new(None) };
-    /// True while a card operation is mutating `LENT` inside [`with_device`]. If an unwind occurs
-    /// while `false`, the lent card image is still consistent and can be restored on unwind.
+    /// True while a card operation inside [`with_device`] may be mutating the card image bytes
+    /// persisted on exit (`CardDevice::card()`). Auxiliary EXI/attach metadata (`card_ext`,
+    /// `set_work_area`, `alarm_card_probes`) runs outside this flag without modifying card image
+    /// bytes, so unwinding while `false` preserves a consistent card image for exit persistence.
     static IN_CARD_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

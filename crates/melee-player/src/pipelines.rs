@@ -507,10 +507,37 @@ fn rename_cache_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+fn is_unsupported_lock_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS)
+    ) {
+        return true;
+    }
+    false
+}
+
+fn classify_try_lock(
+    file: std::fs::File,
+    result: Result<(), std::fs::TryLockError>,
+) -> Result<Option<std::fs::File>, ()> {
+    match result {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(std::fs::TryLockError::Error(e)) if is_unsupported_lock_error(&e) => Ok(None),
+        Err(std::fs::TryLockError::Error(_)) => Err(()),
+    }
+}
+
 /// Non-blocking exclusive advisory lock over the pipeline-list directory so concurrent player
 /// processes serialize read-merge-write updates to `pipelines.bin` and `specialized-pipelines.bin`
-/// without ever stalling the player thread on a renderer switch. Returns `Ok(None)` when locking
-/// is unsupported on the underlying filesystem, and `Err(())` when contended (`WouldBlock`).
+/// without ever stalling the player thread on a renderer switch. Returns `Ok(None)` only when
+/// locking is explicitly unsupported on the underlying filesystem, and `Err(())` when contended
+/// (`WouldBlock`) or on any other I/O error so callers stash pending lists for retry.
 fn lock_list_dir(dir: &Path) -> Result<Option<std::fs::File>, ()> {
     if std::fs::create_dir_all(dir).is_err() {
         return Err(());
@@ -524,11 +551,8 @@ fn lock_list_dir(dir: &Path) -> Result<Option<std::fs::File>, ()> {
     else {
         return Err(());
     };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(()),
-        Err(std::fs::TryLockError::Error(_)) => Ok(None),
-    }
+    let res = file.try_lock();
+    classify_try_lock(file, res)
 }
 
 fn lock_list_dir_for(
@@ -1337,6 +1361,58 @@ mod tests {
         assert_eq!(
             specialized_list(&std::fs::read(&spec_file).unwrap()),
             vec![s2]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_try_lock_only_falls_back_unlocked_on_unsupported() {
+        let dir = std::env::temp_dir().join(format!("melee-hd-lock-class-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".pipelines.lock");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+
+        assert!(matches!(classify_try_lock(open(), Ok(())), Ok(Some(_))));
+        assert!(classify_try_lock(open(), Err(std::fs::TryLockError::WouldBlock)).is_err());
+        assert!(matches!(
+            classify_try_lock(
+                open(),
+                Err(std::fs::TryLockError::Error(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "no flock",
+                )))
+            ),
+            Ok(None)
+        ));
+        assert!(
+            classify_try_lock(
+                open(),
+                Err(std::fs::TryLockError::Error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "eacces",
+                )))
+            )
+            .is_err()
+        );
+        assert!(
+            classify_try_lock(
+                open(),
+                Err(std::fs::TryLockError::Error(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "eintr",
+                )))
+            )
+            .is_err()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

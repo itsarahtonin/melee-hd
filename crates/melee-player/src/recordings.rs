@@ -99,6 +99,23 @@ fn raw_of(head: &[u8]) -> Option<(usize, Option<u64>, Option<std::ops::Range<usi
     Some((bounds.raw_offset, bounds.raw_len, bounds.leading_meta_range))
 }
 
+/// Bytes from the start of a raw Slippi event stream required to hold `EVENT_PAYLOADS` and the
+/// full `GAME_START` payload, or `None` if `raw` does not yet contain the payload table.
+fn raw_game_start_needed(raw: &[u8]) -> Option<usize> {
+    if raw.first() != Some(&PAYLOAD_SIZES) || raw.len() < 2 {
+        return None;
+    }
+    let n = usize::from(raw[1]);
+    let table = raw.get(2..1 + n)?;
+    let size = table
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .find(|e| e[0] == GAME_START)
+        .map(|e| usize::from(u16::from_be_bytes([e[1], e[2]])))?;
+    Some(1 + n + 1 + size)
+}
+
 /// The summary from a replay's first bytes (`head`) and its metadata (`tail`, the bytes after
 /// the event stream).
 pub fn summarize(head: &[u8], tail: &[u8]) -> Result<Summary, String> {
@@ -368,33 +385,33 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
         let tail = read_at(&mut f, s.metadata.start as u64, meta_len as u64).map_err(e)?;
         return summarize(&raw, &tail);
     }
-    // If a UBJSON root has leading metadata (or other keys) pushing `raw` or Game Start past
-    // `HEAD` (4 KiB), perform a single bounded larger header read so playback and the Recordings
-    // browser agree on valid metadata-first replays without penalizing ordinary `.slp` files.
-    let needs_more = head.first() == Some(&b'{')
-        && head.len() == HEAD
-        && match raw_of(&head) {
-            None => true,
-            Some((at, _, Some(_))) => head.len().saturating_sub(at) < HEAD,
-            Some(_) => false,
-        };
-    if needs_more {
+    // If a UBJSON root has leading metadata (or other keys) pushing `raw` past `HEAD` (4 KiB),
+    // perform a single bounded larger header read so playback and the Recordings browser agree
+    // without penalizing ordinary `.slp` files or metadata-first replays whose Game Start already
+    // fits in the initial 4 KiB read.
+    if head.first() == Some(&b'{') && head.len() == HEAD && raw_of(&head).is_none() {
         head = read_at(&mut f, 0, MAX_HEADER_READ).map_err(e)?;
     }
     let mut tail = Vec::new();
-    match raw_of(&head) {
-        Some((at, Some(len), None)) => {
+    if let Some((at, len, meta_range)) = raw_of(&head) {
+        if meta_range.is_none()
+            && let Some(len) = len
+        {
             let end = (at as u64).saturating_add(len);
             let size = f.seek(SeekFrom::End(0)).map_err(e)?;
             if size > end {
                 tail = read_at(&mut f, end, TAIL).map_err(e)?;
             }
         }
-        Some((at, _, Some(meta_range))) if head.len().saturating_sub(at) < HEAD => {
-            let raw_head = read_at(&mut f, at as u64, HEAD as u64).map_err(e)?;
-            return summarize(&raw_head, &head[meta_range]);
+        let raw = &head[at..];
+        let needed = raw_game_start_needed(raw);
+        let fits = needed.is_some_and(|need| raw.len() >= need);
+        if !fits && at > 0 {
+            let to_read = needed.unwrap_or(HEAD).clamp(HEAD, MAX_HEADER_READ as usize) as u64;
+            let raw_head = read_at(&mut f, at as u64, to_read).map_err(e)?;
+            let meta = meta_range.map_or(&tail[..], |r| &head[r]);
+            return summarize(&raw_head, meta);
         }
-        _ => {}
     }
     summarize(&head, &tail)
 }
@@ -2581,6 +2598,70 @@ mod tests {
             big_sum.stage.contains("Final Destination"),
             "{}",
             big_sum.stage
+        );
+
+        // 3. Counting reader: a metadata-first replay whose Game Start already fits inside the
+        // first 4 KiB (`HEAD`) must NOT trigger the 128 KiB header re-read.
+        struct CountingCursor<'a> {
+            inner: std::io::Cursor<&'a [u8]>,
+            bytes_read: usize,
+        }
+        impl std::io::Read for CountingCursor<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+        impl std::io::Seek for CountingCursor<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let mut small_leading = Vec::new();
+        let pad_2k = "y".repeat(2000);
+        small_leading.extend_from_slice(b"{#U\x02");
+        small_leading.extend_from_slice(b"U\x08metadata{");
+        small_leading.extend_from_slice(b"U\x03padSI");
+        small_leading.extend_from_slice(&(pad_2k.len() as i16).to_be_bytes());
+        small_leading.extend_from_slice(pad_2k.as_bytes());
+        small_leading.extend_from_slice(b"U\x09lastFramel");
+        small_leading.extend_from_slice(&42i32.to_be_bytes());
+        small_leading.push(b'}');
+        small_leading.extend_from_slice(b"U\x03raw[$U#l");
+        small_leading.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        small_leading.extend_from_slice(raw);
+        let mut cc = CountingCursor {
+            inner: std::io::Cursor::new(&small_leading),
+            bytes_read: 0,
+        };
+        let small_sum = read_from(&mut cc).expect("2 KiB leading metadata replay summarizes");
+        assert_eq!(small_sum.last_frame, Some(42));
+        assert_eq!(
+            cc.bytes_read, HEAD,
+            "metadata-first replay whose Game Start fits in 4 KiB must read only HEAD"
+        );
+
+        // 4. A non-metadata leading extension key that pushes `raw` near 4 KiB so Game Start
+        // crosses the 4 KiB boundary must still succeed.
+        let mut ext_leading = Vec::new();
+        let pad_ext = "z".repeat(4060);
+        ext_leading.extend_from_slice(b"{U\x03extSI");
+        ext_leading.extend_from_slice(&(pad_ext.len() as i16).to_be_bytes());
+        ext_leading.extend_from_slice(pad_ext.as_bytes());
+        ext_leading.extend_from_slice(b"U\x03raw[$U#l");
+        ext_leading.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        ext_leading.extend_from_slice(raw);
+        ext_leading.extend_from_slice(b"U\x08metadata{U\x09lastFramel");
+        ext_leading.extend_from_slice(&999i32.to_be_bytes());
+        ext_leading.extend_from_slice(b"}}");
+        let ext_sum = read_from(std::io::Cursor::new(&ext_leading))
+            .expect("non-metadata leading key crossing 4 KiB Game Start must summarize");
+        assert_eq!(ext_sum.last_frame, Some(999));
+        assert!(
+            ext_sum.stage.contains("Final Destination"),
+            "{}",
+            ext_sum.stage
         );
     }
 }

@@ -1264,6 +1264,15 @@ impl LiveParser {
 }
 
 impl Replay {
+    /// Whether this replay played in hardware (console) floating point rather than Slippi
+    /// Dolphin's JIT floating point. A Slippi replay records its Gecko code list (Slippi
+    /// Dolphin's, or the Slippi ruleset's in melee-hd's recordings); a Vanilla recording records
+    /// none and played in hardware FP, and ssbm-rs recordings (`playedOn: ssbm-rs`, such as the
+    /// benchmark matches in `data/bench`) played in hardware FP despite recording Slippi's codes.
+    pub fn uses_hardware_fp(&self) -> bool {
+        self.gecko_codes.is_empty() || self.played_on.as_deref() == Some("ssbm-rs")
+    }
+
     /// A replay from its file, a `.slp` or a `.slpz` (decompressed first, [`crate::slpz`]),
     /// keeping the raw event list for callers that inspect it (such as `melee-oracle`).
     pub fn parse(file: &[u8]) -> Result<Self, ReplayError> {

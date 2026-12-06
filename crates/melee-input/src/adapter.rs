@@ -568,6 +568,15 @@ impl Inner {
 }
 
 impl Adapter {
+    /// An adapter handle with no background USB thread (for offline tests that exercise
+    /// [`Adapter::set_phob`] / [`Adapter::phob`] without touching host USB hardware).
+    pub fn disconnected() -> Arc<Adapter> {
+        Arc::new(Adapter {
+            inner: Arc::new(Inner::new()),
+            thread: Mutex::new(None),
+        })
+    }
+
     /// Starts reading the adapter, now and whenever it's plugged in later. The thread holds
     /// the adapter's interface only while it reads it; [`Adapter::close`] (or dropping the
     /// adapter) lets it go and joins the thread.
