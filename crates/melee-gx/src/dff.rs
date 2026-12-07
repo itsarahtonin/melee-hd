@@ -288,10 +288,10 @@ impl File {
                 .ok_or_else(|| format!("truncated block at {at:#x}"))
         };
         const MAX_DECODED_BYTES: usize = 512 * 1024 * 1024;
-        let max_copied = bytes
-            .len()
-            .saturating_mul(4)
-            .clamp(64 * 1024, MAX_DECODED_BYTES);
+        let max_copied = bytes.len().saturating_mul(4).clamp(
+            64 * 1024,
+            bytes.len().saturating_mul(2).max(MAX_DECODED_BYTES),
+        );
         let mut copied: usize = 0;
         let mut account = |len: usize| -> Result<(), String> {
             copied = copied
