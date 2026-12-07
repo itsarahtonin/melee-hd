@@ -226,7 +226,10 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
             .checked_add(0x100)
             .and_then(|n| n.checked_add(max_blocks * 2))
             .ok_or_else(|| invalid("WBFS LBA table overflow"))?;
-        if expected_len != file_len || lba_end > file_len {
+        // Match `nod`'s `SplitFileReader::new`, which joins split `.wbfs` parts (`.wbfs.1`,
+        // `.part1.wbfs`, or `.wbf1`, ...) before checking the total container length.
+        let total_len = wbfs_split_total_len(path, file_len)?;
+        if expected_len != total_len || lba_end > total_len {
             return Err(invalid("invalid WBFS file size"));
         }
     } else if magic == TGC_MAGIC {
@@ -353,6 +356,65 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
         }
     }
     Ok(())
+}
+
+/// Sums the physical lengths of split WBFS parts (`.wbfs.1`, `.part1.wbfs`, or `.wbf1`, ...)
+/// following `nod`'s `SplitFileReader::new`, preflighting each companion nonblockingly so a FIFO
+/// at a split path cannot hang `nod::DiscReader::new`.
+fn wbfs_split_total_len(path: &Path, first_len: u64) -> Result<u64, DiscError> {
+    let Some(path_str) = path.to_str() else {
+        return Ok(first_len);
+    };
+    let split_path_1 = |index: u32| -> Option<std::path::PathBuf> {
+        let d = char::from_digit(index, 10)?;
+        Some(std::path::PathBuf::from(format!("{path_str}.{d}")))
+    };
+    let split_path_2 = |index: u32| -> Option<std::path::PathBuf> {
+        let d = char::from_digit(index, 10)?;
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("iso");
+        let without = path.with_extension("");
+        let base = without.to_str()?;
+        Some(std::path::PathBuf::from(format!("{base}.part{d}.{ext}")))
+    };
+    let split_path_3 = |index: u32| -> Option<std::path::PathBuf> {
+        let d = char::from_digit(index, 10)?;
+        let mut chars = path_str.chars();
+        chars.next_back()?;
+        Some(std::path::PathBuf::from(format!("{}{d}", chars.as_str())))
+    };
+    let mut total = first_len;
+    for make in [
+        &split_path_1 as &dyn Fn(u32) -> Option<std::path::PathBuf>,
+        &split_path_2,
+        &split_path_3,
+    ] {
+        let mut found_any = false;
+        for index in 1..10u32 {
+            let Some(p) = make(index) else {
+                break;
+            };
+            if p == path {
+                break;
+            }
+            match open_regular_disc_file(&p) {
+                Ok((_, meta)) => {
+                    found_any = true;
+                    total = total.checked_add(meta.len()).ok_or_else(|| {
+                        DiscError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "WBFS split file size overflow",
+                        ))
+                    })?;
+                }
+                Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if found_any {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 /// Validates an NFS (`EGGS`..`SGGE`) header, rejecting truncated headers, zero/excessive LBA
