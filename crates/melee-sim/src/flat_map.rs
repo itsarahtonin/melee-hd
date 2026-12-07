@@ -66,6 +66,21 @@ impl<K: Ord, V> FlatMap<K, V> {
         self.find(k).ok().map(|i| &mut self.entries[i].1)
     }
 
+    #[inline]
+    pub fn index_of(&self, k: &K) -> Option<usize> {
+        self.find(k).ok()
+    }
+
+    #[inline]
+    pub fn value_at(&self, i: usize) -> &V {
+        &self.entries[i].1
+    }
+
+    #[inline]
+    pub fn value_at_mut(&mut self, i: usize) -> &mut V {
+        &mut self.entries[i].1
+    }
+
     pub fn contains_key(&self, k: &K) -> bool {
         self.find(k).is_ok()
     }

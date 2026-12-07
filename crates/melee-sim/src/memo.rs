@@ -5,16 +5,54 @@
 //! function they serve (`docs/performance.md`).
 
 use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::thread::LocalKey;
+
+#[derive(Clone, Copy)]
+struct Slot<K: Copy, V: Copy> {
+    /// `0` means empty; otherwise `hash | 1` so misses reject on a single 64-bit compare without
+    /// loading or comparing multi-word keys.
+    hash: u64,
+    entry: MaybeUninit<(K, V)>,
+}
+
+impl<K: Copy, V: Copy> Slot<K, V> {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            hash: 0,
+            entry: MaybeUninit::uninit(),
+        }
+    }
+}
+
+/// Inline word-array equality via XOR-OR so LLVM never lowers 40–56 byte key checks in
+/// [`Memo::lookup`] to a PLT `libc::memcmp` call.
+pub(crate) trait MemoKey: Copy + Eq {
+    fn key_eq(&self, other: &Self) -> bool;
+}
+
+impl<const N: usize> MemoKey for [u32; N] {
+    #[inline(always)]
+    fn key_eq(&self, other: &Self) -> bool {
+        let mut diff = 0u32;
+        let mut i = 0;
+        while i < N {
+            diff |= self[i] ^ other[i];
+            i += 1;
+        }
+        diff == 0
+    }
+}
 
 /// A direct-mapped table of `2^BITS` slots: each key has one slot, and a new key there
 /// replaces the old. Uses `UnsafeCell` instead of `RefCell` since `lookup` and `insert` are
 /// thread-local and never invoke user code while accessing `slots`.
-pub(crate) struct Memo<K, V, const BITS: u32> {
-    slots: UnsafeCell<Vec<Option<(K, V)>>>,
+pub(crate) struct Memo<K: Copy, V: Copy, const BITS: u32> {
+    slots: UnsafeCell<Vec<Slot<K, V>>>,
 }
 
-impl<K: Copy + Eq, V: Copy, const BITS: u32> Memo<K, V, BITS> {
+impl<K: MemoKey, V: Copy, const BITS: u32> Memo<K, V, BITS> {
     pub(crate) const fn new() -> Self {
         Memo {
             slots: UnsafeCell::new(Vec::new()),
@@ -41,6 +79,7 @@ impl<K: Copy + Eq, V: Copy, const BITS: u32> Memo<K, V, BITS> {
     #[inline]
     pub(crate) fn lookup(table: &'static LocalKey<Self>, key: &K, hash: u64) -> Option<V> {
         let i = (hash >> (64 - BITS)) as usize;
+        let tag = hash | 1;
         table.with(|t| {
             // SAFETY: thread-local only; no user code runs while reading `slots`.
             let slots = unsafe { &*t.slots.get() };
@@ -48,10 +87,13 @@ impl<K: Copy + Eq, V: Copy, const BITS: u32> Memo<K, V, BITS> {
                 return None;
             }
             // SAFETY: `slots` is either empty or has length `1 << BITS`, and `i < 1 << BITS`.
-            match unsafe { slots.get_unchecked(i) } {
-                Some((k, v)) if k == key => Some(*v),
-                _ => None,
+            let slot = unsafe { slots.get_unchecked(i) };
+            if slot.hash != tag {
+                return None;
             }
+            // SAFETY: `slot.hash != 0` guarantees `slot.entry` was initialized by `insert`.
+            let (k, v) = unsafe { slot.entry.assume_init_ref() };
+            k.key_eq(key).then_some(*v)
         })
     }
 
@@ -59,6 +101,7 @@ impl<K: Copy + Eq, V: Copy, const BITS: u32> Memo<K, V, BITS> {
     #[inline]
     pub(crate) fn insert(table: &'static LocalKey<Self>, key: K, hash: u64, v: V) {
         let i = (hash >> (64 - BITS)) as usize;
+        let tag = hash | 1;
         table.with(|t| {
             // SAFETY: thread-local only; no user code runs while writing `slots`.
             let slots = unsafe { &mut *t.slots.get() };
@@ -67,15 +110,18 @@ impl<K: Copy + Eq, V: Copy, const BITS: u32> Memo<K, V, BITS> {
             }
             // SAFETY: `slots.len() == 1 << BITS` and `i < 1 << BITS`.
             unsafe {
-                *slots.get_unchecked_mut(i) = Some((key, v));
+                *slots.get_unchecked_mut(i) = Slot {
+                    hash: tag,
+                    entry: MaybeUninit::new((key, v)),
+                };
             }
         });
     }
 
     #[cold]
     #[inline(never)]
-    fn init_slots(slots: &mut Vec<Option<(K, V)>>) {
-        *slots = vec![None; 1 << BITS];
+    fn init_slots(slots: &mut Vec<Slot<K, V>>) {
+        *slots = vec![Slot::empty(); 1 << BITS];
     }
 }
 
@@ -465,11 +511,11 @@ mod tests {
     );
 
     fn made(slot: u32, (f, s, r, t, ps, p): Made) -> Mtx34 {
-        crate::hsd::jobj::made_matrix(slot, f, s, r, t, ps, p)
+        crate::hsd::jobj::made_matrix(slot, f, s, r, t, ps, p.as_ref())
     }
 
     fn made_uncached((f, s, r, t, ps, p): Made) -> Mtx34 {
-        crate::hsd::jobj::made_matrix_uncached(f, s, r, t, ps, p)
+        crate::hsd::jobj::made_matrix_uncached(f, s, r, t, ps, p.as_ref())
     }
 
     /// Joints made in many slots (more than the table holds, so slots collide), each made

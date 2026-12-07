@@ -176,12 +176,37 @@ impl Vec3 {
     /// The unit vector, `PSVECNormalize`.
     #[doc(alias = "PSVECNormalize")]
     pub fn sdk_normalize(self) -> Vec3 {
+        #[cfg(target_arch = "x86_64")]
+        if fp::hw_fma_fast() {
+            // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+            return unsafe { self.sdk_normalize_hw() };
+        }
         let (xy, z) = (self.xy(), self.z1());
         let sq = fp::ps_mul(xy, xy);
         let sum = fp::ps_sum0(fp::ps_madd(z, z, sq), z, sq);
         let (_, r) = self.length_squared_and_rsqrt(sum);
         let r = Ps::splat(r);
         Vec3::from_lanes(fp::ps_muls0(xy, r), fp::ps_muls0(z, r))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn sdk_normalize_hw(self) -> Vec3 {
+        use fp::hw;
+        let (x, y, z) = (r(self.x), r(self.y), r(self.z));
+        let sx = hw::fmuls_c32(x, x);
+        let sy = hw::fmuls_c32(y, y);
+        let sum0 = hw::fmadds_c32(z, z, sx);
+        let sum_ps0 = hw::fadds(sum0, sy);
+        let e = fp::frsqrte(sum_ps0);
+        let ee = fp::fmuls(e, e);
+        let half_e = hw::fmuls_c32(e, 0.5);
+        let inv = hw::fmuls_c32(hw::fnmsubs_c32(ee, sum_ps0, 3.0), half_e);
+        Vec3::new(
+            f32::from_bits(hw::stfs_ftz_hw(hw::fmuls_c32(x, inv))),
+            f32::from_bits(hw::stfs_ftz_hw(hw::fmuls_c32(y, inv))),
+            f32::from_bits(hw::stfs_ftz_hw(hw::fmuls_c32(z, inv))),
+        )
     }
 
     /// The length, `PSVECMag`: zero for a zero vector.
@@ -207,6 +232,12 @@ impl Vec3 {
     /// The length as `lbVector_Len` computes it: sqrt(z² + (x² + y²)), nothing fused.
     #[inline]
     pub fn length(self) -> f32 {
+        // Products and sums of two `f32` values never double-round through `f64`, so native `f32`
+        // arithmetic is bit-identical to `fadds`/`fmuls` whenever the sum is non-NaN.
+        let sq = self.z * self.z + (self.x * self.x + self.y * self.y);
+        if !sq.is_nan() {
+            return math::sqrt(sq);
+        }
         let (x, y, z) = (r(self.x), r(self.y), r(self.z));
         let xy = fp::fadds(fp::fmuls(x, x), fp::fmuls(y, y));
         math::sqrt(fp::fadds_f32(fp::fmuls(z, z), xy))
@@ -418,6 +449,12 @@ impl Vec3 {
     /// undone.
     #[doc(alias = "lbVector_RotateAboutUnitAxis")]
     pub fn rotate_about(&mut self, unit_axis: Vec3, angle: f32) {
+        #[cfg(target_arch = "x86_64")]
+        if fp::hw_fma_fast() {
+            // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+            unsafe { self.rotate_about_hw(unit_axis, angle) };
+            return;
+        }
         let (ay, az) = (r(unit_axis.y), r(unit_axis.z));
         let len_yz = r(math::sqrt(store(fp::fadds(
             fp::fmuls(ay, ay),
@@ -454,6 +491,63 @@ impl Vec3 {
             )
         } else {
             Vec3::new(store(x4), store(y3), store(z4))
+        };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn rotate_about_hw(&mut self, unit_axis: Vec3, angle: f32) {
+        use fp::hw;
+        let sq_yz = unit_axis.y * unit_axis.y + unit_axis.z * unit_axis.z;
+        let len_yz_f32 = if !sq_yz.is_nan() {
+            let xr = f64::from(sq_yz);
+            if xr > 0.0 && xr <= 1e100 {
+                unsafe { math::sqrt_newton_fast_hw::<3>(xr) as f32 }
+            } else {
+                math::sqrt(sq_yz)
+            }
+        } else {
+            let (ay, az) = (r(unit_axis.y), r(unit_axis.z));
+            math::sqrt(hw::fadds_f32(hw::fmuls_c32(ay, ay), hw::fmuls_c32(az, az)))
+        };
+        let len_yz = r(len_yz_f32);
+        let a = r(angle);
+        let (s, c) = unsafe { (approx_sin_hw(a), approx_cos_hw(a)) };
+        let tilted = len_yz > f64::from(1.0e-10_f32);
+        let (uy, uz) = if tilted {
+            (
+                hw::fdivs(r(unit_axis.z), len_yz),
+                hw::fdivs(r(unit_axis.y), len_yz),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let (x, mut y, mut z) = (r(self.x), r(self.y), r(self.z));
+        if tilted {
+            (y, z) = (
+                hw::fmsubs_c32(y, uy, hw::fmuls_c32(z, uz)),
+                hw::fmadds_c32(y, uz, hw::fmuls_c32(z, uy)),
+            );
+        }
+        let ax = r(unit_axis.x);
+        let z2 = hw::fmadds_c32(x, ax, hw::fmuls_c32(z, len_yz));
+        let x2 = hw::fmsubs_c32(x, len_yz, hw::fmuls_c32(z, ax));
+        let x3 = hw::fmsubs_c32(x2, c, hw::fmuls_c32(y, s));
+        let y3 = hw::fmadds_c32(x2, s, hw::fmuls_c32(y, c));
+        let x4 = hw::fmadds_c32(x3, len_yz, hw::fmuls_c32(z2, ax));
+        let z4 = hw::fmadds_c32(fp::fneg(x3), ax, hw::fmuls_c32(z2, len_yz));
+        *self = if tilted {
+            Vec3::new(
+                hw::mem_single_hw(x4),
+                hw::fmadds_c32_f32(y3, uy, hw::fmuls_c32(z4, uz)),
+                hw::fmadds_c32_f32(fp::fneg(y3), uz, hw::fmuls_c32(z4, uy)),
+            )
+        } else {
+            Vec3::new(
+                hw::mem_single_hw(x4),
+                hw::mem_single_hw(y3),
+                hw::mem_single_hw(z4),
+            )
         };
     }
 
@@ -564,12 +658,63 @@ fn approx_sin_wrapped(a: f64) -> f64 {
     fp::fmadds(a, a5, fp::fmsubs(c1, a, a3))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn wrap_once_hw(angle: f64) -> f64 {
+    use fp::hw;
+    use std::f64::consts::{PI, TAU};
+    if angle > PI {
+        hw::frsp(hw::fsub(angle, TAU))
+    } else if angle < fp::fneg(PI) {
+        hw::frsp(hw::fadd(angle, TAU))
+    } else {
+        angle
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn approx_sin_wrapped_hw(a: f64) -> f64 {
+    use fp::hw;
+    let (c1, c3, c5) = (
+        f64::from(0.987_862_f32),
+        f64::from(0.155_271_f32),
+        f64::from(0.005_643_f32),
+    );
+    let a5 = hw::fmuls_c32(a, hw::fmuls_c32(a, hw::fmuls_c32(hw::fmuls_c32(c5, a), a)));
+    let a3 = hw::fmuls_c32(a, hw::fmuls_c32(hw::fmuls_c32(c3, a), a));
+    hw::fmadds_c32(a, a5, hw::fmsubs_c32(c1, a, a3))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn approx_sin_hw(angle: f64) -> f64 {
+    unsafe { approx_sin_wrapped_hw(wrap_once_hw(angle)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn approx_cos_hw(angle: f64) -> f64 {
+    use fp::hw;
+    let shifted = hw::frsp(hw::fadd(angle, std::f64::consts::FRAC_PI_2));
+    unsafe { approx_sin_wrapped_hw(wrap_once_hw(shifted)) }
+}
+
 impl Mtx34 {
     /// The rotation by Euler angles about x, then y, then z with lbvector's approximate sine
     /// and cosine, translation zero, `lbVector_CreateEulerMatrix`. The original reads the
     /// angles from a `Quaternion`'s x, y and z.
     #[doc(alias = "lbVector_CreateEulerMatrix")]
     pub fn from_euler_approx(angles: Vec3) -> Mtx34 {
+        #[cfg(target_arch = "x86_64")]
+        if fp::hw_fma_fast() {
+            // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+            return unsafe { Self::from_euler_approx_hw(angles) };
+        }
         let (sx, cx) = (approx_sin(r(angles.x)), approx_cos(r(angles.x)));
         let (sy, cy) = (approx_sin(r(angles.y)), approx_cos(r(angles.y)));
         let (sz, cz) = (approx_sin(r(angles.z)), approx_cos(r(angles.z)));
@@ -593,6 +738,40 @@ impl Mtx34 {
                     store(fp::fneg(sy)),
                     store(fp::fmuls(sx, cy)),
                     store(fp::fmuls(cx, cy)),
+                    0.0,
+                ],
+            ],
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn from_euler_approx_hw(angles: Vec3) -> Mtx34 {
+        use fp::hw;
+        let (ax, ay, az) = (r(angles.x), r(angles.y), r(angles.z));
+        let (sx, cx) = unsafe { (approx_sin_hw(ax), approx_cos_hw(ax)) };
+        let (sy, cy) = unsafe { (approx_sin_hw(ay), approx_cos_hw(ay)) };
+        let (sz, cz) = unsafe { (approx_sin_hw(az), approx_cos_hw(az)) };
+        let sxsy = hw::fmuls_c32(sx, sy);
+        let cxsy = hw::fmuls_c32(cx, sy);
+        Mtx34 {
+            m: [
+                [
+                    hw::fmuls_c32_f32(cy, cz),
+                    hw::fmsubs_c32_f32(cz, sxsy, hw::fmuls_c32(cx, sz)),
+                    hw::fmadds_c32_f32(cz, cxsy, hw::fmuls_c32(sx, sz)),
+                    0.0,
+                ],
+                [
+                    hw::fmuls_c32_f32(cy, sz),
+                    hw::fmadds_c32_f32(sz, sxsy, hw::fmuls_c32(cx, cz)),
+                    hw::fmsubs_c32_f32(sz, cxsy, hw::fmuls_c32(sx, cz)),
+                    0.0,
+                ],
+                [
+                    hw::mem_single_hw(fp::fneg(sy)),
+                    hw::fmuls_c32_f32(sx, cy),
+                    hw::fmuls_c32_f32(cx, cy),
                     0.0,
                 ],
             ],

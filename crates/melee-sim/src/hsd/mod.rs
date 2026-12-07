@@ -38,7 +38,58 @@ pub mod texp_heap;
 pub mod tobj;
 pub mod wobj;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use melee_data::archive::DataRef;
+
+/// Non-state generation token bumped whenever any DObj/MObj/TObj/PObj animation or display-object
+/// link changes, and refreshed on `Default`, `Clone`, and `clone_from`. Lets [`jobj::anim`] skip
+/// traversing unanimated DObj/MObj/TObj/PObj chains without storing anything in simulation state.
+#[derive(Debug)]
+pub struct AnimEpoch(u64);
+
+impl AnimEpoch {
+    fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn bump(&mut self) {
+        *self = Self::fresh();
+    }
+
+    #[inline]
+    pub fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for AnimEpoch {
+    fn default() -> Self {
+        Self::fresh()
+    }
+}
+
+impl Clone for AnimEpoch {
+    fn clone(&self) -> Self {
+        Self::fresh()
+    }
+
+    fn clone_from(&mut self, _source: &Self) {
+        *self = Self::fresh();
+    }
+}
+
+impl crate::state_eq::StateEq for AnimEpoch {
+    fn state_diff(&self, _other: &Self) -> Option<crate::state_eq::Diff> {
+        None
+    }
+
+    fn state_diffs(&self, _other: &Self, _out: &mut Vec<crate::state_eq::Diff>) {}
+
+    fn state_hash(&self, _h: &mut crate::state_eq::StateHasher) {}
+}
 
 /// Every HSD object, pooled as the original's allocators pool them, and the HSD globals that
 /// refer to them. Animation update functions get all of it, as the original's could reach any
@@ -90,6 +141,8 @@ pub struct Objects {
     /// register, not state: the fighter's animation step reads it where the original reads a
     /// frame no part gave (`ftAnim_8006E9B4`, docs/engine.md).
     pub aobj_f1: Option<f32>,
+    /// Non-state invalidation epoch for [`jobj::anim`]'s unanimated-DObj skip cache.
+    pub dobj_anim_epoch: AnimEpoch,
 }
 
 impl Objects {
@@ -100,6 +153,7 @@ impl Objects {
     /// slot keeps the address its object had, for the handles the scenes before kept
     /// ([`pool::Pool::retire`]). The lights' pool its caller empties.
     pub fn forget_heap(&mut self) {
+        self.dobj_anim_epoch.bump();
         self.jobjs.retire();
         self.dobjs.pool.retire();
         self.mobjs.retire();

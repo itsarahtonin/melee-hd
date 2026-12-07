@@ -296,24 +296,40 @@ pub const CANVAS_CAMERA: StaticDesc = StaticDesc {
 };
 
 impl SisLib {
+    #[inline]
     fn byte(&self, at: u32) -> u8 {
         self.arena[at as usize]
     }
 
+    #[inline]
     fn set_byte(&mut self, at: u32, v: u8) {
         self.arena[at as usize] = v;
         self.mark(at, 1, true);
     }
 
     /// Marks `len` bytes from `at` known or unknown.
+    #[inline]
     fn mark(&mut self, at: u32, len: u32, known: bool) {
-        for a in at..at + len {
-            let (w, b) = ((a / 64) as usize, a % 64);
-            if known {
-                self.known[w] |= 1 << b;
+        if len == 0 {
+            return;
+        }
+        let end = at + len;
+        let mut a = at;
+        while a < end {
+            let w = (a / 64) as usize;
+            let b = a % 64;
+            let take = (64 - b).min(end - a);
+            let mask = if take == 64 {
+                u64::MAX
             } else {
-                self.known[w] &= !(1 << b);
+                ((1u64 << take) - 1) << b
+            };
+            if known {
+                self.known[w] |= mask;
+            } else {
+                self.known[w] &= !mask;
             }
+            a += take;
         }
     }
 
@@ -642,20 +658,41 @@ impl SisLib {
     }
 
     /// The byte of a static string buffer at `a`.
+    #[inline]
     fn static_byte(&self, a: u32) -> u8 {
-        let s = self
-            .statics
-            .iter()
-            .find(|s| a.wrapping_sub(s.base) < s.bytes.len() as u32)
-            .unwrap_or_else(|| panic!("reading the static string at {a:#x}, which no port models"));
-        s.bytes[(a - s.base) as usize]
+        for s in &self.statics {
+            let off = a.wrapping_sub(s.base);
+            if (off as usize) < s.bytes.len() {
+                return s.bytes[off as usize];
+            }
+        }
+        panic!("reading the static string at {a:#x}, which no port models");
+    }
+
+    #[inline]
+    pub(super) fn static_u16(&self, a: u32) -> u16 {
+        for s in &self.statics {
+            let off = a.wrapping_sub(s.base) as usize;
+            if off + 1 < s.bytes.len() {
+                return u16::from_be_bytes([s.bytes[off], s.bytes[off + 1]]);
+            }
+        }
+        u16::from_be_bytes([self.static_byte(a), self.static_byte(a + 1)])
     }
 
     /// A byte of a string anywhere.
+    #[inline]
     pub fn sis_byte(&self, data: &Archives, p: SisPtr) -> u8 {
         match p {
             SisPtr::Arena(a) => self.byte(a),
-            SisPtr::Data(d) => self.written.get(&d).copied().unwrap_or_else(|| data.u8(d)),
+            SisPtr::Data(d) => {
+                if !self.written.is_empty()
+                    && let Some(&b) = self.written.get(&d)
+                {
+                    return b;
+                }
+                data.u8(d)
+            }
             SisPtr::Static(a) => self.static_byte(a),
         }
     }

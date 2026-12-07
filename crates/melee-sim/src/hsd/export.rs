@@ -890,7 +890,17 @@ pub fn hold_tlut(at: u32, d: DataRef) {
 /// for drawing: color-indexed textures share a name when their palettes' entry counts match
 /// (`DifferentTluts` compares the first palette's table with itself), up to eight, big
 /// palettes (256 entries or more) counting from `GX_BIGTLUT0`.
+#[inline]
 pub fn tlut_names(objs: &Objects, data: &melee_data::archive::Archives) {
+    if !super::heap::image_on() {
+        return;
+    }
+    tlut_names_slow(objs, data);
+}
+
+#[cold]
+#[inline(never)]
+fn tlut_names_slow(objs: &Objects, data: &melee_data::archive::Archives) {
     use super::tobj::ImageRef;
     with_image(|img| {
         let t = &objs.tobjs;
@@ -1332,6 +1342,7 @@ pub fn archive(
 }
 
 /// Runs `f` on the lent-out model's image, in a session that keeps one.
+#[inline]
 pub fn with_image(f: impl FnOnce(&mut Image)) {
     if !super::heap::image_on() {
         return;

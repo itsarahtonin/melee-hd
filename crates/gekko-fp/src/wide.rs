@@ -72,11 +72,30 @@ pub fn mtx_concat(a: &[[f32; 4]; 3], b: &[[f32; 4]; 3]) -> Option<[[f32; 4]; 3]>
             return None;
         }
         // SAFETY: `available` checked AVX2 and FMA3.
-        unsafe { concat_fma(a, b) }
+        unsafe { concat_fma_unchecked(a, b) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = (a, b);
+        None
+    }
+}
+
+/// `m · v` (with translation) as `PSMTXMultVec` computes it, or `None` where the scalar lanes
+/// must run.
+#[inline]
+pub fn mtx_transform(m: &[[f32; 4]; 3], v: [f32; 3]) -> Option<[f32; 3]> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !available() {
+            return None;
+        }
+        // SAFETY: `available` checked AVX2 and FMA3.
+        unsafe { transform_fma(m, v) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (m, v);
         None
     }
 }
@@ -107,9 +126,16 @@ fn available() -> bool {
     w == ON && !crate::portable_fma()
 }
 
+/// 256-bit AVX2+FMA `PSMTXConcat`, inlinable into callers that already hold `avx2,fma` and
+/// verified [`crate::hw_fma_fast`] / [`wide_lanes`].
+///
+/// # Safety
+///
+/// The processor must support AVX2 and FMA3.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn concat_fma(a: &[[f32; 4]; 3], b: &[[f32; 4]; 3]) -> Option<[[f32; 4]; 3]> {
+#[inline]
+pub unsafe fn concat_fma_unchecked(a: &[[f32; 4]; 3], b: &[[f32; 4]; 3]) -> Option<[[f32; 4]; 3]> {
     use std::arch::x86_64::*;
     // SAFETY (the whole body): the intrinsics need only AVX2 and FMA3, which the caller
     // checked; the loads and stores are of four-float rows.
@@ -138,50 +164,42 @@ unsafe fn concat_fma(a: &[[f32; 4]; 3], b: &[[f32; 4]; 3]) -> Option<[[f32; 4]; 
         if _mm_testz_si128(in_bad, in_bad) == 0 {
             return None;
         }
-        // Each row of `b` as two pairs of doubles: columns 0 and 1, columns 2 and 3.
-        let lo = br.map(|v| _mm_cvtps_pd(v));
-        let hi = br.map(|v| _mm_cvtps_pd(_mm_movehl_ps(v, v)));
-        // `frsp`: to the nearest single and back. Since every input is a finite f32,
-        // `b * a` has magnitude <= 1.16e77 (never NaN or Inf in f64), and `fma(finite, finite, s)`
-        // where `s` is finite or +/-Inf can never produce NaN; any +/-Inf or subnormal output is
-        // caught by the output check below.
-        let frsp = |x: __m128d| _mm_cvtps_pd(_mm_cvtpd_ps(x));
-        let low29 = _mm_set1_epi64x(0x1FFF_FFFF);
-        let half = _mm_set1_epi64x(0x1000_0000);
-        let unit = _mm_set_pd(1.0, 0.0);
-        let mut half_flags = zero;
+        // Each row of `b` as 4 doubles (all 4 columns at once in a 256-bit register).
+        let b0 = _mm256_cvtps_pd(br[0]);
+        let b1 = _mm256_cvtps_pd(br[1]);
+        let b2 = _mm256_cvtps_pd(br[2]);
+        let frsp = |x: __m256d| _mm256_cvtps_pd(_mm256_cvtpd_ps(x));
+        let low29 = _mm256_set1_epi64x(0x1FFF_FFFF);
+        let half = _mm256_set1_epi64x(0x1000_0000);
+        // Column 3 adds `a[i][3]` (`u = (0, 0, 0, 1)`); summing two `f32` values in `f64` never
+        // loses bits below 2^-53 at a halfway point, so `r3` needs no halfway check.
+        let unit = _mm256_set_pd(1.0, 0.0, 0.0, 0.0);
+        let mut half_flags = _mm256_setzero_si256();
         let mut out_max = zero;
         let mut out_min = _mm_set1_epi32(-1);
         let mut out = [[0.0f32; 4]; 3];
         for (o, ai) in out.iter_mut().zip(a) {
-            let c0 = _mm_set1_pd(f64::from(ai[0]));
-            let c1 = _mm_set1_pd(f64::from(ai[1]));
-            let c2 = _mm_set1_pd(f64::from(ai[2]));
-            let c3 = _mm_set1_pd(f64::from(ai[3]));
-            let mut half_row = |b: &[__m128d; 3]| {
-                let s1 = frsp(_mm_mul_pd(b[0], c0));
-                let r1 = _mm_fmadd_pd(b[1], c1, s1);
-                half_flags = _mm_or_si128(
-                    half_flags,
-                    _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(r1), low29), half),
-                );
-                let s2 = frsp(r1);
-                let r2 = _mm_fmadd_pd(b[2], c2, s2);
-                half_flags = _mm_or_si128(
-                    half_flags,
-                    _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(r2), low29), half),
-                );
-                frsp(r2)
-            };
-            let left = half_row(&lo);
-            let s3 = half_row(&hi);
-            let r3 = _mm_fmadd_pd(unit, c3, s3);
-            half_flags = _mm_or_si128(
+            let c0 = _mm256_set1_pd(f64::from(ai[0]));
+            let c1 = _mm256_set1_pd(f64::from(ai[1]));
+            let c2 = _mm256_set1_pd(f64::from(ai[2]));
+            let c3 = _mm256_set1_pd(f64::from(ai[3]));
+            let s1 = frsp(_mm256_mul_pd(b0, c0));
+            let r1 = _mm256_fmadd_pd(b1, c1, s1);
+            half_flags = _mm256_or_si256(
                 half_flags,
-                _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(r3), low29), half),
+                _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_castpd_si256(r1), low29), half),
             );
-            let right = frsp(r3);
-            let row = _mm_movelh_ps(_mm_cvtpd_ps(left), _mm_cvtpd_ps(right));
+            let s2 = frsp(r1);
+            let r2 = _mm256_fmadd_pd(b2, c2, s2);
+            half_flags = _mm256_or_si256(
+                half_flags,
+                _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_castpd_si256(r2), low29), half),
+            );
+            let s3 = frsp(r2);
+            let r3 = _mm256_fmadd_pd(unit, c3, s3);
+            // Columns 0 and 1 never run the `unit` FMA (preserving `-0.0`); columns 2 and 3 do.
+            let res = _mm256_blend_pd::<0b1100>(s3, r3);
+            let row = _mm256_cvtpd_ps(res);
             let m = _mm_and_si128(_mm_castps_si128(row), abs_mask);
             out_max = _mm_max_epi32(out_max, m);
             out_min = _mm_min_epu32(out_min, _mm_or_si128(m, _mm_cmpeq_epi32(m, zero)));
@@ -194,12 +212,12 @@ unsafe fn concat_fma(a: &[[f32; 4]; 3], b: &[[f32; 4]; 3]) -> Option<[[f32; 4]; 
         if _mm_testz_si128(out_bad, out_bad) == 0 {
             return None;
         }
-        // Only run TwoSum double-rounding error verification on the ~16% of hardware-mode calls
-        // where some fused step actually landed halfway between two singles; Slippi never applies
+        // Only run TwoSum double-rounding error verification on the rare hardware-mode calls where
+        // a fused multiply-add actually landed halfway between two singles; Slippi never applies
         // the Gekko halfway fix-up.
-        if _mm_testz_si128(half_flags, half_flags) == 0
+        if _mm256_testz_si256(half_flags, half_flags) == 0
             && !crate::slippi()
-            && !concat_fma_halfway_exact(&lo, &hi, a)
+            && !concat_fma_halfway_exact(b0, b1, b2, a)
         {
             return None;
         }
@@ -214,45 +232,106 @@ unsafe fn concat_fma(a: &[[f32; 4]; 3], b: &[[f32; 4]; 3]) -> Option<[[f32; 4]; 
 #[inline(never)]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn concat_fma_halfway_exact(
-    lo: &[std::arch::x86_64::__m128d; 3],
-    hi: &[std::arch::x86_64::__m128d; 3],
+    b0: std::arch::x86_64::__m256d,
+    b1: std::arch::x86_64::__m256d,
+    b2: std::arch::x86_64::__m256d,
     a: &[[f32; 4]; 3],
 ) -> bool {
     use std::arch::x86_64::*;
-    let frsp = |x: __m128d| _mm_cvtps_pd(_mm_cvtpd_ps(x));
-    let low29 = _mm_set1_epi64x(0x1FFF_FFFF);
-    let half = _mm_set1_epi64x(0x1000_0000);
-    let unit = _mm_set_pd(1.0, 0.0);
-    let zero_d = _mm_setzero_pd();
-    let mut off_flags = _mm_setzero_si128();
-    let check = |x: __m128d, c: __m128d, s: __m128d, r: __m128d| {
-        let halfway = _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(r), low29), half);
-        let a_prime = _mm_sub_pd(s, r);
-        let b_prime = _mm_add_pd(r, a_prime);
-        let error = _mm_add_pd(_mm_fmadd_pd(x, c, a_prime), _mm_sub_pd(s, b_prime));
-        let off = _mm_castpd_si128(_mm_cmpneq_pd(error, zero_d));
-        _mm_and_si128(halfway, off)
+    let frsp = |x: __m256d| _mm256_cvtps_pd(_mm256_cvtpd_ps(x));
+    let low29 = _mm256_set1_epi64x(0x1FFF_FFFF);
+    let half = _mm256_set1_epi64x(0x1000_0000);
+    let zero_d = _mm256_setzero_pd();
+    let mut off_flags = _mm256_setzero_si256();
+    let check = |x: __m256d, c: __m256d, s: __m256d, r: __m256d| {
+        let halfway = _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_castpd_si256(r), low29), half);
+        let a_prime = _mm256_sub_pd(s, r);
+        let b_prime = _mm256_add_pd(r, a_prime);
+        let error = _mm256_add_pd(_mm256_fmadd_pd(x, c, a_prime), _mm256_sub_pd(s, b_prime));
+        let off = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_NEQ_UQ>(error, zero_d));
+        _mm256_and_si256(halfway, off)
     };
     for ai in a {
-        let c0 = _mm_set1_pd(f64::from(ai[0]));
-        let c1 = _mm_set1_pd(f64::from(ai[1]));
-        let c2 = _mm_set1_pd(f64::from(ai[2]));
-        let c3 = _mm_set1_pd(f64::from(ai[3]));
-        let mut half_row = |b: &[__m128d; 3]| {
-            let s1 = frsp(_mm_mul_pd(b[0], c0));
-            let r1 = _mm_fmadd_pd(b[1], c1, s1);
-            off_flags = _mm_or_si128(off_flags, check(b[1], c1, s1, r1));
-            let s2 = frsp(r1);
-            let r2 = _mm_fmadd_pd(b[2], c2, s2);
-            off_flags = _mm_or_si128(off_flags, check(b[2], c2, s2, r2));
-            frsp(r2)
-        };
-        let _ = half_row(lo);
-        let s3 = half_row(hi);
-        let r3 = _mm_fmadd_pd(unit, c3, s3);
-        off_flags = _mm_or_si128(off_flags, check(unit, c3, s3, r3));
+        let c0 = _mm256_set1_pd(f64::from(ai[0]));
+        let c1 = _mm256_set1_pd(f64::from(ai[1]));
+        let c2 = _mm256_set1_pd(f64::from(ai[2]));
+        let s1 = frsp(_mm256_mul_pd(b0, c0));
+        let r1 = _mm256_fmadd_pd(b1, c1, s1);
+        off_flags = _mm256_or_si256(off_flags, check(b1, c1, s1, r1));
+        let s2 = frsp(r1);
+        let r2 = _mm256_fmadd_pd(b2, c2, s2);
+        off_flags = _mm256_or_si256(off_flags, check(b2, c2, s2, r2));
     }
-    _mm_testz_si128(off_flags, off_flags) != 0
+    _mm256_testz_si256(off_flags, off_flags) != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn transform_fma(m: &[[f32; 4]; 3], v: [f32; 3]) -> Option<[f32; 3]> {
+    use std::arch::x86_64::*;
+    unsafe {
+        let r0 = _mm_loadu_ps(m[0].as_ptr());
+        let r1 = _mm_loadu_ps(m[1].as_ptr());
+        let r2 = _mm_loadu_ps(m[2].as_ptr());
+        let vv = _mm_set_ps(1.0, v[2], v[1], v[0]);
+        let abs_mask = _mm_set1_epi32(0x7FFF_FFFF);
+        let max_finite = _mm_set1_epi32(0x7F7F_FFFF);
+        let min_normal = _mm_set1_epi32(0x0080_0000);
+        let zero = _mm_setzero_si128();
+        let mut max_m = zero;
+        let mut min_nz = _mm_set1_epi32(-1);
+        for x in [r0, r1, r2, vv] {
+            let a = _mm_and_si128(_mm_castps_si128(x), abs_mask);
+            max_m = _mm_max_epi32(max_m, a);
+            let nz = _mm_or_si128(a, _mm_cmpeq_epi32(a, zero));
+            min_nz = _mm_min_epu32(min_nz, nz);
+        }
+        let in_bad = _mm_or_si128(
+            _mm_cmpgt_epi32(max_m, max_finite),
+            _mm_cmpgt_epi32(min_normal, _mm_min_epu32(min_nz, min_normal)),
+        );
+        if _mm_testz_si128(in_bad, in_bad) == 0 {
+            return None;
+        }
+        let vxy = _mm_cvtps_pd(vv);
+        let vz1 = _mm_cvtps_pd(_mm_movehl_ps(vv, vv));
+        let frsp = |x: __m128d| _mm_cvtps_pd(_mm_cvtpd_ps(x));
+        let low29 = _mm_set1_epi64x(0x1FFF_FFFF);
+        let half = _mm_set1_epi64x(0x1000_0000);
+        // Only lane 0 (`m[r][2] * vz + p0`) can suffer halfway double rounding; lane 1 is
+        // `m[r][3] * 1.0 + p1` (sum of two singles, exact in double).
+        let lane0_mask = _mm_set_epi64x(0, -1);
+        let mut half_flags = zero;
+        let mut out = [0.0f32; 3];
+        for (o, row) in out.iter_mut().zip([r0, r1, r2]) {
+            let lo = _mm_cvtps_pd(row);
+            let hi = _mm_cvtps_pd(_mm_movehl_ps(row, row));
+            let p = frsp(_mm_mul_pd(lo, vxy));
+            let s_raw = _mm_fmadd_pd(hi, vz1, p);
+            let h = _mm_and_si128(
+                _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(s_raw), low29), half),
+                lane0_mask,
+            );
+            half_flags = _mm_or_si128(half_flags, h);
+            let s = frsp(s_raw);
+            let sum = _mm_add_sd(s, _mm_unpackhi_pd(s, s));
+            *o = _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), sum));
+        }
+        let ov = _mm_set_ps(1.0, out[2], out[1], out[0]);
+        let oa = _mm_and_si128(_mm_castps_si128(ov), abs_mask);
+        let onz = _mm_or_si128(oa, _mm_cmpeq_epi32(oa, zero));
+        let out_bad = _mm_or_si128(
+            _mm_cmpgt_epi32(oa, max_finite),
+            _mm_cmpgt_epi32(min_normal, _mm_min_epu32(onz, min_normal)),
+        );
+        if _mm_testz_si128(out_bad, out_bad) == 0 {
+            return None;
+        }
+        if _mm_testz_si128(half_flags, half_flags) == 0 && !crate::slippi() {
+            return None;
+        }
+        Some(out)
+    }
 }
 
 #[cfg(test)]
@@ -399,6 +478,50 @@ mod tests {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             assert_eq!(mtx_concat(&a, &b), Some(s));
+        }
+    }
+
+    #[test]
+    fn transform_matches_scalar_lanes() {
+        use crate::{ps_madd, ps_mul, ps_sum0};
+        let scalar_tf = |m: &[[f32; 4]; 3], v: [f32; 3]| -> [f32; 3] {
+            let l = |x: f32| crate::lfs(x.to_bits());
+            let vxy = Ps::new(l(v[0]), l(v[1]));
+            let vz1 = Ps::new(l(v[2]), 1.0);
+            std::array::from_fn(|r| {
+                let lo = Ps::new(l(m[r][0]), l(m[r][1]));
+                let hi = Ps::new(l(m[r][2]), l(m[r][3]));
+                let s = ps_madd(hi, vz1, ps_mul(lo, vxy));
+                f32::from_bits(stfs_ftz(ps_sum0(s, s, s).ps0))
+            })
+        };
+        for mode in [FpMode::Hardware, FpMode::Slippi] {
+            set_fp_mode(mode);
+            let mut r = Bits(0xD1B5_4A32_D192_ED03);
+            let mut taken = 0usize;
+            for _ in 0..200_000 {
+                let mut m = [[0.0f32; 4]; 3];
+                for x in m.iter_mut().flatten() {
+                    *x = r.float();
+                }
+                let v = [r.float(), r.float(), r.float()];
+                if let Some(fast) = mtx_transform(&m, v) {
+                    let s = scalar_tf(&m, v);
+                    for (x, y) in fast.iter().zip(&s) {
+                        assert_eq!(x.to_bits(), y.to_bits(), "{m:?} · {v:?}: {fast:?} vs {s:?}");
+                    }
+                    taken += 1;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                assert!(taken > 80_000, "mtx_transform wide ran {taken} times");
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = taken;
+            set_fp_mode(FpMode::Hardware);
         }
     }
 }

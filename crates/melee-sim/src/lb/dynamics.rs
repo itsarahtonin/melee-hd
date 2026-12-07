@@ -226,26 +226,50 @@ impl Game {
                 link.rest_rotation.y,
                 link.rest_rotation.z,
             );
+            let same_bits = |a: Vec3, b: Vec3| {
+                a.x.to_bits() == b.x.to_bits()
+                    && a.y.to_bits() == b.y.to_bits()
+                    && a.z.to_bits() == b.z.to_bits()
+            };
             let rest_mtx = base
                 .concat(&Mtx34::from_euler_approx(rest))
                 .concat_scale(s.x, s.y, s.z);
-            let bone_mtx = base
-                .concat(&Mtx34::from_euler_approx(euler))
-                .concat_scale(s.x, s.y, s.z);
+            let bone_mtx = if same_bits(rest, euler) {
+                rest_mtx
+            } else {
+                base.concat(&Mtx34::from_euler_approx(euler))
+                    .concat_scale(s.x, s.y, s.z)
+            };
             let pos = Vec3::new(bone_mtx.m[0][3], bone_mtx.m[1][3], bone_mtx.m[2][3]);
             self.fighter_dynamics[cur.0].desc.joint_pos = pos;
             let child_t = self.objs.jobjs[child].translate;
             let mut natural = rest_mtx.transform(child_t) - pos;
-            let mut current = bone_mtx.transform(child_t) - pos;
+            let mut current = if same_bits(rest, euler) {
+                natural
+            } else {
+                bone_mtx.transform(child_t) - pos
+            };
             let next_pos = self.fighter_dynamics[next.0].desc.joint_pos;
             let mut dir = next_pos - pos;
             natural.normalize();
-            current.normalize();
+            if same_bits(rest, euler) {
+                current = natural;
+            } else {
+                current.normalize();
+            }
             dir.normalize();
             let natural_len = reg(natural.length());
-            let current_len = reg(current.length());
+            let current_len = if same_bits(rest, euler) {
+                natural_len
+            } else {
+                reg(current.length())
+            };
             let saved = dir;
             let saved_len = reg(saved.length());
+            let mut dir_len = Some(saved_len);
+            let len_of = |dir: Vec3, cache: &mut Option<f64>| -> f64 {
+                *cache.get_or_insert_with(|| reg(dir.length()))
+            };
             let l = self.fighter_dynamics[cur.0].desc.clone();
             // Stiffness: toward where the animation points it.
             let stiff = fp::fmuls(reg(l.stiffness), reg(desc.pos.x));
@@ -259,22 +283,24 @@ impl Game {
                     axis.normalize();
                     let k = fp::frsp(fp::fsub(1.0, fp::fmuls(reg(l.stiffness), reg(desc.pos.x))));
                     dir.rotate_about(axis, fp::fmuls_f32(a, k));
+                    dir_len = None;
                 }
             }
             // Gravity (`DOWN` = (0, -1, 0) has exact length 1.0 in both float modes).
-            let a = dir.angle_with_lengths(reg(dir.length()), DOWN, 1.0);
+            let a = dir.angle_with_lengths(len_of(dir, &mut dir_len), DOWN, 1.0);
             if 0.0 != reg(a) {
                 let turn = abs(fp::fmuls(reg(l.gravity), reg(math::sin(a))));
                 let mut axis = dir.sdk_cross(DOWN);
                 axis.normalize();
                 dir.rotate_about(axis, mem(turn));
+                dir_len = None;
             }
             // The wind.
             let mut force = 0.0;
             if self.gr.winds().active.is_some() && first_wind <= index {
                 let (wind, strength) = crate::lb::wind::force_at(self.gr.winds(), next_pos);
                 force = reg(strength);
-                let a = dir.angle(wind);
+                let a = dir.angle_with_lengths(len_of(dir, &mut dir_len), wind, reg(wind.length()));
                 if 0.0 != reg(a) {
                     let turn = abs(fp::fdivs(
                         fp::fmuls(force, reg(math::sin(a))),
@@ -283,53 +309,61 @@ impl Game {
                     let mut axis = dir.sdk_cross(wind);
                     axis.normalize();
                     dir.rotate_about(axis, mem(turn));
+                    dir_len = None;
                 }
             }
             // The spin left from the last frame.
             if 0.0 != reg(l.spin) {
                 dir.rotate_about(l.spin_axis, l.spin);
+                dir_len = None;
             }
             // The swing's limit in a frame, unless the wind is stronger.
             if !(force >= fp::fmuls(reg(l.gravity), reg(l.length))) {
                 let mut clamp = saved;
-                if !(reg(clamp.angle_with_lengths(saved_len, dir, reg(dir.length())))
+                if !(reg(clamp.angle_with_lengths(saved_len, dir, len_of(dir, &mut dir_len)))
                     <= reg(l.max_swing))
                 {
                     let mut axis = clamp.sdk_cross(dir);
                     axis.normalize();
                     clamp.rotate_about(axis, l.max_swing);
                     dir = clamp;
+                    dir_len = None;
                 }
             }
             // Back toward the animation's direction.
             if !(reg(l.return_rate) <= 0.0) {
-                if !(reg(natural.angle_with_lengths(natural_len, dir, reg(dir.length())))
+                if !(reg(natural.angle_with_lengths(natural_len, dir, len_of(dir, &mut dir_len)))
                     >= reg(l.return_rate))
                 {
                     dir = natural;
+                    dir_len = Some(natural_len);
                 } else {
                     let mut axis = dir.sdk_cross(natural);
                     axis.normalize();
                     dir.rotate_about(axis, l.return_rate);
+                    dir_len = None;
                 }
             }
             // At most so far from it.
-            let a = reg(natural.angle_with_lengths(natural_len, dir, reg(dir.length())));
+            let a = reg(natural.angle_with_lengths(natural_len, dir, len_of(dir, &mut dir_len)));
             if !(a <= reg(l.max_angle)) {
                 let mut axis = dir.sdk_cross(natural);
                 axis.normalize();
                 dir.rotate_about(axis, fp::fsubs_f32(a, reg(l.max_angle)));
+                dir_len = None;
             }
             if !colliders.is_empty() {
                 dir.normalize();
                 for c in colliders {
                     self.avoid_collider(&l, c, &mut dir);
                 }
+                dir_len = None;
             }
             if ground_check {
                 on_ground = self.probe_floor(&probe, &l, on_ground, &mut dir);
+                dir_len = None;
             }
-            let turn = current.angle_with_lengths(current_len, dir, reg(dir.length()));
+            let turn = current.angle_with_lengths(current_len, dir, len_of(dir, &mut dir_len));
             let mut axis = current.sdk_cross(dir);
             axis.normalize();
             let mut turned = current;
@@ -381,11 +415,14 @@ impl Game {
                 _ => jobj::set_rotation_y(&mut self.objs.jobjs, j, ease(r.y)),
             }
             let o = &self.objs.jobjs[j];
-            let euler = Vec3::new(o.rotate.x, o.rotate.y, o.rotate.z);
+            let new_euler = Vec3::new(o.rotate.x, o.rotate.y, o.rotate.z);
             // `parent_mtx · trans` is `base`, made above from the same two matrices.
-            parent_mtx = base
-                .concat(&Mtx34::from_euler_approx(euler))
-                .concat_scale(s.x, s.y, s.z);
+            parent_mtx = if same_bits(new_euler, euler) {
+                bone_mtx
+            } else {
+                base.concat(&Mtx34::from_euler_approx(new_euler))
+                    .concat_scale(s.x, s.y, s.z)
+            };
             j = child;
             index += 1;
             cur = next;

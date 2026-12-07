@@ -683,7 +683,11 @@ pub fn walk_tree(jobjs: &JObjs, j: Option<JObjId>, visit: &mut dyn FnMut(JObjId,
 #[doc(alias = "HSD_JObjMakeMatrix")]
 pub fn make_matrix(objs: &mut Objects, data: &Archives, j: JObjId) {
     let parent = objs.jobjs[j].parent;
-    setup_matrix(objs, data, parent);
+    if let Some(p) = parent
+        && objs.jobjs[p].mtx_is_dirty()
+    {
+        setup_matrix_sub(objs, data, p);
+    }
     let jobjs = &mut objs.jobjs;
     let (parent_scl, parent_mtx) = match parent {
         Some(p) => {
@@ -723,7 +727,7 @@ pub fn make_matrix(objs: &mut Objects, data: &Archives, j: JObjId) {
         o.rotate,
         o.translate,
         parent_scl,
-        parent_mtx,
+        parent_mtx.as_ref(),
     );
     o.mtx = m;
     let bound = o.aobj.and_then(|a| objs.aobjs[a].hsd_obj);
@@ -754,20 +758,21 @@ pub(crate) fn made_matrix(
     rotate: Quat,
     translate: Vec3,
     parent_scl: Option<Vec3>,
-    parent: Option<Mtx34>,
+    parent: Option<&Mtx34>,
 ) -> Mtx34 {
     use std::cell::UnsafeCell;
 
-    const SLOTS: usize = 1 << 12;
+    const SLOTS: usize = 1 << 10;
 
+    #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct MadeEntry {
-        valid: bool,
-        tag: u32,
         rot: [u32; 4],
         trans: [u32; 3],
+        tag: u32,
         scale: [u32; 3],
         parent_scl: [u32; 3],
+        valid: bool,
         parent: [u32; 12],
         out: Mtx34,
     }
@@ -813,20 +818,44 @@ pub(crate) fn made_matrix(
         }
         // SAFETY: `slots.len() == SLOTS` and `idx < SLOTS`.
         let e = unsafe { slots.get_unchecked(idx) };
-        // Check fields that change most often (rotation, translation) first to short-circuit
-        // misses without loading or comparing the 48-byte parent matrix.
-        if !e.valid || e.rot != rot || e.trans != trans || e.tag != tag || e.scale != scl {
+        // Short-circuit on `rot` + `trans` + `tag` in the first cache line before loading
+        // `scale`/`parent_scl`/`parent`; use inline XOR-OR on the 48-byte `parent` matrix so
+        // LLVM does not lower it to a PLT `libc::memcmp` call.
+        if e.rot[0] != rot[0]
+            || e.rot[1] != rot[1]
+            || e.rot[2] != rot[2]
+            || e.rot[3] != rot[3]
+            || e.trans[0] != trans[0]
+            || e.trans[1] != trans[1]
+            || e.trans[2] != trans[2]
+            || e.tag != tag
+            || !e.valid
+            || ((e.scale[0] ^ scl[0]) | (e.scale[1] ^ scl[1]) | (e.scale[2] ^ scl[2])) != 0
+        {
             return None;
         }
-        if parent_scl.is_some() && e.parent_scl != ps {
+        if parent_scl.is_some()
+            && ((e.parent_scl[0] ^ ps[0]) | (e.parent_scl[1] ^ ps[1]) | (e.parent_scl[2] ^ ps[2]))
+                != 0
+        {
             return None;
         }
-        if let Some(p) = &parent {
+        if let Some(p) = parent {
             let pm = p.m.as_flattened();
-            for (k, &v) in pm.iter().enumerate() {
-                if e.parent[k] != v.to_bits() {
-                    return None;
-                }
+            let diff = (e.parent[0] ^ pm[0].to_bits())
+                | (e.parent[1] ^ pm[1].to_bits())
+                | (e.parent[2] ^ pm[2].to_bits())
+                | (e.parent[3] ^ pm[3].to_bits())
+                | (e.parent[4] ^ pm[4].to_bits())
+                | (e.parent[5] ^ pm[5].to_bits())
+                | (e.parent[6] ^ pm[6].to_bits())
+                | (e.parent[7] ^ pm[7].to_bits())
+                | (e.parent[8] ^ pm[8].to_bits())
+                | (e.parent[9] ^ pm[9].to_bits())
+                | (e.parent[10] ^ pm[10].to_bits())
+                | (e.parent[11] ^ pm[11].to_bits());
+            if diff != 0 {
+                return None;
             }
         }
         Some(e.out)
@@ -835,7 +864,7 @@ pub(crate) fn made_matrix(
         return m;
     }
     let out = made_matrix_uncached(flags, scale, rotate, translate, parent_scl, parent);
-    let pm = match &parent {
+    let pm = match parent {
         Some(p) => {
             let f = p.m.as_flattened();
             std::array::from_fn(|k| f[k].to_bits())
@@ -871,7 +900,7 @@ pub(crate) fn made_matrix_uncached(
     rotate: Quat,
     translate: Vec3,
     parent_scl: Option<Vec3>,
-    parent: Option<Mtx34>,
+    parent: Option<&Mtx34>,
 ) -> Mtx34 {
     let local = if flags & USE_QUATERNION != 0 {
         Mtx34::srt_quat(scale, rotate, translate, parent_scl)
@@ -1193,7 +1222,61 @@ pub fn update(objs: &mut Objects, data: &Archives, j: JObjId, ty: u8, value: Val
 }
 
 /// [`update`] from an animation, whose particle events reach the game's hooks.
+#[inline]
 pub fn update_with(
+    objs: &mut Objects,
+    data: &Archives,
+    hooks: Option<&mut dyn particle::Hooks>,
+    j: JObjId,
+    ty: u8,
+    value: Value,
+) {
+    use channel::*;
+    let stale = matches!(value, Value::Stale);
+    match ty {
+        ROTX if objs.jobjs[j].flags & JOINT1 == 0 => {
+            if stale {
+                objs.stale_reads += 1;
+            }
+            let v = copy(value.or_address());
+            set_angle(&mut objs.jobjs, j, |q| q.x = v);
+        }
+        ROTY | ROTZ | TRAX | TRAY | TRAZ => {
+            if stale {
+                objs.stale_reads += 1;
+            }
+            let v = copy(value.or_address());
+            let jobjs = &mut objs.jobjs;
+            match ty {
+                ROTY => set_angle(jobjs, j, |q| q.y = v),
+                ROTZ => set_angle(jobjs, j, |q| q.z = v),
+                TRAX => set_srt(jobjs, j, |o| o.translate.x = v),
+                TRAY => set_srt(jobjs, j, |o| o.translate.y = v),
+                _ => set_srt(jobjs, j, |o| o.translate.z = v),
+            }
+        }
+        SCAX | SCAY | SCAZ => {
+            // Any address is smaller than 1e-3, so a stale value becomes 1e-3 here.
+            // `(v.to_bits() & 0x7FFF_FFFF) < 1e-3_f32.to_bits()` matches `reg(abs(v)) < reg(1e-3)`
+            // for all 2^32 f32 values including NaNs (`> 0x7F80_0000`, so false).
+            let mut v = copy(value.or_address());
+            if (v.to_bits() & 0x7FFF_FFFF) < 1e-3_f32.to_bits() {
+                v = 1e-3;
+            }
+            let jobjs = &mut objs.jobjs;
+            match ty {
+                SCAX => set_srt(jobjs, j, |o| o.scale.x = v),
+                SCAY => set_srt(jobjs, j, |o| o.scale.y = v),
+                _ => set_srt(jobjs, j, |o| o.scale.z = v),
+            }
+        }
+        _ => update_with_slow(objs, data, hooks, j, ty, value),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn update_with_slow(
     objs: &mut Objects,
     data: &Archives,
     hooks: Option<&mut dyn particle::Hooks>,
@@ -1246,31 +1329,6 @@ pub fn update_with(
                 };
             }
             set_angle(&mut objs.jobjs, j, |q| q.x = v);
-        }
-        ROTY | ROTZ | TRAX | TRAY | TRAZ => {
-            if stale {
-                objs.stale_reads += 1;
-            }
-            let v = copy(fv());
-            match ty {
-                ROTY => set_angle(jobjs, j, |q| q.y = v),
-                ROTZ => set_angle(jobjs, j, |q| q.z = v),
-                TRAX => set_srt(jobjs, j, |o| o.translate.x = v),
-                TRAY => set_srt(jobjs, j, |o| o.translate.y = v),
-                _ => set_srt(jobjs, j, |o| o.translate.z = v),
-            }
-        }
-        SCAX | SCAY | SCAZ => {
-            // Any address is smaller than 1e-3, so a stale value becomes 1e-3 here.
-            let mut v = copy(fv());
-            if reg(f32::from_bits(v.to_bits() & 0x7FFF_FFFF)) < reg(1e-3) {
-                v = 1e-3;
-            }
-            match ty {
-                SCAX => set_srt(jobjs, j, |o| o.scale.x = v),
-                SCAY => set_srt(jobjs, j, |o| o.scale.y = v),
-                _ => set_srt(jobjs, j, |o| o.scale.z = v),
-            }
         }
         // Any address is below 0.5, so a stale value hides here.
         BRANCH | NODE => {
@@ -1341,6 +1399,52 @@ pub fn update_with(
     }
 }
 
+/// Direct-mapped per-thread cache of `(dobj_anim_epoch, jobj_slot)` pairs known to have zero
+/// shape, material, or texture `AObj`s attached under their display-object list.
+const NO_DOBJ_ANIM_SLOTS: usize = 1 << 12;
+
+thread_local! {
+    static NO_DOBJ_ANIM: std::cell::UnsafeCell<Vec<(u64, u32)>> =
+        const { std::cell::UnsafeCell::new(Vec::new()) };
+}
+
+#[cold]
+#[inline(never)]
+fn init_no_dobj_anim(slots: &mut Vec<(u64, u32)>) {
+    *slots = vec![(0, 0); NO_DOBJ_ANIM_SLOTS];
+}
+
+#[inline]
+fn jobj_dobj_anim_absent(epoch: u64, slot: u32) -> bool {
+    let idx = (slot as usize) & (NO_DOBJ_ANIM_SLOTS - 1);
+    NO_DOBJ_ANIM.with(|cell| {
+        // SAFETY: thread-local only; no user code runs while reading `slots`.
+        let slots = unsafe { &*cell.get() };
+        if slots.is_empty() {
+            return false;
+        }
+        // SAFETY: `slots.len() == NO_DOBJ_ANIM_SLOTS` and `idx < NO_DOBJ_ANIM_SLOTS`.
+        let &(e, s) = unsafe { slots.get_unchecked(idx) };
+        e == epoch && s == slot
+    })
+}
+
+#[inline]
+fn record_jobj_dobj_anim_absent(epoch: u64, slot: u32) {
+    let idx = (slot as usize) & (NO_DOBJ_ANIM_SLOTS - 1);
+    NO_DOBJ_ANIM.with(|cell| {
+        // SAFETY: thread-local only; no user code runs while writing `slots`.
+        let slots = unsafe { &mut *cell.get() };
+        if slots.is_empty() {
+            init_no_dobj_anim(slots);
+        }
+        // SAFETY: `slots.len() == NO_DOBJ_ANIM_SLOTS` and `idx < NO_DOBJ_ANIM_SLOTS`.
+        unsafe {
+            *slots.get_unchecked_mut(idx) = (epoch, slot);
+        }
+    });
+}
+
 /// Animates the joint: its own channels, its references and its display objects,
 /// `HSD_JObjAnim`.
 #[doc(alias = "HSD_JObjAnim")]
@@ -1362,7 +1466,13 @@ pub fn anim(
         robj::anim_all(objs, data, Some(r));
     }
     if let Some(d) = objs.jobjs[j].dobj() {
-        dobj::anim_all(objs, data, Some(d));
+        let epoch = objs.dobj_anim_epoch.get();
+        if !jobj_dobj_anim_absent(epoch, j.raw())
+            && !dobj::anim_all_tracked(objs, data, Some(d))
+            && objs.dobj_anim_epoch.get() == epoch
+        {
+            record_jobj_dobj_anim_absent(epoch, j.raw());
+        }
     }
 }
 
@@ -1695,6 +1805,7 @@ pub fn resolve_refs_all(
 }
 
 /// Takes an owner's reference, `HSD_JObjRef` (`ref_INC`).
+#[inline]
 pub fn ref_(jobjs: &mut JObjs, j: Option<JObjId>) {
     if let Some(j) = j {
         let o = &mut jobjs[j];
@@ -1707,6 +1818,7 @@ pub fn ref_(jobjs: &mut JObjs, j: Option<JObjId>) {
 }
 
 /// Takes an individual reference, `HSD_JObjRefThis` (`iref_INC`).
+#[inline]
 pub fn ref_this(jobjs: &mut JObjs, j: Option<JObjId>) {
     if let Some(j) = j {
         let o = &mut jobjs[j];
@@ -1719,6 +1831,7 @@ pub fn ref_this(jobjs: &mut JObjs, j: Option<JObjId>) {
 }
 
 /// `ref_DEC`: whether that was the last owner's reference.
+#[inline]
 fn ref_dec(o: &mut JObj) -> bool {
     if o.ref_count == u16::MAX {
         return true;
@@ -1729,6 +1842,7 @@ fn ref_dec(o: &mut JObj) -> bool {
 }
 
 /// `iref_DEC`: whether no individual references remain.
+#[inline]
 fn iref_dec(o: &mut JObj) -> bool {
     if o.ref_count_individual == 0 {
         return true;
@@ -1740,11 +1854,18 @@ fn iref_dec(o: &mut JObj) -> bool {
 /// Drops an owner's reference, releasing the joint's tree and freeing it once nothing refers
 /// to it, `HSD_JObjUnref`.
 #[doc(alias = "HSD_JObjUnref")]
+#[inline]
 pub fn unref(objs: &mut Objects, j: Option<JObjId>) {
     let Some(j) = j else { return };
     if !ref_dec(&mut objs.jobjs[j]) {
         return;
     }
+    unref_delete(objs, j);
+}
+
+#[cold]
+#[inline(never)]
+fn unref_delete(objs: &mut Objects, j: JObjId) {
     if objs.jobjs[j].ref_count_individual == 0 {
         delete(objs, j);
     } else {
@@ -2001,6 +2122,7 @@ pub fn add_dobj(objs: &mut Objects, j: Option<JObjId>, d: Option<DObjId>) {
     let Contents::DObjs(first) = o.u else { return };
     objs.dobjs[d].next = first;
     objs.jobjs[j].u = Contents::DObjs(Some(d));
+    objs.dobj_anim_epoch.bump();
 }
 
 /// Puts an RObj (and the list after it, replaced by the joint's) first in the joint's list,
@@ -2102,6 +2224,7 @@ pub fn alloc(objs: &mut Objects) -> JObjId {
 
 /// Makes a joint current, referencing it, `HSD_JObjSetCurrent`.
 #[doc(alias = "HSD_JObjSetCurrent")]
+#[inline]
 pub fn set_current(objs: &mut Objects, j: Option<JObjId>) {
     ref_(&mut objs.jobjs, j);
     unref(objs, objs.jobj.current);

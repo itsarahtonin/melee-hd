@@ -385,10 +385,21 @@ fn load_data(data: &Archives, o: &mut FObj) -> u32 {
     }
 }
 
+/// Precomputed `(1.0 / f64::from(n)) as f32` for common small segment lengths (`fterm`).
+const INV_FTERM: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        table[i] = (1.0 / (i as f64)) as f32;
+        i += 1;
+    }
+    table
+};
+
 /// The current value of `FObjUpdateAnim` (which [`interpret_with`] hands over): the FObj's
 /// changes and the value with its channel type, or none.
 #[doc(alias = "FObjUpdateAnim")]
-#[inline]
+#[inline(always)]
 fn anim_value(objs: &mut Objects, f: FObjId) -> Option<(u8, Value)> {
     let o = &mut objs.fobjs[f.raw()];
     let ty = o.obj_type;
@@ -422,9 +433,13 @@ fn anim_value(objs: &mut Objects, f: FObjId) -> Option<(u8, Value)> {
         }
         OP_SPL0 | OP_SPL | OP_SLP => {
             if o.fterm != 0 {
-                let rate = f64::from((1.0 / f64::from(o.fterm)) as f32);
+                let inv = if (o.fterm as usize) < INV_FTERM.len() {
+                    INV_FTERM[o.fterm as usize]
+                } else {
+                    (1.0 / f64::from(o.fterm)) as f32
+                };
                 let (t, p0, p1, d0, d1) = (reg(o.time), reg(o.p0), reg(o.p1), reg(o.d0), reg(o.d1));
-                spline::hermite_f32(rate, t, p0, p1, d0, d1)
+                spline::hermite_f32(f64::from(inv), t, p0, p1, d0, d1)
             } else {
                 o.p1
             }

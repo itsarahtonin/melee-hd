@@ -136,6 +136,11 @@ impl Quat {
 
     /// [`Quat::from_euler`] without its memo.
     pub(crate) fn from_euler_uncached(angles: Vec3) -> Quat {
+        #[cfg(target_arch = "x86_64")]
+        if fp::hw_fma_fast() {
+            // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+            return unsafe { Self::from_euler_hw(angles) };
+        }
         let half = |a: f32| mem(fp::fmuls(0.5, reg(a)));
         let ((sx, cx), (sy, cy), (sz, cz)) = (
             math::sincos(half(angles.x)),
@@ -158,6 +163,35 @@ impl Quat {
                 fp::fmuls(cx, cy),
                 fp::fmuls(cz, fp::fmuls(sx, sy)),
             )),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn from_euler_hw(angles: Vec3) -> Quat {
+        use fp::hw;
+        let half = |a: f32| hw::fmuls_c32_f32(0.5, reg(a));
+        let ((sx, cx), (sy, cy), (sz, cz)) = (
+            math::sincos(half(angles.x)),
+            math::sincos(half(angles.y)),
+            math::sincos(half(angles.z)),
+        );
+        let (sx, cx, sy, cy, sz, cz) = (reg(sx), reg(cx), reg(sy), reg(cy), reg(sz), reg(cz));
+        let ss = hw::fmuls_c32(sy, sz);
+        let cc = hw::fmuls_c32(cy, cz);
+        Quat {
+            w: hw::fmadds_c32_f32(cx, cc, hw::fmuls_c32(sx, ss)),
+            x: hw::fmsubs_c32_f32(sx, cc, hw::fmuls_c32(cx, ss)),
+            y: hw::fmadds_c32_f32(
+                cz,
+                hw::fmuls_c32(cx, sy),
+                hw::fmuls_c32(sz, hw::fmuls_c32(sx, cy)),
+            ),
+            z: hw::fmsubs_c32_f32(
+                sz,
+                hw::fmuls_c32(cx, cy),
+                hw::fmuls_c32(cz, hw::fmuls_c32(sx, sy)),
+            ),
         }
     }
 

@@ -22,8 +22,20 @@ pub struct Hit {
 }
 
 /// C's `ABS`: `x < 0 ? -x : x`.
+#[inline(always)]
 fn abs(x: f64) -> f64 {
     if x < 0.0 { fp::fneg(x) } else { x }
+}
+
+/// True iff all four single-precision floats are finite with `|x| < 2^20` (1_048_576.0).
+#[inline(always)]
+fn all4_in_box_range_f32(a: f32, b: f32, c: f32, d: f32) -> bool {
+    const ABS_MASK: u32 = 0x7FFF_FFFF;
+    const LIMIT: u32 = 0x4980_0000; // 1_048_576.0_f32.to_bits()
+    let m = (a.to_bits() & ABS_MASK)
+        .max(b.to_bits() & ABS_MASK)
+        .max((c.to_bits() & ABS_MASK).max(d.to_bits() & ABS_MASK));
+    m < LIMIT
 }
 
 /// Where segment b crosses line a, a's direction deciding which side is solid,
@@ -58,6 +70,11 @@ fn intersect_r5(
     b1y: f64,
     r5: &mut bool,
 ) -> Option<(f32, f32)> {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` verifies AVX2 + FMA3 and `FpMode::Hardware`.
+        return unsafe { intersect_r5_hw(a0x, a0y, a1x, a1y, b0x, b0y, b1x, b1y, r5) };
+    }
     *r5 = false;
     if a0x <= a1x {
         if (b0x < a0x && b1x < a0x) || (a1x < b0x && a1x < b1x) {
@@ -168,6 +185,11 @@ fn intersect_h(
     b1x: f64,
     b1y: f64,
 ) -> Option<(f32, f32)> {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` verifies AVX2 + FMA3 and `FpMode::Hardware`.
+        return unsafe { intersect_h_hw(a0x, a0y, a1x, b0x, b0y, b1x, b1y) };
+    }
     let (min_ax, max_ax);
     if a0x < a1x {
         if (b0x < a0x && b1x < a0x) || (a1x < b0x && a1x < b1x) {
@@ -243,6 +265,11 @@ fn intersect_v(
     b1x: f64,
     b1y: f64,
 ) -> Option<(f32, f32)> {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` verifies AVX2 + FMA3 and `FpMode::Hardware`.
+        return unsafe { intersect_v_hw(a0x, a0y, a1y, b0x, b0y, b1x, b1y) };
+    }
     let (min_ay, max_ay);
     if a0y < a1y {
         if (b0y < a0y && b1y < a0y) || (a1y < b0y && a1y < b1y) {
@@ -387,6 +414,11 @@ impl Surface {
         bx: f64,
         by: f64,
     ) -> (Option<(f32, f32, bool)>, Option<bool>) {
+        #[cfg(target_arch = "x86_64")]
+        if fp::hw_fma_fast() {
+            // SAFETY: `hw_fma_fast()` verifies AVX2 + FMA3 and `FpMode::Hardware`.
+            return unsafe { self.cross_r5_hw(x0, y0, x1, y1, ax, ay, bx, by) };
+        }
         let sloped = match self {
             Surface::Floor | Surface::Ceiling => abs(fp::fsubs(y0, y1)) > 0.0001,
             Surface::LeftWall | Surface::RightWall => abs(fp::fsubs(x0, x1)) > 0.0001,
@@ -407,6 +439,257 @@ impl Surface {
         };
         (hit, None)
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cross_r5_hw(
+        self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        ax: f64,
+        ay: f64,
+        bx: f64,
+        by: f64,
+    ) -> (Option<(f32, f32, bool)>, Option<bool>) {
+        let sloped = match self {
+            Surface::Floor | Surface::Ceiling => {
+                let d = fp::hw::fsubs(y0, y1);
+                (if d < 0.0 { -d } else { d }) > 0.0001
+            }
+            Surface::LeftWall | Surface::RightWall => {
+                let d = fp::hw::fsubs(x0, x1);
+                (if d < 0.0 { -d } else { d }) > 0.0001
+            }
+        };
+        if sloped {
+            let mut r5 = false;
+            // SAFETY: caller ensures AVX2 + FMA3 and `FpMode::Hardware`.
+            let hit = unsafe { intersect_r5_hw(x0, y0, x1, y1, ax, ay, bx, by, &mut r5) };
+            return (hit.map(|(x, y)| (x, y, true)), Some(r5));
+        }
+        let hit = if self.heads_in(ax, ay, bx, by) {
+            // SAFETY: caller ensures AVX2 + FMA3 and `FpMode::Hardware`.
+            unsafe {
+                match self {
+                    Surface::Floor | Surface::Ceiling => intersect_h_hw(x0, y0, x1, ax, ay, bx, by),
+                    Surface::LeftWall | Surface::RightWall => {
+                        intersect_v_hw(x0, y0, y1, ax, ay, bx, by)
+                    }
+                }
+            }
+            .map(|(x, y)| (x, y, false))
+        } else {
+            None
+        };
+        (hit, None)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn intersect_r5_hw(
+    a0x: f64,
+    a0y: f64,
+    a1x: f64,
+    a1y: f64,
+    b0x: f64,
+    b0y: f64,
+    b1x: f64,
+    b1y: f64,
+    r5: &mut bool,
+) -> Option<(f32, f32)> {
+    *r5 = false;
+    if a0x <= a1x {
+        if (b0x < a0x && b1x < a0x) || (a1x < b0x && a1x < b1x) {
+            return None;
+        }
+    } else if (b0x < a1x && b1x < a1x) || (a0x < b0x && a0x < b1x) {
+        return None;
+    }
+    if a0y <= a1y {
+        if (b0y < a0y && b1y < a0y) || (a1y < b0y && a1y < b1y) {
+            return None;
+        }
+    } else if (b0y < a1y && b1y < a1y) || (a0y < b0y && a0y < b1y) {
+        return None;
+    }
+    let mut b1_below_a = false;
+    let mut b2_above_a = false;
+    let ah = fp::hw::fsubs(a1y, a0y);
+    let d0x = fp::hw::fsubs(b0x, a0x);
+    let aw = fp::hw::fsubs(a1x, a0x);
+    let d0y = fp::hw::fsubs(b0y, a0y);
+    let hs_b0_a = fp::hw::fmsub(aw, d0y, fp::hw::fmul(ah, d0x));
+    if hs_b0_a < 0.0 {
+        if hs_b0_a < -0.1 {
+            return None;
+        }
+        b1_below_a = true;
+    }
+    let d1x = fp::hw::fsubs(b1x, a1x);
+    let d1y = fp::hw::fsubs(b1y, a1y);
+    let hs_b1_a = fp::hw::fmsub(aw, d1y, fp::hw::fmul(ah, d1x));
+    if hs_b1_a > 0.0 {
+        if hs_b1_a > 0.1 {
+            return None;
+        }
+        b2_above_a = true;
+        *r5 = true;
+    }
+    if hs_b0_a == 0.0 && hs_b1_a == 0.0 {
+        return None;
+    }
+    let det = fp::hw::fmsub(d0x, d1y, fp::hw::fmul(d0y, d1x));
+    if det < hs_b0_a {
+        if det < hs_b1_a {
+            return None;
+        }
+    } else if det > hs_b0_a && det > hs_b1_a {
+        return None;
+    }
+    let bw = fp::hw::fsubs(b1x, b0x);
+    let bh = fp::hw::fsubs(b1y, b0y);
+    if (bw == 0.0 && bh == 0.0) || (b1_below_a && b2_above_a) || (hs_b0_a >= 0.0 && b2_above_a) {
+        return None;
+    }
+    let area = fp::hw::fmsub(bw, ah, fp::hw::fmul(bh, aw));
+    let abs_area = if area < 0.0 { -area } else { area };
+    if !(abs_area > f64::from(0.0001_f32)) {
+        return None;
+    }
+    let t = fp::hw::fdiv(fp::hw::fmsub(bw, d0y, fp::hw::fmul(bh, d0x)), area);
+    Some(if t > 0.0 {
+        if t < 1.0 {
+            (
+                fp::hw::mem_single_hw(fp::hw::frsp(fp::hw::fmadd(aw, t, a0x))),
+                fp::hw::mem_single_hw(fp::hw::frsp(fp::hw::fmadd(ah, t, a0y))),
+            )
+        } else {
+            (fp::hw::mem_single_hw(a1x), fp::hw::mem_single_hw(a1y))
+        }
+    } else {
+        (fp::hw::mem_single_hw(a0x), fp::hw::mem_single_hw(a0y))
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn intersect_h_hw(
+    a0x: f64,
+    a0y: f64,
+    a1x: f64,
+    b0x: f64,
+    b0y: f64,
+    b1x: f64,
+    b1y: f64,
+) -> Option<(f32, f32)> {
+    let (min_ax, max_ax);
+    if a0x < a1x {
+        if (b0x < a0x && b1x < a0x) || (a1x < b0x && a1x < b1x) {
+            return None;
+        }
+        if fp::hw::fsubs(b0y, a0y) < -0.0001 || fp::hw::fsubs(b1y, a0y) > 0.0001 {
+            return None;
+        }
+        min_ax = a0x;
+        max_ax = a1x;
+    } else {
+        if (b0x < a1x && b1x < a1x) || (a0x < b0x && a0x < b1x) {
+            return None;
+        }
+        if fp::hw::fsubs(b1y, a0y) < -0.0001 || fp::hw::fsubs(b0y, a0y) > 0.0001 {
+            return None;
+        }
+        min_ax = a1x;
+        max_ax = a0x;
+    }
+    let dby = fp::hw::fsubs(b1y, b0y);
+    let dbx = fp::hw::fsubs(b1x, b0x);
+    if (if dby < 0.0 { -dby } else { dby }) < 0.0001 {
+        return None;
+    }
+    let mut new_x = fp::hw::fmadd(fp::hw::fdiv(dbx, dby), fp::hw::fsubs(a0y, b0y), b0x);
+    let dx = fp::hw::fsub(new_x, min_ax);
+    if dx < 0.0 {
+        if dx < -0.1 {
+            return None;
+        }
+        new_x = min_ax;
+    }
+    let dx_hi = fp::hw::fsub(new_x, max_ax);
+    if dx_hi > 0.0 {
+        if dx_hi > 0.1 {
+            return None;
+        }
+        new_x = max_ax;
+    }
+    Some((
+        fp::hw::mem_single_hw(fp::hw::frsp(new_x)),
+        fp::hw::mem_single_hw(a0y),
+    ))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn intersect_v_hw(
+    a0x: f64,
+    a0y: f64,
+    a1y: f64,
+    b0x: f64,
+    b0y: f64,
+    b1x: f64,
+    b1y: f64,
+) -> Option<(f32, f32)> {
+    let (min_ay, max_ay);
+    if a0y < a1y {
+        if (b0y < a0y && b1y < a0y) || (a1y < b0y && a1y < b1y) {
+            return None;
+        }
+        if fp::hw::fsubs(b1x, a0x) < -0.0001 || fp::hw::fsubs(b0x, a0x) > 0.0001 {
+            return None;
+        }
+        min_ay = a0y;
+        max_ay = a1y;
+    } else {
+        if (b0y < a1y && b1y < a1y) || (a0y < b0y && a0y < b1y) {
+            return None;
+        }
+        if fp::hw::fsubs(b0x, a0x) < -0.0001 || fp::hw::fsubs(b1x, a0x) > 0.0001 {
+            return None;
+        }
+        min_ay = a1y;
+        max_ay = a0y;
+    }
+    let dby = fp::hw::fsubs(b1y, b0y);
+    let dbx = fp::hw::fsubs(b1x, b0x);
+    if (if dbx < 0.0 { -dbx } else { dbx }) < 0.0001 {
+        return None;
+    }
+    let mut new_y = fp::hw::fmadd(fp::hw::fdiv(dby, dbx), fp::hw::fsubs(a0x, b0x), b0y);
+    let dy = fp::hw::fsub(new_y, min_ay);
+    if dy < 0.0 {
+        if dy < -0.1 {
+            return None;
+        }
+        new_y = min_ay;
+    }
+    let dy = fp::hw::fsub(new_y, max_ay);
+    if dy > 0.0 {
+        if dy > 0.1 {
+            return None;
+        }
+        new_y = max_ay;
+    }
+    Some((
+        fp::hw::mem_single_hw(a0x),
+        fp::hw::mem_single_hw(fp::hw::frsp(new_y)),
+    ))
 }
 
 /// [`Geometry::extended_ends`] of a line from `a` to `b`, extended where it has a line before
@@ -457,37 +740,45 @@ fn extend_ends(
 #[derive(Clone, Copy)]
 struct QueryBox {
     seg: [f64; 4],
+    old_x: f64,
+    old_y: f64,
+    bx: f64,
+    by: f64,
     yo: f64,
 }
 
 impl QueryBox {
     const MARGIN: f64 = 4.0;
+    const UNEXTENDED_MARGIN: f64 = 0.5;
+    #[cfg(test)]
     const MAX_COORD: f64 = 1_048_576.0; // 2^20: keeps f32/fadds rounding well inside MARGIN
 
     #[inline]
     fn new(ax: f32, ay: f32, bx: f32, by: f32, y_offset: f32) -> Option<Self> {
-        let [ax, ay, bx, by, yo] = [ax, ay, bx, by, y_offset].map(f64::from);
-        if ![ax, ay, bx, by, yo]
-            .iter()
-            .all(|x| x.is_finite() && x.abs() < Self::MAX_COORD)
+        if !all4_in_box_range_f32(ax, ay, bx, by)
+            || (y_offset.to_bits() & 0x7FFF_FFFF) >= 0x4980_0000
         {
             return None;
         }
+        let [ax, ay, bx, by, yo] = [ax, ay, bx, by, y_offset].map(f64::from);
         let (seg_x0, seg_x1) = if ax < bx { (ax, bx) } else { (bx, ax) };
         let (seg_y0, seg_y1) = if ay < by { (ay, by) } else { (by, ay) };
         Some(Self {
             seg: [seg_x0, seg_x1, seg_y0, seg_y1],
+            old_x: ax,
+            old_y: ay,
+            bx,
+            by,
             yo,
         })
     }
 
     #[inline]
     fn misses(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
-        let v = [x0, y0, x1, y1].map(f64::from);
-        if !v.iter().all(|x| x.is_finite() && x.abs() < Self::MAX_COORD) {
+        if !all4_in_box_range_f32(x0, y0, x1, y1) {
             return false;
         }
-        let [x0, y0, x1, y1] = v;
+        let (x0, y0, x1, y1) = (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
         let (dx, dy) = (x1 - x0, y1 - y0);
         if dx * dx + dy * dy < 1.0 {
             return false;
@@ -498,6 +789,93 @@ impl QueryBox {
             || lo_x - Self::MARGIN > self.seg[1]
             || hi_y + self.yo + Self::MARGIN < self.seg[2]
             || lo_y + self.yo - Self::MARGIN > self.seg[3]
+    }
+
+    /// Bounding-box reject for unextended lines (walls in [`Geometry::search_impl`] and non-moving
+    /// floors/walls in [`Geometry::search_remap`]).
+    #[inline]
+    fn misses_unextended(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        if !all4_in_box_range_f32(x0, y0, x1, y1) {
+            return false;
+        }
+        let (x0, y0, x1, y1) = (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
+        let (lo_x, hi_x) = if x0 < x1 { (x0, x1) } else { (x1, x0) };
+        let (lo_y, hi_y) = if y0 < y1 { (y0, y1) } else { (y1, y0) };
+        hi_x + Self::UNEXTENDED_MARGIN < self.seg[0]
+            || lo_x - Self::UNEXTENDED_MARGIN > self.seg[1]
+            || hi_y + self.yo + Self::UNEXTENDED_MARGIN < self.seg[2]
+            || lo_y + self.yo - Self::UNEXTENDED_MARGIN > self.seg[3]
+    }
+
+    /// Conservative bounding-box reject for lines on moving joints in [`Geometry::search_remap`].
+    ///
+    /// When the line's previous segment length squared is at least `0.01`, [`remap`] always takes
+    /// its normal `t in [0, 1]` branch, so the remapped start `(ax, ay)` lies in the convex hull
+    /// of `(old_x + (x0 - p0.x), old_y + (y0 - p0.y))` and `(old_x + (x1 - p1.x), old_y + (y1 - p1.y))`
+    /// plus rounding and (for ceilings) `extend_ends` shift (`<= 2.0` when `cur_len^2 >= 1.0`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn misses_moving(
+        &self,
+        ax0: f32,
+        ay0: f32,
+        ax1: f32,
+        ay1: f32,
+        p0x: f32,
+        p0y: f32,
+        p1x: f32,
+        p1y: f32,
+        extended: bool,
+    ) -> bool {
+        if !all4_in_box_range_f32(ax0, ay0, ax1, ay1) || !all4_in_box_range_f32(p0x, p0y, p1x, p1y)
+        {
+            return false;
+        }
+        let (bx0, by0, bx1, by1) = (
+            f64::from(ax0),
+            f64::from(ay0),
+            f64::from(ax1),
+            f64::from(ay1),
+        );
+        let (p0x, p0y, p1x, p1y) = (
+            f64::from(p0x),
+            f64::from(p0y),
+            f64::from(p1x),
+            f64::from(p1y),
+        );
+        let (pdx, pdy) = (p1x - p0x, p1y - p0y);
+        if pdx * pdx + pdy * pdy < 0.01 {
+            return false;
+        }
+        if extended {
+            let (cdx, cdy) = (bx1 - bx0, by1 - by0);
+            if cdx * cdx + cdy * cdy < 1.0 {
+                return false;
+            }
+        }
+        let e_pad = if extended { 2.5 } else { 0.5 };
+        let rem_pad = e_pad + 2.0;
+        let (lx_lo, lx_hi) = if bx0 < bx1 {
+            (bx0 - e_pad, bx1 + e_pad)
+        } else {
+            (bx1 - e_pad, bx0 + e_pad)
+        };
+        let (ly_lo, ly_hi) = if by0 < by1 {
+            (by0 + self.yo - e_pad, by1 + self.yo + e_pad)
+        } else {
+            (by1 + self.yo - e_pad, by0 + self.yo + e_pad)
+        };
+        let (dx0, dx1) = (bx0 - p0x, bx1 - p1x);
+        let (dy0, dy1) = (by0 + self.yo - p0y, by1 + self.yo - p1y);
+        let rx_lo = self.old_x + dx0.min(dx1) - rem_pad;
+        let rx_hi = self.old_x + dx0.max(dx1) + rem_pad;
+        let ry_lo = self.old_y + dy0.min(dy1) - rem_pad;
+        let ry_hi = self.old_y + dy0.max(dy1) + rem_pad;
+        let sx_lo = rx_lo.min(self.bx);
+        let sx_hi = rx_hi.max(self.bx);
+        let sy_lo = ry_lo.min(self.by);
+        let sy_hi = ry_hi.max(self.by);
+        sx_hi < lx_lo || sx_lo > lx_hi || sy_hi < ly_lo || sy_lo > ly_hi
     }
 }
 
@@ -511,7 +889,15 @@ fn misses_box(x0: f32, y0: f32, x1: f32, y1: f32, y_offset: f32, seg: [f64; 4]) 
     {
         return false;
     }
-    QueryBox { seg, yo }.misses(x0, y0, x1, y1)
+    QueryBox {
+        seg,
+        old_x: seg[0],
+        old_y: seg[2],
+        bx: seg[1],
+        by: seg[3],
+        yo,
+    }
+    .misses(x0, y0, x1, y1)
 }
 
 /// Precomputed bounds for [`Geometry::sweep`] so wall vertices whose remapped-to-current
@@ -552,13 +938,11 @@ impl SweepBox {
     }
 
     #[inline]
-    fn misses(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
-        if ![x0, y0, x1, y1]
-            .iter()
-            .all(|v| v.is_finite() && v.abs() < Self::MAX_COORD)
-        {
+    fn misses(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        if !all4_in_box_range_f32(x0, y0, x1, y1) {
             return false;
         }
+        let (x0, y0, x1, y1) = (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
         let rx_lo = x1 + self.disp[0] - Self::MARGIN;
         let rx_hi = x1 + self.disp[1] + Self::MARGIN;
         let ry_lo = y1 + self.disp[2] - Self::MARGIN;
@@ -727,12 +1111,18 @@ impl<K: Kinds> Geometry<K> {
         if !already_checked {
             self.check_bounding_segment(ax, ay, bx, by);
         }
-        // Pre-validate the segment's box once so floors and ceilings too far to cross skip
-        // extending their ends ([`QueryBox::misses`]).
+        // Pre-validate the segment's box once so lines too far to cross skip extending their ends
+        // (floors/ceilings) or crossing (walls when `NEED_R5` is false).
         let query_box = match surface {
             Surface::Floor => QueryBox::new(ax, ay, bx, by, y_offset),
             Surface::Ceiling => QueryBox::new(ax, ay, bx, by, 0.0),
-            Surface::LeftWall | Surface::RightWall => None,
+            Surface::LeftWall | Surface::RightWall => {
+                if !NEED_R5 {
+                    QueryBox::new(ax, ay, bx, by, 0.0)
+                } else {
+                    None
+                }
+            }
         };
         let (ax, ay, bx, by) = (reg(ax), reg(ay), reg(bx), reg(by));
         let mut min_dist2 = f64::from(f32::MAX);
@@ -773,6 +1163,11 @@ impl<K: Kinds> Geometry<K> {
                         )
                     }
                     Surface::LeftWall | Surface::RightWall => {
+                        if !NEED_R5
+                            && query_box.is_some_and(|q| q.misses_unextended(a.x, a.y, b.x, b.y))
+                        {
+                            continue;
+                        }
                         (reg(a.x), reg(a.y), reg(b.x), reg(b.y))
                     }
                 };
@@ -860,8 +1255,20 @@ impl<K: Kinds> Geometry<K> {
                 let v0 = &self.vertices[line.v0 as usize];
                 let v1 = &self.vertices[line.v1 as usize];
                 let (a, b) = (v0.pos, v1.pos);
-                if !moving && query_box.is_some_and(|q| q.misses(a.x, a.y, b.x, b.y)) {
-                    continue;
+                let extended = matches!(surface, Surface::Ceiling);
+                if let Some(q) = query_box {
+                    if moving {
+                        let (p0, p1) = (v0.prev, v1.prev);
+                        if q.misses_moving(a.x, a.y, b.x, b.y, p0.x, p0.y, p1.x, p1.y, extended) {
+                            continue;
+                        }
+                    } else if extended {
+                        if q.misses(a.x, a.y, b.x, b.y) {
+                            continue;
+                        }
+                    } else if q.misses_unextended(a.x, a.y, b.x, b.y) {
+                        continue;
+                    }
                 }
                 let (x0, y0, x1, y1) = match surface {
                     Surface::Floor => {
@@ -1183,14 +1590,14 @@ impl<K: Kinds> Geometry<K> {
                 let line = self.lines[l];
                 for v in [line.v0, line.v1] {
                     let vtx = self.vertices[v as usize];
-                    let (x0, y0) = (reg(vtx.pos.x), reg(vtx.pos.y));
-                    let (x1, y1) = (reg(vtx.prev.x), reg(vtx.prev.y));
                     if sweep_box
                         .as_ref()
-                        .is_some_and(|sb| sb.misses(x0, y0, x1, y1))
+                        .is_some_and(|sb| sb.misses(vtx.pos.x, vtx.pos.y, vtx.prev.x, vtx.prev.y))
                     {
                         continue;
                     }
+                    let (x0, y0) = (reg(vtx.pos.x), reg(vtx.pos.y));
+                    let (x1, y1) = (reg(vtx.prev.x), reg(vtx.prev.y));
                     let (x, y) = remap(ax, ay, bx, by, cx, cy, dx, dy, x1, y1);
                     let (x, y) = (reg(x), reg(y));
                     let vdx = fp::fsubs(x0, x);
@@ -1798,7 +2205,7 @@ mod tests {
                 (coord(scale), coord(scale))
             };
             let (cx, cy, dx, dy) = (coord(scale), coord(scale), coord(scale), coord(scale));
-            let (x0, y0, x1, y1) = (coord(scale), coord(scale), coord(scale), coord(scale));
+            let (x0_f, y0_f, x1_f, y1_f) = (coord(scale), coord(scale), coord(scale), coord(scale));
             let (ax, ay, bx, by, cx, cy, dx, dy) = (
                 reg(ax),
                 reg(ay),
@@ -1809,11 +2216,11 @@ mod tests {
                 reg(dx),
                 reg(dy),
             );
-            let (x0, y0, x1, y1) = (reg(x0), reg(y0), reg(x1), reg(y1));
+            let (x0, y0, x1, y1) = (reg(x0_f), reg(y0_f), reg(x1_f), reg(y1_f));
             let sb = SweepBox::new(ax, ay, bx, by, cx, cy, dx, dy).expect("in range");
             let (rx, ry) = remap(ax, ay, bx, by, cx, cy, dx, dy, x1, y1);
             let hit = intersect(cx, cy, dx, dy, reg(rx), reg(ry), x0, y0);
-            if sb.misses(x0, y0, x1, y1) {
+            if sb.misses(x0_f, y0_f, x1_f, y1_f) {
                 skipped += 1;
                 assert!(
                     hit.is_none(),
@@ -1824,5 +2231,98 @@ mod tests {
             }
         }
         assert!(skipped > 20_000 && hits > 5_000, "{skipped} {hits}");
+    }
+
+    /// [`QueryBox::misses_moving`] and [`QueryBox::misses_unextended`] never skip a line that
+    /// `search_remap` would cross (across all four surfaces, normal and degenerate prev lines,
+    /// ceiling extensions, and floor y-offsets).
+    #[test]
+    fn moving_query_box_never_skips_remap_hits() {
+        let mut x = 0x517C_C1B7_2722_0A95u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut coord = |scale: f32| (next() % 2_000_001) as f32 / 1_000_000.0 * scale - scale;
+        let (mut skipped_moving, mut hits_moving) = (0usize, 0usize);
+        for i in 0..200_000 {
+            let scale = [3.0, 12.0, 60.0][i % 3];
+            let (ax, ay) = (coord(scale), coord(scale));
+            let (bx, by) = (coord(scale), coord(scale));
+            let (a0x, a0y) = (coord(scale), coord(scale));
+            let (a1x, a1y) = if i % 6 == 0 {
+                (coord(scale), a0y)
+            } else if i % 6 == 1 {
+                (a0x, coord(scale))
+            } else {
+                (coord(scale), coord(scale))
+            };
+            let (p0x, p0y, p1x, p1y) = if i % 7 == 0 {
+                // Degenerate prev segment (abs <= 0.0001).
+                (a0x, a0y, a0x + coord(0.005), a0y + coord(0.005))
+            } else {
+                // Line moved by up to a few units.
+                (
+                    a0x + coord(4.0),
+                    a0y + coord(4.0),
+                    a1x + coord(4.0),
+                    a1y + coord(4.0),
+                )
+            };
+            let surface = [
+                Surface::Floor,
+                Surface::Ceiling,
+                Surface::LeftWall,
+                Surface::RightWall,
+            ][i % 4];
+            let yo = if matches!(surface, Surface::Floor) {
+                [0.0, 1.5, -2.5][i / 4 % 3]
+            } else {
+                0.0
+            };
+            let q = QueryBox::new(ax, ay, bx, by, yo).expect("in range");
+            let extended = matches!(surface, Surface::Ceiling);
+            let (x0, y0, x1, y1) = match surface {
+                Surface::Floor => (
+                    reg(a0x),
+                    fp::fadds(reg(yo), reg(a0y)),
+                    reg(a1x),
+                    fp::fadds(reg(yo), reg(a1y)),
+                ),
+                Surface::Ceiling => {
+                    let (x0, y0, x1, y1) = extend_ends((a0x, a0y), (a1x, a1y), true, true);
+                    (reg(x0), reg(y0), reg(x1), reg(y1))
+                }
+                Surface::LeftWall | Surface::RightWall => (reg(a0x), reg(a0y), reg(a1x), reg(a1y)),
+            };
+            let (rx, ry) = remap(
+                reg(p0x),
+                reg(p0y),
+                reg(p1x),
+                reg(p1y),
+                x0,
+                y0,
+                x1,
+                y1,
+                reg(ax),
+                reg(ay),
+            );
+            let hit = surface.cross(x0, y0, x1, y1, reg(rx), reg(ry), reg(bx), reg(by));
+            if q.misses_moving(a0x, a0y, a1x, a1y, p0x, p0y, p1x, p1y, extended) {
+                skipped_moving += 1;
+                assert!(
+                    hit.is_none(),
+                    "misses_moving skipped hit on case {i} ({surface:?}): {hit:?}"
+                );
+            } else if hit.is_some() {
+                hits_moving += 1;
+            }
+        }
+        assert!(
+            skipped_moving > 40_000 && hits_moving > 5_000,
+            "{skipped_moving} {hits_moving}"
+        );
     }
 }

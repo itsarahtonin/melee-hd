@@ -47,7 +47,8 @@ pub const RENDER_SHADOW: u32 = 1 << 26;
 const RENDER_SPECULAR: u32 = 1 << 3;
 /// A joint's billboard kind (`JOBJ_BILLBOARD_FIELD`): plain, vertical, horizontal, rotating.
 const BILLBOARD_FIELD: u32 = 0xE00;
-const BILLBOARDS: [u32; 5] = [0, 0x200, 0x400, 0x600, 0x800];
+/// Maximum valid billboard kind (0, 0x200, 0x400, 0x600, 0x800).
+const BILLBOARD_MAX: u32 = 0x800;
 /// `POBJ_CULLFRONT | POBJ_CULLBACK`: a shape culled both ways isn't drawn at all.
 const CULL_BOTH: u16 = 3 << 14;
 /// A light's GX object needs loading (`LOBJ_DIFF_DIRTY`, `LOBJ_SPEC_DIRTY`).
@@ -680,15 +681,20 @@ pub fn jobj_disp_dobj(
     // The position matrix (`HSD_JObjMakePositionMtx`) is the presentation's, but an unknown
     // billboard kind panics there.
     assert!(
-        BILLBOARDS.contains(&(flags & BILLBOARD_FIELD)),
+        (flags & BILLBOARD_FIELD) <= BILLBOARD_MAX,
         "unkown type of billboard."
     );
     if objs.jobjs[j].class == super::heap::Class::FtJObj {
         objs.display.push(Draw::FighterJoint { jobj: j, vmtx });
     }
-    for pass in [TRSP_OPA, TRSP_TEXEDGE, TRSP_XLU] {
-        if bits & (pass << JOBJ_TRSP_SHIFT) != 0 {
-            jobj_disp_sub(objs, data, j, vmtx, pass, rendermode);
+    let pass_bits = (bits >> JOBJ_TRSP_SHIFT) & (TRSP_OPA | TRSP_TEXEDGE | TRSP_XLU);
+    if pass_bits.is_power_of_two() {
+        jobj_disp_sub(objs, data, j, vmtx, pass_bits, rendermode);
+    } else {
+        for pass in [TRSP_OPA, TRSP_TEXEDGE, TRSP_XLU] {
+            if pass_bits & pass != 0 {
+                jobj_disp_sub(objs, data, j, vmtx, pass, rendermode);
+            }
         }
     }
 }
@@ -775,9 +781,11 @@ fn material_setup(objs: &mut Objects, data: &Archives, m: MObjId) {
                 objs.display.item_flags_named = Some(f);
                 objs.display.draws.push(Draw::ItemFlags(f));
             }
-            mobj::setup(objs, m);
+            let has_special = mobj::setup_checking_coords(objs, m);
             super::export::tlut_names(objs, data);
-            texture_matrices(objs, data, m);
+            if has_special {
+                texture_matrices(objs, data, m);
+            }
             setup_channel_mode(objs, m);
         }
         MObjClass::Fighter => fighter_material(objs, data, m),
@@ -826,19 +834,23 @@ fn fighter_material(objs: &mut Objects, data: &Archives, m: MObjId) {
     if let Some(t) = fm.refract {
         // `lbRefract_80022998`: the chain's screen copy is a shadow-coordinate texture, so its
         // setup brings the current camera's inverse view matrix up to date.
-        tobj::setup(&mut objs.tobjs, Some(t));
+        let has_special = tobj::setup_checking_coords(&mut objs.tobjs, Some(t));
         super::export::tlut_names(objs, data);
-        let mut next = Some(t);
-        while let Some(t) = next {
-            next = objs.tobjs[t].next;
-            texture_matrix(objs, data, t);
+        if has_special {
+            let mut next = Some(t);
+            while let Some(t) = next {
+                next = objs.tobjs[t].next;
+                texture_matrix(objs, data, t);
+            }
         }
         return;
     }
     let m = fm.swapped.unwrap_or(m);
-    mobj::setup(objs, m);
+    let has_special = mobj::setup_checking_coords(objs, m);
     super::export::tlut_names(objs, data);
-    texture_matrices(objs, data, m);
+    if has_special {
+        texture_matrices(objs, data, m);
+    }
     let rendermode = objs.mobjs[m].rendermode | if fm.translucent { RENDER_XLU } else { 0 };
     let texp = fm.overlay_light && rendermode & RENDER_XLU == 0 && !fm.flags.outline;
     if texp || !fm.overlay_light {
@@ -954,20 +966,7 @@ pub fn pobj_disp(
                 jobj::setup_matrix(objs, data, Some(s));
             }
         }
-        pobj::ENVELOPE => {
-            // Lent out while the joints are set up, which reads no shape; swap in `Skin(None)`
-            // instead of `EnvelopeList::default()` so no empty `Shared` Arc is allocated per draw.
-            let Binding::Envelopes(envs) =
-                std::mem::replace(&mut objs.pobjs[p].u, Binding::Skin(None))
-            else {
-                panic!("an enveloped shape without envelopes");
-            };
-            setup_envelopes(objs, data, j, &envs);
-            let old = std::mem::replace(&mut objs.pobjs[p].u, Binding::Envelopes(envs));
-            if matches!(old, Binding::Skin(None)) {
-                std::mem::forget(old);
-            }
-        }
+        pobj::ENVELOPE => setup_envelopes(objs, data, j, p),
         pobj::SHAPEANIM => shape_anim_buffers(objs, data, p),
         _ => {}
     }
@@ -1056,7 +1055,7 @@ fn find_skeleton(objs: &Objects, j: JObjId) -> Option<JObjId> {
 /// brought up to date, one joint for a full weight, every joint of a blend. The matrices
 /// themselves go to GX; reading a missing envelope matrix fails as the original's null read
 /// would.
-fn setup_envelopes(objs: &mut Objects, data: &Archives, j: JObjId, envs: &pobj::EnvelopeList) {
+fn setup_envelopes(objs: &mut Objects, data: &Archives, j: JObjId, p: PObjId) {
     // `_HSD_mkEnvelopeModelNodeMtx`.
     let relative = if objs.jobjs[j].flags & jobj::SKELETON_ROOT != 0 {
         false
@@ -1070,25 +1069,63 @@ fn setup_envelopes(objs: &mut Objects, data: &Archives, j: JObjId, envs: &pobj::
         }
         true
     };
-    let joints = envs.joints();
-    let mut start = 0usize;
-    for &end in envs.ends_slice().iter().take(ENVELOPE_MAX) {
-        let end = usize::from(end);
-        let env = &joints[start..end];
-        start = end;
-        let first = env.first().expect("an empty envelope");
-        if first.weight >= 1.0 {
-            jobj::setup_matrix(objs, data, first.jobj);
-            if relative {
-                let e = first.jobj.expect("an envelope without its joint");
-                assert!(objs.jobjs[e].has_envelopemtx(), "no envelope matrix");
+    // Borrow `pobjs` and `jobjs` simultaneously in the common case where every envelope joint
+    // is already clean; only release the borrow to run `setup_matrix_sub` if a joint is dirty.
+    let mut env_idx = 0usize;
+    let mut joint_off = 0usize;
+    loop {
+        let dirty = {
+            let Binding::Envelopes(envs) = &objs.pobjs[p].u else {
+                panic!("an enveloped shape without envelopes");
+            };
+            let joints = envs.joints();
+            let ends = envs.ends_slice();
+            let limit = ends.len().min(ENVELOPE_MAX);
+            let mut start = if env_idx == 0 {
+                0
+            } else {
+                usize::from(ends[env_idx - 1])
+            };
+            let mut found_dirty = None;
+            while env_idx < limit {
+                let end = usize::from(ends[env_idx]);
+                let env = &joints[start..end];
+                let first = env.first().expect("an empty envelope");
+                if first.weight >= 1.0 {
+                    if let Some(e) = first.jobj {
+                        if objs.jobjs[e].mtx_is_dirty() {
+                            found_dirty = Some(e);
+                            break;
+                        }
+                        if relative {
+                            assert!(objs.jobjs[e].has_envelopemtx(), "no envelope matrix");
+                        }
+                    } else if relative {
+                        panic!("an envelope without its joint");
+                    }
+                } else {
+                    while joint_off < env.len() {
+                        let jp = env[joint_off].jobj.expect("an envelope without its joint");
+                        if objs.jobjs[jp].mtx_is_dirty() {
+                            found_dirty = Some(jp);
+                            break;
+                        }
+                        assert!(objs.jobjs[jp].has_envelopemtx(), "no envelope matrix");
+                        joint_off += 1;
+                    }
+                    if found_dirty.is_some() {
+                        break;
+                    }
+                    joint_off = 0;
+                }
+                start = end;
+                env_idx += 1;
             }
-        } else {
-            for e in env {
-                let jp = e.jobj.expect("an envelope without its joint");
-                jobj::setup_matrix(objs, data, Some(jp));
-                assert!(objs.jobjs[jp].has_envelopemtx(), "no envelope matrix");
-            }
+            found_dirty
+        };
+        match dirty {
+            Some(jp) => jobj::setup_matrix_sub(objs, data, jp),
+            None => break,
         }
     }
 }

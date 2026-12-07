@@ -368,6 +368,7 @@ fn known<T: Copy>(v: Option<T>, what: &str) -> T {
 }
 
 impl SisLib {
+    #[inline]
     fn sis_u8(&self, data: &Archives, p: SisPtr) -> u8 {
         match p {
             SisPtr::Arena(a) => self.byte(a),
@@ -375,8 +376,17 @@ impl SisLib {
         }
     }
 
+    #[inline]
     fn sis_u16(&self, data: &Archives, p: SisPtr) -> u16 {
-        u16::from_be_bytes([self.sis_u8(data, p), self.sis_u8(data, add(p, 1))])
+        match p {
+            SisPtr::Arena(a) => {
+                let i = a as usize;
+                u16::from_be_bytes([self.arena[i], self.arena[i + 1]])
+            }
+            SisPtr::Data(d) if self.written.is_empty() => data.u16(d),
+            SisPtr::Static(a) => self.static_u16(a),
+            _ => u16::from_be_bytes([self.sis_u8(data, p), self.sis_u8(data, add(p, 1))]),
+        }
     }
 
     /// A jump's target (`SIS_GET_JUMP_TARGET`): a pointer in the string, which only an
@@ -610,11 +620,15 @@ impl SisLib {
     }
 
     /// Clears the state stack above its top.
+    #[inline]
     fn clear_stack_above(&mut self, t: TextId) {
         let tx = self.text(t);
         let st = tx.state_stack.expect("a text's state stack");
-        for i in u32::from(tx.state_stack_used)..u32::from(tx.state_stack_capacity) {
-            self.set_byte(st + i, 0);
+        let lo = (st + u32::from(tx.state_stack_used)) as usize;
+        let hi = (st + u32::from(tx.state_stack_capacity)) as usize;
+        if lo < hi {
+            self.arena[lo..hi].fill(0);
+            self.mark(lo as u32, (hi - lo) as u32, true);
         }
     }
 
@@ -623,14 +637,20 @@ impl SisLib {
     /// state and stack are as they were after (a grown stack stays grown).
     #[doc(alias = "HSD_SisLib_803A8134")]
     pub fn measure_line(&mut self, data: &Archives, t: TextId, cursor: SisPtr) -> (f32, f32) {
-        let tx = self.text(t);
+        let ti = self.texts.index_of(&t.0).expect("a live text");
+        let tx = self.texts.value_at(ti);
         let (saved_scale, saved_spacing) = (known(tx.scale, "scale"), known(tx.spacing, "spacing"));
+        let mut scale = saved_scale;
+        let mut spacing_x = saved_spacing[0];
         let mut kerning = known(tx.kerning, "kerning") != 0;
         let saved_used = tx.state_stack_used;
+        let has_alloc = tx.alloc_data.is_some();
         let font = tx.font;
         let mut w = 0.0f32;
         let mut h = mem(fp::fmuls(32.0, reg(saved_scale[1])));
         let mut c = cursor;
+        #[cfg(target_arch = "x86_64")]
+        let hw_fast = fp::hw_fma_fast();
         loop {
             let op = self.sis_u8(data, c);
             match op {
@@ -654,27 +674,31 @@ impl SisLib {
                     let x = self.sis_u16(data, add(c, 1));
                     let y = self.sis_u16(data, add(c, 3));
                     let s = [x, y].map(|v| mem(fp::fmuls(to_f(i32::from(v)), 1.0 / 256.0)));
-                    self.text_mut(t).scale = Some(s);
+                    self.texts.value_at_mut(ti).scale = Some(s);
+                    scale = s;
                     c = add(c, 4);
                 }
                 15 => {
                     self.pop_state(t, 0x83);
+                    scale = known(self.texts.value_at(ti).scale, "scale");
                 }
                 6 => c = add(c, 4),
                 10 => {
-                    if self.text(t).alloc_data.is_none() || !kerning {
+                    if !has_alloc || !kerning {
                         self.push_state(t, c, 0x81);
                         let x = self.sis_u16(data, add(c, 1)) as i16;
-                        let tx = self.text_mut(t);
+                        let tx = self.texts.value_at_mut(ti);
                         let mut sp = known(tx.spacing, "spacing");
                         sp[0] = mem(fp::fmuls(to_f(i32::from(x)), 1.0 / 256.0));
                         tx.spacing = Some(sp);
+                        spacing_x = sp[0];
                     }
                     c = add(c, 4);
                 }
                 11 => {
-                    if self.text(t).alloc_data.is_none() || !kerning {
+                    if !has_alloc || !kerning {
                         self.pop_state(t, 0x81);
+                        spacing_x = known(self.texts.value_at(ti).spacing, "spacing")[0];
                     }
                 }
                 12 => c = add(c, 3),
@@ -682,22 +706,25 @@ impl SisLib {
                 22 => kerning = true,
                 23 => kerning = false,
                 26 | 0x20.. => {
-                    let tx = self.text(t);
-                    let (scale, spacing) = (known(tx.scale, "scale"), known(tx.spacing, "spacing"));
                     let advance = if op == 26 { 16.0 } else { 32.0 };
-                    w = mem(fp::fmadds(
-                        reg(scale[0]),
-                        fp::fadds(advance, reg(spacing[0])),
-                        reg(w),
-                    ));
-                    if op != 26 && kerning {
+                    let bearings = (op != 26 && kerning).then(|| {
                         let code = self.sis_u16(data, c);
-                        let (l, r) = self.metrics(data, font, code);
-                        w = mem(fp::fnmsubs(reg(scale[0]), to_f(l + r - 2), reg(w)));
+                        self.metrics(data, font, code)
+                    });
+                    #[cfg(target_arch = "x86_64")]
+                    if hw_fast {
+                        // SAFETY: `hw_fast` checked `fp::hw_fma_fast()`.
+                        (w, h) = unsafe {
+                            measure_advance_hw(w, h, scale, spacing_x, advance, bearings)
+                        };
+                    } else {
+                        (w, h) =
+                            measure_advance_portable(w, h, scale, spacing_x, advance, bearings);
                     }
-                    let lh = fp::fmuls(32.0, reg(scale[1]));
-                    if reg(h) < lh {
-                        h = mem(lh);
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        (w, h) =
+                            measure_advance_portable(w, h, scale, spacing_x, advance, bearings);
                     }
                     if op != 26 {
                         c = add(c, 1);
@@ -707,9 +734,8 @@ impl SisLib {
             }
             c = add(c, 1);
         }
-        let tx = self.text(t);
-        w = mem(fp::fsubs(reg(w), reg(known(tx.spacing, "spacing")[0])));
-        let tx = self.text_mut(t);
+        w = mem(fp::fsubs(reg(w), reg(spacing_x)));
+        let tx = self.texts.value_at_mut(ti);
         tx.scale = Some(saved_scale);
         let mut sp = known(tx.spacing, "spacing");
         sp[0] = saved_spacing[0];
@@ -761,8 +787,9 @@ impl SisLib {
     }
 
     fn layout_text_inner(&mut self, data: &Archives, t: TextId, mut out: Option<&mut TextDraw>) {
+        let ti = self.texts.index_of(&t.0).expect("a live text");
         let (pos, font_size, box_size, bg_color, clips, clip_margins, has_alloc, sis_buffer) = {
-            let tx = self.text(t);
+            let tx = self.texts.value_at(ti);
             (
                 tx.pos,
                 tx.font_size,
@@ -801,7 +828,7 @@ impl SisLib {
             None
         };
         if has_alloc {
-            let tx = self.text_mut(t);
+            let tx = self.texts.value_at_mut(ti);
             tx.spacing = Some(tx.default_spacing);
             tx.alignment = Some(tx.default_alignment);
             tx.kerning = Some(tx.default_kerning);
@@ -812,7 +839,7 @@ impl SisLib {
         // started line's drawing reads.
         let mut lh = 0.0f32;
         'restart: loop {
-            let tx = self.text_mut(t);
+            let tx = self.texts.value_at_mut(ti);
             tx.current_height = Some(0.0);
             let mut line_started = false;
             let saved_scale = known(tx.scale, "scale");
@@ -826,13 +853,13 @@ impl SisLib {
             let mut skip = known(tx.typed_count, "typed count");
             let saved_used = tx.state_stack_used;
             loop {
-                let tx = self.text(t);
+                let tx = self.texts.value_at(ti);
                 let at_typed = known(tx.typing_cursor, "typing cursor") == Some(c);
                 if at_typed && known(tx.typing_stop, "typing stop") != 0 {
                     break;
                 }
                 if at_typed && known(tx.typing_delay, "typing delay") != 0 {
-                    let tx = self.text_mut(t);
+                    let tx = self.texts.value_at_mut(ti);
                     tx.typing_delay = Some(known(tx.typing_delay, "typing delay") - 1);
                     break;
                 }
@@ -841,7 +868,7 @@ impl SisLib {
                     if skip != 0 {
                         skip -= 1;
                     } else {
-                        let tx = s.text_mut(t);
+                        let tx = s.texts.value_at_mut(ti);
                         tx.typed_count = Some(known(tx.typed_count, "typed count").wrapping_add(1));
                         match delay {
                             Some(d) => tx.typing_delay = Some(d),
@@ -858,7 +885,7 @@ impl SisLib {
                     },
                     1 | 2 => {
                         if op == 1 {
-                            let tx = self.text_mut(t);
+                            let tx = self.texts.value_at_mut(ti);
                             tx.typing_cursor = Some(None);
                             tx.active_color = Some(tx.text_color);
                             tx.scale = Some(tx.default_scale);
@@ -874,13 +901,13 @@ impl SisLib {
                             self.clear_stack_above(t);
                         }
                         c = add(c, 1);
-                        let tx = self.text_mut(t);
+                        let tx = self.texts.value_at_mut(ti);
                         tx.typed_count = Some(0);
                         tx.sis_buffer = Some(c);
                         continue 'restart;
                     }
                     3 => {
-                        let tx = self.text(t);
+                        let tx = self.texts.value_at(ti);
                         let (scale, spacing) =
                             (known(tx.scale, "scale"), known(tx.spacing, "spacing"));
                         if !line_started {
@@ -890,7 +917,7 @@ impl SisLib {
                         let inner = fp::fmadds(reg(scale[1]), reg(spacing[1]), reg(lh));
                         let h = known(tx.current_height, "height");
                         let h = mem(fp::fmadds(fy, inner, reg(h)));
-                        self.text_mut(t).current_height = Some(h);
+                        self.texts.value_at_mut(ti).current_height = Some(h);
                         typed(self, Some(u32::from(char_delay)), add(c, 1));
                     }
                     4 => typed(self, None, add(c, 1)),
@@ -910,7 +937,7 @@ impl SisLib {
                         lh = h;
                         let xo = to_f(i32::from(self.sis_u16(data, add(c, 1)) as i16));
                         let y = self.sis_u16(data, add(c, 3)) as i16;
-                        let tx = self.text_mut(t);
+                        let tx = self.texts.value_at_mut(ti);
                         let line_scale = if known(tx.fitting, "fitting") == 1 && bx < reg(w) {
                             mem(fp::fdivs(bx, reg(w)))
                         } else {
@@ -933,24 +960,24 @@ impl SisLib {
                         continue;
                     }
                     10 => {
-                        if self.text(t).alloc_data.is_none() || saved_kerning == 0 {
+                        if !has_alloc || saved_kerning == 0 {
                             self.push_state(t, c, SCALE);
                             let x = self.sis_u16(data, add(c, 1)) as i16;
                             let y = self.sis_u16(data, add(c, 3)) as i16;
                             let s = [x, y].map(|v| mem(fp::fmuls(to_f(i32::from(v)), 1.0 / 256.0)));
-                            self.text_mut(t).spacing = Some(s);
+                            self.texts.value_at_mut(ti).spacing = Some(s);
                         }
                         c = add(c, 4);
                     }
                     11 => {
-                        if self.text(t).alloc_data.is_none() || saved_kerning == 0 {
+                        if !has_alloc || saved_kerning == 0 {
                             self.pop_state(t, SCALE.into());
                         }
                     }
                     12 => {
                         self.push_state(t, c, COLOR);
                         let rgb = [1, 2, 3].map(|i| self.sis_u8(data, add(c, i)));
-                        let tx = self.text_mut(t);
+                        let tx = self.texts.value_at_mut(ti);
                         let mut col = known(tx.active_color, "color");
                         col[..3].copy_from_slice(&rgb);
                         tx.active_color = Some(col);
@@ -964,7 +991,7 @@ impl SisLib {
                         let x = self.sis_u16(data, add(c, 1));
                         let y = self.sis_u16(data, add(c, 3));
                         let s = [x, y].map(|v| mem(fp::fmuls(to_f(i32::from(v)), 1.0 / 256.0)));
-                        self.text_mut(t).scale = Some(s);
+                        self.texts.value_at_mut(ti).scale = Some(s);
                         c = add(c, 4);
                     }
                     15 => {
@@ -972,7 +999,7 @@ impl SisLib {
                     }
                     16 | 18 | 20 => {
                         self.push_state(t, c, ALIGNMENT);
-                        self.text_mut(t).alignment = Some(match op {
+                        self.texts.value_at_mut(ti).alignment = Some(match op {
                             16 => 1,
                             18 => 0,
                             _ => 2,
@@ -981,10 +1008,10 @@ impl SisLib {
                     17 | 19 | 21 => {
                         self.pop_state(t, ALIGNMENT.into());
                     }
-                    22 => self.text_mut(t).kerning = Some(1),
-                    23 => self.text_mut(t).kerning = Some(0),
-                    24 => self.text_mut(t).fitting = Some(1),
-                    25 => self.text_mut(t).fitting = Some(0),
+                    22 => self.texts.value_at_mut(ti).kerning = Some(1),
+                    23 => self.texts.value_at_mut(ti).kerning = Some(0),
+                    24 => self.texts.value_at_mut(ti).fitting = Some(1),
+                    25 => self.texts.value_at_mut(ti).fitting = Some(0),
                     26 => {
                         if !line_started {
                             line_started = true;
@@ -992,7 +1019,7 @@ impl SisLib {
                             lh = h;
                             self.fit_line(t, w);
                         }
-                        let tx = self.text_mut(t);
+                        let tx = self.texts.value_at_mut(ti);
                         let (scale, spacing) =
                             (known(tx.scale, "scale"), known(tx.spacing, "spacing"));
                         let cw = known(tx.current_width, "width");
@@ -1014,7 +1041,7 @@ impl SisLib {
                             self.fit_line(t, w);
                         }
                         let code = self.sis_u16(data, c);
-                        let glyph = self.lay_glyph(data, t, code, lh, clip, out.is_some());
+                        let glyph = self.lay_glyph(data, ti, code, lh, clip, out.is_some());
                         if let (Some(out), Some(g)) = (out.as_deref_mut(), glyph) {
                             out.glyphs.push(g);
                         }
@@ -1026,7 +1053,7 @@ impl SisLib {
                 c = add(c, 1);
             }
             // `render_done`.
-            let tx = self.text_mut(t);
+            let tx = self.texts.value_at_mut(ti);
             let mut col = known(tx.active_color, "color");
             col[..3].copy_from_slice(&saved_color[..3]);
             tx.active_color = Some(col);
@@ -1046,35 +1073,45 @@ impl SisLib {
     fn lay_glyph(
         &mut self,
         data: &Archives,
-        t: TextId,
+        ti: usize,
         code: u16,
         lh: f32,
         clip: Option<[f64; 4]>,
         draw: bool,
     ) -> Option<Glyph> {
-        let tx: &Text = self.text(t);
+        let tx: &Text = self.texts.value_at(ti);
         let (scale, spacing) = (known(tx.scale, "scale"), known(tx.spacing, "spacing"));
         let kerning = known(tx.kerning, "kerning") != 0;
         let cw = known(tx.current_width, "width");
         let ch = known(tx.current_height, "height");
         let line_scale = known(tx.line_scale, "line scale");
-        let (fx, fy) = (reg(tx.font_size[0]), reg(tx.font_size[1]));
+        let (pos_x, pos_y) = (tx.pos.x, tx.pos.y);
+        let (fs_x, fs_y) = (tx.font_size[0], tx.font_size[1]);
         let color = known(tx.active_color, "color");
         let font = tx.font;
         let bearings = kerning.then(|| self.metrics(data, font, code));
+        #[cfg(target_arch = "x86_64")]
+        if fp::hw_fma_fast() {
+            // SAFETY: `hw_fma_fast()` verifies AVX2 + FMA3 and `FpMode::Hardware`.
+            let (quad, next_cw) = unsafe {
+                lay_glyph_hw(
+                    code, scale, spacing, cw, ch, line_scale, pos_x, pos_y, fs_x, fs_y, lh, color,
+                    bearings, clip, draw,
+                )
+            };
+            self.texts.value_at_mut(ti).current_width = Some(next_cw);
+            return quad;
+        }
+        let (fx, fy) = (reg(fs_x), reg(fs_y));
         let quad = if draw {
-            let mut gx = fp::fmadds(reg(cw), fx, reg(tx.pos.x));
+            let mut gx = fp::fmadds(reg(cw), fx, reg(pos_x));
             if let Some((l, _)) = bearings {
                 gx = fp::fnmsubs(fx, fp::fmuls(reg(scale[0]), to_f(l - 1)), gx);
             }
             let size = fp::fmuls(32.0, reg(scale[1]));
             let wide = fp::fmuls(fp::fmuls(32.0, reg(scale[0])), fx);
             let mut right = fp::fmadds(reg(line_scale), wide, gx);
-            let mut top = fp::fmadds(
-                fy,
-                fp::fsubs(reg(lh), size),
-                fp::fadds(reg(tx.pos.y), reg(ch)),
-            );
+            let mut top = fp::fmadds(fy, fp::fsubs(reg(lh), size), fp::fadds(reg(pos_y), reg(ch)));
             let gh = fp::fmuls(size, fy);
             let mut bottom = fp::fadds(top, gh);
             let mut uv = [0.0, 0.0, 1.0, 1.0];
@@ -1127,7 +1164,154 @@ impl SisLib {
                 cw,
             );
         }
-        self.text_mut(t).current_width = Some(mem(cw));
+        self.texts.value_at_mut(ti).current_width = Some(mem(cw));
         quad
     }
+}
+
+#[inline]
+fn measure_advance_portable(
+    mut w: f32,
+    mut h: f32,
+    scale: [f32; 2],
+    spacing_x: f32,
+    advance: f64,
+    bearings: Option<(i32, i32)>,
+) -> (f32, f32) {
+    w = mem(fp::fmadds(
+        reg(scale[0]),
+        fp::fadds(advance, reg(spacing_x)),
+        reg(w),
+    ));
+    if let Some((l, r)) = bearings {
+        w = mem(fp::fnmsubs(reg(scale[0]), to_f(l + r - 2), reg(w)));
+    }
+    let lh = fp::fmuls(32.0, reg(scale[1]));
+    if reg(h) < lh {
+        h = mem(lh);
+    }
+    (w, h)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn measure_advance_hw(
+    w: f32,
+    h: f32,
+    scale: [f32; 2],
+    spacing_x: f32,
+    advance: f64,
+    bearings: Option<(i32, i32)>,
+) -> (f32, f32) {
+    let sx = reg(scale[0]);
+    let mut w = fp::hw::fmadds_c32(sx, fp::hw::fadds(advance, reg(spacing_x)), reg(w));
+    if let Some((l, r)) = bearings {
+        w = fp::hw::fnmsubs_c32(sx, fp::hw::frsp(f64::from(l + r - 2)), w);
+    }
+    let lh = fp::hw::fmuls_c32(32.0, reg(scale[1]));
+    let h = if reg(h) < lh {
+        fp::hw::mem_single_hw(lh)
+    } else {
+        h
+    };
+    (fp::hw::mem_single_hw(w), h)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn lay_glyph_hw(
+    code: u16,
+    scale: [f32; 2],
+    spacing: [f32; 2],
+    cw_in: f32,
+    ch: f32,
+    line_scale: f32,
+    pos_x: f32,
+    pos_y: f32,
+    fs_x: f32,
+    fs_y: f32,
+    lh: f32,
+    color: [u8; 4],
+    bearings: Option<(i32, i32)>,
+    clip: Option<[f64; 4]>,
+    draw: bool,
+) -> (Option<Glyph>, f32) {
+    let (sx, sy) = (reg(scale[0]), reg(scale[1]));
+    let ls = reg(line_scale);
+    let quad = if draw {
+        let (fx, fy) = (reg(fs_x), reg(fs_y));
+        let mut gx = fp::hw::fmadds_c32(reg(cw_in), fx, reg(pos_x));
+        if let Some((l, _)) = bearings {
+            gx = fp::hw::fnmsubs_c32(
+                fx,
+                fp::hw::fmuls_c32(sx, fp::hw::frsp(f64::from(l - 1))),
+                gx,
+            );
+        }
+        let size = fp::hw::fmuls_c32(32.0, sy);
+        let wide = fp::hw::fmuls_c32(fp::hw::fmuls_c32(32.0, sx), fx);
+        let mut right = fp::hw::fmadds_c32(ls, wide, gx);
+        let mut top = fp::hw::fmadds_c32(
+            fy,
+            fp::hw::fsubs(reg(lh), size),
+            fp::hw::fadds(reg(pos_y), reg(ch)),
+        );
+        let gh = fp::hw::fmuls_c32(size, fy);
+        let mut bottom = fp::hw::fadds(top, gh);
+        let mut uv = [0.0, 0.0, 1.0, 1.0];
+        let mut glyph = Some(());
+        if let Some([min_x, min_y, max_x, max_y]) = clip {
+            if min_x > right || max_x < gx || min_y > bottom || max_y < top {
+                glyph = None;
+            } else {
+                if min_x > gx {
+                    let d = fp::hw::fsubs(min_x, gx);
+                    uv[0] = fp::hw::fdivs_f32(d, wide);
+                    gx = fp::hw::fadds(gx, d);
+                }
+                if max_x < right {
+                    let d = fp::hw::fsubs(right, max_x);
+                    uv[2] = fp::hw::fsubs_f32(1.0, fp::hw::fdivs(d, wide));
+                    right = fp::hw::fsubs(right, d);
+                }
+                if min_y > top {
+                    let d = fp::hw::fsubs(min_y, top);
+                    uv[1] = fp::hw::fdivs_f32(d, gh);
+                    top = fp::hw::fadds(top, d);
+                }
+                if max_y < bottom {
+                    let d = fp::hw::fsubs(bottom, max_y);
+                    uv[3] = fp::hw::fsubs_f32(1.0, fp::hw::fdivs(d, gh));
+                    bottom = fp::hw::fsubs(bottom, d);
+                }
+            }
+        }
+        glyph.map(|()| Glyph {
+            code,
+            rect: [
+                fp::hw::mem_single_hw(gx),
+                fp::hw::mem_single_hw(top),
+                fp::hw::mem_single_hw(right),
+                fp::hw::mem_single_hw(bottom),
+            ],
+            uv,
+            color,
+        })
+    } else {
+        None
+    };
+    let mut cw = fp::hw::fmadds_c32(
+        ls,
+        fp::hw::fmuls_c32(sx, fp::hw::fadds(32.0, reg(spacing[0]))),
+        reg(cw_in),
+    );
+    if let Some((l, r)) = bearings {
+        cw = fp::hw::fnmsubs_c32(
+            ls,
+            fp::hw::fmuls_c32(sx, fp::hw::frsp(f64::from(l + r - 2))),
+            cw,
+        );
+    }
+    (quad, fp::hw::mem_single_hw(cw))
 }

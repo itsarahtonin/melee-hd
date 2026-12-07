@@ -962,6 +962,9 @@ pub fn add_anim(objs: &mut Objects, data: &Archives, t: Option<TObjId>, texanim:
         jobj::remove_aobj(objs, Some(a));
     }
     let a = jobj::load_aobj(objs, data, data.ptr(ta.at(8)));
+    if a.is_some() {
+        objs.dobj_anim_epoch.bump();
+    }
     free_tluttbl(&objs.tobjs, t);
     let o = &mut objs.tobjs[t];
     o.aobj = a;
@@ -1137,11 +1140,23 @@ pub fn anim(objs: &mut Objects, data: &Archives, t: Option<TObjId>) {
 /// [`anim`] for each TObj of a chain, `HSD_TObjAnimAll`.
 #[doc(alias = "HSD_TObjAnimAll")]
 pub fn anim_all(objs: &mut Objects, data: &Archives, t: Option<TObjId>) {
+    let _ = anim_all_tracked(objs, data, t);
+}
+
+/// [`anim_all`], returning whether any TObj in the chain has an attached `AObj`.
+#[inline]
+pub(crate) fn anim_all_tracked(objs: &mut Objects, data: &Archives, t: Option<TObjId>) -> bool {
     let mut cur = t;
+    let mut any = false;
     while let Some(t) = cur {
-        anim(objs, data, Some(t));
+        if let Some(a) = objs.tobjs[t].aobj {
+            any = true;
+            let mut up = |objs: &mut Objects, ty: u8, v: Value| update(objs, data, t, ty, v);
+            aobj::interpret_fn(objs, data, a, &mut up);
+        }
         cur = objs.tobjs[t].next;
     }
+    any
 }
 
 /// The TObj after `from` (or the first of [`TObjs::head`]) whose coordinates are generated as
@@ -1226,13 +1241,139 @@ pub fn setup_mtx(tobjs: &mut TObjs, t: TObjId) {
 /// toon and one bump texture; the others past the hardware's eight maps get none.
 /// Returns how many coordinates it used, `HSD_TObjAssignResources`.
 #[doc(alias = "HSD_TObjAssignResources")]
+#[inline]
 pub fn assign_resources(tobjs: &mut TObjs, top: Option<TObjId>) -> u32 {
-    if top.is_none() {
-        return 0;
+    assign_resources_inner(tobjs, top).0
+}
+
+/// [`assign_resources`], also reporting whether any mapped non-toon texture has a dirty matrix
+/// and whether any mapped texture uses shadow or highlight coordinates.
+fn assign_resources_inner(tobjs: &mut TObjs, top: Option<TObjId>) -> (u32, bool, bool) {
+    let Some(first) = top else {
+        return (0, false, false);
+    };
+    let o = &mut tobjs[first];
+    if o.next.is_none() {
+        let flags = o.flags;
+        let c = flags & COORD_MASK;
+        if c == COORD_TOON {
+            o.id = 0;
+            o.coord = 0;
+            return (1, false, false);
+        }
+        let dirty = flags & MTX_DIRTY != 0;
+        let special = matches!(c, COORD_SHADOW | COORD_HILIGHT);
+        if flags & BUMP != 0 {
+            o.id = 0;
+            o.mtxid = GX_TEXMTX9;
+            o.coord = 0;
+            return (2, dirty, special);
+        }
+        o.id = 0;
+        o.mtxid = GX_PTTEXMTX0;
+        let texcoord_no = if c <= COORD_SHADOW {
+            o.coord = 0;
+            1
+        } else {
+            0
+        };
+        return (texcoord_no, dirty, special);
     }
+
+    // Collect short chains (up to 16 textures, covering every real material) in one walk so we
+    // don't traverse the linked list three times.
+    let mut nodes = [(first, 0u32); 16];
+    let mut len = 0usize;
+    let (mut toon, mut bump) = (None, None);
+    let mut cur = Some(first);
+    while let Some(t) = cur {
+        let o = &tobjs[t];
+        let flags = o.flags;
+        if len == nodes.len() {
+            return assign_resources_slow(tobjs, first);
+        }
+        nodes[len] = (t, flags);
+        len += 1;
+        if flags & COORD_MASK == COORD_TOON {
+            toon = Some(t);
+        } else if flags & BUMP != 0 {
+            bump = Some(t);
+        }
+        cur = o.next;
+    }
+
+    let mut limit = 8u32;
+    if toon.is_some() {
+        limit -= 1;
+    }
+    if bump.is_some() {
+        limit -= 2;
+    }
+    let (mut texmap_no, mut texcoord_no) = (0u32, 0u32);
+    let mut uv_ids = [first; 8];
+    let mut uv_len = 0usize;
+    let mut any_dirty = false;
+    let mut any_special = false;
+
+    for &(t, flags) in &nodes[..len] {
+        let o = &mut tobjs[t];
+        let c = flags & COORD_MASK;
+        if c == COORD_TOON {
+            if Some(t) != toon {
+                o.id = GX_TEXMAP_NULL;
+            }
+        } else if flags & BUMP != 0 {
+            if Some(t) != bump {
+                o.id = GX_TEXMAP_NULL;
+            }
+        } else if texmap_no < limit {
+            let id = index_to_texmap(texmap_no);
+            o.id = id;
+            texmap_no += 1;
+            o.mtxid = texmap_pt_texmtx(id);
+            any_dirty |= flags & MTX_DIRTY != 0;
+            if c == COORD_UV {
+                uv_ids[uv_len] = t;
+                uv_len += 1;
+            } else if matches!(c, COORD_REFLECTION | COORD_HILIGHT | COORD_SHADOW) {
+                o.coord = index_to_texcoord(texcoord_no);
+                texcoord_no += 1;
+                any_special |= c != COORD_REFLECTION;
+            }
+        } else {
+            o.id = GX_TEXMAP_NULL;
+        }
+    }
+    for &t in &uv_ids[..uv_len] {
+        tobjs[t].coord = index_to_texcoord(texcoord_no);
+        texcoord_no += 1;
+    }
+    if let Some(b) = bump {
+        let o = &mut tobjs[b];
+        let flags = o.flags;
+        o.id = index_to_texmap(texmap_no);
+        texmap_no += 1;
+        o.mtxid = GX_TEXMTX9;
+        o.coord = index_to_texcoord(texcoord_no);
+        texcoord_no += 2;
+        any_dirty |= flags & MTX_DIRTY != 0;
+        any_special |= matches!(flags & COORD_MASK, COORD_SHADOW | COORD_HILIGHT);
+    }
+    if let Some(t) = toon {
+        let o = &mut tobjs[t];
+        o.id = index_to_texmap(texmap_no);
+        o.coord = index_to_texcoord(texcoord_no);
+        texcoord_no += 1;
+    }
+    (texcoord_no, any_dirty, any_special)
+}
+
+#[cold]
+#[inline(never)]
+fn assign_resources_slow(tobjs: &mut TObjs, first: TObjId) -> (u32, bool, bool) {
     let coord = |t: &TObj| t.flags & COORD_MASK;
     let (mut toon, mut bump) = (None, None);
-    let mut cur = top;
+    let mut cur = Some(first);
     while let Some(t) = cur {
         if coord(&tobjs[t]) == COORD_TOON {
             toon = Some(t);
@@ -1249,7 +1390,7 @@ pub fn assign_resources(tobjs: &mut TObjs, top: Option<TObjId>) -> u32 {
         limit -= 2;
     }
     let (mut texmap_no, mut texcoord_no) = (0u32, 0u32);
-    let mut cur = top;
+    let mut cur = Some(first);
     while let Some(t) = cur {
         let o = &mut tobjs[t];
         if coord(o) == COORD_TOON {
@@ -1273,7 +1414,7 @@ pub fn assign_resources(tobjs: &mut TObjs, top: Option<TObjId>) -> u32 {
         }
         cur = o.next;
     }
-    let mut cur = top;
+    let mut cur = Some(first);
     while let Some(t) = cur {
         let o = &mut tobjs[t];
         if o.id != GX_TEXMAP_NULL && o.flags & BUMP == 0 && coord(o) == COORD_UV {
@@ -1296,7 +1437,7 @@ pub fn assign_resources(tobjs: &mut TObjs, top: Option<TObjId>) -> u32 {
         o.coord = index_to_texcoord(texcoord_no);
         texcoord_no += 1;
     }
-    texcoord_no
+    (texcoord_no, true, true)
 }
 
 /// The state `HSD_TObjSetup` changes as the display pass sets up a chain for drawing: it
@@ -1306,19 +1447,30 @@ pub fn assign_resources(tobjs: &mut TObjs, top: Option<TObjId>) -> u32 {
 /// The original then loads each texture and palette into GX; the palettes' `tlut_name`s it
 /// assigns are written before every read (see [`TlutTable`]). That's the display pass's.
 #[doc(alias = "HSD_TObjSetup")]
+#[inline]
 pub fn setup(tobjs: &mut TObjs, top: Option<TObjId>) {
+    let _ = setup_checking_coords(tobjs, top);
+}
+
+/// [`setup`], returning whether any mapped texture in the chain uses shadow or highlight
+/// coordinates (so the caller can skip its `TObjSetupMtx` pass when none does).
+#[inline]
+pub(crate) fn setup_checking_coords(tobjs: &mut TObjs, top: Option<TObjId>) -> bool {
     tobjs.head = top;
     if top.is_none() {
-        return;
+        return false;
     }
-    assign_resources(tobjs, top);
-    let mut cur = top;
-    while let Some(t) = cur {
-        if tobjs[t].id != GX_TEXMAP_NULL {
-            setup_mtx(tobjs, t);
+    let (_, any_dirty, any_special) = assign_resources_inner(tobjs, top);
+    if any_dirty {
+        let mut cur = top;
+        while let Some(t) = cur {
+            if tobjs[t].id != GX_TEXMAP_NULL {
+                setup_mtx(tobjs, t);
+            }
+            cur = tobjs[t].next;
         }
-        cur = tobjs[t].next;
     }
+    any_special
 }
 
 /// Forgets `tobj_head` as HAL's class library is forgotten, `TObjAmnesia`. The class counts

@@ -115,6 +115,11 @@ impl Mtx34 {
         if !ok {
             return self.concat(&Mtx34::translation(tx, ty, tz));
         }
+        #[cfg(target_arch = "x86_64")]
+        if fp::hw_fma_fast() {
+            // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+            return unsafe { self.concat_translation_hw(tx, ty, tz) };
+        }
         let (tx, ty, tz) = (reg(tx), reg(ty), reg(tz));
         let mut out = Mtx34::default();
         for (o, a) in out.m.iter_mut().zip(&self.m) {
@@ -139,6 +144,38 @@ impl Mtx34 {
             let s3 = fp::fmadds(tz, reg(a[2]), s2);
             let s4 = fp::fmadds(1.0, reg(a[3]), s3);
             o[3] = store_paired(s4);
+        }
+        out
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn concat_translation_hw(&self, tx: f32, ty: f32, tz: f32) -> Mtx34 {
+        use fp::hw;
+        let (tx, ty, tz) = (f64::from(tx), f64::from(ty), f64::from(tz));
+        let mut out = Mtx34::default();
+        for (o, a) in out.m.iter_mut().zip(&self.m) {
+            let neg012 = (a[0].to_bits() & a[1].to_bits() & a[2].to_bits()) & 0x8000_0000;
+            o[0] = if a[0] == 0.0 {
+                f32::from_bits(neg012)
+            } else {
+                a[0]
+            };
+            o[1] = if a[1] == 0.0 {
+                f32::from_bits(neg012)
+            } else {
+                a[1]
+            };
+            o[2] = if a[2] == 0.0 {
+                f32::from_bits(neg012 & a[3].to_bits())
+            } else {
+                a[2]
+            };
+            let s1 = hw::fmuls_c32(tx, f64::from(a[0]));
+            let s2 = hw::fmadds_c32(ty, f64::from(a[1]), s1);
+            let s3 = hw::fmadds_c32(tz, f64::from(a[2]), s2);
+            let s4 = hw::fmadds_c32(1.0, f64::from(a[3]), s3);
+            o[3] = f32::from_bits(hw::stfs_ftz_hw(s4));
         }
         out
     }
@@ -347,7 +384,15 @@ impl Mtx34 {
 
     /// `self · v` with translation, `PSMTXMultVec`.
     #[doc(alias = "PSMTXMultVec")]
+    #[inline]
     pub fn transform(&self, v: Vec3) -> Vec3 {
+        if let Some([x, y, z]) = fp::mtx_transform(&self.m, [v.x, v.y, v.z]) {
+            return Vec3::new(x, y, z);
+        }
+        self.transform_scalar(v)
+    }
+
+    fn transform_scalar(&self, v: Vec3) -> Vec3 {
         let (vxy, vz1) = (load2(v.x, v.y), load1(v.z));
         let row = |r: usize| {
             let s = fp::ps_madd(self.pair(r * 4 + 2), vz1, fp::ps_mul(self.pair(r * 4), vxy));

@@ -1425,6 +1425,9 @@ pub fn add_anim_all(
                 jobj::remove_aobj(objs, Some(old));
             }
             let a = jobj::load_aobj(objs, data, data.ptr(anim.at(4)));
+            if a.is_some() {
+                objs.dobj_anim_epoch.bump();
+            }
             if let Some(set) = shape_set(&mut objs.pobjs, p) {
                 set.aobj = a;
             }
@@ -1479,14 +1482,26 @@ pub fn update(objs: &mut Objects, p: PObjId, ty: u8, value: Value) {
 /// through the inline `HSD_PObjAnim`).
 #[doc(alias = "HSD_PObjAnimAll")]
 pub fn anim_all(objs: &mut Objects, data: &Archives, p: Option<PObjId>) {
+    let _ = anim_all_tracked(objs, data, p);
+}
+
+/// [`anim_all`], returning whether any PObj in the list has a morph `ShapeSet` with an `AObj`.
+#[inline]
+pub(crate) fn anim_all_tracked(objs: &mut Objects, data: &Archives, p: Option<PObjId>) -> bool {
+    if objs.pobjs.shape_sets.is_empty() {
+        return false;
+    }
     let mut cur = p;
+    let mut any = false;
     while let Some(p) = cur {
         if let Some(a) = objs.pobjs.shape_set_ref(p).and_then(|s| s.aobj) {
+            any = true;
             let mut up = |objs: &mut Objects, ty: u8, v: Value| update(objs, p, ty, v);
             aobj::interpret_fn(objs, data, a, &mut up);
         }
         cur = objs.pobjs[p].next;
     }
+    any
 }
 
 #[cfg(test)]

@@ -65,6 +65,7 @@ impl DObjs {
 
 /// `HSD_DObjSetCurrent`.
 #[doc(alias = "HSD_DObjSetCurrent")]
+#[inline]
 pub fn set_current(dobjs: &mut DObjs, d: Option<DObjId>) {
     dobjs.current = d;
 }
@@ -161,16 +162,75 @@ pub fn req_anim_all(objs: &mut Objects, d: Option<DObjId>, frame: f32) {
 /// (each through the inline `HSD_DObjAnim`).
 #[doc(alias = "HSD_DObjAnimAll")]
 pub fn anim_all(objs: &mut Objects, data: &Archives, d: Option<DObjId>) {
-    let mut cur = d;
-    while let Some(d) = cur {
-        if let Some(p) = objs.dobjs[d].pobj {
-            pobj::anim_all(objs, data, Some(p));
+    let _ = anim_all_tracked(objs, data, d);
+}
+
+const NO_SINGLE_DOBJ_ANIM_SLOTS: usize = 1 << 12;
+
+thread_local! {
+    static NO_SINGLE_DOBJ_ANIM: std::cell::UnsafeCell<Vec<(u64, u32)>> =
+        const { std::cell::UnsafeCell::new(Vec::new()) };
+}
+
+#[cold]
+#[inline(never)]
+fn init_no_single_dobj_anim(slots: &mut Vec<(u64, u32)>) {
+    *slots = vec![(0, u32::MAX); NO_SINGLE_DOBJ_ANIM_SLOTS];
+}
+
+#[inline]
+fn single_dobj_anim_absent(epoch: u64, slot: u32) -> bool {
+    let idx = (slot as usize) & (NO_SINGLE_DOBJ_ANIM_SLOTS - 1);
+    NO_SINGLE_DOBJ_ANIM.with(|cell| {
+        // SAFETY: thread-local only; no user code runs while reading `slots`.
+        let slots = unsafe { &*cell.get() };
+        if slots.is_empty() {
+            return false;
         }
-        if let Some(m) = objs.dobjs[d].mobj {
-            mobj::anim(objs, data, Some(m));
+        // SAFETY: `slots.len() == NO_SINGLE_DOBJ_ANIM_SLOTS` and `idx < NO_SINGLE_DOBJ_ANIM_SLOTS`.
+        unsafe { *slots.get_unchecked(idx) == (epoch, slot) }
+    })
+}
+
+#[inline]
+fn record_single_dobj_anim_absent(epoch: u64, slot: u32) {
+    let idx = (slot as usize) & (NO_SINGLE_DOBJ_ANIM_SLOTS - 1);
+    NO_SINGLE_DOBJ_ANIM.with(|cell| {
+        // SAFETY: thread-local only; no user code runs while writing `slots`.
+        let slots = unsafe { &mut *cell.get() };
+        if slots.is_empty() {
+            init_no_single_dobj_anim(slots);
+        }
+        // SAFETY: `slots.len() == NO_SINGLE_DOBJ_ANIM_SLOTS` and `idx < NO_SINGLE_DOBJ_ANIM_SLOTS`.
+        unsafe {
+            *slots.get_unchecked_mut(idx) = (epoch, slot);
+        }
+    });
+}
+
+/// [`anim_all`], returning whether any visited DObj had an attached shape, material, or texture
+/// `AObj`.
+pub(crate) fn anim_all_tracked(objs: &mut Objects, data: &Archives, d: Option<DObjId>) -> bool {
+    let epoch = objs.dobj_anim_epoch.get();
+    let mut cur = d;
+    let mut any = false;
+    while let Some(d) = cur {
+        if !single_dobj_anim_absent(epoch, d.raw()) {
+            let mut d_any = false;
+            if let Some(p) = objs.dobjs[d].pobj {
+                d_any |= pobj::anim_all_tracked(objs, data, Some(p));
+            }
+            if let Some(m) = objs.dobjs[d].mobj {
+                d_any |= mobj::anim_tracked(objs, data, Some(m));
+            }
+            if !d_any && objs.dobj_anim_epoch.get() == epoch {
+                record_single_dobj_anim_absent(epoch, d.raw());
+            }
+            any |= d_any;
         }
         cur = objs.dobjs[d].next;
     }
+    any
 }
 
 /// `HSD_DObjAlloc`.

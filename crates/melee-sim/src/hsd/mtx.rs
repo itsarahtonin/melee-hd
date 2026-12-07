@@ -331,6 +331,11 @@ impl Mtx34 {
         rotate: Vec3,
         parent_scale: Option<Vec3>,
     ) -> [[f32; 3]; 3] {
+        #[cfg(target_arch = "x86_64")]
+        if fp::hw_fma_fast() {
+            // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+            return unsafe { Self::srt_rot_scale_hw(scale, rotate, parent_scale) };
+        }
         let ((sx, cx), (sy, cy), (sz, cz)) = (
             math::sincos(rotate.x),
             math::sincos(rotate.y),
@@ -377,6 +382,53 @@ impl Mtx34 {
                 fp::fmuls_f32(fp::fneg(s[2][0]), sy),
                 fp::fmuls_f32(cy, fp::fmuls(s[2][1], sx)),
                 fp::fmuls_f32(cy, fp::fmuls(s[2][2], cx)),
+            ],
+        ]
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn srt_rot_scale_hw(
+        scale: Vec3,
+        rotate: Vec3,
+        parent_scale: Option<Vec3>,
+    ) -> [[f32; 3]; 3] {
+        use fp::hw;
+        let ((sx, cx), (sy, cy), (sz, cz)) = (
+            math::sincos(rotate.x),
+            math::sincos(rotate.y),
+            math::sincos(rotate.z),
+        );
+        let (sx, cx, sy, cy, sz, cz) = (reg(sx), reg(cx), reg(sy), reg(cy), reg(sz), reg(cz));
+        let base = [reg(scale.x), reg(scale.y), reg(scale.z)];
+        let mut s = [base; 3];
+        if let Some(p) = parent_scale {
+            let p = [reg(p.x), reg(p.y), reg(p.z)];
+            let inv = p.map(|v| hw::frsp(hw::fdiv(1.0, v)));
+            s[0][1] = hw::fmuls_c32(s[0][1], hw::fmuls_c32(p[1], inv[0]));
+            s[0][2] = hw::fmuls_c32(s[0][2], hw::fmuls_c32(p[2], inv[0]));
+            s[1][0] = hw::fmuls_c32(s[1][0], hw::fmuls_c32(p[0], inv[1]));
+            s[1][2] = hw::fmuls_c32(s[1][2], hw::fmuls_c32(p[2], inv[1]));
+            s[2][0] = hw::fmuls_c32(s[2][0], hw::fmuls_c32(p[0], inv[2]));
+            s[2][1] = hw::fmuls_c32(s[2][1], hw::fmuls_c32(p[1], inv[2]));
+        }
+        let sxsy = hw::fmuls_c32(sx, sy);
+        let cxsy = hw::fmuls_c32(cx, sy);
+        [
+            [
+                hw::fmuls_c32_f32(cz, hw::fmuls_c32(s[0][0], cy)),
+                hw::fmuls_c32_f32(s[0][1], hw::fmsubs_c32(cz, sxsy, hw::fmuls_c32(cx, sz))),
+                hw::fmuls_c32_f32(s[0][2], hw::fmadds_c32(cz, cxsy, hw::fmuls_c32(sx, sz))),
+            ],
+            [
+                hw::fmuls_c32_f32(sz, hw::fmuls_c32(s[1][0], cy)),
+                hw::fmuls_c32_f32(s[1][1], hw::fmadds_c32(sz, sxsy, hw::fmuls_c32(cx, cz))),
+                hw::fmuls_c32_f32(s[1][2], hw::fmsubs_c32(sz, cxsy, hw::fmuls_c32(sx, cz))),
+            ],
+            [
+                hw::fmuls_c32_f32(fp::fneg(s[2][0]), sy),
+                hw::fmuls_c32_f32(cy, hw::fmuls_c32(s[2][1], sx)),
+                hw::fmuls_c32_f32(cy, hw::fmuls_c32(s[2][2], cx)),
             ],
         ]
     }

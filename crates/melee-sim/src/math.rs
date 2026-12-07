@@ -109,6 +109,11 @@ pub fn sin(x: f32) -> f32 {
 
 /// [`sin`] without its memo.
 pub(crate) fn sin_uncached(x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+        return unsafe { sin_uncached_hw(x) };
+    }
     let (n, y) = reduce(x);
     let n = n << 1;
     if fp::fabs(y) < reg_bits(SINCOS_EPSILON) {
@@ -135,6 +140,11 @@ pub fn cos(x: f32) -> f32 {
 
 /// [`cos`] without its memo.
 pub(crate) fn cos_uncached(x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+        return unsafe { cos_uncached_hw(x) };
+    }
     let (n, y) = reduce(x);
     let n = n << 1;
     if fp::fabs(y) < reg_bits(SINCOS_EPSILON) {
@@ -160,6 +170,11 @@ pub(crate) fn sincos(x: f32) -> (f32, f32) {
 
 /// [`sincos`] without its memo: identical bit for bit to `(sin_uncached(x), cos_uncached(x))`.
 pub(crate) fn sincos_uncached(x: f32) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+        return unsafe { sincos_uncached_hw(x) };
+    }
     let (n, y) = reduce(x);
     let n = n << 1;
     if fp::fabs(y) < reg_bits(SINCOS_EPSILON) {
@@ -179,6 +194,122 @@ pub(crate) fn sincos_uncached(x: f32) -> (f32, f32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn reduce_hw(x: f32) -> (usize, f64) {
+    use fp::hw;
+    let bits = x.to_bits();
+    let abs_bits = bits & 0x7FFF_FFFF;
+    let xr = reg(x);
+    // Below π/4 (0x3F49_0FDB), `|x * (2/π)| < 0.5`, so `n == 0` and `y = xr - 0.0 = xr`.
+    let (n, mut y) = if abs_bits < 0x3F49_0FD0 {
+        (0i32, xr)
+    } else {
+        let z = hw::fmuls_c32(reg_bits(TWO_OVER_PI), xr);
+        let n = if bits & 0x8000_0000 != 0 {
+            fp::fctiwz(hw::fsubs(z, 0.5))
+        } else {
+            fp::fctiwz(hw::fadds(0.5, z))
+        };
+        let y = hw::fsubs(xr, hw::frsp(n.wrapping_mul(2) as f64));
+        (n, y)
+    };
+    // `FOUR_OVER_PI_M1[0] = 0.25`: for any finite `f32` `x`, `0.25 * xr` and `y = fsubs(xr, 2*n)`
+    // are both 24-bit values whose exponents differ by at most 22 (so `0.25 * xr + y` is exact in
+    // `f64` with zero double-rounding, avoiding the cold halfway-check path that `0.25 * xr + y`
+    // otherwise triggers on ~50% of angles with `|x| > π/4`).
+    y = if abs_bits < 0x7F80_0000 {
+        f64::from(0.25_f64.mul_add(xr, y) as f32)
+    } else {
+        hw::fmadds_c32(reg_bits(FOUR_OVER_PI_M1[0]), xr, y)
+    };
+    y = hw::fmadds_c32(reg_bits(FOUR_OVER_PI_M1[1]), xr, y);
+    y = hw::fmadds_c32(reg_bits(FOUR_OVER_PI_M1[2]), xr, y);
+    y = hw::fmadds_c32(reg_bits(FOUR_OVER_PI_M1[3]), xr, y);
+    ((n & 3) as usize, y)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn cos_poly_hw(ysq: f64) -> f64 {
+    use fp::hw;
+    let z = hw::fmadds_c32(p(0), ysq, p(2));
+    let z = hw::fmadds_c32(ysq, z, p(4));
+    let z = hw::fmadds_c32(ysq, z, p(6));
+    hw::fmadds_c32(ysq, z, p(8))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn sin_poly_hw(ysq: f64, neg_last: bool) -> f64 {
+    use fp::hw;
+    let z = hw::fmadds_c32(p(1), ysq, p(3));
+    let z = hw::fmadds_c32(ysq, z, p(5));
+    let z = hw::fmadds_c32(ysq, z, p(7));
+    if neg_last {
+        hw::fnmadds_c32(ysq, z, p(9))
+    } else {
+        hw::fmadds_c32(ysq, z, p(9))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sin_uncached_hw(x: f32) -> f32 {
+    use fp::hw;
+    let (n, y) = reduce_hw(x);
+    let n = n << 1;
+    if fp::fabs(y) < reg_bits(SINCOS_EPSILON) {
+        return hw::fmadds_c32_f32(p(9), hw::fmuls_c32(y, q(n + 1)), q(n));
+    }
+    let ysq = hw::fmuls_c32(y, y);
+    if n & 2 != 0 {
+        hw::fmuls_c32_f32(cos_poly_hw(ysq), q(n))
+    } else {
+        hw::fmuls_c32_f32(hw::fmuls_c32(y, sin_poly_hw(ysq, false)), q(n + 1))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cos_uncached_hw(x: f32) -> f32 {
+    use fp::hw;
+    let (n, y) = reduce_hw(x);
+    let n = n << 1;
+    if fp::fabs(y) < reg_bits(SINCOS_EPSILON) {
+        return hw::fnmsubs_c32_f32(y, q(n), q(n + 1));
+    }
+    let ysq = hw::fmuls_c32(y, y);
+    if n & 2 != 0 {
+        hw::fmuls_c32_f32(hw::fmuls_c32(y, sin_poly_hw(ysq, true)), q(n))
+    } else {
+        hw::fmuls_c32_f32(cos_poly_hw(ysq), q(n + 1))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sincos_uncached_hw(x: f32) -> (f32, f32) {
+    use fp::hw;
+    let (n, y) = reduce_hw(x);
+    let n = n << 1;
+    if fp::fabs(y) < reg_bits(SINCOS_EPSILON) {
+        let s = hw::fmadds_c32_f32(p(9), hw::fmuls_c32(y, q(n + 1)), q(n));
+        let c = hw::fnmsubs_c32_f32(y, q(n), q(n + 1));
+        return (s, c);
+    }
+    let ysq = hw::fmuls_c32(y, y);
+    if n & 2 != 0 {
+        let s = hw::fmuls_c32_f32(cos_poly_hw(ysq), q(n));
+        let c = hw::fmuls_c32_f32(hw::fmuls_c32(y, sin_poly_hw(ysq, true)), q(n));
+        (s, c)
+    } else {
+        let s = hw::fmuls_c32_f32(hw::fmuls_c32(y, sin_poly_hw(ysq, false)), q(n + 1));
+        let c = hw::fmuls_c32_f32(cos_poly_hw(ysq), q(n + 1));
+        (s, c)
+    }
+}
+
 /// `tanf`.
 #[doc(alias = "tanf")]
 pub fn tan(x: f32) -> f32 {
@@ -191,12 +322,31 @@ pub fn tan(x: f32) -> f32 {
 /// bit for bit and no NaN checks are needed).
 #[inline]
 fn sqrt_newton_fast<const STEPS: usize>(xr: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3.
+        return unsafe { sqrt_newton_fast_hw::<STEPS>(xr) };
+    }
     let mut g = fp::frsqrte(xr);
     let neg_xr = -xr;
     for _ in 0..STEPS {
         let gg = g * g;
         let half = 0.5 * g;
         g = half * fp::fma(neg_xr, gg, 3.0);
+    }
+    xr * g
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub(crate) unsafe fn sqrt_newton_fast_hw<const STEPS: usize>(xr: f64) -> f64 {
+    let mut g = fp::frsqrte(xr);
+    let neg_xr = -xr;
+    for _ in 0..STEPS {
+        let gg = g * g;
+        let half = 0.5 * g;
+        g = half * neg_xr.mul_add(gg, 3.0);
     }
     xr * g
 }
@@ -279,6 +429,11 @@ fn rsqrt(x: f64) -> f64 {
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
 #[doc(alias = "atanf")]
 pub fn atan(x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+        return unsafe { atan_hw(x) };
+    }
     let negative = sign(x);
     let bits = x.to_bits() & 0x7FFF_FFFF;
     let abs_x = reg_bits(bits);
@@ -324,9 +479,174 @@ pub fn atan(x: f32) -> f32 {
     f32::from_bits(fp::stfs(r) | negative)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[inline(always)]
+fn rsqrt_hw(x: f64) -> f64 {
+    use fp::hw;
+    if x > 0.0 {
+        // For normal finite `x` away from overflow/underflow (100% of `acos`/`asin` calls with
+        // `|xr| < 1`), every `f32 * f32` product in the 3 Newton steps is finite and exact (single
+        // rounding), so only the fused `3.0 - x * gg` needs `fnmsubs_c32_f32`.
+        if (1e-30..=1e30).contains(&x) {
+            let mut g = fp::frsqrte(x) as f32;
+            for _ in 0..3 {
+                let gg = f64::from(g * g);
+                let half = 0.5_f32 * g;
+                g = half * hw::fnmsubs_c32_f32(x, gg, 3.0);
+            }
+            return f64::from(g);
+        }
+        let mut g = hw::frsp(fp::frsqrte(x));
+        for _ in 0..3 {
+            let gg = hw::fmuls_c32(g, g);
+            let half = hw::fmuls_c32(0.5, g);
+            g = hw::fmuls_c32(half, hw::fnmsubs_c32(x, gg, 3.0));
+        }
+        g
+    } else if x != 0.0 {
+        reg_bits(NAN)
+    } else {
+        reg_bits(INF)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[inline(always)]
+fn atan_hw_body(x: f32) -> f32 {
+    use fp::hw;
+    let negative = sign(x);
+    let bits = x.to_bits() & 0x7FFF_FFFF;
+    if bits >= 0x7F80_0000 {
+        return atan_hw_nonfinite(x);
+    }
+    let abs_x = f32::from_bits(bits);
+    let tf = |i: i32| f32::from_bits(ATAN[i as usize]);
+    let td = |i: i32| f64::from(f32::from_bits(ATAN[i as usize]));
+    let mut index = -1;
+    let mut reciprocal = false;
+    let r_f32 = if abs_x >= f32::from_bits(SILVER_RATIO) {
+        reciprocal = true;
+        (1.0_f64 / f64::from(abs_x)) as f32
+    } else if !(f32::from_bits(SILVER_RATIO_CONJUGATE) < abs_x) {
+        abs_x
+    } else {
+        let b = bits as i32;
+        index = match bits & 0x7F80_0000 {
+            0x3F00_0000 => i32::from(b >= ATAN_THRESHOLDS[0]) + i32::from(b >= ATAN_THRESHOLDS[1]),
+            0x3F80_0000 => {
+                2 + i32::from(b >= ATAN_THRESHOLDS[2]) + i32::from(b >= ATAN_THRESHOLDS[3])
+            }
+            0x4000_0000 => 4,
+            _ => 0,
+        };
+        let (a, c) = (tf(index + 39), tf(index + 33));
+        let r = f64::from((1.0_f64 / f64::from(c + (abs_x + a))) as f32);
+        hw::fnmsubs_c32_f32(r, td(index + 7), f64::from(c))
+            + hw::fnmsubs_c32_f32(r, td(index + 13), f64::from(a))
+    };
+    let rsq_f32 = r_f32 * r_f32;
+    let cube = f64::from(r_f32 * rsq_f32);
+    let rsq = f64::from(rsq_f32);
+    let mut poly = hw::fmadds_c32(rsq, td(6), td(5));
+    poly = hw::fmadds_c32(rsq, poly, td(4));
+    poly = hw::fmadds_c32(rsq, poly, td(3));
+    poly = hw::fmadds_c32(rsq, poly, td(2));
+    poly = hw::fmadds_c32(rsq, poly, td(1));
+    let mut res = hw::fmadds_c32_f32(cube, poly, f64::from(r_f32));
+    res += tf(index + 27);
+    res += tf(index + 20);
+    if reciprocal {
+        let d = res - f32::from_bits(PI_2);
+        return if negative != 0 { d } else { -d };
+    }
+    f32::from_bits(res.to_bits() | negative)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+fn atan_hw_nonfinite(x: f32) -> f32 {
+    use fp::hw;
+    let negative = sign(x);
+    let bits = x.to_bits() & 0x7FFF_FFFF;
+    let abs_x = reg_bits(bits);
+    let t = |i: i32| reg_bits(ATAN[i as usize]);
+    let mut index = -1;
+    let mut reciprocal = false;
+    let mut r = if abs_x >= reg_bits(SILVER_RATIO) {
+        reciprocal = true;
+        hw::fdivs(1.0, abs_x)
+    } else if !(reg_bits(SILVER_RATIO_CONJUGATE) < abs_x) {
+        abs_x
+    } else {
+        let b = bits as i32;
+        index = match bits & 0x7F80_0000 {
+            0x3F00_0000 => i32::from(b >= ATAN_THRESHOLDS[0]) + i32::from(b >= ATAN_THRESHOLDS[1]),
+            0x3F80_0000 => {
+                2 + i32::from(b >= ATAN_THRESHOLDS[2]) + i32::from(b >= ATAN_THRESHOLDS[3])
+            }
+            0x4000_0000 => 4,
+            _ => 0,
+        };
+        let (a, c) = (t(index + 39), t(index + 33));
+        let r = hw::fdivs(1.0, hw::fadds(c, hw::fadds(abs_x, a)));
+        hw::fadds(
+            hw::fnmsubs_c32(r, t(index + 7), c),
+            hw::fnmsubs_c32(r, t(index + 13), a),
+        )
+    };
+    let rsq = hw::fmuls_c32(r, r);
+    let cube = hw::fmuls_c32(r, rsq);
+    let mut poly = hw::fmadds_c32(rsq, t(6), t(5));
+    for k in (1..=4).rev() {
+        poly = hw::fmadds_c32(rsq, poly, t(k));
+    }
+    r = hw::fmadds_c32(cube, poly, r);
+    r = hw::fadds(r, t(index + 27));
+    r = hw::fadds(r, t(index + 20));
+    if reciprocal {
+        let r = hw::fsubs(r, reg_bits(PI_2));
+        return hw::mem_single_hw(if negative != 0 { r } else { fp::fneg(r) });
+    }
+    f32::from_bits(hw::stfs_hw(r) | negative)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn atan_hw(x: f32) -> f32 {
+    atan_hw_body(x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn acos_hw(x: f32) -> f32 {
+    use fp::hw;
+    let xr = reg(x);
+    let r = rsqrt_hw(hw::fnmsubs_c32(xr, xr, 1.0));
+    let a = atan_hw_body(hw::fmuls_c32_f32(xr, r));
+    hw::fsubs_f32(reg_bits(PI_2), reg(a))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn asin_hw(x: f32) -> f32 {
+    use fp::hw;
+    let xr = reg(x);
+    let r = rsqrt_hw(hw::fnmsubs_c32(xr, xr, 1.0));
+    atan_hw_body(hw::fmuls_c32_f32(xr, r))
+}
+
 /// `atan2f`.
 #[doc(alias = "atan2f")]
 pub fn atan2(y: f32, x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+        return unsafe { atan2_hw(y, x) };
+    }
     let (yr, xr) = (reg(y), reg(x));
     if sign(x) == sign(y) {
         if sign(x) != 0 {
@@ -351,6 +671,36 @@ pub fn atan2(y: f32, x: f32) -> f32 {
     f32::from_bits(sign(y).wrapping_add(PI_2))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn atan2_hw(y: f32, x: f32) -> f32 {
+    use fp::hw;
+    let (yr, xr) = (reg(y), reg(x));
+    if sign(x) == sign(y) {
+        if sign(x) != 0 {
+            return if xr == 0.0 {
+                hw::mem_single_hw(hw::frsp(-(std::f64::consts::PI / 2.0)))
+            } else {
+                let a = atan_hw_body(hw::fdivs_f32(yr, xr));
+                hw::fsubs_f32(reg(a), reg_bits(PI))
+            };
+        }
+        return if xr != 0.0 {
+            atan_hw_body(hw::fdivs_f32(yr, xr))
+        } else {
+            f32::from_bits(PI_2)
+        };
+    }
+    if xr < 0.0 {
+        let a = atan_hw_body(hw::fdivs_f32(yr, xr));
+        return hw::fadds_f32(reg_bits(PI), reg(a));
+    }
+    if xr != 0.0 {
+        return atan_hw_body(hw::fdivs_f32(yr, xr));
+    }
+    f32::from_bits(sign(y).wrapping_add(PI_2))
+}
+
 /// `acosf`.
 #[doc(alias = "acosf")]
 pub fn acos(x: f32) -> f32 {
@@ -361,6 +711,11 @@ pub fn acos(x: f32) -> f32 {
         0xBF80_0000 => return f32::from_bits(PI),
         _ => {}
     }
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+        return unsafe { acos_hw(x) };
+    }
     let xr = reg(x);
     let r = rsqrt(fp::fnmsubs(xr, xr, 1.0));
     mem(fp::fsubs(reg_bits(PI_2), reg(atan(mem(fp::fmuls(xr, r))))))
@@ -369,6 +724,11 @@ pub fn acos(x: f32) -> f32 {
 /// `asinf`.
 #[doc(alias = "asinf")]
 pub fn asin(x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+        return unsafe { asin_hw(x) };
+    }
     let xr = reg(x);
     atan(mem(fp::fmuls(xr, rsqrt(fp::fnmsubs(xr, xr, 1.0)))))
 }
@@ -526,4 +886,128 @@ pub fn pow(x: f32, y: f32) -> f32 {
         }
     }
     exp(mem(fp::fmuls(y, fp::fmuls(2.0, sum))))
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod hw_tests {
+    use super::*;
+
+    /// Verifies that the AVX2+FMA `Hardware`-mode trig kernels (`reduce_hw`, `sin_uncached_hw`,
+    /// `cos_uncached_hw`, `sincos_uncached_hw`, `atan_hw`, `atan2_hw`, `acos_hw`, `asin_hw`) match
+    /// the portable `FpMode::Hardware` implementation bit-for-bit across boundary angles, subnormals,
+    /// huge values, infinities, NaNs, and random inputs.
+    #[test]
+    fn hw_trig_matches_portable_bit_for_bit() {
+        if !fp::hw_fma_fast() {
+            return;
+        }
+        let mut samples: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7FA0_1234), // sNaN
+            f32::from_bits(0xFFA0_1234),
+            1.0,
+            -1.0,
+            1.6,
+            -1.6,
+            8.0,
+            -8.0,
+            f32::from_bits(0x3F49_0FD0),
+            f32::from_bits(0x3F49_0FDB),
+            f32::from_bits(PI),
+            f32::from_bits(PI_2),
+        ];
+        // Dense sweep around ±π/4 and ±π/2 and ±1.0.
+        for center in [0x3F49_0FDBu32, 0x3FC9_0FDBu32, 0x3F80_0000u32] {
+            for d in -256i32..=256 {
+                let b = center.wrapping_add_signed(d);
+                samples.push(f32::from_bits(b));
+                samples.push(f32::from_bits(b | 0x8000_0000));
+            }
+        }
+        // 50k pseudo-random f32 bit patterns spanning all exponents.
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        for _ in 0..50_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            samples.push(f32::from_bits(s as u32));
+        }
+        for &x in &samples {
+            fp::set_portable_fma(true);
+            let p_sin = sin_uncached(x);
+            let p_cos = cos_uncached(x);
+            let p_sc = sincos_uncached(x);
+            let p_atan = atan(x);
+            let p_acos = acos(x);
+            let p_asin = asin(x);
+            fp::set_portable_fma(false);
+            // SAFETY: checked `fp::hw_fma_fast()` above.
+            let (h_sin, h_cos, h_sc, h_atan, h_acos, h_asin) = unsafe {
+                (
+                    sin_uncached_hw(x),
+                    cos_uncached_hw(x),
+                    sincos_uncached_hw(x),
+                    atan_hw(x),
+                    acos_hw(x),
+                    asin_hw(x),
+                )
+            };
+            assert_eq!(
+                h_sin.to_bits(),
+                p_sin.to_bits(),
+                "sin({x:#?}, {:08x})",
+                x.to_bits()
+            );
+            assert_eq!(
+                h_cos.to_bits(),
+                p_cos.to_bits(),
+                "cos({x:#?}, {:08x})",
+                x.to_bits()
+            );
+            assert_eq!(
+                (h_sc.0.to_bits(), h_sc.1.to_bits()),
+                (p_sc.0.to_bits(), p_sc.1.to_bits()),
+                "sincos({x:#?}, {:08x})",
+                x.to_bits()
+            );
+            assert_eq!(
+                h_atan.to_bits(),
+                p_atan.to_bits(),
+                "atan({x:#?}, {:08x})",
+                x.to_bits()
+            );
+            if !matches!(x.to_bits(), 0x3F80_0000 | 0xBF80_0000) {
+                assert_eq!(
+                    h_acos.to_bits(),
+                    p_acos.to_bits(),
+                    "acos({x:#?}, {:08x})",
+                    x.to_bits()
+                );
+            }
+            assert_eq!(
+                h_asin.to_bits(),
+                p_asin.to_bits(),
+                "asin({x:#?}, {:08x})",
+                x.to_bits()
+            );
+        }
+        for (&y, &x) in samples.iter().zip(samples.iter().rev()).take(5_000) {
+            fp::set_portable_fma(true);
+            let p = atan2(y, x);
+            fp::set_portable_fma(false);
+            // SAFETY: checked `fp::hw_fma_fast()` above.
+            let h = unsafe { atan2_hw(y, x) };
+            assert_eq!(h.to_bits(), p.to_bits(), "atan2({y:#?}, {x:#?})");
+        }
+    }
 }

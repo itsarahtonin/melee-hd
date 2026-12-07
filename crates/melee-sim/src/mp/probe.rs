@@ -36,6 +36,11 @@ pub fn remap(
     px: f64,
     py: f64,
 ) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` verifies AVX2 + FMA3 and `FpMode::Hardware`.
+        return unsafe { remap_hw(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1, px, py) };
+    }
     let dx = fp::fsubs(ax1, ax0);
     let dy = fp::fsubs(ay1, ay0);
     let f30 = fp::fsubs(px, ax0);
@@ -72,6 +77,63 @@ pub fn remap(
                 fp::fadds(py, fp::fsubs(by0, ay0)),
                 fp::fsubs(by1, ay0),
             )),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn remap_hw(
+    ax0: f64,
+    ay0: f64,
+    ax1: f64,
+    ay1: f64,
+    bx0: f64,
+    by0: f64,
+    bx1: f64,
+    by1: f64,
+    px: f64,
+    py: f64,
+) -> (f32, f32) {
+    let dx = fp::hw::fsubs(ax1, ax0);
+    let dy = fp::hw::fsubs(ay1, ay0);
+    let f30 = fp::hw::fsubs(px, ax0);
+    let f29 = fp::hw::fsubs(py, ay0);
+    let dist2 = fp::hw::fmadd(dy, dy, fp::hw::fmul(dx, dx));
+    let abs = if dist2 < 0.0 { -dist2 } else { dist2 };
+    if abs > 0.0001 {
+        let mut t = fp::hw::fdiv(fp::hw::fmadd(dy, f29, fp::hw::fmul(dx, f30)), dist2);
+        #[allow(clippy::manual_clamp)]
+        if t > 1.0 {
+            t = 1.0;
+        } else if t < 0.0 {
+            t = 0.0;
+        }
+        let x = fp::hw::fmadd(
+            t,
+            fp::hw::fsubs(bx1, ax1),
+            fp::hw::fmadd(fp::hw::fsub(1.0, t), fp::hw::fsubs(bx0, ax0), px),
+        );
+        let y = fp::hw::fmadd(
+            t,
+            fp::hw::fsubs(by1, ay1),
+            fp::hw::fmadd(fp::hw::fsub(1.0, t), fp::hw::fsubs(by0, ay0), py),
+        );
+        (
+            fp::hw::mem_single_hw(fp::hw::frsp(x)),
+            fp::hw::mem_single_hw(fp::hw::frsp(y)),
+        )
+    } else {
+        (
+            fp::hw::fadds_f32(
+                fp::hw::fadds(px, fp::hw::fsubs(bx0, ax0)),
+                fp::hw::fsubs(bx1, ax0),
+            ),
+            fp::hw::fadds_f32(
+                fp::hw::fadds(py, fp::hw::fsubs(by0, ay0)),
+                fp::hw::fsubs(by1, ay0),
+            ),
         )
     }
 }

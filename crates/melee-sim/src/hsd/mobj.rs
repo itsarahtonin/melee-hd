@@ -554,6 +554,7 @@ impl IndexMut<MObjId> for MObjs {
 
 /// `HSD_MObjSetCurrent`.
 #[doc(alias = "HSD_MObjSetCurrent")]
+#[inline]
 pub fn set_current(mobjs: &mut MObjs, m: Option<MObjId>) {
     mobjs.current = m;
 }
@@ -598,7 +599,11 @@ pub fn add_anim(objs: &mut Objects, data: &Archives, m: Option<MObjId>, matanim:
     if let Some(a) = objs.mobjs[m].aobj {
         jobj::remove_aobj(objs, Some(a));
     }
-    objs.mobjs[m].aobj = jobj::load_aobj(objs, data, data.ptr(ma.at(4)));
+    let a = jobj::load_aobj(objs, data, data.ptr(ma.at(4)));
+    if a.is_some() {
+        objs.dobj_anim_epoch.bump();
+    }
+    objs.mobjs[m].aobj = a;
     tobj::add_anim_all(objs, data, objs.mobjs[m].tobj, data.ptr(ma.at(8)));
 }
 
@@ -656,14 +661,23 @@ pub fn update(mobjs: &mut MObjs, m: MObjId, ty: u8, value: Value) {
 /// Advances a material's animation one frame, then its textures', `HSD_MObjAnim`.
 #[doc(alias = "HSD_MObjAnim")]
 pub fn anim(objs: &mut Objects, data: &Archives, m: Option<MObjId>) {
-    let Some(m) = m else { return };
+    let _ = anim_tracked(objs, data, m);
+}
+
+/// [`anim`], returning whether the material or any of its textures has an attached `AObj`.
+#[inline]
+pub(crate) fn anim_tracked(objs: &mut Objects, data: &Archives, m: Option<MObjId>) -> bool {
+    let Some(m) = m else { return false };
+    let mut any = false;
     if let Some(a) = objs.mobjs[m].aobj {
+        any = true;
         let mut up = |objs: &mut Objects, ty: u8, v: Value| update(&mut objs.mobjs, m, ty, v);
         aobj::interpret_fn(objs, data, a, &mut up);
     }
     if let Some(t) = objs.mobjs[m].tobj {
-        tobj::anim_all(objs, data, Some(t));
+        any |= tobj::anim_all_tracked(objs, data, Some(t));
     }
+    any
 }
 
 /// A new, empty MObj of HAL's class, `HSD_MObjAlloc`. Its addresses in the original come from
@@ -734,6 +748,7 @@ enum Tail {
 
 /// A material's textures as the display sees them: after the toon texture (left pointing at
 /// them) for a toon material, and with the shadow textures hung after them for a shadowed one.
+#[inline]
 fn borrow_chain(
     mobjs: &MObjs,
     tobjs: &mut TObjs,
@@ -745,12 +760,15 @@ fn borrow_chain(
     if rendermode & RENDER_SHADOW != 0
         && let Some(shadows) = mobjs.shadows
     {
-        match tobjs.chain(first).last() {
+        match first {
             None => {
                 first = Some(shadows);
                 tail = Some(Tail::Local);
             }
-            Some(last) => {
+            Some(mut last) => {
+                while let Some(next) = tobjs[last].next {
+                    last = next;
+                }
                 tobjs[last].next = Some(shadows);
                 tail = Some(Tail::Next(last));
             }
@@ -767,6 +785,7 @@ fn borrow_chain(
 }
 
 /// Unhangs the shadow textures [`borrow_chain`] hung.
+#[inline]
 fn return_chain(tobjs: &mut TObjs, tail: Option<Tail>) {
     if let Some(Tail::Next(last)) = tail {
         tobjs[last].next = None;
@@ -834,30 +853,39 @@ pub fn compile_tev(objs: &mut Objects, m: Option<MObjId>) {
 /// The original also sets the material's colors, texture coordinates, TEV stages and render
 /// mode in GX: that's the display pass's.
 #[doc(alias = "HSD_MObjSetup")]
+#[inline]
 pub fn setup(objs: &mut Objects, m: MObjId) {
+    let _ = setup_checking_coords(objs, m);
+}
+
+/// [`setup`], returning whether any mapped texture uses shadow or highlight coordinates.
+#[inline]
+pub(crate) fn setup_checking_coords(objs: &mut Objects, m: MObjId) -> bool {
     let (mobjs, tobjs) = (&mut objs.mobjs, &mut objs.tobjs);
     let (first, tail) = borrow_chain(mobjs, tobjs, m, mobjs[m].rendermode);
-    tobj::setup(tobjs, first);
+    let has_special = tobj::setup_checking_coords(tobjs, first);
     // `HSD_TExpSetupTev` writes each texture's stage the texture's map and coordinates, which
     // only a session's heap image reads (the display pass takes them from the textures).
-    let n = usize::from(mobjs.heap(m).n_tevdesc);
-    if super::heap::image_on()
-        && let Some(tev) = &mut mobjs[m].tev
-    {
-        for s in tev.stages.iter_mut().take(n) {
-            if let Some(t) = s.tobj {
-                s.desc.coord = tobjs[t].coord;
-                s.desc.map = tobjs[t].id;
+    if super::heap::image_on() {
+        let n = usize::from(mobjs.heap(m).n_tevdesc);
+        if let Some(tev) = &mut mobjs[m].tev {
+            for s in tev.stages.iter_mut().take(n) {
+                if let Some(t) = s.tobj {
+                    s.desc.coord = tobjs[t].coord;
+                    s.desc.map = tobjs[t].id;
+                }
             }
         }
     }
     return_chain(tobjs, tail);
+    has_special
 }
 
 /// `HSD_MObjUnset`: clears [`TObjs::head`], as `HSD_TObjSetup(NULL)` does.
 #[doc(alias = "HSD_MObjUnset")]
+#[inline]
 pub fn unset(tobjs: &mut TObjs) {
-    tobj::setup(tobjs, None);
+    tobjs.head = None;
 }
 
 /// Sets the toon-shading texture's image, making the texture the first time,

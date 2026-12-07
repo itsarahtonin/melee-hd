@@ -34,6 +34,11 @@ pub fn hermite(inv_fterm: f64, time: f64, p0: f64, p1: f64, d0: f64, d1: f64) ->
 /// [`hermite`] stored to `f32`, bit-identical to `mem(hermite(...))`.
 #[inline]
 pub(crate) fn hermite_f32(inv_fterm: f64, time: f64, p0: f64, p1: f64, d0: f64, d1: f64) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if fp::hw_fma_fast() {
+        // SAFETY: `hw_fma_fast()` checked AVX2 and FMA3 and `FpMode::Hardware`.
+        return unsafe { hermite_f32_hw(inv_fterm, time, p0, p1, d0, d1) };
+    }
     let t2 = fp::fmuls(time, time);
     let inv2 = fp::fmuls(inv_fterm, inv_fterm);
     let t2_t = fp::fmuls(t2, inv_fterm);
@@ -49,6 +54,27 @@ pub(crate) fn hermite_f32(inv_fterm: f64, time: f64, p0: f64, p1: f64, d0: f64, 
     let d0_factor = fp::fadds(time, fp::fsubs(fp::fsubs(t3_t2, t2_t), t2_t));
     let d0_part = fp::fmadds(d0, d0_factor, p0_part);
     fp::fmadds_f32(d1, fp::fsubs(t3_t2, t2_t), d0_part)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hermite_f32_hw(inv_fterm: f64, time: f64, p0: f64, p1: f64, d0: f64, d1: f64) -> f32 {
+    use fp::hw;
+    let t2 = hw::fmuls_c32(time, time);
+    let inv2 = hw::fmuls_c32(inv_fterm, inv_fterm);
+    let t2_t = hw::fmuls_c32(t2, inv_fterm);
+    let t3_t2 = hw::fmuls_c32(inv2, hw::fmuls_c32(t2, time));
+    let two_t3_t3 = hw::fmuls_c32(hw::fmuls_c32(2.0, t3_t2), inv_fterm);
+    let three_t2_t2 = hw::fmuls_c32(hw::fmuls_c32(3.0, t2), inv2);
+    let p1_part = hw::fmuls_c32(p1, hw::fadds(fp::fneg(two_t3_t3), three_t2_t2));
+    let p0_part = hw::fmadds_c32(
+        p0,
+        hw::fadds(1.0, hw::fsubs(two_t3_t3, three_t2_t2)),
+        p1_part,
+    );
+    let d0_factor = hw::fadds(time, hw::fsubs(hw::fsubs(t3_t2, t2_t), t2_t));
+    let d0_part = hw::fmadds_c32(d0, d0_factor, p0_part);
+    hw::fmadds_c32_f32(d1, hw::fsubs(t3_t2, t2_t), d0_part)
 }
 
 /// `1.0f / 6.0f`.

@@ -22,6 +22,7 @@ pub struct DataRef {
 }
 
 impl DataRef {
+    #[inline]
     pub fn at(self, offset: u32) -> DataRef {
         DataRef {
             archive: self.archive,
@@ -243,6 +244,7 @@ impl Archives {
         ArchiveId(id)
     }
 
+    #[inline]
     pub fn get(&self, id: ArchiveId) -> &Archive {
         &self.list[id.0 as usize]
     }
@@ -288,6 +290,7 @@ impl Archives {
     }
 
     /// The pointer stored at `r`, in the same archive.
+    #[inline]
     pub fn ptr(&self, r: DataRef) -> Option<DataRef> {
         self.get(r.archive).ptr(r.offset).map(|offset| DataRef {
             archive: r.archive,
@@ -295,18 +298,22 @@ impl Archives {
         })
     }
 
+    #[inline]
     pub fn u8(&self, r: DataRef) -> u8 {
         self.get(r.archive).u8(r.offset)
     }
 
+    #[inline]
     pub fn u16(&self, r: DataRef) -> u16 {
         self.get(r.archive).u16(r.offset)
     }
 
+    #[inline]
     pub fn u32(&self, r: DataRef) -> u32 {
         self.get(r.archive).u32(r.offset)
     }
 
+    #[inline]
     pub fn f32(&self, r: DataRef) -> f32 {
         self.get(r.archive).f32(r.offset)
     }
@@ -508,11 +515,13 @@ impl Archive {
     }
 
     /// The data block.
+    #[inline]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
     /// A number this archive (and its clones) alone has among those made in this process.
+    #[inline]
     pub fn serial(&self) -> u64 {
         self.serial
     }
@@ -559,22 +568,30 @@ impl Archive {
     }
 
     /// Whether the word at `offset` is a pointer.
+    #[inline]
     pub fn is_pointer(&self, offset: u32) -> bool {
-        if offset.is_multiple_of(4)
-            && (offset as usize)
-                .checked_add(4)
-                .is_some_and(|e| e <= self.data.len())
-        {
-            let word = (offset / 4) as usize;
-            if let Some(bits) = self.pointer_words.get(word / 64) {
-                return bits >> (word % 64) & 1 != 0;
+        if offset & 3 == 0 {
+            let word = (offset >> 2) as usize;
+            if let Some(&bits) = self.pointer_words.get(word >> 6)
+                && (offset as usize)
+                    .checked_add(4)
+                    .is_some_and(|e| e <= self.data.len())
+            {
+                return (bits >> (word & 63)) & 1 != 0;
             }
         }
+        self.is_pointer_slow(offset)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_pointer_slow(&self, offset: u32) -> bool {
         self.relocs.binary_search(&offset).is_ok()
     }
 
     /// The word at `offset` as a pointer: the offset it points at, or `None` for a null or
     /// out-of-bounds relocation slot.
+    #[inline]
     pub fn ptr(&self, offset: u32) -> Option<u32> {
         if !self.is_pointer(offset) {
             return None;
@@ -585,20 +602,24 @@ impl Archive {
         Some(u32::from_be_bytes(bytes.try_into().unwrap()))
     }
 
+    #[inline]
     pub fn u8(&self, offset: u32) -> u8 {
         self.data[offset as usize]
     }
 
+    #[inline]
     pub fn u16(&self, offset: u32) -> u16 {
         let o = offset as usize;
         u16::from_be_bytes([self.data[o], self.data[o + 1]])
     }
 
+    #[inline]
     pub fn u32(&self, offset: u32) -> u32 {
         let o = offset as usize;
         u32::from_be_bytes(self.data[o..o + 4].try_into().unwrap())
     }
 
+    #[inline]
     pub fn f32(&self, offset: u32) -> f32 {
         f32::from_bits(self.u32(offset))
     }

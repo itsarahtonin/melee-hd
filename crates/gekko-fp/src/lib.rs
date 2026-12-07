@@ -20,12 +20,15 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod estimate;
+pub mod hw;
 mod paired;
 mod wide;
 
 pub use estimate::{fres, frsqrte};
 pub use paired::*;
-pub use wide::{mtx_concat, set_wide_lanes, wide_lanes};
+#[cfg(target_arch = "x86_64")]
+pub use wide::concat_fma_unchecked;
+pub use wide::{mtx_concat, mtx_transform, set_wide_lanes, wide_lanes};
 
 const SIGN: u64 = 0x8000_0000_0000_0000;
 const EXP: u64 = 0x7FF0_0000_0000_0000;
@@ -77,9 +80,17 @@ pub fn fp_mode() -> FpMode {
 pub fn set_fp_mode(mode: FpMode) {
     let old = FP_MODE.with(|m| m.replace(mode));
     match (old, mode) {
-        (FpMode::Hardware, FpMode::Slippi) => SLIPPI_THREADS.fetch_add(1, Ordering::Relaxed),
-        (FpMode::Slippi, FpMode::Hardware) => SLIPPI_THREADS.fetch_sub(1, Ordering::Relaxed),
-        _ => 0,
+        (FpMode::Hardware, FpMode::Slippi) => {
+            SLIPPI_THREADS.fetch_add(1, Ordering::Relaxed);
+            #[cfg(target_arch = "x86_64")]
+            HW_FAST_STATE.fetch_add(HW_FAST_SLOW_ONE, Ordering::Relaxed);
+        }
+        (FpMode::Slippi, FpMode::Hardware) => {
+            SLIPPI_THREADS.fetch_sub(1, Ordering::Relaxed);
+            #[cfg(target_arch = "x86_64")]
+            HW_FAST_STATE.fetch_sub(HW_FAST_SLOW_ONE, Ordering::Relaxed);
+        }
+        _ => {}
     };
 }
 
@@ -182,6 +193,17 @@ const FMA_PORTABLE_ONE: usize = 4;
 #[cfg(target_arch = "x86_64")]
 static FMA_STATE: AtomicUsize = AtomicUsize::new(FMA_UNDETECTED);
 
+#[cfg(target_arch = "x86_64")]
+const HW_FAST_UNDETECTED: usize = 1;
+#[cfg(target_arch = "x86_64")]
+const HW_FAST_NO_ISA: usize = 2;
+#[cfg(target_arch = "x86_64")]
+const HW_FAST_SLOW_ONE: usize = 4;
+/// Packed AVX2+FMA3 detection, per-thread portable FMA count, and per-thread Slippi mode count:
+/// `0` means AVX2 and FMA3 are available and no thread is in Slippi mode or portable FMA mode.
+#[cfg(target_arch = "x86_64")]
+static HW_FAST_STATE: AtomicUsize = AtomicUsize::new(HW_FAST_UNDETECTED);
+
 thread_local! {
     static PORTABLE_HERE: Cell<bool> = const { Cell::new(false) };
 }
@@ -194,12 +216,53 @@ pub fn set_portable_fma(portable: bool) {
     let old = PORTABLE_HERE.with(|p| p.replace(portable));
     #[cfg(target_arch = "x86_64")]
     match (old, portable) {
-        (false, true) => FMA_STATE.fetch_add(FMA_PORTABLE_ONE, Ordering::Relaxed),
-        (true, false) => FMA_STATE.fetch_sub(FMA_PORTABLE_ONE, Ordering::Relaxed),
-        _ => 0,
+        (false, true) => {
+            FMA_STATE.fetch_add(FMA_PORTABLE_ONE, Ordering::Relaxed);
+            HW_FAST_STATE.fetch_add(HW_FAST_SLOW_ONE, Ordering::Relaxed);
+        }
+        (true, false) => {
+            FMA_STATE.fetch_sub(FMA_PORTABLE_ONE, Ordering::Relaxed);
+            HW_FAST_STATE.fetch_sub(HW_FAST_SLOW_ONE, Ordering::Relaxed);
+        }
+        _ => {}
     };
     #[cfg(not(target_arch = "x86_64"))]
     let _ = old;
+}
+
+/// Whether this thread may run x86-64 `avx2,fma` specialized [`FpMode::Hardware`] kernels:
+/// true iff the processor has AVX2 and FMA3, [`FpMode::Hardware`] is active on this thread,
+/// and [`set_portable_fma`] is off on this thread.
+#[inline]
+pub fn hw_fma_fast() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if HW_FAST_STATE.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
+        hw_fma_fast_slow()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn hw_fma_fast_slow() -> bool {
+    let mut state = HW_FAST_STATE.load(Ordering::Relaxed);
+    if state & HW_FAST_UNDETECTED != 0 {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            HW_FAST_STATE.fetch_or(HW_FAST_NO_ISA, Ordering::Relaxed);
+        }
+        state =
+            HW_FAST_STATE.fetch_and(!HW_FAST_UNDETECTED, Ordering::Relaxed) & !HW_FAST_UNDETECTED;
+    }
+    state & HW_FAST_NO_ISA == 0
+        && !PORTABLE_HERE.with(Cell::get)
+        && FP_MODE.with(Cell::get) == FpMode::Hardware
 }
 
 /// IEEE-754 fused multiply-add `a * c + b` rounded once to double, using hardware FMA3 when
@@ -736,7 +799,13 @@ fn convert_to_integer(b: f64, rounded: f64) -> i32 {
 /// `fctiwz`: converts to an integer, rounding toward zero and saturating (NaN gives `i32::MIN`).
 #[inline]
 pub fn fctiwz(b: f64) -> i32 {
-    convert_to_integer(b, b.trunc())
+    if (-2_147_483_648.0..2_147_483_648.0).contains(&b) {
+        b as i32
+    } else if b >= 2_147_483_648.0 {
+        i32::MAX
+    } else {
+        i32::MIN
+    }
 }
 
 /// `fctiw`: converts to an integer, rounding to nearest even and saturating.

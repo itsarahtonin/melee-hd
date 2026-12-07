@@ -348,6 +348,9 @@ pub fn add_shape_anims(
             && let Some(a) = reload(objs, data, old, data.ptr(s.at(4)))
         {
             pobj::shape_set(&mut objs.pobjs, po).unwrap().aobj = a;
+            if a.is_some() {
+                objs.dobj_anim_epoch.bump();
+            }
         }
         cur = objs.pobjs[po].next;
         sa = sa.and_then(|s| data.ptr(s));
@@ -371,6 +374,7 @@ pub fn add_tex_anim(
     if let Some(a) = reload(objs, data, old, data.ptr(ta.at(8))) {
         objs.tobjs[t].aobj = a;
         objs.tobjs[t].imagetbl = data.ptr(ta.at(0xC)).into();
+        objs.dobj_anim_epoch.bump();
     }
 }
 
@@ -388,6 +392,7 @@ pub fn add_mat_anim(
     let old = objs.mobjs[m].aobj;
     if let Some(a) = reload(objs, data, old, data.ptr(ma.at(4))) {
         objs.mobjs[m].aobj = a;
+        objs.dobj_anim_epoch.bump();
     }
     let texanim = data.ptr(ma.at(8));
     let mut t = objs.mobjs[m].tobj;

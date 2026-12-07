@@ -506,6 +506,7 @@ impl Running<'_> {
                         }
                         // `lb_8000CE30`.
                         self.game.objs.dobjs[last].next = Some(d);
+                        self.game.objs.dobj_anim_epoch.bump();
                     }
                 }
                 let mut cur = Some(d);
