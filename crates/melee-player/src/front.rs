@@ -214,6 +214,71 @@ pub fn parse_margin(v: &str) -> Option<f32> {
         .filter(|m: &f32| (0.0..=MAX_MARGIN_MS).contains(m))
 }
 
+/// How Windows opens the audio output device (Audio advanced -> Audio mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioMode {
+    /// WASAPI shared mode (default).
+    #[default]
+    Shared,
+    /// WASAPI exclusive mode.
+    Exclusive,
+    /// Native ASIO driver (Windows pro audio interfaces).
+    Asio,
+}
+
+impl AudioMode {
+    /// The choices in the panel's order, with their names and help lines.
+    pub const CHOICES: [(AudioMode, Text, Text); 3] = [
+        (
+            AudioMode::Shared,
+            Text::AudioModeShared,
+            Text::AudioModeSharedHelp,
+        ),
+        (
+            AudioMode::Exclusive,
+            Text::AudioModeExclusive,
+            Text::ExclusiveHelp,
+        ),
+        (
+            AudioMode::Asio,
+            Text::AudioModeAsio,
+            Text::AudioModeAsioHelp,
+        ),
+    ];
+
+    /// Its key in `settings.txt`.
+    pub fn key(self) -> &'static str {
+        match self {
+            AudioMode::Shared => "shared",
+            AudioMode::Exclusive => "exclusive",
+            AudioMode::Asio => "asio",
+        }
+    }
+
+    pub fn parse(v: &str) -> Option<AudioMode> {
+        match v {
+            "shared" => Some(AudioMode::Shared),
+            "exclusive" => Some(AudioMode::Exclusive),
+            "asio" => Some(AudioMode::Asio),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::CHOICES
+            .iter()
+            .find(|(m, _, _)| *m == self)
+            .map_or("", |(_, n, _)| n.get())
+    }
+
+    pub fn help(self) -> &'static str {
+        Self::CHOICES
+            .iter()
+            .find(|(m, _, _)| *m == self)
+            .map_or("", |(_, _, h)| h.get())
+    }
+}
+
 /// The settings the command line gave, which win over the kept ones.
 #[derive(Clone, Copy, Default)]
 pub struct Given {
@@ -238,6 +303,7 @@ pub struct Given {
     pub record_sessions: bool,
     pub debug_level: bool,
     pub audio_exclusive: bool,
+    pub audio_asio: bool,
     pub ruleset: bool,
     pub slippi_save: bool,
     pub no_screen_shake: bool,
@@ -318,12 +384,13 @@ pub struct Settings {
     /// ([`DEBUG_LEVELS`]), 0 for retail's.
     pub debug_level: i32,
     /// The sound's volume in percent, the output device by name (empty: the system's default,
-    /// followed as it changes) and whether it's taken exclusively (Windows).
+    /// followed as it changes), the optional ASIO driver name, and how Windows opens audio.
     pub volume: u32,
     /// The music's volume within it, in percent (the mix scales the stream's voices).
     pub music: u32,
     pub audio_device: String,
-    pub audio_exclusive: bool,
+    pub audio_asio_device: String,
+    pub audio_mode: AudioMode,
     /// Whether a sound effect starts a mix frame (5 ms) sooner where it can (`Mixer::set_early`).
     pub early_sfx: bool,
     /// The folder the Recordings tab lists (empty: the replays folder).
@@ -652,7 +719,8 @@ impl Default for Settings {
             volume: 100,
             music: 100,
             audio_device: String::new(),
-            audio_exclusive: false,
+            audio_asio_device: String::new(),
+            audio_mode: AudioMode::Shared,
             early_sfx: true,
             recordings: String::new(),
             ruleset: DEFAULT_RULESET,
@@ -703,9 +771,11 @@ impl Settings {
             self.volume,
             self.music,
             self.audio_device,
-            on(self.audio_exclusive),
+            on(self.audio_mode == AudioMode::Exclusive),
         ) + &*format!(
-            "early-sfx = {}\nrecordings = {}\ncompress-replays = {}\nruleset = {}\nslippi-save = {}\nrenderer = {}\nsettings-version = {SETTINGS_VERSION}\n",
+            "audio-mode = {}\naudio-asio-device = {}\nearly-sfx = {}\nrecordings = {}\ncompress-replays = {}\nruleset = {}\nslippi-save = {}\nrenderer = {}\nsettings-version = {SETTINGS_VERSION}\n",
+            self.audio_mode.key(),
+            self.audio_asio_device,
             on(self.early_sfx),
             self.recordings,
             on(self.compress_replays),
@@ -832,9 +902,22 @@ impl Settings {
 
     /// How the sound's output device is opened.
     pub fn output(&self) -> melee_audio::OutputOptions {
-        melee_audio::OutputOptions {
-            exclusive: self.audio_exclusive,
-            device: Some(self.audio_device.clone()).filter(|d| !d.is_empty()),
+        match self.audio_mode {
+            AudioMode::Shared => melee_audio::OutputOptions {
+                exclusive: false,
+                asio: false,
+                device: Some(self.audio_device.clone()).filter(|d| !d.is_empty()),
+            },
+            AudioMode::Exclusive => melee_audio::OutputOptions {
+                exclusive: true,
+                asio: false,
+                device: Some(self.audio_device.clone()).filter(|d| !d.is_empty()),
+            },
+            AudioMode::Asio => melee_audio::OutputOptions {
+                exclusive: false,
+                asio: true,
+                device: Some(self.audio_asio_device.clone()).filter(|d| !d.is_empty()),
+            },
         }
     }
 
@@ -843,6 +926,8 @@ impl Settings {
     pub fn restore(&mut self, text: &str, given: &Given) {
         let mut versioned = false;
         let (mut old_timer, mut old_off) = (false, false);
+        let mut audio_mode_seen = false;
+        let audio_mode_given = given.audio_exclusive || given.audio_asio;
         // The controllers' lines replace what's set, all together.
         let mut controllers = melee_input::Config::default();
         let mut any_controllers = false;
@@ -1041,9 +1126,20 @@ impl Settings {
                     }
                 }
                 "audio-device" => self.audio_device = v.to_owned(),
-                "audio-exclusive" if !given.audio_exclusive => {
+                "audio-asio-device" => self.audio_asio_device = v.to_owned(),
+                "audio-mode" if !audio_mode_given => {
+                    if let Some(m) = AudioMode::parse(v) {
+                        self.audio_mode = m;
+                        audio_mode_seen = true;
+                    }
+                }
+                "audio-exclusive" if !audio_mode_given && !audio_mode_seen => {
                     if let Some(b) = on(v) {
-                        self.audio_exclusive = b;
+                        self.audio_mode = if b {
+                            AudioMode::Exclusive
+                        } else {
+                            AudioMode::Shared
+                        };
                     }
                 }
                 "early-sfx" => {
@@ -1391,6 +1487,12 @@ type SaveStatusRx = (
     std::sync::mpsc::Receiver<(Option<bool>, String)>,
 );
 
+/// In-flight background refresh receiver for `(devices, asio_devices)`.
+type DevicesRx = (
+    std::time::Instant,
+    std::sync::mpsc::Receiver<(Vec<String>, Vec<String>)>,
+);
+
 /// The panel: the settings and what it shows of the save and the disc.
 pub struct Panel {
     /// The tab showing.
@@ -1417,6 +1519,8 @@ pub struct Panel {
     pub stop: Option<String>,
     /// The output devices, as the panel last looked.
     pub devices: Vec<String>,
+    /// Installed Windows ASIO drivers, as the panel last looked.
+    pub asio_devices: Vec<String>,
     /// The save's line, and whether everything is unlocked in it (none: no save).
     pub save_line: String,
     pub unlocked: Option<bool>,
@@ -1439,7 +1543,7 @@ pub struct Panel {
     pub presets: Option<(String, Vec<String>)>,
     /// In-flight background scans (with spawn timestamps so a hung enumeration times out cleanly)
     /// and per-kind busy flags so stuck OS/network scans never pile up duplicate worker threads.
-    devices_rx: Option<(std::time::Instant, std::sync::mpsc::Receiver<Vec<String>>)>,
+    devices_rx: Option<DevicesRx>,
     devices_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     devices_pending: bool,
     save_rx: Option<SaveStatusRx>,
@@ -1500,6 +1604,7 @@ impl Panel {
             halted: false,
             stop: None,
             devices: Vec::new(),
+            asio_devices: Vec::new(),
             save_line: String::new(),
             unlocked: None,
             disc,
@@ -1646,8 +1751,9 @@ impl Panel {
                 }
                 let guard = ClearOnDrop(busy);
                 let list = melee_audio::output::devices();
+                let asio = melee_audio::output::asio_devices();
                 drop(guard);
-                let _ = tx.send(list);
+                let _ = tx.send((list, asio));
                 done.store(true, std::sync::atomic::Ordering::Release);
             })
             .is_ok()
@@ -1667,8 +1773,9 @@ impl Panel {
         let now = std::time::Instant::now();
         if let Some((started, rx)) = &self.devices_rx {
             match rx.try_recv() {
-                Ok(list) => {
+                Ok((list, asio)) => {
                     self.devices = list;
+                    self.asio_devices = asio;
                     self.devices_rx = None;
                     if self.devices_pending {
                         self.look_at_devices();
@@ -2417,24 +2524,56 @@ impl Panel {
                     with_help(ui, r, Text::MusicHelp.get());
                     ui.end_row();
 
-                    label_help(ui, Text::OutputDevice.get(), Text::AudioDeviceHelp.get());
-                    let device = &mut s.audio_device;
-                    let name = |d: &str| match d {
-                        "" => Text::SystemDefault.get().to_owned(),
-                        d if self.devices.iter().any(|x| x == d) => d.to_owned(),
-                        d => Text::NotConnected.with(&[("name", &d)]),
-                    };
-                    let r = egui::ComboBox::from_id_salt("audio-device")
-                        .selected_text(name(device))
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(device, String::new(), name(""));
-                            for d in &self.devices {
-                                ui.selectable_value(device, d.clone(), d);
+                    if cfg!(windows) && s.audio_mode == AudioMode::Asio {
+                        label_help(ui, Text::OutputDevice.get(), Text::AsioDeviceHelp.get());
+                        let device = &mut s.audio_asio_device;
+                        let name = |d: &str| match d {
+                            "" if self.asio_devices.is_empty() => {
+                                Text::AsioNoDrivers.get().to_owned()
                             }
-                        });
-                    with_help(ui, r.response, Text::AudioDeviceHelp.get());
-                    ui.end_row();
+                            "" => Text::AsioFirstAvailable.get().to_owned(),
+                            d if self.asio_devices.iter().any(|x| x == d) => d.to_owned(),
+                            d => Text::NotConnected.with(&[("name", &d)]),
+                        };
+                        let r = egui::ComboBox::from_id_salt("audio-asio-device")
+                            .selected_text(name(device))
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    device,
+                                    String::new(),
+                                    if self.asio_devices.is_empty() {
+                                        Text::AsioNoDrivers.get()
+                                    } else {
+                                        Text::AsioFirstAvailable.get()
+                                    },
+                                );
+                                for d in &self.asio_devices {
+                                    ui.selectable_value(device, d.clone(), d);
+                                }
+                            });
+                        with_help(ui, r.response, Text::AsioDeviceHelp.get());
+                        ui.end_row();
+                    } else {
+                        label_help(ui, Text::OutputDevice.get(), Text::AudioDeviceHelp.get());
+                        let device = &mut s.audio_device;
+                        let name = |d: &str| match d {
+                            "" => Text::SystemDefault.get().to_owned(),
+                            d if self.devices.iter().any(|x| x == d) => d.to_owned(),
+                            d => Text::NotConnected.with(&[("name", &d)]),
+                        };
+                        let r = egui::ComboBox::from_id_salt("audio-device")
+                            .selected_text(name(device))
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(device, String::new(), name(""));
+                                for d in &self.devices {
+                                    ui.selectable_value(device, d.clone(), d);
+                                }
+                            });
+                        with_help(ui, r.response, Text::AudioDeviceHelp.get());
+                        ui.end_row();
+                    }
                 });
 
             ui.add_space(6.0);
@@ -2448,13 +2587,18 @@ impl Panel {
                         .min_col_width(170.0)
                         .show(ui, |ui| {
                             if cfg!(windows) {
-                                label_help(
-                                    ui,
-                                    Text::ExclusiveMode.get(),
-                                    Text::ExclusiveHelp.get(),
-                                );
-                                let r = ui.checkbox(&mut s.audio_exclusive, "");
-                                with_help(ui, r, Text::ExclusiveHelp.get());
+                                let mode_help = s.audio_mode.help();
+                                label_help(ui, Text::AudioMode.get(), mode_help);
+                                let mode = &mut s.audio_mode;
+                                let r = egui::ComboBox::from_id_salt("audio-mode")
+                                    .selected_text(mode.name())
+                                    .width(260.0)
+                                    .show_ui(ui, |ui| {
+                                        for (m, label, _) in AudioMode::CHOICES {
+                                            ui.selectable_value(mode, m, label.get());
+                                        }
+                                    });
+                                with_help(ui, r.response, mode_help);
                                 ui.end_row();
                             }
                             label_help(ui, Text::EarlySfx.get(), Text::EarlySfxHelp.get());
@@ -2968,7 +3112,8 @@ mod tests {
             volume: 35,
             music: 60,
             audio_device: "Speakers (USB Audio)".to_owned(),
-            audio_exclusive: true,
+            audio_asio_device: "Focusrite USB ASIO".to_owned(),
+            audio_mode: AudioMode::Exclusive,
             early_sfx: false,
             recordings: "D:/Slippi".to_owned(),
             ruleset: Ruleset::Slippi,
@@ -3036,7 +3181,7 @@ mod tests {
             debug_level: rng.pick(&[0, 3, 4]),
             volume: rng.below(101) as u32,
             music: rng.below(101) as u32,
-            audio_exclusive: rng.yes(),
+            audio_mode: rng.pick(&[AudioMode::Shared, AudioMode::Exclusive, AudioMode::Asio]),
             early_sfx: rng.yes(),
             ruleset: rng.pick(&[Ruleset::Vanilla, Ruleset::Slippi]),
             slippi_save: rng.yes(),
@@ -3772,8 +3917,8 @@ mod tests {
         assert_eq!(replays_box(v, v), (false, Text::ReplaysVanilla, None));
     }
 
-    /// The audio settings come back, and the command line's exclusive mode wins; no device is
-    /// the system's default.
+    /// The audio settings come back, legacy `audio-exclusive` files remain compatible, ASIO mode
+    /// round-trips with its own driver name, and the command line wins; no device is the default.
     #[test]
     fn the_audio_settings_are_kept() {
         let mut s = Settings::default();
@@ -3783,17 +3928,55 @@ mod tests {
         );
         s.restore(&picked().save(), &Given::default());
         assert_eq!(
-            (s.volume, s.music, s.audio_exclusive, s.early_sfx),
-            (35, 60, true, false)
+            (s.volume, s.music, s.audio_mode, s.early_sfx),
+            (35, 60, AudioMode::Exclusive, false)
         );
         assert_eq!(s.output().device.as_deref(), Some("Speakers (USB Audio)"));
+        assert!(s.output().exclusive);
+        assert!(!s.output().asio);
+
+        // Legacy settings.txt with only `audio-exclusive = on` (no `audio-mode` line).
+        let mut legacy = Settings::default();
+        legacy.restore("audio-exclusive = on\n", &Given::default());
+        assert_eq!(legacy.audio_mode, AudioMode::Exclusive);
+
+        // ASIO mode round-trips and uses `audio_asio_device` without clobbering `audio_device`.
+        let mut asio = picked();
+        asio.audio_mode = AudioMode::Asio;
+        let saved = asio.save();
+        let mut back = Settings::default();
+        back.restore(&saved, &Given::default());
+        assert_eq!(back.audio_mode, AudioMode::Asio);
+        assert_eq!(back.audio_device, "Speakers (USB Audio)");
+        assert_eq!(back.audio_asio_device, "Focusrite USB ASIO");
+        assert_eq!(
+            back.output(),
+            melee_audio::OutputOptions {
+                exclusive: false,
+                asio: true,
+                device: Some("Focusrite USB ASIO".to_owned()),
+            }
+        );
+
+        // `audio-mode` overrides legacy `audio-exclusive` regardless of line order.
+        let mut ordered = Settings::default();
+        ordered.restore(
+            "audio-mode = asio\naudio-exclusive = on\n",
+            &Given::default(),
+        );
+        assert_eq!(ordered.audio_mode, AudioMode::Asio);
+
+        // Command-line override wins over settings.txt.
         let mut s = Settings::default();
         let given = Given {
             audio_exclusive: true,
             ..Given::default()
         };
-        s.restore("audio-exclusive = on\naudio-device = \n", &given);
-        assert!(!s.audio_exclusive);
+        s.restore(
+            "audio-exclusive = on\naudio-mode = asio\naudio-device = \n",
+            &given,
+        );
+        assert_eq!(s.audio_mode, AudioMode::Shared);
         assert_eq!(s.output().device, None);
     }
 

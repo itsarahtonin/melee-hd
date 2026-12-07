@@ -16,9 +16,10 @@ use melee_sim::game::vs_match::{DiscFile, Match, Settings};
 /// Optional mid-tick chunk observer for real-time audio-hitch tests.
 pub type ChunkSink<'a> = &'a mut dyn FnMut(&[[i16; 2]]);
 
-/// How the output device is opened (`--audio-exclusive`, the settings panel's Audio).
+/// How the output device is opened (`--audio-exclusive`, `--audio-asio`, the settings panel's Audio).
 static OPTIONS: Mutex<OutputOptions> = Mutex::new(OutputOptions {
     exclusive: false,
+    asio: false,
     device: None,
 });
 /// The volume, in percent.

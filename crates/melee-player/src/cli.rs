@@ -40,6 +40,8 @@ pub(crate) struct Args {
     pub(crate) sim_delay: f32,
     /// Takes the audio device in exclusive mode (Windows).
     pub(crate) audio_exclusive: bool,
+    /// Uses a native ASIO audio driver (Windows).
+    pub(crate) audio_asio: bool,
     /// Mixes the sound but opens no audio device: nothing is heard.
     pub(crate) mute: bool,
     /// Internal: defer opening a host audio output device until [`crate::sound::hand_over`]
@@ -183,7 +185,7 @@ pub(crate) fn usage() -> String {
         "usage: melee-hd [--p1 NAME] [--p2 NAME] [--p3 NAME] [--p4 NAME] [--stage NAME] [--stocks N] [--minutes N] [--disc ISO] [--replay FILE] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread] [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--bench TICKS [--resize-at TICK:WxH]] [--settings-shot FILE.png [--settings-tab settings|controllers|quick-match|recordings] [--shot-wait FRACTION]]\n\
          characters: {}\n\
          stages: {}\n\
-         latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--added-delay FRAMES] [--audio-exclusive] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS] [--probe-flash] (tools/latency-probe's square, white while F9 is held)\n\
+         latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--added-delay FRAMES] [--audio-exclusive | --audio-asio] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS] [--probe-flash] (tools/latency-probe's square, white while F9 is held)\n\
          frames: [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]\n\
          filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)] [--screen-filter none|crt|crt-royale|PRESET.slangp]\n\
          debug: [--flicker-scan] captures a presented frame that drops out for one frame\n\
@@ -268,6 +270,7 @@ fn parse_args_from_inner(
         added_delay: 0,
         sim_delay: 0.0,
         audio_exclusive: false,
+        audio_asio: false,
         mute: false,
         defer_audio: false,
         latency_overlay: false,
@@ -429,7 +432,13 @@ fn parse_args_from_inner(
             }
             "--audio-exclusive" => {
                 a.audio_exclusive = true;
+                a.audio_asio = false;
                 a.given.audio_exclusive = true;
+            }
+            "--audio-asio" => {
+                a.audio_asio = true;
+                a.audio_exclusive = false;
+                a.given.audio_asio = true;
             }
             "--mute" => a.mute = true,
             "--latency-overlay" => a.latency_overlay = true,
@@ -785,8 +794,14 @@ pub(crate) fn settings_of(args: &Args) -> front::Settings {
     if g.record_sessions {
         s.record_sessions = args.session_record;
     }
-    if g.audio_exclusive {
-        s.audio_exclusive = args.audio_exclusive;
+    if g.audio_asio && args.audio_asio {
+        s.audio_mode = front::AudioMode::Asio;
+    } else if g.audio_exclusive {
+        s.audio_mode = if args.audio_exclusive {
+            front::AudioMode::Exclusive
+        } else {
+            front::AudioMode::Shared
+        };
     }
     if g.ruleset {
         s.ruleset = args.ruleset;
@@ -821,7 +836,8 @@ pub(crate) fn with_settings(mut a: Args, s: &front::Settings) -> Args {
     a.compress_replays = s.compress_replays;
     a.session_record = s.record_sessions;
     a.debug_level = s.debug_level;
-    a.audio_exclusive = s.audio_exclusive;
+    a.audio_exclusive = s.audio_mode == front::AudioMode::Exclusive;
+    a.audio_asio = s.audio_mode == front::AudioMode::Asio;
     a.ruleset = s.ruleset;
     a.slippi_save = s.slippi_save;
     a

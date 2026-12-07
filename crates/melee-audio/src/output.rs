@@ -58,6 +58,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 
 #[cfg(windows)]
+mod asio;
+#[cfg(windows)]
 mod wasapi;
 
 /// The mixer's rate.
@@ -95,9 +97,27 @@ pub struct OutputOptions {
     /// at the cost of every other program's sound while the match plays. Elsewhere, and if the
     /// device refuses, the output is shared.
     pub exclusive: bool,
-    /// The device to play on, by the name [`devices`] gives it, while it's there; none (or
-    /// while it isn't there), the system's default, followed as it changes.
+    /// Windows: use a native ASIO driver (by the name [`asio_devices`] gives it in `device`, or
+    /// the first installed driver when `device` is `None`). Elsewhere, and if ASIO cannot open,
+    /// falls back to the standard backend.
+    pub asio: bool,
+    /// The device to play on, by the name [`devices`] (or [`asio_devices`] when [`Self::asio`] is
+    /// set) gives it, while it's there; none (or while it isn't there), the system's default,
+    /// followed as it changes.
     pub device: Option<String>,
+}
+
+/// Installed Windows ASIO drivers' display names, as [`OutputOptions::device`] takes them when
+/// [`OutputOptions::asio`] is set (always empty off Windows).
+pub fn asio_devices() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        asio::devices()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
 }
 
 /// Returns a device's display name via `description()` without panicking if a broken endpoint
@@ -1599,10 +1619,22 @@ impl Drop for Player {
     }
 }
 
+#[cfg(windows)]
+struct ActiveBackend {
+    asio: bool,
+    last_options: OutputOptions,
+    control: Arc<Control>,
+    player: Player,
+}
+
 /// The audio output: push each tick's samples.
 pub struct Output {
     ring: Arc<Ring>,
+    #[cfg(windows)]
+    backend: Mutex<ActiveBackend>,
+    #[cfg(not(windows))]
     control: Arc<Control>,
+    #[cfg(not(windows))]
     _player: Player,
     /// The first device's rate, its callback's size in samples where fixed, and what plays
     /// them, for the log (the thread logs each device it opens after it).
@@ -1623,71 +1655,146 @@ impl Output {
     /// Opens the output device the options name (else the default), and keeps one playing
     /// until it's dropped.
     /// A device that hasn't answered in [`OPEN_WAIT`] is no error: the output plays nothing
-    /// until it does ([`Output::waiting`]); on Windows, if WASAPI later fails fatally before
-    /// opening a device, its worker falls back to cpal on the same thread.
+    /// until it does ([`Output::waiting`]); on Windows, if ASIO is requested and fails to open,
+    /// it falls back to WASAPI, and if WASAPI fails fatally before opening a device, its worker
+    /// falls back to cpal.
     pub fn open_with(options: OutputOptions) -> Result<Output, String> {
         let ring = Arc::new(Ring::new());
-        let exclusive = options.exclusive;
         #[cfg(windows)]
         {
-            let control = Arc::new(Control::new(options.clone()));
-            match wasapi::spawn(&ring, &control) {
-                Ok((player, info)) => return Ok(Output::with(ring, control, player, info)),
-                Err(e) => eprintln!("sound: WASAPI: {e}; trying cpal"),
-            }
+            let (actual_asio, control, player, info) =
+                Self::spawn_windows_backend(&ring, &options)?;
+            Ok(Output::with_windows(
+                ring,
+                control,
+                player,
+                info,
+                actual_asio,
+                options,
+            ))
         }
         #[cfg(not(windows))]
-        if exclusive {
-            eprintln!("sound: exclusive mode is Windows only; sharing the device");
+        {
+            if options.asio {
+                eprintln!("sound: ASIO is Windows only; using default backend");
+            } else if options.exclusive {
+                eprintln!("sound: exclusive mode is Windows only; sharing the device");
+            }
+            Output::open_by(options, ring, spawn_cpal)
         }
-        let _ = exclusive;
-        Output::open_by(options, ring, spawn_cpal)
+    }
+
+    #[cfg(windows)]
+    fn spawn_windows_backend(
+        ring: &Arc<Ring>,
+        options: &OutputOptions,
+    ) -> Result<(bool, Arc<Control>, Player, FirstState), String> {
+        if options.asio {
+            let control = Arc::new(Control::new(options.clone()));
+            match asio::spawn(ring, &control) {
+                Ok((player, info)) => return Ok((true, control, player, info)),
+                Err(e) => eprintln!("sound: ASIO: {e}; falling back to WASAPI"),
+            }
+        }
+        let mut wasapi_opts = options.clone();
+        wasapi_opts.asio = false;
+        let control = Arc::new(Control::new(wasapi_opts.clone()));
+        match wasapi::spawn(ring, &control) {
+            Ok((player, info)) => Ok((false, control, player, info)),
+            Err(e) => {
+                eprintln!("sound: WASAPI: {e}; trying cpal");
+                let control = Arc::new(Control::new(wasapi_opts));
+                let (player, info) = spawn_cpal(ring, &control)?;
+                Ok((false, control, player, info))
+            }
+        }
     }
 
     /// The output on the device `spawn`'s thread opens.
+    #[allow(dead_code)]
     fn open_by(
         options: OutputOptions,
         ring: Arc<Ring>,
         spawn: impl FnOnce(&Arc<Ring>, &Arc<Control>) -> Started,
     ) -> Result<Output, String> {
-        let control = Arc::new(Control::new(options));
+        let control = Arc::new(Control::new(options.clone()));
         let (player, info) = spawn(&ring, &control)?;
-        Ok(Output::with(ring, control, player, info))
+        #[cfg(windows)]
+        {
+            Ok(Output::with_windows(
+                ring,
+                control,
+                player,
+                info,
+                options.asio,
+                options,
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Output::with(ring, control, player, info))
+        }
+    }
+
+    #[cfg(windows)]
+    fn with_windows(
+        ring: Arc<Ring>,
+        control: Arc<Control>,
+        player: Player,
+        first: FirstState,
+        asio: bool,
+        last_options: OutputOptions,
+    ) -> Output {
+        let (rate, buffer, describe, waiting) = Self::first_fields(first);
+        let backend = Mutex::new(ActiveBackend {
+            asio,
+            last_options,
+            control: control.clone(),
+            player,
+        });
+        Output {
+            ring,
+            backend,
+            rate,
+            buffer,
+            describe,
+            waiting,
+        }
     }
 
     /// The output playing on `player`'s thread, with its first startup outcome.
+    #[cfg(not(windows))]
     fn with(ring: Arc<Ring>, control: Arc<Control>, player: Player, first: FirstState) -> Output {
+        let (rate, buffer, describe, waiting) = Self::first_fields(first);
+        Output {
+            ring,
+            control,
+            _player: player,
+            rate,
+            buffer,
+            describe,
+            waiting,
+        }
+    }
+
+    fn first_fields(first: FirstState) -> (u32, Option<u32>, String, bool) {
         match first {
-            FirstState::Opened(info) => Output {
-                ring,
-                control,
-                _player: player,
-                rate: info.rate,
-                buffer: info.buffer,
-                describe: info.describe,
-                waiting: false,
-            },
-            FirstState::Retrying(reason) => Output {
-                ring,
-                control,
-                _player: player,
-                rate: 0,
-                buffer: None,
-                describe: format!("no output ({reason}); trying again as the devices change"),
-                waiting: true,
-            },
-            FirstState::TimedOut => Output {
-                ring,
-                control,
-                _player: player,
-                rate: 0,
-                buffer: None,
-                describe: format!(
+            FirstState::Opened(info) => (info.rate, info.buffer, info.describe, false),
+            FirstState::Retrying(reason) => (
+                0,
+                None,
+                format!("no output ({reason}); trying again as the devices change"),
+                true,
+            ),
+            FirstState::TimedOut => (
+                0,
+                None,
+                format!(
                     "no device yet: it didn't answer in {:.1} s",
                     OPEN_WAIT.as_secs_f64()
                 ),
-                waiting: true,
-            },
+                true,
+            ),
         }
     }
 
@@ -1754,26 +1861,105 @@ impl Output {
     /// Plays by `options` from now on: the device is opened again if they change which device
     /// it should be or how it's opened.
     pub fn configure(&self, options: &OutputOptions) {
-        let mut o = self
-            .control
-            .options
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *o != *options {
-            *o = options.clone();
-            self.control.recheck.store(true, Ordering::Release);
+        #[cfg(windows)]
+        {
+            let mut slot = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.last_options == *options {
+                return;
+            }
+            slot.last_options = options.clone();
+            if options.asio != slot.asio {
+                slot.player.close();
+                self.ring.ask_restart();
+                match Self::spawn_windows_backend(&self.ring, options) {
+                    Ok((actual_asio, control, player, first)) => {
+                        if let FirstState::Opened(info) = first {
+                            eprintln!("sound: now {} Hz, {}", info.rate, info.describe);
+                        }
+                        slot.asio = actual_asio;
+                        slot.control = control;
+                        slot.player = player;
+                    }
+                    Err(e) => {
+                        eprintln!("sound: switching audio backend failed: {e}");
+                    }
+                }
+                return;
+            }
+            let mut o = slot
+                .control
+                .options
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *o != *options {
+                *o = options.clone();
+                slot.control.recheck.store(true, Ordering::Release);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut o = self
+                .control
+                .options
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *o != *options {
+                *o = options.clone();
+                self.control.recheck.store(true, Ordering::Release);
+            }
         }
     }
 
     /// How many devices the output has opened, the first included.
     pub fn opened(&self) -> u32 {
-        self.control.opened.load(Ordering::Relaxed)
+        #[cfg(windows)]
+        {
+            self.backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .control
+                .opened
+                .load(Ordering::Relaxed)
+        }
+        #[cfg(not(windows))]
+        {
+            self.control.opened.load(Ordering::Relaxed)
+        }
     }
 
     /// Whether the output's worker thread is still alive. Returns `false` if the worker exited
     /// unexpectedly or panicked after [`OPEN_WAIT`] timed out.
     pub fn alive(&self) -> bool {
-        !self.control.exited.load(Ordering::Acquire)
+        #[cfg(windows)]
+        {
+            !self
+                .backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .control
+                .exited
+                .load(Ordering::Acquire)
+        }
+        #[cfg(not(windows))]
+        {
+            !self.control.exited.load(Ordering::Acquire)
+        }
+    }
+
+    #[cfg(test)]
+    fn active_control(&self) -> Arc<Control> {
+        #[cfg(windows)]
+        {
+            self.backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .control
+                .clone()
+        }
+        #[cfg(not(windows))]
+        {
+            self.control.clone()
+        }
     }
 }
 
@@ -2479,7 +2665,7 @@ mod tests {
         eprintln!("{} Hz: {}", out.rate, out.describe);
         play_silence(&mut out, 500);
         assert_eq!(out.opened(), 1);
-        out.control.fail.store(true, Ordering::Relaxed);
+        out.active_control().fail.store(true, Ordering::Relaxed);
         play_silence(&mut out, 1000);
         assert_eq!(out.opened(), 2, "a device opened again");
         let taken = out.ring.tail.load(Ordering::Relaxed);

@@ -649,7 +649,7 @@ struct App {
     /// Deferred single-frame step waiting on a live replay's next frame at the live edge.
     pending_step: bool,
     /// Last audio config applied live while Settings is open, to avoid resetting audio when unchanged.
-    last_live_audio: Option<(u32, u32, bool, String, bool)>,
+    last_live_audio: Option<(u32, u32, bool, String, String, front::AudioMode)>,
     /// True when audio settings changed while `self.session` was on the async scene loader, so
     /// `snd.configure()` runs as soon as the session returns.
     audio_dirty_during_load: bool,
@@ -3325,7 +3325,8 @@ impl App {
             s.music,
             s.early_sfx,
             s.audio_device,
-            s.audio_exclusive,
+            s.audio_asio_device,
+            s.audio_mode,
         ));
         // Every key goes up and rumble stops: none stays held into the game.
         self.inputs.release_keyboard();
@@ -3890,7 +3891,8 @@ impl App {
                 || prev.1 != s.music
                 || prev.2 != s.early_sfx
                 || prev.3 != s.audio_device
-                || prev.4 != s.audio_exclusive
+                || prev.4 != s.audio_asio_device
+                || prev.5 != s.audio_mode
         });
         if audio_changed {
             sound::set_output(s.output());
@@ -3911,7 +3913,8 @@ impl App {
                 s.music,
                 s.early_sfx,
                 s.audio_device.clone(),
-                s.audio_exclusive,
+                s.audio_asio_device.clone(),
+                s.audio_mode,
             ));
         }
         // Handle live toggling of "Pause game in Settings" while the panel is open.
@@ -6097,6 +6100,7 @@ fn run(
     }
     sound::set_output(melee_audio::OutputOptions {
         exclusive: args.audio_exclusive,
+        asio: args.audio_asio,
         device: None,
     });
     present::set_present(args.present);

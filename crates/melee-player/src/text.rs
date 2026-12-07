@@ -281,8 +281,16 @@ texts! {
     NotConnected = "{name} (not connected)";
     /// The Audio section's other help lines (proposed 2026-11-14, awaiting Sarah's word).
     AudioDeviceHelp = "The default follows the system's. An unplugged device falls back to it until it's back.";
-    ExclusiveMode = "Exclusive mode";
-    ExclusiveHelp = "The lowest latency, but no other program's sound plays while melee-hd runs.";
+    AsioDeviceHelp = "The ASIO driver to open. First available uses the first installed driver; falls back to Windows audio if unavailable.";
+    AsioFirstAvailable = "First available";
+    AsioNoDrivers = "No ASIO drivers found";
+    AudioMode = "Audio mode";
+    AudioModeShared = "Shared (WASAPI)";
+    AudioModeSharedHelp = "Shares the audio device with other programs using Windows' lowest-latency engine period.";
+    AudioModeExclusive = "Exclusive (WASAPI)";
+    ExclusiveHelp = "The lowest WASAPI latency, but no other program's sound plays while melee-hd runs.";
+    AudioModeAsio = "ASIO";
+    AudioModeAsioHelp = "Talks directly to a pro audio interface's ASIO driver for sub-5 ms latency. Falls back to shared audio if no ASIO driver opens.";
     EarlySfx = "Early sound effects";
     /// The Early sound effects line's help (proposed 2026-11-27, awaiting Sarah's word).
     EarlySfxHelp = "Starts each sound effect 5 ms sooner where it can. The music is unchanged.";
