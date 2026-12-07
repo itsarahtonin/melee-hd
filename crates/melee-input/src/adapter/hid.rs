@@ -25,7 +25,7 @@ use objc2_io_kit::{
     kIOHIDProductIDKey, kIOHIDVendorIDKey, kIOReturnSuccess,
 };
 
-use super::{Link, MAX_REPORT, PRODUCT, START, SendError, VENDOR, as_sent};
+use super::{Link, MAX_REPORT, START, SendError, as_sent};
 
 /// Reports kept between reads: the newest matter, and the reader keeps up.
 const KEPT: usize = 32;
@@ -72,14 +72,15 @@ pub struct Hid {
 }
 
 impl Hid {
-    /// Finds the adapter among the HID driver's devices, opens it and starts its reports.
-    pub fn open() -> Result<Hid, String> {
+    /// Finds the adapter matching `vendor_id`/`product_id` among the HID driver's devices, opens
+    /// it and starts its reports.
+    pub fn open(vendor_id: u16, product_id: u16) -> Result<Hid, String> {
         let manager = IOHIDManager::new(None, kIOHIDOptionsTypeNone);
         let key = |k: &'static std::ffi::CStr| CFString::from_static_str(k.to_str().unwrap());
         let (vendor, product) = (key(kIOHIDVendorIDKey), key(kIOHIDProductIDKey));
         let ids = [
-            CFNumber::new_i32(i32::from(VENDOR)),
-            CFNumber::new_i32(i32::from(PRODUCT)),
+            CFNumber::new_i32(i32::from(vendor_id)),
+            CFNumber::new_i32(i32::from(product_id)),
         ];
         let matching = CFDictionary::from_slices(&[&*vendor, &*product], &[&*ids[0], &*ids[1]]);
         // SAFETY: a dictionary of the matching keys IOKit documents, with numbers for values.

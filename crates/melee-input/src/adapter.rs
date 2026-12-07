@@ -20,13 +20,15 @@ use std::time::{Duration, Instant};
 
 use melee_sim::input::pad::{ERR_NONE, PadStatus};
 use nusb::MaybeFuture;
-use nusb::transfer::{Buffer, In, Interrupt, Out};
+use nusb::descriptors::{ConfigurationDescriptor, TransferType};
+use nusb::transfer::{Buffer, Direction, In, Interrupt, Out};
 
 #[cfg(target_os = "macos")]
 mod hid;
 
-const VENDOR: u16 = 0x057e;
-const PRODUCT: u16 = 0x0337;
+/// Recognized GameCube controller adapters by USB `(vendor_id, product_id)`:
+/// Nintendo WUP-028 (and clones such as Mayflash in Wii U mode), and Input Integrity Lossless.
+const ADAPTERS: [(u16, u16); 2] = [(0x057e, 0x0337), (0x2e8a, 0x102b)];
 /// A report: this byte, then nine per port.
 const REPORT: u8 = 0x21;
 const REPORT_LEN: usize = 37;
@@ -92,6 +94,9 @@ struct Shared {
     /// early stall cleanup so `run` logs a disconnect rather than a driver/open failure).
     was_open: bool,
     ports: [Port; 4],
+    /// Last plausible resting origin seen on each port, preserved across brief mid-match cable or
+    /// port glitches so reconnecting while holding a stick or trigger does not lock it as neutral.
+    rest_origin: [Option<[u8; 6]>; 4],
     /// The motors the game wants on, and those the adapter was last confirmed told (`None` until
     /// an initial rumble write succeeds on the current connection).
     rumble: [bool; 4],
@@ -199,6 +204,47 @@ impl Phob {
     }
 }
 
+/// Whether a controller report looks like a plausible resting neutral (sticks near center,
+/// triggers unpressed, neither digital L nor R held) rather than a mid-match held input.
+fn is_plausible_rest(button: u16, raw: [u8; 6]) -> bool {
+    button & (L_BUTTON | R_BUTTON) == 0
+        && raw[..4].iter().all(|&v| v.abs_diff(128) <= 48)
+        && raw[4] <= 160
+        && raw[5] <= 160
+}
+
+/// Chooses the origin when a port connects or reconnects: a plausible resting report becomes the
+/// new origin (and updates `rest_origin` for future glitches, handling controller swaps cleanly);
+/// an actively held stick or trigger reuses the last known `rest_origin` if one exists.
+fn choose_origin(button: u16, raw: [u8; 6], rest_origin: &mut Option<[u8; 6]>) -> [u8; 6] {
+    if is_plausible_rest(button, raw) {
+        *rest_origin = Some(raw);
+        raw
+    } else {
+        rest_origin.unwrap_or(raw)
+    }
+}
+
+/// Raises the adapter reader thread's priority on Windows so 1000 Hz USB IN completions are not
+/// delayed behind frame rendering or OS background tasks.
+#[cfg(windows)]
+fn raise_reader_priority() {
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn SetThreadPriority(h_thread: *mut core::ffi::c_void, n_priority: i32) -> i32;
+    }
+    // SAFETY: `GetCurrentThread` returns the calling thread's pseudo-handle and
+    // `SetThreadPriority` is safe to call on it; failure is non-fatal.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_reader_priority() {}
+
 /// A port's nine bytes of a report: the controller's kind (0 none, 1 wired, 2 wireless), its
 /// buttons, and its sticks and triggers; `None` with no controller.
 fn decode(d: &[u8]) -> Option<(u8, u16, [u8; 6])> {
@@ -235,10 +281,11 @@ impl Shared {
             };
             let port = &mut self.ports[i];
             if !port.connected {
+                let origin = choose_origin(button, raw, &mut self.rest_origin[i]);
                 *port = Port {
                     connected: true,
                     wireless: kind == 2,
-                    origin: raw,
+                    origin,
                     combo: None,
                 };
                 self.diag_gen[i] = self.diag_gen[i].wrapping_add(1);
@@ -255,6 +302,9 @@ impl Shared {
                     None => port.combo = Some(now),
                     Some(t) if now.saturating_duration_since(t) >= Duration::from_secs(3) => {
                         port.origin = raw;
+                        if is_plausible_rest(button, raw) {
+                            self.rest_origin[i] = Some(raw);
+                        }
                         port.combo = None;
                     }
                     Some(_) => {}
@@ -320,12 +370,13 @@ struct Port {
 
 impl Inner {
     fn run(&self) {
+        raise_reader_priority();
         let mut said = String::new();
         while !self.stop.load(Ordering::Acquire) {
             let found = nusb::list_devices()
                 .wait()
                 .ok()
-                .and_then(|mut d| d.find(|d| d.vendor_id() == VENDOR && d.product_id() == PRODUCT));
+                .and_then(|mut d| d.find(|d| is_adapter(d.vendor_id(), d.product_id())));
             if let Some(info) = found {
                 let Err(e) = self.read(&info);
                 let was_open = {
@@ -374,7 +425,8 @@ impl Inner {
             Ok(usb) => Box::new(usb),
             #[cfg(target_os = "macos")]
             Err(usb) => Box::new(
-                hid::Hid::open().map_err(|e| format!("{usb}; through macOS's HID driver: {e}"))?,
+                hid::Hid::open(info.vendor_id(), info.product_id())
+                    .map_err(|e| format!("{usb}; through macOS's HID driver: {e}"))?,
             ),
             #[cfg(not(target_os = "macos"))]
             Err(e) => return Err(e),
@@ -627,17 +679,23 @@ impl Adapter {
             return ([None; 4], None);
         };
         let mut out = [None; 4];
-        let Shared { ports, phob, .. } = &mut *s;
+        let Shared {
+            ports,
+            rest_origin,
+            phob,
+            ..
+        } = &mut *s;
         for (i, port) in ports.iter_mut().enumerate() {
             let Some((kind, button, raw)) = decode(&report[1 + 9 * i..][..9]) else {
                 port.connected = false;
                 continue;
             };
             if !port.connected {
+                let origin = choose_origin(button, raw, &mut rest_origin[i]);
                 *port = Port {
                     connected: true,
                     wireless: kind == 2,
-                    origin: raw,
+                    origin,
                     combo: None,
                 };
             }
@@ -853,10 +911,55 @@ impl Drop for Adapter {
     }
 }
 
-/// Whether a USB or HID device is the adapter, by its vendor and product, so that the gamepad
-/// layer can leave alone what this module reads (macOS's HID driver shows it to gilrs).
+/// Whether a USB or HID device is a recognized GameCube adapter, by its vendor and product, so
+/// that the gamepad layer can leave alone what this module reads (macOS's HID driver shows it to
+/// gilrs).
 pub fn is_adapter(vendor: u16, product: u16) -> bool {
-    (vendor, product) == (VENDOR, PRODUCT)
+    ADAPTERS.contains(&(vendor, product))
+}
+
+/// Discovers the adapter's `(interface_number, out_endpoint, in_endpoint)` from its active USB
+/// configuration descriptor. Prefers interface 0's default alternate setting (and WUP-028's
+/// `0x02`/`0x81` endpoints) before falling back to the first interface exposing an Interrupt
+/// OUT + IN pair (for third-party adapters such as Hand Held Legend GC Pocket+).
+fn select_endpoints(cfg: ConfigurationDescriptor<'_>) -> Option<(u8, u8, u8)> {
+    let find_pair = |intf: nusb::descriptors::InterfaceDescriptor<'_>| -> Option<(u8, u8)> {
+        let mut out_ep = None;
+        let mut in_ep = None;
+        for ep in intf.endpoints() {
+            if ep.transfer_type() != TransferType::Interrupt {
+                continue;
+            }
+            match ep.direction() {
+                Direction::Out => {
+                    if ep.address() == 0x02 || out_ep.is_none() {
+                        out_ep = Some(ep.address());
+                    }
+                }
+                Direction::In => {
+                    if ep.address() == 0x81 || in_ep.is_none() {
+                        in_ep = Some(ep.address());
+                    }
+                }
+            }
+        }
+        Some((out_ep?, in_ep?))
+    };
+    for group in cfg.interfaces() {
+        if group.interface_number() == 0
+            && let Some((out_ep, in_ep)) = find_pair(group.first_alt_setting())
+        {
+            return Some((0, out_ep, in_ep));
+        }
+    }
+    for group in cfg.interfaces() {
+        if group.interface_number() != 0
+            && let Some((out_ep, in_ep)) = find_pair(group.first_alt_setting())
+        {
+            return Some((group.interface_number(), out_ep, in_ep));
+        }
+    }
+    None
 }
 
 /// Outcome of an OUT command sent to the adapter.
@@ -927,17 +1030,22 @@ impl Usb {
     /// Claims the adapter's interface and starts its reports.
     fn open(info: &nusb::DeviceInfo) -> Result<Usb, String> {
         let device = info.open().wait().map_err(|e| e.to_string())?;
+        let (intf_num, out_addr, in_addr) = device
+            .active_configuration()
+            .ok()
+            .and_then(select_endpoints)
+            .unwrap_or((0, 0x02, 0x81));
         // On Linux the kernel's HID driver takes the adapter's interface as it's plugged in, so
         // it's let go of first, as Dolphin does; elsewhere this is a plain claim.
         let intf = device
-            .detach_and_claim_interface(0)
+            .detach_and_claim_interface(intf_num)
             .wait()
             .map_err(|e| e.to_string())?;
         let out = intf
-            .endpoint::<Interrupt, Out>(0x02)
+            .endpoint::<Interrupt, Out>(out_addr)
             .map_err(|e| e.to_string())?;
         let input = intf
-            .endpoint::<Interrupt, In>(0x81)
+            .endpoint::<Interrupt, In>(in_addr)
             .map_err(|e| e.to_string())?;
         let mut usb = Usb {
             out,
@@ -1247,9 +1355,13 @@ mod tests {
             .collect()
     }
 
-    /// What `ports` gave before PhobGCC's processing came in (the console's path alone),
-    /// kept as it was for the check below.
-    fn ports_before(report: &[u8; REPORT_LEN], ports: &mut [Port; 4]) -> [Option<PadStatus>; 4] {
+    /// What `ports` gives without PhobGCC's processing (the adapter's own path), kept as an
+    /// independent reference for the check below.
+    fn ports_before(
+        report: &[u8; REPORT_LEN],
+        ports: &mut [Port; 4],
+        rest_origin: &mut [Option<[u8; 6]>; 4],
+    ) -> [Option<PadStatus>; 4] {
         let mut out = [None; 4];
         for (i, port) in ports.iter_mut().enumerate() {
             let d = &report[1 + 9 * i..][..9];
@@ -1261,10 +1373,11 @@ mod tests {
             }
             let button = buttons(d[1], d[2]);
             if !port.connected {
+                let origin = choose_origin(button, raw, &mut rest_origin[i]);
                 *port = Port {
                     connected: true,
                     wireless: kind == 2,
-                    origin: raw,
+                    origin,
                     combo: None,
                 };
             }
@@ -1277,16 +1390,17 @@ mod tests {
     fn without_phob_the_ports_are_as_before() {
         let a = adapter();
         let mut before: [Port; 4] = Default::default();
+        let mut rest: [Option<[u8; 6]>; 4] = Default::default();
         for r in reports(20_000) {
             a.inner.lock().take(r, Instant::now());
-            assert_eq!(a.ports(), ports_before(&r, &mut before));
+            assert_eq!(a.ports(), ports_before(&r, &mut before, &mut rest));
         }
         // Turned on and off again, a port is as before too.
         a.set_phob(1, Some(melee_phob::Profile::default()));
         a.set_phob(1, None);
         for r in reports(1_000) {
             a.inner.lock().take(r, Instant::now());
-            assert_eq!(a.ports(), ports_before(&r, &mut before));
+            assert_eq!(a.ports(), ports_before(&r, &mut before, &mut rest));
         }
     }
 
@@ -1720,5 +1834,113 @@ mod tests {
         );
         let pad = a.ports()[0].expect("port 0");
         assert_eq!(pad.stick_x, -128);
+    }
+
+    #[test]
+    fn recognizes_wup028_and_lossless_adapters() {
+        assert!(is_adapter(0x057e, 0x0337));
+        assert!(is_adapter(0x2e8a, 0x102b));
+        // HayBox Pico (0x2e8a:0x000a) must NOT match as a GameCube adapter.
+        assert!(!is_adapter(0x2e8a, 0x000a));
+        assert!(!is_adapter(0x057e, 0x2009));
+    }
+
+    #[test]
+    fn selects_usb_interrupt_endpoints_from_configuration_descriptor() {
+        let make_cfg = |interfaces: &[(u8, &[(u8, u8)])]| -> Vec<u8> {
+            let mut body = Vec::new();
+            for &(intf_num, eps) in interfaces {
+                // Standard 9-byte interface descriptor (alt setting 0).
+                body.extend_from_slice(&[9, 4, intf_num, 0, eps.len() as u8, 3, 0, 0, 0]);
+                for &(addr, attr) in eps {
+                    // Standard 7-byte endpoint descriptor.
+                    body.extend_from_slice(&[7, 5, addr, attr, 64, 0, 1]);
+                }
+            }
+            let total = (9 + body.len()) as u16;
+            let mut cfg = vec![
+                9,
+                2,
+                total as u8,
+                (total >> 8) as u8,
+                interfaces.len() as u8,
+                1,
+                0,
+                0x80,
+                250,
+            ];
+            cfg.extend_from_slice(&body);
+            cfg
+        };
+
+        // Standard WUP-028 / Mayflash layout (interface 0, 0x81 IN, 0x02 OUT).
+        let wup = make_cfg(&[(0, &[(0x81, 0x03), (0x02, 0x03)])]);
+        let cfg = ConfigurationDescriptor::new(&wup).unwrap();
+        assert_eq!(select_endpoints(cfg), Some((0, 0x02, 0x81)));
+
+        // Alternate third-party layout (interface 0 has bulk only; interface 1 has 0x83 IN / 0x04 OUT).
+        let alt = make_cfg(&[
+            (0, &[(0x81, 0x02), (0x02, 0x02)]),
+            (1, &[(0x83, 0x03), (0x04, 0x03)]),
+        ]);
+        let cfg = ConfigurationDescriptor::new(&alt).unwrap();
+        assert_eq!(select_endpoints(cfg), Some((1, 0x04, 0x83)));
+
+        // Missing OUT interrupt endpoint returns None (caller falls back to defaults).
+        let missing_out = make_cfg(&[(0, &[(0x81, 0x03)])]);
+        let cfg = ConfigurationDescriptor::new(&missing_out).unwrap();
+        assert_eq!(select_endpoints(cfg), None);
+    }
+
+    #[test]
+    fn preserves_resting_origin_across_held_glitch_but_retakes_on_neutral_swap_and_combo() {
+        let a = adapter();
+        let t0 = Instant::now();
+        // Plug in at rest with slight stick offset (130, 126) and trigger rest (20, 15).
+        let rest_a = [130, 126, 128, 128, 20, 15];
+        a.inner.lock().take(one(0, rest_a), t0);
+        let p = a.ports()[0].unwrap();
+        assert_eq!((p.stick_x, p.stick_y, p.trigger_left), (0, 0, 0));
+
+        // Brief port dropout while player holds stick hard left (20) and L trigger (220 + L click).
+        let mut empty = [0u8; REPORT_LEN];
+        empty[0] = REPORT;
+        a.inner.lock().take(empty, t0 + Duration::from_millis(8));
+        a.inner.lock().take(
+            one(L_BUTTON, [20, 126, 128, 128, 220, 15]),
+            t0 + Duration::from_millis(16),
+        );
+        // Must reuse `rest_a` rather than locking stick=20 / L=220 as the new neutral.
+        let p = a.ports()[0].unwrap();
+        assert_eq!(p.stick_x, -110);
+        assert_eq!(p.trigger_left, 200);
+        assert_eq!(p.button, L_BUTTON);
+
+        // Returning stick to `rest_a` reads centered again.
+        a.inner
+            .lock()
+            .take(one(0, rest_a), t0 + Duration::from_millis(24));
+        let p = a.ports()[0].unwrap();
+        assert_eq!((p.stick_x, p.stick_y, p.trigger_left), (0, 0, 0));
+
+        // Swapping in a different controller at rest (122, 134) updates the origin immediately.
+        let rest_b = [122, 134, 128, 128, 30, 25];
+        a.inner.lock().take(empty, t0 + Duration::from_millis(32));
+        a.inner
+            .lock()
+            .take(one(0, rest_b), t0 + Duration::from_millis(40));
+        let p = a.ports()[0].unwrap();
+        assert_eq!((p.stick_x, p.stick_y, p.trigger_left), (0, 0, 0));
+
+        // Explicit X+Y+Start held for 3 seconds still recalibrates origin unconditionally.
+        let mut combo = one(0, [118, 138, 128, 128, 25, 25]);
+        combo[2] = 0x0c; // X | Y
+        combo[3] = 0x01; // Start
+        a.inner.lock().take(combo, t0 + Duration::from_millis(100));
+        a.inner
+            .lock()
+            .take(combo, t0 + Duration::from_millis(3_200));
+        let p = a.ports()[0].unwrap();
+        assert_eq!((p.stick_x, p.stick_y), (0, 0));
     }
 }
