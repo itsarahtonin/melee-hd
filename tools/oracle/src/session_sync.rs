@@ -299,49 +299,85 @@ pub fn session_sync(args: &[&str]) -> ExitCode {
         }
     };
     report_matches(&rb.match_ticks);
-    for (chan, out) in [card_out, card_b_out].into_iter().enumerate() {
-        let Some(p) = out else { continue };
-        match s.card.as_ref().and_then(|d| d.slots[chan].card.as_ref()) {
-            Some(c) => match std::fs::write(&p, c.image()) {
-                Ok(()) => println!("the memory card's image written to {}", p.display()),
-                Err(e) => eprintln!("{}: {e}", p.display()),
-            },
-            None => println!("no memory card to write"),
-        }
-    }
     if rb.shortcut_failed() {
-        return ExitCode::FAILURE;
-    }
-    let (line, ok) = rb.summary(failure.as_deref(), tick);
-    println!("{line}");
-    if !ok {
         return ExitCode::FAILURE;
     }
     if failure.is_none()
         && let Some(p) = rb.perturb
         && !rb.perturbed
     {
+        let (line, _) = rb.summary(None, tick);
+        println!("{line}");
         println!(
             "--perturb {p} was never exercised ({} ticks checked, {tick} ticks played)",
             rb.checked
         );
         return ExitCode::from(2);
     }
-    if failure.is_none() && tick == 0 {
-        println!("0 ticks played (nothing checked)");
+    let (line, ok) = rb.summary(failure.as_deref(), tick);
+    println!("{line}");
+    if !ok {
         return ExitCode::FAILURE;
     }
-    if failure.is_none() && rollback > 0 {
-        let unchecked = rb.unchecked_matches();
-        if unchecked > 0 {
-            println!(
-                "{unchecked} of {} match(es) had 0 rollback checks (session ended or tick limit reached before rollback {rollback} after {tick} ticks)",
-                rb.matches
-            );
-            return ExitCode::FAILURE;
+    for (chan, out) in [card_out, card_b_out].into_iter().enumerate() {
+        let Some(p) = out else { continue };
+        match s.card.as_ref().and_then(|d| d.slots[chan].card.as_ref()) {
+            Some(c) => match write_card_atomic(&p, c.image()) {
+                Ok(()) => println!("the memory card's image written to {}", p.display()),
+                Err(e) => {
+                    eprintln!("{}: {e}", p.display());
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => println!("no memory card to write"),
         }
     }
     ExitCode::SUCCESS
+}
+
+/// Writes `bytes` to `path` via an exclusively created sibling temp file and atomic rename so a
+/// failed or interrupted write never leaves a truncated destination file behind.
+fn write_card_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let pid = std::process::id();
+    for seq in 0u32..1024 {
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{pid}.{seq}.tmp"));
+        let tmp = parent.join(tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                let res = f.write_all(bytes).and_then(|()| f.sync_all());
+                drop(f);
+                if let Err(e) = res {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate temp file",
+    ))
 }
 
 /// The rollback check of a session's straight run, tick by tick: what `session-sync` runs, and
@@ -585,13 +621,29 @@ impl Rollbacks {
     pub(crate) fn summary(&self, failure: Option<&str>, played: u64) -> (String, bool) {
         let (checked, matches, n) = (self.checked, self.matches, self.n);
         match failure {
-            None => (
-                format!(
-                    "{checked} ticks checked in {matches} matches, rolled back {n} each, no difference ({played} ticks played, in {:.1} s)",
-                    self.started.elapsed().as_secs_f64()
-                ),
-                true,
-            ),
+            None => {
+                if played == 0 {
+                    return ("0 ticks played (nothing checked)".to_owned(), false);
+                }
+                if n > 0 {
+                    let unchecked = self.unchecked_matches();
+                    if unchecked > 0 {
+                        return (
+                            format!(
+                                "{unchecked} of {matches} match(es) had 0 rollback checks (session ended or tick limit reached before rollback {n} after {played} ticks)"
+                            ),
+                            false,
+                        );
+                    }
+                }
+                (
+                    format!(
+                        "{checked} ticks checked in {matches} matches, rolled back {n} each, no difference ({played} ticks played, in {:.1} s)",
+                        self.started.elapsed().as_secs_f64()
+                    ),
+                    true,
+                )
+            }
             Some(why) => (
                 format!(
                     "{checked} ticks checked in {matches} matches, rolled back {n} each: {why}"

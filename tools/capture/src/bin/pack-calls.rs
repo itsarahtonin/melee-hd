@@ -256,23 +256,64 @@ impl Drop for StageGuard {
 }
 
 /// Returns whether `name` is an abandoned staging file for `out` (`{stem}.pack.tmp-{pid}-{seq}`
-/// with two non-empty decimal fields and no trailing extension), so completed packs whose own
+/// with two non-empty decimal fields and no trailing extension), comparing OS path units losslessly
+/// so invalid UTF-8 siblings can never alias a `U+FFFD` stem, and completed packs whose own
 /// directory stem happens to start with `{stem}.pack.tmp-` are never matched.
-fn is_abandoned_stage_name(out: &Path, name: &str) -> bool {
+fn is_abandoned_stage_name(out: &Path, name: &std::ffi::OsStr) -> bool {
     let Some(stem) = out.file_stem() else {
         return false;
     };
-    let prefix = format!("{}.pack.tmp-", stem.to_string_lossy());
-    let Some(rest) = name.strip_prefix(&prefix) else {
-        return false;
+    let is_pid_seq_ascii = |rest: &[u8]| -> bool {
+        let Some(dash) = rest.iter().position(|&b| b == b'-') else {
+            return false;
+        };
+        let (pid, seq) = (&rest[..dash], &rest[dash + 1..]);
+        !pid.is_empty()
+            && !seq.is_empty()
+            && pid.iter().all(|b| b.is_ascii_digit())
+            && seq.iter().all(|b| b.is_ascii_digit())
     };
-    let Some((pid, seq)) = rest.split_once('-') else {
-        return false;
-    };
-    !pid.is_empty()
-        && !seq.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
-        && seq.bytes().all(|b| b.is_ascii_digit())
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut prefix = stem.as_bytes().to_vec();
+        prefix.extend_from_slice(b".pack.tmp-");
+        let Some(rest) = name.as_bytes().strip_prefix(prefix.as_slice()) else {
+            return false;
+        };
+        is_pid_seq_ascii(rest)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let prefix: Vec<u16> = stem
+            .encode_wide()
+            .chain(".pack.tmp-".encode_utf16())
+            .collect();
+        let name_wide: Vec<u16> = name.encode_wide().collect();
+        let Some(rest_wide) = name_wide.strip_prefix(prefix.as_slice()) else {
+            return false;
+        };
+        let mut rest_bytes = Vec::with_capacity(rest_wide.len());
+        for &u in rest_wide {
+            let Ok(b) = u8::try_from(u) else {
+                return false;
+            };
+            rest_bytes.push(b);
+        }
+        is_pid_seq_ascii(&rest_bytes)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let (Some(stem), Some(name)) = (stem.to_str(), name.to_str()) else {
+            return false;
+        };
+        let prefix = format!("{stem}.pack.tmp-");
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            return false;
+        };
+        is_pid_seq_ascii(rest.as_bytes())
+    }
 }
 
 /// Sweeps abandoned staging files for `out` (`{stem}.pack.tmp-{pid}-{seq}`) while holding `PackLock`.
@@ -280,7 +321,7 @@ fn sweep_abandoned_stages(out: &Path) {
     let Some(parent) = out.parent() else { return };
     if let Ok(entries) = std::fs::read_dir(parent) {
         for e in entries.flatten() {
-            if is_abandoned_stage_name(out, &e.file_name().to_string_lossy()) {
+            if is_abandoned_stage_name(out, &e.file_name()) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -546,6 +587,25 @@ mod tests {
             extra_dash.exists(),
             "non-matching trailing suffix must survive"
         );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let repl_out = dir.join("a\u{FFFD}b.pack");
+            let invalid_utf8_sibling = dir.join(OsStr::from_bytes(b"a\xFFb.pack.tmp-42-0"));
+            let valid_repl_stage = dir.join("a\u{FFFD}b.pack.tmp-42-0");
+            std::fs::write(&invalid_utf8_sibling, b"keep").unwrap();
+            std::fs::write(&valid_repl_stage, b"sweep").unwrap();
+            sweep_abandoned_stages(&repl_out);
+            assert!(
+                !valid_repl_stage.exists(),
+                "exact U+FFFD stage must be swept"
+            );
+            assert!(
+                invalid_utf8_sibling.exists(),
+                "invalid UTF-8 sibling must not alias a U+FFFD stem"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

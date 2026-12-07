@@ -38,6 +38,7 @@ run() { # CACHE NAME ARGS...
         >"$cache.log" 2>&1
     local rc=$?
     echo "$name: exit $rc; $(grep -h '^specialized shaders' "$cache.log" | cut -c1-80)"
+    return "$rc"
 }
 
 # The console from power-on first, idle under both rulesets (the default, Slippi's, first),
@@ -47,7 +48,7 @@ first_args=()
 for ruleset in slippi vanilla; do
     mkdir -p "$work/first-$ruleset"
     run "$work/first-$ruleset" "power-on, $ruleset" --bench "${POWER_ON_TICKS:-3600}" --power-on \
-        --ruleset "$ruleset" --saves "$work/saves"
+        --ruleset "$ruleset" --saves "$work/saves" || exit 1
     first_args+=(--first-run "$ruleset:$work/first-$ruleset")
 done
 "${PYTHON:-python3}" -I "$here/merge-pipelines.py" "$work/cache" "$work/first-slippi" "$work/first-vanilla" || exit 1
@@ -56,13 +57,13 @@ for ruleset in slippi vanilla; do
         case $f in
         *.inputs)
             run "$work/cache" "$(basename "$f"), $ruleset" --bench "$ticks" --inputs "$f" \
-                --ruleset "$ruleset" --saves "$work/saves"
+                --ruleset "$ruleset" --saves "$work/saves" || exit 1
             ;;
         esac
     done
 done
 for f in "$root"/data/bench/*.slp; do
-    run "$work/cache" "$(basename "$f" .slp)" --bench "$ticks" --replay "$f"
+    run "$work/cache" "$(basename "$f" .slp)" --bench "$ticks" --replay "$f" || exit 1
 done
 
 # The replays, JOBS at once, each player's list starting from the one so far.
@@ -70,16 +71,22 @@ replays=()
 for f in "$@"; do
     case $f in *.slp) replays+=("$f") ;; esac
 done
+pids=()
 for ((j = 0; j < jobs; j++)); do
-    cp -r "$work/cache" "$work/cache-$j"
+    cp -r "$work/cache" "$work/cache-$j" || exit 1
     (
         for ((i = j; i < ${#replays[@]}; i += jobs)); do
             f=${replays[$i]}
-            run "$work/cache-$j" "$(basename "$f")" --bench "$ticks" --replay "$f"
+            run "$work/cache-$j" "$(basename "$f")" --bench "$ticks" --replay "$f" || exit 1
         done
     ) &
+    pids+=("$!")
 done
-wait
+failed=0
+for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+done
+[ "$failed" -eq 0 ] || exit 1
 
 # Each player's lists in turn: each entry once, where first listed.
 lists=()

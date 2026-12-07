@@ -44,7 +44,7 @@ type Sample = [i16; 2];
 
 /// A 16-bit stereo WAV file's samples.
 fn read_wav(path: &str) -> Result<Vec<Sample>, String> {
-    let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let b = melee_data::disc::read_regular_file(path).map_err(|e| format!("{path}: {e}"))?;
     parse_wav(&b, path)
 }
 
@@ -354,7 +354,8 @@ fn run(args: &[String]) -> Result<bool, String> {
     set_fp_mode(fp_mode);
     let disc_path = std::env::var("SSBM_DISC").map_err(|_| "SSBM_DISC names the disc")?;
     let disc = Disc::open(&disc_path).map_err(|e| format!("{disc_path}: {e}"))?;
-    let bytes = std::fs::read(replay_path).map_err(|e| format!("{replay_path}: {e}"))?;
+    let bytes = melee_data::disc::read_regular_file(replay_path)
+        .map_err(|e| format!("{replay_path}: {e}"))?;
     let replay = Replay::parse(&bytes).map_err(|e| format!("{replay_path}: {e}"))?;
     let mut settings = Settings::from_replay(&melee_slippi::start(&replay))
         .map_err(|e| format!("{replay_path}: {e}"))?;

@@ -1187,13 +1187,21 @@ fn main() -> ExitCode {
         "colanims" => {
             // `colanims FILE ROOT [FIELD]`: any color animation table, the word at FIELD of
             // ROOT or, without one, ROOT itself.
+            let (Some(file), Some(root)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: melee-disc-scan colanims FILE ROOT [FIELD]");
+                return ExitCode::from(2);
+            };
             let field = args
                 .get(3)
                 .map(|f| u32::from_str_radix(f.trim_start_matches("0x"), 16).expect("a field"));
-            colanims(&disc, &files, &args[1], &args[2], field);
+            colanims(&disc, &files, file, root, field);
         }
         "publics" => {
             // `publics PATTERN`: the public symbols containing PATTERN in every file.
+            let Some(pattern) = args.get(1) else {
+                eprintln!("usage: melee-disc-scan publics PATTERN");
+                return ExitCode::from(2);
+            };
             for path in &files {
                 let Ok(bytes) = disc.read_file(path) else {
                     continue;
@@ -1202,7 +1210,7 @@ fn main() -> ExitCode {
                     continue;
                 };
                 for (n, o) in a.publics() {
-                    if n.contains(args[1].as_str()) {
+                    if n.contains(pattern.as_str()) {
                         println!("{path} {n} {o:#x}");
                     }
                 }
@@ -1238,10 +1246,15 @@ fn main() -> ExitCode {
         "words" => {
             // `words FILE OFFSET COUNT`: a file's data words, pointers marked, for checking a
             // scan's finding by hand.
-            let bytes = disc.read_file(&args[1]).expect("the file");
+            let (Some(file), Some(offset), Some(count)) = (args.get(1), args.get(2), args.get(3))
+            else {
+                eprintln!("usage: melee-disc-scan words FILE OFFSET COUNT");
+                return ExitCode::from(2);
+            };
+            let bytes = disc.read_file(file).expect("the file");
             let a = Archive::parse(&bytes).expect("a DAT archive");
-            let at = u32::from_str_radix(args[2].trim_start_matches("0x"), 16).expect("an offset");
-            let n: u32 = args[3].parse().expect("a count");
+            let at = u32::from_str_radix(offset.trim_start_matches("0x"), 16).expect("an offset");
+            let n: u32 = count.parse().expect("a count");
             for i in 0..n {
                 let o = at + 4 * i;
                 let p = if a.is_pointer(o) { " (pointer)" } else { "" };

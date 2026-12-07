@@ -90,7 +90,8 @@ fn run(args: Vec<String>) -> ExitCode {
         return ExitCode::from(2);
     };
     let disc = Disc::open(disc_path).unwrap_or_else(|e| panic!("{disc_path}: {e}"));
-    let bytes = std::fs::read(replay_path).unwrap_or_else(|e| panic!("{replay_path}: {e}"));
+    let bytes = melee_data::disc::read_regular_file(replay_path)
+        .unwrap_or_else(|e| panic!("{replay_path}: {e}"));
     let replay = Replay::parse(&bytes).unwrap_or_else(|e| panic!("{replay_path}: {e}"));
     let fp_mode = fp_override.unwrap_or_else(|| replay_fp(&replay));
     let settings = Settings::from_replay(&melee_slippi::start(&replay))

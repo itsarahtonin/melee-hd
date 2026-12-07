@@ -46,19 +46,27 @@ def files(iso):
 def walk(rec, p):
     """THPVideoDecode's walk from p to the start of scan: the markers met, or None."""
     seen = []
-    while p + 2 <= len(rec):
+    n = len(rec)
+    while p + 2 <= n:
         if rec[p] != 0xFF:
             return None
         p += 1
-        while rec[p] == 0xFF:
+        while p < n and rec[p] == 0xFF:
             p += 1
+        if p >= n:
+            return None
         m = rec[p]
         p += 1
         seen.append(m)
         if m == 0xDA:
             return seen
         if m != 0xD8:
-            p += struct.unpack('>H', rec[p:p + 2])[0]
+            if p + 2 > n:
+                return None
+            seg_len = struct.unpack('>H', rec[p:p + 2])[0]
+            if seg_len < 2 or p + seg_len > n:
+                return None
+            p += seg_len
     return None
 
 
