@@ -420,7 +420,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// Whether `dir` resolves inside one of `base`'s disposable PGO scratch subdirectories
-/// (`gen`, `raw`, `train`, `use`) that `pgo::fresh` or cleanup deletes.
+/// (`gen`, `raw`, `train`, `train-with`, `use`) that `pgo::fresh` or cleanup deletes.
 fn is_inside_pgo_work_dir(base: &Path, dir: &Path) -> bool {
     let Ok(canon_base) = std::fs::canonicalize(base) else {
         return false;
@@ -428,7 +428,7 @@ fn is_inside_pgo_work_dir(base: &Path, dir: &Path) -> bool {
     let Ok(canon_dir) = std::fs::canonicalize(dir) else {
         return false;
     };
-    ["gen", "raw", "train", "use"]
+    ["gen", "raw", "train", "train-with", "use"]
         .into_iter()
         .any(|sub| canon_dir.starts_with(canon_base.join(sub)))
 }

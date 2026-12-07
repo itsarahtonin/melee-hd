@@ -209,8 +209,9 @@ impl Phob {
     }
 }
 
-/// Maximum gap treated as a brief mid-match port dropout rather than a physical controller swap.
-const GLITCH_WINDOW: Duration = Duration::from_secs(1);
+/// Maximum gap treated as a brief mid-match port or adapter dropout rather than a physical
+/// controller swap (large enough to cover a 500 ms USB stall plus 1 s reopen cycle).
+const GLITCH_WINDOW: Duration = Duration::from_secs(3);
 
 /// Whether a controller report looks like genuine neutral rest (sticks within ±20 of center —
 /// below Melee's 23-unit deadzone — triggers ≤ 60, neither digital L nor R held) rather than a
@@ -2013,12 +2014,12 @@ mod tests {
         let p = a.ports()[0].unwrap();
         assert_eq!((p.stick_x, p.stick_y, p.trigger_left), (0, 0, 0));
 
-        // Slow swap (>= 1s unplugged) takes a controller's own origin even if far off-center.
+        // Slow swap (>= 3s unplugged) takes a controller's own origin even if far off-center.
         let weird = [170, 128, 128, 128, 90, 25];
         a.inner.lock().take(empty, t0 + Duration::from_millis(50));
         a.inner
             .lock()
-            .take(one(0, weird), t0 + Duration::from_millis(1_500));
+            .take(one(0, weird), t0 + Duration::from_millis(3_500));
         let p = a.ports()[0].unwrap();
         assert_eq!((p.stick_x, p.trigger_left), (0, 0));
 
@@ -2029,19 +2030,19 @@ mod tests {
         combo[3] = 0x01; // Start
         a.inner
             .lock()
-            .take(combo, t0 + Duration::from_millis(2_000));
+            .take(combo, t0 + Duration::from_millis(4_000));
         a.inner
             .lock()
-            .take(combo, t0 + Duration::from_millis(5_100));
+            .take(combo, t0 + Duration::from_millis(7_100));
         let p = a.ports()[0].unwrap();
         assert_eq!((p.stick_x, p.trigger_left), (0, 0));
         // Brief dropout while holding stick left after recalibration keeps `custom`, not `rest_b`.
         a.inner
             .lock()
-            .take(empty, t0 + Duration::from_millis(5_110));
+            .take(empty, t0 + Duration::from_millis(7_110));
         a.inner.lock().take(
             one(0, [165, 128, 128, 128, 180, 25]),
-            t0 + Duration::from_millis(5_120),
+            t0 + Duration::from_millis(7_120),
         );
         let p = a.ports()[0].unwrap();
         assert_eq!((p.stick_x, p.trigger_left), (0, 100));

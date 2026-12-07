@@ -270,7 +270,10 @@ fn scan_preset_file(
     let statements =
         parse_preset_statements(&text).map_err(|e| format!("{}: {e}", preset_path.display()))?;
     preset_stack.push(key.clone());
-    let base_dir = preset_path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = key
+        .parent()
+        .or_else(|| preset_path.parent())
+        .unwrap_or_else(|| Path::new("."));
     for stmt in statements {
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
@@ -341,10 +344,15 @@ fn librashader_clean_value(raw: &str) -> &str {
     librashader_optional_quotes(v).trim()
 }
 
+#[cfg(any(feature = "presets", test))]
+fn is_preset_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
 /// Lexes `#reference` directives and `shaderN = ...` assignments from a `.slangp` preset using
 /// pinned `librashader-presets` 0.12.1's exact token rules: `/* ... */` block comments (erroring
-/// on unterminated blocks) and `//`/`#` comments at token boundaries, whitespace/newlines allowed
-/// around `=` and after `#reference`, and `librashader_clean_value` on assignment values.
+/// on unterminated blocks) and `//`/`#` comments at token boundaries, `nom::multispace` (` `,
+/// `\t`, `\r`, `\n`) around `=` and after `#reference`, and `librashader_clean_value` on values.
 #[cfg(any(feature = "presets", test))]
 fn parse_preset_statements(text: &str) -> Result<Vec<PresetStmt<'_>>, String> {
     let text = text.trim_end();
@@ -352,17 +360,17 @@ fn parse_preset_statements(text: &str) -> Result<Vec<PresetStmt<'_>>, String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && is_preset_ws(bytes[i]) {
             i += 1;
         }
         if i >= bytes.len() {
             break;
         }
         if let Some(rest) = text[i..].strip_prefix("#reference")
-            && rest.starts_with(char::is_whitespace)
+            && rest.as_bytes().first().copied().is_some_and(is_preset_ws)
         {
             i += "#reference".len();
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && is_preset_ws(bytes[i]) {
                 i += 1;
             }
             let line_end = text[i..]
@@ -391,7 +399,7 @@ fn parse_preset_statements(text: &str) -> Result<Vec<PresetStmt<'_>>, String> {
         };
         let key = text[i..i + eq_off].trim();
         i += eq_off + 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && is_preset_ws(bytes[i]) {
             i += 1;
         }
         let line_end = text[i..]

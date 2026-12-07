@@ -442,10 +442,21 @@ fn culled_mismatch_then_exact_keeps_gpu_copy_on_threaded() {
         "empty-scissor mismatched draw must neither demote the GPU copy nor hash/send backing RAM"
     );
 
-    // 2. Non-empty scissor, cull-all (`cull == 3`) quads2 (`0x88`) draw with mismatched size.
+    // 2. Non-empty scissor + non-zero viewport, cull-all (`cull == 3`) quads2 (`0x88`) draw with
+    // mismatched size.
+    let vp = [320.0f32, -240.0, 16_777_215.0, 662.0, 582.0, 16_777_215.0];
+    for (i, v) in vp.into_iter().enumerate() {
+        s.xf[melee_gx::xform::VIEWPORT + i] = v.to_bits();
+    }
     s.bp[0x00] = 3 << 14; // GENMODE cull = all
-    s.bp[0x20] = 0;
-    s.bp[0x21] = (15 << 12) | 15;
+    s.bp[0x20] = (342 << 12) | 342;
+    s.bp[0x21] = ((342 + 639) << 12) | (342 + 527);
+    s.bp[0x59] = (171 << 10) | 171;
+    let (eff_scissor, _) = crate::Renderer::scissor(&s, &melee_gx::xform::Viewport::of(&s.xf));
+    assert!(
+        eff_scissor[2] > 0 && eff_scissor[3] > 0,
+        "cull-only 0x88 test must have a non-empty effective scissor"
+    );
     let culled_quads2 = melee_gx::Draw {
         primitive: 0x88,
         vat: 0,

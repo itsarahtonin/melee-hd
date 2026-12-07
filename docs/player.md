@@ -964,9 +964,9 @@ Cutting release `vX.Y.Z` at commit `SHA` (first commit the `Cargo.toml` + `Cargo
 cargo run --locked --release -p dist -- --pgo --out "$OUT"              # $OUT/melee-hd.exe
 # 2. Linux, the worker: the profile for the workflow
 cargo run --locked --release -p dist -- --pgo-profile "$PROF"           # $PROF/pgo-x86_64-unknown-linux-gnu.{profdata,txt}
-# 3. macOS, Apple Silicon Mac: the PGO app bundle, verified and ditto-zipped with LICENSE
+# 3. macOS, Apple Silicon Mac: the PGO app bundle, verified arm64 and ditto-zipped with LICENSE
 cargo run --locked --release -p dist -- --app --pgo --out "$MAC_OUT"    # $MAC_OUT/melee-hd.app
-lipo -archs "$MAC_OUT/melee-hd.app/Contents/MacOS/melee-hd"
+test "$(lipo -archs "$MAC_OUT/melee-hd.app/Contents/MacOS/melee-hd")" = arm64
 plutil -lint "$MAC_OUT/melee-hd.app/Contents/Info.plist"
 codesign --verify --strict --verbose=2 "$MAC_OUT/melee-hd.app"
 mkdir -p "$MAC_PKG/melee-hd" && ditto "$MAC_OUT/melee-hd.app" "$MAC_PKG/melee-hd/melee-hd.app" && cp LICENSE "$MAC_PKG/melee-hd/LICENSE"
@@ -1066,7 +1066,7 @@ Untested on Linux: the adapter, a gamepad, the keyboard (nobody at the window), 
 
 ### macOS
 
-Made on 2026-11-27 (milestone 7's task 11, `feat/m7-macos`) without a Mac: CI's macOS runner builds and tests it, the release workflow builds the bundle, and nothing has run on a Mac with a window, sound or the adapter yet. The design calls it follows (Sarah, 2026-11-27): **unsigned** (ad hoc, not a Developer ID, not notarized; [milestone 7's design call 5](milestone-7.md#design-calls)), and **no release asset until a Mac can train a PGO profile**, so the bundle is a workflow artifact for testers only (design call 6).
+Made on 2026-11-27 (milestone 7's task 11, `feat/m7-macos`) and first built and tested on Apple Silicon hardware on 2026-12-06 (Metal 4 / Apple M6): CI's macOS runner builds and tests it, and starting with `0.3.0` releases attach an Apple Silicon PGO bundle (`melee-hd-macos-arm64.zip`, [milestone 7's design call 6](milestone-7.md#the-design-calls-final-state), revised 2026-12-06). It stays **unsigned** (ad hoc, not a Developer ID, not notarized; [milestone 7's design call 5](milestone-7.md#design-calls)), while the workflow's universal bundle stays as a non-PGO workflow artifact for testers. Interactive hardware checks (window, CoreAudio sound, and USB/HID adapter) remain on the manual list below.
 
 - **The window.** winit runs its event loop on the process's first thread only on macOS and has no switch for another, so the player runs there (`run_on_first_thread` in `main.rs`) instead of on the thread Windows and Linux start with the game's stack, and the linker gives the first thread that stack (`-stack_size`, 512 MiB, from `build.rs`). `tests/mac_stack.rs` reads it back from the executable's `LC_MAIN` and starts the executable (`--help`), which a stack size the kernel refuses would stop; at the start the player checks its stack (`pthread_get_stacksize_np`) and logs a line if it got less. Its dialogs (rfd) run on that thread too, where AppKit wants them. Before this, every windowed run on macOS stopped as the event loop was made.
 - **Folders.** The settings in `~/Library/Application Support/melee-hd`, the caches in `~/Library/Caches/melee-hd` (Apple's places for them; XDG's variables don't apply). No build before this one was released for macOS, so nothing is moved from `~/.config`.

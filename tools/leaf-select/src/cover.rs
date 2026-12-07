@@ -511,18 +511,26 @@ fn parse_dep_info(text: &str) -> Vec<PathBuf> {
 
 /// Checks Cargo's workspace config (`Cargo.lock`, manifests, `rust-toolchain.toml`,
 /// `.cargo/config.toml`) and rustc's actual `.d` dep-info files for `exe` and its compiled
-/// dependency crates (bound to `exe` in `target_dir/leaf-select-deps.txt`) against `exe`'s mtime.
-/// Fails closed if the dep inventory, a listed `.d` file, or a compiled input is missing.
+/// dependency crates (bound to `exe` in `target_dir/leaf-select-deps.txt`) against the later of
+/// `exe`'s and `leaf-select-deps.txt`'s mtime (so running `leaf-select build` when Cargo confirms
+/// freshness advances the watermark without requiring a relink). Fails closed if the dep
+/// inventory, `Cargo.lock`, a listed `.d` file, or a compiled input is missing or empty.
 fn stale_input(root: &Path, manifests: &[String], target_dir: &Path, exe: &Path) -> Option<String> {
     let built = match std::fs::metadata(exe).and_then(|m| m.modified()) {
         Ok(t) => t,
         Err(_) => return Some(format!("missing executable {}", exe.display())),
     };
+    let deps_index = target_dir.join("leaf-select-deps.txt");
+    let deps_mtime = match std::fs::metadata(&deps_index).and_then(|m| m.modified()) {
+        Ok(t) => t,
+        Err(_) => return Some("missing leaf-select-deps.txt".into()),
+    };
+    let watermark = built.max(deps_mtime);
     let check_existing = |full: &Path| -> Option<String> {
         std::fs::metadata(full)
             .and_then(|m| m.modified())
             .ok()
-            .is_some_and(|t| t > built)
+            .is_some_and(|t| t > watermark)
             .then(|| {
                 let shown = full.strip_prefix(root).unwrap_or(full);
                 shown.display().to_string()
@@ -536,13 +544,15 @@ fn stale_input(root: &Path, manifests: &[String], target_dir: &Path, exe: &Path)
                 .to_string()
         };
         match std::fs::metadata(full).and_then(|m| m.modified()) {
-            Ok(t) if t > built => Some(shown()),
+            Ok(t) if t > watermark => Some(shown()),
             Ok(_) => None,
             Err(_) => Some(format!("missing {}", shown())),
         }
     };
+    if let Some(changed) = check_required(&root.join("Cargo.lock")) {
+        return Some(changed);
+    }
     for cfg in [
-        root.join("Cargo.lock"),
         root.join("rust-toolchain.toml"),
         root.join(".cargo/config.toml"),
         root.join(".cargo/config"),
@@ -556,7 +566,6 @@ fn stale_input(root: &Path, manifests: &[String], target_dir: &Path, exe: &Path)
             return Some(changed);
         }
     }
-    let deps_index = target_dir.join("leaf-select-deps.txt");
     let Ok(list) = std::fs::read_to_string(&deps_index) else {
         return Some("missing leaf-select-deps.txt".into());
     };
@@ -576,7 +585,12 @@ fn stale_input(root: &Path, manifests: &[String], target_dir: &Path, exe: &Path)
             let shown = dep_file.strip_prefix(root).unwrap_or(&dep_file);
             return Some(format!("missing dep-info {}", shown.display()));
         };
-        for path in parse_dep_info(&dep_text) {
+        let parsed = parse_dep_info(&dep_text);
+        if parsed.is_empty() {
+            let shown = dep_file.strip_prefix(root).unwrap_or(&dep_file);
+            return Some(format!("empty dep-info {}", shown.display()));
+        }
+        for path in parsed {
             let full = if path.is_absolute() {
                 path
             } else {
@@ -719,8 +733,10 @@ mod tests {
         let compiled = dir.join("compiled.rs");
         let uncompiled = dir.join("boundary_tests.rs");
         let manifest = dir.join("Cargo.toml");
+        let lockfile = dir.join("Cargo.lock");
         std::fs::write(&compiled, "fn a() {}").unwrap();
         std::fs::write(&manifest, "[package]\nname = \"x\"\n").unwrap();
+        std::fs::write(&lockfile, "version = 4\n").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         let exe = target.join("leaf-1.exe");
         let exe_dep = target.join("leaf-1.d");
