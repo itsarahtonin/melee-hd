@@ -695,13 +695,19 @@ mod tests {
         for s in Script::ALL {
             assert!(!s.candidates().is_empty(), "{s:?}");
         }
-        let Some(s) = Script::ALL.into_iter().find(|s| want(*s)) else {
+        // Use a dedicated `State` instance so concurrent UI tests touching the global `STATE`
+        // cannot hold an extra `Arc` reference across our drop check.
+        let state = State::new();
+        let Some(s) = Script::ALL
+            .into_iter()
+            .find(|s| state.want_with(*s, load_font))
+        else {
             eprintln!("no CJK font on this system: nothing to add");
             return;
         };
         let ctx = egui::Context::default();
         let mut seen = 0;
-        assert!(sync(&ctx, &mut seen));
+        assert!(state.sync_for(&ctx, &mut seen, None));
         let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
         let name = format!("system {}", s.name());
         ctx.fonts(|f| {
@@ -710,13 +716,13 @@ mod tests {
             assert!(at > 0, "after egui's own fonts");
         });
         let again = seen;
-        assert!(!sync(&ctx, &mut seen));
+        assert!(!state.sync_for(&ctx, &mut seen, None));
         assert_eq!(seen, again, "nothing new: unchanged");
         // Releasing all CJK fonts resets the context back to egui's default fonts cleanly.
-        let weak = STATE.font_weak(s).expect("live font Arc");
-        retain_only(None);
-        assert_eq!(STATE.loaded_bytes(), 0);
-        assert!(sync(&ctx, &mut seen));
+        let weak = state.font_weak(s).expect("live font Arc");
+        state.retain_only(None);
+        assert_eq!(state.loaded_bytes(), 0);
+        assert!(state.sync_for(&ctx, &mut seen, None));
         let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
         ctx.fonts(|f| {
             assert!(!f.definitions().font_data.contains_key(&name));
