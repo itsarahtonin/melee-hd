@@ -38,7 +38,7 @@ pub mod result {
 
 /// One of the console's two card slots: the card in it, if one is, and the console's flash ID
 /// for the slot, which a card's serial must match (a slot of the card library's, `chan`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq)]
 pub struct CardSlot {
     pub card: Option<Card>,
     pub console: Console,
@@ -66,7 +66,7 @@ pub struct CardSlot {
 
 /// The console's memory card slots (A, then B), and what the card library keeps across them:
 /// the console's device, lent to a step.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(melee_derive::CloneFrom, Debug, Default, PartialEq)]
 pub struct CardDevice {
     pub slots: [CardSlot; 2],
     /// Whether the card layer's step is a wait point: on ssbm-rs's console, when a card was

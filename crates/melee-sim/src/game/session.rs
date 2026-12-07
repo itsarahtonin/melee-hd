@@ -29,7 +29,7 @@ use crate::input::pad::{ERR_NONE, ERR_NOT_READY, ERR_TRANSFER};
 use crate::lb::save::{CardDevice, CardLent, CardSlot};
 
 /// What a session starts with besides its controllers: the console's setup.
-#[derive(Clone, Debug)]
+#[derive(melee_derive::CloneFrom, Debug)]
 pub struct Setup {
     /// How fast the disc reads (`vs_match::Settings::disc`).
     pub disc: DiscSpeed,
@@ -323,7 +323,7 @@ pub struct Session {
 /// the timeline then (its copy alarms' times): the cache stays out of the live match's audio
 /// (`Audio::take_up`), and the menus' session takes it back at the handback, the reads the
 /// entry waited for in.
-#[derive(Clone, Debug)]
+#[derive(melee_derive::CloneFrom, Debug)]
 pub struct Aside {
     pub game: Game,
     pub data: Archives,

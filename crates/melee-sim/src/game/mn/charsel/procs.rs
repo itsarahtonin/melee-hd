@@ -96,11 +96,14 @@ impl Running<'_> {
         if one {
             // The one door's costume picture, and Training's partner's, dim while its coin
             // is held.
-            let mut doors = vec![(self.menu_node(0x2D), 0)];
-            if self.css().match_type == TRAINING_MODE {
-                doors.push((self.css_node(self.game.charsel.door_model, 6), 1));
-            }
-            for (n, i) in doors {
+            let mut doors = [(self.menu_node(0x2D), 0), (None, 1)];
+            let door_count = if self.css().match_type == TRAINING_MODE {
+                doors[1].0 = self.css_node(self.game.charsel.door_model, 6);
+                2
+            } else {
+                1
+            };
+            for &(n, i) in &doors[..door_count] {
                 let held = self.game.charsel.tokens[i].expect("a coin").held_by != 0;
                 self.charsel_set_alpha(n, held);
             }

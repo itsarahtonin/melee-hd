@@ -350,11 +350,11 @@ impl Running<'_> {
 
     /// A text emptied and, when `s` is some, written (`HSD_SisLib_803A7664`, then
     /// `HSD_SisLib_803A6B98` at (0, 0)).
-    fn album_text(&mut self, t: Option<TextId>, s: Option<String>) {
+    fn album_text(&mut self, t: Option<TextId>, s: Option<&[u8]>) {
         let t = t.expect("an album text");
         self.game.sis.clear_text(t);
         if let Some(s) = s {
-            self.game.sis.add_string(t, 0.0, 0.0, Some(s.as_bytes()));
+            self.game.sis.add_string(t, 0.0, 0.0, Some(s));
         }
     }
 
@@ -362,20 +362,51 @@ impl Running<'_> {
     /// answered), the page and the pages, once a slot's snapshots are shown (state 4 on).
     #[doc(alias = "mnSnap_80253964")]
     fn album_texts(&mut self) {
-        let a = self.album().clone();
+        use std::io::Write;
+        let a = self.album();
         let shown = a.state >= 4;
-        for (i, base) in (a.cur_page * 4..).take(4).enumerate() {
-            let s = (shown && base < a.photo_count[a.active_slot as usize])
-                .then(|| format!("{:03}", base + 1));
-            self.album_text(a.thumb_labels[i], s);
+        let cur_page = a.cur_page;
+        let active_slot = a.active_slot as usize;
+        let photo_count = a.photo_count;
+        let card_status = a.card_status;
+        let thumb_labels = a.thumb_labels;
+        let count_texts = a.count_texts;
+        let page_text = a.page_text;
+        let total_text = a.total_text;
+        let mut buf = [0u8; 16];
+        for (i, base) in (cur_page * 4..).take(4).enumerate() {
+            if shown && base < photo_count[active_slot] {
+                let mut cur = std::io::Cursor::new(&mut buf[..]);
+                let _ = write!(cur, "{:03}", base + 1);
+                let len = cur.position() as usize;
+                self.album_text(thumb_labels[i], Some(&buf[..len]));
+            } else {
+                self.album_text(thumb_labels[i], None);
+            }
         }
         for i in 0..2 {
-            let s = (shown && a.card_status[i] == 1).then(|| a.photo_count[i].to_string());
-            self.album_text(a.count_texts[i], s);
+            if shown && card_status[i] == 1 {
+                let mut cur = std::io::Cursor::new(&mut buf[..]);
+                let _ = write!(cur, "{}", photo_count[i]);
+                let len = cur.position() as usize;
+                self.album_text(count_texts[i], Some(&buf[..len]));
+            } else {
+                self.album_text(count_texts[i], None);
+            }
         }
-        self.album_text(a.page_text, shown.then(|| (a.cur_page + 1).to_string()));
-        let total = shown.then(|| ((a.photo_count[a.active_slot as usize] + 3) / 4).to_string());
-        self.album_text(a.total_text, total);
+        if shown {
+            let mut cur = std::io::Cursor::new(&mut buf[..]);
+            let _ = write!(cur, "{}", cur_page + 1);
+            let len = cur.position() as usize;
+            self.album_text(page_text, Some(&buf[..len]));
+            let mut cur = std::io::Cursor::new(&mut buf[..]);
+            let _ = write!(cur, "{}", (photo_count[active_slot] + 3) / 4);
+            let len = cur.position() as usize;
+            self.album_text(total_text, Some(&buf[..len]));
+        } else {
+            self.album_text(page_text, None);
+            self.album_text(total_text, None);
+        }
     }
 
     /// `mnSnap_80253AE4`: the snapshot's menu's five options to their frames, the chosen one

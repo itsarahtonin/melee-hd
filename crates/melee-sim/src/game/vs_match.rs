@@ -1484,7 +1484,7 @@ fn read_anim_file(
     (bytes.len() as u32).next_multiple_of(32)
 }
 
-#[derive(Clone, Debug)]
+#[derive(melee_derive::CloneFrom, Debug)]
 struct CachedOpponents {
     characters: [i8; super::gm::opponents::LIST_LEN],
     costumes: [i8; super::gm::opponents::LIST_LEN],
@@ -1494,7 +1494,7 @@ struct CachedOpponents {
 /// The files a session's frontend read for opponents joining mid-match
 /// ([`load_joiner_files`]), outside the game's state: a tick played again after a rollback
 /// takes the same archives rather than reading them again.
-#[derive(Clone, Debug, Default)]
+#[derive(melee_derive::CloneFrom, Debug, Default)]
 pub struct JoinerFiles {
     /// Each file by name: its disc entry and size, and its archive or, for an animation file,
     /// its animations.
@@ -1504,7 +1504,7 @@ pub struct JoinerFiles {
     last_opponents: Option<CachedOpponents>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(melee_derive::CloneFrom, Debug)]
 pub enum JoinerFile {
     Archive(ArchiveId),
     Anims(Vec<(u32, ArchiveId)>),

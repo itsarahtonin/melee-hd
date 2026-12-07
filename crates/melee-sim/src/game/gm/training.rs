@@ -874,7 +874,9 @@ impl Running<'_> {
                 }
                 self.training_camera();
             }
-            self.game.training.open = 0;
+            if self.game.training.open != 0 {
+                self.game.training.open = 0;
+            }
         }
     }
 
