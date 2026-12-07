@@ -1683,6 +1683,16 @@ When porting shows that the original game does something wrong, keep the behavio
 - **Fix impact:** none.
 - **Source:** `mnsoundtest.c`'s `mnSoundTest_8024AA70`; `crates/melee-sim/src/game/mn/sound_test.rs`.
 
+### Main Menu submenus leave a 0.001-scale vertical sliver of the "Main Menu" header
+
+- **Where:** `MnMaAll.usd`'s `MenMainPanel_Top` (`MenMainPanel_Top_animjoint`, joint 86) with SysDolphin's `JObjUpdateFunc` (`0x80370350`–`0x80370398`), `crates/melee-sim/src/game/mn/main.rs` and `crates/melee-sim/src/hsd/jobj.rs`.
+- **Defect:** the "Main Menu" header text joint has no `JOBJ_HIDDEN` flag or visibility channel; on all five submenus (`1-P Mode`, `VS. Mode`, `Trophies`, `Options`, `Data`), HAL's animation tries to hide it by keying its `SCAX` channel to `0.0` at `TRAX = -13.0`, which SysDolphin clamps up to `1e-3` to avoid singular joint matrices.
+- **Effect:** the "Main Menu" quad remains rendered as a `0.1875`-console-pixel-wide vertical strip (`X = [76.5625, 76.7500]`) to the left of every submenu title (gone on the topmost Main Menu, where `SCAX = 1.0`). At stationary 1× 4:3 (`640×480`) it falls between pixel centers `76.5` and `77.5` and stays invisible unless the C-stick tilts the menu camera; at HD internal resolutions or 16:9 widescreen (in both `melee-hd` and Dolphin), pixel centers hit the strip and sample a faint pale vertical sliver through the "Main Menu" letters.
+- **melee-hd:** modeled (preserves the asset animation and `JObjUpdateFunc`'s `1e-3` scale clamp).
+- **Fix:** set `JOBJ_HIDDEN` on joint 86 outside Main Menu instead of scaling `SCAX` to `0.0`.
+- **Fix impact:** presentation only (menu header art); breaks bit-identical display-pass parity with retail Melee and Dolphin.
+- **Source:** `MnMaAll.usd` (`MenMainPanel_Top`, joint 86); `crates/melee-sim/src/hsd/jobj.rs:1258-1272`; `crates/melee-sim/src/game/mn/main.rs:111-125,659`.
+
 ## Special Melee and Camera Mode
 
 ### Stamina Mode's stage select asks for no stage's sound bank
