@@ -8,8 +8,8 @@
 //! here as the single source of truth used by Exact (`draw`), Fast (`material`), and the
 //! specialized TEV compiler (`tev`, `tev_gen`).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use melee_gx::State;
@@ -657,6 +657,334 @@ fn blend_factor(factor: u32, is_src: bool) -> wgpu::BlendFactor {
     }
 }
 
+/// Shared driver pipeline cache (`VkPipelineCache`) with optional idle-release lifecycle.
+///
+/// In managed mode ([`SharedPipelineCache::managed`]), the underlying `wgpu::PipelineCache` is
+/// loaded lazily on the first pipeline compilation, persisted via its saver callback once
+/// compilation drains to idle, and dropped so the driver does not keep tens of megabytes of raw
+/// compilation cache pinned in RAM during steady-state play. Any later on-demand compilation
+/// reloads it transparently on the background shader thread.
+#[derive(Clone)]
+pub struct SharedPipelineCache(Arc<PipelineCacheInner>);
+
+struct PipelineCacheState {
+    cache: Option<wgpu::PipelineCache>,
+    active_leases: usize,
+    dirty: bool,
+    release_pending: bool,
+}
+
+type CacheLoader = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+type CacheSaver = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+enum CachePolicy {
+    Static,
+    Managed {
+        device: wgpu::Device,
+        loader: CacheLoader,
+        saver: CacheSaver,
+    },
+}
+
+struct PipelineCacheInner {
+    /// Serializes load (`loader` + `create_pipeline_cache`) and flush/release (`get_data` +
+    /// `saver` + `drop`). Lock order is always `io_lock` before `state`.
+    io_lock: Mutex<()>,
+    state: Mutex<PipelineCacheState>,
+    policy: CachePolicy,
+}
+
+/// Active lease on a [`SharedPipelineCache`], preventing idle release while a pipeline is being
+/// created.
+pub(crate) struct CacheLease {
+    inner: Option<Arc<PipelineCacheInner>>,
+    cache: Option<wgpu::PipelineCache>,
+}
+
+impl CacheLease {
+    pub(crate) fn as_ref(&self) -> Option<&wgpu::PipelineCache> {
+        self.cache.as_ref()
+    }
+}
+
+impl Drop for CacheLease {
+    fn drop(&mut self) {
+        self.cache.take();
+        if let Some(inner) = self.inner.take() {
+            let mut s = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.active_leases = s.active_leases.saturating_sub(1);
+        }
+    }
+}
+
+impl Default for SharedPipelineCache {
+    fn default() -> Self {
+        Self::from_static(None)
+    }
+}
+
+impl SharedPipelineCache {
+    /// Wraps a fixed optional `wgpu::PipelineCache` that is never auto-released.
+    pub fn from_static(cache: Option<wgpu::PipelineCache>) -> Self {
+        Self(Arc::new(PipelineCacheInner {
+            io_lock: Mutex::new(()),
+            state: Mutex::new(PipelineCacheState {
+                cache,
+                active_leases: 0,
+                dirty: false,
+                release_pending: false,
+            }),
+            policy: CachePolicy::Static,
+        }))
+    }
+
+    /// Creates a lazily loaded, idle-releasing driver pipeline cache on `device`.
+    pub fn managed(
+        device: wgpu::Device,
+        loader: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static,
+        saver: impl Fn(&[u8]) + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(PipelineCacheInner {
+            io_lock: Mutex::new(()),
+            state: Mutex::new(PipelineCacheState {
+                cache: None,
+                active_leases: 0,
+                dirty: false,
+                release_pending: false,
+            }),
+            policy: CachePolicy::Managed {
+                device,
+                loader: Arc::new(loader),
+                saver: Arc::new(saver),
+            },
+        }))
+    }
+
+    /// Whether this handle holds a static cache or manages a device that supports
+    /// `Features::PIPELINE_CACHE`.
+    pub fn is_available(&self) -> bool {
+        match &self.0.policy {
+            CachePolicy::Static => self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cache
+                .is_some(),
+            CachePolicy::Managed { device, .. } => {
+                device.features().contains(wgpu::Features::PIPELINE_CACHE)
+            }
+        }
+    }
+
+    /// Whether a `wgpu::PipelineCache` is currently resident in memory.
+    pub fn is_loaded(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cache
+            .is_some()
+    }
+
+    /// Acquires a temporary clone of the driver pipeline cache (loading lazily if managed).
+    /// Callers should drop the returned handle promptly after creating their pipeline(s) so
+    /// [`Self::release_if_idle`] can free the underlying `VkPipelineCache`.
+    pub fn acquire(&self) -> Option<wgpu::PipelineCache> {
+        let lease = self.lease();
+        lease.cache.clone()
+    }
+
+    /// Acquires an active lease for compiling pipelines, loading lazily in managed mode.
+    pub(crate) fn lease(&self) -> CacheLease {
+        {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let needs_load = s.cache.is_none()
+                && matches!(
+                    &self.0.policy,
+                    CachePolicy::Managed { device, .. }
+                        if device.features().contains(wgpu::Features::PIPELINE_CACHE)
+                );
+            if !needs_load {
+                s.active_leases += 1;
+                s.release_pending = false;
+                if s.cache.is_some() {
+                    s.dirty = true;
+                }
+                return CacheLease {
+                    inner: Some(self.0.clone()),
+                    cache: s.cache.clone(),
+                };
+            }
+        }
+        let CachePolicy::Managed { device, loader, .. } = &self.0.policy else {
+            unreachable!();
+        };
+        let _io = self.0.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.cache.is_some() {
+                s.active_leases += 1;
+                s.release_pending = false;
+                s.dirty = true;
+                return CacheLease {
+                    inner: Some(self.0.clone()),
+                    cache: s.cache.clone(),
+                };
+            }
+        }
+        let data = loader();
+        let created = Renderer::create_pipeline_cache(device, data.as_deref());
+        drop(data);
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.cache = created.clone();
+        s.active_leases += 1;
+        s.release_pending = false;
+        if created.is_some() {
+            s.dirty = true;
+        }
+        CacheLease {
+            inner: Some(self.0.clone()),
+            cache: created,
+        }
+    }
+
+    /// Non-blocking lease for the render thread: reuses an already-loaded cache if present without
+    /// ever touching disk or blocking behind a background load/save.
+    pub(crate) fn lease_loaded(&self) -> CacheLease {
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = s.cache.clone() {
+            s.active_leases += 1;
+            s.dirty = true;
+            CacheLease {
+                inner: Some(self.0.clone()),
+                cache: Some(c),
+            }
+        } else {
+            CacheLease {
+                inner: None,
+                cache: None,
+            }
+        }
+    }
+
+    /// Serialized bytes of the currently resident cache, if any.
+    pub fn get_data(&self) -> Option<Vec<u8>> {
+        let cache = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cache
+            .clone();
+        cache.as_ref().and_then(wgpu::PipelineCache::get_data)
+    }
+
+    /// In managed mode, saves (if dirty) and drops the in-memory `wgpu::PipelineCache` once no
+    /// leases are active. If a lease is still active, marks `release_pending` so
+    /// [`Self::release_if_pending`] completes the release when that lease finishes.
+    pub fn release_if_idle(&self) -> bool {
+        let CachePolicy::Managed { saver, .. } = &self.0.policy else {
+            return false;
+        };
+        {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.cache.is_none() {
+                s.release_pending = false;
+                return false;
+            }
+            if s.active_leases > 0 {
+                s.release_pending = true;
+                return false;
+            }
+        }
+        let _io = self.0.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (snapshot, dirty) = {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.cache.is_none() {
+                s.release_pending = false;
+                return false;
+            }
+            if s.active_leases > 0 {
+                s.release_pending = true;
+                return false;
+            }
+            (s.cache.clone(), s.dirty)
+        };
+        let Some(cache) = snapshot else {
+            return false;
+        };
+        if dirty && let Some(data) = cache.get_data() {
+            saver(&data);
+            drop(data);
+        }
+        let dropped = {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.active_leases > 0 {
+                s.release_pending = true;
+                None
+            } else {
+                s.dirty = false;
+                s.release_pending = false;
+                s.cache.take()
+            }
+        };
+        drop(cache);
+        if let Some(old) = dropped {
+            drop(old);
+            drop(_io);
+            tev::trim_heap();
+            return true;
+        }
+        false
+    }
+
+    /// Completes a deferred [`Self::release_if_idle`] if `release_pending` was set while this
+    /// caller held a lease.
+    pub(crate) fn release_if_pending(&self) -> bool {
+        let pending = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_pending;
+        if pending {
+            self.release_if_idle()
+        } else {
+            false
+        }
+    }
+
+    /// Unconditionally flushes (if dirty) and drops the in-memory `wgpu::PipelineCache` on
+    /// shutdown.
+    pub fn flush_and_release(&self) {
+        let CachePolicy::Managed { saver, .. } = &self.0.policy else {
+            return;
+        };
+        let _io = self.0.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (snapshot, dirty) = {
+            let s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            (s.cache.clone(), s.dirty)
+        };
+        if let Some(cache) = snapshot {
+            if dirty && let Some(data) = cache.get_data() {
+                saver(&data);
+                drop(data);
+            }
+            let old = {
+                let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.dirty = false;
+                s.release_pending = false;
+                s.cache.take()
+            };
+            drop(cache);
+            drop(old);
+            drop(_io);
+            tev::trim_heap();
+        }
+    }
+}
+
 impl Renderer {
     /// Makes a driver pipeline cache on `device` from an earlier run's `data` (from
     /// [`Renderer::pipeline_cache_data`]), where the device has `Features::PIPELINE_CACHE`.
@@ -690,8 +1018,33 @@ impl Renderer {
     /// Uses `cache` as the driver's pipeline cache: several renderers on one device share one
     /// cache so `driver-pipelines.bin` is loaded once instead of once per renderer.
     pub fn share_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
-        self.cache = cache;
-        self.tev.maker.cache = self.cache.clone();
+        self.cache = cache.clone();
+        self.managed_cache = None;
+        self.tev.maker.cache = SharedPipelineCache::from_static(cache);
+    }
+
+    /// Uses a managed [`SharedPipelineCache`] that loads lazily and releases its in-memory
+    /// `VkPipelineCache` once background pipeline compilation drains to idle.
+    pub fn share_managed_pipeline_cache(&mut self, cache: SharedPipelineCache) {
+        self.cache = None;
+        self.managed_cache = Some(cache.clone());
+        self.tev.maker.cache = cache;
+    }
+
+    pub(crate) fn pipeline_cache_handle(&self) -> SharedPipelineCache {
+        self.managed_cache
+            .clone()
+            .unwrap_or_else(|| SharedPipelineCache::from_static(self.cache.clone()))
+    }
+
+    pub(crate) fn pipeline_cache_lease_loaded(&self) -> CacheLease {
+        match &self.managed_cache {
+            Some(c) => c.lease_loaded(),
+            None => CacheLease {
+                inner: None,
+                cache: self.cache.clone(),
+            },
+        }
     }
 
     /// Whether specialized fragment shaders on this renderer hand SPIR-V directly to Vulkan
@@ -702,7 +1055,10 @@ impl Renderer {
 
     /// The driver's pipeline cache's contents, to keep for the next run.
     pub fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
-        self.cache.as_ref().and_then(|c| c.get_data())
+        match &self.managed_cache {
+            Some(c) => c.get_data(),
+            None => self.cache.as_ref().and_then(|c| c.get_data()),
+        }
     }
 
     /// The pipelines made so far, by what they're made for, to make again at the next run's

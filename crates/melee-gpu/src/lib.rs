@@ -64,7 +64,7 @@ mod xfb;
 
 pub use efb::initial_clear_state;
 pub use gpu_time::GpuTimer;
-pub use pipeline::Anisotropy;
+pub use pipeline::{Anisotropy, SharedPipelineCache};
 pub use tev::{ListsHeld, SharedSpecialized, TevMode, TevStats};
 pub use textures::{COPY_KEPT_FOR, TexturePrep};
 pub use thread::Threaded;
@@ -75,11 +75,9 @@ pub(crate) use draw::{GpuVertex, snap};
 #[cfg(test)]
 pub(crate) use efb::efb_depth;
 pub(crate) use efb::{EfbTargets, Known, PendingClear};
-#[cfg(test)]
-pub(crate) use pipeline::MODE_DRAW;
 pub(crate) use pipeline::{
-    MODE_CLEAR, MODE_DEPTH_ONLY, PipelineKey, UNIFORM_STRIDE, Uniforms, Vertices, ind_coord,
-    ind_map, ind_stages, make_pipeline, tev_order, tev_stages, texture_maps,
+    MODE_CLEAR, MODE_DEPTH_ONLY, MODE_DRAW, PipelineKey, UNIFORM_STRIDE, Uniforms, Vertices,
+    ind_coord, ind_map, ind_stages, make_pipeline, tev_order, tev_stages, texture_maps,
 };
 #[cfg(test)]
 pub(crate) use textures::to_evict;
@@ -529,6 +527,9 @@ pub struct Renderer {
     width: u32,
     /// The driver's pipeline cache, where the device keeps one (`Features::PIPELINE_CACHE`).
     cache: Option<wgpu::PipelineCache>,
+    /// Optional managed pipeline cache that loads lazily and releases its in-memory
+    /// `VkPipelineCache` once background pipeline compilation drains to idle.
+    managed_cache: Option<SharedPipelineCache>,
     /// Times each render pass on the GPU, when set ([`Renderer::set_timer`]).
     timer: Option<GpuTimer>,
     /// Whether the underlying `wgpu` backend is Apple Metal (where drawless render passes do not
@@ -730,7 +731,7 @@ impl Renderer {
             tev::Maker {
                 device: device.clone(),
                 layout,
-                cache: None,
+                cache: SharedPipelineCache::default(),
                 samples,
                 checks,
                 passthrough,
@@ -820,6 +821,7 @@ impl Renderer {
             scale,
             width,
             cache: None,
+            managed_cache: None,
             timer: None,
             is_metal,
             render_slot: None,
@@ -899,9 +901,15 @@ impl Renderer {
 
     pub(crate) fn gpu_meshes(&mut self) -> &mut gpu_mesh::GpuMeshes {
         self.take_made_ahead();
-        let (device, checks) = (&self.device, self.checks);
-        self.gpu_meshes
-            .get_or_insert_with(|| gpu_mesh::GpuMeshes::new(device, checks, self.cache.as_ref()))
+        if self.gpu_meshes.is_none() {
+            let lease = self.pipeline_cache_lease_loaded();
+            self.gpu_meshes = Some(gpu_mesh::GpuMeshes::new(
+                &self.device,
+                self.checks,
+                lease.as_ref(),
+            ));
+        }
+        self.gpu_meshes.as_mut().expect("gpu_meshes")
     }
 
     /// Starts making what the fast renderer's first frame would otherwise make: the transforms'
@@ -922,14 +930,21 @@ impl Renderer {
             && self.xfb_ahead.is_none()
             && self.making_xfb.0.is_none()
         {
-            let (device, cache, samples) = (self.device.clone(), self.cache.clone(), self.samples);
+            let (device, cache, samples) = (
+                self.device.clone(),
+                self.pipeline_cache_handle(),
+                self.samples,
+            );
             self.making_xfb.0 = std::thread::Builder::new()
                 .name("the copies' pipelines".to_owned())
                 .spawn(move || {
                     let start = std::time::Instant::now();
-                    let xfb = xfb::Pipelines::new(&device, cache.as_ref());
+                    let lease = cache.lease();
+                    let xfb = xfb::Pipelines::new(&device, lease.as_ref());
                     let made = start.elapsed();
-                    let depth = copy::DepthReader::new(&device, samples, cache.as_ref());
+                    let depth = copy::DepthReader::new(&device, samples, lease.as_ref());
+                    drop(lease);
+                    cache.release_if_pending();
                     if tev::stats_wanted() {
                         eprintln!(
                             "made ahead: the copy to the XFB's pipelines in {:.0} ms, the depth readback's in {:.0} ms",
@@ -944,7 +959,11 @@ impl Renderer {
         if self.gpu_meshes.is_some() || self.making.0.is_some() || serial {
             return;
         }
-        let (device, checks, cache) = (self.device.clone(), self.checks, self.cache.clone());
+        let (device, checks, cache) = (
+            self.device.clone(),
+            self.checks,
+            self.pipeline_cache_handle(),
+        );
         // The lists' pipelines wait for them: beside those, the driver took them 10.9 s.
         let held = (self.tev.mode == TevMode::Async).then(|| self.hold_lists());
         let hold = self.transforms_held.take();
@@ -955,7 +974,10 @@ impl Renderer {
                     let _ = until.recv_timeout(most);
                 }
                 let start = std::time::Instant::now();
-                let made = gpu_mesh::GpuMeshes::new(&device, checks, cache.as_ref());
+                let lease = cache.lease();
+                let made = gpu_mesh::GpuMeshes::new(&device, checks, lease.as_ref());
+                drop(lease);
+                cache.release_if_pending();
                 if tev::stats_wanted() {
                     eprintln!(
                         "made ahead: the transforms in {:.0} ms",
@@ -1026,9 +1048,10 @@ impl Renderer {
             return x.pipelines.clone();
         }
         self.take_copies_ahead();
-        self.xfb_ahead
-            .take()
-            .unwrap_or_else(|| xfb::Pipelines::new(&self.device, self.cache.as_ref()))
+        self.xfb_ahead.take().unwrap_or_else(|| {
+            let lease = self.pipeline_cache_lease_loaded();
+            xfb::Pipelines::new(&self.device, lease.as_ref())
+        })
     }
 
     /// Whether this frame's draws are built on the CPU, as the exact renderer builds them (F2),

@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use melee_render::frame::GAME_ASPECT;
@@ -561,9 +561,9 @@ pub struct Gpu {
     /// the saved list's during the boot and the menus, and each match's renderer, made at its
     /// start, takes them instead of drawing with the uber shader while making them again.
     pub specialized: melee_gpu::SharedSpecialized,
-    /// The driver's pipeline cache, loaded once from `driver-pipelines.bin` and shared across
-    /// every renderer made on this device instead of loading a copy per renderer.
-    pipeline_cache: Arc<OnceLock<Option<wgpu::PipelineCache>>>,
+    /// The driver's pipeline cache, lazily loaded from `driver-pipelines.bin`, shared across
+    /// every renderer on this device, and released when background compilation goes idle.
+    pipeline_cache: melee_gpu::SharedPipelineCache,
     /// Whether the GPU device enabled the Vulkan `VK_NV_low_latency2` extension.
     pub vulkan_low_latency2: bool,
     /// Whether the device was lost (a driver reset): the player then stops
@@ -671,6 +671,7 @@ impl Gpu {
         let lost = melee_gpu::lost::Watch::new(&device, move |why| {
             eprintln!("the GPU ({gpu}) was lost: {why}");
         });
+        let pipeline_cache = crate::pipelines::shared_driver_cache(&device);
         Gpu {
             instance,
             adapter,
@@ -678,7 +679,7 @@ impl Gpu {
             queue,
             timer,
             specialized: melee_gpu::SharedSpecialized::default(),
-            pipeline_cache: Arc::new(OnceLock::new()),
+            pipeline_cache,
             vulkan_low_latency2,
             lost,
         }
@@ -693,15 +694,12 @@ impl Gpu {
 
     /// The device's shared driver pipeline cache, initialized lazily on first use.
     pub(crate) fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> {
-        self.maker().pipeline_cache()
+        self.pipeline_cache.acquire()
     }
 
-    /// Serialized bytes of the device's driver pipeline cache, if one was created and initialized.
-    pub(crate) fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
-        self.pipeline_cache
-            .get()
-            .and_then(|c| c.as_ref())
-            .and_then(wgpu::PipelineCache::get_data)
+    /// Saves (if dirty) and releases the device's in-memory driver pipeline cache.
+    pub(crate) fn flush_and_release_pipeline_cache(&self) {
+        self.pipeline_cache.flush_and_release();
     }
 
     /// What makes renderers on this GPU, to make one on a thread of its own
@@ -724,19 +722,10 @@ pub struct Maker {
     queue: wgpu::Queue,
     timer: Option<melee_gpu::GpuTimer>,
     specialized: melee_gpu::SharedSpecialized,
-    pipeline_cache: Arc<OnceLock<Option<wgpu::PipelineCache>>>,
+    pipeline_cache: melee_gpu::SharedPipelineCache,
 }
 
 impl Maker {
-    fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> {
-        self.pipeline_cache
-            .get_or_init(|| {
-                let data = crate::pipelines::driver_data();
-                melee_gpu::Renderer::create_pipeline_cache(&self.device, data.as_deref())
-            })
-            .clone()
-    }
-
     /// [`Gpu::renderer`].
     pub fn renderer(&self, scale: u32, samples: u32, aspect: Aspect) -> melee_gpu::Renderer {
         let mut r = melee_gpu::Renderer::with_device_efb(
@@ -750,7 +739,7 @@ impl Maker {
         r.xfb_readback = false;
         r.set_timer(self.timer.clone());
         r.share_specialized(Some(self.specialized.clone()));
-        r.share_pipeline_cache(self.pipeline_cache());
+        r.share_managed_pipeline_cache(self.pipeline_cache.clone());
         r.share_anisotropy(ANISOTROPY.clone());
         r
     }

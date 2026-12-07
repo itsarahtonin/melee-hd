@@ -91,8 +91,6 @@ fn swap_expr(bp: &[u32; 256], expr: &str, table: u32) -> String {
 #[derive(Clone, Copy)]
 struct MapCfg {
     map: u32,
-    wrap_s: u32,
-    wrap_t: u32,
     mag_linear: bool,
     mip_filter: u32,
     min_linear: bool,
@@ -107,8 +105,6 @@ impl MapCfg {
         let min_linear = bits(mode0, 7, 1) != 0;
         MapCfg {
             map,
-            wrap_s: bits(mode0, 0, 2),
-            wrap_t: bits(mode0, 2, 2),
             mag_linear: bits(mode0, 4, 1) != 0,
             mip_filter: bits(mode0, 5, 2),
             min_linear,
@@ -143,26 +139,6 @@ impl MapCfg {
     }
 }
 
-fn emit_wrap(s: &mut String, var: &str, coord: &str, mode: u32, size: &str, scaled_var: &str) {
-    match mode {
-        1 => {
-            let _ = writeln!(
-                s,
-                "    var {var}: i32;\n    if {scaled_var} > 1 {{ {var} = (({coord} % {size}) + {size}) % {size}; }} else {{ {var} = {coord} & ({size} - 1); }}"
-            );
-        }
-        2 => {
-            let _ = writeln!(
-                s,
-                "    var {var}: i32;\n    if {scaled_var} > 1 {{ let p_ = 2 * {size}; let c_ = (({coord} % p_) + p_) % p_; {var} = select(c_, p_ - 1 - c_, c_ >= {size}); }} else {{ var c_ = {coord}; if (c_ & {size}) != 0 {{ c_ = ~c_; }} {var} = c_ & ({size} - 1); }}"
-            );
-        }
-        _ => {
-            let _ = writeln!(s, "    let {var} = clamp({coord}, 0, {size} - 1);");
-        }
-    }
-}
-
 fn emit_map_helpers(s: &mut String, cfg: MapCfg) {
     let m = cfg.map;
     let lv = format!("st.levels[{}u][{}u]", m >> 2, m & 3);
@@ -171,16 +147,23 @@ fn emit_map_helpers(s: &mut String, cfg: MapCfg) {
     if cfg.has_mips() {
         let _ = writeln!(
             s,
-            "fn texel_{m}(s: i32, t: i32, mip: i32, w: i32, h: i32, k: i32) -> vec4<i32> {{"
+            "fn texel_{m}(s: i32, t: i32, mip: i32, w: i32, h: i32, k: i32, ws: u32, wt: u32) -> vec4<i32> {{"
         );
     } else {
         let _ = writeln!(
             s,
-            "fn texel_{m}(s: i32, t: i32, w: i32, h: i32, k: i32) -> vec4<i32> {{"
+            "fn texel_{m}(s: i32, t: i32, w: i32, h: i32, k: i32, ws: u32, wt: u32) -> vec4<i32> {{"
         );
     }
-    emit_wrap(s, "x", "s", cfg.wrap_s, "w", "k");
-    emit_wrap(s, "y", "t", cfg.wrap_t, "h", "k");
+    s.push_str("    var x: i32;\n");
+    s.push_str("    var y: i32;\n");
+    s.push_str("    if k > 1 {\n");
+    s.push_str("        x = wrap_scaled(s, ws, w);\n");
+    s.push_str("        y = wrap_scaled(t, wt, h);\n");
+    s.push_str("    } else {\n");
+    s.push_str("        x = wrap(s, ws, w);\n");
+    s.push_str("        y = wrap(t, wt, h);\n");
+    s.push_str("    }\n");
     if cfg.has_mips() {
         let _ = writeln!(s, "    let levels = max(i32({lv} & 0xFFu), 1);");
         let _ = writeln!(s, "    let ml = min(mip, levels - 1);");
@@ -202,6 +185,7 @@ fn emit_map_helpers(s: &mut String, cfg: MapCfg) {
     s.push_str("}\n");
 
     // sample_mip_{m}
+    let mode0 = bp_expr(tex_reg(0x80, m));
     let img0 = bp_expr(tex_reg(0x88, m));
     let mut sig = format!("fn sample_mip_{m}(s_in: i32, t_in: i32");
     if cfg.has_mips() {
@@ -212,6 +196,9 @@ fn emit_map_helpers(s: &mut String, cfg: MapCfg) {
     }
     sig.push_str(") -> vec4<i32> {\n");
     s.push_str(&sig);
+    let _ = writeln!(s, "    let mode0 = {mode0};");
+    s.push_str("    let ws = mode0 & 3u;\n");
+    s.push_str("    let wt = (mode0 >> 2u) & 3u;\n");
     let _ = writeln!(s, "    let img0 = {img0};");
     let _ = writeln!(s, "    let k = max(i32({lv} >> 8u), 1);");
     if cfg.has_mips() {
@@ -238,19 +225,19 @@ fn emit_map_helpers(s: &mut String, cfg: MapCfg) {
         let _ = writeln!(s, "{indent}let ft_ = tc & 0x7f;");
         let _ = writeln!(
             s,
-            "{indent}var sum = texel_{m}(is_, it_, {mip_arg}w, h, k) * ((128 - fs_) * (128 - ft_));"
+            "{indent}var sum = texel_{m}(is_, it_, {mip_arg}w, h, k, ws, wt) * ((128 - fs_) * (128 - ft_));"
         );
         let _ = writeln!(
             s,
-            "{indent}sum += texel_{m}(is_ + 1, it_, {mip_arg}w, h, k) * (fs_ * (128 - ft_));"
+            "{indent}sum += texel_{m}(is_ + 1, it_, {mip_arg}w, h, k, ws, wt) * (fs_ * (128 - ft_));"
         );
         let _ = writeln!(
             s,
-            "{indent}sum += texel_{m}(is_, it_ + 1, {mip_arg}w, h, k) * ((128 - fs_) * ft_);"
+            "{indent}sum += texel_{m}(is_, it_ + 1, {mip_arg}w, h, k, ws, wt) * ((128 - fs_) * ft_);"
         );
         let _ = writeln!(
             s,
-            "{indent}sum += texel_{m}(is_ + 1, it_ + 1, {mip_arg}w, h, k) * (fs_ * ft_);"
+            "{indent}sum += texel_{m}(is_ + 1, it_ + 1, {mip_arg}w, h, k, ws, wt) * (fs_ * ft_);"
         );
         let _ = writeln!(s, "{indent}return sum >> vec4<u32>(14u);");
     };
@@ -260,14 +247,14 @@ fn emit_map_helpers(s: &mut String, cfg: MapCfg) {
         s.push_str("    }\n");
         let _ = writeln!(
             s,
-            "    return texel_{m}(sc >> 7u, tc >> 7u, {mip_arg}w, h, k);"
+            "    return texel_{m}(sc >> 7u, tc >> 7u, {mip_arg}w, h, k, ws, wt);"
         );
     } else if cfg.min_linear {
         emit_linear_body(s, "    ");
     } else {
         let _ = writeln!(
             s,
-            "    return texel_{m}(sc >> 7u, tc >> 7u, {mip_arg}w, h, k);"
+            "    return texel_{m}(sc >> 7u, tc >> 7u, {mip_arg}w, h, k, ws, wt);"
         );
     }
     s.push_str("}\n");
@@ -499,45 +486,6 @@ fn wrap_ind_expr(coord: &str, mode: u32) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
-enum BoolExpr {
-    Const(bool),
-    Expr(String),
-}
-
-fn alpha_cmp(a: &str, ref_expr: &str, func: u32) -> BoolExpr {
-    match func {
-        0 => BoolExpr::Const(false),
-        1 => BoolExpr::Expr(format!("({a} < {ref_expr})")),
-        2 => BoolExpr::Expr(format!("({a} == {ref_expr})")),
-        3 => BoolExpr::Expr(format!("({a} <= {ref_expr})")),
-        4 => BoolExpr::Expr(format!("({a} > {ref_expr})")),
-        5 => BoolExpr::Expr(format!("({a} != {ref_expr})")),
-        6 => BoolExpr::Expr(format!("({a} >= {ref_expr})")),
-        _ => BoolExpr::Const(true),
-    }
-}
-
-fn combine_bool(a: BoolExpr, b: BoolExpr, logic: u32) -> BoolExpr {
-    use BoolExpr::{Const, Expr};
-    match (logic, a, b) {
-        (0, Const(false), _) | (0, _, Const(false)) => Const(false),
-        (0, Const(true), x) | (0, x, Const(true)) => x,
-        (0, Expr(x), Expr(y)) => Expr(format!("({x} && {y})")),
-        (1, Const(true), _) | (1, _, Const(true)) => Const(true),
-        (1, Const(false), x) | (1, x, Const(false)) => x,
-        (1, Expr(x), Expr(y)) => Expr(format!("({x} || {y})")),
-        (2, Const(x), Const(y)) => Const(x != y),
-        (2, Const(false), Expr(y)) | (2, Expr(y), Const(false)) => Expr(y),
-        (2, Const(true), Expr(y)) | (2, Expr(y), Const(true)) => Expr(format!("(!{y})")),
-        (2, Expr(x), Expr(y)) => Expr(format!("({x} != {y})")),
-        (_, Const(x), Const(y)) => Const(x == y),
-        (_, Const(true), Expr(y)) | (_, Expr(y), Const(true)) => Expr(y),
-        (_, Const(false), Expr(y)) | (_, Expr(y), Const(false)) => Expr(format!("(!{y})")),
-        (_, Expr(x), Expr(y)) => Expr(format!("({x} == {y})")),
-    }
-}
-
 /// Whether any regular TEV stage in `bp` samples a texture map with linear minification
 /// filtering (so anisotropic filtering affects its shader).
 pub(crate) fn has_min_linear(bp: &[u32; 256], mode: u32) -> bool {
@@ -562,13 +510,14 @@ pub(crate) fn has_min_linear(bp: &[u32; 256], mode: u32) -> bool {
     false
 }
 
-/// Generates specialized WGSL for the registers in `bp`, draw `mode`, `early_z`, whether
-/// anisotropic filtering is enabled (`aniso`), and whether to keep every `Varyings` channel live
-/// (`keep_varyings`, used on Metal so specialized pipelines link with `gx.wgsl`'s stage-in
-/// interpolator layout).
+/// Generates specialized WGSL for the registers in `bp`, draw `mode`, `can_discard`, `early_z`,
+/// whether anisotropic filtering is enabled (`aniso`), and whether to keep every `Varyings`
+/// channel live (`keep_varyings`, used on Metal so specialized pipelines link with `gx.wgsl`'s
+/// stage-in interpolator layout).
 pub(crate) fn generate(
     bp: &[u32; 256],
     mode: u32,
+    can_discard: bool,
     early_z: bool,
     aniso: bool,
     keep_varyings: bool,
@@ -694,15 +643,7 @@ pub(crate) fn generate(
 
     let ztex2 = bp[0xF5];
     let zop = bits(ztex2, 2, 2);
-    let fog3 = bp[0xF1];
-    let fsel = bits(fog3, 21, 3);
-    let fog_range = fsel != 0 && bits(bp[0xE8], 10, 1) != 0;
-    let pe = bp[0x43];
-    let blend = bp[0x41];
-    let rgba6 = bits(pe, 0, 3) == 1;
-    let dither_en = rgba6 && bits(blend, 2, 1) != 0 && bits(blend, 0, 1) == 0;
-    let need_ex = fog_range || dither_en;
-    let need_ey = dither_en;
+    let any_map = map_cfgs.iter().any(Option::is_some);
     let any_uv = need_fuv.iter().any(|&b| b) || need_deriv.iter().any(|&b| b);
     let any_fuv = need_fuv.iter().any(|&b| b);
 
@@ -726,18 +667,61 @@ pub(crate) fn generate(
     if any_sext {
         s.push_str("fn sext(v: u32, width: u32) -> i32 { return i32(v << (32u - width)) >> (32u - width); }\n");
     }
+    if any_map {
+        s.push_str("fn wrap(coord: i32, mode: u32, size: i32) -> i32 {\n");
+        s.push_str("    switch mode {\n");
+        s.push_str("        case 1u: { return coord & (size - 1); }\n");
+        s.push_str("        case 2u: {\n");
+        s.push_str("            var c = coord;\n");
+        s.push_str("            if (c & size) != 0 { c = ~c; }\n");
+        s.push_str("            return c & (size - 1);\n");
+        s.push_str("        }\n");
+        s.push_str("        default: { return clamp(coord, 0, size - 1); }\n");
+        s.push_str("    }\n}\n");
+        s.push_str("fn wrap_scaled(coord: i32, mode: u32, size: i32) -> i32 {\n");
+        s.push_str("    switch mode {\n");
+        s.push_str("        case 1u: { return ((coord % size) + size) % size; }\n");
+        s.push_str("        case 2u: {\n");
+        s.push_str("            let p_ = 2 * size;\n");
+        s.push_str("            let c_ = ((coord % p_) + p_) % p_;\n");
+        s.push_str("            return select(c_, p_ - 1 - c_, c_ >= size);\n");
+        s.push_str("        }\n");
+        s.push_str("        default: { return clamp(coord, 0, size - 1); }\n");
+        s.push_str("    }\n}\n");
+    }
     for cfg in map_cfgs.into_iter().flatten() {
         emit_map_helpers(&mut s, cfg);
     }
-    if fog_range {
-        s.push_str("fn fog_k(i: i32) -> f32 {\n");
-        s.push_str("    let reg = bp(0xE9u + u32(i / 2));\n");
-        s.push_str("    var v: u32;\n");
-        s.push_str(
-            "    if (i % 2) == 0 { v = bits(reg, 0u, 12u); } else { v = bits(reg, 12u, 12u); }\n",
-        );
-        s.push_str("    return f32(v) / 256.0;\n}\n");
+    if can_discard {
+        s.push_str("fn alpha_cmp(a: i32, b: i32, func: u32) -> bool {\n");
+        s.push_str("    switch func {\n");
+        s.push_str("        case 0u: { return false; }\n");
+        s.push_str("        case 1u: { return a < b; }\n");
+        s.push_str("        case 2u: { return a == b; }\n");
+        s.push_str("        case 3u: { return a <= b; }\n");
+        s.push_str("        case 4u: { return a > b; }\n");
+        s.push_str("        case 5u: { return a != b; }\n");
+        s.push_str("        case 6u: { return a >= b; }\n");
+        s.push_str("        default: { return true; }\n");
+        s.push_str("    }\n}\n");
+        s.push_str("fn alpha_test(a: i32) -> bool {\n");
+        let _ = writeln!(s, "    let at = {};", bp_expr(0xF3));
+        s.push_str("    let c0 = alpha_cmp(a, i32(at & 0xFFu), bits(at, 16u, 3u));\n");
+        s.push_str("    let c1 = alpha_cmp(a, i32((at >> 8u) & 0xFFu), bits(at, 19u, 3u));\n");
+        s.push_str("    switch bits(at, 22u, 2u) {\n");
+        s.push_str("        case 0u: { return c0 && c1; }\n");
+        s.push_str("        case 1u: { return c0 || c1; }\n");
+        s.push_str("        case 2u: { return c0 != c1; }\n");
+        s.push_str("        default: { return c0 == c1; }\n");
+        s.push_str("    }\n}\n");
     }
+    s.push_str("fn fog_k(i: i32) -> f32 {\n");
+    s.push_str("    let reg = bp(0xE9u + u32(i / 2));\n");
+    s.push_str("    var v: u32;\n");
+    s.push_str(
+        "    if (i % 2) == 0 { v = bits(reg, 0u, 12u); } else { v = bits(reg, 12u, 12u); }\n",
+    );
+    s.push_str("    return f32(v) / 256.0;\n}\n");
 
     // Fragment entry point.
     s.push_str("@fragment\n");
@@ -746,12 +730,6 @@ pub(crate) fn generate(
     }
     s.push_str("fn fs_main(in: Varyings) -> Out {\n");
     s.push_str("    var out: Out;\n");
-    if need_ex {
-        s.push_str("    let ex = i32(in.pos.x) * 640 / i32(max(st.mode.w >> 4u, 1u));\n");
-    }
-    if need_ey {
-        s.push_str("    let ey = i32(in.pos.y) / i32(max(st.mode.w & 15u, 1u));\n");
-    }
     s.push_str("    let screen_z = st.depth.y + opaque(st.depth.x * (in.pos.z - 1.0));\n");
     if zop != 0 {
         s.push_str("    var z = i32(clamp(screen_z, 0.0, 16777215.0));\n");
@@ -1258,36 +1236,14 @@ pub(crate) fn generate(
     // Final stage output.
     let last_cdest = bits(st_cenv[nstages - 1], 22, 2);
     let last_adest = bits(st_aenv[nstages - 1], 22, 2);
-    if fsel != 0 {
-        let _ = writeln!(
-            s,
-            "    var output = vec4<i32>(r{last_cdest}.rgb, r{last_adest}.a) & vec4<i32>(255);"
-        );
-    } else {
-        let _ = writeln!(
-            s,
-            "    let output = vec4<i32>(r{last_cdest}.rgb, r{last_adest}.a) & vec4<i32>(255);"
-        );
-    }
+    let _ = writeln!(
+        s,
+        "    var output = vec4<i32>(r{last_cdest}.rgb, r{last_adest}.a) & vec4<i32>(255);"
+    );
 
-    // Alpha test.
-    if mode != crate::MODE_DEPTH_ONLY {
-        let at_cfg = bp[0xF3];
-        let f0 = bits(at_cfg, 16, 3);
-        let f1 = bits(at_cfg, 19, 3);
-        let logic = bits(at_cfg, 22, 2);
-        let at_reg = bp_expr(0xF3);
-        let c0 = alpha_cmp("output.a", &format!("i32({at_reg} & 0xFFu)"), f0);
-        let c1 = alpha_cmp("output.a", &format!("i32(({at_reg} >> 8u) & 0xFFu)"), f1);
-        match combine_bool(c0, c1, logic) {
-            BoolExpr::Const(true) => {}
-            BoolExpr::Const(false) => {
-                s.push_str("    discard;\n");
-            }
-            BoolExpr::Expr(cond) => {
-                let _ = writeln!(s, "    if !({cond}) {{ discard; }}");
-            }
-        }
+    // Alpha test (omitted completely when `can_discard` is false so hardware early-Z stays active).
+    if can_discard {
+        s.push_str("    if !alpha_test(output.a) { discard; }\n");
     }
 
     // Z texture.
@@ -1305,98 +1261,91 @@ pub(crate) fn generate(
         s.push_str("    z = i32(zt & 0x00ffffffu);\n");
     }
 
-    // Fog.
-    if fsel != 0 {
-        if bits(fog3, 20, 1) == 0 {
-            let _ = writeln!(
-                s,
-                "    let denom = i32({} & 0x00FFFFFFu) - (z >> ({} & 0x1Fu));",
-                bp_expr(0xEF),
-                bp_expr(0xF0)
-            );
-            s.push_str("    var ze: f32;\n");
-            s.push_str("    if denom == 0 {\n");
-            s.push_str("        ze = 0.0;\n");
-            s.push_str("    } else {\n");
-            s.push_str("        ze = opaque(st.fog.x * 16777215.0) / f32(denom);\n");
-            s.push_str("    }\n");
-        } else {
-            s.push_str("    var ze = st.fog.x * opaque(f32(z) / 16777215.0);\n");
-        }
-        if fog_range {
-            s.push_str("    if st.fog.z != 0.0 {\n");
-            let _ = writeln!(
-                s,
-                "        let offset = opaque(f32(ex) - f32(i32({} & 0x3FFu) - 342)) / st.fog.z;",
-                bp_expr(0xE8)
-            );
-            s.push_str("        let index = clamp(9.0 - opaque(abs(offset) * 9.0), 0.0, 9.0);\n");
-            s.push_str("        let lower = i32(index);\n");
-            s.push_str("        let upper = min(lower + 1, 9);\n");
-            s.push_str("        let kl = fog_k(lower) * 4.0;\n");
-            s.push_str("        let ku = fog_k(upper) * 4.0;\n");
-            s.push_str("        let factor = opaque(f32(upper) - index);\n");
-            s.push_str("        let kk = opaque(kl * factor) + opaque(ku * (1.0 - factor));\n");
-            s.push_str("        if kk != 0.0 {\n");
-            s.push_str("            ze = opaque(ze) * opaque(sqrt(opaque(offset * offset) + opaque(kk * kk)) / kk);\n");
-            s.push_str("        }\n");
-            s.push_str("    }\n");
-        }
-        s.push_str("    ze = opaque(ze) - st.fog.y;\n");
-        s.push_str("    let ze_bits = bitcast<u32>(ze);\n");
-        s.push_str("    if (ze_bits & 0x7FFFFFFFu) >= 0x7F800000u {\n");
-        s.push_str("        ze = select(0.0, 1.0, ze_bits == 0x7F800000u);\n");
-        s.push_str("    }\n");
-        s.push_str("    var fog = opaque(clamp(ze, 0.0, 1.0));\n");
-        match fsel {
-            4 => s.push_str("    fog = 1.0 - opaque(exp2(-8.0 * fog));\n"),
-            5 => s.push_str("    fog = 1.0 - opaque(exp2(opaque(-8.0 * fog) * fog));\n"),
-            6 => s.push_str("    fog = exp2(-8.0 * opaque(1.0 - fog));\n"),
-            7 => {
-                s.push_str("    let f_ = opaque(1.0 - fog); fog = exp2(opaque(-8.0 * f_) * f_);\n")
-            }
-            _ => {}
-        }
-        s.push_str("    let fi = i32(fog * 256.0);\n");
-        s.push_str("    let inv = 256 - fi;\n");
-        let _ = writeln!(s, "    let fc = {};", bp_expr(0xF2));
-        s.push_str("    let fcol = vec3<i32>(i32((fc >> 16u) & 0xFFu), i32((fc >> 8u) & 0xFFu), i32(fc & 0xFFu));\n");
-        s.push_str(
-            "    output = vec4<i32>((output.rgb * inv + fi * fcol) >> vec3<u32>(8u), output.a);\n",
-        );
-    }
+    // Fog (uniform per draw).
+    let _ = writeln!(s, "    let fog3 = {};", bp_expr(0xF1));
+    s.push_str("    let fsel = bits(fog3, 21u, 3u);\n");
+    s.push_str("    if fsel != 0u {\n");
+    s.push_str("        var ze: f32;\n");
+    s.push_str("        if bits(fog3, 20u, 1u) == 0u {\n");
+    let _ = writeln!(
+        s,
+        "            let denom = i32({} & 0x00FFFFFFu) - (z >> ({} & 0x1Fu));",
+        bp_expr(0xEF),
+        bp_expr(0xF0)
+    );
+    s.push_str("            if denom == 0 {\n");
+    s.push_str("                ze = 0.0;\n");
+    s.push_str("            } else {\n");
+    s.push_str("                ze = opaque(st.fog.x * 16777215.0) / f32(denom);\n");
+    s.push_str("            }\n");
+    s.push_str("        } else {\n");
+    s.push_str("            ze = st.fog.x * opaque(f32(z) / 16777215.0);\n");
+    s.push_str("        }\n");
+    let _ = writeln!(s, "        let range = {};", bp_expr(0xE8));
+    s.push_str("        if bits(range, 10u, 1u) != 0u && st.fog.z != 0.0 {\n");
+    s.push_str("            let ex = i32(in.pos.x) * 640 / i32(max(st.mode.w >> 4u, 1u));\n");
+    s.push_str(
+        "            let offset = opaque(f32(ex) - f32(i32(range & 0x3FFu) - 342)) / st.fog.z;\n",
+    );
+    s.push_str("            let index = clamp(9.0 - opaque(abs(offset) * 9.0), 0.0, 9.0);\n");
+    s.push_str("            let lower = i32(index);\n");
+    s.push_str("            let upper = min(lower + 1, 9);\n");
+    s.push_str("            let kl = fog_k(lower) * 4.0;\n");
+    s.push_str("            let ku = fog_k(upper) * 4.0;\n");
+    s.push_str("            let factor = opaque(f32(upper) - index);\n");
+    s.push_str("            let kk = opaque(kl * factor) + opaque(ku * (1.0 - factor));\n");
+    s.push_str("            if kk != 0.0 {\n");
+    s.push_str("                ze = opaque(ze) * opaque(sqrt(opaque(offset * offset) + opaque(kk * kk)) / kk);\n");
+    s.push_str("            }\n");
+    s.push_str("        }\n");
+    s.push_str("        ze = opaque(ze) - st.fog.y;\n");
+    s.push_str("        let ze_bits = bitcast<u32>(ze);\n");
+    s.push_str("        if (ze_bits & 0x7FFFFFFFu) >= 0x7F800000u {\n");
+    s.push_str("            ze = select(0.0, 1.0, ze_bits == 0x7F800000u);\n");
+    s.push_str("        }\n");
+    s.push_str("        var fog = opaque(clamp(ze, 0.0, 1.0));\n");
+    s.push_str("        switch fsel {\n");
+    s.push_str("            case 4u: { fog = 1.0 - opaque(exp2(-8.0 * fog)); }\n");
+    s.push_str("            case 5u: { fog = 1.0 - opaque(exp2(opaque(-8.0 * fog) * fog)); }\n");
+    s.push_str("            case 6u: { fog = exp2(-8.0 * opaque(1.0 - fog)); }\n");
+    s.push_str("            case 7u: { let f_ = opaque(1.0 - fog); fog = exp2(opaque(-8.0 * f_) * f_); }\n");
+    s.push_str("            default: {}\n");
+    s.push_str("        }\n");
+    s.push_str("        let fi = i32(fog * 256.0);\n");
+    s.push_str("        let inv = 256 - fi;\n");
+    let _ = writeln!(s, "        let fc = {};", bp_expr(0xF2));
+    s.push_str("        let fcol = vec3<i32>(i32((fc >> 16u) & 0xFFu), i32((fc >> 8u) & 0xFFu), i32(fc & 0xFFu));\n");
+    s.push_str(
+        "        output = vec4<i32>((output.rgb * inv + fi * fcol) >> vec3<u32>(8u), output.a);\n",
+    );
+    s.push_str("    }\n");
 
-    // EFB format & dithering.
-    let final_var = if rgba6 {
-        if dither_en {
-            s.push_str("    var dither = array<i32, 4>(0, 2, 3, 1);\n");
-            s.push_str("    let d_ = dither[(ey & 1) * 2 + (ex & 1)];\n");
-            s.push_str("    var final_c = vec4<i32>(((output.rgb - (output.rgb >> vec3<u32>(6u))) + d_) & vec3<i32>(0xfc), output.a);\n");
-            s.push_str("    final_c = (final_c & vec4<i32>(0xfc)) | ((final_c & vec4<i32>(0xfc)) >> vec4<u32>(6u));\n");
-        } else {
-            s.push_str("    let final_c = (output & vec4<i32>(0xfc)) | ((output & vec4<i32>(0xfc)) >> vec4<u32>(6u));\n");
-        }
-        "final_c"
-    } else {
-        "output"
-    };
+    // EFB format, dithering and destination alpha (uniform per draw).
+    let _ = writeln!(s, "    let pe = {};", bp_expr(0x43));
+    s.push_str("    var final_c = output;\n");
+    s.push_str("    if (pe & 7u) == 1u {\n");
+    let _ = writeln!(s, "        let blend = {};", bp_expr(0x41));
+    s.push_str("        if ((blend >> 2u) & 1u) != 0u && (blend & 1u) == 0u {\n");
+    s.push_str("            let ex = i32(in.pos.x) * 640 / i32(max(st.mode.w >> 4u, 1u));\n");
+    s.push_str("            let ey = i32(in.pos.y) / i32(max(st.mode.w & 15u, 1u));\n");
+    s.push_str("            var dither = array<i32, 4>(0, 2, 3, 1);\n");
+    s.push_str("            let d_ = dither[(ey & 1) * 2 + (ex & 1)];\n");
+    s.push_str("            final_c = vec4<i32>(((output.rgb - (output.rgb >> vec3<u32>(6u))) + d_) & vec3<i32>(0xfc), output.a);\n");
+    s.push_str("        }\n");
+    s.push_str("        final_c = (final_c & vec4<i32>(0xfc)) | ((final_c & vec4<i32>(0xfc)) >> vec4<u32>(6u));\n");
+    s.push_str("    }\n");
+    let _ = writeln!(s, "    let dst_alpha = {};", bp_expr(0x42));
+    s.push_str("    var written_a = final_c.a;\n");
+    s.push_str("    if ((dst_alpha >> 8u) & 1u) != 0u {\n");
+    s.push_str("        written_a = i32(dst_alpha & 0xFFu);\n");
+    s.push_str("        if (pe & 7u) == 1u {\n");
+    s.push_str("            written_a = (written_a & 0xfc) | (written_a >> 6u);\n");
+    s.push_str("        }\n");
+    s.push_str("    }\n");
 
-    // Destination alpha.
-    let dst_alpha_en = bits(bp[0x42], 8, 1) != 0;
-    let written_a = if dst_alpha_en {
-        let _ = writeln!(s, "    var written_a = i32({} & 0xFFu);", bp_expr(0x42));
-        if rgba6 {
-            s.push_str("    written_a = (written_a & 0xfc) | (written_a >> 6u);\n");
-        }
-        "written_a"
-    } else {
-        // Note: `final_c.a` (or `output.a`)
-        if rgba6 { "final_c.a" } else { "output.a" }
-    };
-
-    let early_depth = bits(pe, 6, 1) != 0;
-    let depth_var = if zop != 0 && early_depth {
-        "raster_z"
+    let depth_var = if zop != 0 {
+        s.push_str("    let depth_z = select(z, raster_z, ((pe >> 6u) & 1u) != 0u);\n");
+        "depth_z"
     } else {
         "z"
     };
@@ -1409,17 +1358,11 @@ pub(crate) fn generate(
         );
         s.push_str("    let kc_ = in.c0 + in.c1;\n");
         s.push_str("    let keep_ = i32(bitcast<u32>(kt_.x + kt_.y + kt_.z + kc_.x + kc_.y + kc_.z + kc_.w) & st.mode.y);\n");
-        let _ = writeln!(
-            s,
-            "    out.color = vec4<f32>(vec3<f32>({final_var}.rgb ^ vec3<i32>(keep_)), f32({written_a} ^ keep_)) / 255.0;"
-        );
+        s.push_str("    out.color = vec4<f32>(vec3<f32>(final_c.rgb ^ vec3<i32>(keep_)), f32(written_a ^ keep_)) / 255.0;\n");
         s.push_str("    out.alpha = vec4<f32>(f32(output.a ^ keep_) / 255.0);\n");
         let _ = writeln!(s, "    out.depth = efb_depth({depth_var} ^ keep_);");
     } else {
-        let _ = writeln!(
-            s,
-            "    out.color = vec4<f32>(vec3<f32>({final_var}.rgb), f32({written_a})) / 255.0;"
-        );
+        s.push_str("    out.color = vec4<f32>(vec3<f32>(final_c.rgb), f32(written_a)) / 255.0;\n");
         s.push_str("    out.alpha = vec4<f32>(f32(output.a) / 255.0);\n");
         let _ = writeln!(s, "    out.depth = efb_depth({depth_var});");
     }

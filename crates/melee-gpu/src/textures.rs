@@ -1045,9 +1045,15 @@ impl Renderer {
             plan[n] = (target, factor, time);
             n += 1;
         }
-        let copier = self.copier.get_or_insert_with(|| {
-            copy::Copier::new(&self.device, &self.efb_view, self.cache.as_ref())
-        });
+        if self.copier.is_none() {
+            let lease = self.pipeline_cache_lease_loaded();
+            self.copier = Some(copy::Copier::new(
+                &self.device,
+                &self.efb_view,
+                lease.as_ref(),
+            ));
+        }
+        let copier = self.copier.as_mut().expect("copier");
         let [p0, p1] = plan;
         let view = |target: u32| {
             &self.textures[target as usize]

@@ -14,16 +14,16 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use melee_sim::game::state::Ruleset;
 
 use crate::channel::Channel;
 use crate::present::{Aspect, Gpu};
 
-/// Whether any renderer in this process compiled new pipelines, so `driver-pipelines.bin` should
-/// be written on process exit.
-static DRIVER_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
+/// `(byte_len, fnv1a_64)` of the last `driver-pipelines.bin` loaded or saved so idle releases
+/// skip rewriting disk when no new pipelines changed the driver cache blob.
+static LAST_DRIVER_CACHE_SIG: std::sync::Mutex<Option<(usize, u64)>> = std::sync::Mutex::new(None);
 
 /// The longest a replay or a match started from the command line waits for the saved specialized
 /// pipelines before its first frame: the 1080 Ti makes the 700 of a few matches' list in about a
@@ -87,12 +87,64 @@ const MAX_DRIVER_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 /// Cap for reading `pipelines.bin` and `specialized-pipelines.bin` key lists.
 const MAX_PIPELINE_LIST_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The saved driver pipeline cache's bytes (`driver-pipelines.bin`), read once per GPU device by
-/// [`crate::present::Maker`] (none in tests). Uses a nonblocking regular-file capped read so a
+/// Compact 64-bit FNV-1a signature `(len, hash)` used to skip redundant `driver-pipelines.bin`
+/// writes when a warm session compiled no new pipelines.
+fn bytes_sig(bytes: &[u8]) -> (usize, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (bytes.len(), h)
+}
+
+/// The saved driver pipeline cache's bytes (`driver-pipelines.bin`), read lazily by
+/// [`shared_driver_cache`] (none in tests). Uses a nonblocking regular-file capped read so a
 /// Unix FIFO or oversized cache file never stalls startup or renderer switches.
 pub(crate) fn driver_data() -> Option<Vec<u8>> {
-    driver_path()
-        .and_then(|p| crate::recordings::read_regular_capped(&p, MAX_DRIVER_CACHE_BYTES).ok())
+    let data = driver_path()
+        .and_then(|p| crate::recordings::read_regular_capped(&p, MAX_DRIVER_CACHE_BYTES).ok())?;
+    *LAST_DRIVER_CACHE_SIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(bytes_sig(&data));
+    Some(data)
+}
+
+/// Writes `bytes` to `path` only when its signature differs from `last_sig` or `path` is missing.
+/// Returns `true` when the file was written.
+fn save_driver_bytes_to(
+    path: &Path,
+    bytes: &[u8],
+    last_sig: &std::sync::Mutex<Option<(usize, u64)>>,
+) -> bool {
+    let sig = bytes_sig(bytes);
+    {
+        let guard = last_sig.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(sig) && path.exists() {
+            return false;
+        }
+    }
+    if write_cache_atomic(path, bytes).is_ok() {
+        *last_sig.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
+        true
+    } else {
+        false
+    }
+}
+
+fn save_driver_bytes(bytes: &[u8]) {
+    let Some(p) = driver_path() else { return };
+    if save_driver_bytes_to(&p, bytes, &LAST_DRIVER_CACHE_SIG) {
+        trim_heap();
+    }
+}
+
+/// Creates the device's lazily loaded, idle-releasing driver pipeline cache: loads
+/// `driver-pipelines.bin` on first pipeline compile, persists updated bytes when compilation
+/// drains to idle, and drops the in-memory `VkPipelineCache` so idle sessions do not pin tens of
+/// megabytes of driver cache RAM.
+pub(crate) fn shared_driver_cache(device: &wgpu::Device) -> melee_gpu::SharedPipelineCache {
+    melee_gpu::SharedPipelineCache::managed(device.clone(), driver_data, save_driver_bytes)
 }
 
 /// Returns freed glibc heap pages to the OS after large transient allocations drop (saving
@@ -145,10 +197,70 @@ fn specialized_keys() -> Vec<Vec<u32>> {
         .map_or_else(Vec::new, |b| specialized_list(&b))
 }
 
+/// How many entries from the front of the shipped specialized pipeline list are warmed eagerly on
+/// launch: covers boot, menus, and common VS stages after `tev::Uid` collapse without triggering a
+/// full-corpus background compile storm. Unseen TEV configurations encountered later draw with the
+/// warmed uber pipelines and compile asynchronously on demand, then persist in the player's own
+/// saved list for future launches.
+const SHIPPED_WARM_HEAD: usize = 160;
+
+/// How much of the shipped specialized pipeline list to warm on launch (`MELEE_SHIPPED_PIPELINES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShippedMode {
+    /// Warm no shipped pipelines (`0` / `off`, or default in unit tests).
+    Off,
+    /// Warm the ruleset's startup indices plus at most the first `n` shipped specialized entries.
+    Head(usize),
+    /// Warm the entire shipped specialized corpus (`all` / `full`).
+    All,
+}
+
+fn shipped_mode_from(val: Option<&str>, is_test: bool) -> ShippedMode {
+    match val {
+        None => {
+            if is_test {
+                ShippedMode::Off
+            } else {
+                ShippedMode::Head(SHIPPED_WARM_HEAD)
+            }
+        }
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("0")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("false")
+            {
+                ShippedMode::Off
+            } else if trimmed.eq_ignore_ascii_case("all") || trimmed.eq_ignore_ascii_case("full") {
+                ShippedMode::All
+            } else if trimmed.eq_ignore_ascii_case("1")
+                || trimmed.eq_ignore_ascii_case("on")
+                || trimmed.eq_ignore_ascii_case("true")
+            {
+                ShippedMode::Head(SHIPPED_WARM_HEAD)
+            } else if let Ok(n) = trimmed.parse::<usize>() {
+                if n == 0 {
+                    ShippedMode::Off
+                } else {
+                    ShippedMode::Head(n)
+                }
+            } else {
+                ShippedMode::Head(SHIPPED_WARM_HEAD)
+            }
+        }
+    }
+}
+
+fn shipped_mode() -> ShippedMode {
+    let val = std::env::var("MELEE_SHIPPED_PIPELINES").ok();
+    shipped_mode_from(val.as_deref(), cfg!(test))
+}
+
 /// Whether the shipped list is made: `MELEE_SHIPPED_PIPELINES=0` leaves it out (its collection,
-/// and measuring without it); the player's tests leave it out unless it's `1` ([`lists_dir`]).
+/// and measuring without it); the player's tests leave it out unless `MELEE_SHIPPED_PIPELINES`
+/// opts in (`1` for the compact head, `<N>` for a custom head, `all` for the full corpus).
 fn use_shipped() -> bool {
-    std::env::var("MELEE_SHIPPED_PIPELINES").map_or(!cfg!(test), |v| v != "0")
+    shipped_mode() != ShippedMode::Off
 }
 
 /// The shipped list's uber pipelines (`data/pipelines/pipelines.bin`), as the saved
@@ -281,16 +393,16 @@ pub fn load_saved() -> SavedLists {
     SavedLists { keys, specialized }
 }
 
-/// Asks `r` for the saved lists' pipelines, then the shipped list's, made on its threads from
-/// now, using already-loaded `saved` lists without re-reading disk.
+/// Asks `r` for the saved lists' pipelines and the compact shipped startup head, made on its
+/// threads from now, using already-loaded `saved` lists without re-reading disk.
 pub fn warm_with(r: &mut melee_gpu::Renderer, ruleset: Option<Ruleset>, saved: &SavedLists) {
-    warm_with_lists(r, ruleset, &saved.keys, &saved.specialized, use_shipped());
+    warm_with_lists(r, ruleset, &saved.keys, &saved.specialized, shipped_mode());
 }
 
-/// Asks `r` for the saved lists' pipelines, then the shipped list's, made on its threads from
-/// now. When `ruleset` is given (a console powering on), `ruleset`'s startup pipelines from the
-/// shipped list are queued first so a held boot makes them even when another ruleset wrote the
-/// saved list.
+/// Asks `r` for the saved lists' pipelines and the compact shipped startup head, made on its
+/// threads from now. When `ruleset` is given (a console powering on), `ruleset`'s startup
+/// pipelines from the shipped list are queued first so a held boot makes them even when another
+/// ruleset wrote the saved list.
 pub fn warm_for(r: &mut melee_gpu::Renderer, ruleset: Option<Ruleset>) {
     let saved = load_saved();
     warm_with(r, ruleset, &saved);
@@ -301,8 +413,9 @@ fn warm_with_lists(
     ruleset: Option<Ruleset>,
     keys: &[[u32; 8]],
     specialized: &[Vec<u32>],
-    shipped: bool,
+    mode: ShippedMode,
 ) {
+    let shipped = mode != ShippedMode::Off;
     let shipped_uber = pipeline_list(if shipped { SHIPPED_PIPELINES } else { &[] });
     let (spec_idx, uber_idx) = ruleset
         .filter(|_| shipped)
@@ -328,10 +441,15 @@ fn warm_with_lists(
     }
     let shipped_spec = specialized_list(if shipped { SHIPPED_SPECIALIZED } else { &[] });
     let spec_head = pick_indices(&shipped_spec, &spec_idx);
+    let shipped_tail = match mode {
+        ShippedMode::Off => &[][..],
+        ShippedMode::Head(limit) => &shipped_spec[..shipped_spec.len().min(limit)],
+        ShippedMode::All => &shipped_spec[..],
+    };
     let start = std::time::Instant::now();
     let head = r.warm_shipped(&spec_head);
     let saved = r.warm_specialized(specialized);
-    let added = r.warm_shipped(&shipped_spec);
+    let added = r.warm_shipped(shipped_tail);
     if head + saved + added > 0 {
         eprintln!(
             "specialized pipelines: {head} startup, {saved} saved and {added} more shipped queued in {:.0} ms",
@@ -796,17 +914,14 @@ fn write_merged_lists(
 }
 
 /// Keeps the tiny pipeline key lists (`pipelines.bin`, `specialized-pipelines.bin`) without
-/// synchronously serializing the 20–100 MB driver cache (`driver-pipelines.bin`), marking the
-/// driver cache dirty whenever new pipelines were compiled so [`save_driver_cache`] writes it
-/// once at process exit. If the directory lock is contended, newly compiled keys are stashed
-/// in memory and persisted on the next uncontended save or at process exit. Callers pass
-/// `prune_failed = false` when the GPU device is lost (checked after draining the renderer) so
-/// transient device-lost compile panics never prune healthy keys from disk.
+/// synchronously serializing the driver cache (`driver-pipelines.bin`), which is flushed
+/// automatically when background compilation goes idle and again at [`save_driver_cache`]. If the
+/// directory lock is contended, newly compiled keys are stashed in memory and persisted on the
+/// next uncontended save or at process exit. Callers pass `prune_failed = false` when the GPU
+/// device is lost (checked after draining the renderer) so transient device-lost compile panics
+/// never prune healthy keys from disk.
 pub fn save_lists_with_prune(r: &melee_gpu::Renderer, prune_failed: bool) -> Option<String> {
     let stats = r.specialized_stats();
-    if stats.made > 0 || stats.uber_made > 0 {
-        DRIVER_CACHE_DIRTY.store(true, Ordering::Relaxed);
-    }
     let summary = (stats.pipelines > 0).then(|| stats.to_string());
     if let Some(s) = &summary {
         eprintln!("specialized shaders: {s}");
@@ -826,10 +941,10 @@ pub fn save_lists_with_prune(r: &melee_gpu::Renderer, prune_failed: bool) -> Opt
     summary
 }
 
-/// Writes `driver-pipelines.bin` once at process exit if any renderer compiled new pipelines
-/// during the run (or no driver cache exists on disk yet), and flushes any stashed pipeline keys
-/// with a brief bounded lock retry so transient cross-process contention at exit does not drop
-/// newly compiled keys.
+/// Flushes any remaining in-memory driver pipeline cache to `driver-pipelines.bin` at process exit
+/// (an instant no-op when idle release already saved and dropped it) and flushes any stashed
+/// pipeline keys with a brief bounded lock retry so transient cross-process contention at exit
+/// does not drop newly compiled keys.
 pub fn save_driver_cache(gpu: &Gpu) {
     let has_pending = {
         let pending = PENDING_LISTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -847,16 +962,7 @@ pub fn save_driver_cache(gpu: &Gpu) {
             std::time::Duration::from_millis(50),
         );
     }
-    let Some(p) = driver_path() else { return };
-    let dirty = DRIVER_CACHE_DIRTY.swap(false, Ordering::AcqRel);
-    if !dirty && p.exists() {
-        return;
-    }
-    if let Some(data) = gpu.pipeline_cache_data() {
-        let _ = write_cache_atomic(&p, &data);
-        drop(data);
-        trim_heap();
-    }
+    gpu.flush_and_release_pipeline_cache();
 }
 
 #[cfg(test)]
@@ -974,7 +1080,13 @@ mod tests {
             let release_transforms = r.hold_transforms(std::time::Duration::from_secs(600));
             r.make_ahead();
             let held = r.hold_lists_after(head);
-            warm_with_lists(&mut r, Some(ruleset), &[], &[], true);
+            warm_with_lists(
+                &mut r,
+                Some(ruleset),
+                &[],
+                &[],
+                ShippedMode::Head(SHIPPED_WARM_HEAD),
+            );
             assert!(r.lists_held(), "{ruleset:?}: lists should be held");
             let start = std::time::Instant::now();
             while (r.specialized_stats().made as usize) < head {
@@ -1017,7 +1129,13 @@ mod tests {
         let mut r = gpu.renderer(1, 1, crate::present::Aspect::GAME);
         let vanilla_head = boot_head_with(Ruleset::Vanilla, true);
         let held = r.hold_lists_after(vanilla_head);
-        warm_with_lists(&mut r, Some(Ruleset::Vanilla), &[], &slippi_saved, true);
+        warm_with_lists(
+            &mut r,
+            Some(Ruleset::Vanilla),
+            &[],
+            &slippi_saved,
+            ShippedMode::Head(SHIPPED_WARM_HEAD),
+        );
         let start = std::time::Instant::now();
         while (r.specialized_stats().made as usize) < vanilla_head {
             r.collect_specialized();
@@ -1552,6 +1670,115 @@ mod tests {
             keys_dir.is_dir(),
             "existing path must not be wiped on read error"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `MELEE_SHIPPED_PIPELINES` defaults to the compact startup head outside tests, off in tests,
+    /// and accepts `0`/`off`, `1`/`on`, explicit integer heads, and `all`/`full`.
+    #[test]
+    fn shipped_mode_parses_env_and_defaults_cleanly() {
+        assert_eq!(shipped_mode_from(None, true), ShippedMode::Off);
+        assert_eq!(
+            shipped_mode_from(None, false),
+            ShippedMode::Head(SHIPPED_WARM_HEAD)
+        );
+        for off in ["0", "off", "OFF", "false"] {
+            assert_eq!(shipped_mode_from(Some(off), false), ShippedMode::Off);
+        }
+        for on in ["1", "on", "ON", "true", "unexpected"] {
+            assert_eq!(
+                shipped_mode_from(Some(on), true),
+                ShippedMode::Head(SHIPPED_WARM_HEAD)
+            );
+        }
+        assert_eq!(shipped_mode_from(Some("200"), true), ShippedMode::Head(200));
+        for all in ["all", "ALL", "full"] {
+            assert_eq!(shipped_mode_from(Some(all), true), ShippedMode::All);
+        }
+    }
+
+    /// Default warm-up caps shipped specialized pipelines to the compact startup head (instead of
+    /// eagerly compiling the entire corpus) while still warming every user-saved pipeline.
+    #[test]
+    fn warm_with_lists_caps_shipped_warmup_to_compact_head() {
+        let Some(gpu) = crate::present::Gpu::for_tests() else {
+            eprintln!("skipped: no hardware GPU");
+            return;
+        };
+        if melee_gpu::TevMode::for_device(&gpu.device) != melee_gpu::TevMode::Async {
+            eprintln!("skipped: shader threads don't run here");
+            return;
+        }
+        let shipped = specialized_list(SHIPPED_SPECIALIZED);
+        assert!(
+            shipped.len() > SHIPPED_WARM_HEAD,
+            "shipped corpus ({}) should exceed SHIPPED_WARM_HEAD ({SHIPPED_WARM_HEAD})",
+            shipped.len()
+        );
+        // Saved entry taken from the tail of the corpus (beyond SHIPPED_WARM_HEAD).
+        let tail_saved = vec![shipped.last().unwrap().clone()];
+
+        // Default compact head: warms <= SHIPPED_WARM_HEAD shipped + all saved tail entries.
+        let mut r = gpu.renderer(1, 1, crate::present::Aspect::GAME);
+        let held = r.hold_lists();
+        warm_with_lists(
+            &mut r,
+            Some(Ruleset::Slippi),
+            &[],
+            &tail_saved,
+            ShippedMode::Head(SHIPPED_WARM_HEAD),
+        );
+        let queued_head = r.specialized_stats().pipelines;
+        assert_eq!(
+            queued_head,
+            SHIPPED_WARM_HEAD + tail_saved.len(),
+            "default warm-up must cap shipped entries to SHIPPED_WARM_HEAD plus user-saved entries"
+        );
+        assert_eq!(r.specialized_keys().len(), tail_saved.len());
+        drop(r);
+        drop(held);
+
+        // `Off` warms only user-saved pipelines and zero shipped entries.
+        let mut r_off = gpu.renderer(1, 1, crate::present::Aspect::GAME);
+        let held_off = r_off.hold_lists();
+        warm_with_lists(
+            &mut r_off,
+            Some(Ruleset::Slippi),
+            &[],
+            &tail_saved,
+            ShippedMode::Off,
+        );
+        assert_eq!(r_off.specialized_stats().pipelines, tail_saved.len());
+        drop(r_off);
+        drop(held_off);
+    }
+
+    /// `save_driver_bytes_to` skips redundant disk writes when the driver cache bytes match the
+    /// last loaded/saved signature, and writes whenever bytes change or the file is absent.
+    #[test]
+    fn save_driver_bytes_deduplicates_unchanged_cache_writes() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-driver-sig-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("driver-pipelines.bin");
+        let sig = std::sync::Mutex::new(None);
+
+        assert!(save_driver_bytes_to(&path, b"cache-v1", &sig));
+        assert_eq!(std::fs::read(&path).unwrap(), b"cache-v1");
+        assert!(
+            !save_driver_bytes_to(&path, b"cache-v1", &sig),
+            "identical bytes with existing file must skip rewrite"
+        );
+        assert!(
+            save_driver_bytes_to(&path, b"cache-v2-grown", &sig),
+            "changed bytes must write"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"cache-v2-grown");
+        // Removing the file externally forces a rewrite even with the same signature.
+        std::fs::remove_file(&path).unwrap();
+        assert!(save_driver_bytes_to(&path, b"cache-v2-grown", &sig));
+        assert_eq!(std::fs::read(&path).unwrap(), b"cache-v2-grown");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

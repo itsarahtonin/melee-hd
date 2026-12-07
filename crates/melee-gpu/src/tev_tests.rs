@@ -599,6 +599,7 @@ fn specialized_source_emits_only_active_stages_and_modes() {
         clear_src.len()
     );
     assert!(!clear_src.contains("texel_"));
+    assert!(!clear_src.contains("fog_k("));
 
     // One-stage textured draw on map 0 with linear minification and no fog/ztex/indirect.
     let mut s = State::new();
@@ -610,10 +611,11 @@ fn specialized_source_emits_only_active_stages_and_modes() {
     s.bp[0x80] = 1 << 4 | 1 << 7;
     let uid = tev::Uid::of(&s.bp, MODE_DRAW);
     assert!(uid.has_min_linear());
+    assert!(!uid.can_discard());
 
     let no_aniso = uid.source(false, false);
     assert!(
-        no_aniso.len() < 10_000,
+        no_aniso.len() < 12_000,
         "1-stage shader too large: {} B",
         no_aniso.len()
     );
@@ -623,10 +625,13 @@ fn specialized_source_emits_only_active_stages_and_modes() {
         !no_aniso.contains("sample_aniso_"),
         "aniso emitted while off"
     );
-    assert!(!no_aniso.contains("fog_k("));
     assert!(
         !no_aniso.contains("discard;"),
         "always-pass alpha test emitted discard"
+    );
+    assert!(
+        !no_aniso.contains("fn alpha_test("),
+        "always-pass alpha test emitted alpha_test helper"
     );
 
     let with_aniso = uid.source(false, true);
@@ -1688,6 +1693,204 @@ fn share_pipeline_cache_installs_shared_cache() {
     b.share_pipeline_cache(cache.clone());
     assert_eq!(a.cache.is_some(), cache.is_some());
     assert_eq!(b.cache.is_some(), cache.is_some());
-    assert_eq!(a.tev.maker.cache.is_some(), cache.is_some());
-    assert_eq!(b.tev.maker.cache.is_some(), cache.is_some());
+    assert_eq!(a.tev.maker.cache.is_available(), cache.is_some());
+    assert_eq!(b.tev.maker.cache.is_available(), cache.is_some());
+}
+
+/// Draws that differ only in draw-uniform wrap modes (`wrap_s`/`wrap_t`), fog mode/range,
+/// epilogue flags (`RGBA6`, dither, `dst_alpha`, early-z depth select), or discarding alpha-test
+/// opcodes collapse to the same `Uid` (preserving `can_discard = false` for always-pass draws)
+/// and produce bit-identical color and depth compared to the uber shader.
+#[test]
+fn collapsed_uid_matches_uber_across_wrap_fog_epilogue_and_alpha_ops() {
+    let Some(mut r) = renderer() else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    if crate::needs::serial(&r.device) {
+        eprintln!("skipped: GL draws no specialized shader");
+        return;
+    }
+    let mut rng = Rng(0xA11C_E501_C011_A95E);
+    let (ids, levels) = textures(&mut r, &mut rng);
+    let vs = quad(&mut rng);
+
+    let make_base = || {
+        let mut s = State::new();
+        s.bp[0x00] = 1; // 1 tex coord, 1 TEV stage
+        s.bp[0x28] = 1 << 6; // stage 0 samples map 0, ras0
+        s.bp[0x80] = 1 << 4 | 1 << 7; // linear mag & min, clamp wrap
+        s.bp[0x88] = 15 | (15 << 10); // 16x16 map 0
+        s.bp[0xC0] = 15 << 12 | 15 << 8 | 15 << 4 | 8 | 1 << 19;
+        s.bp[0xC1] = 7 << 13 | 7 << 10 | 7 << 7 | 4 << 4 | 1 << 19;
+        s.bp[0xF3] = 7 << 16 | 7 << 19; // always pass -> can_discard = false
+        s.bp[0xEE] = 127 << 11; // fog A = 1.0
+        s.bp[0xEF] = 0x80_0000;
+        s.bp[0xF0] = 2;
+        s.bp[0xF2] = 0xCC_8844;
+        for reg in 0xE9..=0xED {
+            s.bp[reg] = 0x100 | (0x200 << 12);
+        }
+        s
+    };
+
+    let base = make_base();
+    let opaque_uid = tev::Uid::of(&base.bp, MODE_DRAW);
+    assert!(!opaque_uid.can_discard());
+    assert!(!opaque_uid.source(false, false).contains("discard;"));
+
+    // Vary wrap_s/wrap_t, fog mode & range-adj, RGBA6/dither, and dst_alpha on the exact same Uid.
+    let opaque_variants = [
+        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32),
+        (1, 2, (2 << 21) | (1 << 20), (1 << 10) | 662, 1, 0),
+        (2, 1, 4 << 21, 0, 1 | (1 << 6), (1 << 8) | 0xA5),
+        (3, 0, 5 << 21, (1 << 10) | 600, 1, 0),
+        (1, 1, 6 << 21, 0, 0, (1 << 8) | 0x3C),
+        (2, 2, 7 << 21, (1 << 10) | 662, 1, (1 << 8) | 0xFF),
+    ];
+    for (idx, &(ws, wt, f1, e8, pe, dst_a)) in opaque_variants.iter().enumerate() {
+        let mut s = make_base();
+        s.bp[0x80] = (1 << 4) | (1 << 7) | ws | (wt << 2);
+        s.bp[0xF1] = f1;
+        s.bp[0xE8] = e8;
+        s.bp[0x41] = if idx % 2 == 1 { 1 << 2 } else { 0 }; // toggle dither (blend off)
+        s.bp[0x42] = dst_a;
+        s.bp[0x43] = pe;
+        assert_eq!(
+            tev::Uid::of(&s.bp, MODE_DRAW),
+            opaque_uid,
+            "opaque variant {idx} must share one collapsed Uid"
+        );
+        let uber = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Off);
+        let spec = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Sync);
+        assert_eq!(uber, spec, "opaque variant {idx} differed from uber");
+    }
+
+    // All discarding alpha-compare opcodes share a single `can_discard = true` Uid and match uber.
+    let mut discard_base = make_base();
+    discard_base.bp[0xF3] = (4 << 16) | (7 << 19) | 64; // > 64 && ALWAYS
+    let discard_uid = tev::Uid::of(&discard_base.bp, MODE_DRAW);
+    assert!(discard_uid.can_discard());
+    assert_ne!(discard_uid, opaque_uid);
+    assert!(discard_uid.source(false, false).contains("discard;"));
+
+    let alpha_ops = [
+        (4 << 16) | (7 << 19) | 64,                          // a > 64 && ALWAYS
+        (1 << 16) | (7 << 19) | 180,                         // a < 180 && ALWAYS
+        (6 << 16) | (3 << 19) | 32 | (200 << 8),             // a >= 32 && a <= 200
+        (2 << 16) | (5 << 19) | (1 << 22) | 128 | (64 << 8), // a == 128 || a != 64
+        (4 << 16) | (4 << 19) | (2 << 22) | 50 | (150 << 8), // (a > 50) ^ (a > 150)
+        0,                                                   // NEVER && NEVER (all discard)
+    ];
+    for (idx, &f3) in alpha_ops.iter().enumerate() {
+        let mut s = make_base();
+        s.bp[0xF3] = f3;
+        s.bp[0x80] = (1 << 4) | (1 << 7) | ((idx as u32) & 3) | (((idx as u32 + 1) & 3) << 2);
+        s.bp[0xF1] = if idx % 2 == 0 { 2 << 21 } else { 0 };
+        assert_eq!(
+            tev::Uid::of(&s.bp, MODE_DRAW),
+            discard_uid,
+            "discard variant {idx} must share one collapsed Uid"
+        );
+        let uber = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Off);
+        let spec = draw(&mut r, &s, &vs, ids, levels, MODE_DRAW, TevMode::Sync);
+        assert_eq!(uber, spec, "discard variant {idx} differed from uber");
+    }
+    // Only 2 specialized pipelines (opaque + discard) should have been compiled across all 12 draws!
+    assert_eq!(r.tev.stats.made, 2);
+}
+
+/// A managed [`crate::SharedPipelineCache`] loads lazily on first compilation, saves and drops its
+/// in-memory `VkPipelineCache` once background compilation goes idle, and reloads cleanly when an
+/// unseen pipeline is compiled later.
+#[test]
+fn managed_pipeline_cache_releases_when_idle_and_reloads_on_demand() {
+    let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Player) else {
+        eprintln!("skipped: no hardware GPU adapter");
+        return;
+    };
+    if crate::needs::serial(&device) || !device.features().contains(wgpu::Features::PIPELINE_CACHE)
+    {
+        eprintln!("skipped: no async PIPELINE_CACHE on this device");
+        return;
+    }
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let stored: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let loads = Arc::new(AtomicUsize::new(0));
+    let saves = Arc::new(AtomicUsize::new(0));
+    let cache = crate::SharedPipelineCache::managed(
+        device.clone(),
+        {
+            let stored = stored.clone();
+            let loads = loads.clone();
+            move || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                stored.lock().unwrap().clone()
+            }
+        },
+        {
+            let stored = stored.clone();
+            let saves = saves.clone();
+            move |bytes| {
+                saves.fetch_add(1, Ordering::Relaxed);
+                *stored.lock().unwrap() = Some(bytes.to_vec());
+            }
+        },
+    );
+    assert!(cache.is_available());
+    assert!(!cache.is_loaded(), "managed cache must load lazily");
+    assert_eq!(loads.load(Ordering::Relaxed), 0);
+
+    let mut r = Renderer::with_device(device, queue);
+    r.share_managed_pipeline_cache(cache.clone());
+    r.tev.mode = TevMode::Async;
+
+    let mut rng = Rng(0xCAFE_BABE_1234_5678);
+    let make_entry = |rng: &mut Rng| {
+        let s = state(rng);
+        let key = PipelineKey {
+            early_z: false,
+            ..Renderer::pipeline_key(&s)
+        };
+        let mut entry = key.pack().to_vec();
+        entry.extend_from_slice(&tev::Uid::of(&s.bp, MODE_DRAW).0);
+        entry
+    };
+
+    // Warm first pipeline: shader worker loads cache, compiles, then releases when idle.
+    assert_eq!(r.warm_specialized(&[make_entry(&mut rng)]), 1);
+    r.finish_specialized();
+    wait_until("managed cache was not released after idle drain", || {
+        !cache.is_loaded()
+    });
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
+    assert!(
+        saves.load(Ordering::Relaxed) >= 1,
+        "dirty cache should save before release"
+    );
+
+    // Compile a second unseen pipeline later: reloads from saved bytes, then releases again.
+    let saves_before = saves.load(Ordering::Relaxed);
+    assert_eq!(r.warm_specialized(&[make_entry(&mut rng)]), 1);
+    r.finish_specialized();
+    wait_until("managed cache was not released after second burst", || {
+        !cache.is_loaded()
+    });
+    assert_eq!(loads.load(Ordering::Relaxed), 2);
+    assert!(
+        saves.load(Ordering::Relaxed) > saves_before,
+        "second compile burst should persist updated cache before release"
+    );
+
+    // An active lease defers release until the lease drops and `release_if_pending` runs.
+    let lease = cache.lease();
+    assert!(cache.is_loaded());
+    assert!(!cache.release_if_idle(), "active lease must defer release");
+    assert!(cache.is_loaded());
+    drop(lease);
+    assert!(cache.release_if_pending());
+    assert!(!cache.is_loaded());
 }

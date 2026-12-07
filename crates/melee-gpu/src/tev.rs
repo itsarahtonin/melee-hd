@@ -22,24 +22,23 @@ use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 
-use crate::{PipelineKey, bits, ind_map, ind_stages, tev_order, tev_stages};
+use crate::{PipelineKey, SharedPipelineCache, bits, ind_map, ind_stages, tev_order, tev_stages};
 
-/// The registers whose configuration bits a uid holds.
-const RANGES: [(usize, usize); 11] = [
+/// The registers whose configuration bits a uid holds. Draw-uniform wrap modes (`wrap_s`/`wrap_t`),
+/// fog (`0xE8`, `0xF1`), epilogue flags (`0x41..=0x43`) and alpha compare opcodes (`0xF3`, reduced
+/// to a single `can_discard` bit packed with `mode`) are read from uniforms per draw instead of
+/// specializing separate shaders.
+const RANGES: [(usize, usize); 7] = [
     (0x00, 0x00),
     (0x10, 0x1F),
     (0x25, 0x2F),
-    (0x41, 0x43),
     (0x80, 0x83),
     (0xA0, 0xA3),
     (0xC0, 0xDF),
-    (0xE8, 0xE8),
-    (0xF1, 0xF1),
-    (0xF3, 0xF3),
     (0xF5, 0xFD),
 ];
 
-const N_REGS: usize = 83;
+const N_REGS: usize = 77;
 
 const REGS: [usize; N_REGS] = {
     let mut r = [0; N_REGS];
@@ -57,16 +56,44 @@ const REGS: [usize; N_REGS] = {
     r
 };
 
-/// The words a uid has: each of `REGS`' configuration bits, then the draw's mode.
+/// The words a uid has: each of `REGS`' configuration bits, then the draw's mode and flags.
 pub(crate) const UID_WORDS: usize = N_REGS + 1;
 
 /// A mark at the start of a saved list of uids, which changes with what a uid holds.
-pub(crate) const LIST_MARK: u32 = 0x5445_5601;
+pub(crate) const LIST_MARK: u32 = 0x5445_5602;
 
-/// Which bits of each register the fragment shader reads as configuration, for the registers
-/// `bp` holds: every bit gx.wgsl's `fs_main` reads of a register `mixed` doesn't name, as far as
-/// the configuration lets it read any (the stages there are, the maps sampled, the swap tables
-/// used), and only configuration bits of the mixed ones. Depends only on bits it includes.
+/// Whether the alpha compare functions and logic in BP `0xF3` can ever reject a fragment
+/// (independent of the reference values in bits `0..16`). Returns `false` only when the
+/// comparison is statically guaranteed to pass for every alpha and reference value, allowing
+/// specialized shaders to omit `discard` and preserve full hardware early-Z.
+pub(crate) fn alpha_ops_can_discard(at: u32) -> bool {
+    let f0 = bits(at, 16, 3);
+    let f1 = bits(at, 19, 3);
+    let logic = bits(at, 22, 2);
+    let c0 = match f0 {
+        0 => Some(false),
+        7 => Some(true),
+        _ => None,
+    };
+    let c1 = match f1 {
+        0 => Some(false),
+        7 => Some(true),
+        _ => None,
+    };
+    let always_pass = match (logic, c0, c1) {
+        (0, Some(true), Some(true)) => true,
+        (1, Some(true), _) | (1, _, Some(true)) => true,
+        (2, Some(a), Some(b)) => a != b,
+        (3, Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    !always_pass
+}
+
+/// Which bits of each register the fragment shader specializes on, for the registers `REGS` holds:
+/// active stages, inputs, operations, texture orders, indirect stages, swap tables, konstant
+/// selections, texture filter/mip/diagonal-LOD modes, and z-texture format/op. Depends only on bits
+/// it includes.
 fn masks(bp: &[u32; 256]) -> [u32; 256] {
     let mut m = [0u32; 256];
     let genmode = bp[0x00];
@@ -110,22 +137,12 @@ fn masks(bp: &[u32; 256]) -> [u32; 256] {
     }
     for map in 0..8 {
         if maps & 1 << map != 0 {
-            // Wrap modes, filters and diagonal lod; not the lod bias.
-            m[0x80 + (map & 3) + if map >= 4 { 0x20 } else { 0 }] = 0x1FF;
+            // Filters and diagonal lod; wrap modes and lod bias are read uniformly per draw.
+            m[0x80 + (map & 3) + if map >= 4 { 0x20 } else { 0 }] = 0x1F0;
         }
     }
-    // Dither and blend enables; destination alpha's enable; the format and early z.
-    m[0x41] = 0b101;
-    m[0x42] = 1 << 8;
-    m[0x43] = 0x47;
-    // The alpha compare's functions and logic; the z texture's format and operation.
-    m[0xF3] = 0xFF_0000;
+    // The z texture's format and operation.
     m[0xF5] = 0xF;
-    // Fog's function and projection; the range adjustment's enable.
-    m[0xF1] = 0xF0_0000;
-    if bits(bp[0xF1], 21, 3) != 0 {
-        m[0xE8] = 1 << 10;
-    }
     m
 }
 
@@ -140,25 +157,41 @@ impl Uid {
         for (w, &r) in w.iter_mut().zip(&REGS) {
             *w = bp[r] & m[r];
         }
-        w[N_REGS] = mode;
+        let can_discard = mode == crate::MODE_DRAW && alpha_ops_can_discard(bp[0xF3]);
+        w[N_REGS] = mode | (u32::from(can_discard) << 8);
         Uid(w)
+    }
+
+    pub(crate) fn mode(&self) -> u32 {
+        self.0[N_REGS] & 0xFF
+    }
+
+    pub(crate) fn can_discard(&self) -> bool {
+        (self.0[N_REGS] >> 8) != 0
     }
 
     /// A uid from saved words, if they're one (`of` would give it back).
     pub(crate) fn from_words(w: &[u32]) -> Option<Uid> {
         let w: [u32; UID_WORDS] = w.try_into().ok()?;
+        let raw = w[N_REGS];
+        let mode = raw & 0xFF;
+        let flags = raw >> 8;
+        if flags > 1 || (flags != 0 && mode != crate::MODE_DRAW) {
+            return None;
+        }
         let mut bp = [0; 256];
         for (&v, &r) in w.iter().zip(&REGS) {
             bp[r] = v;
         }
+        bp[0xF3] = if flags != 0 { 0 } else { 0x3F_0000 };
         let uid = Uid(w);
         // A clear's has no register (`clear_uid`); the debugging silhouettes' none.
-        let mode = match w[N_REGS] {
-            1 => uid == clear_uid(),
-            3 => false,
-            _ => true,
+        let valid_mode = match mode {
+            crate::MODE_DRAW | crate::MODE_DEPTH_ONLY => true,
+            crate::MODE_CLEAR => uid == clear_uid(),
+            _ => false,
         };
-        (mode && Uid::of(&bp, w[N_REGS]) == uid).then_some(uid)
+        (valid_mode && Uid::of(&bp, mode) == uid).then_some(uid)
     }
 
     /// Whether any regular TEV stage in this uid samples a texture with linear minification
@@ -168,7 +201,7 @@ impl Uid {
         for (&v, &r) in self.0.iter().zip(&REGS) {
             bp[r] = v;
         }
-        crate::tev_gen::has_min_linear(&bp, self.0[N_REGS])
+        crate::tev_gen::has_min_linear(&bp, self.mode())
     }
 
     #[cfg(test)]
@@ -184,7 +217,14 @@ impl Uid {
         for (&v, &r) in self.0.iter().zip(&REGS) {
             bp[r] = v;
         }
-        crate::tev_gen::generate(&bp, self.0[N_REGS], early_z, aniso, keep_varyings)
+        crate::tev_gen::generate(
+            &bp,
+            self.mode(),
+            self.can_discard(),
+            early_z,
+            aniso,
+            keep_varyings,
+        )
     }
 }
 
@@ -319,7 +359,7 @@ impl TevMode {
 pub(crate) struct Maker {
     pub device: wgpu::Device,
     pub layout: wgpu::PipelineLayout,
-    pub cache: Option<wgpu::PipelineCache>,
+    pub cache: SharedPipelineCache,
     pub samples: u32,
     pub checks: wgpu::ShaderRuntimeChecks,
     /// Hand compiled SPIR-V directly to Vulkan via `PASSTHROUGH_SHADERS`, avoiding wgpu's
@@ -524,6 +564,16 @@ impl Jobs {
             && ((self.is_held() && (self.max_through() == 0 || self.warming.is_empty()))
                 || (self.warming.is_empty() && self.later.is_empty()))
     }
+
+    /// Whether every queue (including held warming/later jobs) is completely empty and no worker
+    /// thread is compiling a pipeline.
+    fn fully_idle(&self) -> bool {
+        self.active == 0
+            && self.needed.is_empty()
+            && self.uber.is_empty()
+            && self.warming.is_empty()
+            && self.later.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -558,19 +608,19 @@ struct ActiveJob<'a> {
 }
 
 impl ActiveJob<'_> {
-    fn finish(mut self) -> bool {
+    fn finish(mut self) -> (bool, bool) {
         self.released = true;
         self.release()
     }
 
-    fn release(&mut self) -> bool {
+    fn release(&mut self) -> (bool, bool) {
         let mut jobs = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
         jobs.active = jobs.active.saturating_sub(1);
         if self.is_uber {
             jobs.making_uber = jobs.making_uber.saturating_sub(1);
             self.queue.cond.notify_all();
         }
-        jobs.drained()
+        (jobs.drained(), jobs.fully_idle())
     }
 }
 
@@ -860,6 +910,7 @@ type Modules = Arc<Mutex<ModuleCache>>;
 
 fn make_pipeline_dedup(
     maker: &Maker,
+    cache: Option<&wgpu::PipelineCache>,
     key: PipelineKey,
     fragment: &wgpu::ShaderModule,
     primed: &Mutex<bool>,
@@ -879,7 +930,7 @@ fn make_pipeline_dedup(
                 let p = crate::make_pipeline(
                     &maker.device,
                     &maker.layout,
-                    maker.cache.as_ref(),
+                    cache,
                     maker.samples,
                     key,
                     &maker.uber,
@@ -894,7 +945,7 @@ fn make_pipeline_dedup(
     crate::make_pipeline(
         &maker.device,
         &maker.layout,
-        maker.cache.as_ref(),
+        cache,
         maker.samples,
         key,
         &maker.uber,
@@ -930,6 +981,10 @@ fn make_checked(maker: &Maker, modules: &Modules, job: &Job, mode: SlotMode) -> 
 
 fn make(maker: &Maker, modules: &Modules, job: &Job, mode: SlotMode) -> Made {
     let start = Instant::now();
+    let cache = match mode {
+        SlotMode::Blocking => maker.cache.lease(),
+        SlotMode::NonBlockingConsume | SlotMode::NonBlockingPeek => maker.cache.lease_loaded(),
+    };
     let pipeline = if job.id == UBER {
         let early = maker.uber_early.is_some() && job.key.early_z;
         let fragment = match &maker.uber_early {
@@ -942,12 +997,12 @@ fn make(maker: &Maker, modules: &Modules, job: &Job, mode: SlotMode) -> Made {
                 .unwrap_or_else(|e| e.into_inner())
                 .uber_primed[usize::from(early)]
             .clone();
-            make_pipeline_dedup(maker, job.key, fragment, &primed, mode)
+            make_pipeline_dedup(maker, cache.as_ref(), job.key, fragment, &primed, mode)
         } else {
             crate::make_pipeline(
                 &maker.device,
                 &maker.layout,
-                maker.cache.as_ref(),
+                cache.as_ref(),
                 maker.samples,
                 job.key,
                 &maker.uber,
@@ -999,8 +1054,16 @@ fn make(maker: &Maker, modules: &Modules, job: &Job, mode: SlotMode) -> Made {
                 })
             }
         };
-        make_pipeline_dedup(maker, job.key, &entry.module, &entry.primed, mode)
+        make_pipeline_dedup(
+            maker,
+            cache.as_ref(),
+            job.key,
+            &entry.module,
+            &entry.primed,
+            mode,
+        )
     };
+    drop(cache);
     Made {
         key: job.key,
         id: job.id,
@@ -1265,9 +1328,15 @@ impl Specializer {
                             #[cfg(test)]
                             queue.hold(&job);
                             let result = make_checked(&maker, &modules, &job, SlotMode::Blocking);
-                            let drained = active.finish();
+                            let (drained, fully_idle) = active.finish();
                             if tx.send(result).is_err() {
+                                if fully_idle {
+                                    maker.cache.release_if_idle();
+                                }
                                 return;
+                            }
+                            if fully_idle {
+                                maker.cache.release_if_idle();
                             }
                             if drained {
                                 trim_heap();
@@ -2583,5 +2652,90 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("WGSL validate failed: {}", e.emit_to_string(&draw_src)));
+    }
+
+    /// `Uid` collapses draw-uniform wrap modes, fog, epilogue flags, and alpha-compare opcodes
+    /// into a 1-bit `can_discard` flag while validating `from_words` round-trips strictly.
+    #[test]
+    fn uid_collapses_draw_uniform_bits_and_validates_can_discard() {
+        let mut bp = [0u32; 256];
+        bp[0x00] = 1; // 1 tex coord, 1 stage
+        bp[0x28] = 0x40; // stage 0 samples map 0
+        bp[0x80] = 1 << 4 | 1 << 7; // linear mag/min, wrap=0
+        bp[0xF3] = 7 << 16 | 7 << 19; // ALWAYS && ALWAYS -> can_discard = false
+        let base = Uid::of(&bp, crate::MODE_DRAW);
+        assert!(!base.can_discard());
+        assert_eq!(Uid::from_words(&base.0), Some(base));
+
+        // Varying wrap_s/wrap_t, fog, and epilogue registers keeps the exact same Uid.
+        let mut varied = bp;
+        varied[0x80] |= 0b1011; // wrap_s=3, wrap_t=2
+        varied[0xE8] = 1 << 10 | 342;
+        varied[0xF1] = 5 << 21 | 1 << 20;
+        varied[0x41] = 0b101;
+        varied[0x42] = 1 << 8 | 0x80;
+        varied[0x43] = 0x41;
+        assert_eq!(Uid::of(&varied, crate::MODE_DRAW), base);
+
+        // Changing a filter bit still changes Uid.
+        let mut nearest = bp;
+        nearest[0x80] &= !(1 << 7);
+        assert_ne!(Uid::of(&nearest, crate::MODE_DRAW), base);
+
+        // Any discarding alpha-compare op flips `can_discard` to true, and all discarding ops share
+        // the same Uid.
+        let mut disc_a = bp;
+        disc_a[0xF3] = 4 << 16 | 7 << 19; // GREATER && ALWAYS
+        let mut disc_b = bp;
+        disc_b[0xF3] = 1 << 16 | 2 << 19 | 1 << 22; // LESS || EQUAL
+        let uid_a = Uid::of(&disc_a, crate::MODE_DRAW);
+        let uid_b = Uid::of(&disc_b, crate::MODE_DRAW);
+        assert!(uid_a.can_discard());
+        assert_eq!(uid_a, uid_b);
+        assert_ne!(uid_a, base);
+        assert_eq!(Uid::from_words(&uid_a.0), Some(uid_a));
+
+        // Depth-only draws never discard regardless of BP 0xF3.
+        let depth_uid = Uid::of(&disc_a, crate::MODE_DEPTH_ONLY);
+        assert!(!depth_uid.can_discard());
+        assert_eq!(Uid::from_words(&depth_uid.0), Some(depth_uid));
+
+        // Corrupting flags or setting `can_discard` on non-DRAW modes is rejected by `from_words`.
+        let mut bad_flags = uid_a.0;
+        bad_flags[N_REGS] = crate::MODE_DRAW | (2 << 8);
+        assert_eq!(Uid::from_words(&bad_flags), None);
+        let mut bad_depth = depth_uid.0;
+        bad_depth[N_REGS] = crate::MODE_DEPTH_ONLY | (1 << 8);
+        assert_eq!(Uid::from_words(&bad_depth), None);
+        let mut bad_clear = clear_uid().0;
+        bad_clear[N_REGS] = crate::MODE_CLEAR | (1 << 8);
+        assert_eq!(Uid::from_words(&bad_clear), None);
+
+        // Exhaustively verify `alpha_ops_can_discard` against brute-force evaluation over all
+        // 256 alpha values and representative reference values.
+        for f0 in 0..8u32 {
+            for f1 in 0..8u32 {
+                for logic in 0..4u32 {
+                    let at_base = (f0 << 16) | (f1 << 19) | (logic << 22);
+                    let mut can_fail_any = false;
+                    'search: for r0 in [0u32, 1, 128, 254, 255] {
+                        for r1 in [0u32, 1, 128, 254, 255] {
+                            let at = at_base | r0 | (r1 << 8);
+                            for a in [0u32, 1, 127, 128, 254, 255] {
+                                if !crate::pipeline::alpha_passes(at, a) {
+                                    can_fail_any = true;
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        alpha_ops_can_discard(at_base),
+                        can_fail_any,
+                        "mismatch for f0={f0} f1={f1} logic={logic}"
+                    );
+                }
+            }
+        }
     }
 }

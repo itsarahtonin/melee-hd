@@ -4,7 +4,7 @@
 #
 #   python3 -I tools/bench/merge-pipelines.py OUT [--first-run NAME:CACHE ...] CACHE...
 #
-# pipelines.bin holds 8-word keys; specialized-pipelines.bin a mark, then entries of 8 + 84
+# pipelines.bin holds 8-word keys; specialized-pipelines.bin a mark, then entries of 8 + 78
 # words (melee_gpu::Renderer::specialized_key_format).
 import os, sys
 
@@ -66,13 +66,13 @@ def write_atomic(path, data):
         raise
 
 uber_bytes, uber_idx, uber_n, _ = merge('pipelines.bin', 0, 32)
-spec_bytes, spec_idx, spec_n, spec_mark = merge('specialized-pipelines.bin', 4, 4 * (8 + 84))
+spec_bytes, spec_idx, spec_n, spec_mark = merge('specialized-pipelines.bin', 4, 4 * (8 + 78))
 
 first_run_bytes = None
 if first_runs:
     lines = ["# Shipped list indices for each ruleset's idle power-on (tools/bench/collect-pipelines.sh)."]
     for name, folder in first_runs:
-        m, items = read_entries(folder, 'specialized-pipelines.bin', 4, 4 * (8 + 84))
+        m, items = read_entries(folder, 'specialized-pipelines.bin', 4, 4 * (8 + 78))
         if m != spec_mark:
             sys.exit(f"merge-pipelines.py: --first-run {name} specialized header {m!r} does not match {spec_mark!r}")
         idxs = []

@@ -1035,13 +1035,15 @@ impl Renderer {
             && DrawPlan::is_two_pass(state, |at| self.alpha_can_fail(at));
         let mut runs = std::mem::take(&mut self.mesh_runs);
         self.take_made_ahead();
-        let (device, checks) = (&self.device, self.checks);
-        let meshes = self.gpu_meshes.get_or_insert_with(|| {
+        if self.gpu_meshes.is_none() {
             let start = std::time::Instant::now();
-            let m = gpu_mesh::GpuMeshes::new(device, checks, self.cache.as_ref());
+            let lease = self.pipeline_cache_lease_loaded();
+            let m = gpu_mesh::GpuMeshes::new(&self.device, self.checks, lease.as_ref());
             made::add(made::What::Setup, start);
-            m
-        });
+            self.gpu_meshes = Some(m);
+        }
+        let device = &self.device;
+        let meshes = self.gpu_meshes.as_mut().expect("gpu_meshes");
         let mut drew = meshes.draw(
             device,
             &self.queue,
@@ -1331,10 +1333,23 @@ impl Renderer {
     pub fn mesh_clips(&mut self, state: &State, mesh: &Arc<mesh::Mesh>) -> Vec<[f32; 4]> {
         let (frame, normals) = (self.frame, self.scratch.normals);
         self.take_made_ahead();
-        let (device, checks) = (&self.device, self.checks);
-        self.gpu_meshes
-            .get_or_insert_with(|| gpu_mesh::GpuMeshes::new(device, checks, self.cache.as_ref()))
-            .clips(device, &self.queue, state, mesh, &normals, frame)
+        if self.gpu_meshes.is_none() {
+            let lease = self.pipeline_cache_lease_loaded();
+            self.gpu_meshes = Some(gpu_mesh::GpuMeshes::new(
+                &self.device,
+                self.checks,
+                lease.as_ref(),
+            ));
+        }
+        let device = &self.device;
+        self.gpu_meshes.as_mut().expect("gpu_meshes").clips(
+            device,
+            &self.queue,
+            state,
+            mesh,
+            &normals,
+            frame,
+        )
     }
 
     /// The rest of a draw, from its built vertices.
