@@ -387,6 +387,7 @@ impl Inner {
     fn read_link(&self, mut link: Box<dyn Link>) -> Result<Infallible, String> {
         const RUMBLE_BACKOFF_MIN: Duration = Duration::from_millis(50);
         const RUMBLE_BACKOFF_MAX: Duration = Duration::from_secs(1);
+        const RUMBLE_RECOVERY_PROBE: Duration = Duration::from_secs(15);
         const MAX_RUMBLE_FAILURES: u32 = 4;
 
         // Explicitly silence motors on (re)open so a motor left running across reconnect/crash
@@ -420,18 +421,20 @@ impl Inner {
                     *backoff = Duration::ZERO;
                     *retry_at = None;
                     *failures = 0;
+                    *disabled = false;
                     Ok(())
                 }
                 Err(SendError::Disconnected(e)) => Err(e),
                 Err(SendError::Recoverable(_)) => {
                     *failures = failures.saturating_add(1);
                     if *failures >= MAX_RUMBLE_FAILURES {
-                        // Repeated OUT failures (e.g. grey USB plug unplugged): disable rumble
-                        // for the rest of this session rather than retrying indefinitely. If a
-                        // motor may still be running (including an unconfirmed ON or pre-open
+                        // Repeated OUT failures (e.g. grey USB plug unplugged): throttle rumble to
+                        // an infrequent non-blocking recovery probe so controller IN polling stays
+                        // unaffected while rumble automatically recovers if the OUT rail returns.
+                        // If a motor may still be running (including an unconfirmed ON or pre-open
                         // motor state), try one bounded silence so it isn't left stuck on.
                         *disabled = true;
-                        *retry_at = None;
+                        *retry_at = Some(Instant::now() + RUMBLE_RECOVERY_PROBE);
                         if *possibly_on {
                             link.cancel_send();
                             if link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]).is_ok() {
@@ -544,7 +547,7 @@ impl Inner {
                 }
                 (s.sent != Some(want)).then_some(want)
             };
-            if !rumble_disabled
+            if (!rumble_disabled || rumble_retry_at.is_some_and(|t| Instant::now() >= t))
                 && !link.send_in_flight()
                 && let Some(m) = rumble
                 && rumble_retry_at.is_none_or(|t| Instant::now() >= t)
