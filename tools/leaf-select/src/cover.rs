@@ -184,7 +184,7 @@ pub fn build(
         std::fs::read_to_string(target_dir.join("leaf-select-deps.txt"))
             .map(|t| {
                 t.lines()
-                    .filter(|l| !l.is_empty())
+                    .filter(|l| !l.is_empty() && !l.starts_with("# "))
                     .map(PathBuf::from)
                     .collect()
             })
@@ -221,10 +221,13 @@ pub fn build(
         .map(|(n, e)| format!("{n}\t{}\n", e.display()))
         .collect();
     std::fs::write(target_dir.join("leaf-select-exes.tsv"), list).expect("the binaries' list");
-    let deps_list: String = dep_files
-        .iter()
-        .map(|d| format!("{}\n", d.display()))
-        .collect();
+    let mut deps_list = String::new();
+    if let Some(bin) = exes.get(crate::crates::BINARY) {
+        deps_list.push_str(&format!("# exe={}\n", bin.display()));
+    }
+    for d in &dep_files {
+        deps_list.push_str(&format!("{}\n", d.display()));
+    }
     std::fs::write(target_dir.join("leaf-select-deps.txt"), deps_list).expect("the dep-info list");
     exes
 }
@@ -506,12 +509,16 @@ fn parse_dep_info(text: &str) -> Vec<PathBuf> {
     deps
 }
 
-/// Checks rustc's actual `.d` dep-info files for `exe` and its compiled dependency crates
-/// (recorded in `target_dir/leaf-select-deps.txt` by [`build`]) against `exe`'s mtime, returning
-/// the first real compiler input modified after `exe` was built, if any.
-fn stale_input(root: &Path, target_dir: &Path, exe: &Path) -> Option<String> {
-    let built = std::fs::metadata(exe).and_then(|m| m.modified()).ok()?;
-    let check = |full: &Path| -> Option<String> {
+/// Checks Cargo's workspace config (`Cargo.lock`, manifests, `rust-toolchain.toml`,
+/// `.cargo/config.toml`) and rustc's actual `.d` dep-info files for `exe` and its compiled
+/// dependency crates (bound to `exe` in `target_dir/leaf-select-deps.txt`) against `exe`'s mtime.
+/// Fails closed if the dep inventory, a listed `.d` file, or a compiled input is missing.
+fn stale_input(root: &Path, manifests: &[String], target_dir: &Path, exe: &Path) -> Option<String> {
+    let built = match std::fs::metadata(exe).and_then(|m| m.modified()) {
+        Ok(t) => t,
+        Err(_) => return Some(format!("missing executable {}", exe.display())),
+    };
+    let check_existing = |full: &Path| -> Option<String> {
         std::fs::metadata(full)
             .and_then(|m| m.modified())
             .ok()
@@ -521,17 +528,53 @@ fn stale_input(root: &Path, target_dir: &Path, exe: &Path) -> Option<String> {
                 shown.display().to_string()
             })
     };
+    let check_required = |full: &Path| -> Option<String> {
+        let shown = || {
+            full.strip_prefix(root)
+                .unwrap_or(full)
+                .display()
+                .to_string()
+        };
+        match std::fs::metadata(full).and_then(|m| m.modified()) {
+            Ok(t) if t > built => Some(shown()),
+            Ok(_) => None,
+            Err(_) => Some(format!("missing {}", shown())),
+        }
+    };
+    for cfg in [
+        root.join("Cargo.lock"),
+        root.join("rust-toolchain.toml"),
+        root.join(".cargo/config.toml"),
+        root.join(".cargo/config"),
+    ] {
+        if let Some(changed) = check_existing(&cfg) {
+            return Some(changed);
+        }
+    }
+    for rel in manifests {
+        if let Some(changed) = check_required(&root.join(rel)) {
+            return Some(changed);
+        }
+    }
+    let deps_index = target_dir.join("leaf-select-deps.txt");
+    let Ok(list) = std::fs::read_to_string(&deps_index) else {
+        return Some("missing leaf-select-deps.txt".into());
+    };
+    let mut lines = list.lines().filter(|l| !l.is_empty());
+    let expected_header = format!("# exe={}", exe.display());
+    if lines.next() != Some(expected_header.as_str()) {
+        return Some("leaf-select-deps.txt does not match coverage binary".into());
+    }
     let mut dep_files = BTreeSet::new();
     dep_files.insert(exe.with_extension("d"));
-    if let Ok(list) = std::fs::read_to_string(target_dir.join("leaf-select-deps.txt")) {
-        for line in list.lines().filter(|l| !l.is_empty()) {
-            dep_files.insert(PathBuf::from(line));
-        }
+    for line in lines {
+        dep_files.insert(PathBuf::from(line));
     }
     let mut seen_inputs = BTreeSet::new();
     for dep_file in dep_files {
         let Ok(dep_text) = std::fs::read_to_string(&dep_file) else {
-            continue;
+            let shown = dep_file.strip_prefix(root).unwrap_or(&dep_file);
+            return Some(format!("missing dep-info {}", shown.display()));
         };
         for path in parse_dep_info(&dep_text) {
             let full = if path.is_absolute() {
@@ -540,7 +583,7 @@ fn stale_input(root: &Path, target_dir: &Path, exe: &Path) -> Option<String> {
                 root.join(path)
             };
             if seen_inputs.insert(full.clone())
-                && let Some(changed) = check(&full)
+                && let Some(changed) = check_required(&full)
             {
                 return Some(changed);
             }
@@ -563,7 +606,7 @@ pub fn run_all(
         .check_fresh
         .then(|| {
             exes.get(crate::crates::BINARY)
-                .and_then(|exe| stale_input(&tree.root, &o.target_dir, exe))
+                .and_then(|exe| stale_input(&tree.root, &tree.layout.manifests, &o.target_dir, exe))
         })
         .flatten();
     let queue = Mutex::new(jobs.iter().rev().collect::<Vec<_>>());
@@ -675,26 +718,52 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         let compiled = dir.join("compiled.rs");
         let uncompiled = dir.join("boundary_tests.rs");
+        let manifest = dir.join("Cargo.toml");
         std::fs::write(&compiled, "fn a() {}").unwrap();
+        std::fs::write(&manifest, "[package]\nname = \"x\"\n").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         let exe = target.join("leaf-1.exe");
+        let exe_dep = target.join("leaf-1.d");
         std::fs::write(&exe, b"bin").unwrap();
+        std::fs::write(
+            &exe_dep,
+            format!("{}: {}\n", exe_dep.display(), compiled.display()),
+        )
+        .unwrap();
         let dep = target.join("melee_sim-abc.d");
         std::fs::write(&dep, format!("{}: {}\n", dep.display(), compiled.display())).unwrap();
+        let manifests = vec!["Cargo.toml".to_owned()];
+
+        // Missing or mismatched leaf-select-deps.txt fails closed.
+        assert!(stale_input(&dir, &manifests, &target, &exe).is_some());
         std::fs::write(
             target.join("leaf-select-deps.txt"),
-            format!("{}\n", dep.display()),
+            format!("# exe=other\n{}\n", dep.display()),
+        )
+        .unwrap();
+        assert!(stale_input(&dir, &manifests, &target, &exe).is_some());
+
+        std::fs::write(
+            target.join("leaf-select-deps.txt"),
+            format!("# exe={}\n{}\n", exe.display(), dep.display()),
         )
         .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         // Editing an uncompiled file (e.g. #[cfg(test)]-only module) must not mark exe stale.
         std::fs::write(&uncompiled, "fn test_only() {}").unwrap();
-        assert_eq!(stale_input(&dir, &target, &exe), None);
-        // Editing an input actually recorded in rustc's .d dep-info must mark exe stale.
+        assert_eq!(stale_input(&dir, &manifests, &target, &exe), None);
+        // Editing a manifest or compiled input marks exe stale.
         std::fs::write(&compiled, "fn a() { 1 }").unwrap();
         assert_eq!(
-            stale_input(&dir, &target, &exe).as_deref(),
+            stale_input(&dir, &manifests, &target, &exe).as_deref(),
             Some("compiled.rs")
+        );
+        // Deleting a compiled input also fails closed.
+        std::fs::remove_file(&compiled).unwrap();
+        assert!(
+            stale_input(&dir, &manifests, &target, &exe)
+                .as_deref()
+                .is_some_and(|s| s.contains("missing"))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

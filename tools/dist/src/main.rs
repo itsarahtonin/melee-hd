@@ -370,8 +370,9 @@ fn stage_copy(built: &Path, out: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-/// Whether `name` matches the exact staging filename `melee-hd.new-<pid>-<seq>{EXE}` created by
-/// [`stage_copy`].
+/// Whether `name` matches the exact staging filename `melee-hd.new-<u32>-<u64>{EXE}` created by
+/// [`stage_copy`] (requiring canonical round-trip formatting so zero-padded or out-of-range names
+/// are untouched).
 fn is_staging_file(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix("melee-hd.new-")
@@ -379,13 +380,34 @@ fn is_staging_file(name: &str) -> bool {
     else {
         return false;
     };
-    let Some((pid, seq)) = rest.split_once('-') else {
+    let Some((pid_s, seq_s)) = rest.split_once('-') else {
         return false;
     };
-    !pid.is_empty()
-        && !seq.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
-        && seq.bytes().all(|b| b.is_ascii_digit())
+    let (Ok(pid), Ok(seq)) = (pid_s.parse::<u32>(), seq_s.parse::<u64>()) else {
+        return false;
+    };
+    format!("melee-hd.new-{pid}-{seq}{EXE}") == name
+}
+
+/// Whether `name` matches an exact fallback copy filename created by [`install_with`]:
+/// `melee-hd.old-<u64>-<u32>{EXE}` (current) or legacy `melee-hd.old-<u64>{EXE}`.
+fn is_old_backup_file(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("melee-hd.old-")
+        .and_then(|s| s.strip_suffix(EXE))
+    else {
+        return false;
+    };
+    if let Some((stamp_s, pid_s)) = rest.split_once('-') {
+        let (Ok(stamp), Ok(pid)) = (stamp_s.parse::<u64>(), pid_s.parse::<u32>()) else {
+            return false;
+        };
+        format!("melee-hd.old-{stamp}-{pid}{EXE}") == name
+    } else if let Ok(stamp) = rest.parse::<u64>() {
+        format!("melee-hd.old-{stamp}{EXE}") == name
+    } else {
+        false
+    }
 }
 
 /// Whether `a` and `b` refer to the same existing directory (resolving symlinks and relative
@@ -395,6 +417,20 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => a == b,
     }
+}
+
+/// Whether `dir` resolves inside one of `base`'s disposable PGO scratch subdirectories
+/// (`gen`, `raw`, `train`, `use`) that `pgo::fresh` or cleanup deletes.
+fn is_inside_pgo_work_dir(base: &Path, dir: &Path) -> bool {
+    let Ok(canon_base) = std::fs::canonicalize(base) else {
+        return false;
+    };
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    ["gen", "raw", "train", "use"]
+        .into_iter()
+        .any(|sub| canon_dir.starts_with(canon_base.join(sub)))
 }
 
 /// Copies the build to `out`, moving a copy that's still running aside.
@@ -452,12 +488,13 @@ fn install_with(
         }
         moved_aside = Some(aside);
     }
-    // Now that `dest` is published, clean up any older `melee-hd.old-*` copies that have closed.
+    // Now that `dest` is published, clean up any older `melee-hd.old-<secs>-<pid>{EXE}` copies
+    // that have closed.
     if let Ok(entries) = std::fs::read_dir(out) {
         for e in entries.flatten() {
             let p = e.path();
             if moved_aside.as_ref() != Some(&p)
-                && e.file_name().to_string_lossy().starts_with("melee-hd.old-")
+                && e.file_name().to_str().is_some_and(is_old_backup_file)
             {
                 let _ = std::fs::remove_file(p);
             }
@@ -926,11 +963,18 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
     // Also lock any external `--pgo-profile` / `--pgo-use` directory across publication and use so
     // concurrent builds with different Cargo target directories cannot race on the profile/record
     // pair (exclusive lock for writers, shared lock for readers).
-    let shared_pgo_lock = match mode {
+    let (shared_pgo_lock, pgo_dir_locked) = match mode {
         pgo::Mode::Profile(dir) => {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            if is_inside_pgo_work_dir(&base, dir) {
+                return Err(format!(
+                    "--pgo-profile directory {} is inside dist's disposable work folder under {}",
+                    dir.display(),
+                    base.display()
+                ));
+            }
             if same_dir(&base, dir) {
-                None
+                (None, true)
             } else {
                 let path = dir.join(".pgo.lock");
                 let f = std::fs::OpenOptions::new()
@@ -946,7 +990,7 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
                         dir.display()
                     )
                 })?;
-                Some(f)
+                (Some(f), true)
             }
         }
         pgo::Mode::Use(dir) => {
@@ -958,8 +1002,15 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
             if !profile_path.is_file() {
                 return Err(format!("no profile at {}", profile_path.display()));
             }
+            if is_inside_pgo_work_dir(&base, dir) {
+                return Err(format!(
+                    "--pgo-use directory {} is inside dist's disposable work folder under {}",
+                    dir.display(),
+                    base.display()
+                ));
+            }
             if same_dir(&base, dir) {
-                None
+                (None, true)
             } else {
                 let path = dir.join(".pgo.lock");
                 // Open an existing lock read-only first so read-only CI caches or shared mounts still
@@ -1001,13 +1052,13 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
                             dir.display()
                         )
                     })?;
-                    Some(f)
+                    (Some(f), true)
                 } else {
-                    None
+                    (None, false)
                 }
             }
         }
-        pgo::Mode::Full => None,
+        pgo::Mode::Full => (None, true),
     };
     let (profile, record, _staged_guard) = match mode {
         pgo::Mode::Full | pgo::Mode::Profile(_) => {
@@ -1085,7 +1136,7 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
             // created), stream a private writable copy under `target/pgo/` before verifying its
             // digest so a concurrent producer cannot replace the profile underneath rustc
             // invocations and read-only source attributes never break subsequent runs.
-            let (profile, staged_guard) = if shared_pgo_lock.is_none() {
+            let (profile, staged_guard) = if !pgo_dir_locked {
                 let staged = stage_profdata(&src_profile, &base, &profile_name)?;
                 (staged.path.clone(), Some(staged))
             } else {
@@ -1387,8 +1438,14 @@ mod tests {
         assert!(is_staging_file(&format!("melee-hd.new-1234-0{EXE}")));
         assert!(!is_staging_file("melee-hd.new-notes.txt"));
         assert!(!is_staging_file("melee-hd.new-1234"));
+        assert!(!is_staging_file(&format!("melee-hd.new-0001-0{EXE}")));
         assert!(!is_staging_file(&format!("melee-hd.new-abc-0{EXE}")));
         assert!(!is_staging_file(&format!("melee-hd.new-1234-0-extra{EXE}")));
+        assert!(is_old_backup_file(&format!(
+            "melee-hd.old-1700000000-42{EXE}"
+        )));
+        assert!(!is_old_backup_file("melee-hd.old-notes.txt"));
+        assert!(!is_old_backup_file(&format!("melee-hd.old-01-42{EXE}")));
 
         let dir = std::env::temp_dir().join(format!("melee-hd-sweep-exact-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1397,18 +1454,42 @@ mod tests {
         let built = dir.join(format!("built{EXE}"));
         std::fs::write(&built, b"binary").unwrap();
         let unrelated = out.join("melee-hd.new-notes.txt");
+        let padded_new = out.join(format!("melee-hd.new-0001-0{EXE}"));
+        let unrelated_old = out.join("melee-hd.old-notes.txt");
         let orphan = out.join(format!("melee-hd.new-99999-0{EXE}"));
+        let orphan_old = out.join(format!("melee-hd.old-1700000000-99999{EXE}"));
         std::fs::write(&unrelated, b"keep me").unwrap();
+        std::fs::write(&padded_new, b"keep padded").unwrap();
+        std::fs::write(&unrelated_old, b"keep old note").unwrap();
         std::fs::write(&orphan, b"stale").unwrap();
+        std::fs::write(&orphan_old, b"stale old").unwrap();
 
         install(&built, &out).unwrap();
         assert!(
             unrelated.exists(),
             "unrelated melee-hd.new-* file must stay"
         );
+        assert!(
+            padded_new.exists(),
+            "zero-padded melee-hd.new-* file must stay"
+        );
+        assert!(
+            unrelated_old.exists(),
+            "unrelated melee-hd.old-* file must stay"
+        );
         assert!(!orphan.exists(), "orphaned staging file must be swept");
+        assert!(!orphan_old.exists(), "orphaned fallback copy must be swept");
         assert!(same_dir(&out, &dir.join("out").join(".")));
         assert!(!same_dir(&out, &dir));
+        let pgo_base = dir.join("pgo");
+        let pgo_gen = pgo_base.join("gen").join("nested");
+        let pgo_use = pgo_base.join("use");
+        std::fs::create_dir_all(&pgo_gen).unwrap();
+        std::fs::create_dir_all(&pgo_use).unwrap();
+        assert!(is_inside_pgo_work_dir(&pgo_base, &pgo_gen));
+        assert!(is_inside_pgo_work_dir(&pgo_base, &pgo_use));
+        assert!(!is_inside_pgo_work_dir(&pgo_base, &pgo_base));
+        assert!(!is_inside_pgo_work_dir(&pgo_base, &out));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
