@@ -1305,21 +1305,27 @@ impl<T: StateEq, const K: u8> StateEq for Pool<T, K> {
     }
 }
 
+/// Maximum number of rollback-truncated buffers retained inline per [`RecyclingPool`].
+const RECYCLING_POOL_SPARES: usize = 32;
+
 /// A [`Pool`] whose inner elements own heap buffers (such as `Vec<u8>`), retaining elements
-/// truncated by rollback [`Clone::clone_from`] in non-state `spares` so replaying pool growth
-/// after a rollback reuses existing heap allocations without changing modeled slot order or
-/// [`StateEq`] hashes/diffs.
+/// truncated by rollback [`Clone::clone_from`] in inline non-state `spares` so replaying pool
+/// growth after a rollback (including the very first shrinking restore on a freshly cloned
+/// state) reuses existing heap allocations with zero allocator calls and without changing
+/// modeled slot order or [`StateEq`] hashes/diffs.
 #[derive(Debug)]
 pub struct RecyclingPool<T, const K: u8 = 0> {
     pool: Pool<T, K>,
-    spares: Vec<T>,
+    spares: [Option<T>; RECYCLING_POOL_SPARES],
+    spare_len: usize,
 }
 
 impl<T, const K: u8> Default for RecyclingPool<T, K> {
     fn default() -> Self {
         Self {
             pool: Pool::default(),
-            spares: Vec::new(),
+            spares: [const { None }; RECYCLING_POOL_SPARES],
+            spare_len: 0,
         }
     }
 }
@@ -1329,27 +1335,27 @@ impl<T: Clone, const K: u8> Clone for RecyclingPool<T, K> {
     fn clone(&self) -> Self {
         Self {
             pool: self.pool.clone(),
-            spares: Vec::new(),
+            spares: [const { None }; RECYCLING_POOL_SPARES],
+            spare_len: 0,
         }
     }
 
     #[inline]
     fn clone_from(&mut self, other: &Self) {
-        /// Cap non-state spares so repeated snapshot restores never accumulate unbounded buffers.
-        const MAX_SPARES: usize = 64;
         let keep = other.pool.store.len();
         if self.pool.store.len() > keep {
             for item in self.pool.store.drain(keep..) {
-                if self.spares.len() < MAX_SPARES {
-                    self.spares.push(item);
+                if self.spare_len < RECYCLING_POOL_SPARES {
+                    self.spares[self.spare_len] = Some(item);
+                    self.spare_len += 1;
                 }
             }
         } else if self.pool.store.len() < keep {
-            while self.pool.store.len() < keep {
-                let Some(spare) = self.spares.pop() else {
-                    break;
-                };
-                self.pool.store.push(spare);
+            while self.pool.store.len() < keep && self.spare_len > 0 {
+                self.spare_len -= 1;
+                if let Some(spare) = self.spares[self.spare_len].take() {
+                    self.pool.store.push(spare);
+                }
             }
         }
         self.pool.clone_from(&other.pool);
@@ -1398,7 +1404,9 @@ impl<T, const K: u8> RecyclingPool<T, K> {
                 slot
             }
             None => {
-                let value = if let Some(mut spare) = self.spares.pop() {
+                let value = if self.spare_len > 0 {
+                    self.spare_len -= 1;
+                    let mut spare = self.spares[self.spare_len].take().unwrap();
                     reuse(&mut spare);
                     spare
                 } else {
@@ -1863,14 +1871,26 @@ mod tests {
 
         // Repeatedly alternating `clone_from` between 1-slot and 2-slot snapshots must reuse the
         // harvested spare buffer in place without allocating or growing `spares` unboundedly.
+        // Also test starting from a freshly cloned 2-slot pool (where `spare_len == 0`) so the
+        // very first shrinking restore harvests inline with zero spare-container allocation.
         let snap2 = live.clone();
+        let mut fresh_two = snap2.clone();
+        let fresh_ptr1 = fresh_two[s1].as_ptr();
+        fresh_two.clone_from(&snap);
+        assert_eq!(fresh_two.len(), 1);
+        assert_eq!(fresh_two.spare_len, 1);
+        fresh_two.clone_from(&snap2);
+        assert_eq!(fresh_two.len(), 2);
+        assert_eq!(fresh_two.spare_len, 0);
+        assert_eq!(fresh_two[s1].as_ptr(), fresh_ptr1);
+
         for _ in 0..20 {
             live.clone_from(&snap);
             assert_eq!(live.len(), 1);
-            assert!(live.spares.len() <= 1);
+            assert!(live.spare_len <= 1);
             live.clone_from(&snap2);
             assert_eq!(live.len(), 2);
-            assert_eq!(live.spares.len(), 0);
+            assert_eq!(live.spare_len, 0);
             assert_eq!(live[s1].as_ptr(), ptr_before);
         }
     }
