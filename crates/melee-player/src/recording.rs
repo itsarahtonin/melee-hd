@@ -73,6 +73,7 @@ impl Recording {
     }
 
     /// Writes an already-captured raw event stream and metadata as a `.slp` or `.slpz` file.
+    #[cfg(test)]
     pub fn save_raw(&self, raw: &[u8], meta: &Metadata) -> Result<Option<PathBuf>, String> {
         if raw.is_empty() {
             return Ok(None);
@@ -765,15 +766,30 @@ impl LiveSlot {
 pub struct ReplaySaver(Weak<Mutex<Option<LiveReplay>>>);
 
 impl LiveReplay {
-    /// Writes this mirrored live replay snapshot to disk.
+    /// Writes this mirrored live replay snapshot to disk, falling back to [`recovery_dir`] if
+    /// the configured replay folder is unwritable so GPU-hang emergency saves never discard data.
     pub(crate) fn save(self) {
         if let Some(note) = &self.meta.playback_note {
             eprintln!("the match's replay {note}");
         }
-        match self.recording.save_raw(&self.raw, &self.meta) {
+        let mut job = SaveJob::Raw {
+            recording: self.recording,
+            raw: self.raw,
+            meta: self.meta,
+        };
+        match job.try_run() {
             Ok(Some(path)) => eprintln!("saved the replay {}", path.display()),
             Ok(None) => {}
-            Err(e) => eprintln!("the replay couldn't be saved: {e}"),
+            Err(e) => {
+                eprintln!("the replay couldn't be saved: {e}");
+                match job.try_run_recovery() {
+                    Ok(Some(path)) => {
+                        eprintln!("saved recovery replay to {}", path.display());
+                    }
+                    Ok(None) => {}
+                    Err(re) => eprintln!("recovery replay save also failed: {re}"),
+                }
+            }
         }
     }
 }

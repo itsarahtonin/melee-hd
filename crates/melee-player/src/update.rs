@@ -102,6 +102,16 @@ fn try_acquire_lock(folder: &std::path::Path, wait: Duration) -> Result<Option<s
     }
 }
 
+/// Maximum size read from cached `update.txt` (a few short key/value lines).
+const MAX_UPDATE_FILE_BYTES: u64 = 64 * 1024;
+
+fn read_kept(folder: &std::path::Path) -> Kept {
+    crate::recordings::read_regular_capped(&folder.join(FILE), MAX_UPDATE_FILE_BYTES)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map_or_else(Kept::default, |t| Kept::parse(&t))
+}
+
 /// Runs one serialized update check against `folder`, sampling the clock via `now_fn` AFTER
 /// acquiring `update.lock` so a delayed launch never mistakes a newer sibling timestamp for a
 /// clock rollback. If a sibling instance holds `update.lock` beyond `wait`, falls back to reading
@@ -116,9 +126,7 @@ fn run_serialized(
     match try_acquire_lock(folder, wait) {
         Ok(_lock) => {
             let now = now_fn();
-            let kept = std::fs::read_to_string(folder.join(FILE))
-                .ok()
-                .map_or_else(Kept::default, |t| Kept::parse(&t));
+            let kept = read_kept(folder);
             let out = check(now, kept, running, fetch);
             if out.asked {
                 let _ = std::fs::create_dir_all(folder).and_then(|()| {
@@ -128,9 +136,7 @@ fn run_serialized(
             out
         }
         Err(()) => {
-            let kept = std::fs::read_to_string(folder.join(FILE))
-                .ok()
-                .map_or_else(Kept::default, |t| Kept::parse(&t));
+            let kept = read_kept(folder);
             let newer = kept
                 .latest
                 .as_deref()

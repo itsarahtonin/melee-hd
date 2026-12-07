@@ -323,12 +323,14 @@ impl Writer {
         // sessions even after they have been paused longer than `ACTIVE_GRACE`.
         #[cfg(unix)]
         let _ = file.try_lock_shared();
-        if let Some(card) = &setup.card
-            && let Err(e) = melee_save::card::write_atomic(path.with_extension("card"), card)
-        {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
+        let mut created_card = false;
+        if let Some(card) = &setup.card {
+            if let Err(e) = melee_save::card::write_atomic(path.with_extension("card"), card) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+            created_card = true;
         }
         let mut out = BufWriter::new(file);
         if let Err(e) = out
@@ -337,7 +339,9 @@ impl Writer {
         {
             drop(out);
             let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(path.with_extension("card"));
+            if created_card {
+                let _ = std::fs::remove_file(path.with_extension("card"));
+            }
             return Err(e);
         }
         prune_old(dir, Some(&path), std::time::SystemTime::now());

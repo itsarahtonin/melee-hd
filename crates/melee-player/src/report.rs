@@ -97,32 +97,13 @@ fn commit_unique_report(part: &Path, folder: &Path, now: [u32; 6]) -> Result<Pat
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) if is_hard_link_unsupported(&e) => {
-                // Avoid exposing an empty placeholder file under the final `.zip` name: skip
-                // existing names and atomically publish `part` with bounded retries for transient
-                // Windows sharing/antivirus locks.
-                if candidate.exists() {
-                    continue;
-                }
-                let mut last_err = None;
-                for attempt in 0..4 {
-                    match std::fs::rename(part, &candidate) {
-                        Ok(()) => return Ok(candidate),
-                        Err(err)
-                            if cfg!(windows)
-                                && err.kind() == std::io::ErrorKind::PermissionDenied
-                                && attempt < 3 =>
-                        {
-                            last_err = Some(err);
-                            std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
-                        }
-                        Err(err) => {
-                            last_err = Some(err);
-                            break;
-                        }
-                    }
-                }
-                if let Some(err) = last_err {
-                    return Err(format!("{}: {err}", candidate.display()));
+                // On filesystems without hard links (e.g. FAT/exFAT), use an atomic no-clobber
+                // rename so concurrent reports can neither overwrite each other nor expose a
+                // 0-byte placeholder, retrying transient Windows sharing/antivirus locks.
+                match rename_no_clobber_with_retry(part, &candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(format!("{}: {err}", candidate.display())),
                 }
             }
             Err(e) => return Err(format!("{}: {e}", candidate.display())),
@@ -140,11 +121,113 @@ fn is_hard_link_unsupported(e: &std::io::Error) -> bool {
     ) {
         return true;
     }
+    #[cfg(unix)]
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)
+    ) {
+        return true;
+    }
     #[cfg(windows)]
     if matches!(e.raw_os_error(), Some(1 | 50)) {
         return true;
     }
     false
+}
+
+/// Renames `from` to `to` without replacing an existing `to` (returning `AlreadyExists` if `to`
+/// already exists), retrying transient Windows sharing/lock/AV errors (`PermissionDenied`,
+/// `ERROR_SHARING_VIOLATION` 32, `ERROR_LOCK_VIOLATION` 33).
+fn rename_no_clobber_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match rename_no_clobber_once(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_win_rename_error(&err) && attempt < 3 => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.expect("retry loop recorded error"))
+}
+
+fn is_transient_win_rename_error(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        e.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(e.raw_os_error(), Some(32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+fn rename_no_clobber_once(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let from_w: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
+        let to_w: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: Both pointers are valid NUL-terminated UTF-16 strings; flags = 0 forbids
+        // replacing an existing destination (failing with ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS).
+        let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(80 | 183)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, err));
+        }
+        Err(err)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const RENAME_NOREPLACE: libc::c_uint = 1;
+        let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path")
+        })?;
+        let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path")
+        })?;
+        // SAFETY: Valid NUL-terminated C strings passed to `renameat2` with `RENAME_NOREPLACE`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            return Err(err);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if to.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        std::fs::rename(from, to)
+    }
 }
 
 /// Whether `path` is a real directory and NOT a symlink or Windows reparse point/junction.

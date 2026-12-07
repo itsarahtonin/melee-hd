@@ -4002,9 +4002,16 @@ impl App {
             },
             Action::Import => {
                 // Land any in-flight scene-exit load (which may still be flushing the old save
-                // card) before importing a replacement save onto disk.
+                // card) before importing a replacement save onto disk, and discard any deferred
+                // pre-import save flushes on active/aside sessions before restarting.
                 self.finish_loading();
                 if dialogs::import() {
+                    if let Some(s) = &mut self.session {
+                        s.discard_pending_saves();
+                    }
+                    if let Some(a) = &mut self.aside {
+                        a.session.discard_pending_saves();
+                    }
                     self.restart(None);
                 }
             }
@@ -4016,9 +4023,16 @@ impl App {
                 }
             }
             Action::UnlockAll => {
-                // Land any in-flight scene-exit load before rewriting the save card on disk.
+                // Land any in-flight scene-exit load before rewriting the save card on disk, and
+                // discard deferred pre-unlock save flushes before restarting.
                 self.finish_loading();
                 if dialogs::unlock_all() {
+                    if let Some(s) = &mut self.session {
+                        s.discard_pending_saves();
+                    }
+                    if let Some(a) = &mut self.aside {
+                        a.session.discard_pending_saves();
+                    }
                     self.restart(None);
                 }
             }

@@ -22,10 +22,26 @@ use crate::session_rec::Writer;
 
 /// What the player runs: a match (a replay's, or the command line's for developers), or the
 /// console from power-on.
-#[derive(Clone)]
 pub enum Run {
     Match(Box<Match>),
     Console(Box<Session>),
+}
+
+impl Clone for Run {
+    fn clone(&self) -> Self {
+        match self {
+            Run::Match(m) => Run::Match(m.clone()),
+            Run::Console(s) => Run::Console(s.clone()),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        match (self, source) {
+            (Run::Match(dst), Run::Match(src)) => (**dst).clone_from(src),
+            (Run::Console(dst), Run::Console(src)) => (**dst).clone_from(src),
+            (dst, src) => *dst = src.clone(),
+        }
+    }
 }
 
 impl Run {
@@ -668,15 +684,32 @@ pub fn step_predicted(s: &mut Session, pads: PadData, disc: Option<&Directory>) 
             draws: Vec::new(),
         };
     }
-    let read: Vec<i32> = s.game.audio.devcom.files.iter().map(|f| f.0).collect();
-    step(
-        s,
-        &mut Held {
-            pads,
-            disc,
-            read: &read,
-        },
-    )
+    const STACK_READ: usize = 32;
+    let count = s.game.audio.devcom.files.len();
+    if count <= STACK_READ {
+        let mut read = [0i32; STACK_READ];
+        for (dst, src) in read.iter_mut().zip(&s.game.audio.devcom.files) {
+            *dst = src.0;
+        }
+        step(
+            s,
+            &mut Held {
+                pads,
+                disc,
+                read: &read[..count],
+            },
+        )
+    } else {
+        let read: Vec<i32> = s.game.audio.devcom.files.iter().map(|f| f.0).collect();
+        step(
+            s,
+            &mut Held {
+                pads,
+                disc,
+                read: &read,
+            },
+        )
+    }
 }
 
 #[cfg(test)]

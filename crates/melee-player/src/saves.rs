@@ -358,6 +358,7 @@ impl Kept {
         let now = files_of(card.image());
         for (name, bytes) in &now {
             if self.files.get(name) == Some(bytes) {
+                let _ = self.remove_stale_recovery(name);
                 continue;
             }
             let pending_hash = fnv1a_64(bytes);
@@ -502,6 +503,7 @@ impl Kept {
         let mut all_ok = true;
         for (name, bytes) in &now {
             if self.files.get(name) == Some(bytes) {
+                let _ = self.remove_stale_recovery(name);
                 continue;
             }
             // If another process modified or imported `dir/name` since this session last observed
@@ -557,7 +559,7 @@ impl Kept {
                 Ok(()) => {
                     self.skip_backup_once.remove(name);
                     self.preserved_external.remove(name);
-                    self.saved_recovery.remove(name);
+                    let _ = self.remove_stale_recovery(name);
                     self.files.insert(name.clone(), bytes.clone());
                     written.push(name.clone());
                 }
@@ -610,7 +612,7 @@ impl Kept {
             match back_up(&self.dir, &name) {
                 Ok(()) => {
                     self.preserved_external.remove(&name);
-                    self.saved_recovery.remove(&name);
+                    let _ = self.remove_stale_recovery(&name);
                     self.files.remove(&name);
                 }
                 Err(e) => {
@@ -1234,7 +1236,7 @@ pub fn export_raw(dir: &Path) -> Vec<u8> {
 
 /// The save's `.gci`, for export; none when there is no save yet.
 pub fn export_gci(dir: &Path) -> Option<Vec<u8>> {
-    std::fs::read(dir.join(SAVE_FILE)).ok()
+    crate::recordings::read_regular_capped(&dir.join(SAVE_FILE), MAX_GCI_FILE_BYTES).ok()
 }
 
 /// Whether the folder's save has everything unlocked; none without a readable save.

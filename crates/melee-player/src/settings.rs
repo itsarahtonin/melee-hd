@@ -52,9 +52,44 @@ fn folder_of(channel: Channel, mac: bool, var: impl Fn(&str) -> Option<OsString>
     base.join(channel.folder())
 }
 
-/// A settings file's text; none when it's missing or unreadable.
+/// Cap for reading settings text files (`settings.txt`, `disc.txt`).
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+
+/// Result of reading a settings file via nonblocking regular-file capped read.
+pub enum ReadFile {
+    Found(String),
+    Missing,
+    Error(String),
+}
+
+/// Reads a settings file nonblockingly (refusing Unix FIFOs and files over [`MAX_SETTINGS_BYTES`]),
+/// distinguishing a missing file from a real I/O or UTF-8 decode failure.
+pub fn read_checked(name: &str) -> ReadFile {
+    let path = folder().join(name);
+    match crate::recordings::read_regular_capped(&path, MAX_SETTINGS_BYTES) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => ReadFile::Found(text),
+            Err(e) => ReadFile::Error(format!("{}: invalid UTF-8 ({e})", path.display())),
+        },
+        Err(crate::recordings::ReadCappedError::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            ReadFile::Missing
+        }
+        Err(e) => ReadFile::Error(format!("{}: {e}", path.display())),
+    }
+}
+
+/// A settings file's text; none when it's missing or unreadable (logging real read errors).
 pub fn read(name: &str) -> Option<String> {
-    std::fs::read_to_string(folder().join(name)).ok()
+    match read_checked(name) {
+        ReadFile::Found(text) => Some(text),
+        ReadFile::Missing => None,
+        ReadFile::Error(err) => {
+            eprintln!("couldn't read settings file {name}: {err}");
+            None
+        }
+    }
 }
 
 /// Writes a settings file, making the folder if need be; a failure is only logged.

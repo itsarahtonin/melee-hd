@@ -348,6 +348,16 @@ impl Platform {
     }
 }
 
+impl Session {
+    /// Drops the save keeper so shutting down or restarting after an external Save Import or
+    /// Unlock All cannot flush deferred pre-import card changes over the newly written active save.
+    pub(crate) fn discard_pending_saves(&mut self) {
+        if let Some(p) = &mut self.console {
+            p.kept = None;
+        }
+    }
+}
+
 impl Drop for Session {
     /// Saves the match's recording, however it ended, joins any background replay saves so none
     /// are lost on quit, and with `--card-after` saves the console's card (atomically).
@@ -457,7 +467,10 @@ impl Session {
         let (setup, kept, feed) = match feed {
             Some(r) => {
                 let card = match &r.card {
-                    Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+                    Some(p) => Some(
+                        crate::recordings::read_regular_capped(p, 16 * 1024 * 1024)
+                            .map_err(|e| format!("{}: {e}", p.display()))?,
+                    ),
                     None => None,
                 };
                 let setup = melee_sim::game::session::Setup {

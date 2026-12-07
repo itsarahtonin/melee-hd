@@ -346,6 +346,9 @@ pub struct Settings {
     pub update_check: bool,
     /// The panel's language (task 25): Automatic, the system's, by default ([`crate::text`]).
     pub language: crate::text::Choice,
+    /// True when `settings.txt` existed at startup but could not be read or decoded as UTF-8, so
+    /// [`Settings::keep`] refuses to overwrite the player's file with defaults.
+    pub(crate) read_only: bool,
 }
 
 /// A setting low-spec mode sets: its key in `settings.txt`, the value it sets in the file's
@@ -658,6 +661,7 @@ impl Default for Settings {
             low_spec: None,
             update_check: true,
             language: crate::text::Choice::Automatic,
+            read_only: false,
         }
     }
 }
@@ -1105,9 +1109,22 @@ impl Settings {
 
     /// The kept settings over `self`, but what the command line gave.
     pub fn load(&mut self, given: &Given) {
-        if let Some(text) = crate::settings::read(FILE).or_else(|| crate::settings::read(OLD_FILE))
-        {
-            self.restore(&text, given);
+        match crate::settings::read_checked(FILE) {
+            crate::settings::ReadFile::Found(text) => {
+                self.read_only = false;
+                self.restore(&text, given);
+            }
+            crate::settings::ReadFile::Missing => {
+                if let Some(text) = crate::settings::read(OLD_FILE) {
+                    self.restore(&text, given);
+                }
+            }
+            crate::settings::ReadFile::Error(err) => {
+                eprintln!(
+                    "couldn't read {FILE} ({err}): starting with defaults and leaving the file untouched"
+                );
+                self.read_only = true;
+            }
         }
     }
 
@@ -1119,8 +1136,13 @@ impl Settings {
         s.language
     }
 
-    /// Keeps the settings in the settings folder.
+    /// Keeps the settings in the settings folder (unless `settings.txt` failed to read at startup,
+    /// in which case overwriting it with defaults would wipe the player's settings).
     pub fn keep(&self) {
+        if self.read_only {
+            eprintln!("skipping {FILE} write because startup could not read the existing file");
+            return;
+        }
         crate::settings::write(FILE, &self.save());
     }
 
@@ -2905,6 +2927,7 @@ mod tests {
             low_spec: None,
             update_check: false,
             language: crate::text::Choice::Is("en"),
+            read_only: false,
         }
     }
 
