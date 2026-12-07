@@ -5,7 +5,7 @@
 //! by default, where the display has it, else FIFO.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,10 @@ use winit::window::{Fullscreen, Window};
 static SIZE: Mutex<(u32, u32)> = Mutex::new((1280, 960));
 /// How frames reach the display.
 static PRESENT: Mutex<Present> = Mutex::new(Present::Mailbox);
+/// NVIDIA Reflex low-latency mode for newly opened windows.
+static REFLEX: Mutex<crate::reflex::ReflexMode> = Mutex::new(crate::reflex::ReflexMode::On);
+/// Active Reflex backend published by the latest window (0 = no window yet).
+static REFLEX_BACKEND: AtomicU8 = AtomicU8::new(0);
 /// The aspect ratio frames are shown at: the game's 73:60, wider in widescreen, or 4:3.
 static ASPECT: Mutex<f32> = Mutex::new(GAME_ASPECT);
 /// Windows let the flicker scan copy their images (`--flicker-scan`).
@@ -402,6 +406,16 @@ pub fn set_present(present: Present) {
     *PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = present;
 }
 
+/// NVIDIA Reflex mode for the next window opened.
+pub fn set_reflex(mode: crate::reflex::ReflexMode) {
+    *REFLEX.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+}
+
+/// Active NVIDIA Reflex backend reported by the player's window, or `None` before a window opens.
+pub fn reflex_backend() -> Option<crate::reflex::BackendKind> {
+    crate::reflex::BackendKind::from_code(REFLEX_BACKEND.load(Ordering::Relaxed))
+}
+
 /// The aspect ratio to show frames at.
 pub fn set_aspect(aspect: f32) {
     *ASPECT.lock().unwrap_or_else(|e| e.into_inner()) = aspect;
@@ -550,6 +564,8 @@ pub struct Gpu {
     /// The driver's pipeline cache, loaded once from `driver-pipelines.bin` and shared across
     /// every renderer made on this device instead of loading a copy per renderer.
     pipeline_cache: Arc<OnceLock<Option<wgpu::PipelineCache>>>,
+    /// Whether the GPU device enabled the Vulkan `VK_NV_low_latency2` extension.
+    pub vulkan_low_latency2: bool,
     /// Whether the device was lost (a driver reset): the player then stops
     /// ([`melee_gpu::lost`]).
     pub lost: melee_gpu::lost::Watch,
@@ -598,9 +614,9 @@ impl Gpu {
         let mut desc = melee_gpu::needs::descriptor(&adapter, "melee-hd", wgpu::Features::empty())
             .unwrap_or_else(|e| panic!("{}: {e}", melee_gpu::needs::describe(&adapter)));
         desc.required_features = Gpu::features(&adapter, timing);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&desc)).expect("a GPU device");
-        Gpu::with_device(instance, adapter, device, queue)
+        let (device, queue, vulkan_low_latency2) =
+            crate::reflex::request_device_with_reflex(&adapter, &desc).expect("a GPU device");
+        Gpu::with_device_reflex(instance, adapter, device, queue, vulkan_low_latency2)
     }
 
     /// The features the player asks `adapter` for: dual-source blending, and the driver's
@@ -633,11 +649,22 @@ impl Gpu {
 
     /// The player's GPU on `device`, made on `adapter` with [`Gpu::features`] (tests take
     /// theirs from [`Gpu::for_tests`]).
+    #[cfg(test)]
     pub fn with_device(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
+    ) -> Gpu {
+        Gpu::with_device_reflex(instance, adapter, device, queue, false)
+    }
+
+    fn with_device_reflex(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        vulkan_low_latency2: bool,
     ) -> Gpu {
         let timer = melee_gpu::GpuTimer::new(&device, &queue);
         let gpu = describe(&adapter);
@@ -652,6 +679,7 @@ impl Gpu {
             timer,
             specialized: melee_gpu::SharedSpecialized::default(),
             pipeline_cache: Arc::new(OnceLock::new()),
+            vulkan_low_latency2,
             lost,
         }
     }
@@ -1312,6 +1340,11 @@ pub struct Shown {
     /// Per-monitor hardware vblank clock (Windows DXGI `IDXGIOutput::WaitForVBlank()`, a no-op
     /// elsewhere), shared across Vulkan and DX12 so JIT scheduling locks to the window's monitor.
     vblank: crate::timing::VblankClock,
+    /// Clean-room NVIDIA Reflex controller (`VK_NV_low_latency2` on Vulkan, dynamic `nvapi64.dll`
+    /// on DX12, zero-cost no-op on other GPUs/backends).
+    reflex: crate::reflex::Reflex,
+    /// Caller's requested Reflex mode (re-applied across swapchain reconfigurations).
+    requested_reflex: crate::reflex::ReflexMode,
     presents: u64,
     /// Presents numbered `<= steer_after` were submitted before the latest monitor/refresh switch
     /// so any late OS feedback for them still updates latency logs without steering pacing.
@@ -1442,6 +1475,18 @@ impl Shown {
         );
         let feedback = crate::feedback::Feedback::new(&gpu.adapter, &surface, &window);
         let vblank = crate::timing::VblankClock::new(&window);
+        let requested_reflex = *REFLEX.lock().unwrap_or_else(|e| e.into_inner());
+        let reflex = crate::reflex::Reflex::new(
+            &gpu.adapter,
+            &gpu.device,
+            Some(&surface),
+            gpu.vulkan_low_latency2,
+            requested_reflex,
+        );
+        REFLEX_BACKEND.store(reflex.backend().code(), Ordering::Relaxed);
+        if let Some(label) = reflex.backend().label() {
+            eprintln!("NVIDIA Reflex: {label} ({requested_reflex})");
+        }
         Shown {
             window,
             surface: Some(surface),
@@ -1455,6 +1500,8 @@ impl Shown {
             copyable,
             feedback,
             vblank,
+            reflex,
+            requested_reflex,
             presents: 0,
             steer_after: 0,
             displayed: Vec::new(),
@@ -1566,7 +1613,10 @@ impl Shown {
         if !configure_surface(gpu, surface, &self.config) {
             self.reconfigure_needed = true;
             self.window.request_redraw();
+            return;
         }
+        self.reflex
+            .configure(self.requested_reflex, self.surface.as_ref(), true);
     }
 
     fn record_surface_retry(&mut self, why: &str) {
@@ -1586,6 +1636,9 @@ impl Shown {
     fn recreate_surface(&mut self, gpu: &Gpu) {
         if gpu.lost.lost() {
             return;
+        }
+        if let Some(surface) = &self.surface {
+            self.reflex.disable_on_surface(surface);
         }
         self.feedback.end_surface();
         self.surface = None;
@@ -1642,6 +1695,10 @@ impl Shown {
             .rebind_surface(&gpu.adapter, &surface, &self.window);
         self.displayed.clear();
         self.surface = Some(surface);
+        if configured {
+            self.reflex
+                .configure(self.requested_reflex, self.surface.as_ref(), true);
+        }
         self.reconfigure_needed = !configured;
         self.timeout_retries = 0;
         self.surface_retry_at = None;
@@ -1738,17 +1795,59 @@ impl Shown {
         }
     }
 
-    /// Presents `out`, telling the feedback: the present's number.
-    fn queue_present(&mut self, gpu: &Gpu, out: wgpu::SurfaceTexture) -> u64 {
+    /// Updates the window's NVIDIA Reflex low-latency mode live.
+    pub fn set_reflex(&mut self, mode: crate::reflex::ReflexMode) {
+        self.requested_reflex = mode;
+        self.reflex.configure(mode, self.surface.as_ref(), false);
+    }
+
+    /// Runs the NVIDIA Reflex pre-simulation sleep (`vkLatencySleepNV` / `NvAPI_D3D_Sleep`).
+    pub fn reflex_sleep(&mut self) {
+        self.reflex.sleep(self.surface.as_ref());
+    }
+
+    /// Allocates the next monotonically increasing Reflex frame ID.
+    pub fn reflex_begin_frame(&mut self) -> u64 {
+        self.reflex.begin_frame()
+    }
+
+    /// Emits a Reflex pipeline latency marker for `frame_id`.
+    pub fn reflex_marker(&self, frame_id: u64, marker: crate::reflex::Marker) {
+        self.reflex.marker(self.surface.as_ref(), frame_id, marker);
+    }
+
+    /// Presents `out`, telling the feedback and Reflex: the present's number.
+    fn queue_present(
+        &mut self,
+        gpu: &Gpu,
+        out: wgpu::SurfaceTexture,
+        reflex_present: Option<(u64, bool)>,
+    ) -> u64 {
         self.presents += 1;
         self.feedback.presenting(self.presents);
         self.window.pre_present_notify();
+        if let Some((fid, oob)) = reflex_present {
+            let m = if oob {
+                crate::reflex::Marker::OutOfBandPresentStart
+            } else {
+                crate::reflex::Marker::PresentStart
+            };
+            self.reflex.marker(self.surface.as_ref(), fid, m);
+        }
         // Capture `before_present` right before the native present call so post-present thread
         // descheduling cannot cause DXGI feedback to reject valid flip timestamps.
         let before_present = Instant::now();
         {
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::Present);
             gpu.queue.present(out);
+        }
+        if let Some((fid, oob)) = reflex_present {
+            let m = if oob {
+                crate::reflex::Marker::OutOfBandPresentEnd
+            } else {
+                crate::reflex::Marker::PresentEnd
+            };
+            self.reflex.marker(self.surface.as_ref(), fid, m);
         }
         if let Some(surface) = &self.surface {
             self.feedback
@@ -1806,14 +1905,26 @@ impl Shown {
     }
 
     /// Draws into the window's next image with `draw` (given its view, width and height) and
-    /// shows it.
+    /// shows it. Treated as out-of-band for Reflex (paused Settings panel / splash paints) so the
+    /// live gameplay latency estimator stays clean.
     pub fn paint(&mut self, gpu: &Gpu, draw: impl FnOnce(&wgpu::TextureView, u32, u32)) {
         let Some(out) = self.acquire(gpu) else {
             return;
         };
+        let fid = self.reflex.begin_frame();
+        self.reflex.marker(
+            self.surface.as_ref(),
+            fid,
+            crate::reflex::Marker::OutOfBandRenderSubmitStart,
+        );
         let view = out.texture.create_view(&Default::default());
         draw(&view, self.config.width, self.config.height);
-        self.queue_present(gpu, out);
+        self.reflex.marker(
+            self.surface.as_ref(),
+            fid,
+            crate::reflex::Marker::OutOfBandRenderSubmitEnd,
+        );
+        self.queue_present(gpu, out, Some((fid, true)));
     }
 
     /// The swap chain's present mode.
@@ -1825,18 +1936,24 @@ impl Shown {
     /// resolve into a single `CommandEncoder` / `queue.submit` whenever no notice or flicker scan
     /// is active. When `gpu_done` is given, registers its completion callback right after the
     /// frame's final submission and before `queue_present`.
+    ///
+    /// Pass `reflex_frame = Some(id)` for a live gameplay frame (whose `RenderSubmitStart` marker
+    /// was already emitted before GPU encoding), or `None` for out-of-band redraws (held/paused
+    /// frames) so Reflex marks them out-of-band instead of skewing its estimator.
     pub fn present_frame(
         &mut self,
         gpu: &Gpu,
         frame: &melee_gpu::Frame,
         scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
         gpu_done: Option<&mut GpuDone>,
+        reflex_frame: Option<u64>,
     ) -> Option<Presented> {
         self.present_inner(
             gpu,
             frame,
             scan,
             gpu_done,
+            reflex_frame,
             None::<fn(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>>,
         )
     }
@@ -1845,30 +1962,64 @@ impl Shown {
     /// `over` drawn over it (`over` given the image's view, width and height); the flicker scan,
     /// when on, scans the image before them. When `gpu_done` is given, registers its completion
     /// callback right after the frame's final submission and before `queue_present`.
+    #[allow(clippy::too_many_arguments)]
     pub fn present(
         &mut self,
         gpu: &Gpu,
         frame: &melee_gpu::Frame,
         scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
         gpu_done: Option<&mut GpuDone>,
+        reflex_frame: Option<u64>,
         over: impl FnOnce(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>,
     ) -> Option<Presented> {
-        self.present_inner(gpu, frame, scan, gpu_done, Some(over))
+        self.present_inner(gpu, frame, scan, gpu_done, reflex_frame, Some(over))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn present_inner(
         &mut self,
         gpu: &Gpu,
         frame: &melee_gpu::Frame,
         scan: Option<(&mut crate::flicker::Scan, crate::flicker::Meta)>,
         gpu_done: Option<&mut GpuDone>,
+        reflex_frame: Option<u64>,
         over: Option<impl FnOnce(&wgpu::TextureView, u32, u32) -> Option<wgpu::SubmissionIndex>>,
     ) -> Option<Presented> {
-        let texture = frame.texture.as_ref()?;
+        let Some(texture) = frame.texture.as_ref() else {
+            if let Some(fid) = reflex_frame {
+                self.reflex.marker(
+                    self.surface.as_ref(),
+                    fid,
+                    crate::reflex::Marker::RenderSubmitEnd,
+                );
+            }
+            return None;
+        };
         // The statistics name only the latest frame shown: read them each frame.
         self.poll_displayed();
         let asked = Instant::now();
-        let out = self.acquire(gpu)?;
+        let Some(out) = self.acquire(gpu) else {
+            if let Some(fid) = reflex_frame {
+                self.reflex.marker(
+                    self.surface.as_ref(),
+                    fid,
+                    crate::reflex::Marker::RenderSubmitEnd,
+                );
+            }
+            return None;
+        };
+        let (fid, oob) = match reflex_frame {
+            Some(id) => (id, false),
+            None => {
+                let id = self.reflex.begin_frame();
+                self.reflex.marker(
+                    self.surface.as_ref(),
+                    id,
+                    crate::reflex::Marker::OutOfBandRenderSubmitStart,
+                );
+                (id, true)
+            }
+        };
         let acquired = Instant::now();
         let acquire = acquired - asked;
         let view = out.texture.create_view(&Default::default());
@@ -1920,8 +2071,17 @@ impl Shown {
             }
             gpu.end_frame();
         }
+        self.reflex.marker(
+            self.surface.as_ref(),
+            fid,
+            if oob {
+                crate::reflex::Marker::OutOfBandRenderSubmitEnd
+            } else {
+                crate::reflex::Marker::RenderSubmitEnd
+            },
+        );
         let done_id = gpu_done.map(GpuDone::watch);
-        let number = self.queue_present(gpu, out);
+        let number = self.queue_present(gpu, out, Some((fid, oob)));
         Some(Presented {
             acquire,
             acquired,
@@ -1929,6 +2089,14 @@ impl Shown {
             number,
             done_id,
         })
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        if let Some(surface) = &self.surface {
+            self.reflex.disable_on_surface(surface);
+        }
     }
 }
 

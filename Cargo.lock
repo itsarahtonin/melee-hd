@@ -2114,6 +2114,7 @@ version = "0.3.0"
 name = "melee-player"
 version = "0.3.0"
 dependencies = [
+ "ash",
  "crc32fast",
  "egui",
  "egui-wgpu",

@@ -20,6 +20,7 @@ use melee_sim::game::state::Ruleset;
 use crate::jit::Timing;
 use crate::pacing::Mode;
 use crate::present::{Aspect, Present};
+use crate::reflex::ReflexMode;
 use crate::text::Text;
 
 /// The ruleset a player's Melee starts with until they pick one (design call 2 of
@@ -290,6 +291,7 @@ pub struct Given {
     pub aspect: bool,
     pub fullscreen: bool,
     pub present: bool,
+    pub reflex: bool,
     pub added_delay: bool,
     pub sim_delay: bool,
     pub high_refresh: bool,
@@ -367,6 +369,8 @@ pub struct Settings {
     /// Interpolate, which the file keeps as on.
     pub high_refresh: Mode,
     pub present: Present,
+    /// NVIDIA Reflex low-latency mode (`Off`, `On`, or `Boost`; default `On`).
+    pub reflex: ReflexMode,
     /// Ticks each controller read is held back.
     pub added_delay: u32,
     /// Fractional sub-frame simulation delay (0.00 to 0.95 frames, step 0.05) for fine CRT
@@ -755,6 +759,7 @@ impl Default for Settings {
             // Both on by default since 2026-11-14 (Sarah).
             high_refresh: Mode::Extrapolate,
             present: Present::Mailbox,
+            reflex: ReflexMode::On,
             added_delay: 0,
             sim_delay: 0.0,
             panel_lag_ms: None,
@@ -855,7 +860,7 @@ impl Settings {
             on(self.update_check),
             self.language.key()
         ) + &*format!(
-            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\npause-on-settings = {}\nsim-delay = {:.2}\npanel-lag-ms = {}\n",
+            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\npause-on-settings = {}\nsim-delay = {:.2}\npanel-lag-ms = {}\nreflex = {}\n",
             on(self.no_screen_shake),
             on(self.pal_stock_icons),
             on(self.hide_cursor),
@@ -865,6 +870,7 @@ impl Settings {
                 Some(ms) => format!("{:.1}", ms.clamp(0.0, crate::crt_feel::MAX_PANEL_LAG_MS)),
                 None => "auto".to_owned(),
             },
+            self.reflex.key(),
         ) + &*self.low_spec_lines()
             + &*self.controllers.save()
     }
@@ -1107,6 +1113,11 @@ impl Settings {
                 "present" if !given.present => {
                     if let Ok(p) = Present::parse(v) {
                         self.present = p;
+                    }
+                }
+                "reflex" if !given.reflex => {
+                    if let Ok(r) = ReflexMode::parse(v) {
+                        self.reflex = r;
                     }
                 }
                 "added-delay" if !given.added_delay => {
@@ -2895,6 +2906,39 @@ impl Panel {
                 with_help(ui, r.response, Text::PresentHelp.get());
                 ui.end_row();
 
+                let reflex_help = match (crate::present::reflex_backend(), s.reflex) {
+                    (Some(kind), mode) if mode.enabled() => match kind.label() {
+                        Some(backend) => format!(
+                            "{} {}",
+                            Text::ReflexHelp.get(),
+                            Text::ReflexActive.with(&[("backend", &backend)])
+                        ),
+                        None => format!(
+                            "{} {}",
+                            Text::ReflexHelp.get(),
+                            Text::ReflexUnavailable.get()
+                        ),
+                    },
+                    (Some(crate::reflex::BackendKind::Unsupported), _) => format!(
+                        "{} {}",
+                        Text::ReflexHelp.get(),
+                        Text::ReflexUnavailable.get()
+                    ),
+                    _ => Text::ReflexHelp.get().to_owned(),
+                };
+                label_help(ui, Text::Reflex.get(), &reflex_help);
+                let reflex = &mut s.reflex;
+                let r = egui::ComboBox::from_id_salt("reflex")
+                    .selected_text(reflex.name())
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for (m, name) in ReflexMode::CHOICES {
+                            ui.selectable_value(reflex, m, name.get());
+                        }
+                    });
+                with_help(ui, r.response, &reflex_help);
+                ui.end_row();
+
                 label_help(ui, Text::AddedDelay.get(), Text::AddedDelayHelp.get());
                 let r = ui.add(
                     egui::Slider::new(&mut s.added_delay, 0..=15)
@@ -3190,6 +3234,7 @@ mod tests {
             fast_renderer: false,
             high_refresh: Mode::Off,
             present: Present::Immediate,
+            reflex: ReflexMode::Boost,
             added_delay: 2,
             sim_delay: 0.35,
             panel_lag_ms: Some(4.5),
@@ -4379,5 +4424,36 @@ mod tests {
         assert!(panel.presets_timed_out.is_none());
         panel.look_at_presets();
         assert!(panel.presets.is_none());
+    }
+
+    #[test]
+    fn reflex_setting_round_trips_and_respects_cli_override() {
+        for mode in [ReflexMode::Off, ReflexMode::On, ReflexMode::Boost] {
+            let s = Settings {
+                reflex: mode,
+                ..Settings::default()
+            };
+            let saved = s.save();
+            assert!(
+                saved.contains(&format!("reflex = {}\n", mode.key())),
+                "saved settings missing reflex = {}",
+                mode.key()
+            );
+            let mut loaded = Settings::default();
+            loaded.restore(&saved, &Given::default());
+            assert_eq!(loaded.reflex, mode);
+        }
+
+        // CLI `--reflex` (`given.reflex == true`) wins over `settings.txt`.
+        let mut overridden = Settings {
+            reflex: ReflexMode::Boost,
+            ..Settings::default()
+        };
+        let given = Given {
+            reflex: true,
+            ..Given::default()
+        };
+        overridden.restore("reflex = off\n", &given);
+        assert_eq!(overridden.reflex, ReflexMode::Boost);
     }
 }

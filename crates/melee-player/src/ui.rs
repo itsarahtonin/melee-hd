@@ -583,7 +583,7 @@ impl Window {
         let painter = &mut self.painter;
         match under {
             Some(frame) => {
-                let _ = shown.present(gpu, frame, None, None, |view, w, h| {
+                let _ = shown.present(gpu, frame, None, None, None, |view, w, h| {
                     pending
                         .take()
                         .map(|out| painter.paint(gpu, out, view, w, h))

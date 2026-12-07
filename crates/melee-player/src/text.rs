@@ -226,6 +226,13 @@ texts! {
     PresentMailbox = "Mailbox (no tearing)";
     PresentFifo = "FIFO (vsync)";
     PresentImmediate = "Immediate (tears, lowest latency)";
+    Reflex = "NVIDIA Reflex";
+    ReflexOff = "Off";
+    ReflexOn = "On";
+    ReflexBoost = "On + Boost";
+    ReflexHelp = "Paces GPU submissions on NVIDIA GPUs to keep render queues from building up. On + Boost also keeps GPU clocks high. Has no effect on other GPUs.";
+    ReflexActive = "Active ({backend}).";
+    ReflexUnavailable = "Not available on this GPU.";
     AddedDelay = "Added delay";
     /// Added delay's unit, after its number.
     AddedDelayFrames = " frames";

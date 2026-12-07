@@ -44,9 +44,15 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Threading"] }
-# The DX12 swap chain's frame statistics (feedback/dxgi.rs) and per-monitor DXGI vblank clock
-# (timing.rs): wgpu-hal's own version, whose swap chain type `Surface::as_hal` hands out.
-windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
+# The DX12 swap chain's frame statistics (feedback/dxgi.rs), per-monitor DXGI vblank clock
+# (timing.rs), and DX12 NVIDIA Reflex device handle / driver DLL loading (reflex.rs): wgpu-hal's
+# own version, whose swap chain and device types `as_hal` hands out.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+# Vulkan NVIDIA Reflex (`VK_NV_low_latency2` in reflex.rs): wgpu-hal's own `ash` version, whose
+# raw device and swapchain handles `as_hal::<wgpu::hal::api::Vulkan>` hands out.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+ash = { version = "0.38", default-features = false }
 
 # Wayland's presentation-time protocol (feedback/wayland.rs) on winit's connection, and the
 # compositor's clock.

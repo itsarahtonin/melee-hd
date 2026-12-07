@@ -11,8 +11,8 @@
 //!                                               plays headless, timing each frame
 //! melee-hd --settings-shot FILE.png [--size WxH] draws the settings panel to a PNG
 //! latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate]
-//!          [--added-delay FRAMES] [--audio-exclusive] [--tick-timing timer|auto|refresh|vrr]
-//!          [--jit-margin MS] [--probe-flash]
+//!          [--reflex off|on|boost] [--added-delay FRAMES] [--audio-exclusive]
+//!          [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS] [--probe-flash]
 //! frames: [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]
 //! debug:   [--flicker-scan]
 //! perf:    [--perf-report FILE] [--refresh HZ] [--seed N]
@@ -134,6 +134,7 @@ mod rebind_tests;
 mod record_tests;
 mod recording;
 mod recordings;
+mod reflex;
 mod report;
 mod restore;
 #[cfg(test)]
@@ -620,6 +621,9 @@ struct App {
     sim_delay: Duration,
     /// Pre-sampled controller read taken `sim_delay` before `plan.start`, keyed by `self.ticks`.
     pending_sample: Option<(u64, [melee_sim::input::pad::PadStatus; 4])>,
+    /// Active NVIDIA Reflex mode and in-flight frame ID bridging simulation markers to present.
+    reflex: reflex::ReflexMode,
+    reflex_frame_id: Option<u64>,
     /// The last second's latency, and the overlay showing it (F3), while it's on.
     live: latency::Live,
     overlay: Option<ui::Painter>,
@@ -1375,7 +1379,7 @@ impl App {
     /// while the screen holds it through a scene's load.
     fn show_again(&mut self) {
         if let (Some(shown), Some(image)) = (&mut self.shown, &self.last_image) {
-            let _ = shown.present_frame(&self.gpu, image, None, None);
+            let _ = shown.present_frame(&self.gpu, image, None, None, None);
         }
     }
 
@@ -1385,7 +1389,23 @@ impl App {
         // A frame still held (the clock put back on now since) shows before the tick moves on.
         let held = self.hold.take();
         self.show_held(held);
+        let live_reflex = !self.unshown
+            && !self.panel_pauses()
+            && !self.viewer.as_ref().is_some_and(|v| !v.plays());
+        let reflex_fid = if live_reflex && let Some(shown) = self.shown.as_mut() {
+            shown.reflex_sleep();
+            let fid = shown.reflex_begin_frame();
+            shown.reflex_marker(fid, reflex::Marker::SimulationStart);
+            self.reflex_frame_id = Some(fid);
+            Some(fid)
+        } else {
+            self.reflex_frame_id = None;
+            None
+        };
         let start = Instant::now();
+        if let (Some(shown), Some(fid)) = (&self.shown, reflex_fid) {
+            shown.reflex_marker(fid, reflex::Marker::InputSample);
+        }
         let mut raw_pads = if self.panel_open() {
             self.pending_sample = None;
             self.neutral_pads()
@@ -1409,6 +1429,9 @@ impl App {
         self.snap.give(session);
         let f = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.tick(pads)))
             .map_err(|p| (panic_text(&p), report::take_last()));
+        if let (Some(shown), Some(fid)) = (&self.shown, reflex_fid) {
+            shown.reflex_marker(fid, reflex::Marker::SimulationEnd);
+        }
         let simulated = start.elapsed();
         // Paced frames draw the session itself until a tick runs beside them: no copy.
         let effective = self.mode.for_scene(session.run.is_match_scene());
@@ -1442,6 +1465,20 @@ impl App {
     fn tick_beside(&mut self, plan: jit::Plan, first: Option<Instant>) -> bool {
         let held = self.hold.take();
         self.show_held(held);
+        let live_reflex = !self.unshown && !self.panel_pauses();
+        let reflex_fid = if live_reflex && let Some(shown) = self.shown.as_mut() {
+            // Only sleep when starting a tick directly at its deadline, never before a due
+            // speculative/interpolated high-refresh sub-frame (`first.is_some()`).
+            if first.is_none() {
+                shown.reflex_sleep();
+            }
+            let fid = shown.reflex_begin_frame();
+            shown.reflex_marker(fid, reflex::Marker::SimulationStart);
+            shown.reflex_marker(fid, reflex::Marker::InputSample);
+            Some(fid)
+        } else {
+            None
+        };
         let mut session = self.session.take().expect("a match");
         self.session_lent = true;
         // The frames meanwhile draw a copy of what the latest tick left: made now if that tick
@@ -1537,6 +1574,10 @@ impl App {
         self.paced.back = back;
         self.snap = snap;
         self.stats.beside += u64::from(drawn > 0);
+        if let (Some(shown), Some(fid)) = (&self.shown, reflex_fid) {
+            shown.reflex_marker(fid, reflex::Marker::SimulationEnd);
+        }
+        self.reflex_frame_id = reflex_fid;
         self.after_tick(plan, ran)
     }
 
@@ -2670,6 +2711,18 @@ impl App {
         let entered = Instant::now();
         self.sync_surface_format();
         self.follow_scale();
+        let reflex_frame = if timed && !self.unshown && !self.panel_pauses() {
+            let fid = self
+                .reflex_frame_id
+                .take()
+                .or_else(|| self.shown.as_mut().map(present::Shown::reflex_begin_frame));
+            if let (Some(shown), Some(id)) = (&self.shown, fid) {
+                shown.reflex_marker(id, reflex::Marker::RenderSubmitStart);
+            }
+            fid
+        } else {
+            None
+        };
         let last = self.frames.hsd.perf_host.take();
         self.frames.hsd.perf_host = Some(self.host_times.host(last));
         let gpu = self.renderer.get_or_insert_with(|| {
@@ -2725,7 +2778,12 @@ impl App {
             self.sync_panel_state(need_panel_pacing);
         }
         let image_count = images.len();
-        let frame = images.into_iter().last()?;
+        let Some(frame) = images.into_iter().last() else {
+            if let (Some(shown), Some(id)) = (&self.shown, reflex_frame) {
+                shown.reflex_marker(id, reflex::Marker::RenderSubmitEnd);
+            }
+            return None;
+        };
         if let Some(t) = &self.gpu.timer {
             for _ in 1..image_count {
                 t.discard_oldest_render();
@@ -2736,6 +2794,9 @@ impl App {
             // Discard its render timing slot so the next presented frame doesn't inherit it.
             if let Some(t) = &self.gpu.timer {
                 t.discard_render();
+            }
+            if let (Some(shown), Some(id)) = (&self.shown, reflex_frame) {
+                shown.reflex_marker(id, reflex::Marker::RenderSubmitEnd);
             }
             self.last_image = Some(frame);
             return None;
@@ -2854,7 +2915,7 @@ impl App {
         });
         let presented = if has_over {
             let scale = shown.window.scale_factor() as f32;
-            shown.present(gpu, &frame, scan, gpu_done, |view, w, h| {
+            shown.present(gpu, &frame, scan, gpu_done, reflex_frame, |view, w, h| {
                 let mut sub = None;
                 if let (Some(p), Some(text)) = (overlay, &overlay_text) {
                     sub = Some(latency::overlay(
@@ -2895,7 +2956,7 @@ impl App {
                 sub
             })
         } else {
-            shown.present_frame(gpu, &frame, scan, gpu_done)
+            shown.present_frame(gpu, &frame, scan, gpu_done, reflex_frame)
         };
         if let (Some(out), Some(f)) = (panel_out, self.front.as_mut())
             && let Some(pw) = &mut f.window
@@ -3513,6 +3574,11 @@ impl App {
         self.pending_sample = None;
         self.timing = s.tick_timing;
         self.margin = Duration::from_secs_f64(f64::from(s.jit_margin) / 1000.0);
+        self.reflex = s.reflex;
+        present::set_reflex(s.reflex);
+        if let Some(sh) = &mut self.shown {
+            sh.set_reflex(s.reflex);
+        }
         self.mode = s.high_refresh;
         self.effective_mode = self.session.as_ref().map_or(s.high_refresh, |sess| {
             s.high_refresh.for_scene(sess.run.is_match_scene())
@@ -3889,6 +3955,13 @@ impl App {
             }
         }
         self.hide_cursor = s.hide_cursor;
+        if s.reflex != self.reflex {
+            self.reflex = s.reflex;
+            present::set_reflex(s.reflex);
+            if let Some(sh) = &mut self.shown {
+                sh.set_reflex(s.reflex);
+            }
+        }
         let audio_changed = self.last_live_audio.as_ref().is_none_or(|prev| {
             prev.0 != s.volume
                 || prev.1 != s.music
@@ -4571,13 +4644,13 @@ impl App {
         let mut drawn_bar = None;
         if let (Some(p), Some(b)) = (painter.as_mut(), &bar) {
             let scale = shown.window.scale_factor() as f32;
-            let _ = shown.present(gpu, image, None, None, |view, w, h| {
+            let _ = shown.present(gpu, image, None, None, None, |view, w, h| {
                 let (rect, sub) = viewer::bar(p, gpu, b, view, w, h, scale);
                 drawn_bar = Some(rect);
                 Some(sub)
             });
         } else {
-            let _ = shown.present_frame(gpu, image, None, None);
+            let _ = shown.present_frame(gpu, image, None, None, None);
         }
         self.cursor.set_bar_rect(drawn_bar);
     }
@@ -6112,6 +6185,7 @@ fn run(
         device: None,
     });
     present::set_present(args.present);
+    present::set_reflex(args.reflex);
     present::set_scanned(args.flicker_scan);
     present::set_filters(args.anisotropy, args.filters.clone());
     if let Some(ticks) = args.bench {
@@ -6147,6 +6221,7 @@ fn run(
         sound::set_music(f.panel.settings.music);
         sound::set_early(f.panel.settings.early_sfx);
         present::set_present(f.panel.settings.present);
+        present::set_reflex(f.panel.settings.reflex);
         present::set_filters(f.panel.settings.anisotropy, f.panel.settings.filters());
     }
     // A command-line console (`--power-on` or `--inputs`) boots on a thread of its own too,
@@ -6376,6 +6451,8 @@ fn run(
             f64::from(crt_feel::snap_sim_delay(args.sim_delay)) / TICK_RATE,
         ),
         pending_sample: None,
+        reflex: args.reflex,
+        reflex_frame_id: None,
         live: latency::Live::default(),
         overlay: None,
         overlay_mode: latency::OverlayMode::Off,

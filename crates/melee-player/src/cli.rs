@@ -17,7 +17,8 @@ use crate::session::{
     scale_for,
 };
 use crate::{
-    bench_frames, comm, front, handoff, holds, jit, paced, pacing, pipelines, present, viewer,
+    bench_frames, comm, front, handoff, holds, jit, paced, pacing, pipelines, present, reflex,
+    viewer,
 };
 
 /// The command line.
@@ -34,6 +35,8 @@ pub(crate) struct Args {
     pub(crate) latency_log: Option<String>,
     /// How frames reach the display.
     pub(crate) present: present::Present,
+    /// NVIDIA Reflex low-latency mode (`off`, `on`, or `boost`).
+    pub(crate) reflex: reflex::ReflexMode,
     /// Ticks each controller read is held back before the simulation sees it (0: none).
     pub(crate) added_delay: u32,
     /// Fractional sub-frame simulation delay (0.0 to 0.95 frames) for fine CRT latency matching.
@@ -186,7 +189,7 @@ pub(crate) fn usage() -> String {
         "usage: melee-hd [--p1 NAME] [--p2 NAME] [--p3 NAME] [--p4 NAME] [--stage NAME] [--stocks N] [--minutes N] [--disc ISO] [--replay FILE] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread] [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--bench TICKS [--resize-at TICK:WxH]] [--settings-shot FILE.png [--settings-tab settings|controllers|quick-match|recordings] [--shot-wait FRACTION]]\n\
          characters: {}\n\
          stages: {}\n\
-         latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--added-delay FRAMES] [--audio-exclusive | --audio-asio] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS] [--probe-flash] (tools/latency-probe's square, white while F9 is held)\n\
+         latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--reflex off|on|boost] [--added-delay FRAMES] [--audio-exclusive | --audio-asio] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS] [--probe-flash] (tools/latency-probe's square, white while F9 is held)\n\
          frames: [--high-refresh on|off|interpolate|extrapolate] [--frames-per-tick N (with --bench)]\n\
          filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)] [--screen-filter none|crt|crt-royale|PRESET.slangp]\n\
          debug: [--flicker-scan] captures a presented frame that drops out for one frame\n\
@@ -268,6 +271,7 @@ fn parse_args_from_inner(
         adapter: true,
         latency_log: None,
         present: present::Present::Mailbox,
+        reflex: reflex::ReflexMode::On,
         added_delay: 0,
         sim_delay: 0.0,
         audio_exclusive: false,
@@ -411,6 +415,10 @@ fn parse_args_from_inner(
             "--present" => {
                 a.present = present::Present::parse(&value()?)?;
                 a.given.present = true;
+            }
+            "--reflex" => {
+                a.reflex = reflex::ReflexMode::parse(&value()?)?;
+                a.given.reflex = true;
             }
             "--added-delay" => {
                 let f: u32 = value()?.parse().map_err(|_| "--added-delay 0..=15")?;
@@ -769,6 +777,9 @@ pub(crate) fn settings_of(args: &Args) -> front::Settings {
     if g.present {
         s.present = args.present;
     }
+    if g.reflex {
+        s.reflex = args.reflex;
+    }
     if g.added_delay {
         s.added_delay = args.added_delay;
     }
@@ -833,6 +844,7 @@ pub(crate) fn with_settings(mut a: Args, s: &front::Settings) -> Args {
     a.filters = s.filters();
     a.fast = s.fast_renderer;
     a.present = s.present;
+    a.reflex = s.reflex;
     a.added_delay = s.added_delay;
     a.sim_delay = s.sim_delay;
     a.high_refresh = s.high_refresh;
@@ -1612,5 +1624,28 @@ mod tests {
         let merged = with_settings(bare, &s);
         assert_eq!(merged.disc_speed, Some(DiscSpeed::Drive));
         assert!(!merged.given.disc_speed);
+    }
+
+    #[test]
+    fn reflex_flag_parses_and_merges_with_settings() {
+        assert_eq!(parse(&[]).unwrap().reflex, reflex::ReflexMode::On);
+        assert!(!parse(&[]).unwrap().given.reflex);
+
+        for (arg, expected) in [
+            ("off", reflex::ReflexMode::Off),
+            ("on", reflex::ReflexMode::On),
+            ("boost", reflex::ReflexMode::Boost),
+        ] {
+            let parsed = parse(&["--reflex", arg]).expect("--reflex");
+            assert_eq!(parsed.reflex, expected);
+            assert!(parsed.given.reflex);
+
+            let settings = settings_of(&parsed);
+            assert_eq!(settings.reflex, expected);
+            let merged = with_settings(parse(&[]).unwrap(), &settings);
+            assert_eq!(merged.reflex, expected);
+        }
+
+        assert!(parse(&["--reflex", "turbo"]).is_err());
     }
 }
