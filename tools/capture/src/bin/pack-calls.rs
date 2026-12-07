@@ -255,14 +255,32 @@ impl Drop for StageGuard {
     }
 }
 
-/// Sweeps abandoned staging files for `out` (`{stem}.pack.tmp-*`) while holding `PackLock`.
+/// Returns whether `name` is an abandoned staging file for `out` (`{stem}.pack.tmp-{pid}-{seq}`
+/// with two non-empty decimal fields and no trailing extension), so completed packs whose own
+/// directory stem happens to start with `{stem}.pack.tmp-` are never matched.
+fn is_abandoned_stage_name(out: &Path, name: &str) -> bool {
+    let Some(stem) = out.file_stem() else {
+        return false;
+    };
+    let prefix = format!("{}.pack.tmp-", stem.to_string_lossy());
+    let Some(rest) = name.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Sweeps abandoned staging files for `out` (`{stem}.pack.tmp-{pid}-{seq}`) while holding `PackLock`.
 fn sweep_abandoned_stages(out: &Path) {
     let Some(parent) = out.parent() else { return };
-    let Some(stem) = out.file_stem() else { return };
-    let prefix = format!("{}.pack.tmp-", stem.to_string_lossy());
     if let Ok(entries) = std::fs::read_dir(parent) {
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with(&prefix) {
+            if is_abandoned_stage_name(out, &e.file_name().to_string_lossy()) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -485,5 +503,49 @@ fn main() {
         println!("{} directories unpacked", o.dirs.len());
     } else {
         println!("{} directories packed and verified", o.dirs.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_abandoned_stages_only_removes_exact_pid_seq_stage_files() {
+        let dir =
+            std::env::temp_dir().join(format!("melee-hd-pack-calls-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("foo.pack");
+        let abandoned = dir.join("foo.pack.tmp-42-0");
+        let neighbor_pack = dir.join("foo.pack.tmp-bar.pack");
+        let numeric_neighbor_pack = dir.join("foo.pack.tmp-42-0.pack");
+        let extra_dash = dir.join("foo.pack.tmp-42-0-extra");
+        for p in [
+            &abandoned,
+            &neighbor_pack,
+            &numeric_neighbor_pack,
+            &extra_dash,
+        ] {
+            std::fs::write(p, b"keep").unwrap();
+        }
+        sweep_abandoned_stages(&out);
+        assert!(
+            !abandoned.exists(),
+            "matching abandoned stage must be swept"
+        );
+        assert!(
+            neighbor_pack.exists(),
+            "completed pack with .pack.tmp- stem prefix must survive"
+        );
+        assert!(
+            numeric_neighbor_pack.exists(),
+            "completed pack with numeric .pack.tmp-pid-seq.pack name must survive"
+        );
+        assert!(
+            extra_dash.exists(),
+            "non-matching trailing suffix must survive"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

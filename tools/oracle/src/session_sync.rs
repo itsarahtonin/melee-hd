@@ -327,11 +327,19 @@ pub fn session_sync(args: &[&str]) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    if failure.is_none() && rollback > 0 && rb.checked == 0 && (rb.matches > 0 || tick == 0) {
-        println!(
-            "0 ticks checked (session ended or tick limit reached before rollback {rollback} after {tick} ticks)"
-        );
+    if failure.is_none() && tick == 0 {
+        println!("0 ticks played (nothing checked)");
         return ExitCode::FAILURE;
+    }
+    if failure.is_none() && rollback > 0 {
+        let unchecked = rb.unchecked_matches();
+        if unchecked > 0 {
+            println!(
+                "{unchecked} of {} match(es) had 0 rollback checks (session ended or tick limit reached before rollback {rollback} after {tick} ticks)",
+                rb.matches
+            );
+            return ExitCode::FAILURE;
+        }
     }
     ExitCode::SUCCESS
 }
@@ -363,6 +371,7 @@ pub(crate) struct Rollbacks {
     was_match: bool,
     work_taken: bool,
     pub(crate) match_ticks: Vec<(u64, u64)>,
+    match_checks: Vec<u64>,
     pub(crate) checked: u64,
     pub(crate) matches: u32,
     /// `--shortcut`: the launcher's shortcut checked at each VS match's first tick.
@@ -402,6 +411,7 @@ impl Rollbacks {
             was_match: false,
             work_taken: false,
             match_ticks: Vec::new(),
+            match_checks: Vec::new(),
             checked: 0,
             matches: 0,
             shortcut,
@@ -448,6 +458,7 @@ impl Rollbacks {
         if now_match && (!self.was_match || self.in_scene == 1) {
             self.matches += 1;
             self.match_ticks.push((tick - 1, tick - 1));
+            self.match_checks.push(0);
         }
         if self.shortcut
             && now_match
@@ -534,7 +545,15 @@ impl Rollbacks {
             ));
         }
         self.checked += 1;
+        if let Some(c) = self.match_checks.last_mut() {
+            *c += 1;
+        }
         Ok(())
+    }
+
+    /// Number of entered matches that completed with zero rollback checks.
+    pub(crate) fn unchecked_matches(&self) -> usize {
+        self.match_checks.iter().filter(|&&c| c == 0).count()
     }
 
     /// The straight run's ticks the check has seen.
