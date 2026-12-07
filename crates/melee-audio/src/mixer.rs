@@ -859,8 +859,8 @@ impl Mixer {
 
     /// Advances the mixer's ARAM image, DSP voice decoders, depop sums, aux effects, pending
     /// command list, and `last_out` through all frames logged in `audio.mix` without unpacking
-    /// output PCM into a caller buffer (for replay keyframe build-ahead). Keeps rollback seam and
-    /// rollback statistics untouched.
+    /// output PCM into a caller buffer (for replay keyframe build-ahead). Clears any pending
+    /// rollback seam once at least one frame advances, while keeping rollback statistics untouched.
     pub fn mix_discard(&mut self, audio: &mut Audio, data: &Archives) -> usize {
         let Some(mut log) = audio.mix.take() else {
             return 0;

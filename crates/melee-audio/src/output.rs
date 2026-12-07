@@ -1449,11 +1449,19 @@ fn run_cpal(ring: &Arc<Ring>, ctl: &Arc<Control>, mut first: Option<mpsc::Sender
                         let opts = ctl.options();
                         let same = match cpal_device(&host, &opts) {
                             Ok((_, wanted_name, wanted_id, wanted_pinned)) => {
-                                wanted_pinned == pinned
-                                    && match (&id, &wanted_id) {
-                                        (Some(a), Some(b)) => a == b,
-                                        _ => wanted_name == name,
-                                    }
+                                // On macOS, CoreAudio's default-following AudioUnit reroutes in
+                                // place when the system default output changes; avoid tearing down
+                                // and discarding queued PCM when both current and wanted streams
+                                // are default-following.
+                                if cfg!(target_os = "macos") && !pinned && !wanted_pinned {
+                                    true
+                                } else {
+                                    wanted_pinned == pinned
+                                        && match (&id, &wanted_id) {
+                                            (Some(a), Some(b)) => a == b,
+                                            _ => wanted_name == name,
+                                        }
+                                }
                             }
                             Err(_) => false,
                         };
