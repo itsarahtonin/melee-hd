@@ -1,16 +1,16 @@
-# Builds the player for Linux when a release tag (v*) is pushed and attaches it to the tag's
-# release as melee-hd-linux-x86_64.tar.gz: the program and the GameCube adapter's udev rule. The
-# Windows build (melee-hd.exe) is built and uploaded by hand; this workflow never touches it.
+# Builds the player for Linux and Windows when a release tag (v*) is pushed and attaches them to
+# the tag's release: melee-hd-linux-x86_64.tar.gz (the program and the GameCube adapter's udev
+# rule) and melee-hd.exe (signed via SignPath Foundation when SIGNPATH_ORGANIZATION_ID is
+# configured).
 #
 # A release's builds are profile-guided, and nothing else is (Sarah, 2026-11-21: "PGO off for
-# everything except release builds, in which case PGO mandatory"). The profile is made from the
-# tag's commit on a machine with the disc and a GPU (`cargo run -p dist -- --pgo-profile DIR`,
-# docs/player.md, "Releases"), since the training plays the game and this runner must never have
-# the disc, and uploaded to the tag's (draft) release as pgo-x86_64-unknown-linux-gnu.profdata and
-# .txt before the tag is pushed. This workflow builds with it (`--pgo-use`), which refuses a
-# profile made from another commit, toolchain or crate graph; without the profile it fails and
-# attaches nothing. Once the archive is attached the profile's two files are removed from the
-# release.
+# everything except release builds, in which case PGO mandatory"). Each platform's profile is made
+# from the tag's commit on a machine with the disc and a GPU (`cargo run -p dist -- --pgo-profile
+# DIR`, docs/player.md, "Releases"), since the training plays the game and these runners must never
+# have the disc, and uploaded to the tag's (draft) release as pgo-TARGET.profdata and .txt before
+# the tag is pushed. This workflow builds with it (`--pgo-use`), which refuses a profile made from
+# another commit, toolchain or crate graph; without the profile it fails and attaches nothing. Once
+# each archive/executable is attached the profile's two files are removed from the release.
 #
 # It builds on the oldest Ubuntu runner GitHub offers, so the program needs only that glibc
 # (2.35) and runs on most distributions since 2022; a newer symbol fails the job. It builds as
@@ -39,6 +39,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   PROFILE: pgo-x86_64-unknown-linux-gnu
+  WINDOWS_PROFILE: pgo-x86_64-pc-windows-msvc
 
 jobs:
   linux:
@@ -191,3 +192,150 @@ jobs:
         with:
           name: melee-hd-macos-not-pgo
           path: ${{ runner.temp }}/melee-hd-macos-not-pgo.zip
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fail fast before downloading or building if the git tag disagrees with Cargo.toml's version.
+      - name: Verify tag matches workspace version
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $content = Get-Content -Raw Cargo.toml
+          if ($content -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $ver = $Matches[1]
+          } else {
+            Write-Error 'Could not read workspace.package.version from Cargo.toml'
+            exit 1
+          }
+          if ("v$ver" -ne $env:TAG) {
+            Write-Error "tag $($env:TAG) does not match Cargo.toml workspace.package.version ($ver); bump Cargo.toml and Cargo.lock before tagging"
+            exit 1
+          }
+
+      - name: Toolchain
+        shell: pwsh
+        run: rustup toolchain install
+
+      # The tag's release must hold the Windows PGO profile made from this commit.
+      - name: The PGO profile
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pgoDir = Join-Path $env:RUNNER_TEMP 'pgo'
+          New-Item -ItemType Directory -Force -Path $pgoDir | Out-Null
+          gh release download $env:TAG -D $pgoDir -p "$($env:WINDOWS_PROFILE).profdata" -p "$($env:WINDOWS_PROFILE).txt"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "release $($env:TAG) has no $($env:WINDOWS_PROFILE).profdata and .txt: make them from this commit with cargo run --locked --release -p dist -- --pgo-profile DIR on Windows with the disc and upload them (docs/player.md, Releases); a release's Windows build is never made without PGO"
+            exit 1
+          }
+          Get-Content (Join-Path $pgoDir "$($env:WINDOWS_PROFILE).txt")
+
+      # The dist tool stamps the channel and commit, remaps source paths, and verifies zero leaked paths.
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildDir = Join-Path $env:RUNNER_TEMP 'build'
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $pgoDir = Join-Path $env:RUNNER_TEMP 'pgo'
+            cargo run --locked --release -p dist -- --pgo-use $pgoDir --out $buildDir
+          } else {
+            cargo run --locked --release -p dist -- --out $buildDir
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # SignPath verifies provenance via the uploaded GitHub Actions workflow artifact.
+      - name: Upload unsigned artifact
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event_name == 'push' && 'melee-hd-windows-unsigned' || 'melee-hd-windows-not-pgo' }}
+          path: ${{ runner.temp }}/build/melee-hd.exe
+
+      # Sign official release builds through SignPath Foundation once repository vars/secrets are configured.
+      - name: Sign with SignPath
+        if: ${{ github.event_name == 'push' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: melee-hd
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ${{ runner.temp }}/signed
+
+      - name: Prepare and verify release binary
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $relDir = Join-Path $env:RUNNER_TEMP 'release'
+          New-Item -ItemType Directory -Force -Path $relDir | Out-Null
+          $outExe = Join-Path $relDir 'melee-hd.exe'
+          if ($env:SIGNPATH_ORG) {
+            $signedDir = Join-Path $env:RUNNER_TEMP 'signed'
+            $exe = Get-ChildItem -Path $signedDir -Recurse -Filter 'melee-hd.exe' | Select-Object -First 1
+            if (-not $exe) {
+              $zip = Get-ChildItem -Path $signedDir -Recurse -Filter '*.zip' | Select-Object -First 1
+              if (-not $zip) {
+                Write-Error "No signed melee-hd.exe or zip found in $signedDir"
+                exit 1
+              }
+              $unpacked = Join-Path $env:RUNNER_TEMP 'signed-unpacked'
+              Expand-Archive -Path $zip.FullName -DestinationPath $unpacked -Force
+              $exe = Get-ChildItem -Path $unpacked -Recurse -Filter 'melee-hd.exe' | Select-Object -First 1
+              if (-not $exe) {
+                Write-Error "Signed archive $($zip.Name) did not contain melee-hd.exe"
+                exit 1
+              }
+            }
+            $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+            Write-Host "Authenticode status: $($sig.Status), signer: $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') {
+              Write-Error "Expected Valid Authenticode signature, got $($sig.Status): $($sig.StatusMessage)"
+              exit 1
+            }
+            Copy-Item -Path $exe.FullName -Destination $outExe -Force
+          } else {
+            Write-Host 'SIGNPATH_ORGANIZATION_ID not set; attaching unsigned PGO melee-hd.exe'
+            Copy-Item -Path (Join-Path $env:RUNNER_TEMP 'build\melee-hd.exe') -Destination $outExe -Force
+          }
+
+      - name: Upload signed artifact
+        if: ${{ github.event_name == 'push' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: melee-hd-windows-signed
+          path: ${{ runner.temp }}/release/melee-hd.exe
+
+      - name: Attach to the release
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outExe = Join-Path $env:RUNNER_TEMP 'release\melee-hd.exe'
+          gh release upload $env:TAG $outExe --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release delete-asset $env:TAG "$($env:WINDOWS_PROFILE).profdata" --yes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release delete-asset $env:TAG "$($env:WINDOWS_PROFILE).txt" --yes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

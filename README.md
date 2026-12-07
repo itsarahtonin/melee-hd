@@ -91,6 +91,13 @@ melee-hd aims to be the base other projects build on: `melee-sim` as a documente
 
 [The porting guide](docs/porting.md) describes how a function gets from ssbm-rs into melee-hd and how it is checked; [the architecture](docs/architecture.md) and [the engine notes](docs/engine.md) explain the design, [Melee's own bugs](docs/melee-bugs.md) catalogs the original game's defects melee-hd keeps for exactness, [Slippi's own defects](docs/slippi-bugs.md) those of Slippi it reproduces for exact `.slp` recordings, and [AGENTS.md](AGENTS.md) holds the repository's rules. Two rules matter most: never commit disc images, extracted files, captures or replays (the benchmark matches' replays are the one exception), and never port from nikhilunni/melee's source, which has no license.
 
+## Code signing policy
+
+Official Windows release binaries are built on GitHub-hosted runners from this public repository. Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Roles:** The repository owner (`itsarahtonin`) serves as Author, Reviewer and Approver for all changes and release signing requests.
+- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. The only optional network request is the GitHub Releases update check (`Settings -> Advanced -> Check for updates`, which can be turned off at any time); it performs a read-only request for the latest release tag and transmits no personal, system or telemetry data.
+
 ## License and legal
 
 melee-hd's code is offered under GPL-3.0-or-later; see [LICENSE](LICENSE). Parts are ported from or follow Dolphin (GPL-2.0-or-later), as their file headers say.
