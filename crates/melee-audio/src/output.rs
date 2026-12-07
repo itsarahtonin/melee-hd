@@ -19,11 +19,13 @@
 //! is still dropped. How long the ring had been dry when a long tick's samples came (its load
 //! took the host longer than the ring held) is reported ([`OutputStats::dry`]), so the player
 //! moves Melee's clock on by it rather than drop that much of the song later. The device's own
-//! buffer is as small as the
-//! backend allows: on Windows the player talks to WASAPI directly ([`wasapi`]), asking for the
-//! audio engine's smallest period (`IAudioClient3`, often 2 to 3 ms where the driver allows it,
-//! else the standard 10 ms), or with [`OutputOptions::exclusive`] the device itself in exclusive
-//! mode; elsewhere, and if that fails, it goes through cpal with buffers of about 5 ms.
+//! buffer is as small as the backend allows: on Windows the player talks to WASAPI directly
+//! ([`wasapi`]), asking for the audio engine's smallest period (`IAudioClient3`, often 2 to 3 ms
+//! where the driver allows it, else the standard 10 ms) and draining pushed samples directly into
+//! the shared endpoint buffer on a push event (keeping one period plus adaptive margin queued
+//! instead of two full periods behind a separate ring), or with [`OutputOptions::exclusive`] the
+//! device itself in exclusive mode; elsewhere, and if that fails, it goes through cpal asking for
+//! a power-of-two buffer near 2.7 ms (falling back to 5 ms, then the device's default).
 //!
 //! **Decision: the output follows the device (2026-11-14).** The device used to be picked once
 //! at the start, and when it went away (headphones unplugged) the output's thread ended or
@@ -200,6 +202,9 @@ struct Ring {
     /// A restart asked for while a device may be playing ([`Ring::ask_restart`]): the device's
     /// callback makes it.
     restart_asked: AtomicBool,
+    /// Lock-free Win32 push-event waker for direct WASAPI shared mode.
+    #[cfg(windows)]
+    push_wake: wasapi::PushWake,
     meters: Meters,
 }
 
@@ -214,6 +219,8 @@ impl Ring {
             cutoff_gen: AtomicU64::new(0),
             gain: AtomicU32::new(1.0f32.to_bits()),
             restart_asked: AtomicBool::new(false),
+            #[cfg(windows)]
+            push_wake: wasapi::PushWake::new(),
             meters: Meters::default(),
         }
     }
@@ -255,7 +262,9 @@ impl Ring {
     /// callback makes it. A device that answered late, its stream started, plays the newest
     /// samples, not those queued while it didn't answer.
     fn ask_restart(&self) {
-        self.restart_asked.store(true, Ordering::Release);
+        self.restart_asked.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        self.push_wake.notify();
     }
 
     /// Marks every sample currently queued in the ring as abandoned (for replay handoffs and
@@ -286,9 +295,11 @@ impl Ring {
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |k| {
                 (k <= w).then_some(0)
             });
-        // Publish the completed even generation (Release) so a consumer observing it also sees
-        // both the updated `cutoff` and cleared `keep`.
-        self.cutoff_gen.fetch_add(1, Ordering::Release);
+        // Publish the completed even generation (SeqCst) so a consumer observing it also sees
+        // both the updated `cutoff` and cleared `keep`, and wakes immediately if waiting.
+        self.cutoff_gen.fetch_add(1, Ordering::SeqCst);
+        #[cfg(windows)]
+        self.push_wake.notify();
     }
 
     /// Whether `discard_queued` marked queued samples that the audio callback has not yet
@@ -346,7 +357,7 @@ impl Ring {
             let next = (restart_gen << HEAD_BITS) | (((w + n) as u64) & HEAD_MASK);
             if self
                 .head_and_gen
-                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::Acquire)
                 .is_err()
             {
                 if whole && n > 0 {
@@ -360,8 +371,12 @@ impl Ring {
             }
         } else {
             // Live push: advance `head` unconditionally while preserving any concurrent restart
-            // generation increment in the high 16 bits.
-            self.head_and_gen.fetch_add(n as u64, Ordering::AcqRel);
+            // generation increment in the high 16 bits (`SeqCst` pairs with `push_wake` arming).
+            self.head_and_gen.fetch_add(n as u64, Ordering::SeqCst);
+        }
+        if n > 0 {
+            #[cfg(windows)]
+            self.push_wake.notify();
         }
         m.overflowed.fetch_add(samples.len() - n, Ordering::Relaxed);
         Some(n)
@@ -609,6 +624,18 @@ impl Resampler {
         }
     }
 
+    #[inline]
+    fn step_gain(&mut self, target_gain: f32) {
+        if self.gain != target_gain {
+            let d = target_gain - self.gain;
+            if d.abs() <= self.gain_step {
+                self.gain = target_gain;
+            } else {
+                self.gain += self.gain_step * d.signum();
+            }
+        }
+    }
+
     fn try_prime(&mut self, w: usize, r: usize, start: usize, held: bool, meters: &Meters) -> bool {
         if self.primed || self.fade_out_rem > 0 || w - r < start {
             return false;
@@ -768,14 +795,7 @@ impl Resampler {
         let target_gain = ring.gain();
         let mut silent_in_loop = 0usize;
         for _ in 0..frames {
-            if self.gain != target_gain {
-                let d = target_gain - self.gain;
-                if d.abs() <= self.gain_step {
-                    self.gain = target_gain;
-                } else {
-                    self.gain += self.gain_step * d.signum();
-                }
-            }
+            self.step_gain(target_gain);
             // If a cutoff/restart fade-out just reached silence mid-callback and enough new audio
             // is already queued, re-prime immediately instead of idling the rest of the callback.
             if !self.primed && self.fade_out_rem == 0 && self.try_prime(w, r, start, held, meters) {
@@ -901,6 +921,452 @@ impl Resampler {
         let err = (self.low as f64 - target as f64) / f64::from(RATE);
         self.low = usize::MAX;
         self.nudge = (2.0 * err).clamp(-MAX_NUDGE, MAX_NUDGE);
+    }
+}
+
+/// Target device queue depth (in device frames) for push-woken direct shared mode: one engine
+/// period plus the current adaptive margin, clamped to `[period.min(buffer), buffer]`.
+#[cfg(any(windows, test))]
+fn direct_queue_cap(period: u32, buffer: u32, device_rate: u32, margin_src: usize) -> u32 {
+    let period = period.max(1).min(buffer);
+    let margin_frames = ((margin_src as u64 * u64::from(device_rate)).div_ceil(u64::from(RATE)))
+        .min(u64::from(u32::MAX)) as u32;
+    period.saturating_add(margin_frames).min(buffer)
+}
+
+/// Exact count of device frames that can be linearly resampled from `avail_src` source samples at
+/// `(frac, step)` without hitting `w - r < 2` or `ran_dry`.
+#[cfg(any(windows, test))]
+fn playable_frames(avail_src: usize, frac: f64, step: f64, cap: usize) -> usize {
+    if avail_src < 2 || cap == 0 || !step.is_finite() || step <= 0.0 {
+        return 0;
+    }
+    let k1 = (((avail_src - 1) as f64 - frac) / step).ceil();
+    let k2 = (((avail_src + 1) as f64 - frac) / step).ceil() - 1.0;
+    let raw = k1.min(k2);
+    if raw <= 0.0 {
+        return 0;
+    }
+    let mut k = (raw as usize).min(cap);
+    while k > 0 {
+        let last_pos = frac + (k - 1) as f64 * step;
+        let end_pos = frac + k as f64 * step;
+        if last_pos < (avail_src - 1) as f64 - 1e-9 && end_pos < (avail_src + 1) as f64 - 1e-9 {
+            break;
+        }
+        k -= 1;
+    }
+    k
+}
+
+/// Pre-computed direct write plan for one wake of push-woken WASAPI shared mode, sized before
+/// calling `IAudioRenderClient::GetBuffer(plan.frames)`.
+#[cfg(any(windows, test))]
+struct DirectPlan {
+    frames: u32,
+    fade_out_frames: usize,
+    audio_frames: usize,
+    w: usize,
+    r: usize,
+    step: f64,
+    held: bool,
+    prime_after_fade: bool,
+    start_direct: usize,
+    period_src: usize,
+    padding_before: u32,
+}
+
+/// Push-woken direct shared-mode scheduler driving a [`Resampler`] straight into an endpoint
+/// buffer. Collapses the two-stage (`Ring` + 2-period device) buffer into one combined queue of
+/// `1 period + adaptive margin`, draining pushed samples immediately when woken by `push_event`
+/// or `wasapi_event`.
+#[cfg(any(windows, test))]
+struct DirectShared {
+    resampler: Resampler,
+    device_rate: u32,
+    period: u32,
+    buffer: u32,
+    /// Producer `head` last observed so each push is measured once and `has_work` does not spin.
+    last_seen_head: usize,
+    /// Device frames known to remain queued after the previous wake, used to distinguish true
+    /// engine starvation from a normal empty-after-exact-pull boundary.
+    last_padding_after_write: u32,
+}
+
+#[cfg(any(windows, test))]
+impl DirectShared {
+    fn try_new(
+        ring: Arc<Ring>,
+        device_rate: u32,
+        period: u32,
+        buffer: u32,
+        initial_padding: u32,
+    ) -> Result<Self, String> {
+        let last_seen_head = ring.tail.load(Ordering::Acquire);
+        let resampler = Resampler::try_new(ring, device_rate)?;
+        Ok(Self {
+            resampler,
+            device_rate,
+            period: period.max(1),
+            buffer: buffer.max(1),
+            last_seen_head,
+            last_padding_after_write: initial_padding,
+        })
+    }
+
+    fn queue_cap(&self) -> u32 {
+        direct_queue_cap(
+            self.period,
+            self.buffer,
+            self.device_rate,
+            self.resampler.margin,
+        )
+    }
+
+    /// Whether `Ring` has actionable work (a new push, cutoff, restart, or pending fade-out with
+    /// buffer room). Called with `SeqCst` loads right after arming `push_wake`; because `plan()`
+    /// always advances `last_seen_head` to `w`, this returns `false` until the producer publishes
+    /// new state, so the render thread never spins.
+    #[cfg(windows)]
+    fn has_work(&self, padding: u32) -> bool {
+        let ring = &self.resampler.ring;
+        if ring.restart_asked.load(Ordering::SeqCst) {
+            return true;
+        }
+        let g = ring.cutoff_gen.load(Ordering::SeqCst);
+        if g & 1 == 0 && g != self.resampler.cutoff_gen {
+            return true;
+        }
+        if ring.head(Ordering::SeqCst) != self.last_seen_head {
+            return true;
+        }
+        self.resampler.fade_out_rem > 0 && padding < self.buffer
+    }
+
+    /// Plans how many device frames to write on this wake without running dry.
+    fn plan(
+        &mut self,
+        padding: u32,
+        rem_in_period: u32,
+        on_wasapi_event: bool,
+        elapsed_periods: u32,
+    ) -> DirectPlan {
+        let ring = Arc::clone(&self.resampler.ring);
+        let meters = &ring.meters;
+        meters.callback_frames.store(self.period, Ordering::Relaxed);
+        if ring.restart_asked.swap(false, Ordering::Acquire) {
+            let pre_gen = ring.cutoff_gen.load(Ordering::Acquire) & !1;
+            ring.restart();
+            self.resampler.cutoff_gen = pre_gen;
+            if self.resampler.primed && self.resampler.last_out != [0.0; 2] {
+                self.resampler.fade_out_rem = self.resampler.fade_len;
+            }
+            self.resampler.frac = 0.0;
+            self.resampler.reset_filter();
+            self.resampler.primed = false;
+            self.resampler.skip_rem = 0;
+            self.resampler.dry = None;
+            self.resampler.silent = 0.0;
+            self.resampler.need_fade_in = true;
+            self.last_seen_head = ring.tail.load(Ordering::Relaxed);
+        }
+
+        // Snapshot `(cutoff_gen, head, cutoff, keep)` under the even/odd seqlock on `cutoff_gen`.
+        let mut snapshot = None;
+        for _ in 0..8 {
+            let g1 = ring.cutoff_gen.load(Ordering::Acquire);
+            if g1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let w = ring.head(Ordering::Acquire);
+            let cutoff = ring.cutoff.load(Ordering::Acquire);
+            let keep = ring.keep.load(Ordering::Acquire);
+            let g2 = ring.cutoff_gen.load(Ordering::Acquire);
+            if g1 == g2 {
+                snapshot = Some((g1, w, cutoff, keep));
+                break;
+            }
+        }
+        let Some((cutoff_gen, w, cutoff, keep)) = snapshot else {
+            if self.resampler.primed && self.resampler.last_out != [0.0; 2] {
+                self.resampler.fade_out_rem = self.resampler.fade_len;
+            }
+            self.resampler.primed = false;
+            self.resampler.frac = 0.0;
+            self.resampler.reset_filter();
+            self.resampler.skip_rem = 0;
+            self.resampler.need_fade_in = true;
+            let fade_space = self.buffer.saturating_sub(padding) as usize;
+            let fade_out_frames = self.resampler.fade_out_rem.min(fade_space);
+            self.last_padding_after_write = padding;
+            return DirectPlan {
+                frames: fade_out_frames as u32,
+                fade_out_frames,
+                audio_frames: 0,
+                w: 0,
+                r: ring.tail.load(Ordering::Relaxed),
+                step: self.resampler.step,
+                held: false,
+                prime_after_fade: false,
+                start_direct: 0,
+                period_src: 0,
+                padding_before: padding,
+            };
+        };
+
+        let mut r = ring.tail.load(Ordering::Relaxed);
+        let mut tail_dirty = false;
+        if cutoff_gen != self.resampler.cutoff_gen {
+            let cutoff = cutoff.min(w);
+            self.resampler.cutoff_gen = cutoff_gen;
+            if self.resampler.primed && self.resampler.last_out != [0.0; 2] {
+                self.resampler.fade_out_rem = self.resampler.fade_len;
+            }
+            r = r.max(cutoff);
+            tail_dirty = true;
+            self.resampler.frac = 0.0;
+            self.resampler.reset_filter();
+            self.resampler.primed = false;
+            self.resampler.skip_rem = 0;
+            self.resampler.dry = None;
+            self.resampler.silent = 0.0;
+            self.resampler.need_fade_in = true;
+            meters.silent.store(0, Ordering::Relaxed);
+            self.last_seen_head = self.last_seen_head.max(r);
+        }
+
+        let held = r < keep;
+        let step = if held {
+            self.resampler.step
+        } else {
+            self.resampler.step * (1.0 + self.resampler.nudge)
+        };
+        let period_src = ((f64::from(self.period) * step).ceil() as usize).saturating_add(1);
+        self.resampler.need = period_src;
+
+        // Detect true device starvation at engine period boundaries and accumulate dry time.
+        if on_wasapi_event {
+            let consumed_needed = elapsed_periods.max(1).saturating_mul(self.period);
+            let device_starved = padding == 0 && self.last_padding_after_write < consumed_needed;
+            if self.resampler.primed && device_starved {
+                let silent_frames =
+                    consumed_needed.saturating_sub(self.last_padding_after_write) as usize;
+                meters.underruns.fetch_add(1, Ordering::Relaxed);
+                self.resampler.margin = (self.resampler.margin + MARGIN_STEP).min(MARGIN_MAX);
+                self.resampler.calm = 0;
+                if w - r < 2 {
+                    self.resampler.primed = false;
+                    self.resampler.frac = 0.0;
+                    self.resampler.reset_filter();
+                    self.resampler.skip_rem = 0;
+                    self.resampler.last_out = [0.0; 2];
+                    self.resampler.fade_out_rem = 0;
+                    self.resampler.need_fade_in = true;
+                    self.resampler.dry = Some(silent_frames);
+                    let prev = self.resampler.silent as u32;
+                    self.resampler.silent += silent_frames as f64 * step;
+                    let now = self.resampler.silent as u32;
+                    meters.silent.store(now, Ordering::Relaxed);
+                    meters
+                        .silent_total
+                        .fetch_add(now.saturating_sub(prev) as usize, Ordering::Relaxed);
+                } else {
+                    // Consumer preemption or just-arrived late tick while Ring already has audio:
+                    // margin is already bumped; fade back in cleanly from silence without idling.
+                    self.resampler.last_out = [0.0; 2];
+                    self.resampler.fade_out_rem = 0;
+                    self.resampler.fade_in_rem = self.resampler.fade_len;
+                }
+            } else if !self.resampler.primed
+                && let Some(d) = &mut self.resampler.dry
+            {
+                let silent_frames = consumed_needed as usize;
+                *d += silent_frames;
+                let prev = self.resampler.silent as u32;
+                self.resampler.silent += silent_frames as f64 * step;
+                let now = self.resampler.silent as u32;
+                meters.silent.store(now, Ordering::Relaxed);
+                meters
+                    .silent_total
+                    .fetch_add(now.saturating_sub(prev) as usize, Ordering::Relaxed);
+            }
+        }
+        self.last_padding_after_write = padding;
+
+        let start_direct = period_src
+            .saturating_add(self.resampler.margin)
+            .saturating_add(TICK)
+            .min(CAPACITY - 1);
+        let mut skipped = false;
+        if !held && w - r > start_direct.saturating_add(TOO_LONG) {
+            meters
+                .dropped
+                .fetch_add(w - start_direct - r, Ordering::Relaxed);
+            r = w - start_direct;
+            tail_dirty = true;
+            skipped = true;
+            self.resampler.frac = 0.0;
+            self.resampler.reset_filter();
+            if self.resampler.primed {
+                self.resampler.skip_from = self.resampler.last_out;
+                self.resampler.skip_rem = self.resampler.fade_len;
+            }
+            meters.skips.fetch_add(1, Ordering::Relaxed);
+            self.last_seen_head = self.last_seen_head.max(r);
+        }
+
+        // Measure total push-to-pull latency (`Ring_before + padding + rem_in_period`) once per
+        // tick push so the rate controller holds `L == period + margin` across every phase.
+        let new_push = w > self.last_seen_head;
+        if self.resampler.primed && !held && !skipped && new_push {
+            let ring_before = self.last_seen_head.saturating_sub(r);
+            let device_and_phase_src =
+                (f64::from(padding.saturating_add(rem_in_period)) * step).floor() as usize;
+            let total_latency_src = ring_before.saturating_add(device_and_phase_src);
+            self.resampler.low = self.resampler.low.min(total_latency_src);
+        }
+        self.last_seen_head = w;
+
+        self.resampler.try_prime(w, r, start_direct, held, meters);
+
+        let queue_cap = self.queue_cap();
+        let avail_space = queue_cap.saturating_sub(padding) as usize;
+        let mut fade_out_frames = 0usize;
+        let mut audio_frames = 0usize;
+        let mut prime_after_fade = false;
+
+        if self.resampler.fade_out_rem > 0 {
+            let fade_space = (self.buffer.saturating_sub(padding) as usize).max(avail_space);
+            fade_out_frames = self.resampler.fade_out_rem.min(fade_space);
+            let rem_space = avail_space.saturating_sub(fade_out_frames);
+            if fade_out_frames == self.resampler.fade_out_rem
+                && !self.resampler.primed
+                && w - r >= start_direct
+                && rem_space > 0
+            {
+                prime_after_fade = true;
+                audio_frames = playable_frames(w - r, 0.0, step, rem_space);
+            }
+        } else if self.resampler.primed && avail_space > 0 {
+            audio_frames = playable_frames(w - r, self.resampler.frac, step, avail_space);
+        }
+
+        if tail_dirty {
+            ring.tail.store(r, Ordering::Release);
+        }
+
+        DirectPlan {
+            frames: (fade_out_frames + audio_frames) as u32,
+            fade_out_frames,
+            audio_frames,
+            w,
+            r,
+            step,
+            held,
+            prime_after_fade,
+            start_direct,
+            period_src,
+            padding_before: padding,
+        }
+    }
+
+    /// Emits exactly `plan.frames` device samples (using the exact linear resampler) into `put`.
+    fn emit(&mut self, plan: &DirectPlan, mut put: impl FnMut([f32; 2])) {
+        if plan.frames == 0 {
+            return;
+        }
+        let ring = Arc::clone(&self.resampler.ring);
+        let meters = &ring.meters;
+        let target_gain = ring.gain();
+        let mut r = plan.r;
+        let w = plan.w;
+        let step = plan.step;
+
+        for _ in 0..plan.fade_out_frames {
+            self.resampler.step_gain(target_gain);
+            let s = if self.resampler.fade_out_rem > 0 {
+                self.resampler.fade_out_rem -= 1;
+                let k = self.resampler.fade_out_rem as f32 / self.resampler.fade_len as f32;
+                [
+                    self.resampler.last_out[0] * k,
+                    self.resampler.last_out[1] * k,
+                ]
+            } else {
+                self.resampler.last_out = [0.0; 2];
+                [0.0; 2]
+            };
+            if self.resampler.fade_out_rem == 0 {
+                self.resampler.last_out = [0.0; 2];
+            }
+            put(s);
+        }
+
+        if plan.prime_after_fade {
+            self.resampler
+                .try_prime(w, r, plan.start_direct, plan.held, meters);
+        }
+
+        for _ in 0..plan.audio_frames {
+            self.resampler.step_gain(target_gain);
+            let s = if self.resampler.primed && w - r >= 2 {
+                let (a, b) = match &mut self.resampler.down_lp {
+                    Some(lp) => lp.pair(&ring, r),
+                    None => (ring.get(r), ring.get(r + 1)),
+                };
+                let t = self.resampler.frac as f32;
+                self.resampler.frac += step;
+                while self.resampler.frac >= 1.0 && r < w {
+                    self.resampler.frac -= 1.0;
+                    r += 1;
+                    if let Some(lp) = &mut self.resampler.down_lp {
+                        lp.advance(&ring, r, w);
+                    }
+                }
+                let mut g = self.resampler.gain;
+                if self.resampler.fade_in_rem > 0 {
+                    let k =
+                        1.0 - (self.resampler.fade_in_rem as f32 / self.resampler.fade_len as f32);
+                    g *= k;
+                    self.resampler.fade_in_rem -= 1;
+                }
+                let mut out = [
+                    (a[0] + (b[0] - a[0]) * t) * g,
+                    (a[1] + (b[1] - a[1]) * t) * g,
+                ];
+                if self.resampler.skip_rem > 0 {
+                    let k = self.resampler.skip_rem as f32 / (self.resampler.fade_len + 1) as f32;
+                    out = [
+                        self.resampler.skip_from[0] * k + out[0] * (1.0 - k),
+                        self.resampler.skip_from[1] * k + out[1] * (1.0 - k),
+                    ];
+                    self.resampler.skip_rem -= 1;
+                }
+                self.resampler.last_out = out;
+                out
+            } else {
+                self.resampler.last_out = [0.0; 2];
+                [0.0; 2]
+            };
+            put(s);
+        }
+
+        if self.resampler.primed && plan.audio_frames > 0 {
+            self.resampler.calm += plan.audio_frames;
+            if self.resampler.calm >= 60 * 4 * self.resampler.window {
+                self.resampler.margin = (self.resampler.margin - MARGIN_STEP).max(MARGIN);
+                self.resampler.calm = 0;
+            }
+            self.resampler.window_left =
+                self.resampler.window_left.saturating_sub(plan.audio_frames);
+            if self.resampler.window_left == 0 {
+                self.resampler.need = plan.period_src;
+                self.resampler.adjust();
+            }
+        }
+
+        ring.tail.store(r, Ordering::Release);
+        self.last_padding_after_write = plan.padding_before.saturating_add(plan.frames);
     }
 }
 
@@ -1511,7 +1977,28 @@ fn cpal_device(
     Ok((d, name, id, false))
 }
 
-/// A device through cpal, shared, with buffers of about 5 ms where it allows that.
+/// Ordered `cpal::BufferSize::Fixed` candidates for Linux PipeWire/ALSA, macOS CoreAudio, and
+/// Windows fallback: prefer a power-of-two quantum near ~2.7 ms (128 frames at 44.1/48 kHz, 256 at
+/// 88.2/96 kHz), then the conservative 5 ms target (`sample_rate / 200`), clamped to the device's
+/// advertised `[min, max]` range and deduplicated.
+fn cpal_buffer_candidates(sample_rate: u32, supported: &cpal::SupportedBufferSize) -> Vec<u32> {
+    let cpal::SupportedBufferSize::Range { min, max } = *supported else {
+        return Vec::new();
+    };
+    let low_latency = (sample_rate / 375).max(1).next_power_of_two();
+    let fallback_5ms = (sample_rate / 200).max(1);
+    let mut out = Vec::with_capacity(2);
+    for want in [low_latency, fallback_5ms] {
+        let clamped = want.clamp(min, max);
+        if !out.contains(&clamped) {
+            out.push(clamped);
+        }
+    }
+    out
+}
+
+/// A device through cpal, shared, requesting a low-latency power-of-two buffer near 2.7 ms where
+/// supported (falling back to ~5 ms, then the device's default).
 fn open_cpal(
     device: &cpal::Device,
     ring: &Arc<Ring>,
@@ -1547,14 +2034,6 @@ fn open_cpal(
             config.sample_rate, config.channels
         ));
     }
-    let want = config.sample_rate / 200;
-    let buffer = match supported.buffer_size() {
-        cpal::SupportedBufferSize::Range { min, max } => Some(want.clamp(*min, *max)),
-        cpal::SupportedBufferSize::Unknown => None,
-    };
-    if let Some(n) = buffer {
-        config.buffer_size = cpal::BufferSize::Fixed(n);
-    }
     let format = supported.sample_format();
     let build = |config: &cpal::StreamConfig| match format {
         cpal::SampleFormat::I8 => stream::<i8>(device, config, ring, control),
@@ -1567,9 +2046,18 @@ fn open_cpal(
         cpal::SampleFormat::F64 => stream::<f64>(device, config, ring, control),
         other => Err(format!("unsupported audio sample format: {other:?}")),
     };
-    let (stream, buffer) = match build(&config) {
-        Ok(s) => (s, buffer),
-        Err(_) => {
+    let candidates = cpal_buffer_candidates(config.sample_rate, supported.buffer_size());
+    let mut opened = None;
+    for n in candidates {
+        config.buffer_size = cpal::BufferSize::Fixed(n);
+        if let Ok(s) = build(&config) {
+            opened = Some((s, Some(n)));
+            break;
+        }
+    }
+    let (stream, buffer) = match opened {
+        Some(o) => o,
+        None => {
             config.buffer_size = cpal::BufferSize::Default;
             (build(&config)?, None)
         }
@@ -2785,6 +3273,322 @@ mod tests {
         assert!(
             !out.alive(),
             "Output::alive() must become false once the worker thread exits"
+        );
+    }
+
+    /// Simulates push-woken direct WASAPI shared mode (`DirectShared`) for `seconds` of 60 Hz
+    /// game pushes (up to `jitter` µs late) against periodic engine pulls of `period` device
+    /// frames at `device_rate` starting at `phase_us` offset, returning
+    /// `(stats, device_underruns, mean_ring_ms, mean_total_push_to_pull_ms)`.
+    fn simulate_direct(
+        device_rate: u32,
+        period: u32,
+        buffer: u32,
+        phase_us: u64,
+        jitter: u64,
+        seconds: u64,
+    ) -> (OutputStats, u32, f64, f64) {
+        let ring = Arc::new(Ring::new());
+        let mut direct = DirectShared::try_new(
+            ring.clone(),
+            device_rate,
+            period,
+            buffer,
+            period.min(buffer),
+        )
+        .unwrap();
+        let per_tick = 32_000.0 / 59.94;
+        let mut pushed = 0.0f64;
+        let mut rng = 0x9E37_79B9u32 ^ (period.wrapping_mul(2654435761)) ^ (phase_us as u32);
+        let mut late = |max: u64| {
+            if max == 0 {
+                return 0;
+            }
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            u64::from(rng >> 8) % (max + 1)
+        };
+        let period_us = f64::from(period) * 1e6 / f64::from(device_rate);
+        let mut padding = period.min(buffer);
+        let mut device_underruns = 0u32;
+        let mut last_pull_us = 0.0f64;
+        let (mut tick, mut pull) = (0u64, 1u64);
+        let mut tick_at = 0u64;
+        let mut pull_at = phase_us.max(1);
+        let (mut ring_sum, mut total_sum, mut n) = (0.0f64, 0.0f64, 0u32);
+
+        while tick_at < seconds * 1_000_000 {
+            if tick_at <= pull_at {
+                let now_us = tick_at as f64;
+                let elapsed_us = (now_us - last_pull_us).clamp(0.0, period_us);
+                let rem_in_period = period
+                    .saturating_sub(((elapsed_us * f64::from(device_rate)) / 1e6).floor() as u32);
+                let ring_before = ring.head(Ordering::Relaxed) - ring.tail.load(Ordering::Relaxed);
+                let k = ((pushed + per_tick) as usize) - pushed as usize;
+                ring.push(&tone(k, pushed as usize), false);
+                pushed += per_tick;
+
+                if tick_at > seconds * 500_000 {
+                    let ring_ms = ring_before as f64 * 1000.0 / f64::from(RATE);
+                    let dev_ms =
+                        f64::from(padding + rem_in_period) * 1000.0 / f64::from(device_rate);
+                    ring_sum += ring_ms;
+                    total_sum += ring_ms + dev_ms;
+                    n += 1;
+                }
+
+                // Push event wakes the render thread immediately on every tick push (measuring
+                // exact push-to-pull latency and draining straight into WASAPI up to `queue_cap`).
+                let plan = direct.plan(padding, rem_in_period, false, 0);
+                if plan.frames > 0 {
+                    let mut emitted = 0u32;
+                    direct.emit(&plan, |_| emitted += 1);
+                    assert_eq!(emitted, plan.frames);
+                    padding = padding.checked_add(plan.frames).unwrap();
+                    assert!(padding <= buffer, "overfilled device buffer");
+                }
+
+                tick += 1;
+                tick_at = tick * 16_667 + late(jitter);
+            } else {
+                // WASAPI engine pulls one period of frames.
+                if direct.resampler.primed && padding < period {
+                    device_underruns += 1;
+                }
+                padding = padding.saturating_sub(period);
+                last_pull_us = pull_at as f64;
+                let plan = direct.plan(padding, period, true, 1);
+                if plan.frames > 0 {
+                    let mut emitted = 0u32;
+                    direct.emit(&plan, |_| emitted += 1);
+                    assert_eq!(emitted, plan.frames);
+                    padding = padding.checked_add(plan.frames).unwrap();
+                    assert!(padding <= buffer, "overfilled device buffer");
+                }
+                pull += 1;
+                pull_at = phase_us + (pull as f64 * period_us) as u64;
+            }
+        }
+        (
+            ring.stats(),
+            device_underruns,
+            ring_sum / f64::from(n),
+            total_sum / f64::from(n),
+        )
+    }
+
+    /// On a 10 ms-locked WASAPI shared engine (480 frames @ 48 kHz, 1056-frame buffer),
+    /// push-woken direct fills collapse the ring+device queue from ~32 ms down to ~12-14 ms
+    /// across both worst-case tick/engine phases without underruns under 1.5 ms jitter.
+    #[test]
+    fn direct_shared_10ms_locked_collapses_latency_without_underruns() {
+        for phase_us in [10, 3_333, 6_667, 9_990] {
+            let (stats, dev_underruns, ring_ms, total_ms) =
+                simulate_direct(48_000, 480, 1056, phase_us, 1_500, 30);
+            assert_eq!(dev_underruns, 0, "phase {phase_us} us: device underran");
+            assert_eq!(stats.underruns, 0, "phase {phase_us} us: reported underrun");
+            assert_eq!(stats.skips, 0, "phase {phase_us} us: skipped backlog");
+            assert!(
+                ring_ms < 1.5,
+                "phase {phase_us} us: ring_ms={ring_ms:.2} should drain straight to WASAPI"
+            );
+            assert!(
+                total_ms < 14.5,
+                "phase {phase_us} us: total push-to-pull latency {total_ms:.2} ms exceeded 14.5 ms"
+            );
+        }
+    }
+
+    /// On low-latency `IAudioClient3` endpoints (2.67 ms @ 48 kHz and 2.0 ms @ 96 kHz),
+    /// push-woken direct mode stays well under 10 ms total with zero underruns under 1.5 ms jitter.
+    #[test]
+    fn direct_shared_low_latency_client3_stays_sub_10ms() {
+        for (rate, period, buffer, max_ms) in [
+            (48_000, 128, 256, 7.5),
+            (96_000, 192, 384, 7.0),
+            (44_100, 441, 970, 14.5),
+        ] {
+            let (stats, dev_underruns, ring_ms, total_ms) =
+                simulate_direct(rate, period, buffer, 500, 1_500, 30);
+            assert_eq!(dev_underruns, 0, "{rate}/{period}: device underran");
+            assert_eq!(stats.underruns, 0, "{rate}/{period}: reported underrun");
+            assert_eq!(stats.skips, 0, "{rate}/{period}: skipped");
+            assert!(
+                total_ms < max_ms,
+                "{rate}/{period}: total push-to-pull latency {total_ms:.2} ms (ring {ring_ms:.2} ms) >= {max_ms:.2} ms"
+            );
+        }
+    }
+
+    /// On a 96 kHz / 2 ms endpoint, consumer preemption or short tick underruns bump the adaptive
+    /// margin (keeping healthy endpoints at the 2 ms floor), a long stall reverts its bump, and a
+    /// minute of calm playback decays the margin back down.
+    #[test]
+    fn direct_shared_96khz_2ms_adaptive_margin_recovers_and_decays() {
+        let ring = Arc::new(Ring::new());
+        let mut direct = DirectShared::try_new(ring.clone(), 96_000, 192, 384, 192).unwrap();
+        assert_eq!(direct.queue_cap(), 384);
+        assert_eq!(direct.resampler.margin, MARGIN);
+
+        // Prime with 2 ticks of tone.
+        ring.push(&tone(2 * TICK, 0), false);
+        let plan = direct.plan(0, 192, true, 1);
+        assert!(direct.resampler.primed);
+        assert_eq!(plan.frames, 384);
+        direct.emit(&plan, |_| {});
+        assert_eq!(ring.stats().underruns, 0);
+
+        // 1. Consumer preemption: 3 periods elapsed (576 frames needed) with only 384 queued
+        // while Ring still holds samples -> bumps margin, arms fade-in, keeps playing.
+        let plan = direct.plan(0, 192, true, 3);
+        assert_eq!(ring.stats().underruns, 1);
+        assert_eq!(direct.resampler.margin, MARGIN + MARGIN_STEP);
+        assert!(direct.resampler.primed);
+        assert_eq!(direct.resampler.fade_in_rem, direct.resampler.fade_len);
+        assert_eq!(plan.frames, 384);
+        let mut resumed = Vec::new();
+        direct.emit(&plan, |s| resumed.push(s));
+        assert!(
+            resumed[0][0].abs() < 1e-4,
+            "preemption recovery should fade in from 0, got {:?}",
+            resumed[0]
+        );
+
+        // 2. Drain Ring completely and starve for > 2 ticks (a host stall): underrun bumps margin
+        // transiently, then re-priming after > 2 ticks reverts that stall's bump.
+        let margin_before_stall = direct.resampler.margin;
+        ring.tail
+            .store(ring.head(Ordering::Relaxed), Ordering::Release);
+        let _ = direct.plan(0, 192, true, 3); // drains last_padding_after_write=384 -> starved
+        assert!(!direct.resampler.primed);
+        assert_eq!(direct.resampler.margin, margin_before_stall + MARGIN_STEP);
+        for _ in 0..25 {
+            // 25 * 2 ms = 50 ms > 2 ticks of silence
+            let p = direct.plan(0, 192, true, 1);
+            assert_eq!(p.frames, 0);
+        }
+        assert!(ring.silent_total() >= Duration::from_millis(45));
+        ring.push(&tone(3 * TICK, 10_000), false);
+        let p = direct.plan(0, 192, false, 0);
+        assert!(direct.resampler.primed);
+        assert_eq!(
+            direct.resampler.margin, margin_before_stall,
+            "stall > 2 ticks must not permanently raise margin"
+        );
+        direct.emit(&p, |_| {});
+
+        // 3. 60 seconds of calm playback decays `margin_before_stall` back down to `MARGIN`.
+        let mut cursor = 20_000usize;
+        for _ in 0..30_500 {
+            if ring.head(Ordering::Relaxed) - ring.tail.load(Ordering::Relaxed) < TICK {
+                ring.push(&tone(TICK, cursor), false);
+                cursor += TICK;
+            }
+            let p = direct.plan(192, 192, true, 1);
+            direct.emit(&p, |_| {});
+        }
+        assert_eq!(
+            direct.resampler.margin, MARGIN,
+            "margin should decay back to floor after 60 s calm"
+        );
+    }
+
+    /// `DirectShared` honors `push_long` without skips and handles `discard_queued` with an
+    /// immediate `tail` advance (`has_pending_discard() == false`) plus clickless fade-out/in.
+    #[test]
+    fn direct_shared_discard_queued_and_long_tick_behavior() {
+        let ring = Arc::new(Ring::new());
+        let mut direct = DirectShared::try_new(ring.clone(), 48_000, 480, 1056, 480).unwrap();
+
+        // Queue a 1.5 s long tick of +0.5 and verify zero skips and bounded device writes.
+        ring.push(&vec![[16_384i16, 16_384i16]; 48_000], true);
+        let p = direct.plan(0, 480, true, 1);
+        assert_eq!(p.frames, direct.queue_cap());
+        assert_eq!(ring.stats().skips, 0);
+        let mut pre = Vec::new();
+        direct.emit(&p, |s| pre.push(s));
+        assert!((pre.last().unwrap()[0] - 0.5).abs() < 1e-3);
+
+        // Discard queued old timeline and push new timeline (-0.5).
+        ring.discard_queued();
+        assert!(ring.has_pending_discard());
+        ring.push(&vec![[-16_384i16, -16_384i16]; 4 * TICK], false);
+
+        let p = direct.plan(96, 480, true, 1);
+        assert!(
+            !ring.has_pending_discard(),
+            "direct plan must advance tail immediately to clear pending discard"
+        );
+        assert!(p.fade_out_frames > 0 && p.audio_frames > 0);
+        let mut transition = Vec::new();
+        direct.emit(&p, |s| transition.push(s));
+        let fade_len = direct.resampler.fade_len;
+        assert!(transition[fade_len - 1][0].abs() < 1e-4);
+        assert!(transition[fade_len..].iter().all(|s| s[0] <= 1e-4));
+        assert!((transition.last().unwrap()[0] - (-0.5)).abs() < 1e-3);
+    }
+
+    /// Verifies `direct_queue_cap` sizing across standard/low-latency endpoints and confirms
+    /// `playable_frames` never exhausts `Ring` across sub-32 kHz through 96 kHz device rates.
+    #[test]
+    fn direct_queue_cap_and_playable_frames_edge_cases() {
+        assert_eq!(direct_queue_cap(480, 1056, 48_000, MARGIN), 576);
+        assert_eq!(direct_queue_cap(128, 256, 48_000, MARGIN), 224);
+        assert_eq!(direct_queue_cap(192, 384, 96_000, MARGIN), 384);
+        assert_eq!(direct_queue_cap(441, 970, 44_100, MARGIN), 530);
+        assert_eq!(direct_queue_cap(480, 1056, 48_000, MARGIN_MAX), 1056);
+        assert_eq!(direct_queue_cap(480, 200, 48_000, MARGIN), 200);
+
+        for device_rate in [8_000u32, 16_000, 32_000, 44_100, 48_000, 96_000] {
+            let step = f64::from(RATE) / f64::from(device_rate);
+            for avail in 0..=40 {
+                for frac in [0.0, 0.25, 0.5, 0.99] {
+                    let k = playable_frames(avail, frac, step, 1024);
+                    // Simulate stepping `k` frames and ensure every frame has `r + 1 < avail`
+                    // and never ends in `ran_dry`.
+                    let mut r = 0usize;
+                    let mut f = frac;
+                    for _ in 0..k {
+                        assert!(
+                            r + 1 < avail,
+                            "rate={device_rate} avail={avail} frac={frac} k={k}: r={r} overflow"
+                        );
+                        f += step;
+                        while f >= 1.0 && r < avail {
+                            f -= 1.0;
+                            r += 1;
+                        }
+                        assert!(
+                            f < 1.0,
+                            "rate={device_rate} avail={avail} frac={frac} k={k}: hit ran_dry"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `cpal_buffer_candidates` prefers a power-of-two ~2.7 ms quantum, falls back to 5 ms,
+    /// respects `[min, max]` constraints, and deduplicates clamped values.
+    #[test]
+    fn cpal_buffer_candidates_prefers_low_latency_pow2_with_5ms_fallback() {
+        let range = |min, max| cpal::SupportedBufferSize::Range { min, max };
+        assert_eq!(
+            cpal_buffer_candidates(48_000, &range(14, 4096)),
+            vec![128, 240]
+        );
+        assert_eq!(
+            cpal_buffer_candidates(44_100, &range(14, 4096)),
+            vec![128, 220]
+        );
+        assert_eq!(
+            cpal_buffer_candidates(96_000, &range(14, 8192)),
+            vec![256, 480]
+        );
+        assert_eq!(cpal_buffer_candidates(48_000, &range(256, 4096)), vec![256]);
+        assert_eq!(cpal_buffer_candidates(48_000, &range(32, 96)), vec![96]);
+        assert_eq!(
+            cpal_buffer_candidates(48_000, &cpal::SupportedBufferSize::Unknown),
+            Vec::<u32>::new()
         );
     }
 }

@@ -2,10 +2,12 @@
 //! which cpal can't ask for. Shared, the stream asks the audio engine for its smallest period
 //! (`IAudioClient3::InitializeSharedAudioStream`, available since Windows 10 where the driver
 //! supports it, often 2 to 3 ms), else the engine's current period if another program holds it,
-//! else the standard 10 ms; it keeps two periods queued on the device. Exclusive, it takes the
-//! device itself at its smallest period, in a format the device plays natively, and no other
+//! else the standard 10 ms; it wakes on either the engine's period event or a lock-free push
+//! event when the game pushes samples, draining directly into the device buffer up to one period
+//! plus adaptive margin instead of keeping two periods behind a separate ring. Exclusive, it takes
+//! the device itself at its smallest period, in a format the device plays natively, and no other
 //! program's sound plays until it lets go. A thread of its own, raised to the multimedia
-//! scheduler's "Pro Audio" class, fills the device's buffer at each period's event.
+//! scheduler's "Pro Audio" class, drives the device's buffer.
 //!
 //! The thread keeps the device: the system tells it of every device added, removed or changed
 //! and of a new default (`IMMNotificationClient`), and when the device it plays on is no longer
@@ -13,13 +15,15 @@
 //! (`AUDCLNT_E_DEVICE_INVALIDATED` once it's unplugged, or its events stop), it opens the right
 //! one and plays on.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use cpal::Sample as _;
 use cpal::traits::{DeviceTrait, HostTrait};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, PROPERTYKEY, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_SHAREMODE_EXCLUSIVE,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE, EDataFlow, ERole,
@@ -35,12 +39,15 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
-    WaitForSingleObject,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, implement, w};
 
-use super::{Control, First, Info, OutputOptions, Player, Resampler, Ring, Started, first_device};
+use super::{
+    Control, DirectPlan, DirectShared, First, Info, MARGIN, OutputOptions, Player, Resampler, Ring,
+    Started, direct_queue_cap, first_device,
+};
 
 /// RAII guard for COM initialization on the audio thread: calls `CoUninitialize` only when
 /// `CoInitializeEx` succeeded.
@@ -66,6 +73,63 @@ impl Drop for EventHandle {
         unsafe {
             let _ = CloseHandle(self.0);
         }
+    }
+}
+
+/// Lock-free Win32 auto-reset event used to wake the WASAPI shared render loop as soon as
+/// samples (or a discard/restart) are published to `Ring`, without calling `SetEvent` unless the
+/// consumer explicitly armed `waiting` before sleeping.
+pub(super) struct PushWake {
+    event: Option<EventHandle>,
+    waiting: AtomicBool,
+}
+
+// SAFETY: a Win32 event `HANDLE` can be signaled (`SetEvent`) and waited on
+// (`WaitForMultipleObjects`) across threads; `EventHandle` closes it once when `Ring` drops.
+unsafe impl Send for PushWake {}
+unsafe impl Sync for PushWake {}
+
+impl PushWake {
+    pub(super) fn new() -> Self {
+        // SAFETY: creating an unnamed auto-reset event with default security attributes.
+        let event = unsafe { CreateEventW(None, false, false, None).ok().map(EventHandle) };
+        Self {
+            event,
+            waiting: AtomicBool::new(false),
+        }
+    }
+
+    /// Signals the waiting render loop if it armed `waiting`. Called from the producer right
+    /// after publishing `head`, `cutoff_gen`, or `restart_asked` with `SeqCst` ordering.
+    #[inline]
+    pub(super) fn notify(&self) {
+        if self.waiting.swap(false, Ordering::SeqCst)
+            && let Some(ev) = &self.event
+        {
+            // SAFETY: `ev.0` is a valid event `HANDLE` owned by `self` until `Ring` drops.
+            unsafe {
+                let _ = SetEvent(ev.0);
+            }
+        }
+    }
+
+    /// Arms push-wake notification before the consumer re-checks `Ring` and enters
+    /// `WaitForMultipleObjects`.
+    #[inline]
+    pub(super) fn arm(&self) {
+        self.waiting.store(true, Ordering::SeqCst);
+    }
+
+    /// Clears push-wake notification after waking or skipping sleep.
+    #[inline]
+    pub(super) fn disarm(&self) {
+        self.waiting.store(false, Ordering::Relaxed);
+    }
+
+    /// Raw Win32 event handle for `WaitForMultipleObjects`, if creation succeeded.
+    #[inline]
+    pub(super) fn handle(&self) -> Option<HANDLE> {
+        self.event.as_ref().map(|e| e.0)
     }
 }
 
@@ -896,10 +960,16 @@ impl Device {
             let freq = clock.GetFrequency().map_err(err("the clock's rate"))?;
             let hns = client.GetStreamLatency().unwrap_or(0);
             let period = period.max(1);
-            let queue = buffer.min(2 * period);
+            let queue = direct_queue_cap(period, buffer, format.rate, MARGIN);
             // Prime silence and start the stream as part of opening so failures fall back from
-            // exclusive -> shared or WASAPI -> cpal before publishing `opened`.
-            let first = if exclusive { buffer } else { queue };
+            // exclusive -> shared or WASAPI -> cpal before publishing `opened`. Shared mode primes
+            // one period instead of two so push-woken direct fills start without an extra period
+            // of initial silence queued ahead of the first tick.
+            let first = if exclusive {
+                buffer
+            } else {
+                period.min(buffer)
+            };
             render
                 .GetBuffer(first)
                 .map_err(err("the device's buffer"))?;
@@ -942,7 +1012,7 @@ impl Device {
                 if self.exclusive {
                     "one period".to_owned()
                 } else {
-                    format!("{} samples", self.queue)
+                    format!("push-woken direct, {} samples target", self.queue)
                 },
                 self.buffer,
                 rate,
@@ -978,13 +1048,13 @@ impl Device {
             if control.stopping() {
                 return Ok(());
             }
-            let mut resampler = Resampler::try_new(ring.clone(), self.format.rate)?;
             let freq = self.freq;
             let mut qpc = 0;
             let _ = QueryPerformanceFrequency(&mut qpc);
             let rate = f64::from(self.format.rate);
             let mut written = self.initial_written;
-            let exit = {
+            let exit = if self.exclusive {
+                let mut resampler = Resampler::try_new(ring.clone(), self.format.rate)?;
                 let mut task = 0;
                 let _mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task)
                     .ok()
@@ -1041,14 +1111,7 @@ impl Device {
                             break LoopExit::Lost;
                         }
                     }
-                    let frames = if self.exclusive {
-                        self.buffer
-                    } else {
-                        match self.client.GetCurrentPadding() {
-                            Ok(p) => self.queue.saturating_sub(p),
-                            Err(e) => break LoopExit::Error("the device's queue", e),
-                        }
-                    };
+                    let frames = self.buffer;
                     if frames == 0 {
                         continue;
                     }
@@ -1082,6 +1145,178 @@ impl Device {
                         break LoopExit::Error("the device's buffer", e);
                     }
                     written += u64::from(frames);
+                }
+            } else {
+                // Push-woken direct shared mode: wake on either `wasapi_event` or `push_event`,
+                // draining `Ring` straight into `IAudioRenderClient` up to `1 period + margin`.
+                let mut direct = DirectShared::try_new(
+                    ring.clone(),
+                    self.format.rate,
+                    self.period,
+                    self.buffer,
+                    self.initial_written.min(u64::from(u32::MAX)) as u32,
+                )?;
+                let mut task = 0;
+                let _mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task)
+                    .ok()
+                    .map(MmcssGuard);
+                let mut last_fallback_poll = std::time::Instant::now();
+                let mut last_wasapi_event = std::time::Instant::now();
+                let period_secs = f64::from(self.period) / rate;
+                let mut on_wasapi_event = false;
+                let mut elapsed_periods = 0u32;
+                const WATCHDOG: Duration = Duration::from_secs(2);
+                const WAIT_PUSH_EVENT: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+                loop {
+                    if control.stopping() {
+                        break LoopExit::Stop;
+                    }
+                    #[cfg(test)]
+                    if control.failed() {
+                        break LoopExit::TestFailed;
+                    }
+                    if watch.reopen.swap(false, Ordering::Acquire) {
+                        break LoopExit::DeviceChanged;
+                    }
+                    if watch.is_dead()
+                        && (control.recheck.swap(false, Ordering::AcqRel)
+                            || (!listening
+                                && last_fallback_poll.elapsed() >= Duration::from_secs(1)))
+                    {
+                        last_fallback_poll = std::time::Instant::now();
+                        let cur_opts = control.options();
+                        let wanted_id = endpoint(enumerator, &cur_opts).map(|e| e.1);
+                        if cur_opts.exclusive != self.options.exclusive
+                            || wanted_id.as_deref() != Ok(self.id.as_str())
+                        {
+                            break LoopExit::DeviceChanged;
+                        }
+                    }
+                    if control.lost.swap(false, Ordering::Relaxed) {
+                        break LoopExit::Lost;
+                    }
+                    if !on_wasapi_event && last_wasapi_event.elapsed() >= WATCHDOG {
+                        break LoopExit::Lost;
+                    }
+
+                    let mut padding = match self.client.GetCurrentPadding() {
+                        Ok(p) => p,
+                        Err(e) => break LoopExit::Error("the device's queue", e),
+                    };
+                    // If `wasapi_event` fired concurrently with a push wake, consume it now and
+                    // re-read `padding` so `padding` and `last_wasapi_event` stay consistent.
+                    if !on_wasapi_event && WaitForSingleObject(self.event.0, 0) == WAIT_OBJECT_0 {
+                        let elapsed = last_wasapi_event.elapsed();
+                        last_wasapi_event = std::time::Instant::now();
+                        elapsed_periods =
+                            (elapsed.as_secs_f64() / period_secs).round().max(1.0) as u32;
+                        on_wasapi_event = true;
+                        padding = match self.client.GetCurrentPadding() {
+                            Ok(p) => p,
+                            Err(e) => break LoopExit::Error("the device's queue", e),
+                        };
+                    }
+
+                    let rem_in_period = if on_wasapi_event {
+                        self.period
+                    } else {
+                        let elapsed_frames =
+                            (last_wasapi_event.elapsed().as_secs_f64() * rate) as u32;
+                        self.period.saturating_sub(elapsed_frames)
+                    };
+                    let plan =
+                        direct.plan(padding, rem_in_period, on_wasapi_event, elapsed_periods);
+                    on_wasapi_event = false;
+                    elapsed_periods = 0;
+
+                    if plan.frames > 0 {
+                        let padding_secs = f64::from(padding) / rate;
+                        let mut held_secs = padding_secs + f64::from(rem_in_period) / rate;
+                        let (mut position, mut at) = (0, 0);
+                        if self.clock.GetPosition(&mut position, Some(&mut at)).is_ok() && freq > 0
+                        {
+                            let pos_frames = (position as f64 * rate / freq as f64).round() as u64;
+                            let min_written = pos_frames.saturating_add(u64::from(padding));
+                            if written < min_written {
+                                written = min_written;
+                            }
+                            let mut now = 0;
+                            let since = if QueryPerformanceCounter(&mut now).is_ok() && qpc > 0 {
+                                (now as f64 / qpc as f64 - at as f64 / 1e7).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            let clock_held =
+                                written as f64 / rate - position as f64 / freq as f64 - since;
+                            held_secs = clock_held.max(padding_secs);
+                        }
+                        let d = Duration::from_secs_f64(held_secs.max(0.0)) + self.stream_latency;
+                        direct.resampler.ring.meters.device(d);
+
+                        let data = match self.render.GetBuffer(plan.frames) {
+                            Ok(p) => p,
+                            Err(e) => break LoopExit::Error("the device's buffer", e),
+                        };
+                        let ch = self.format.channels;
+                        let flags =
+                            if write_direct(&mut direct, &plan, data, ch, self.format.sample) {
+                                0
+                            } else {
+                                AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+                            };
+                        if let Err(e) = self.render.ReleaseBuffer(plan.frames, flags) {
+                            break LoopExit::Error("the device's buffer", e);
+                        }
+                        written += u64::from(plan.frames);
+                    }
+
+                    let padding_now = padding.saturating_add(plan.frames);
+                    if let Some(push_handle) = ring.push_wake.handle() {
+                        ring.push_wake.arm();
+                        if direct.has_work(padding_now) {
+                            ring.push_wake.disarm();
+                            continue;
+                        }
+                        let handles = [self.event.0, push_handle];
+                        let wait = WaitForMultipleObjects(&handles, false, 200);
+                        ring.push_wake.disarm();
+                        match wait {
+                            WAIT_OBJECT_0 => {
+                                let elapsed = last_wasapi_event.elapsed();
+                                last_wasapi_event = std::time::Instant::now();
+                                elapsed_periods =
+                                    (elapsed.as_secs_f64() / period_secs).round().max(1.0) as u32;
+                                on_wasapi_event = true;
+                            }
+                            WAIT_PUSH_EVENT => {}
+                            WAIT_TIMEOUT => {
+                                if let Err(e) = self.client.GetCurrentPadding() {
+                                    break LoopExit::Error("the device's queue", e);
+                                }
+                            }
+                            _ => {
+                                break LoopExit::Lost;
+                            }
+                        }
+                    } else {
+                        match WaitForSingleObject(self.event.0, 200) {
+                            WAIT_OBJECT_0 => {
+                                let elapsed = last_wasapi_event.elapsed();
+                                last_wasapi_event = std::time::Instant::now();
+                                elapsed_periods =
+                                    (elapsed.as_secs_f64() / period_secs).round().max(1.0) as u32;
+                                on_wasapi_event = true;
+                            }
+                            WAIT_TIMEOUT => {
+                                if let Err(e) = self.client.GetCurrentPadding() {
+                                    break LoopExit::Error("the device's queue", e);
+                                }
+                            }
+                            _ => {
+                                break LoopExit::Lost;
+                            }
+                        }
+                    }
                 }
             };
             let _ = self.client.Stop();
@@ -1131,6 +1366,37 @@ unsafe fn write(
     true
 }
 
+/// Fills `plan.frames` frames of `channels` samples at `data` from `DirectShared` using
+/// unaligned-safe writes into potentially uninitialized WASAPI buffer memory.
+///
+/// # Safety
+/// `data` points at `plan.frames * channels * sample.bytes()` writable bytes.
+unsafe fn write_direct(
+    direct: &mut DirectShared,
+    plan: &DirectPlan,
+    data: *mut u8,
+    channels: usize,
+    sample: Sample,
+) -> bool {
+    let frames = plan.frames as usize;
+    if data.is_null() || frames == 0 || channels == 0 {
+        return false;
+    }
+    let Some(total_bytes) = frames
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(usize::from(sample.bytes())))
+    else {
+        return false;
+    };
+    // SAFETY: `data` is non-null and points at `total_bytes` writable bytes; `MaybeUninit<u8>` has
+    // alignment 1 and does not require the backing WASAPI packet memory to be initialized.
+    let out = unsafe {
+        std::slice::from_raw_parts_mut(data.cast::<std::mem::MaybeUninit<u8>>(), total_bytes)
+    };
+    write_uninit_with(out, channels, sample, |put| direct.emit(plan, put));
+    true
+}
+
 /// Fills an uninitialized raw byte buffer of `frames` frames of `channels` samples in `sample`'s
 /// native-endian format, with no alignment or prior initialization requirement on `out`.
 fn write_uninit(
@@ -1140,10 +1406,20 @@ fn write_uninit(
     channels: usize,
     sample: Sample,
 ) {
+    write_uninit_with(out, channels, sample, |put| resampler.fill(frames, put));
+}
+
+/// Encodes stereo `f32` samples produced by `emit` into an uninitialized raw WASAPI byte buffer.
+fn write_uninit_with(
+    out: &mut [std::mem::MaybeUninit<u8>],
+    channels: usize,
+    sample: Sample,
+    emit: impl FnOnce(&mut dyn FnMut([f32; 2])),
+) {
     let bytes = usize::from(sample.bytes());
     let frame_bytes = channels.max(1) * bytes;
     let mut it = out.chunks_exact_mut(frame_bytes);
-    resampler.fill(frames, |s| {
+    let mut encode = |s: [f32; 2]| {
         if let Some(frame) = it.next() {
             for (c, slot) in frame.chunks_exact_mut(bytes).enumerate() {
                 let v = match (channels, c) {
@@ -1176,7 +1452,8 @@ fn write_uninit(
                 }
             }
         }
-    });
+    };
+    emit(&mut encode);
 }
 
 #[cfg(test)]
@@ -1261,5 +1538,70 @@ mod tests {
             let v = i32::from_ne_bytes(b);
             assert_eq!(v & 0xFF, 0, "24-in-32 low padding byte must be zeroed");
         }
+    }
+
+    #[test]
+    fn push_wake_signals_wait_for_multiple_objects_only_when_armed() {
+        let ring = Arc::new(Ring::new());
+        let push_handle = ring.push_wake.handle().expect("Win32 push event");
+        // SAFETY: creating a local auto-reset event for `WaitForMultipleObjects` testing.
+        let wasapi_ev = EventHandle(unsafe { CreateEventW(None, false, false, None).unwrap() });
+        let handles = [wasapi_ev.0, push_handle];
+        const WAIT_PUSH: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+
+        // Pushing while unarmed must NOT signal the Win32 event.
+        ring.push(&[[100, -100]; 64], false);
+        assert_eq!(
+            unsafe { WaitForMultipleObjects(&handles, false, 0) },
+            WAIT_TIMEOUT,
+            "unarmed push must not signal push_event"
+        );
+
+        // Arming and pushing from another thread wakes `WaitForMultipleObjects` on `push_event`.
+        ring.push_wake.arm();
+        let producer_ring = Arc::clone(&ring);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            producer_ring.push(&[[200, -200]; 64], false);
+        });
+        let w = unsafe { WaitForMultipleObjects(&handles, false, 2000) };
+        ring.push_wake.disarm();
+        t.join().unwrap();
+        assert_eq!(
+            w, WAIT_PUSH,
+            "push must wake WaitForMultipleObjects on push_event"
+        );
+
+        // `discard_queued` and `ask_restart` also wake an armed consumer immediately.
+        ring.push_wake.arm();
+        ring.discard_queued();
+        assert_eq!(
+            unsafe { WaitForMultipleObjects(&handles, false, 100) },
+            WAIT_PUSH,
+            "discard_queued must wake push_event"
+        );
+        ring.push_wake.disarm();
+
+        ring.push_wake.arm();
+        ring.ask_restart();
+        assert_eq!(
+            unsafe { WaitForMultipleObjects(&handles, false, 100) },
+            WAIT_PUSH,
+            "ask_restart must wake push_event"
+        );
+        ring.push_wake.disarm();
+
+        // When both `wasapi_event` and `push_event` are signaled, index 0 (`wasapi_event`) wins.
+        ring.push_wake.arm();
+        ring.push(&[[300, -300]; 32], false);
+        unsafe {
+            let _ = SetEvent(wasapi_ev.0);
+        }
+        assert_eq!(
+            unsafe { WaitForMultipleObjects(&handles, false, 100) },
+            WAIT_OBJECT_0,
+            "wasapi_event must take priority over push_event when both are signaled"
+        );
+        ring.push_wake.disarm();
     }
 }
