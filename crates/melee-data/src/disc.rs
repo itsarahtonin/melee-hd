@@ -334,12 +334,28 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
                 .checked_add(num)
                 .ok_or_else(|| invalid("NFS LBA sector count overflow"))?;
         }
-        // Also preflight NFS companion files (`htk.bin` and `hif_000000.nfs`) nonblockingly so a
-        // Unix FIFO at either companion path never hangs `nod::DiscReader::new`.
-        if let Some(dir) = path.parent() {
-            for companion in ["htk.bin", "hif_000000.nfs"] {
-                let p = dir.join(companion);
-                if p != path {
+        // Also preflight NFS companion files (`../code/htk.bin`, `htk.bin`, and `hif_*.nfs`
+        // members) in the canonical image directory nonblockingly so a Unix FIFO at any companion
+        // path never hangs `nod::DiscReader::new`.
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(dir) = canon.parent() {
+            let mut companions = Vec::new();
+            if let Some(parent) = dir.parent() {
+                companions.push(parent.join("code").join("htk.bin"));
+            }
+            companions.push(dir.join("htk.bin"));
+            companions.push(dir.join("hif_000000.nfs"));
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten().take(64) {
+                    let name = e.file_name();
+                    let s = name.to_string_lossy();
+                    if s.starts_with("hif_") && s.ends_with(".nfs") {
+                        companions.push(e.path());
+                    }
+                }
+            }
+            for p in companions {
+                if p != canon && p != path {
                     match open_regular_disc_file(&p) {
                         Ok(_) => {}
                         Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
