@@ -50,13 +50,13 @@ use crate::power::Run;
 mod screens;
 pub use screens::Screens;
 
-/// Ticks between keyframes: a seek runs at most this many with the state-only pass before each
-/// stretch it draws.
-pub const KEYFRAME_TICKS: u64 = 150;
-/// The most keyframes kept (about 1.9 MB each with their mixers' own ARAM pages, so about
-/// 240 MB): past it every other one goes and they're twice as far apart (a replay longer than
-/// 5:20 keeps them 300 ticks apart, one longer than 10:40 600).
-pub const MAX_KEYFRAMES: usize = 128;
+/// Ticks between keyframes (10 s at 60 fps): a seek runs at most this many with the state-only
+/// pass before each stretch it draws.
+pub const KEYFRAME_TICKS: u64 = 600;
+/// The most keyframes kept (about 1.5–1.9 MB each with their mixers' own ARAM pages, so under
+/// ~60 MB at most): past it every other one goes and they're twice as far apart (a replay longer
+/// than 5:10 keeps them 1,200 ticks apart, one longer than 10:20 2,400).
+pub const MAX_KEYFRAMES: usize = 32;
 /// The ticks before a seek's target drawn without being shown ([`Viewer::begin_seek`]).
 pub const WARM_FRAMES: u64 = 10;
 /// Ticks between the states a rewind keeps ([`Rewind`]).
@@ -195,11 +195,16 @@ impl Keyframes {
         if self.find(tick).is_ok() {
             return;
         }
+        let mixer = s.sound.as_ref().map(crate::sound::Sound::keep);
+        let log = mixer
+            .is_some()
+            .then(|| s.game().audio.mix.clone())
+            .flatten();
         self.insert(Keyframe {
             tick,
             run: s.run.clone(),
-            mixer: s.sound.as_ref().map(crate::sound::Sound::keep),
-            log: s.game().audio.mix.clone(),
+            mixer,
+            log,
         });
     }
 
@@ -287,9 +292,12 @@ impl Ahead {
             return None;
         }
         let Run::Match(_) = &s.run else { return None };
-        let mut run = s.run.clone();
-        run.game_mut().audio.mix = s.game().audio.mix.clone();
         let mixer = s.sound.as_ref().map(crate::sound::Sound::keep);
+        let mut run = s.run.clone();
+        run.game_mut().audio.mix = mixer
+            .is_some()
+            .then(|| s.game().audio.mix.clone())
+            .flatten();
         let fp = s.fp;
         let end_frame = s
             .cli
@@ -432,8 +440,11 @@ fn build(
             let k = Keyframe {
                 tick,
                 run: run.clone(),
+                log: mixer
+                    .is_some()
+                    .then(|| run.game().audio.mix.clone())
+                    .flatten(),
                 mixer: mixer.clone(),
-                log: run.game().audio.mix.clone(),
             };
             if tx.send(Made::Keyframe(Box::new(k))).is_err() {
                 return;
@@ -1896,10 +1907,103 @@ mod tests {
         };
         assert_eq!(seek.done(), 0.25);
         assert_eq!(Seek { at: 1100, ..seek }.done(), 1.0);
-        // At most the most kept from the first tick to the end, every 150 ticks or twice that.
-        assert_eq!(interval(127 * 150), 150);
-        assert_eq!(interval(128 * 150), 300);
-        assert_eq!(interval(40_000), 600);
+        // At most `MAX_KEYFRAMES` kept from the first tick to the end, every `KEYFRAME_TICKS` or
+        // twice that.
+        assert_eq!(interval(31 * KEYFRAME_TICKS), KEYFRAME_TICKS);
+        assert_eq!(interval(32 * KEYFRAME_TICKS), KEYFRAME_TICKS * 2);
+        assert_eq!(interval(40_000), KEYFRAME_TICKS * 4);
+    }
+
+    #[test]
+    fn keyframes_bound_count_and_memory_across_replay_lengths() {
+        for end in [
+            1,
+            7_200,
+            12_068,
+            15_576,
+            (MAX_KEYFRAMES as u64 - 1) * KEYFRAME_TICKS,
+            MAX_KEYFRAMES as u64 * KEYFRAME_TICKS,
+            28_800,
+            54_000,
+            216_000,
+        ] {
+            let every = interval(end);
+            assert!(every >= KEYFRAME_TICKS && every.is_multiple_of(KEYFRAME_TICKS));
+            let count = end / every + 1;
+            assert!(
+                count <= MAX_KEYFRAMES as u64,
+                "end {end}: interval {every} yields {count} > {MAX_KEYFRAMES} keyframes"
+            );
+        }
+
+        // Every benchmark replay stays at the base 10 s interval with <= 26 keyframes (4x fewer
+        // than the old 150-tick / 128-cap layout).
+        for name in [
+            "fox-fox-fd.slp",
+            "fox-marth-bf.slp",
+            "fox-marth-fd.slp",
+            "fox-marth-ps.slp",
+            "ganon-captain-fd.slp",
+            "ics-peach-ps.slp",
+        ] {
+            let s = dummy_session(bench_replay(name), None);
+            let v = Viewer::new(&s).expect("viewer");
+            let end = v.end();
+            let every = v.keyframes.every();
+            let count = end / every + 1;
+            assert_eq!(every, KEYFRAME_TICKS, "{name}: end {end}");
+            assert!(
+                count <= 26 && count <= MAX_KEYFRAMES as u64,
+                "{name}: end {end}, count {count}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyframes_thinning_preserves_tick_zero_and_strictly_bounds_len() {
+        let mut k = Keyframes::new(KEYFRAME_TICKS, MAX_KEYFRAMES);
+        let frame = |tick| Keyframe {
+            tick,
+            run: dummy(),
+            mixer: None,
+            log: None,
+        };
+        let mut tick = 0;
+        while tick <= 54_000 {
+            if k.wants(tick) {
+                k.insert(frame(tick));
+            }
+            assert!(
+                k.len() <= MAX_KEYFRAMES,
+                "tick {tick}: len {} > {MAX_KEYFRAMES}",
+                k.len()
+            );
+            assert_eq!(k.at_or_before(0).map(|f| f.tick), Some(0));
+            let nearest = k.at_or_before(tick).expect("tick 0").tick;
+            assert!(
+                tick - nearest < k.every(),
+                "tick {tick}: nearest {nearest} further than every {}",
+                k.every()
+            );
+            let kept: Vec<u64> = k.ticks().collect();
+            assert!(kept.windows(2).all(|w| w[0] < w[1]));
+            assert!(kept.iter().all(|&t| t.is_multiple_of(k.every())));
+            assert!(k.bytes(STATE_BYTES) <= MAX_KEYFRAMES * STATE_BYTES);
+            tick += KEYFRAME_TICKS;
+        }
+        assert_eq!(k.every(), KEYFRAME_TICKS * 4);
+    }
+
+    #[test]
+    fn keyframes_keep_omits_mix_log_when_unmixed() {
+        let mut s = dummy_session(bench_replay("fox-fox-fd.slp"), None);
+        s.game_mut().audio.mix = Some(melee_sim::audio::mix::MixLog::default());
+        let mut k = Keyframes::new(KEYFRAME_TICKS, MAX_KEYFRAMES);
+        k.keep(0, &s);
+        let kf = k.at_or_before(0).expect("kept keyframe");
+        assert!(kf.mixer.is_none());
+        assert!(kf.log.is_none());
+        assert_eq!(k.bytes(STATE_BYTES), STATE_BYTES);
     }
 
     #[test]
