@@ -1,6 +1,6 @@
 # Lets the person at the computer open a GameCube controller adapter (Nintendo's WUP-028,
-# Mayflash in Wii U mode, or the Input Integrity Lossless Adapter), so melee-hd can read it.
-# Install it once, then unplug the adapter and plug it in again:
+# Mayflash in Wii U mode, or the Input Integrity Lossless Adapter in lag-test mode), so
+# melee-hd can read it. Install it once, then unplug the adapter and plug it in again:
 #
 #   sudo cp 51-melee-hd-gcadapter.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules

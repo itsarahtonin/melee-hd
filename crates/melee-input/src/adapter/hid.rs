@@ -49,17 +49,6 @@ impl Drop for OpenManager {
     }
 }
 
-/// An opened `IOHIDDevice`, closed on drop unless disarmed (handed to [`Hid`]).
-struct OpenDevice(Option<CFRetained<IOHIDDevice>>);
-
-impl Drop for OpenDevice {
-    fn drop(&mut self) {
-        if let Some(device) = self.0.take() {
-            device.close(kIOHIDOptionsTypeNone);
-        }
-    }
-}
-
 /// The adapter opened through the HID driver.
 pub struct Hid {
     device: CFRetained<IOHIDDevice>,
@@ -98,45 +87,68 @@ impl Hid {
         let mut all = vec![std::ptr::null::<c_void>(); count as usize];
         // SAFETY: room for every value; the set holds IOHIDDevices, retained while it lives.
         unsafe { devices.values(all.as_mut_ptr()) };
-        let first = NonNull::new(all[0].cast_mut().cast::<IOHIDDevice>()).ok_or("no device")?;
-        // SAFETY: an IOHIDDevice from the set, retained here to outlive it.
-        let device = unsafe { CFRetained::retain(first) };
-        let r = device.open(kIOHIDOptionsTypeNone);
-        if r != kIOReturnSuccess {
-            return Err(format!("it wouldn't open the adapter ({})", code(r)));
-        }
-        let mut open_device = OpenDevice(Some(device));
         let run_loop = CFRunLoop::current().ok_or("the thread has no run loop")?;
         // SAFETY: CoreFoundation's constant, set before any program code runs.
         let mode = unsafe { kCFRunLoopDefaultMode }.ok_or("no default run loop mode")?;
-        let device = open_device.0.take().unwrap();
-        let state = NonNull::from(Box::leak(Box::new(State {
-            buffer: [0; MAX_REPORT],
-            reports: VecDeque::with_capacity(KEPT),
-            removed: false,
-        })));
-        // SAFETY: the buffer and the context are `state`'s, which lives until `drop` has
-        // unscheduled the device and closed it; the calls match IOKit's signatures.
-        unsafe {
-            let buffer = NonNull::new_unchecked((*state.as_ptr()).buffer.as_mut_ptr());
-            device.register_input_report_callback(
-                buffer,
-                MAX_REPORT as CFIndex,
-                Some(report),
-                state.as_ptr().cast(),
-            );
-            device.register_removal_callback(Some(removed), state.as_ptr().cast());
-            device.schedule_with_run_loop(&run_loop, mode);
+        let mut last_err = String::from("no device");
+        for raw_dev in all {
+            let Some(first) = NonNull::new(raw_dev.cast_mut().cast::<IOHIDDevice>()) else {
+                continue;
+            };
+            // SAFETY: an IOHIDDevice from the set, retained here to outlive it.
+            let device = unsafe { CFRetained::retain(first) };
+            let r = device.open(kIOHIDOptionsTypeNone);
+            if r != kIOReturnSuccess {
+                last_err = format!("it wouldn't open the adapter ({})", code(r));
+                continue;
+            }
+            let state = NonNull::from(Box::leak(Box::new(State {
+                buffer: [0; MAX_REPORT],
+                reports: VecDeque::with_capacity(KEPT),
+                removed: false,
+            })));
+            // SAFETY: the buffer and the context are `state`'s, which lives until `drop` has
+            // unscheduled the device and closed it; the calls match IOKit's signatures.
+            unsafe {
+                let buffer = NonNull::new_unchecked((*state.as_ptr()).buffer.as_mut_ptr());
+                device.register_input_report_callback(
+                    buffer,
+                    MAX_REPORT as CFIndex,
+                    Some(report),
+                    state.as_ptr().cast(),
+                );
+                device.register_removal_callback(Some(removed), state.as_ptr().cast());
+                device.schedule_with_run_loop(&run_loop, mode);
+            }
+            let mut b = [0; MAX_REPORT];
+            b[0] = START;
+            // SAFETY: synchronous numbered output report matching `Hid::send`.
+            let r = unsafe {
+                device.set_report(
+                    IOHIDReportType::Output,
+                    CFIndex::from(START),
+                    NonNull::from(&mut b).cast(),
+                    1,
+                )
+            };
+            if r == kIOReturnSuccess {
+                return Ok(Hid {
+                    device,
+                    _manager: manager,
+                    run_loop,
+                    mode,
+                    state,
+                });
+            }
+            last_err = format!("sending report {START:#04x} failed ({})", code(r));
+            // SAFETY: scheduled above on this run loop; unschedule and close before freeing state.
+            unsafe {
+                device.unschedule_from_run_loop(&run_loop, mode);
+                device.close(kIOHIDOptionsTypeNone);
+                drop(Box::from_raw(state.as_ptr()));
+            }
         }
-        let mut hid = Hid {
-            device,
-            _manager: manager,
-            run_loop,
-            mode,
-            state,
-        };
-        hid.send(&[START]).map_err(SendError::into_string)?;
-        Ok(hid)
+        Err(last_err)
     }
 }
 

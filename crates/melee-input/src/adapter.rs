@@ -27,7 +27,9 @@ use nusb::transfer::{Buffer, Direction, In, Interrupt, Out};
 mod hid;
 
 /// Recognized GameCube controller adapters by USB `(vendor_id, product_id)`:
-/// Nintendo WUP-028 (and clones such as Mayflash in Wii U mode), and Input Integrity Lossless.
+/// Nintendo WUP-028 (and clones such as Mayflash in Wii U mode), and the Input Integrity
+/// Lossless Adapter in its lag-test mode (Slippi latency tester, same WUP-028 `0x13`/`0x21`
+/// report protocol).
 const ADAPTERS: [(u16, u16); 2] = [(0x057e, 0x0337), (0x2e8a, 0x102b)];
 /// A report: this byte, then nine per port.
 const REPORT: u8 = 0x21;
@@ -94,9 +96,12 @@ struct Shared {
     /// early stall cleanup so `run` logs a disconnect rather than a driver/open failure).
     was_open: bool,
     ports: [Port; 4],
-    /// Last plausible resting origin seen on each port, preserved across brief mid-match cable or
+    /// Last established origin seen on each port, preserved across brief mid-match cable or
     /// port glitches so reconnecting while holding a stick or trigger does not lock it as neutral.
     rest_origin: [Option<[u8; 6]>; 4],
+    /// Timestamp of the last connected report on each port, distinguishing brief `< 1 s`
+    /// mid-match dropouts from physical controller swaps.
+    last_seen: [Option<Instant>; 4],
     /// The motors the game wants on, and those the adapter was last confirmed told (`None` until
     /// an initial rumble write succeeds on the current connection).
     rumble: [bool; 4],
@@ -204,20 +209,34 @@ impl Phob {
     }
 }
 
-/// Whether a controller report looks like a plausible resting neutral (sticks near center,
-/// triggers unpressed, neither digital L nor R held) rather than a mid-match held input.
+/// Maximum gap treated as a brief mid-match port dropout rather than a physical controller swap.
+const GLITCH_WINDOW: Duration = Duration::from_secs(1);
+
+/// Whether a controller report looks like genuine neutral rest (sticks within ±20 of center —
+/// below Melee's 23-unit deadzone — triggers ≤ 60, neither digital L nor R held) rather than a
+/// mid-match tilt, dash, or light-shield.
 fn is_plausible_rest(button: u16, raw: [u8; 6]) -> bool {
     button & (L_BUTTON | R_BUTTON) == 0
-        && raw[..4].iter().all(|&v| v.abs_diff(128) <= 48)
-        && raw[4] <= 160
-        && raw[5] <= 160
+        && raw[..4].iter().all(|&v| v.abs_diff(128) <= 20)
+        && raw[4] <= 60
+        && raw[5] <= 60
 }
 
-/// Chooses the origin when a port connects or reconnects: a plausible resting report becomes the
-/// new origin (and updates `rest_origin` for future glitches, handling controller swaps cleanly);
-/// an actively held stick or trigger reuses the last known `rest_origin` if one exists.
-fn choose_origin(button: u16, raw: [u8; 6], rest_origin: &mut Option<[u8; 6]>) -> [u8; 6] {
-    if is_plausible_rest(button, raw) {
+/// Chooses the origin when a port connects or reconnects at `now`:
+/// - On cold connect or after being unplugged for `>= GLITCH_WINDOW` (real swap/replug), always
+///   takes `raw` and records it in `rest_origin`.
+/// - On a brief `< GLITCH_WINDOW` dropout, takes `raw` if it is genuinely at neutral rest
+///   (handling fast neutral swaps), otherwise preserves the established `rest_origin` so a held
+///   stick or trigger is never locked as neutral.
+fn choose_origin(
+    button: u16,
+    raw: [u8; 6],
+    now: Instant,
+    last_seen: Option<Instant>,
+    rest_origin: &mut Option<[u8; 6]>,
+) -> [u8; 6] {
+    let brief_glitch = last_seen.is_some_and(|t| now.saturating_duration_since(t) < GLITCH_WINDOW);
+    if !brief_glitch || is_plausible_rest(button, raw) {
         *rest_origin = Some(raw);
         raw
     } else {
@@ -281,7 +300,13 @@ impl Shared {
             };
             let port = &mut self.ports[i];
             if !port.connected {
-                let origin = choose_origin(button, raw, &mut self.rest_origin[i]);
+                let origin = choose_origin(
+                    button,
+                    raw,
+                    now,
+                    self.last_seen[i],
+                    &mut self.rest_origin[i],
+                );
                 *port = Port {
                     connected: true,
                     wireless: kind == 2,
@@ -294,17 +319,17 @@ impl Shared {
                     phob.reset();
                 }
             }
+            self.last_seen[i] = Some(now);
             // X, Y and Start held alone for three seconds take the origin again, as on the
             // console. Commit the origin change right before processing so raw axes and PhobGCC
-            // outputs share one coherent origin on the same report.
+            // outputs share one coherent origin on the same report, and always save it to
+            // `rest_origin` so explicit recalibration persists across subsequent brief dropouts.
             if button == X | Y | START_BUTTON {
                 match port.combo {
                     None => port.combo = Some(now),
                     Some(t) if now.saturating_duration_since(t) >= Duration::from_secs(3) => {
                         port.origin = raw;
-                        if is_plausible_rest(button, raw) {
-                            self.rest_origin[i] = Some(raw);
-                        }
+                        self.rest_origin[i] = Some(raw);
                         port.combo = None;
                     }
                     Some(_) => {}
@@ -373,12 +398,20 @@ impl Inner {
         raise_reader_priority();
         let mut said = String::new();
         while !self.stop.load(Ordering::Acquire) {
-            let found = nusb::list_devices()
+            let candidates: Vec<_> = nusb::list_devices()
                 .wait()
                 .ok()
-                .and_then(|mut d| d.find(|d| is_adapter(d.vendor_id(), d.product_id())));
-            if let Some(info) = found {
-                let Err(e) = self.read(&info);
+                .into_iter()
+                .flatten()
+                .filter(|d| is_adapter(d.vendor_id(), d.product_id()))
+                .collect();
+            let mut last_open_err: Option<String> = None;
+            let mut opened_any = false;
+            for info in &candidates {
+                if self.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                let Err(e) = self.read(info);
                 let was_open = {
                     let mut s = self.lock();
                     s.sent = None;
@@ -399,15 +432,19 @@ impl Inner {
                 if was_open {
                     eprintln!("input: GameCube adapter disconnected ({e})");
                     said.clear();
-                } else {
-                    let msg = format!(
-                        "input: found a GameCube adapter but can't read it ({e}); {NEEDS}, and \
-                         no other program (Dolphin) can have it open"
-                    );
-                    if msg != said {
-                        eprintln!("{msg}");
-                        said = msg;
-                    }
+                    opened_any = true;
+                    break;
+                }
+                last_open_err = Some(e);
+            }
+            if !opened_any && let Some(e) = last_open_err {
+                let msg = format!(
+                    "input: found a GameCube adapter but can't read it ({e}); {NEEDS}, and \
+                     no other program (Dolphin) can have it open"
+                );
+                if msg != said {
+                    eprintln!("{msg}");
+                    said = msg;
                 }
             }
             let guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -682,6 +719,7 @@ impl Adapter {
         let Shared {
             ports,
             rest_origin,
+            last_seen,
             phob,
             ..
         } = &mut *s;
@@ -691,7 +729,8 @@ impl Adapter {
                 continue;
             };
             if !port.connected {
-                let origin = choose_origin(button, raw, &mut rest_origin[i]);
+                let origin =
+                    choose_origin(button, raw, report_at, last_seen[i], &mut rest_origin[i]);
                 *port = Port {
                     connected: true,
                     wireless: kind == 2,
@@ -699,6 +738,7 @@ impl Adapter {
                     combo: None,
                 };
             }
+            last_seen[i] = Some(report_at);
             let base = status(button, raw, port.origin);
             out[i] = Some(base);
             // With PhobGCC's processing, its output, with the origin it reports. Uncalibrated
@@ -918,11 +958,11 @@ pub fn is_adapter(vendor: u16, product: u16) -> bool {
     ADAPTERS.contains(&(vendor, product))
 }
 
-/// Discovers the adapter's `(interface_number, out_endpoint, in_endpoint)` from its active USB
-/// configuration descriptor. Prefers interface 0's default alternate setting (and WUP-028's
-/// `0x02`/`0x81` endpoints) before falling back to the first interface exposing an Interrupt
-/// OUT + IN pair (for third-party adapters such as Hand Held Legend GC Pocket+).
-fn select_endpoints(cfg: ConfigurationDescriptor<'_>) -> Option<(u8, u8, u8)> {
+/// Discovers the adapter's `(interface_number, alt_setting, out_endpoint, in_endpoint)` from its
+/// active USB configuration descriptor. Prefers interface 0's default alternate setting (and
+/// WUP-028's `0x02`/`0x81` endpoints), then any other interface's default alternate setting, then
+/// any non-default alternate setting exposing an Interrupt OUT + IN pair.
+fn select_endpoints(cfg: ConfigurationDescriptor<'_>) -> Option<(u8, u8, u8, u8)> {
     let find_pair = |intf: nusb::descriptors::InterfaceDescriptor<'_>| -> Option<(u8, u8)> {
         let mut out_ep = None;
         let mut in_ep = None;
@@ -946,17 +986,36 @@ fn select_endpoints(cfg: ConfigurationDescriptor<'_>) -> Option<(u8, u8, u8)> {
         Some((out_ep?, in_ep?))
     };
     for group in cfg.interfaces() {
+        let first = group.first_alt_setting();
         if group.interface_number() == 0
-            && let Some((out_ep, in_ep)) = find_pair(group.first_alt_setting())
+            && let Some((out_ep, in_ep)) = find_pair(first.clone())
         {
-            return Some((0, out_ep, in_ep));
+            return Some((0, first.alternate_setting(), out_ep, in_ep));
         }
     }
     for group in cfg.interfaces() {
+        let first = group.first_alt_setting();
         if group.interface_number() != 0
-            && let Some((out_ep, in_ep)) = find_pair(group.first_alt_setting())
+            && let Some((out_ep, in_ep)) = find_pair(first.clone())
         {
-            return Some((group.interface_number(), out_ep, in_ep));
+            return Some((
+                group.interface_number(),
+                first.alternate_setting(),
+                out_ep,
+                in_ep,
+            ));
+        }
+    }
+    for group in cfg.interfaces() {
+        for alt in group.alt_settings().skip(1) {
+            if let Some((out_ep, in_ep)) = find_pair(alt.clone()) {
+                return Some((
+                    group.interface_number(),
+                    alt.alternate_setting(),
+                    out_ep,
+                    in_ep,
+                ));
+            }
         }
     }
     None
@@ -1030,17 +1089,22 @@ impl Usb {
     /// Claims the adapter's interface and starts its reports.
     fn open(info: &nusb::DeviceInfo) -> Result<Usb, String> {
         let device = info.open().wait().map_err(|e| e.to_string())?;
-        let (intf_num, out_addr, in_addr) = device
+        let (intf_num, alt_setting, out_addr, in_addr) = device
             .active_configuration()
             .ok()
             .and_then(select_endpoints)
-            .unwrap_or((0, 0x02, 0x81));
+            .unwrap_or((0, 0, 0x02, 0x81));
         // On Linux the kernel's HID driver takes the adapter's interface as it's plugged in, so
         // it's let go of first, as Dolphin does; elsewhere this is a plain claim.
         let intf = device
             .detach_and_claim_interface(intf_num)
             .wait()
             .map_err(|e| e.to_string())?;
+        if alt_setting != 0 {
+            intf.set_alt_setting(alt_setting)
+                .wait()
+                .map_err(|e| e.to_string())?;
+        }
         let out = intf
             .endpoint::<Interrupt, Out>(out_addr)
             .map_err(|e| e.to_string())?;
@@ -1359,8 +1423,10 @@ mod tests {
     /// independent reference for the check below.
     fn ports_before(
         report: &[u8; REPORT_LEN],
+        now: Instant,
         ports: &mut [Port; 4],
         rest_origin: &mut [Option<[u8; 6]>; 4],
+        last_seen: &mut [Option<Instant>; 4],
     ) -> [Option<PadStatus>; 4] {
         let mut out = [None; 4];
         for (i, port) in ports.iter_mut().enumerate() {
@@ -1373,7 +1439,7 @@ mod tests {
             }
             let button = buttons(d[1], d[2]);
             if !port.connected {
-                let origin = choose_origin(button, raw, &mut rest_origin[i]);
+                let origin = choose_origin(button, raw, now, last_seen[i], &mut rest_origin[i]);
                 *port = Port {
                     connected: true,
                     wireless: kind == 2,
@@ -1381,6 +1447,7 @@ mod tests {
                     combo: None,
                 };
             }
+            last_seen[i] = Some(now);
             out[i] = Some(status(button, raw, port.origin));
         }
         out
@@ -1391,16 +1458,25 @@ mod tests {
         let a = adapter();
         let mut before: [Port; 4] = Default::default();
         let mut rest: [Option<[u8; 6]>; 4] = Default::default();
+        let mut seen: [Option<Instant>; 4] = Default::default();
         for r in reports(20_000) {
-            a.inner.lock().take(r, Instant::now());
-            assert_eq!(a.ports(), ports_before(&r, &mut before, &mut rest));
+            let now = Instant::now();
+            a.inner.lock().take(r, now);
+            assert_eq!(
+                a.ports(),
+                ports_before(&r, now, &mut before, &mut rest, &mut seen)
+            );
         }
         // Turned on and off again, a port is as before too.
         a.set_phob(1, Some(melee_phob::Profile::default()));
         a.set_phob(1, None);
         for r in reports(1_000) {
-            a.inner.lock().take(r, Instant::now());
-            assert_eq!(a.ports(), ports_before(&r, &mut before, &mut rest));
+            let now = Instant::now();
+            a.inner.lock().take(r, now);
+            assert_eq!(
+                a.ports(),
+                ports_before(&r, now, &mut before, &mut rest, &mut seen)
+            );
         }
     }
 
@@ -1837,7 +1913,7 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_wup028_and_lossless_adapters() {
+    fn recognizes_wup028_and_lossless_lag_test_adapters() {
         assert!(is_adapter(0x057e, 0x0337));
         assert!(is_adapter(0x2e8a, 0x102b));
         // HayBox Pico (0x2e8a:0x000a) must NOT match as a GameCube adapter.
@@ -1847,11 +1923,12 @@ mod tests {
 
     #[test]
     fn selects_usb_interrupt_endpoints_from_configuration_descriptor() {
-        let make_cfg = |interfaces: &[(u8, &[(u8, u8)])]| -> Vec<u8> {
+        type IntfSpec<'a> = (u8, u8, &'a [(u8, u8)]);
+        let make_cfg = |interfaces: &[IntfSpec<'_>]| -> Vec<u8> {
             let mut body = Vec::new();
-            for &(intf_num, eps) in interfaces {
-                // Standard 9-byte interface descriptor (alt setting 0).
-                body.extend_from_slice(&[9, 4, intf_num, 0, eps.len() as u8, 3, 0, 0, 0]);
+            for &(intf_num, alt_setting, eps) in interfaces {
+                // Standard 9-byte interface descriptor with explicit alternate setting.
+                body.extend_from_slice(&[9, 4, intf_num, alt_setting, eps.len() as u8, 3, 0, 0, 0]);
                 for &(addr, attr) in eps {
                     // Standard 7-byte endpoint descriptor.
                     body.extend_from_slice(&[7, 5, addr, attr, 64, 0, 1]);
@@ -1873,21 +1950,26 @@ mod tests {
             cfg
         };
 
-        // Standard WUP-028 / Mayflash layout (interface 0, 0x81 IN, 0x02 OUT).
-        let wup = make_cfg(&[(0, &[(0x81, 0x03), (0x02, 0x03)])]);
+        // Standard WUP-028 / Mayflash layout (interface 0, alt 0, 0x81 IN, 0x02 OUT).
+        let wup = make_cfg(&[(0, 0, &[(0x81, 0x03), (0x02, 0x03)])]);
         let cfg = ConfigurationDescriptor::new(&wup).unwrap();
-        assert_eq!(select_endpoints(cfg), Some((0, 0x02, 0x81)));
+        assert_eq!(select_endpoints(cfg), Some((0, 0, 0x02, 0x81)));
 
-        // Alternate third-party layout (interface 0 has bulk only; interface 1 has 0x83 IN / 0x04 OUT).
-        let alt = make_cfg(&[
-            (0, &[(0x81, 0x02), (0x02, 0x02)]),
-            (1, &[(0x83, 0x03), (0x04, 0x03)]),
+        // Alternate third-party interface (interface 0 bulk only; interface 1 alt 0 has 0x83/0x04).
+        let other_intf = make_cfg(&[
+            (0, 0, &[(0x81, 0x02), (0x02, 0x02)]),
+            (1, 0, &[(0x83, 0x03), (0x04, 0x03)]),
         ]);
-        let cfg = ConfigurationDescriptor::new(&alt).unwrap();
-        assert_eq!(select_endpoints(cfg), Some((1, 0x04, 0x83)));
+        let cfg = ConfigurationDescriptor::new(&other_intf).unwrap();
+        assert_eq!(select_endpoints(cfg), Some((1, 0, 0x04, 0x83)));
+
+        // Alternate setting on the same interface: alt 0 has no interrupt pair, alt 1 has 0x85/0x06.
+        let other_alt = make_cfg(&[(0, 0, &[]), (0, 1, &[(0x85, 0x03), (0x06, 0x03)])]);
+        let cfg = ConfigurationDescriptor::new(&other_alt).unwrap();
+        assert_eq!(select_endpoints(cfg), Some((0, 1, 0x06, 0x85)));
 
         // Missing OUT interrupt endpoint returns None (caller falls back to defaults).
-        let missing_out = make_cfg(&[(0, &[(0x81, 0x03)])]);
+        let missing_out = make_cfg(&[(0, 0, &[(0x81, 0x03)])]);
         let cfg = ConfigurationDescriptor::new(&missing_out).unwrap();
         assert_eq!(select_endpoints(cfg), None);
     }
@@ -1902,19 +1984,18 @@ mod tests {
         let p = a.ports()[0].unwrap();
         assert_eq!((p.stick_x, p.stick_y, p.trigger_left), (0, 0, 0));
 
-        // Brief port dropout while player holds stick hard left (20) and L trigger (220 + L click).
+        // Brief port dropout while tilting (stick=160) and light-shielding (L=140, no digital click).
         let mut empty = [0u8; REPORT_LEN];
         empty[0] = REPORT;
         a.inner.lock().take(empty, t0 + Duration::from_millis(8));
         a.inner.lock().take(
-            one(L_BUTTON, [20, 126, 128, 128, 220, 15]),
+            one(0, [160, 126, 128, 128, 140, 15]),
             t0 + Duration::from_millis(16),
         );
-        // Must reuse `rest_a` rather than locking stick=20 / L=220 as the new neutral.
+        // Must reuse `rest_a` rather than locking tilt=160 / light-shield L=140 as neutral.
         let p = a.ports()[0].unwrap();
-        assert_eq!(p.stick_x, -110);
-        assert_eq!(p.trigger_left, 200);
-        assert_eq!(p.button, L_BUTTON);
+        assert_eq!(p.stick_x, 30);
+        assert_eq!(p.trigger_left, 120);
 
         // Returning stick to `rest_a` reads centered again.
         a.inner
@@ -1923,7 +2004,7 @@ mod tests {
         let p = a.ports()[0].unwrap();
         assert_eq!((p.stick_x, p.stick_y, p.trigger_left), (0, 0, 0));
 
-        // Swapping in a different controller at rest (122, 134) updates the origin immediately.
+        // Fast neutral swap (within ±20 stick, <= 60 triggers) updates origin immediately.
         let rest_b = [122, 134, 128, 128, 30, 25];
         a.inner.lock().take(empty, t0 + Duration::from_millis(32));
         a.inner
@@ -1932,15 +2013,37 @@ mod tests {
         let p = a.ports()[0].unwrap();
         assert_eq!((p.stick_x, p.stick_y, p.trigger_left), (0, 0, 0));
 
-        // Explicit X+Y+Start held for 3 seconds still recalibrates origin unconditionally.
-        let mut combo = one(0, [118, 138, 128, 128, 25, 25]);
-        combo[2] = 0x0c; // X | Y
-        combo[3] = 0x01; // Start
-        a.inner.lock().take(combo, t0 + Duration::from_millis(100));
+        // Slow swap (>= 1s unplugged) takes a controller's own origin even if far off-center.
+        let weird = [170, 128, 128, 128, 90, 25];
+        a.inner.lock().take(empty, t0 + Duration::from_millis(50));
         a.inner
             .lock()
-            .take(combo, t0 + Duration::from_millis(3_200));
+            .take(one(0, weird), t0 + Duration::from_millis(1_500));
         let p = a.ports()[0].unwrap();
-        assert_eq!((p.stick_x, p.stick_y), (0, 0));
+        assert_eq!((p.stick_x, p.trigger_left), (0, 0));
+
+        // Explicit X+Y+Start held for 3s recalibrates unconditionally AND persists across a brief glitch.
+        let custom = [165, 128, 128, 128, 80, 25];
+        let mut combo = one(0, custom);
+        combo[2] = 0x0c; // X | Y
+        combo[3] = 0x01; // Start
+        a.inner
+            .lock()
+            .take(combo, t0 + Duration::from_millis(2_000));
+        a.inner
+            .lock()
+            .take(combo, t0 + Duration::from_millis(5_100));
+        let p = a.ports()[0].unwrap();
+        assert_eq!((p.stick_x, p.trigger_left), (0, 0));
+        // Brief dropout while holding stick left after recalibration keeps `custom`, not `rest_b`.
+        a.inner
+            .lock()
+            .take(empty, t0 + Duration::from_millis(5_110));
+        a.inner.lock().take(
+            one(0, [165, 128, 128, 128, 180, 25]),
+            t0 + Duration::from_millis(5_120),
+        );
+        let p = a.ports()[0].unwrap();
+        assert_eq!((p.stick_x, p.trigger_left), (0, 100));
     }
 }
