@@ -124,14 +124,16 @@ fn walk(a: &Archive, start: u32, words: &dyn Fn(u32, u32) -> Option<u32>) -> Wal
 /// The offsets something in the archive points at or names: where its objects start.
 fn object_starts(a: &Archive) -> BTreeSet<u32> {
     let data_len = a.data().len();
+    let max_u32 = u32::try_from(data_len).unwrap_or(u32::MAX);
     let mut s: BTreeSet<u32> = a
         .relocs()
         .iter()
         .copied()
         .filter(|&r| r % 4 == 0 && (r as usize).checked_add(4).is_some_and(|e| e <= data_len))
         .map(|r| a.u32(r))
+        .filter(|&target| target < max_u32)
         .collect();
-    s.extend(a.publics().map(|(_, o)| o));
+    s.extend(a.publics().map(|(_, o)| o).filter(|&o| o < max_u32));
     s
 }
 
@@ -757,7 +759,7 @@ fn pobjs(disc: &Disc, files: &[String]) {
         let len = a.data().len() as u32;
         let null_or_ptr = |o: u32| a.u32(o) == 0 || a.is_pointer(o);
         for s in object_starts(&a) {
-            if s % 4 != 0 || s + 0x18 > len {
+            if s % 4 != 0 || s.checked_add(0x18).is_none_or(|end| end > len) {
                 continue;
             }
             let shaped = null_or_ptr(s)
@@ -779,7 +781,11 @@ fn pobjs(disc: &Disc, files: &[String]) {
                 }
                 (1, Some(set)) => {
                     shape_sets += 1;
-                    let attr = a.ptr(set + 0x14).map(|n| a.u32(n));
+                    let attr = set
+                        .checked_add(0x14)
+                        .and_then(|o| a.ptr(o))
+                        .filter(|&n| n.checked_add(4).is_some_and(|end| end <= len))
+                        .map(|n| a.u32(n));
                     let normals = match attr {
                         None => "none".to_string(),
                         Some(25) => "GX_VA_NBT".to_string(),
@@ -1314,20 +1320,21 @@ mod tests {
 
     #[test]
     fn object_starts_ignores_out_of_bounds_relocations() {
-        // Minimal 32-byte DAT header + 8-byte data section + 2 relocations (one valid at 0x0,
-        // one out-of-bounds at 0x400) + 0 roots/externs.
+        // Minimal 32-byte DAT header + 8-byte data section + 3 relocations (valid at 0x0 -> 0x4,
+        // valid read at 0x4 with OOB target 0xfffffff0, and OOB read at 0x400).
         let mut raw = Vec::new();
-        let file_size: u32 = 32 + 8 + 8;
+        let file_size: u32 = 32 + 8 + 12;
         let data_size: u32 = 8;
-        let reloc_count: u32 = 2;
+        let reloc_count: u32 = 3;
         for w in [file_size, data_size, reloc_count, 0, 0, 0, 0, 0] {
             raw.extend_from_slice(&w.to_be_bytes());
         }
-        // Data section: u32 at 0x0 = 0x4, u32 at 0x4 = 0.
+        // Data section: u32 at 0x0 = 0x4, u32 at 0x4 = 0xfffffff0 (OOB target).
         raw.extend_from_slice(&4u32.to_be_bytes());
+        raw.extend_from_slice(&0xffff_fff0u32.to_be_bytes());
+        // Relocations: 0x0 (valid), 0x4 (OOB target), and 0x400 (OOB read offset).
         raw.extend_from_slice(&0u32.to_be_bytes());
-        // Relocations: 0x0 (valid) and 0x400 (out of bounds for 8-byte data section).
-        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&4u32.to_be_bytes());
         raw.extend_from_slice(&0x400u32.to_be_bytes());
 
         let archive = Archive::parse(&raw).expect("valid DAT with OOB relocation");
