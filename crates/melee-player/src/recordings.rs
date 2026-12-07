@@ -1289,7 +1289,9 @@ impl Recordings {
                 // What the index knows of each file as it is: read already.
                 let index = self.index();
                 for e in &mut listed.entries {
-                    if let Some(s) = e.key.and_then(|k| index.get_arc(&e.path, k)) {
+                    if let Some(s) = e.key.and_then(|k| index.get_arc(&e.path, k))
+                        && s.refused.is_none()
+                    {
                         e.set_summary(State::Read(Ok(s)));
                     }
                 }

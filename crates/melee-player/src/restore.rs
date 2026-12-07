@@ -134,7 +134,10 @@ fn stamp_matches(rvz: &Path, crc32: u32) -> bool {
         return true;
     }
     let expected = stamp_text(id, crc32);
-    if std::fs::read_to_string(stamp_for(rvz)).is_ok_and(|got| got == expected) {
+    if crate::recordings::read_regular_capped(&stamp_for(rvz), 4096)
+        .ok()
+        .is_some_and(|got| got == expected.as_bytes())
+    {
         verified_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -471,32 +474,43 @@ impl Pending {
         let result = std::fs::create_dir_all(self.out.parent().expect("discs/"))
             .map_err(NKitError::Io)
             .and_then(|()| {
-                melee_data::nkit::restore_expected(&self.nkit, self.crc32, &self.out, |step| {
-                    let (what, fraction) = meter(step);
-                    tell(what, fraction)
-                })
+                melee_data::nkit::restore_expected_locked(
+                    &self.nkit,
+                    self.crc32,
+                    &self.out,
+                    |step| {
+                        let (what, fraction) = meter(step);
+                        tell(what, fraction)
+                    },
+                )
             });
-        match &result {
-            Ok(()) => {
-                write_stamp(&self.out, self.crc32);
+        match result {
+            Ok(lock) => {
+                if lock.is_some() {
+                    write_stamp(&self.out, self.crc32);
+                }
+                drop(lock);
                 eprintln!(
                     "restored {} to {} in {:.1} s",
                     self.nkit.display(),
                     self.out.display(),
                     start.elapsed().as_secs_f64()
                 );
+                Ok(())
             }
-            Err(e) => eprintln!("{}: {e}", self.nkit.display()),
+            Err(e) => {
+                eprintln!("{}: {e}", self.nkit.display());
+                Err(match e {
+                    NKitError::Cancelled => None,
+                    e if e.is_io() => Some(format!(
+                        "couldn't restore {} to {} ({e}).",
+                        self.file(),
+                        self.out.display()
+                    )),
+                    e => Some(refusal(&e)),
+                })
+            }
         }
-        result.map_err(|e| match e {
-            NKitError::Cancelled => None,
-            e if e.is_io() => Some(format!(
-                "couldn't restore {} to {} ({e}).",
-                self.file(),
-                self.out.display()
-            )),
-            e => Some(refusal(&e)),
-        })
     }
 
     /// [`Pending::run`] with its progress printed every tenth of the way: for a match or replay

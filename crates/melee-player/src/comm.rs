@@ -1376,6 +1376,19 @@ impl Player {
     pub fn poll_status(&mut self) -> PollOutcome {
         loop {
             if !self.comm.is_new_replay() {
+                if self.comm.settings.queue_mode()
+                    && self
+                        .comm
+                        .settings
+                        .queue
+                        .front()
+                        .is_some_and(|w| w.path.is_empty())
+                {
+                    eprintln!("skipping empty queued replay path");
+                    self.skipped_terminal += 1;
+                    self.comm.next_replay(&mut *self.out);
+                    continue;
+                }
                 self.comm.next_replay(&mut *self.out);
                 return PollOutcome::Idle;
             }
@@ -3464,5 +3477,37 @@ mod tests {
         );
         assert_eq!(p.take_skipped_terminal(), 0);
         assert!(matches!(p.poll_status(), PollOutcome::Idle));
+    }
+
+    #[test]
+    fn empty_path_queue_entry_is_skipped_without_exiting_before_valid_tail() {
+        let mut f = File::new("empty-path-queue");
+        let valid1 = f.dir.join("valid1.slp");
+        let valid2 = f.dir.join("valid2.slp");
+        std::fs::copy(bench("fox-fox-fd"), &valid1).unwrap();
+        std::fs::copy(bench("fox-fox-fd"), &valid2).unwrap();
+        let v1_raw = valid1.display().to_string();
+        let v2_raw = valid2.display().to_string();
+        let v1_str = json_str(&v1_raw);
+        let v2_str = json_str(&v2_raw);
+        f.write(&format!(
+            r#"{{"mode":"queue","queue":[{{"path":"{v1_str}"}},{{"path":""}},{{"path":"{v2_str}"}}]}}"#
+        ));
+
+        let mut p = Player::new(f.comm(), false, Box::new(Lines::default()));
+        match p.poll_status() {
+            PollOutcome::Loaded(l) => assert_eq!(l.watch.path, v1_raw),
+            _ => panic!("expected first valid replay"),
+        }
+        // First Idle pops finished valid1.
+        assert!(matches!(p.poll_status(), PollOutcome::Idle));
+        assert_eq!(p.take_skipped_terminal(), 0);
+        // Next poll must skip the empty-path middle entry internally and load valid2 directly
+        // instead of returning a second Idle that would prematurely end hidden playback.
+        match p.poll_status() {
+            PollOutcome::Loaded(l) => assert_eq!(l.watch.path, v2_raw),
+            _ => panic!("expected second valid replay after skipping empty path entry"),
+        }
+        assert_eq!(p.take_skipped_terminal(), 1);
     }
 }

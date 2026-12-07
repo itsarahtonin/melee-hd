@@ -82,10 +82,17 @@ fn specialized_path() -> Option<PathBuf> {
     lists_dir().map(|d| d.join("specialized-pipelines.bin"))
 }
 
+/// Cap for reading `driver-pipelines.bin` (driver binary cache).
+const MAX_DRIVER_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// Cap for reading `pipelines.bin` and `specialized-pipelines.bin` key lists.
+const MAX_PIPELINE_LIST_BYTES: u64 = 16 * 1024 * 1024;
+
 /// The saved driver pipeline cache's bytes (`driver-pipelines.bin`), read once per GPU device by
-/// [`crate::present::Maker`] (none in tests).
+/// [`crate::present::Maker`] (none in tests). Uses a nonblocking regular-file capped read so a
+/// Unix FIFO or oversized cache file never stalls startup or renderer switches.
 pub(crate) fn driver_data() -> Option<Vec<u8>> {
-    driver_path().and_then(|p| std::fs::read(p).ok())
+    driver_path()
+        .and_then(|p| crate::recordings::read_regular_capped(&p, MAX_DRIVER_CACHE_BYTES).ok())
 }
 
 /// Returns freed glibc heap pages to the OS after large transient allocations drop (saving
@@ -134,7 +141,7 @@ fn pipeline_list(b: &[u8]) -> Vec<[u32; 8]> {
 /// The saved specialized pipelines.
 fn specialized_keys() -> Vec<Vec<u32>> {
     specialized_path()
-        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|p| crate::recordings::read_regular_capped(&p, MAX_PIPELINE_LIST_BYTES).ok())
         .map_or_else(Vec::new, |b| specialized_list(&b))
 }
 
@@ -267,7 +274,7 @@ pub struct SavedLists {
 /// Reads the player's saved pipeline lists from disk once.
 pub fn load_saved() -> SavedLists {
     let keys = keys_path()
-        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|p| crate::recordings::read_regular_capped(&p, MAX_PIPELINE_LIST_BYTES).ok())
         .map(|b| pipeline_list(&b))
         .unwrap_or_default();
     let specialized = specialized_keys();
@@ -705,7 +712,7 @@ fn write_merged_lists(
     if (!all_keys.is_empty() || !all_failed_keys.is_empty())
         && let Some(p) = keys_file
     {
-        let on_disk = std::fs::read(p)
+        let on_disk = crate::recordings::read_regular_capped(p, MAX_PIPELINE_LIST_BYTES)
             .ok()
             .map_or_else(Vec::new, |b| pipeline_list(&b));
         let merged_keys = merged_without_failed(on_disk.clone(), all_keys, &all_failed_keys);
@@ -724,7 +731,7 @@ fn write_merged_lists(
         && let Some(p) = spec_file
     {
         let (_, mark) = melee_gpu::Renderer::specialized_key_format();
-        let on_disk_spec = std::fs::read(p)
+        let on_disk_spec = crate::recordings::read_regular_capped(p, MAX_PIPELINE_LIST_BYTES)
             .ok()
             .map_or_else(Vec::new, |b| specialized_list(&b));
         let merged_spec = merged_without_failed(on_disk_spec.clone(), all_spec, &all_failed_spec);

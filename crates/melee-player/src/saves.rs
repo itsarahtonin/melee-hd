@@ -165,11 +165,17 @@ pub struct Kept {
     /// preventing repeated `.external-*.bak` creation on every retry when writes keep failing.
     preserved_external: BTreeMap<String, u64>,
     /// FNV-1a hash of the last pending update bytes written to a sibling `.unsaved-*` recovery
-    /// file when an external on-disk change could not be archived into `backups/`.
+    /// file when an external on-disk change could not be archived into `backups/` or boot was
+    /// contended.
     saved_recovery: BTreeMap<String, u64>,
-    /// True when [`Kept::open`] could not take a consistent snapshot under `.import.lock` (e.g.
-    /// another save import stayed locked past the boot wait budget). While set, this session
-    /// never overwrites active files on disk, preserving any pending edits in `.unsaved-*` files.
+    /// Stable per-session sibling `.unsaved-*` path per filename so repeated saves in a contended
+    /// read-only session atomically update one recovery file instead of creating unbounded files.
+    recovery_paths: BTreeMap<String, PathBuf>,
+    /// Files whose deletion in `writes_disabled` mode was already logged so it is not spammed.
+    warned_disabled_delete: BTreeSet<String>,
+    /// True when [`Kept::open`] hit `WouldBlock` lock contention on `.import.lock` (another save
+    /// import stayed locked past the boot wait budget). While set, this session never overwrites
+    /// active files on disk, preserving any pending edits in per-session `.unsaved-*` files.
     writes_disabled: bool,
     #[cfg(test)]
     image_compares: u64,
@@ -236,9 +242,8 @@ impl Kept {
                         }
                         Err(e) => {
                             eprintln!(
-                                "the save {why}, and couldn't lock the backups folder ({e}): leaving the file on disk untouched and starting read-only"
+                                "the save {why}, and couldn't lock the backups folder ({e}): leaving the file on disk untouched"
                             );
-                            writes_disabled = true;
                         }
                     }
                 }
@@ -287,6 +292,8 @@ impl Kept {
             warned_lock: false,
             preserved_external: BTreeMap::new(),
             saved_recovery: BTreeMap::new(),
+            recovery_paths: BTreeMap::new(),
+            warned_disabled_delete: BTreeSet::new(),
             writes_disabled,
             #[cfg(test)]
             image_compares: 0,
@@ -398,24 +405,46 @@ impl Kept {
         if image == self.image.as_slice() {
             return (Vec::new(), true);
         }
-        // When boot could not acquire `.import.lock` (e.g. a concurrent import was still running),
-        // never replace the active save on disk; preserve any in-session edits to `.unsaved-*`.
+        // When boot hit `.import.lock` contention (another import was still running), never replace
+        // active files on disk; preserve pending edits in one per-session `.unsaved-*` file per
+        // filename and propagate failures so `update_card` / `flush_on_exit` retry cleanly.
         if self.writes_disabled {
             let now = files_of(image);
+            let mut all_ok = true;
             for (name, bytes) in &now {
                 if self.files.get(name) == Some(bytes) {
                     continue;
                 }
                 let pending_hash = fnv1a_64(bytes);
-                if self.saved_recovery.get(name) != Some(&pending_hash)
-                    && write_pending_recovery(&self.dir, name, bytes).is_ok()
-                {
-                    self.saved_recovery.insert(name.clone(), pending_hash);
+                if self.saved_recovery.get(name) != Some(&pending_hash) {
+                    let path = self
+                        .recovery_paths
+                        .entry(name.clone())
+                        .or_insert_with(|| next_recovery_path(&self.dir, name))
+                        .clone();
+                    match write_pending_recovery_to(&path, name, bytes) {
+                        Ok(()) => {
+                            self.saved_recovery.insert(name.clone(), pending_hash);
+                        }
+                        Err(e) => {
+                            all_ok = false;
+                            eprintln!("couldn't write recovery copy for {name}: {e}");
+                        }
+                    }
                 }
             }
-            self.image.clear();
-            self.image.extend_from_slice(image);
-            return (Vec::new(), true);
+            for name in self.files.keys().filter(|n| !now.contains_key(*n)) {
+                if self.warned_disabled_delete.insert(name.clone()) {
+                    eprintln!(
+                        "read-only save session: leaving canonical {name} on disk despite in-game deletion"
+                    );
+                }
+            }
+            if all_ok {
+                self.image.clear();
+                self.image.extend_from_slice(image);
+            }
+            return (Vec::new(), all_ok);
         }
         // Serialize against concurrent save imports or unlocks without blocking gameplay ticks:
         // defer via `RETRY_BACKOFF` only when another process holds the lock (`WouldBlock`). Any
@@ -595,22 +624,31 @@ fn preserve_external_copy(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Resu
     Ok(())
 }
 
-/// Saves pending in-memory save bytes under a sibling `.unsaved-*` recovery file when an
-/// externally modified canonical file cannot be archived into `backups/`.
-fn write_pending_recovery(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+/// Allocates a unique sibling `.unsaved-*` recovery filename under `dir`.
+fn next_recovery_path(dir: &Path, name: &str) -> PathBuf {
     static REC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let pid = std::process::id();
     let seq = REC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dest = dir.join(format!("{name}.unsaved-{stamp}-{pid}-{seq}.bak"));
-    melee_save::card::write_atomic(&dest, bytes)?;
+    dir.join(format!("{name}.unsaved-{stamp}-{pid}-{seq}.bak"))
+}
+
+fn write_pending_recovery_to(dest: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    melee_save::card::write_atomic(dest, bytes)?;
     eprintln!(
         "wrote pending save update for {name} to recovery file {}",
         dest.display()
     );
     Ok(())
+}
+
+/// Saves pending in-memory save bytes under a sibling `.unsaved-*` recovery file when an
+/// externally modified canonical file cannot be archived into `backups/`.
+fn write_pending_recovery(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let dest = next_recovery_path(dir, name);
+    write_pending_recovery_to(&dest, name, bytes)
 }
 
 /// Moves `dir/name` into the backups as `name.bak`, replacing an older one.
@@ -1813,7 +1851,7 @@ mod tests {
         let imported_active = b"NEWLY_IMPORTED_ACTIVE_SAVE".to_vec();
         std::fs::write(dir6.join(SAVE_FILE), &imported_active).unwrap();
         drop(lock6);
-        let mut card6 = Card::from_image(img6).unwrap();
+        let mut card6 = Card::from_image(img6.clone()).unwrap();
         insert_gci(&mut card6);
         assert!(kept6.update(card6.image()).is_empty());
         assert_eq!(
@@ -1827,6 +1865,46 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".unsaved-"))
             .collect();
         assert_eq!(recoveries6.len(), 1);
+        // Repeated edits in the same read-only session must update that single recovery file in
+        // place rather than creating unbounded duplicate `.unsaved-*` files, and a write failure
+        // must keep `all_ok = false` so `update_card` / `flush_on_exit` retry later.
+        let mut gci_bytes_v2 = gci_bytes.clone();
+        gci_bytes_v2[0x40] = 0xA5;
+        let gci_v2 = Gci::parse(&gci_bytes_v2).unwrap();
+        {
+            let mut card6_v2 = Card::from_image(img6.clone()).unwrap();
+            let c = console();
+            let mut clk = Clock::at(0);
+            let (mut mounted, _) = card6_v2.mount(&c, &mut clk);
+            mounted.insert(&gci_v2.entry, &gci_v2.data).unwrap();
+            assert!(kept6.update_card(&card6_v2).is_empty());
+            assert!(kept6.retry_after.is_none());
+            let recoveries6_after: Vec<_> = std::fs::read_dir(&dir6)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".unsaved-"))
+                .collect();
+            assert_eq!(
+                recoveries6_after.len(),
+                1,
+                "repeated edits in read-only session must reuse one recovery file"
+            );
+            assert_eq!(
+                std::fs::read(recoveries6_after[0].path()).unwrap(),
+                files_of(card6_v2.image())[SAVE_FILE]
+            );
+        }
+        // Failed recovery write (missing directory) must report failure (`retry_after.is_some()`).
+        let missing_dir = dir6.join("gone");
+        kept6.dir = missing_dir.clone();
+        kept6.last_write_gen = None;
+        kept6.recovery_paths.clear();
+        kept6.saved_recovery.clear();
+        assert!(kept6.update_card(&card6).is_empty());
+        assert!(
+            kept6.retry_after.is_some(),
+            "failed recovery write in read-only mode must schedule retry instead of dropping edits"
+        );
         let _ = std::fs::remove_dir_all(&dir6);
     }
 }

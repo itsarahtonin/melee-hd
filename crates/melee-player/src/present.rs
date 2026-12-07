@@ -1960,7 +1960,13 @@ impl GpuDone {
                         }
                         match melee_gpu::lost::poll(&device, wgpu::PollType::Poll) {
                             Ok(_) => {}
-                            Err(melee_gpu::lost::Failed::Lost) => return,
+                            Err(melee_gpu::lost::Failed::Lost) => {
+                                let mut state =
+                                    wake_worker.0.lock().unwrap_or_else(|e| e.into_inner());
+                                state.stop = true;
+                                state.pending.clear();
+                                return;
+                            }
                             Err(melee_gpu::lost::Failed::Poll(_)) => break,
                         }
                         if completed.load(Ordering::Acquire) >= oldest_id {
@@ -2019,9 +2025,11 @@ impl GpuDone {
         }
         if self.thread.is_some() {
             let mut state = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
-            state.pending.push_back(id);
-            drop(state);
-            self.wake.1.notify_one();
+            if !state.stop {
+                state.pending.push_back(id);
+                drop(state);
+                self.wake.1.notify_one();
+            }
         }
         id
     }

@@ -492,6 +492,13 @@ struct RewindBuild {
     reuse: Vec<Run>,
 }
 
+/// An in-progress sliced replay from a cached [`Rewind`] span snapshot toward `target` so large
+/// keyframe gaps cannot stall the window thread past its per-slice deadline.
+struct RewindReplay {
+    target: u64,
+    at: u64,
+}
+
 /// One slice of [`Viewer::rewind_slice`].
 pub enum RewindStep {
     /// Still building the rewind span from the preceding keyframe; keep showing the last frame.
@@ -559,6 +566,7 @@ pub struct Viewer {
     pub rewinding: Option<Instant>,
     rewind: Option<Rewind>,
     rewind_build: Option<RewindBuild>,
+    rewind_replay: Option<RewindReplay>,
     pub seek: Option<Seek>,
     /// The last seek as it finished (its ticks run), once over.
     pub sought: Option<Seek>,
@@ -638,6 +646,7 @@ impl Viewer {
             rewinding: None,
             rewind: None,
             rewind_build: None,
+            rewind_replay: None,
             seek: None,
             sought: None,
             plan: Plan {
@@ -800,12 +809,14 @@ impl Viewer {
         self.rewinding = None;
         self.rewind = None;
         self.rewind_build = None;
+        self.rewind_replay = None;
     }
 
-    /// Whether a sliced rewind span build is mid-flight, meaning `session.run` is at an
-    /// intermediate replay tick that does not match the last committed still frame's draws.
+    /// Whether a sliced rewind span build or cached-span replay is mid-flight, meaning
+    /// `session.run` is at an intermediate replay tick that does not match the last committed
+    /// still frame's draws.
     pub fn rewind_building(&self) -> bool {
-        self.rewind_build.is_some()
+        self.rewind_build.is_some() || self.rewind_replay.is_some()
     }
 
     /// Abandons an in-flight seek (e.g. when starting a rewind), marking presentation state dirty
@@ -1110,6 +1121,7 @@ impl Viewer {
             .as_ref()
             .is_some_and(|r| r.from < target && target <= r.from + r.step * r.states.len() as u64);
         if !covered {
+            self.rewind_replay = None;
             let needs_start = self
                 .rewind_build
                 .as_ref()
@@ -1183,16 +1195,30 @@ impl Viewer {
             }
         }
         let r = self.rewind.as_ref().expect("the rewind's states");
-        let i = ((target - 1 - r.from) / r.step) as usize;
-        let i = i.min(r.states.len() - 1);
-        restore(s, &r.states[i]);
-        let at = r.from + r.step * i as u64;
+        let needs_replay_start = self
+            .rewind_replay
+            .as_ref()
+            .is_none_or(|rr| rr.target != target);
+        if needs_replay_start {
+            let i = ((target - 1 - r.from) / r.step) as usize;
+            let i = i.min(r.states.len() - 1);
+            restore(s, &r.states[i]);
+            let at = r.from + r.step * i as u64;
+            self.rewind_replay = Some(RewindReplay { target, at });
+        }
+        let rr = self.rewind_replay.as_mut().expect("rewind replay active");
         s.game_mut().objs.display.state_only = true;
-        for _ in at + 1..target {
+        while rr.at + 1 < rr.target {
             let f = s.tick(none);
             s.recycle(f);
+            rr.at += 1;
+            if rr.at + 1 < rr.target && Instant::now() >= until {
+                s.game_mut().objs.display.state_only = false;
+                return RewindStep::Busy;
+            }
         }
         s.game_mut().objs.display.state_only = false;
+        self.rewind_replay = None;
         let f = s.tick(none);
         self.read_frame(s, target);
         RewindStep::Frame(f)

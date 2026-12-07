@@ -97,22 +97,23 @@ fn commit_unique_report(part: &Path, folder: &Path, now: [u32; 6]) -> Result<Pat
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) if is_hard_link_unsupported(&e) => {
+                // Reserve the unique destination atomically via `create_new(true)`, then replace
+                // the empty placeholder via `rename(part, &candidate)` so no incomplete ZIP bytes
+                // are ever exposed under the final filename.
                 match std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(&candidate)
                 {
-                    Ok(mut dst) => {
-                        let res = std::fs::File::open(part)
-                            .and_then(|mut src| std::io::copy(&mut src, &mut dst))
-                            .and_then(|_| dst.sync_all());
+                    Ok(dst) => {
                         drop(dst);
-                        if let Err(err) = res {
-                            let _ = std::fs::remove_file(&candidate);
-                            return Err(format!("{}: {err}", candidate.display()));
+                        match std::fs::rename(part, &candidate) {
+                            Ok(()) => return Ok(candidate),
+                            Err(err) => {
+                                let _ = std::fs::remove_file(&candidate);
+                                return Err(format!("{}: {err}", candidate.display()));
+                            }
                         }
-                        let _ = std::fs::remove_file(part);
-                        return Ok(candidate);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(err) => return Err(format!("{}: {err}", candidate.display())),
@@ -1129,9 +1130,14 @@ mod tests {
             now: [2026, 12, 2, 10, 0, 0],
         };
         assert!(write(&r, &dir, &target).is_err());
+        let leftover_parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
         assert!(
-            !target.with_extension("zip.part").exists(),
-            ".zip.part must be cleaned up when write/rename fails"
+            leftover_parts.is_empty(),
+            "all .part staging files must be cleaned up when write/rename fails: {leftover_parts:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
