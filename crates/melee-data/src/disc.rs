@@ -60,7 +60,6 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
     const WBFS_MAGIC: [u8; 4] = *b"WBFS";
     const TGC_MAGIC: [u8; 4] = [0xAE, 0x0F, 0x38, 0xA2];
     const NFS_MAGIC: [u8; 4] = *b"EGGS";
-    const NFS_END_MAGIC: [u8; 4] = *b"SGGE";
     const SECTOR_SIZE: u64 = 0x8000;
     const MAX_BLOCK_SIZE: u32 = 64 * 1024 * 1024;
     const MAX_GCZ_BLOCKS: u32 = 2_000_000;
@@ -313,48 +312,19 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
             }
         }
     } else if magic == NFS_MAGIC {
-        if file_len < 0x200 {
-            return Err(invalid("truncated NFS header"));
-        }
-        let mut hdr = [0u8; 0x200];
-        hdr[..4].copy_from_slice(&magic);
-        file.read_exact(&mut hdr[4..])?;
-        let num_ranges = be32(&hdr, 0x10);
-        if num_ranges == 0 || num_ranges > 61 || hdr[0x1FC..0x200] != NFS_END_MAGIC {
-            return Err(invalid("invalid NFS header"));
-        }
-        let mut total_sectors = 0u32;
-        for i in 0..num_ranges as usize {
-            let start = be32(&hdr, 0x14 + i * 8);
-            let num = be32(&hdr, 0x14 + i * 8 + 4);
-            if start.checked_add(num).is_none() {
-                return Err(invalid("NFS LBA range endpoint overflow"));
-            }
-            total_sectors = total_sectors
-                .checked_add(num)
-                .ok_or_else(|| invalid("NFS LBA sector count overflow"))?;
-        }
+        validate_nfs_header(&mut file, file_len, Some(magic))?;
         // Also preflight NFS companion files (`../code/htk.bin`, `htk.bin`, and `hif_*.nfs`
         // members) in the canonical image directory nonblockingly so a Unix FIFO at any companion
-        // path never hangs `nod::DiscReader::new`.
+        // path never hangs `nod::DiscReader::new`, and validate canonical `hif_000000.nfs`'s
+        // header when a different member was selected.
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(dir) = canon.parent() {
-            let mut companions = Vec::new();
+            let mut key_paths = Vec::new();
             if let Some(parent) = dir.parent() {
-                companions.push(parent.join("code").join("htk.bin"));
+                key_paths.push(parent.join("code").join("htk.bin"));
             }
-            companions.push(dir.join("htk.bin"));
-            companions.push(dir.join("hif_000000.nfs"));
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for e in entries.flatten().take(64) {
-                    let name = e.file_name();
-                    let s = name.to_string_lossy();
-                    if s.starts_with("hif_") && s.ends_with(".nfs") {
-                        companions.push(e.path());
-                    }
-                }
-            }
-            for p in companions {
+            key_paths.push(dir.join("htk.bin"));
+            for p in key_paths {
                 if p != canon && p != path {
                     match open_regular_disc_file(&p) {
                         Ok(_) => {}
@@ -363,7 +333,79 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
                     }
                 }
             }
+            let member0 = dir.join("hif_000000.nfs");
+            if member0 != canon && member0 != path {
+                match open_regular_disc_file(&member0) {
+                    Ok((mut f0, m0)) => validate_nfs_header(&mut f0, m0.len(), None)?,
+                    Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries
+                    .flatten()
+                    .filter(|e| {
+                        let name = e.file_name();
+                        let s = name.to_string_lossy();
+                        s.starts_with("hif_") && s.ends_with(".nfs") && s != "hif_000000.nfs"
+                    })
+                    .take(64)
+                {
+                    let p = e.path();
+                    if p != canon && p != path {
+                        match open_regular_disc_file(&p) {
+                            Ok(_) => {}
+                            Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
         }
+    }
+    Ok(())
+}
+
+/// Validates an NFS (`EGGS`..`SGGE`) header, rejecting truncated headers, zero/excessive LBA
+/// ranges, and range/sector count overflows before `nod` parses member zero.
+fn validate_nfs_header(
+    file: &mut std::fs::File,
+    file_len: u64,
+    pre_read_magic: Option<[u8; 4]>,
+) -> Result<(), DiscError> {
+    const NFS_MAGIC: [u8; 4] = *b"EGGS";
+    const NFS_END_MAGIC: [u8; 4] = *b"SGGE";
+    let invalid = |msg: &'static str| {
+        DiscError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+    };
+    let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    if file_len < 0x200 {
+        return Err(invalid("truncated NFS header"));
+    }
+    let mut hdr = [0u8; 0x200];
+    if let Some(magic) = pre_read_magic {
+        hdr[..4].copy_from_slice(&magic);
+        file.read_exact(&mut hdr[4..])?;
+    } else {
+        file.read_exact(&mut hdr)?;
+        if hdr[..4] != NFS_MAGIC {
+            return Err(invalid("invalid NFS header magic"));
+        }
+    }
+    let num_ranges = be32(&hdr, 0x10);
+    if num_ranges == 0 || num_ranges > 61 || hdr[0x1FC..0x200] != NFS_END_MAGIC {
+        return Err(invalid("invalid NFS header"));
+    }
+    let mut total_sectors = 0u32;
+    for i in 0..num_ranges as usize {
+        let start = be32(&hdr, 0x14 + i * 8);
+        let num = be32(&hdr, 0x14 + i * 8 + 4);
+        if start.checked_add(num).is_none() {
+            return Err(invalid("NFS LBA range endpoint overflow"));
+        }
+        total_sectors = total_sectors
+            .checked_add(num)
+            .ok_or_else(|| invalid("NFS LBA sector count overflow"))?;
     }
     Ok(())
 }
