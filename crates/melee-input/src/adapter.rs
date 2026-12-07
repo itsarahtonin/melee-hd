@@ -431,11 +431,12 @@ impl Inner {
                         // Repeated OUT failures (e.g. grey USB plug unplugged): throttle rumble to
                         // an infrequent non-blocking recovery probe so controller IN polling stays
                         // unaffected while rumble automatically recovers if the OUT rail returns.
-                        // If a motor may still be running (including an unconfirmed ON or pre-open
-                        // motor state), try one bounded silence so it isn't left stuck on.
+                        // Only run the bounded close-silence on the first transition into disabled
+                        // while a motor may still be running so periodic probes never stall IN.
+                        let first_disable = !*disabled;
                         *disabled = true;
                         *retry_at = Some(Instant::now() + RUMBLE_RECOVERY_PROBE);
-                        if *possibly_on {
+                        if first_disable && *possibly_on {
                             link.cancel_send();
                             if link.send_close_silence(&[RUMBLE, 0, 0, 0, 0]).is_ok() {
                                 self.lock().sent = Some([false; 4]);
@@ -552,13 +553,24 @@ impl Inner {
                 && let Some(m) = rumble
                 && rumble_retry_at.is_none_or(|t| Instant::now() >= t)
             {
-                if m.iter().any(|&on| on) {
+                // While disabled, probe non-blockingly with an all-off command so a failed probe
+                // never sets `motor_possibly_on` or stalls controller IN polling; once the probe
+                // succeeds, `rumble_disabled` clears and the real rumble target sends immediately.
+                let send_m = if rumble_disabled { [false; 4] } else { m };
+                if send_m.iter().any(|&on| on) {
                     motor_possibly_on = true;
+                    // Clear the confirmed motor state before submitting a non-off transfer so a
+                    // timed-out ON cannot leave `sent == Some([false; 4])` suppressing a later OFF.
+                    self.lock().sent = None;
                 }
-                rumble_pending = Some(m);
-                if let Some(res) =
-                    link.send_async(&[RUMBLE, m[0] as u8, m[1] as u8, m[2] as u8, m[3] as u8])
-                {
+                rumble_pending = Some(send_m);
+                if let Some(res) = link.send_async(&[
+                    RUMBLE,
+                    send_m[0] as u8,
+                    send_m[1] as u8,
+                    send_m[2] as u8,
+                    send_m[3] as u8,
+                ]) {
                     handle_send_outcome(
                         res,
                         link.as_mut(),
