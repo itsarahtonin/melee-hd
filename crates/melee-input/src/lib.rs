@@ -31,10 +31,12 @@ pub mod bindings;
 pub mod boxes;
 mod delay;
 pub mod ports;
+pub mod raw_hid;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use bindings::GamepadState as _;
 use melee_sim::input::pad::{ERR_NO_CONTROLLER, PadStatus};
 
 pub use adapter::Adapter;
@@ -99,13 +101,27 @@ pub struct InputAges {
     pub gamepad: Option<Duration>,
 }
 
-/// A connected gamepad: gilrs's id for it this run, its identity, and the box it is, if
+/// Which backend owns a connected gamepad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PadBackend {
+    Gilrs(gilrs::GamepadId),
+    RawHid(u64),
+}
+
+/// Session-scoped backend key used to reclaim a disconnected controller's ordinal across replugs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PadKey {
+    Gilrs(usize),
+    RawHid(u64),
+}
+
+/// A connected gamepad: its backend handle this run, its identity, and the box it is, if
 /// melee-hd recognizes one.
 struct Pad {
-    id: gilrs::GamepadId,
+    backend: PadBackend,
     device: DeviceId,
     model: Option<&'static boxes::Model>,
-    /// Its name in the Controllers tab read as a gamepad (gilrs's), and as the box it is.
+    /// Its name in the Controllers tab read as a gamepad, and as the box it is.
     names: (String, Option<String>),
 }
 
@@ -150,6 +166,7 @@ fn how(config: &Config, device: &DeviceId, model: Option<&boxes::Model>) -> How 
 pub struct Inputs {
     pub keyboard: Keyboard,
     gilrs: Option<gilrs::Gilrs>,
+    raw_hid: Option<raw_hid::RawHid>,
     pub adapter: Option<Arc<Adapter>>,
     /// The inputs' ages at the last read.
     pub ages: InputAges,
@@ -157,12 +174,12 @@ pub struct Inputs {
     config: Config,
     /// The ports devices took on their own.
     ports: Ports,
-    /// The gamepads connected, in gilrs's order.
+    /// The gamepads connected (Raw HID devices first, then gilrs's unclaimed devices).
     pads: Vec<Pad>,
-    /// Session-scoped `(backend id -> DeviceId)` history so unplugging two identical controllers
+    /// Session-scoped `(backend key -> DeviceId)` history so unplugging two identical controllers
     /// and reconnecting the second one first reclaims its previous ordinal on a stable backend id
     /// instead of silently transferring the first controller's bindings and port.
-    seen_pads: Vec<(usize, DeviceId)>,
+    seen_pads: Vec<(PadKey, DeviceId)>,
     /// Gamepad buttons pressed since the last game read.
     taps: Vec<(usize, gilrs::Button)>,
     /// Gamepad buttons pressed during the current Controllers tab frame (for [`Inputs::active`],
@@ -179,6 +196,10 @@ pub struct Inputs {
     box_modes: Vec<(DeviceId, melee_phob::haybox::Melee20Button)>,
     /// Scratch buffers reused across `read` ticks to avoid per-tick heap allocations.
     connected_scratch: Vec<gilrs::GamepadId>,
+    connected_raw_scratch: Vec<u64>,
+    raw_snapshot_scratch: Vec<raw_hid::DeviceSnapshot>,
+    raw_claimed_scratch: Vec<(u16, u16, usize)>,
+    suppressed_gilrs_scratch: Vec<gilrs::GamepadId>,
     present_scratch: Vec<DeviceId>,
     ports_scratch: Vec<Option<u8>>,
     decided_scratch: Vec<bool>,
@@ -206,6 +227,7 @@ impl Inputs {
         Inputs {
             keyboard: Keyboard::default(),
             gilrs,
+            raw_hid: raw_hid::RawHid::start(),
             adapter: adapter.then(Adapter::start),
             ages: InputAges::default(),
             config: Config::default(),
@@ -223,6 +245,10 @@ impl Inputs {
             ],
             box_modes: Vec::new(),
             connected_scratch: Vec::new(),
+            connected_raw_scratch: Vec::new(),
+            raw_snapshot_scratch: Vec::new(),
+            raw_claimed_scratch: Vec::new(),
+            suppressed_gilrs_scratch: Vec::new(),
             present_scratch: Vec::new(),
             ports_scratch: Vec::new(),
             decided_scratch: Vec::new(),
@@ -266,24 +292,72 @@ impl Inputs {
         self.box_modes.retain(|m| m.0 != DeviceId::Keyboard);
     }
 
-    /// Takes in gilrs's events: the gamepads connected and the buttons pressed since. Each
-    /// event goes through gilrs's default filters (its D-pad axes as buttons, the jitter filter,
-    /// the deadzone, as `Gilrs::next_event` applies them) unless its gamepad reads exact (a
-    /// box, or "No deadzone, exact"), then into gilrs's state. The newest event's time, if any.
-    fn pump(&mut self, ui: bool) -> Option<SystemTime> {
-        self.pump_with_config(ui, None)
+    /// Snapshots Windows Raw HID devices (when active) into `raw_snapshot_scratch`, returning
+    /// the newest report arrival time seen since the previous read.
+    fn snapshot_raw_hid(&mut self, ui: bool, clear_both: bool) -> Option<Instant> {
+        if let Some(raw) = &self.raw_hid {
+            raw.snapshot_into(&mut self.raw_snapshot_scratch, ui, clear_both);
+        }
+        self.raw_snapshot_scratch
+            .iter()
+            .filter_map(|s| s.last_report)
+            .max()
     }
 
-    fn pump_with_config(&mut self, ui: bool, config: Option<&Config>) -> Option<SystemTime> {
+    /// Rebuilds the per-`(vendor_id, product_id)` instance counts currently owned by Raw HID so
+    /// `connect_with_gilrs` suppresses matching `gilrs` instances with zero double-input.
+    fn rebuild_raw_claimed(&mut self) {
+        self.raw_claimed_scratch.clear();
+        for snap in &self.raw_snapshot_scratch {
+            if let Some(entry) = self
+                .raw_claimed_scratch
+                .iter_mut()
+                .find(|e| e.0 == snap.vendor_id && e.1 == snap.product_id)
+            {
+                entry.2 += 1;
+            } else {
+                self.raw_claimed_scratch
+                    .push((snap.vendor_id, snap.product_id, 1));
+            }
+        }
+    }
+
+    /// Takes in Raw HID snapshots and gilrs's events: the gamepads connected and the buttons
+    /// pressed since. Each gilrs event goes through gilrs's default filters (its D-pad axes as
+    /// buttons, the jitter filter, the deadzone, as `Gilrs::next_event` applies them) unless its
+    /// gamepad reads exact (a box, or "No deadzone, exact"), then into gilrs's state. Returns
+    /// `(newest_gilrs_time, newest_raw_hid_time)`.
+    fn pump_with_config(
+        &mut self,
+        ui: bool,
+        config: Option<&Config>,
+        clear_raw_both: bool,
+    ) -> (Option<SystemTime>, Option<Instant>) {
         use gilrs::Filter;
         use gilrs::ev::filter::{Jitter, axis_dpad_to_button, deadzone};
-        let mut g = self.gilrs.take()?;
+        let newest_raw = self.snapshot_raw_hid(ui, clear_raw_both);
+        let Some(mut g) = self.gilrs.take() else {
+            self.connect_with_gilrs(None);
+            return (None, newest_raw);
+        };
+        // Reconcile Raw HID claims before draining gilrs events so events from a Raw HID-claimed
+        // controller are immediately suppressed with zero double-input.
+        self.connect_with_gilrs(Some(&g));
         let mut newest: Option<SystemTime> = None;
         while let Some(e) = g.next_event() {
             // A gamepad not yet known takes its identity before its first event is filtered;
-            // the adapter, which gilrs sees on macOS, never becomes one (`connect`).
-            if !self.pads.iter().any(|p| p.id == e.id) && !is_adapter(&g.gamepad(e.id)) {
-                self.connect(&g);
+            // the adapter (macOS) and Raw HID-claimed controllers never become gilrs pads.
+            if !self
+                .pads
+                .iter()
+                .any(|p| p.backend == PadBackend::Gilrs(e.id))
+                && !self.suppressed_gilrs_scratch.contains(&e.id)
+                && !is_adapter(&g.gamepad(e.id))
+            {
+                self.connect_with_gilrs(Some(&g));
+            }
+            if self.suppressed_gilrs_scratch.contains(&e.id) || is_adapter(&g.gamepad(e.id)) {
+                continue;
             }
             let ev = match self.how_for_with_config(e.id, config) {
                 How::Box(boxes::Report::HayBoxXInput) => {
@@ -315,15 +389,15 @@ impl Inputs {
                     let id = usize::from(ev.id);
                     self.taps.retain(|t| t.0 != id);
                     self.ui_taps.retain(|t| t.0 != id);
-                    self.pads.retain(|p| p.id != ev.id);
+                    self.pads.retain(|p| p.backend != PadBackend::Gilrs(ev.id));
                 }
                 _ => {}
             }
             newest = newest.max(Some(ev.time));
         }
-        self.connect(&g);
+        self.connect_with_gilrs(Some(&g));
         self.gilrs = Some(g);
-        newest
+        (newest, newest_raw)
     }
 
     /// How gilrs's gamepad `id` is read under `config` (or `self.config` when `None`): a box read
@@ -333,79 +407,147 @@ impl Inputs {
         let cfg = config.unwrap_or(&self.config);
         self.pads
             .iter()
-            .find(|p| p.id == id)
+            .find(|p| p.backend == PadBackend::Gilrs(id))
             .map_or(How::Pad { exact: false }, |p| how(cfg, &p.device, p.model))
     }
 
-    /// Takes in the gamepads connected now: a new one gets its identity (a box by its USB ids,
-    /// any other by gilrs's UUID), one gone is let go.
-    fn connect(&mut self, g: &gilrs::Gilrs) {
+    /// Reconciles connected Raw HID and gilrs gamepads: suppresses any gilrs device whose
+    /// `(vendor_id, product_id)` is claimed by Raw HID, assigns stable ordinals, and drops
+    /// disconnected devices.
+    fn connect_with_gilrs(&mut self, g: Option<&gilrs::Gilrs>) {
+        self.rebuild_raw_claimed();
         let mut connected = std::mem::take(&mut self.connected_scratch);
+        let mut connected_raw = std::mem::take(&mut self.connected_raw_scratch);
+        let mut suppressed = std::mem::take(&mut self.suppressed_gilrs_scratch);
         connected.clear();
-        for (id, gp) in g.gamepads() {
-            // The adapter, where gilrs sees it (macOS's HID driver), is the adapter's to read,
-            // its controllers `DeviceId::Adapter`: never a gamepad device.
-            if is_adapter(&gp) {
-                continue;
+        connected_raw.clear();
+        suppressed.clear();
+
+        if let Some(g) = g {
+            for (id, gp) in g.gamepads() {
+                // The adapter, where gilrs sees it (macOS's HID driver), is the adapter's to
+                // read, its controllers `DeviceId::Adapter`: never a gamepad device.
+                if is_adapter(&gp) {
+                    continue;
+                }
+                // Any controller claimed by Windows Raw Input is suppressed from gilrs so it
+                // never produces double input or a duplicate device entry.
+                if raw_hid::consume_claimed_vid_pid(
+                    &mut self.raw_claimed_scratch,
+                    gp.vendor_id(),
+                    gp.product_id(),
+                ) {
+                    suppressed.push(id);
+                    let raw_id = usize::from(id);
+                    self.seen_pads.retain(|(k, _)| *k != PadKey::Gilrs(raw_id));
+                    self.pads.retain(|p| p.backend != PadBackend::Gilrs(id));
+                    self.taps.retain(|t| t.0 != raw_id);
+                    self.ui_taps.retain(|t| t.0 != raw_id);
+                    continue;
+                }
+                connected.push(id);
+                if !self.pads.iter().any(|p| p.backend == PadBackend::Gilrs(id)) {
+                    let model = gp
+                        .vendor_id()
+                        .zip(gp.product_id())
+                        .and_then(|(v, p)| boxes::model(v, p));
+                    let uuid = gp.uuid();
+                    let device = |nth| match model {
+                        Some(m) => DeviceId::Box {
+                            vendor: m.vendor,
+                            product: m.product,
+                            nth,
+                        },
+                        None => DeviceId::Gamepad { uuid, nth },
+                    };
+                    let key = PadKey::Gilrs(usize::from(id));
+                    let nth = assign_pad_ordinal(
+                        key,
+                        &device,
+                        &self.pads,
+                        &self.seen_pads,
+                        !cfg!(target_os = "macos"),
+                    );
+                    let assigned = device(nth);
+                    if cfg!(target_os = "macos") {
+                        // On macOS, gilrs assigns a fresh GamepadId on every reconnect, so drop
+                        // any stale disconnected entry that previously held this ordinal to keep
+                        // `seen_pads` bounded and unambiguous.
+                        self.seen_pads.retain(|(k, d)| *k != key && *d != assigned);
+                        self.seen_pads.push((key, assigned.clone()));
+                    } else if let Some(slot) = self.seen_pads.iter_mut().find(|(k, _)| *k == key) {
+                        slot.1 = assigned.clone();
+                    } else {
+                        self.seen_pads.push((key, assigned.clone()));
+                    }
+                    let name = |base: &str| match nth {
+                        0 => base.to_owned(),
+                        n => format!("{base} ({})", n + 1),
+                    };
+                    let names = (name(gp.name()), model.map(|m| name(m.name)));
+                    self.pads.push(Pad {
+                        backend: PadBackend::Gilrs(id),
+                        device: assigned,
+                        model,
+                        names,
+                    });
+                }
             }
-            connected.push(id);
-            if !self.pads.iter().any(|p| p.id == id) {
-                let model = gp
-                    .vendor_id()
-                    .zip(gp.product_id())
-                    .and_then(|(v, p)| boxes::model(v, p));
-                let uuid = gp.uuid();
-                let device = |nth| match model {
-                    Some(m) => DeviceId::Box {
-                        vendor: m.vendor,
-                        product: m.product,
-                        nth,
-                    },
-                    None => DeviceId::Gamepad { uuid, nth },
-                };
-                let nth = assign_pad_ordinal(
-                    usize::from(id),
-                    &device,
-                    &self.pads,
-                    &self.seen_pads,
-                    !cfg!(target_os = "macos"),
-                );
+        }
+
+        for i in 0..self.raw_snapshot_scratch.len() {
+            let snap = self.raw_snapshot_scratch[i];
+            connected_raw.push(snap.key);
+            if !self
+                .pads
+                .iter()
+                .any(|p| p.backend == PadBackend::RawHid(snap.key))
+            {
+                let uuid = raw_hid::device_uuid(snap.vendor_id, snap.product_id);
+                let device = |nth| DeviceId::Gamepad { uuid, nth };
+                let key = PadKey::RawHid(snap.key);
+                let nth = assign_pad_ordinal(key, &device, &self.pads, &self.seen_pads, true);
                 let assigned = device(nth);
-                let raw_id = usize::from(id);
-                if cfg!(target_os = "macos") {
-                    // On macOS, gilrs assigns a fresh GamepadId on every reconnect, so drop any
-                    // stale disconnected entry that previously held this ordinal to keep
-                    // `seen_pads` bounded and unambiguous.
-                    self.seen_pads
-                        .retain(|(k, d)| *k != raw_id && *d != assigned);
-                    self.seen_pads.push((raw_id, assigned.clone()));
-                } else if let Some(slot) = self.seen_pads.iter_mut().find(|(k, _)| *k == raw_id) {
+                if let Some(slot) = self.seen_pads.iter_mut().find(|(k, _)| *k == key) {
                     slot.1 = assigned.clone();
                 } else {
-                    self.seen_pads.push((raw_id, assigned.clone()));
+                    self.seen_pads.push((key, assigned.clone()));
                 }
-                let name = |base: &str| match nth {
-                    0 => base.to_owned(),
-                    n => format!("{base} ({})", n + 1),
+                let base_name = self
+                    .raw_hid
+                    .as_ref()
+                    .and_then(|r| r.device_name(snap.key))
+                    .unwrap_or_else(|| {
+                        raw_hid::fallback_device_name(snap.vendor_id, snap.product_id)
+                    });
+                let display_name = match nth {
+                    0 => base_name,
+                    n => format!("{base_name} ({})", n + 1),
                 };
-                let names = (name(gp.name()), model.map(|m| name(m.name)));
                 self.pads.push(Pad {
-                    id,
+                    backend: PadBackend::RawHid(snap.key),
                     device: assigned,
-                    model,
-                    names,
+                    model: None,
+                    names: (display_name, None),
                 });
             }
         }
-        self.pads.retain(|p| connected.contains(&p.id));
-        // gilrs's order.
-        self.pads
-            .sort_by_key(|p| connected.iter().position(|&c| c == p.id));
+
+        self.pads.retain(|p| match p.backend {
+            PadBackend::Gilrs(id) => connected.contains(&id),
+            PadBackend::RawHid(key) => connected_raw.contains(&key),
+        });
+        self.pads.sort_by_key(|p| match p.backend {
+            PadBackend::RawHid(key) => (0u8, connected_raw.iter().position(|&c| c == key)),
+            PadBackend::Gilrs(id) => (1u8, connected.iter().position(|&c| c == id)),
+        });
         self.taps
             .retain(|t| connected.iter().any(|&c| usize::from(c) == t.0));
         self.ui_taps
             .retain(|t| connected.iter().any(|&c| usize::from(c) == t.0));
         self.connected_scratch = connected;
+        self.connected_raw_scratch = connected_raw;
+        self.suppressed_gilrs_scratch = suppressed;
     }
 
     /// Fills `self.present_scratch` with the devices present, in [`Ports::assign`]'s order:
@@ -484,7 +626,10 @@ impl Inputs {
         let (pad, How::Box(report)) = self.pad_with_config(d, config)? else {
             return None;
         };
-        let gp = g.gamepad(pad.id);
+        let PadBackend::Gilrs(pad_id) = pad.backend else {
+            return None;
+        };
+        let gp = g.gamepad(pad_id);
         Some(match report {
             boxes::Report::HayBoxDInput => {
                 boxes::hid(boxes::PLATFORM, boxes::gilrs_values(&gp)).haybox_status()
@@ -512,30 +657,56 @@ impl Inputs {
                 })
             }
             DeviceId::Box { .. } | DeviceId::Gamepad { .. } => {
-                let (pad_id, how) = {
+                let (backend, how) = {
                     let (pad, how) = self.pad(d)?;
-                    (pad.id, how)
+                    (pad.backend, how)
                 };
-                let How::Pad { exact } = how else {
-                    let p = self.box_report(d)?;
-                    let b = self.bindings(d);
-                    return Some(if *b == self.defaults[0] {
-                        p
-                    } else {
-                        b.pad(&bindings::GcReader(&p))
-                    });
-                };
-                let pad_idx = usize::from(pad_id);
-                self.pad_taps_scratch.clear();
-                self.pad_taps_scratch
-                    .extend(self.taps.iter().filter(|t| t.0 == pad_idx).map(|t| t.1));
-                let g = self.gilrs.as_ref()?;
-                let b = self.bindings(d);
-                Some(b.pad(&bindings::GamepadReader {
-                    state: &g.gamepad(pad_id),
-                    taps: &self.pad_taps_scratch,
-                    exact,
-                }))
+                match backend {
+                    PadBackend::Gilrs(pad_id) => {
+                        let How::Pad { exact } = how else {
+                            let p = self.box_report(d)?;
+                            let b = self.bindings(d);
+                            return Some(if *b == self.defaults[0] {
+                                p
+                            } else {
+                                b.pad(&bindings::GcReader(&p))
+                            });
+                        };
+                        let pad_idx = usize::from(pad_id);
+                        self.pad_taps_scratch.clear();
+                        self.pad_taps_scratch
+                            .extend(self.taps.iter().filter(|t| t.0 == pad_idx).map(|t| t.1));
+                        let g = self.gilrs.as_ref()?;
+                        let b = self.bindings(d);
+                        Some(b.pad(&bindings::GamepadReader {
+                            state: &g.gamepad(pad_id),
+                            taps: &self.pad_taps_scratch,
+                            exact,
+                        }))
+                    }
+                    PadBackend::RawHid(key) => {
+                        let How::Pad { exact } = how else {
+                            return None;
+                        };
+                        let snap = *self.raw_snapshot_scratch.iter().find(|s| s.key == key)?;
+                        self.pad_taps_scratch.clear();
+                        for (i, &btn) in bindings::BUTTONS.iter().enumerate() {
+                            if (snap.taps >> i) & 1 != 0 {
+                                self.pad_taps_scratch.push(btn);
+                            }
+                        }
+                        let b = self.bindings(d);
+                        let filtered = raw_hid::FilteredRawState {
+                            state: &snap.state,
+                            exact,
+                        };
+                        Some(b.pad(&bindings::GamepadReader {
+                            state: &filtered,
+                            taps: &self.pad_taps_scratch,
+                            exact,
+                        }))
+                    }
+                }
             }
             DeviceId::Keyboard => match self.config.box_layout(d) {
                 Some(keys) => {
@@ -576,8 +747,15 @@ impl Inputs {
                 .map(|t| now.saturating_duration_since(t)),
             gamepad: None,
         };
-        let newest = self.pump(false);
-        self.ages.gamepad = newest.map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
+        let (newest_gilrs, newest_raw) = self.pump_with_config(false, None, false);
+        let after_pump = Instant::now();
+        let gilrs_age =
+            newest_gilrs.map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
+        let raw_age = newest_raw.map(|t| after_pump.saturating_duration_since(t));
+        self.ages.gamepad = match (raw_age, gilrs_age) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         self.fill_present(&gc);
         if self.settled() {
             self.ports.assign_into(
@@ -626,7 +804,7 @@ impl Inputs {
         let gc = self.adapter.as_ref().map_or([None; 4], |a| a.ports());
         self.taps.clear();
         self.ui_taps.clear();
-        self.pump_with_config(true, Some(config));
+        self.pump_with_config(true, Some(config), true);
         self.fill_present(&gc);
         self.preview_devices(&self.present_scratch, config)
     }
@@ -697,32 +875,54 @@ impl Inputs {
                 }
             }
             DeviceId::Box { .. } | DeviceId::Gamepad { .. } => {
-                self.pump_with_config(true, Some(config));
-                let (Some(g), Some((pad, how))) =
-                    (self.gilrs.as_ref(), self.pad_with_config(device, config))
-                else {
+                self.pump_with_config(true, Some(config), false);
+                let Some((pad, how)) = self.pad_with_config(device, config) else {
                     return out;
                 };
-                if let How::Box(_) = how {
-                    if let Some(p) = self.box_report_with_config(device, config) {
-                        gc_held(p, &mut out);
+                match pad.backend {
+                    PadBackend::Gilrs(pad_id) => {
+                        let Some(g) = self.gilrs.as_ref() else {
+                            return out;
+                        };
+                        if let How::Box(_) = how {
+                            if let Some(p) = self.box_report_with_config(device, config) {
+                                gc_held(p, &mut out);
+                            }
+                            return out;
+                        }
+                        let gp = g.gamepad(pad_id);
+                        let id = usize::from(pad_id);
+                        for b in bindings::BUTTONS {
+                            if gp.is_pressed(b) || self.ui_taps.contains(&(id, b)) {
+                                out.push(Source::Button(b));
+                            }
+                        }
+                        for a in bindings::AXES {
+                            let v = gp.value(a);
+                            if v.abs() >= 0.6 {
+                                out.push(Source::Axis(a, v > 0.0));
+                            }
+                        }
+                        self.ui_taps.retain(|t| t.0 != id);
                     }
-                    return out;
-                }
-                let gp = g.gamepad(pad.id);
-                let id = usize::from(pad.id);
-                for b in bindings::BUTTONS {
-                    if gp.is_pressed(b) || self.ui_taps.contains(&(id, b)) {
-                        out.push(Source::Button(b));
+                    PadBackend::RawHid(key) => {
+                        let Some(snap) = self.raw_snapshot_scratch.iter().find(|s| s.key == key)
+                        else {
+                            return out;
+                        };
+                        for (i, &b) in bindings::BUTTONS.iter().enumerate() {
+                            if snap.state.is_pressed(b) || (snap.taps >> i) & 1 != 0 {
+                                out.push(Source::Button(b));
+                            }
+                        }
+                        for a in bindings::AXES {
+                            let v = snap.state.axis_value(a);
+                            if v.abs() >= 0.6 {
+                                out.push(Source::Axis(a, v > 0.0));
+                            }
+                        }
                     }
                 }
-                for a in bindings::AXES {
-                    let v = gp.value(a);
-                    if v.abs() >= 0.6 {
-                        out.push(Source::Axis(a, v > 0.0));
-                    }
-                }
-                self.ui_taps.retain(|t| t.0 != id);
             }
             DeviceId::Keyboard => {
                 out.extend(self.keyboard.held.iter().map(|k| Source::Key(k.clone())));
@@ -739,10 +939,14 @@ impl Inputs {
         }
     }
 
-    /// Lets the controllers go: the adapter's motors off and its interface released.
+    /// Lets the controllers go: the adapter's motors off, its interface released, and the Raw
+    /// HID reader thread stopped.
     pub fn close(&mut self) {
         if let Some(a) = self.adapter.take() {
             a.close();
+        }
+        if let Some(mut r) = self.raw_hid.take() {
+            r.close();
         }
     }
 }
@@ -810,11 +1014,11 @@ fn motors(playing: &[(DeviceId, Option<u8>)], on: [bool; 4]) -> [bool; 4] {
 /// When `stable_backend_ids` is false (macOS, where gilrs assigns a fresh id on every reconnect),
 /// reuse the lowest currently-unconnected ordinal so reconnecting a pad keeps its bindings and
 /// port.
-fn assign_pad_ordinal(
-    raw_id: usize,
+fn assign_pad_ordinal<K: Copy + PartialEq>(
+    raw_id: K,
     device: &impl Fn(u8) -> DeviceId,
     connected: &[Pad],
-    seen: &[(usize, DeviceId)],
+    seen: &[(K, DeviceId)],
     stable_backend_ids: bool,
 ) -> u8 {
     let in_use = |n: u8| connected.iter().any(|p| p.device == device(n));
@@ -1035,6 +1239,7 @@ mod tests {
         Inputs {
             keyboard: Keyboard::default(),
             gilrs: None,
+            raw_hid: None,
             adapter: None,
             ages: InputAges::default(),
             config: Config::default(),
@@ -1052,6 +1257,10 @@ mod tests {
             ],
             box_modes: Vec::new(),
             connected_scratch: Vec::new(),
+            connected_raw_scratch: Vec::new(),
+            raw_snapshot_scratch: Vec::new(),
+            raw_claimed_scratch: Vec::new(),
+            suppressed_gilrs_scratch: Vec::new(),
             present_scratch: Vec::new(),
             ports_scratch: Vec::new(),
             decided_scratch: Vec::new(),
@@ -1482,6 +1691,111 @@ mod tests {
         assert_eq!(
             ports.assign(std::slice::from_ref(&device(n_reconnected)), &cfg),
             vec![Some(1)]
+        );
+    }
+
+    #[test]
+    fn raw_hid_dualsense_reads_rebinds_exact_mode_and_hotplug_recovery() {
+        let mut inputs = keyboard_only();
+        let key_a = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portA");
+        let key_b = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portB");
+        let dev0 = DeviceId::Gamepad {
+            uuid: raw_hid::device_uuid(raw_hid::VID_SONY, raw_hid::PID_DUALSENSE),
+            nth: 0,
+        };
+        let dev1 = DeviceId::Gamepad {
+            uuid: raw_hid::device_uuid(raw_hid::VID_SONY, raw_hid::PID_DUALSENSE),
+            nth: 1,
+        };
+
+        // Inject a DualSense USB report with slight stick deflection (0.05 -> inside default 0.1
+        // deadzone), Cross pressed (A), and a latched Start tap.
+        let mut state = raw_hid::RawGamepadState::default();
+        state.set_axis(gilrs::Axis::LeftStickX, 0.05);
+        state.set_button(gilrs::Button::South, true);
+        state.set_trigger(gilrs::Button::LeftTrigger2, 1.0);
+        let start_tap = 1u32 << raw_hid::button_index(gilrs::Button::Start).unwrap();
+
+        inputs.raw_snapshot_scratch.push(raw_hid::DeviceSnapshot {
+            key: key_a,
+            vendor_id: raw_hid::VID_SONY,
+            product_id: raw_hid::PID_DUALSENSE,
+            state,
+            taps: start_tap,
+            last_report: Some(Instant::now()),
+        });
+
+        let pads = inputs.read();
+        assert_eq!(pads[0].button & A, A);
+        assert_eq!(pads[0].button & bindings::START, bindings::START);
+        assert_eq!(pads[0].button & L, L);
+        assert_eq!(pads[0].trigger_left, 255);
+        assert_eq!(
+            pads[0].stick_x, 0,
+            "0.05 stick must be zeroed by default deadzone"
+        );
+        assert!(inputs.ages.gamepad.is_some());
+
+        // Enable "No deadzone, exact" and rebind East -> A: exact mode passes 0.05 through.
+        let mut cfg = Config::default();
+        cfg.set_exact(&dev0, true);
+        let mut rebind = Bindings::gamepad();
+        rebind.set(Target::A, Some(Source::Button(gilrs::Button::East)));
+        cfg.set_bindings(&dev0, rebind);
+        inputs.set_config(cfg.clone());
+
+        let pads_exact = inputs.read();
+        assert_eq!(pads_exact[0].button & A, 0, "South no longer bound to A");
+        assert!(
+            pads_exact[0].stick_x > 0,
+            "exact mode must bypass 0.1 deadzone (got {})",
+            pads_exact[0].stick_x
+        );
+
+        // `active_with_config` reports pressed buttons, latched taps, and deflected axes >= 0.6.
+        inputs.raw_snapshot_scratch[0]
+            .state
+            .set_axis(gilrs::Axis::RightStickY, -0.8);
+        let active = inputs.active_with_config(&dev0, &cfg);
+        assert!(active.contains(&Source::Button(gilrs::Button::South)));
+        assert!(active.contains(&Source::Button(gilrs::Button::Start)));
+        assert!(active.contains(&Source::Axis(gilrs::Axis::RightStickY, false)));
+
+        // Plug in a second identical DualSense (key_b -> ordinal 1 on P2).
+        inputs.raw_snapshot_scratch.push(raw_hid::DeviceSnapshot {
+            key: key_b,
+            vendor_id: raw_hid::VID_SONY,
+            product_id: raw_hid::PID_DUALSENSE,
+            state: raw_hid::RawGamepadState::default(),
+            taps: 0,
+            last_report: None,
+        });
+        let info = inputs.look(&cfg);
+        assert!(info.iter().any(|d| d.id == dev0 && d.port == Some(0)));
+        assert!(info.iter().any(|d| d.id == dev1 && d.port == Some(1)));
+
+        // Unplug both, then replug only the second one (key_b): it reclaims ordinal 1 (P2),
+        // leaving ordinal 0 (P1) untouched for key_a.
+        inputs.raw_snapshot_scratch.clear();
+        inputs.read();
+        inputs.raw_snapshot_scratch.push(raw_hid::DeviceSnapshot {
+            key: key_b,
+            vendor_id: raw_hid::VID_SONY,
+            product_id: raw_hid::PID_DUALSENSE,
+            state: raw_hid::RawGamepadState::default(),
+            taps: 0,
+            last_report: None,
+        });
+        let info_after = inputs.look(&cfg);
+        assert!(
+            info_after
+                .iter()
+                .any(|d| d.id == dev1 && d.connected && d.port == Some(1))
+        );
+        assert!(
+            info_after
+                .iter()
+                .any(|d| d.id == dev0 && !d.connected && d.port == Some(0))
         );
     }
 }
