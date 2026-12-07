@@ -198,31 +198,34 @@ pub fn play(
     let comm_path = args.comm.clone().expect("a comm file");
     let mut player = Player::new(&comm_path, args.cout, out);
     let mut played = 0u32;
+    // Queued replay entries attempted (loaded or skipped): if a queue had entries and every one
+    // failed to boot, exit with an error once the queue empties instead of waiting forever.
+    let mut attempted = 0u32;
     // The ticks dumped, over all the replays.
     let mut dumped = 0u64;
     // Previous replay's renderer kept briefly across queued replays so transforms aren't
     // recompiled from scratch on every queue entry.
     let mut prev_renderer: Option<melee_gpu::Renderer> = None;
     loop {
-        // Before the first replay, wait as long as it takes; after one, distinguish an idle/empty
-        // queue (popping the finished entry on the first idle poll and stopping on the second) from
-        // a pending next replay (IO retry backoff or mid-write file), which waits up to `PATIENCE`
-        // per candidate entry so hidden mode never exits early or starves a subsequent entry.
+        // Before the first replay, wait as long as it takes; once any replay has played or a
+        // queued entry has been attempted, distinguish an idle/empty queue (popping the finished
+        // entry on the first idle poll and stopping on the second) from a pending next replay
+        // (IO retry backoff or mid-write file), which waits up to `PATIENCE` per candidate entry.
         let mut idle_looks = 0u32;
         let mut pending_since: Option<(comm::PendingKey, std::time::Instant)> = None;
-        let mut said = played > 0;
+        let mut said = played > 0 || attempted > 0;
         let loaded = loop {
             match player.poll_status() {
                 comm::PollOutcome::Loaded(l) => break Some(*l),
                 comm::PollOutcome::Idle => {
                     pending_since = None;
                     idle_looks += 1;
-                    if played > 0 && idle_looks >= 2 {
+                    if (played > 0 || attempted > 0) && idle_looks >= 2 {
                         break None;
                     }
                 }
                 comm::PollOutcome::Pending(key) => {
-                    if played > 0 {
+                    if played > 0 || attempted > 0 {
                         let start = match &mut pending_since {
                             Some((prev_key, start)) if *prev_key == key => *start,
                             slot => {
@@ -234,6 +237,7 @@ pub fn play(
                         if start.elapsed() > comm::PATIENCE + std::time::Duration::from_secs(1) {
                             if player.comm.settings.queue_mode() {
                                 player.skip_pending_queue_entry();
+                                attempted += 1;
                                 pending_since = None;
                                 continue;
                             }
@@ -256,8 +260,12 @@ pub fn play(
             if let Some((g, _)) = gpu {
                 pipelines::save_driver_cache(g);
             }
+            if played == 0 && attempted > 0 {
+                return Err("none of the queued replays could be played".to_owned());
+            }
             return Ok(played);
         };
+        attempted += 1;
         let watch = loaded.watch.clone();
         eprintln!("playing the replay {} (hidden)", watch.path);
         let mut session = match session_for_classified(&args, loaded, player) {

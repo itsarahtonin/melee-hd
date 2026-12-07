@@ -1098,13 +1098,52 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Multi-file/pattern-expanding FFmpeg muxers (e.g. `image2` expands `%d` even under `file:`)
-/// that cannot safely target a single verified video output path.
+/// Multi-file/pattern-expanding FFmpeg muxers (e.g. `image2`, `segment`, `hls`, `dash`,
+/// `webm_chunk`, `hds`, `smoothstreaming`, `tee`, `fifo`) that cannot safely target a single
+/// verified video output path even under `file:`.
 fn is_pattern_muxer(format: &str) -> bool {
     matches!(
         format.to_ascii_lowercase().as_str(),
-        "image2" | "image2pipe" | "segment" | "stream_segment" | "ssegment" | "hls" | "dash"
+        "image2"
+            | "segment"
+            | "stream_segment"
+            | "ssegment"
+            | "hls"
+            | "dash"
+            | "webm_chunk"
+            | "hds"
+            | "smoothstreaming"
+            | "tee"
+            | "fifo"
     )
+}
+
+#[cfg(windows)]
+fn normalize_windows_lexical(path: &Path) -> PathBuf {
+    let is_verbatim = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(p)) if p.kind().is_verbatim()
+    );
+    if is_verbatim {
+        return path.to_path_buf();
+    }
+    let mut cur = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cur.pop();
+            }
+            std::path::Component::Normal(name) => cur.push(name),
+        }
+    }
+    cur
 }
 
 /// Resolves `path` using OS path semantics so symlinked directories, junctions, and dangling
@@ -1112,32 +1151,30 @@ fn is_pattern_muxer(format: &str) -> bool {
 fn resolve_dest(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        // Ordinary Win32 paths fold `.` and `..` lexically BEFORE consulting directory
-        // junctions or symlinks (`C:\a\link\..\out.wav` -> `C:\a\out.wav`). Only after lexical
-        // normalization do we canonicalize the deepest existing ancestor (resolving reparse
-        // points and drive/casing). Verbatim paths (`\\?\...`) are not lexically folded.
-        let is_verbatim = matches!(
-            path.components().next(),
-            Some(std::path::Component::Prefix(p)) if p.kind().is_verbatim()
-        );
-        if is_verbatim {
-            return canonicalize_existing_prefix(path);
-        }
-        let mut cur = if path.is_absolute() {
-            PathBuf::new()
-        } else {
-            std::env::current_dir().unwrap_or_default()
-        };
-        for comp in path.components() {
-            match comp {
-                std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
-                std::path::Component::RootDir => cur.push(comp.as_os_str()),
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    cur.pop();
-                }
-                std::path::Component::Normal(name) => cur.push(name),
+        // Ordinary Win32 paths fold `.` and `..` lexically BEFORE consulting directory junctions
+        // or symlinks (`C:\a\link\..\out.wav` -> `C:\a\out.wav`). After lexical normalization,
+        // follow any dangling leaf symlink via `read_link` (bounded to 16 hops) before
+        // canonicalizing the deepest existing ancestor.
+        let mut cur = normalize_windows_lexical(path);
+        for _ in 0..16 {
+            if std::fs::canonicalize(&cur).is_ok() {
+                break;
             }
+            if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+                && let Ok(target) = std::fs::read_link(&cur)
+            {
+                let next = if target.is_absolute() {
+                    target
+                } else {
+                    cur.parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_default()
+                        .join(target)
+                };
+                cur = normalize_windows_lexical(&next);
+                continue;
+            }
+            break;
         }
         canonicalize_existing_prefix(&cur)
     }

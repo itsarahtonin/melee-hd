@@ -68,24 +68,38 @@ fn stamp_for(rvz: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn file_identity(rvz: &Path) -> Option<(u64, u64, u32)> {
+type FileIdentity = (u64, u64, u32, Option<melee_slippi::replay::FileId>);
+
+fn file_identity(rvz: &Path) -> Option<FileIdentity> {
     let meta = std::fs::metadata(rvz).ok()?;
     let mtime = meta
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
-    Some((meta.len(), mtime.as_secs(), mtime.subsec_nanos()))
+    let fid = melee_slippi::replay::metadata_file_id(&meta).or_else(|| {
+        std::fs::File::open(rvz)
+            .ok()
+            .and_then(|f| melee_slippi::replay::file_id(&f))
+    });
+    Some((meta.len(), mtime.as_secs(), mtime.subsec_nanos(), fid))
 }
 
-type VerifiedKey = (PathBuf, u64, u64, u32, u32);
+type VerifiedKey = (
+    PathBuf,
+    u64,
+    u64,
+    u32,
+    Option<melee_slippi::replay::FileId>,
+    u32,
+);
 
 fn verified_cache() -> &'static Mutex<HashSet<VerifiedKey>> {
     static CACHE: OnceLock<Mutex<HashSet<VerifiedKey>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn write_stamp_for(rvz: &Path, (len, secs, nanos): (u64, u64, u32), crc32: u32) {
+fn write_stamp_for(rvz: &Path, (len, secs, nanos, fid): FileIdentity, crc32: u32) {
     let stamp = format!("{len} {secs} {nanos} {crc32:08X}\n");
     let stamp_path = stamp_for(rvz);
     if let Err(e) = crate::pipelines::write_cache_atomic(&stamp_path, stamp.as_bytes()) {
@@ -97,7 +111,7 @@ fn write_stamp_for(rvz: &Path, (len, secs, nanos): (u64, u64, u32), crc32: u32) 
     verified_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert((rvz.to_path_buf(), len, secs, nanos, crc32));
+        .insert((rvz.to_path_buf(), len, secs, nanos, fid, crc32));
 }
 
 fn write_stamp(rvz: &Path, crc32: u32) {
@@ -107,13 +121,13 @@ fn write_stamp(rvz: &Path, crc32: u32) {
 }
 
 fn stamp_matches(rvz: &Path, crc32: u32) -> bool {
-    let Some((len, secs, nanos)) = file_identity(rvz) else {
+    let Some((len, secs, nanos, fid)) = file_identity(rvz) else {
         return false;
     };
     if verified_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&(rvz.to_path_buf(), len, secs, nanos, crc32))
+        .contains(&(rvz.to_path_buf(), len, secs, nanos, fid, crc32))
     {
         return true;
     }
@@ -122,24 +136,23 @@ fn stamp_matches(rvz: &Path, crc32: u32) -> bool {
         verified_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((rvz.to_path_buf(), len, secs, nanos, crc32));
+            .insert((rvz.to_path_buf(), len, secs, nanos, fid, crc32));
         return true;
     }
     false
 }
 
-/// Removes a cached restored RVZ and its verification stamp, returning `Ok(true)` if the RVZ was
-/// removed (or already absent) and `Err` if removal failed (e.g. read-only cache or permission
-/// error).
-fn try_invalidate(rvz: &Path) -> std::io::Result<bool> {
+/// Removes a cached restored RVZ and its verification stamp, returning `Ok(())` only if the RVZ
+/// was actually removed (or was already absent).
+fn try_invalidate(rvz: &Path) -> std::io::Result<()> {
     verified_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(p, ..)| p != rvz);
     let _ = std::fs::remove_file(stamp_for(rvz));
     match std::fs::remove_file(rvz) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -154,26 +167,51 @@ enum RestoredCheck {
     Valid(PathBuf),
     Cancelled,
     Busy,
+    Missing,
     Invalid {
         cleared: bool,
         reason: Option<String>,
     },
 }
 
+fn check_rvz_entry(rvz: &Path) -> Result<(), RestoredCheck> {
+    match std::fs::metadata(rvz) {
+        Ok(m) if m.is_file() => Ok(()),
+        Ok(_) => Err(RestoredCheck::Invalid {
+            cleared: false,
+            reason: Some(format!(
+                "its cached restored path at {} is not a regular file.",
+                rvz.display()
+            )),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(RestoredCheck::Missing),
+        Err(e) => Err(RestoredCheck::Invalid {
+            cleared: false,
+            reason: Some(format!(
+                "couldn't access its cached restored disc image at {} ({e}).",
+                rvz.display()
+            )),
+        }),
+    }
+}
+
 /// [`restored`] with the cache folder `cache`: verifies that the cached RVZ opens as a disc and
 /// matches its verified identity stamp (re-verifying the full CRC32 when the stamp is missing or
-/// stale, and removing corrupt cache files only if the file identity hasn't changed meanwhile so
-/// NKit recovery is never permanently blocked and a newer replacement is never unlinked).
+/// stale, and removing corrupt cache files only while holding the exclusive output lock and only
+/// if the file identity hasn't changed meanwhile).
 fn restored_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     match restored_in_with(cache, path, |_| ControlFlow::Continue(())) {
         RestoredCheck::Valid(rvz) => Some(rvz),
-        RestoredCheck::Cancelled | RestoredCheck::Busy | RestoredCheck::Invalid { .. } => None,
+        RestoredCheck::Cancelled
+        | RestoredCheck::Busy
+        | RestoredCheck::Missing
+        | RestoredCheck::Invalid { .. } => None,
     }
 }
 
 /// Like [`restored_in`], forwarding CRC32 verification progress and cancellation to `progress`
-/// and distinguishing cancellation, lock contention, cleared corruption, and uncleared I/O or
-/// permission errors.
+/// and distinguishing cancellation, lock contention, absence, cleared corruption, and uncleared
+/// I/O or permission errors.
 fn restored_in_with(
     cache: &Path,
     path: &Path,
@@ -195,31 +233,25 @@ fn restored_in_with(
         }
     };
     let rvz = rvz_in(cache, header.crc32);
-    if !rvz.is_file() {
-        return RestoredCheck::Invalid {
-            cleared: true,
-            reason: None,
-        };
+    if let Err(status) = check_rvz_entry(&rvz) {
+        return status;
     }
     if stamp_matches(&rvz, header.crc32) && melee_data::disc::Disc::open(&rvz).is_ok() {
         return RestoredCheck::Valid(rvz);
     }
     // Hold the same per-output lock as `write_rvz` before verifying, stamping, or invalidating
-    // so a concurrent restore's replacement is never unlinked or mis-stamped. If another process
-    // currently holds the lock (`WouldBlock`), report `Busy`; on read-only cache directories where
-    // the lock file cannot be created, fall back to read-only verification without mutating disk.
+    // so a concurrent restore's replacement is never unlinked or mis-stamped. Only permit on-disk
+    // mutation (`can_mutate = true`) when an exclusive lock handle is actually held (`Ok(Some)`).
     let (_lock, can_mutate) = match melee_data::nkit::try_lock_output(&rvz) {
-        Ok(lock) => (lock, true),
+        Ok(Some(lock)) => (Some(lock), true),
+        Ok(None) => (None, false),
         Err(NKitError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
             return RestoredCheck::Busy;
         }
         Err(_) => (None, false),
     };
-    if !rvz.is_file() {
-        return RestoredCheck::Invalid {
-            cleared: true,
-            reason: None,
-        };
+    if let Err(status) = check_rvz_entry(&rvz) {
+        return status;
     }
     let before = file_identity(&rvz);
     let fail_and_maybe_clear = |is_io: bool, err: String| -> RestoredCheck {
@@ -235,7 +267,7 @@ fn restored_in_with(
             return RestoredCheck::Invalid {
                 cleared: false,
                 reason: Some(format!(
-                    "its cached restored disc image at {} failed verification ({err}), and the cache folder is not writable so it could not be removed.",
+                    "its cached restored disc image at {} failed verification ({err}), and the cache could not be locked to remove it.",
                     rvz.display()
                 )),
             };
@@ -250,16 +282,9 @@ fn restored_in_with(
             };
         }
         match try_invalidate(&rvz) {
-            Ok(true) => RestoredCheck::Invalid {
+            Ok(()) => RestoredCheck::Invalid {
                 cleared: true,
                 reason: None,
-            },
-            Ok(false) => RestoredCheck::Invalid {
-                cleared: false,
-                reason: Some(format!(
-                    "its cached restored disc image at {} failed verification and could not be removed.",
-                    rvz.display()
-                )),
             },
             Err(rm_err) => RestoredCheck::Invalid {
                 cleared: false,
@@ -294,7 +319,7 @@ fn restored_in_with(
                     verified_cache()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert((rvz.clone(), id.0, id.1, id.2, header.crc32));
+                        .insert((rvz.clone(), id.0, id.1, id.2, id.3, header.crc32));
                 }
             }
             RestoredCheck::Valid(rvz)
@@ -424,6 +449,10 @@ impl Pending {
                 RestoredCheck::Cancelled => Err(None),
                 RestoredCheck::Busy => Err(Some(
                     "another melee-hd instance is currently checking or restoring its cached disc image."
+                        .to_owned(),
+                )),
+                RestoredCheck::Missing => Err(Some(
+                    "its cached restored disc image is no longer present; choose it again to restore it."
                         .to_owned(),
                 )),
                 RestoredCheck::Invalid { cleared: true, .. } => Err(Some(

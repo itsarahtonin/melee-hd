@@ -837,9 +837,11 @@ impl Session {
         open_now: bool,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Session, StartError> {
-        // Private marker unwound via `resume_unwind` so cancelling a boot never invokes the
-        // global panic hook or logs a fake crash panic to stderr / bug reports.
+        // Private markers unwound via `resume_unwind` so cancelling a boot or hitting a disc read
+        // error never logs a fake crash panic and stays classified as `StartError::Fatal` (not a
+        // replay-local error that hidden queue mode would silently skip).
         struct BootCancelled;
+        struct DiscReadError(String);
         let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         if cancelled() {
             return Err(StartError::Fatal("cancelled".into()));
@@ -849,30 +851,26 @@ impl Session {
             if cancelled() {
                 std::panic::resume_unwind(Box::new(BootCancelled));
             }
-            DiscFile {
-                entrynum: disc
-                    .entrynum(name)
-                    .unwrap_or_else(|e| panic!("{name}: {e}")),
-                bytes: disc
-                    .read_file(name)
-                    .unwrap_or_else(|e| panic!("{name}: {e}")),
-            }
+            let entrynum = disc.entrynum(name).unwrap_or_else(|e| {
+                std::panic::resume_unwind(Box::new(DiscReadError(format!("{name}: {e}"))))
+            });
+            let bytes = disc.read_file(name).unwrap_or_else(|e| {
+                std::panic::resume_unwind(Box::new(DiscReadError(format!("{name}: {e}"))))
+            });
+            DiscFile { entrynum, bytes }
         };
         let (m, sound) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if cancelled() {
                 return Err(StartError::Fatal("cancelled".to_owned()));
             }
-            sound::start_cancellable(settings, play, open_now, cancel, &mut load).map_err(|e| {
-                if has_replay && e != "cancelled" {
-                    StartError::Replay(e)
-                } else {
-                    StartError::Fatal(e)
-                }
-            })
+            sound::start_cancellable(settings, play, open_now, cancel, &mut load)
+                .map_err(StartError::Fatal)
         }))
         .map_err(|p| {
             if p.is::<BootCancelled>() {
                 StartError::Fatal("cancelled".to_owned())
+            } else if let Some(err) = p.downcast_ref::<DiscReadError>() {
+                StartError::Fatal(format!("reading the disc failed: {}", err.0))
             } else {
                 let msg = format!("the match couldn't start: {}", panic_text(&p));
                 if has_replay {

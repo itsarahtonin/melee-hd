@@ -185,9 +185,10 @@ impl Kept {
         let (card, notes) = if files.contains_key(SAVE_FILE) {
             let (mut card, notes) = card_of(&files);
             if let Err(why) = judge_card(&mut card) {
-                // Serialize quarantine with concurrent save imports/writes so a freshly imported
-                // good save is never moved aside by a stale pre-lock boot read.
-                match try_acquire_import_lock(dir) {
+                // Wait briefly for any concurrent save import to finish and re-read under the
+                // import lock before quarantining, so a freshly imported good save is booted as
+                // active instead of being quarantined or overwritten by a provisional blank card.
+                match acquire_import_lock(dir) {
                     Ok(_lock) => {
                         files = read_dir(dir);
                         if files.contains_key(SAVE_FILE) {

@@ -313,7 +313,7 @@ impl From<ReplayError> for LiveError {
 /// OS-level file identity used to detect unlink+recreate or atomic-rename replacements at the
 /// same path in O(1) before incrementally extending a live `.slp` stream or skipping a `comm.json`
 /// reload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileId {
     #[cfg(unix)]
     dev: u64,
