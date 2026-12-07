@@ -488,6 +488,11 @@ impl Pending {
             Ok(lock) => {
                 if lock.is_some() {
                     write_stamp(&self.out, self.crc32);
+                } else if let Some((len, secs, nanos, fid)) = file_identity(&self.out) {
+                    verified_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((self.out.clone(), len, secs, nanos, fid, self.crc32));
                 }
                 drop(lock);
                 eprintln!(

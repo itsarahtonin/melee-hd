@@ -362,7 +362,7 @@ impl Kept {
             }
             let pending_hash = fnv1a_64(bytes);
             if self.saved_recovery.get(name) != Some(&pending_hash) {
-                match write_pending_recovery(&self.dir, name, bytes) {
+                match self.write_recovery_for(name, bytes) {
                     Ok(()) => {
                         self.saved_recovery.insert(name.clone(), pending_hash);
                         eprintln!(
@@ -397,6 +397,31 @@ impl Kept {
         written
     }
 
+    /// Writes `bytes` to this session's stable per-filename `.unsaved-*` recovery path.
+    fn write_recovery_for(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let path = self
+            .recovery_paths
+            .entry(name.to_owned())
+            .or_insert_with(|| next_recovery_path(&self.dir, name))
+            .clone();
+        write_pending_recovery_to(&path, name, bytes)
+    }
+
+    /// Removes any stale per-session `.unsaved-*` recovery file for `name` (e.g. after reverting
+    /// to boot bytes or deleting a session-created file in read-only mode).
+    fn remove_stale_recovery(&mut self, name: &str) -> std::io::Result<()> {
+        if let Some(path) = self.recovery_paths.get(name) {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.recovery_paths.remove(name);
+        self.saved_recovery.remove(name);
+        Ok(())
+    }
+
     fn update_inner(&mut self, image: &[u8]) -> (Vec<String>, bool) {
         #[cfg(test)]
         {
@@ -413,16 +438,15 @@ impl Kept {
             let mut all_ok = true;
             for (name, bytes) in &now {
                 if self.files.get(name) == Some(bytes) {
+                    if let Err(e) = self.remove_stale_recovery(name) {
+                        all_ok = false;
+                        eprintln!("couldn't remove stale recovery copy for {name}: {e}");
+                    }
                     continue;
                 }
                 let pending_hash = fnv1a_64(bytes);
                 if self.saved_recovery.get(name) != Some(&pending_hash) {
-                    let path = self
-                        .recovery_paths
-                        .entry(name.clone())
-                        .or_insert_with(|| next_recovery_path(&self.dir, name))
-                        .clone();
-                    match write_pending_recovery_to(&path, name, bytes) {
+                    match self.write_recovery_for(name, bytes) {
                         Ok(()) => {
                             self.saved_recovery.insert(name.clone(), pending_hash);
                         }
@@ -431,6 +455,18 @@ impl Kept {
                             eprintln!("couldn't write recovery copy for {name}: {e}");
                         }
                     }
+                }
+            }
+            let stale_deleted: Vec<String> = self
+                .recovery_paths
+                .keys()
+                .filter(|n| !now.contains_key(*n))
+                .cloned()
+                .collect();
+            for name in stale_deleted {
+                if let Err(e) = self.remove_stale_recovery(&name) {
+                    all_ok = false;
+                    eprintln!("couldn't remove deleted recovery copy for {name}: {e}");
                 }
             }
             for name in self.files.keys().filter(|n| !now.contains_key(*n)) {
@@ -502,7 +538,7 @@ impl Kept {
                             );
                             let pending_hash = fnv1a_64(bytes);
                             if self.saved_recovery.get(name) != Some(&pending_hash)
-                                && write_pending_recovery(&self.dir, name, bytes).is_ok()
+                                && self.write_recovery_for(name, bytes).is_ok()
                             {
                                 self.saved_recovery.insert(name.clone(), pending_hash);
                             }
@@ -642,13 +678,6 @@ fn write_pending_recovery_to(dest: &Path, name: &str, bytes: &[u8]) -> std::io::
         dest.display()
     );
     Ok(())
-}
-
-/// Saves pending in-memory save bytes under a sibling `.unsaved-*` recovery file when an
-/// externally modified canonical file cannot be archived into `backups/`.
-fn write_pending_recovery(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let dest = next_recovery_path(dir, name);
-    write_pending_recovery_to(&dest, name, bytes)
 }
 
 /// Moves `dir/name` into the backups as `name.bak`, replacing an older one.
@@ -1892,6 +1921,17 @@ mod tests {
             assert_eq!(
                 std::fs::read(recoveries6_after[0].path()).unwrap(),
                 files_of(card6_v2.image())[SAVE_FILE]
+            );
+            // Reverting back to the blank boot card must remove the stale recovery file.
+            assert!(kept6.update(&img6).is_empty());
+            let recoveries6_reverted: Vec<_> = std::fs::read_dir(&dir6)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".unsaved-"))
+                .collect();
+            assert!(
+                recoveries6_reverted.is_empty(),
+                "reverting to boot state in read-only mode must remove stale .unsaved-* copy"
             );
         }
         // Failed recovery write (missing directory) must report failure (`retry_after.is_some()`).

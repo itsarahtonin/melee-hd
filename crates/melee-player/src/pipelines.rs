@@ -82,8 +82,8 @@ fn specialized_path() -> Option<PathBuf> {
     lists_dir().map(|d| d.join("specialized-pipelines.bin"))
 }
 
-/// Cap for reading `driver-pipelines.bin` (driver binary cache).
-const MAX_DRIVER_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// Cap for reading `driver-pipelines.bin` (driver binary cache; typical caches are 20–100+ MiB).
+const MAX_DRIVER_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 /// Cap for reading `pipelines.bin` and `specialized-pipelines.bin` key lists.
 const MAX_PIPELINE_LIST_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -712,17 +712,41 @@ fn write_merged_lists(
     if (!all_keys.is_empty() || !all_failed_keys.is_empty())
         && let Some(p) = keys_file
     {
-        let on_disk = crate::recordings::read_regular_capped(p, MAX_PIPELINE_LIST_BYTES)
-            .ok()
-            .map_or_else(Vec::new, |b| pipeline_list(&b));
-        let merged_keys = merged_without_failed(on_disk.clone(), all_keys, &all_failed_keys);
-        if merged_keys != on_disk {
-            let bytes: Vec<u8> = merged_keys
-                .iter()
-                .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
-                .collect();
-            if write_cache_atomic(p, &bytes).is_err() {
-                retry_keys = merged_keys;
+        match crate::recordings::read_regular_capped(p, MAX_PIPELINE_LIST_BYTES) {
+            Ok(b) => {
+                let on_disk = pipeline_list(&b);
+                let merged_keys =
+                    merged_without_failed(on_disk.clone(), all_keys, &all_failed_keys);
+                if merged_keys != on_disk {
+                    let bytes: Vec<u8> = merged_keys
+                        .iter()
+                        .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
+                        .collect();
+                    if write_cache_atomic(p, &bytes).is_err() {
+                        retry_keys = merged_keys;
+                        retry_failed_keys = all_failed_keys;
+                    }
+                }
+            }
+            Err(crate::recordings::ReadCappedError::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                let merged_keys = merged_without_failed(Vec::new(), all_keys, &all_failed_keys);
+                if !merged_keys.is_empty() {
+                    let bytes: Vec<u8> = merged_keys
+                        .iter()
+                        .flat_map(|k| k.iter().flat_map(|w| w.to_le_bytes()))
+                        .collect();
+                    if write_cache_atomic(p, &bytes).is_err() {
+                        retry_keys = merged_keys;
+                        retry_failed_keys = all_failed_keys;
+                    }
+                }
+            }
+            Err(_) => {
+                // Never treat a transient I/O error or oversized-file error as empty, which would
+                // wipe existing saved pipeline keys; stash for retry instead.
+                retry_keys = all_keys;
                 retry_failed_keys = all_failed_keys;
             }
         }
@@ -731,17 +755,39 @@ fn write_merged_lists(
         && let Some(p) = spec_file
     {
         let (_, mark) = melee_gpu::Renderer::specialized_key_format();
-        let on_disk_spec = crate::recordings::read_regular_capped(p, MAX_PIPELINE_LIST_BYTES)
-            .ok()
-            .map_or_else(Vec::new, |b| specialized_list(&b));
-        let merged_spec = merged_without_failed(on_disk_spec.clone(), all_spec, &all_failed_spec);
-        if merged_spec != on_disk_spec {
-            let specialized: Vec<u8> = std::iter::once(mark)
-                .chain(merged_spec.iter().flatten().copied())
-                .flat_map(u32::to_le_bytes)
-                .collect();
-            if write_cache_atomic(p, &specialized).is_err() {
-                retry_spec = merged_spec;
+        match crate::recordings::read_regular_capped(p, MAX_PIPELINE_LIST_BYTES) {
+            Ok(b) => {
+                let on_disk_spec = specialized_list(&b);
+                let merged_spec =
+                    merged_without_failed(on_disk_spec.clone(), all_spec, &all_failed_spec);
+                if merged_spec != on_disk_spec {
+                    let specialized: Vec<u8> = std::iter::once(mark)
+                        .chain(merged_spec.iter().flatten().copied())
+                        .flat_map(u32::to_le_bytes)
+                        .collect();
+                    if write_cache_atomic(p, &specialized).is_err() {
+                        retry_spec = merged_spec;
+                        retry_failed_spec = all_failed_spec;
+                    }
+                }
+            }
+            Err(crate::recordings::ReadCappedError::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                let merged_spec = merged_without_failed(Vec::new(), all_spec, &all_failed_spec);
+                if !merged_spec.is_empty() {
+                    let specialized: Vec<u8> = std::iter::once(mark)
+                        .chain(merged_spec.iter().flatten().copied())
+                        .flat_map(u32::to_le_bytes)
+                        .collect();
+                    if write_cache_atomic(p, &specialized).is_err() {
+                        retry_spec = merged_spec;
+                        retry_failed_spec = all_failed_spec;
+                    }
+                }
+            }
+            Err(_) => {
+                retry_spec = all_spec;
                 retry_failed_spec = all_failed_spec;
             }
         }
@@ -1477,6 +1523,35 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_merged_lists_stashes_on_non_not_found_read_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "melee-hd-pipelines-read-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys_dir = dir.join("pipelines.bin");
+        // Make `pipelines.bin` a directory so `read_regular_capped` fails with `NotRegular`.
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        let sample = pipeline_list(SHIPPED_PIPELINES);
+        assert!(!sample.is_empty());
+        let (retry_keys, retry_spec, _, _) = write_merged_lists(
+            Some(&keys_dir),
+            None,
+            vec![sample[0]],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(retry_keys, vec![sample[0]]);
+        assert!(retry_spec.is_empty());
+        assert!(
+            keys_dir.is_dir(),
+            "existing path must not be wiped on read error"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -97,26 +97,32 @@ fn commit_unique_report(part: &Path, folder: &Path, now: [u32; 6]) -> Result<Pat
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) if is_hard_link_unsupported(&e) => {
-                // Reserve the unique destination atomically via `create_new(true)`, then replace
-                // the empty placeholder via `rename(part, &candidate)` so no incomplete ZIP bytes
-                // are ever exposed under the final filename.
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate)
-                {
-                    Ok(dst) => {
-                        drop(dst);
-                        match std::fs::rename(part, &candidate) {
-                            Ok(()) => return Ok(candidate),
-                            Err(err) => {
-                                let _ = std::fs::remove_file(&candidate);
-                                return Err(format!("{}: {err}", candidate.display()));
-                            }
+                // Avoid exposing an empty placeholder file under the final `.zip` name: skip
+                // existing names and atomically publish `part` with bounded retries for transient
+                // Windows sharing/antivirus locks.
+                if candidate.exists() {
+                    continue;
+                }
+                let mut last_err = None;
+                for attempt in 0..4 {
+                    match std::fs::rename(part, &candidate) {
+                        Ok(()) => return Ok(candidate),
+                        Err(err)
+                            if cfg!(windows)
+                                && err.kind() == std::io::ErrorKind::PermissionDenied
+                                && attempt < 3 =>
+                        {
+                            last_err = Some(err);
+                            std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            break;
                         }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => return Err(format!("{}: {err}", candidate.display())),
+                }
+                if let Some(err) = last_err {
+                    return Err(format!("{}: {err}", candidate.display()));
                 }
             }
             Err(e) => return Err(format!("{}: {e}", candidate.display())),
