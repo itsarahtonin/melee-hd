@@ -238,6 +238,37 @@ impl Drop for PackLock {
     }
 }
 
+/// Removes a staging pack on early return or panic unless disarmed after `rename`.
+struct StageGuard(Option<PathBuf>);
+
+impl StageGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Sweeps abandoned staging files for `out` (`{stem}.pack.tmp-*`) while holding `PackLock`.
+fn sweep_abandoned_stages(out: &Path) {
+    let Some(parent) = out.parent() else { return };
+    let Some(stem) = out.file_stem() else { return };
+    let prefix = format!("{}.pack.tmp-", stem.to_string_lossy());
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// Creates a unique, exclusively opened staging file beside `out`.
 fn create_stage_file(out: &Path) -> Result<(PathBuf, std::fs::File), String> {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -351,34 +382,21 @@ fn pack_dir(o: &Options, dir: &Path) -> Result<String, String> {
         w.add(name, &call);
     }
     let pages = w.pages();
+    sweep_abandoned_stages(&out);
     let (tmp, stage_file) = create_stage_file(&out)?;
+    let mut stage_guard = StageGuard(Some(tmp.clone()));
     {
         let mut file = std::io::BufWriter::new(stage_file);
-        if let Err(e) = w.finish(&mut file) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{}: {e}", tmp.display()));
-        }
+        w.finish(&mut file)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
     }
     let packed_in = t.elapsed().as_secs_f64();
-    let pack = match Pack::open(&tmp) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{}: {e}", tmp.display()));
-        }
-    };
-    if let Err(e) = verify(dir, &calls, old.as_ref(), &pack) {
-        drop(pack);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let pack = Pack::open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    verify(dir, &calls, old.as_ref(), &pack)?;
     drop(pack);
     drop(old);
-    if let Err(e) = std::fs::rename(&tmp, &out) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: {e}", out.display()));
-    }
+    std::fs::rename(&tmp, &out).map_err(|e| format!("{}: {e}", out.display()))?;
+    stage_guard.disarm();
     let size = out.metadata().map_or(0, |m| m.len());
     Ok(format!(
         "{}: {} calls ({} from the previous pack), {:.1} MiB in files, {} distinct pages \

@@ -334,12 +334,6 @@ pub fn sync_test(args: &[&str]) -> ExitCode {
         started.elapsed().as_secs_f64()
     );
     match failure {
-        None if checked == 0 => {
-            println!(
-                "0 ticks checked (replay ended or tick limit reached before rollback {rollback} after {tick} ticks)"
-            );
-            ExitCode::FAILURE
-        }
         None if perturb.is_some() && !perturbed => {
             println!(
                 "--perturb {} was never exercised ({checked} ticks checked, {tick} ticks played)",
@@ -348,6 +342,12 @@ pub fn sync_test(args: &[&str]) -> ExitCode {
             // Distinct exit code (2) so callers inverting exit status for `--perturb` can tell a
             // misconfigured canary apart from a detected perturbation (exit 1).
             ExitCode::from(2)
+        }
+        None if checked == 0 => {
+            println!(
+                "0 ticks checked (replay ended or tick limit reached before rollback {rollback} after {tick} ticks)"
+            );
+            ExitCode::FAILURE
         }
         None => {
             println!(

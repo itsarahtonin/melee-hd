@@ -383,19 +383,18 @@ fn install_with(
     let shown = |p: &Path| p.display().to_string();
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", shown(out)))?;
     let _lock = InstallLock::acquire(out)?;
-    // Copies earlier runs moved aside (once closed) and staging files orphaned by interrupted
-    // installs (safe to sweep while holding `InstallLock`).
+    // Sweep only orphaned staging files before publishing; retain any `melee-hd.old-*` fallback
+    // copies until the replacement executable is safely published at `dest`.
     if let Ok(entries) = std::fs::read_dir(out) {
         for e in entries.flatten() {
-            let name = e.file_name();
-            let s = name.to_string_lossy();
-            if s.starts_with("melee-hd.old-") || s.starts_with("melee-hd.new-") {
+            if e.file_name().to_string_lossy().starts_with("melee-hd.new-") {
                 let _ = std::fs::remove_file(e.path());
             }
         }
     }
     let dest = out.join(format!("melee-hd{EXE}"));
     let new = stage_copy(built, out)?;
+    let mut moved_aside: Option<PathBuf> = None;
     if let Err(e) = rename(&new, &dest) {
         if !dest.exists() {
             let _ = std::fs::remove_file(&new);
@@ -423,6 +422,18 @@ fn install_with(
             let _ = rename(&aside, &dest);
             let _ = std::fs::remove_file(&new);
             return Err(format!("{}: {e}", shown(&dest)));
+        }
+        moved_aside = Some(aside);
+    }
+    // Now that `dest` is published, clean up any older `melee-hd.old-*` copies that have closed.
+    if let Ok(entries) = std::fs::read_dir(out) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if moved_aside.as_ref() != Some(&p)
+                && e.file_name().to_string_lossy().starts_with("melee-hd.old-")
+            {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
     Ok(dest)

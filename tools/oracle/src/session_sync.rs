@@ -327,7 +327,7 @@ pub fn session_sync(args: &[&str]) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    if failure.is_none() && rollback > 0 && rb.checked == 0 {
+    if failure.is_none() && rollback > 0 && rb.checked == 0 && (rb.matches > 0 || tick == 0) {
         println!(
             "0 ticks checked (session ended or tick limit reached before rollback {rollback} after {tick} ticks)"
         );
