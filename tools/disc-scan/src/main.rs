@@ -363,7 +363,7 @@ fn colanims(disc: &Disc, files: &[String], file: &str, root: &str, field: Option
             continue;
         };
         // No field: the table is the symbol itself (`LbBf.dat`'s `lbBgFlashColAnimData`).
-        let Some(t) = field.map_or(Some(at), |f| a.ptr(at + f)) else {
+        let Some(t) = field.map_or(Some(at), |f| at.checked_add(f).and_then(|o| a.ptr(o))) else {
             continue;
         };
         let starts = object_starts(&a);
@@ -1280,11 +1280,16 @@ fn main() -> ExitCode {
                 eprintln!("invalid word count {count:?}");
                 return ExitCode::from(2);
             };
+            let data_len = a.data().len();
             for i in 0..n {
                 let Some(o) = i.checked_mul(4).and_then(|d| at.checked_add(d)) else {
                     eprintln!("offset overflow at word {i}");
                     return ExitCode::from(2);
                 };
+                if (o as usize).checked_add(4).is_none_or(|end| end > data_len) {
+                    eprintln!("offset {o:#x} out of bounds for DAT payload ({data_len:#x} bytes)");
+                    return ExitCode::from(2);
+                }
                 let p = if a.is_pointer(o) { " (pointer)" } else { "" };
                 println!("{o:#07x}: {:#010x}{p}", a.u32(o));
             }

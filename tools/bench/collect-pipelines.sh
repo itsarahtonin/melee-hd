@@ -26,8 +26,8 @@ disc=${SSBM_DISC:?SSBM_DISC=the disc image}
 ticks=${TICKS:-30000}
 jobs=${JOBS:-1}
 case $jobs in
-    ''|*[!0-9]*|0)
-        echo "JOBS must be a positive integer (got '$jobs')" >&2
+    ''|0*|*[!0-9]*)
+        echo "JOBS must be a positive decimal integer without leading zeros (got '$jobs')" >&2
         exit 2
         ;;
 esac

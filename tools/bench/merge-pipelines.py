@@ -41,13 +41,28 @@ def merge(name, head, size):
             if e not in seen:
                 seen.add(e)
                 entries.append(e)
-    open(os.path.join(out, name), 'wb').write((mark or b'') + b''.join(entries))
-    print(f'{name}: {len(entries)} entries')
-    return {e: idx for idx, e in enumerate(entries)}
+    data = (mark or b'') + b''.join(entries)
+    return data, {e: idx for idx, e in enumerate(entries)}, len(entries)
 
-uber_idx = merge('pipelines.bin', 0, 32)
-spec_idx = merge('specialized-pipelines.bin', 4, 4 * (8 + 84))
+def write_atomic(path, data):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
+uber_bytes, uber_idx, uber_n = merge('pipelines.bin', 0, 32)
+spec_bytes, spec_idx, spec_n = merge('specialized-pipelines.bin', 4, 4 * (8 + 84))
+
+first_run_bytes = None
 if first_runs:
     lines = ["# Shipped list indices for each ruleset's idle power-on (tools/bench/collect-pipelines.sh)."]
     for name, folder in first_runs:
@@ -58,5 +73,12 @@ if first_runs:
         _, items = read_entries(folder, 'pipelines.bin', 0, 32)
         idxs = [str(uber_idx[e]) for e in items if e in uber_idx]
         lines.append(f"{name}_uber {' '.join(idxs)}")
-    open(os.path.join(out, 'first-run.txt'), 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+    first_run_bytes = ('\n'.join(lines) + '\n').encode('utf-8')
+
+write_atomic(os.path.join(out, 'pipelines.bin'), uber_bytes)
+print(f'pipelines.bin: {uber_n} entries')
+write_atomic(os.path.join(out, 'specialized-pipelines.bin'), spec_bytes)
+print(f'specialized-pipelines.bin: {spec_n} entries')
+if first_run_bytes is not None:
+    write_atomic(os.path.join(out, 'first-run.txt'), first_run_bytes)
     print(f'first-run.txt: {len(first_runs)} rulesets')

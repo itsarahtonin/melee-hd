@@ -2123,8 +2123,14 @@ impl Run<'_> {
             // A run with no live match plays on as session-sync's to the recording's last
             // read, rolled back, uncompared past the trace; one with a live match is
             // rolled back to its comparison's end (`run_on` plays the rest).
-            if stop.is_none() && rb_stop.is_none() && live_from.is_none() {
-                rb_stop = rollback_on(rb, &mut s, &mut render_due, &mut pending, &mut console);
+            if stop.is_none() && rb_stop.is_none() {
+                if live_from.is_none() {
+                    rb_stop = rollback_on(rb, &mut s, &mut render_due, &mut pending, &mut console);
+                } else if let Err(why) =
+                    rollback_after(rb, &mut s, &mut render_due, &mut pending, &console)
+                {
+                    rb_stop = Some(why);
+                }
             }
             let line = match &step_stop {
                 Some((t, why)) if rb_stop.is_none() => {
